@@ -1,2 +1,745 @@
 //! CLI tests of `crawl start|status|stop` in HTTP mode. Owner: bn-32p3 (M4,
 //! notes/m4-layout.md).
+//!
+//! The built binary, a real engine (`proxy start --detach`) on loopback,
+//! private HOME and XDG directories, a pass that lists only the testbed's
+//! loopback port and a hostile origin's, and the testbed in this process
+//! (its counters are read directly). alice's cookie is a real testbed login.
+//!
+//! - `--mode browser` is refused as not available in this build; a seed out
+//!   of scope is refused (exit 4) and sends nothing; `--dry-run` sends
+//!   nothing.
+//! - With no session the crawl stays on public pages and lists the login
+//!   redirect.
+//! - As alice, every HTTP-reachable endpoint of the testbed's catalogue is
+//!   in `sitemap show --json` (the catalogue is the oracle), the
+//!   browser-only API is not, and logout and delete were never requested
+//!   (the testbed's counters).
+//! - `--max-requests 20` stops at 20 sends; `crawl stop` and `teapot stop`
+//!   end a running crawl; `crawl status --json` works while it runs and
+//!   after. The job row carries the scope and the pass digest.
+//! - Every JSON output matches the published schema; a hostile `Location`
+//!   is escaped in text and intact in JSON; the cookie's value is printed
+//!   nowhere; the `Next:` line runs as printed.
+//!
+//! Every wait has a hang guard of 30 s or more; nothing asserts a wall-clock
+//! duration. The engine is stopped through `Drop`; everything goes to
+//! `127.0.0.1`.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{Read as _, Write as _};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
+
+use serde_json::Value;
+use teapot_api::commands::all;
+use teapot_api::registry::error_schema;
+use teapot_testbed::endpoints::app::auth::{Access, CATALOGUE};
+use teapot_testbed::endpoints::app::{spa, state};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+use crate::exit_codes::{code, stderr, stdout};
+use crate::json_schema::check;
+
+/// Hang guard for one exchange with the testbed.
+const GUARD: Duration = Duration::from_secs(30);
+/// The bidi override the hostile origin puts in its `Location`.
+const HOSTILE_CHAR: char = '\u{202e}';
+
+struct World {
+    tmp: tempfile::TempDir,
+    testbed: SocketAddr,
+    hostile: SocketAddr,
+    /// Everything the binary printed, for the "no value" check.
+    seen: std::cell::RefCell<Vec<String>>,
+}
+
+impl World {
+    fn new(testbed: SocketAddr, hostile: SocketAddr) -> Self {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for dir in ["bin", "run", "p"] {
+            fs::create_dir(tmp.path().join(dir)).expect("dir");
+        }
+        fs::set_permissions(tmp.path().join("run"), fs::Permissions::from_mode(0o700))
+            .expect("chmod");
+        let world = Self {
+            tmp,
+            testbed,
+            hostile,
+            seen: std::cell::RefCell::new(Vec::new()),
+        };
+        world.write_pass();
+        let (exit, value) = world.json(&[
+            "proxy",
+            "start",
+            "--detach",
+            "--listen",
+            "127.0.0.1:0",
+            "--pass",
+            &world.pass_path().to_string_lossy(),
+        ]);
+        assert_eq!(exit, 0, "{value:#}");
+        world
+    }
+
+    fn root(&self) -> &Path {
+        self.tmp.path()
+    }
+
+    fn project(&self) -> PathBuf {
+        self.root().join("p")
+    }
+
+    fn pass_path(&self) -> PathBuf {
+        self.root().join("engagement.pass.toml")
+    }
+
+    fn write_pass(&self) {
+        let stamp = |at: OffsetDateTime| {
+            at.replace_nanosecond(0)
+                .expect("ns")
+                .format(&Rfc3339)
+                .expect("format")
+        };
+        let now = OffsetDateTime::now_utc();
+        let text = format!(
+            "format = 1\nid = \"teapot-crawl-cli\"\nname = \"teapot crawl cli tests\"\n\n\
+             [approval]\nowner = \"teapot tests (loopback only)\"\nreference = \"bn-32p3\"\n\
+             operator = \"teapot tests\"\nvalid_from = {}\nvalid_until = {}\nrevoked = false\n\n\
+             [[destination]]\nlabel = \"testbed\"\naddress = \"127.0.0.1\"\nprotocol = \"tcp\"\nports = {}\n\n\
+             [[destination]]\nlabel = \"hostile\"\naddress = \"127.0.0.1\"\nprotocol = \"tcp\"\nports = {}\n",
+            stamp(now - time::Duration::hours(1)),
+            stamp(now + time::Duration::days(1)),
+            self.testbed.port(),
+            self.hostile.port(),
+        );
+        let path = self.pass_path();
+        fs::write(&path, text).expect("pass");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        let out = Command::new(env!("CARGO_BIN_EXE_teapot"))
+            .args(args)
+            .arg("--project")
+            .arg(self.project())
+            .env("HOME", self.root())
+            .env("PATH", self.root().join("bin"))
+            .env("XDG_RUNTIME_DIR", self.root().join("run"))
+            .env("XDG_DATA_HOME", self.root().join("data"))
+            .env("XDG_STATE_HOME", self.root().join("state"))
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("TEAPOT_PASS")
+            .env_remove("TEAPOT_FORMAT")
+            .env_remove("TEAPOT_PLAYPEN")
+            .env_remove("TEAPOT_ENFORCED")
+            .env_remove("TEAPOT_DETACHED")
+            .env("TERM", "xterm")
+            .env("NO_COLOR", "1")
+            .current_dir(self.root())
+            .stdin(Stdio::null())
+            .output()
+            .expect("teapot runs");
+        self.seen
+            .borrow_mut()
+            .push(format!("{}{}", stdout(&out), stderr(&out)));
+        out
+    }
+
+    /// Runs with `--json`: the exit code and the envelope.
+    fn json(&self, args: &[&str]) -> (i32, Value) {
+        let mut all = args.to_vec();
+        all.push("--json");
+        let out = self.run(&all);
+        let text = if code(&out) == 0 {
+            stdout(&out)
+        } else {
+            stderr(&out)
+        };
+        let last = text
+            .lines()
+            .rev()
+            .find(|l| l.starts_with('{'))
+            .unwrap_or("null");
+        let value = serde_json::from_str(last).unwrap_or_else(|e| {
+            panic!(
+                "not JSON ({e}): stdout {} stderr {}",
+                stdout(&out),
+                stderr(&out)
+            )
+        });
+        (code(&out), value)
+    }
+
+    /// A `crawl VERB` as JSON, with `want` as the exit code, checked against
+    /// the published schema.
+    fn crawl(&self, verb: &str, args: &[&str], want: i32) -> Value {
+        let mut line = vec!["crawl", verb];
+        line.extend_from_slice(args);
+        let (exit, value) = self.json(&line);
+        assert_eq!(exit, want, "{line:?}: {value:#}");
+        let infos = all().expect("the declarations are valid");
+        let name = format!("crawl.{verb}");
+        let info = infos.iter().find(|i| i.name() == name).expect("registered");
+        let schema = if exit == 0 {
+            info.schema().result.clone()
+        } else {
+            error_schema()
+        };
+        let errors = check(&schema, &value);
+        assert!(errors.is_empty(), "{line:?}: {errors:#?}\n{value:#}");
+        value
+    }
+
+    /// A `crawl VERB` as text, with `want` as the exit code.
+    fn text(&self, verb: &str, args: &[&str], want: i32) -> String {
+        let mut all = vec!["crawl", verb];
+        all.extend_from_slice(args);
+        let out = self.run(&all);
+        assert_eq!(
+            code(&out),
+            want,
+            "{all:?}: {}{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        if want == 0 {
+            stdout(&out)
+        } else {
+            stderr(&out)
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.testbed)
+    }
+
+    /// The text with what changes between runs replaced: the paths, the
+    /// ports and every RFC 3339 time.
+    fn steady(&self, text: &str) -> String {
+        let text = text
+            .replace(&self.root().to_string_lossy().into_owned(), "<root>")
+            .replace(&format!(":{}", self.testbed.port()), ":<port>")
+            .replace(&format!(":{}", self.hostile.port()), ":<hostile>");
+        let bytes = text.as_bytes();
+        let mut out = String::with_capacity(text.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let stamp = i + 19 <= bytes.len()
+                && bytes[i..i + 4].iter().all(u8::is_ascii_digit)
+                && bytes[i + 4] == b'-'
+                && bytes[i + 10] == b'T'
+                && bytes[i + 13] == b':';
+            if stamp {
+                out.push_str("<time>");
+                i += 19;
+                while i < bytes.len() && !matches!(bytes[i], b' ' | b'"' | b',' | b'\n' | b')') {
+                    i += 1;
+                }
+            } else {
+                let c = text[i..].chars().next().expect("a char");
+                out.push(c);
+                i += c.len_utf8();
+            }
+        }
+        out
+    }
+
+    fn pretty(&self, value: &Value) -> String {
+        self.steady(&serde_json::to_string_pretty(value).expect("json"))
+    }
+
+    /// The flows of the project.
+    fn flows(&self) -> usize {
+        let (exit, value) = self.json(&["flows", "list", "--limit", "1000"]);
+        assert_eq!(exit, 0, "{value:#}");
+        value["flows"].as_array().map_or(0, Vec::len)
+    }
+
+    /// The paths `sitemap show --json` lists for the testbed's host.
+    fn sitemap_paths(&self) -> BTreeSet<String> {
+        let (exit, value) = self.json(&["sitemap", "show", "127.0.0.1", "--all"]);
+        assert_eq!(exit, 0, "{value:#}");
+        value["sitemap"]["rows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| r["kind"] == "node" && r["method"] == "GET")
+            .filter(|r| {
+                r["host"]
+                    .as_str()
+                    .is_some_and(|h| h.ends_with(&format!(":{}", self.testbed.port())))
+            })
+            .filter_map(|r| r["path"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    /// Polls `crawl status JOB` until its state is not `running` (hang
+    /// guard: 300 polls of 100 ms, 30 s).
+    fn until_ended(&self, job: u64) -> Value {
+        let id = job.to_string();
+        for _ in 0..300 {
+            let status = self.crawl("status", &[&id], 0);
+            let state = status["crawl"]["state"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            if state != "running" && state != "ending" {
+                return status;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("crawl {job} did not end within the hang guard");
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = self.run(&["proxy", "stop", "--timeout", "10"]);
+    }
+}
+
+// ---- the testbed and the hostile origin, spoken to directly ----------------------------
+
+/// One request to the testbed; the response as text.
+fn exchange(at: SocketAddr, request: &str) -> String {
+    let mut stream = TcpStream::connect(at).expect("connect");
+    stream.set_read_timeout(Some(GUARD)).expect("timeout");
+    stream.write_all(request.as_bytes()).expect("write");
+    let mut got = Vec::new();
+    stream.read_to_end(&mut got).expect("read");
+    String::from_utf8_lossy(&got).into_owned()
+}
+
+/// Logs alice in; her `sid` value.
+fn log_in(at: SocketAddr) -> String {
+    let form = exchange(
+        at,
+        &format!("GET /app/login HTTP/1.1\r\nHost: {at}\r\nConnection: close\r\n\r\n"),
+    );
+    let marker = "name=\"csrf_token\" value=\"";
+    let start = form.find(marker).expect("a token") + marker.len();
+    let token = &form[start..start + form[start..].find('"').expect("quote")];
+    let body =
+        format!("username=alice&password=alice-pass-1&csrf_token={token}&next=%2Fapp%2Faccount");
+    let posted = exchange(
+        at,
+        &format!(
+            "POST /app/login HTTP/1.1\r\nHost: {at}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert!(posted.starts_with("HTTP/1.1 302"), "{posted}");
+    let line = posted
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie: sid="))
+        .expect("a session cookie");
+    let value = &line["set-cookie: sid=".len()..];
+    value.split(';').next().expect("value").trim().to_owned()
+}
+
+/// A path segment of letters only, different for each `i` (no shape folds
+/// two of them).
+fn word(i: usize) -> String {
+    let letters = b"bcdfghjklm";
+    format!(
+        "page{}{}",
+        char::from(letters[i / 10 % 10]),
+        char::from(letters[i % 10])
+    )
+}
+
+/// An origin on loopback whose `/` redirects to a sign-in page with a bidi
+/// override in the `Location`; everything else is an empty 404. Its thread
+/// ends with the test process.
+fn hostile_origin() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let at = listener.local_addr().expect("addr");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let _ = stream.set_read_timeout(Some(GUARD));
+            let mut head = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 65_536 {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let text = String::from_utf8_lossy(&head);
+            let target = text.split(' ').nth(1).unwrap_or("/");
+            let answer = if target == "/" {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: /login?next={HOSTILE_CHAR}evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            } else if target == "/wide" {
+                // 40 pages of 40 different shapes: more than 20 requests.
+                let mut links = String::new();
+                for i in 0..40 {
+                    links.push_str("<a href=\"/");
+                    links.push_str(&word(i));
+                    links.push_str("\">.</a>");
+                }
+                let body = format!("<html><body>{links}</body></html>");
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            } else {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned()
+            };
+            let _ = stream.write_all(answer.as_bytes());
+        }
+    });
+    at
+}
+
+/// The catalogue's HTTP-reachable `GET` endpoints for alice, and the rows
+/// left out with why: the oracle of the authenticated crawl.
+fn reachable_for_alice() -> BTreeSet<&'static str> {
+    let mut out = BTreeSet::new();
+    for page in CATALOGUE {
+        let left_out = match (page.method, page.access, page.path) {
+            // POST forms are sent only with --forms all.
+            ("POST", _, _) => true,
+            // Logout and delete are never requested (the avoid rule).
+            _ if page.destructive => true,
+            // alice is not an admin, and robots.txt's Disallow is listed,
+            // not fetched; a control endpoint is no part of the app; and
+            // `/app/api/csrf` is linked from no page, script or sitemap.
+            (_, Access::Admin | Access::Control, _) | (_, _, "/app/api/csrf") => true,
+            _ => false,
+        };
+        if !left_out {
+            out.insert(page.path);
+        }
+    }
+    // The single-page app's shell and script are linked from the account
+    // page; its API is called by the script at run time only (browser).
+    out.insert("/app/spa");
+    out.insert("/app/spa/app.js");
+    out
+}
+
+/// The paths a crawl's flows went to, from `flows list --json`.
+fn crawled_paths(w: &World) -> Vec<String> {
+    // Every flow of this project is a crawl's (alice logged in directly).
+    let (exit, value) = w.json(&["flows", "list", "--limit", "1000"]);
+    assert_eq!(exit, 0, "{value:#}");
+    value["flows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f["path"].as_str().map(str::to_owned))
+        .collect()
+}
+
+fn job_of(value: &Value) -> u64 {
+    value["crawl"]["job"].as_u64().expect("a job id")
+}
+
+// ---- the test ------------------------------------------------------------------------------
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one engine, one session: the crawl's outcomes in the order a person meets them"
+)]
+fn the_crawl_of_the_testbed_finds_every_http_endpoint_and_never_logs_out() {
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.http_addr();
+    let w = World::new(at, hostile_origin());
+    let sid = log_in(at);
+    fs::write(w.root().join("sid.txt"), format!("{sid}\n")).expect("sid file");
+    let made = w.json(&[
+        "sessions",
+        "create",
+        "alice",
+        "--domain",
+        "127.0.0.1",
+        "--cookie",
+        "sid=@sid.txt",
+    ]);
+    assert_eq!(made.0, 0, "{:#}", made.1);
+    let account = w.url("/app/account");
+
+    // Browser mode is not in this build; --headed needs it.
+    let browser = w.text("start", &[&account, "--mode", "browser"], 1);
+    assert!(browser.contains("not available in this build"), "{browser}");
+    assert!(!browser.contains("bn-"), "{browser}");
+    insta::assert_snapshot!("crawl_browser_mode_text", w.steady(&browser));
+    // Out of scope (it is empty): exit 4, nothing sent.
+    let refused = w.crawl("start", &[&account, "--mode", "http"], 4);
+    insta::assert_snapshot!("crawl_out_of_scope_json", w.pretty(&refused));
+    assert_eq!(w.flows(), 0);
+    // No crawl yet.
+    let none = w.crawl("status", &[], 1);
+    assert_eq!(none["error"]["reason"], "no-crawl", "{none:#}");
+
+    let (exit, value) = w.json(&["scope", "add", "127.0.0.1"]);
+    assert_eq!(exit, 0, "{value:#}");
+
+    // The dry run sends nothing and says what it may spend.
+    let dry = w.text(
+        "start",
+        &[
+            &account,
+            "--mode",
+            "http",
+            "--session",
+            "alice",
+            "--dry-run",
+        ],
+        0,
+    );
+    insta::assert_snapshot!("crawl_dry_run_text", w.steady(&dry));
+    let dry = w.crawl(
+        "start",
+        &[&account, "--mode", "http", "--forms", "all", "--dry-run"],
+        0,
+    );
+    assert_eq!(dry["crawl"]["state"], "planned");
+    assert!(dry["crawl"]["state_changing"].as_u64() > Some(0), "{dry:#}");
+    assert_eq!(w.flows(), 0, "a dry run sends nothing");
+
+    // ---- no session: public pages, and the login redirect
+    let anon = w.crawl(
+        "start",
+        &[&account, "--mode", "http", "--session", "none", "--wait"],
+        0,
+    );
+    let anon_job = job_of(&anon);
+    assert_eq!(anon["crawl"]["state"], "completed", "{anon:#}");
+    assert_eq!(anon["crawl"]["session"]["name"], Value::Null);
+    let redirects = anon["crawl"]["login_redirects"].as_array().expect("a list");
+    assert!(
+        redirects.iter().any(|r| r["from"]
+            .as_str()
+            .is_some_and(|f| f.ends_with("/app/account"))
+            && r["location"]
+                .as_str()
+                .is_some_and(|l| l.starts_with("/app/login"))),
+        "{anon:#}"
+    );
+    let shown = ["/app/home", "/app/about", "/app/login"];
+    let mut public = w.sitemap_paths();
+    for _ in 0..300 {
+        if shown.iter().all(|p| public.contains(*p)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        public = w.sitemap_paths();
+    }
+    for page in shown {
+        assert!(public.contains(page), "{page}: {public:?}");
+    }
+    for private in [
+        "/app/account/settings",
+        "/app/api/me",
+        "/app/spa",
+        "/app/messages",
+    ] {
+        assert!(!public.contains(private), "{private}: {public:?}");
+    }
+    let status = w.text("status", &[&anon_job.to_string()], 0);
+    insta::assert_snapshot!("crawl_status_anon_text", w.steady(&status));
+    // The `Next:` line runs as printed.
+    let next = status
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Next: "))
+        .expect("a Next: line")
+        .to_owned();
+    // The CLI adds the `--project` it was given; `run` gives it again.
+    let next = next
+        .split(" --project ")
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    assert_eq!(next, "teapot sitemap show 127.0.0.1");
+    let words: Vec<&str> = next.split(' ').skip(1).collect();
+    assert_eq!(code(&w.run(&words)), 0, "{next}");
+
+    // ---- as alice: every HTTP-reachable endpoint, never logout or delete
+    let before = (state::counter("logout"), state::counter("account_delete"));
+    let alice = w.crawl(
+        "start",
+        &[&account, "--mode", "http", "--session", "alice", "--wait"],
+        0,
+    );
+    let after = (state::counter("logout"), state::counter("account_delete"));
+    assert_eq!(after, before, "logout or delete was requested");
+    let alice_job = job_of(&alice);
+    assert_eq!(alice["crawl"]["state"], "completed", "{alice:#}");
+    assert_eq!(alice["crawl"]["session"]["name"], "alice");
+    let avoided: Vec<(String, String)> = alice["crawl"]["avoided"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|a| {
+            (
+                a["url"].as_str().unwrap_or_default().to_owned(),
+                a["rule"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    assert!(
+        avoided
+            .iter()
+            .any(|(u, r)| u.ends_with("/app/logout") && r == "logout"),
+        "{avoided:?}"
+    );
+    assert!(
+        avoided
+            .iter()
+            .any(|(u, r)| u.ends_with("/app/account/delete") && r == "delete"),
+        "{avoided:?}"
+    );
+    let paths = crawled_paths(&w);
+    assert!(
+        !paths
+            .iter()
+            .any(|p| p.contains("logout") || p.contains("delete")),
+        "{paths:?}"
+    );
+    // The site map is folded from the flows by a follower: wait for it
+    // (hang guard: 300 polls of 100 ms).
+    let want = reachable_for_alice();
+    let mut found = w.sitemap_paths();
+    for _ in 0..300 {
+        if want.iter().all(|p| found.contains(*p)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        found = w.sitemap_paths();
+    }
+    for page in want {
+        assert!(
+            found.contains(page),
+            "{page} is not in the site map: {found:?}"
+        );
+    }
+    for api in spa::browser_only_api_paths() {
+        let stem = api.split('{').next().unwrap_or(api);
+        assert!(
+            !found.iter().any(|p| p.starts_with(stem)),
+            "{api} is browser-only: {found:?}"
+        );
+    }
+    let after_status = w.crawl("status", &[&alice_job.to_string()], 0);
+    assert_eq!(after_status["crawl"]["pages"], alice["crawl"]["pages"]);
+    assert!(after_status["crawl"]["ended"].is_string());
+
+    // The job row: the scope in force and the pass, with its digest.
+    let dir = teapot_store::project::ProjectDir::new(w.project());
+    let conn = teapot_store::open::open_read(&dir).expect("store");
+    let row = teapot_store::jobs::get(&conn, alice_job)
+        .expect("read")
+        .expect("the row");
+    assert_eq!(row.kind, "crawl");
+    assert_eq!(row.session.as_deref(), Some("alice"));
+    assert!(row.scope.to_string().contains("127.0.0.1"), "{}", row.scope);
+    let pass = row.pass.expect("the pass on the row");
+    assert_eq!(pass.id, "teapot-crawl-cli");
+    assert_ne!(pass.digest, "");
+    drop(conn);
+
+    // ---- --max-requests 20 stops at 20 sends (as alice the testbed is 12
+    // requests in all, so a wider site of the hostile origin's)
+    let wide = format!("http://{}/wide", w.hostile);
+    let capped = w.crawl(
+        "start",
+        &[
+            &wide,
+            "--mode",
+            "http",
+            "--session",
+            "none",
+            "--max-requests",
+            "20",
+            "--wait",
+        ],
+        0,
+    );
+    let capped_job = job_of(&capped);
+    let (exit, jobs) = w.json(&["jobs", "list", "--kind", "crawl"]);
+    assert_eq!(exit, 0, "{jobs:#}");
+    let row = jobs["jobs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|j| j["id"].as_u64() == Some(capped_job))
+        .expect("the capped crawl")
+        .clone();
+    assert_eq!(row["sent"], 20, "{row:#}");
+    assert_eq!(row["state"], "budget", "{row:#}");
+    assert_eq!(capped["crawl"]["state"], "budget", "{capped:#}");
+
+    // ---- crawl stop, with status while it runs
+    let slow = [
+        account.as_str(),
+        "--mode",
+        "http",
+        "--session",
+        "alice",
+        "--rate",
+        "1",
+    ];
+    let running = w.crawl("start", &slow, 0);
+    let running_job = job_of(&running);
+    assert_eq!(running["crawl"]["state"], "running", "{running:#}");
+    let live = w.crawl("status", &[], 0);
+    assert_eq!(job_of(&live), running_job);
+    assert_eq!(live["crawl"]["state"], "running", "{live:#}");
+    assert_eq!(live["crawl"]["ended"], Value::Null);
+    let stopped = w.crawl("stop", &[], 0);
+    assert_eq!(job_of(&stopped), running_job);
+    assert_eq!(stopped["crawl"]["state"], "stopped", "{stopped:#}");
+    assert_eq!(stopped["crawl"]["reason"], "operator");
+    let again = w.crawl("stop", &[&running_job.to_string()], 0);
+    assert!(
+        again["advice"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|a| a["type"] == "already-ended"),
+        "{again:#}"
+    );
+
+    // ---- a hostile Location: escaped in text, intact in JSON
+    let hostile = format!("http://{}/", w.hostile);
+    let odd = w.crawl(
+        "start",
+        &[&hostile, "--mode", "http", "--session", "none", "--wait"],
+        0,
+    );
+    let odd_job = odd["crawl"]["job"].to_string();
+    let location = odd["crawl"]["login_redirects"][0]["location"]
+        .as_str()
+        .expect("the login redirect")
+        .to_owned();
+    assert!(location.contains(HOSTILE_CHAR), "{odd:#}");
+    let text = w.text("status", &[&odd_job], 0);
+    assert!(!text.contains(HOSTILE_CHAR), "{text}");
+    assert!(text.contains("\\u{202e}"), "{text}");
+
+    // ---- teapot stop ends a running crawl
+    let running = w.crawl("start", &slow, 0);
+    let running_job = job_of(&running);
+    let (exit, value) = w.json(&["stop"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let ended = w.until_ended(running_job);
+    assert_ne!(ended["crawl"]["state"], "completed", "{ended:#}");
+    assert!(ended["crawl"]["ended"].is_string(), "{ended:#}");
+
+    // The cookie's value was printed nowhere.
+    for printed in w.seen.borrow().iter() {
+        assert!(!printed.contains(&sid), "{printed}");
+    }
+}

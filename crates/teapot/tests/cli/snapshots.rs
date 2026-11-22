@@ -475,6 +475,19 @@ const STRUCTURAL_ONLY: &[(&str, &str)] = &[
         "macros.verify",
         "needs a running engine, sessions and an origin; macros_verify.rs checks every verification's real output against this schema",
     ),
+    // bn-32p3: crawl start|status|stop.
+    (
+        "crawl.start",
+        "needs a running engine and an origin in scope; crawl.rs checks its real output (success and error) against this schema",
+    ),
+    (
+        "crawl.status",
+        "shows a crawl, and the scratch project has none; crawl.rs checks its real output while a crawl runs and after against this schema",
+    ),
+    (
+        "crawl.stop",
+        "needs a running engine and a running crawl; crawl.rs checks its real output against this schema",
+    ),
 ];
 
 impl Validated {
@@ -1179,6 +1192,15 @@ const NOT_RUN: &[(&str, &str)] = &[
         "macros.verify",
         "needs a running engine, a session and an origin (macros_verify.rs runs it against the testbed)",
     ),
+    // bn-32p3: crawl start|stop.
+    (
+        "crawl.start",
+        "needs a running engine and an origin in scope (crawl.rs runs it against the testbed)",
+    ),
+    (
+        "crawl.stop",
+        "needs a running engine and a running crawl (crawl.rs runs it against the testbed)",
+    ),
 ];
 
 /// Examples that exit with something other than 0 in a scratch project, and
@@ -1320,6 +1342,9 @@ const EXAMPLE_EXITS: &[(&str, i32)] = &[
     ("teapot macros check checkout --no-responses", 1),
     ("teapot macros check checkout --flows 401,405,412", 1),
     ("teapot macros check checkout --flows 401,405,412 --json", 1),
+    // bn-32p3: crawl status (the scratch project has no crawl, and no job 7).
+    ("teapot crawl status", 1),
+    ("teapot crawl status 7 --json", 1),
 ];
 
 /// What a command's examples need to exist before they run: `ca` (a CA),
@@ -1589,6 +1614,11 @@ const SHOWS_CAPTURED: &[&str] = &[
     // from captured flows).
     "macros.stop",
     "macros.create",
+    // bn-32p3: crawl start|status|stop (avoided URLs, redirect locations
+    // and seeds come from the target).
+    "crawl.start",
+    "crawl.status",
+    "crawl.stop",
 ];
 
 /// Every other command, and why it prints no captured bytes. A new command is
@@ -1935,6 +1965,19 @@ const ESCAPE_TESTED_IN: &[(&str, &str)] = &[
     (
         "macros.create",
         "macros_record.rs: hostile_bytes_in_a_flow_are_escaped_in_text_and_intact_in_json",
+    ),
+    // bn-32p3: crawl start|status|stop (a hostile `Location`).
+    (
+        "crawl.start",
+        "crawl.rs: the_crawl_of_the_testbed_finds_every_http_endpoint_and_never_logs_out",
+    ),
+    (
+        "crawl.status",
+        "crawl.rs: the_crawl_of_the_testbed_finds_every_http_endpoint_and_never_logs_out",
+    ),
+    (
+        "crawl.stop",
+        "crawl.rs: the_crawl_of_the_testbed_finds_every_http_endpoint_and_never_logs_out",
     ),
 ];
 

@@ -9,3 +9,817 @@
 //!
 //! Owner: bn-32p3 (M4, notes/m4-layout.md). Types:
 //! `teapot_api::commands::crawl`.
+//!
+//! # The job outlives the command
+//!
+//! `crawl start` checks everything it can before a job exists (the mode,
+//! the seeds and their scope, the session, `[crawl]` and the flags), then
+//! starts the job from a task on the engine's runtime: the job is that
+//! task's, not the command's, so the command answers with the job id at
+//! once, and a client that goes away (Ctrl-C on `--wait`) leaves the crawl
+//! running. `--wait` polls (every [`POLL`], counted in polls, never the
+//! wall clock) until the job's end row is written.
+//!
+//! # Status is cheap
+//!
+//! `crawl status` reads one job row and, while the crawl runs, the crawl's
+//! live report (`crate::crawl::http::Live`, kept by the crawl after each
+//! step). It never reads flows. The job's stored result is the same report,
+//! so a finished crawl reads the same way with or without an engine.
+
+use std::future::Future;
+use std::time::Duration;
+
+use asupersync::Cx;
+use asupersync::channel::oneshot;
+use asupersync::time::sleep;
+use hallpass::stamp;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use teapot_api::commands::crawl::{
+    CrawlMode, CrawlReport, CrawlSettings, CrawlStart, CrawlStartArgs, CrawlStatus,
+    CrawlStatusArgs, CrawlStop, CrawlStopArgs, FormsChoice, JOB_KIND, RobotsChoice,
+};
+use teapot_api::commands::sessions::SessionUsed;
+use teapot_api::registry::{
+    Advice, AdviceLevel, CommandError, Failure as _, Handler, Reply, reason,
+};
+use teapot_core::crawl::{FormsMode, Options, RobotsMode};
+use teapot_core::filter::Filter;
+use teapot_core::html::Url;
+use teapot_store::config::Config;
+use teapot_store::config::crawl::Crawl as CrawlConfig;
+use teapot_store::jobs::{self as store, ENGINE_CRASHED, JobFilter, JobRow, JobState};
+use teapot_store::open;
+use teapot_store::project::ProjectDir;
+use teapot_store::query::ListOptions;
+use time::OffsetDateTime;
+
+use super::Offline;
+use super::flows::{filter_error, open_reader, query_error, shell_word};
+use super::jobs::JobsCtx;
+use super::projects::existing;
+use crate::clock::Clock as _;
+use crate::crawl::http::{CrawlEnv, CrawlPlan, Live, blank, host_in_scope, run_in_job};
+use crate::engine::EngineCtx;
+use crate::jobs::JobSpec;
+use crate::stop::JobId;
+
+/// How often `--wait` and `crawl stop` look whether the job ended.
+pub const POLL: Duration = Duration::from_millis(25);
+/// How long `crawl stop` waits for the end row.
+pub const STOP_WAIT_SECS: u64 = 10;
+/// `--wait` gives up this long after the crawl's time budget (the job is
+/// over by then, unless its end row could not be written).
+const WAIT_GRACE_SECS: u64 = 60;
+/// Most seeds `--from` takes.
+pub const MAX_FROM_SEEDS: usize = 1_000;
+/// Bytes of a seed quoted in an error.
+const CLIP: usize = 200;
+
+/// What the job row's `settings` hold: enough to show a crawl with no live
+/// report and no stored result (an interrupted one).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Stored {
+    seeds: Vec<String>,
+    session: SessionUsed,
+    settings: CrawlSettings,
+}
+
+fn clip(text: &str) -> String {
+    text.chars()
+        .take(CLIP)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+fn at(ns: i64) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ns))
+        .unwrap_or_else(|_| OffsetDateTime::new_utc(time::Date::MIN, time::Time::MIDNIGHT))
+}
+
+fn usage(reason: &'static str, message: impl Into<String>) -> CommandError {
+    CommandError::usage(reason, message).with_fix("teapot crawl start --help")
+}
+
+/// The `sitemap show` command for what a crawl from `seeds` found.
+fn sitemap_command(seeds: &[String]) -> String {
+    let host = seeds
+        .first()
+        .and_then(|s| Url::parse(s).ok())
+        .and_then(|u| u.host_str().map(str::to_owned));
+    host.map_or_else(
+        || "teapot sitemap show".to_owned(),
+        |h| {
+            format!(
+                "teapot sitemap show {}",
+                shell_word(h.trim_start_matches('[').trim_end_matches(']'))
+            )
+        },
+    )
+}
+
+/// An empty report of a crawl that has not started.
+fn base(stored: &Stored) -> CrawlReport {
+    blank(
+        stored.session.clone(),
+        stored.seeds.clone(),
+        stored.settings.clone(),
+        sitemap_command(&stored.seeds),
+    )
+}
+
+// ---- start: checks before the job -----------------------------------------------------
+
+/// One seed URL, `http` or `https`.
+fn seed_url(text: &str) -> Result<Url, CommandError> {
+    let url = Url::parse(text)
+        .map_err(|e| usage("bad-seed", format!("`{}` is not a URL: {e}", clip(text))))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(usage(
+            "bad-seed",
+            format!(
+                "`{}`: a crawl starts from an http:// or https:// URL",
+                clip(text)
+            ),
+        ));
+    }
+    Ok(url)
+}
+
+/// Seed URLs, each with the captured flow it came from (`--from`).
+type Seeds = Vec<(Url, Option<u64>)>;
+
+/// The URL of a captured flow, if it has a destination.
+fn flow_url(summary: &teapot_store::query::Summary) -> Option<Url> {
+    let (scheme, host, port) = (
+        summary.scheme.as_deref()?,
+        summary.host.as_deref()?,
+        summary.port?,
+    );
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    let path = summary.path.as_deref().unwrap_or("/");
+    let query = summary
+        .query
+        .as_deref()
+        .filter(|q| !q.is_empty())
+        .map_or_else(String::new, |q| format!("?{q}"));
+    let url = Url::parse(&format!("{scheme}://{host}:{port}{path}{query}")).ok()?;
+    matches!(url.scheme(), "http" | "https").then_some(url)
+}
+
+/// The seeds of `--from`: the URLs of the flows the filter matches, at most
+/// [`MAX_FROM_SEEDS`], each once. Synchronous: the reader never lives
+/// across an `await`.
+fn from_filter(ctx: &EngineCtx, source: &str) -> Result<(Seeds, bool), CommandError> {
+    let filter = Filter::parse(source).map_err(|e| filter_error(source, &e, "crawl"))?;
+    let reader = open_reader(ctx)?;
+    let page = reader
+        .list(
+            &filter,
+            &ListOptions {
+                limit: MAX_FROM_SEEDS * 4,
+                ..ListOptions::default()
+            },
+        )
+        .map_err(query_error)?;
+    let cut = page.next.is_some() || page.scan.stopped.is_some();
+    let mut seeds: Vec<(Url, Option<u64>)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for flow in &page.flows {
+        if seeds.len() == MAX_FROM_SEEDS {
+            return Ok((seeds, true));
+        }
+        if let Some(url) = flow_url(flow)
+            && seen.insert(url.as_str().to_owned())
+        {
+            seeds.push((url, Some(flow.id.0)));
+        }
+    }
+    Ok((seeds, cut))
+}
+
+/// The frontier's options: `[crawl]`, then the flags.
+fn options(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Options, CommandError> {
+    let config = Config::load(&ctx.project.config_path())
+        .and_then(|c| c.section::<CrawlConfig>())
+        .map_err(|e| {
+            CommandError::usage("config-invalid", e.to_string()).with_fix("teapot config list")
+        })?;
+    let mut options = config.options().map_err(|e| {
+        CommandError::usage("config-invalid", e.to_string()).with_fix("teapot config list")
+    })?;
+    if let Some(depth) = args.depth {
+        options.max_depth = depth;
+    }
+    if let Some(pages) = args.max_pages {
+        options.max_pages = pages;
+    }
+    match args.forms {
+        Some(FormsChoice::Get) => options.forms = FormsMode::Get,
+        Some(FormsChoice::All) => options.forms = FormsMode::All,
+        None => {}
+    }
+    match args.robots {
+        Some(RobotsChoice::List) => options.robots = RobotsMode::List,
+        Some(RobotsChoice::Follow) => options.robots = RobotsMode::Follow,
+        None => {}
+    }
+    options.check().map_err(|e| {
+        let flag = match e.key {
+            "max-depth" => "--depth",
+            "max-pages" => "--max-pages",
+            other => other,
+        };
+        usage(
+            "bad-option",
+            format!("{flag} must be {} to {}, not {}", e.min, e.max, e.value),
+        )
+    })?;
+    Ok(options)
+}
+
+/// Everything `start` decided before a job exists.
+struct Prepared {
+    stored: Stored,
+    plan: CrawlPlan,
+    spec: JobSpec,
+    advice: Vec<Advice>,
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "every check of the command line in the order the help gives them"
+)]
+fn prepare(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Prepared, CommandError> {
+    match args.mode {
+        Some(CrawlMode::Browser) => {
+            return Err(CommandError::usage(
+                "mode-unavailable",
+                "--mode browser is not available in this build; --mode http crawls with plain \
+                 requests",
+            )
+            .with_fix("teapot crawl start URL --mode http"));
+        }
+        Some(CrawlMode::Http) | None => {}
+    }
+    if args.headed {
+        return Err(usage(
+            "headed-without-browser",
+            "--headed shows a browser window, and an HTTP crawl has none",
+        ));
+    }
+    let mut advice = Vec::new();
+    let seeds: Vec<(Url, Option<u64>)> = match (args.url.as_deref(), args.from.as_deref()) {
+        (Some(_), Some(_)) => {
+            return Err(usage("seed-and-from", "give a URL or --from, not both"));
+        }
+        (None, None) => {
+            return Err(usage(
+                "no-seed",
+                "give the URL to start from, or --from with a filter of captured flows",
+            ));
+        }
+        (Some(url), None) => vec![(seed_url(url)?, None)],
+        (None, Some(source)) => {
+            let (seeds, cut) = from_filter(ctx, source)?;
+            if seeds.is_empty() {
+                return Err(CommandError::usage(
+                    "no-seed",
+                    format!("no captured flow with a URL matches `{}`", clip(source)),
+                )
+                .with_fix("teapot flows list"));
+            }
+            if cut {
+                advice.push(Advice::new(
+                    AdviceLevel::Warn,
+                    "seeds-cut",
+                    format!(
+                        "more flows match than are read; the crawl starts from the first {} URLs",
+                        seeds.len()
+                    ),
+                ));
+            }
+            seeds
+        }
+    };
+    let (inside, outside): (Vec<_>, Vec<_>) = seeds
+        .into_iter()
+        .partition(|(url, _)| host_in_scope(&ctx.scope, url));
+    if inside.is_empty() {
+        let host = outside
+            .first()
+            .and_then(|(u, _)| u.host_str().map(str::to_owned))
+            .unwrap_or_default();
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        return Err(CommandError::refused(
+            "out-of-scope",
+            format!(
+                "{} is not in scope, so the crawl would send nothing; nothing was sent",
+                clip(host)
+            ),
+        )
+        .with_fix(format!("teapot scope add {}", shell_word(host))));
+    }
+    if !outside.is_empty() {
+        advice.push(Advice::new(
+            AdviceLevel::Warn,
+            "seeds-out-of-scope",
+            format!(
+                "{} seed(s) are not in scope and are left out",
+                outside.len()
+            ),
+        ));
+    }
+    let chosen =
+        super::session_flag::choose(ctx.sessions.sessions(), args.session.as_deref(), false)?;
+    let options = options(ctx, args)?;
+    let budget = ctx
+        .jobs
+        .budget(args.max_requests, args.max_time.map(Duration::from_secs));
+    let settings = CrawlSettings {
+        mode: CrawlMode::Http.as_str().to_owned(),
+        max_requests: budget.max_requests,
+        max_time_secs: budget.max_time.as_secs(),
+        depth: options.max_depth,
+        max_pages: options.max_pages,
+        rate: args.rate,
+        forms: match options.forms {
+            FormsMode::All => "all",
+            FormsMode::Get => "get",
+        }
+        .to_owned(),
+        robots: match options.robots {
+            RobotsMode::Follow => "follow",
+            RobotsMode::List => "list",
+        }
+        .to_owned(),
+    };
+    let stored = Stored {
+        seeds: inside.iter().map(|(u, _)| u.as_str().to_owned()).collect(),
+        session: chosen.used.clone(),
+        settings,
+    };
+    let mut spec = JobSpec::new(
+        JOB_KIND,
+        serde_json::to_value(&stored).unwrap_or_else(|_| json!({})),
+    )
+    .max_requests(budget.max_requests)
+    .max_time(budget.max_time);
+    if let Some(rate) = args.rate {
+        spec = spec.rate(rate);
+    }
+    if let Some(s) = &chosen.reference {
+        spec = spec.session(s.as_str());
+    }
+    Ok(Prepared {
+        stored,
+        plan: CrawlPlan {
+            seeds: inside,
+            options,
+            session: chosen.reference,
+        },
+        spec,
+        advice,
+    })
+}
+
+// ---- start ------------------------------------------------------------------------
+
+fn dry_run(ctx: &EngineCtx, prepared: Prepared) -> Reply<CrawlReport> {
+    let mut report = base(&prepared.stored);
+    let all = prepared.stored.settings.forms == "all";
+    let plan = ctx.jobs.plan(
+        prepared.stored.settings.max_pages,
+        Some(prepared.stored.settings.max_requests),
+    );
+    report.units = plan.would_send;
+    report.units_left = plan.ceiling_left;
+    // Forms are found as pages are read: with `--forms all`, every request
+    // may be a POST form, so the most is the whole budget.
+    report.state_changing = if all { plan.would_send } else { 0 };
+    let mut reply = Reply::new(report.clone());
+    for note in prepared.advice {
+        reply = reply.advise(note);
+    }
+    let forms = if all {
+        format!(
+            "; with --forms all every POST form found is sent: up to {} state-changing \
+             request(s)",
+            report.state_changing
+        )
+    } else {
+        "; POST forms are not sent (--forms get)".to_owned()
+    };
+    reply = reply.advise(Advice::new(
+        AdviceLevel::Info,
+        "dry-run",
+        format!(
+            "nothing was sent; the crawl sends at most {} request(s) and spends a unit for each{forms}",
+            report.units
+        ),
+    ));
+    if plan.within_ceiling == Some(false) {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            "ceiling-short",
+            "the pass's requests ceiling has fewer units left than the crawl may spend; it ends \
+             when the ceiling does",
+        ));
+    }
+    reply
+}
+
+fn start_error(e: &crate::jobs::StartError) -> CommandError {
+    let mut error = CommandError::new(e.class(), e.reason(), e.to_string());
+    if let Some(fix) = e.fix() {
+        error = error.with_fix(fix);
+    }
+    error
+}
+
+/// Starts the job from a task of the engine's runtime and answers its id
+/// (module docs).
+async fn spawn(ctx: &EngineCtx, prepared: Prepared, cx: &Cx) -> Result<u64, CommandError> {
+    let (tx, mut rx) = oneshot::channel::<Result<u64, CommandError>>();
+    let jobs = ctx.jobs.clone();
+    let sender = ctx.sessions.clone();
+    let scope = ctx.scope.clone();
+    let allocator = ctx.allocator.clone();
+    let clock = ctx.clock.clone();
+    let Prepared {
+        stored, plan, spec, ..
+    } = prepared;
+    ctx.tasks
+        .0
+        .try_spawn_with_cx(move |cx| async move {
+            let job = match jobs.start(&cx, spec).await {
+                Ok(job) => job,
+                Err(e) => {
+                    let _ = tx.send_blocking(Err(start_error(&e)));
+                    return;
+                }
+            };
+            let id = job.id().0;
+            let mut first = base(&stored);
+            first.job = Some(id);
+            "running".clone_into(&mut first.state);
+            first.started = Some(stamp(clock.now_utc()));
+            first.units_left = allocator.left();
+            let live = Live::register(id, first);
+            let _ = tx.send_blocking(Ok(id));
+            let env = CrawlEnv {
+                sender: &sender,
+                scope: &scope,
+            };
+            let (mut report, failure) =
+                Box::pin(run_in_job(&cx, &env, &job.job_ref(), plan, &live)).await;
+            // The flows can be read (`sitemap show`) once the job has ended.
+            sender.committed().await;
+            report.units_left = allocator.left();
+            report.ended = Some(stamp(clock.now_utc()));
+            let ending = job.ending();
+            report.state = ending.map_or_else(
+                || {
+                    if failure.is_some() {
+                        "failed"
+                    } else {
+                        "completed"
+                    }
+                    .to_owned()
+                },
+                |s| s.as_str().to_owned(),
+            );
+            report.reason = failure.as_ref().map(|f| f.reason.clone());
+            let stored = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+            // The end row is written by `fail`/`finish`; the live report
+            // goes after it, so `crawl status` always finds one of them.
+            let _ = match &failure {
+                Some(f) => job.fail(&f.reason, &f.message, stored),
+                None => job.finish(stored),
+            };
+            Live::unregister(id);
+        })
+        .map_err(|e| {
+            CommandError::system(
+                reason::INTERNAL,
+                format!("the crawl could not be started on the engine's runtime: {e}"),
+            )
+        })?;
+    rx.recv(cx).await.unwrap_or_else(|_| {
+        Err(CommandError::system(
+            reason::INTERNAL,
+            "the crawl's task ended before its job started",
+        ))
+    })
+}
+
+/// True once the crawl `id` has no live report and its end row is
+/// written.
+fn ended(dir: &ProjectDir, id: u64) -> bool {
+    Live::of(id).is_none()
+        && open::open_read(dir)
+            .ok()
+            .and_then(|conn| store::get(&conn, id).ok().flatten())
+            .is_some_and(|row| row.state != JobState::Running.as_str())
+}
+
+/// Waits (counted in polls) at most `secs` for the crawl `id` to end.
+async fn wait_end(cx: &Cx, dir: &ProjectDir, id: u64, secs: u64) -> bool {
+    let polls = Duration::from_secs(secs).as_millis() / POLL.as_millis();
+    for _ in 0..polls {
+        if ended(dir, id) {
+            return true;
+        }
+        sleep(cx.now(), POLL).await;
+    }
+    ended(dir, id)
+}
+
+async fn start(ctx: &EngineCtx, args: CrawlStartArgs) -> Result<Reply<CrawlReport>, CommandError> {
+    let prepared = prepare(ctx, &args)?;
+    if args.dry_run {
+        return Ok(dry_run(ctx, prepared));
+    }
+    let cx = Cx::current().ok_or_else(|| {
+        CommandError::system(reason::INTERNAL, "crawl start has no runtime context")
+    })?;
+    let advice = prepared.advice.clone();
+    let max_time = prepared.stored.settings.max_time_secs;
+    let id = spawn(ctx, prepared, &cx).await?;
+    let mut notes = advice;
+    if args.wait {
+        let dir: ProjectDir = existing(ctx)?;
+        if !wait_end(&cx, &dir, id, max_time.saturating_add(WAIT_GRACE_SECS)).await {
+            notes.push(Advice::new(
+                AdviceLevel::Warn,
+                "still-running",
+                format!(
+                    "crawl {id} has not ended after its time budget; it is still shown as running"
+                ),
+            ));
+        }
+    }
+    let report = report_of(ctx, id)?;
+    if args.wait && report.reason.as_deref() == Some("session-logged-out") {
+        let evidence = report.logged_out.as_ref().map_or_else(String::new, |l| {
+            let flow = l.flow.map_or_else(String::new, |f| format!(", flow {f}"));
+            format!(" at {}{flow} (rule {})", clip(&l.url), clip(&l.rule))
+        });
+        return Err(CommandError::system(
+            "session-logged-out",
+            format!(
+                "crawl {id} stopped: the session answered logged out{evidence}; {} page(s) were read",
+                report.pages
+            ),
+        )
+        .with_fix(format!("teapot crawl status {id}")));
+    }
+    let mut reply = Reply::new(report.clone());
+    if !args.wait {
+        notes.push(Advice::new(
+            AdviceLevel::Info,
+            "crawl-started",
+            format!(
+                "crawl {id} runs in the engine; `teapot crawl status {id}` shows its progress and \
+                 `teapot crawl stop {id}` stops it"
+            ),
+        ));
+    }
+    for note in notes {
+        reply = reply.advise(note);
+    }
+    Ok(if args.wait {
+        reply.next(report.sitemap)
+    } else {
+        reply.next(format!("teapot crawl status {id}"))
+    })
+}
+
+// ---- status -----------------------------------------------------------------------
+
+/// The crawl as its row and (if it runs here) its live report say.
+fn shown(row: &JobRow, engine: bool) -> CrawlReport {
+    let stored: Option<Stored> = serde_json::from_value(row.settings.clone()).ok();
+    let mut report = if row.state == JobState::Running.as_str()
+        && engine
+        && let Some(live) = Live::of(row.id)
+    {
+        live
+    } else if let Some(result) = row
+        .result
+        .clone()
+        .and_then(|r| serde_json::from_value::<CrawlReport>(r).ok())
+    {
+        result
+    } else {
+        let stored = stored.unwrap_or_else(|| Stored {
+            seeds: Vec::new(),
+            session: SessionUsed {
+                name: row.session.clone(),
+                source: teapot_api::commands::sessions::SessionSource::None,
+            },
+            settings: CrawlSettings {
+                mode: CrawlMode::Http.as_str().to_owned(),
+                max_requests: row.max_requests.unwrap_or(0),
+                max_time_secs: row.max_time_ns.map_or(0, |ns| ns / 1_000_000_000),
+                depth: 0,
+                max_pages: 0,
+                rate: None,
+                forms: "get".to_owned(),
+                robots: "list".to_owned(),
+            },
+        });
+        let mut r = base(&stored);
+        r.pages = row.counters.sent;
+        r
+    };
+    report.job = Some(row.id);
+    report.started = Some(stamp(at(row.started_at_ns)));
+    report.refused_total = report.refused_total.max(row.counters.refused);
+    report.units = report.units.max(row.counters.units);
+    if row.state == JobState::Running.as_str() {
+        if !engine {
+            "interrupted".clone_into(&mut report.state);
+            report.reason = Some(ENGINE_CRASHED.to_owned());
+        } else if Live::of(row.id).is_none() {
+            "ending".clone_into(&mut report.state);
+        }
+        report.ended = None;
+    } else {
+        report.state.clone_from(&row.state);
+        report.reason.clone_from(&row.end_reason);
+        report.ended = row.ended_at_ns.map(|ns| stamp(at(ns)));
+    }
+    report
+}
+
+fn store_error(error: &store::JobsError) -> CommandError {
+    CommandError::system("store-unreadable", error.to_string()).with_fix("teapot projects verify")
+}
+
+/// The crawl `id`, or the latest one; `running` only the running ones.
+fn row_of(ctx: &impl JobsCtx, id: Option<u64>, running: bool) -> Result<JobRow, CommandError> {
+    let dir: ProjectDir = existing(ctx)?;
+    let conn = open::open_read(&dir).map_err(|e| {
+        CommandError::system("store-unreadable", e.to_string()).with_fix("teapot projects verify")
+    })?;
+    if let Some(id) = id {
+        return match store::get(&conn, id).map_err(|e| store_error(&e))? {
+            Some(row) if row.kind == JOB_KIND => Ok(row),
+            Some(row) => Err(CommandError::usage(
+                "not-a-crawl",
+                format!("job {id} is a {} job, not a crawl", clip(&row.kind)),
+            )
+            .with_fix("teapot jobs list --kind crawl")),
+            None => Err(CommandError::usage("no-such-job", format!("no job {id}"))
+                .with_fix("teapot jobs list --kind crawl")),
+        };
+    }
+    let rows = store::list(
+        &conn,
+        &JobFilter {
+            state: running.then_some(JobState::Running),
+            kind: Some(JOB_KIND.to_owned()),
+            before: None,
+            limit: 1,
+        },
+    )
+    .map_err(|e| store_error(&e))?;
+    rows.into_iter().next().ok_or_else(|| {
+        let what = if running {
+            "no crawl is running"
+        } else {
+            "no crawl has run in this project yet"
+        };
+        CommandError::usage("no-crawl", what)
+            .with_fix("teapot crawl start https://app.example.test/ --mode http")
+    })
+}
+
+fn report_of(ctx: &impl JobsCtx, id: u64) -> Result<CrawlReport, CommandError> {
+    let row = row_of(ctx, Some(id), false)?;
+    Ok(shown(&row, ctx.live().is_some()))
+}
+
+fn status(ctx: &impl JobsCtx, args: &CrawlStatusArgs) -> Result<Reply<CrawlReport>, CommandError> {
+    let row = row_of(ctx, args.job, false)?;
+    let report = shown(&row, ctx.live().is_some());
+    let mut reply = Reply::new(report.clone());
+    if report.state == "interrupted" {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            ENGINE_CRASHED,
+            "the engine that ran this crawl is gone; the numbers are those of its last write",
+        ));
+    }
+    Ok(reply.next(report.sitemap))
+}
+
+// ---- stop -------------------------------------------------------------------------
+
+async fn stop(ctx: &EngineCtx, args: CrawlStopArgs) -> Result<Reply<CrawlReport>, CommandError> {
+    let row = row_of(ctx, args.job, args.job.is_none())?;
+    let id = row.id;
+    if row.state != JobState::Running.as_str() {
+        let report = shown(&row, true);
+        let reply = Reply::new(report.clone()).advise(Advice::new(
+            AdviceLevel::Info,
+            "already-ended",
+            format!(
+                "crawl {id} already ended: {}; nothing to stop",
+                report.state
+            ),
+        ));
+        return Ok(reply.next(report.sitemap));
+    }
+    let stopped = ctx.jobs.stop_job(JobId(id), "teapot crawl stop").is_some();
+    let dir: ProjectDir = existing(ctx)?;
+    let gone = match Cx::current() {
+        Some(cx) if stopped => wait_end(&cx, &dir, id, STOP_WAIT_SECS).await,
+        _ => ended(&dir, id),
+    };
+    let report = report_of(ctx, id)?;
+    let mut reply = Reply::new(report.clone());
+    if !gone {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            "still-ending",
+            format!(
+                "crawl {id} was cut and has not ended after {STOP_WAIT_SECS} s; it ends after its \
+                 request in flight"
+            ),
+        ));
+    }
+    Ok(reply.next(report.sitemap))
+}
+
+impl Handler<EngineCtx> for CrawlStart {
+    fn run(
+        ctx: &EngineCtx,
+        args: CrawlStartArgs,
+    ) -> impl Future<Output = Result<Reply<CrawlReport>, CommandError>> + Send {
+        start(ctx, args)
+    }
+}
+
+impl Handler<EngineCtx> for CrawlStop {
+    fn run(
+        ctx: &EngineCtx,
+        args: CrawlStopArgs,
+    ) -> impl Future<Output = Result<Reply<CrawlReport>, CommandError>> + Send {
+        stop(ctx, args)
+    }
+}
+
+impl Handler<EngineCtx> for CrawlStatus {
+    fn run(
+        ctx: &EngineCtx,
+        args: CrawlStatusArgs,
+    ) -> impl Future<Output = Result<Reply<CrawlReport>, CommandError>> + Send {
+        std::future::ready(status(ctx, &args))
+    }
+}
+
+impl Handler<Offline> for CrawlStatus {
+    fn run(
+        ctx: &Offline,
+        args: CrawlStatusArgs,
+    ) -> impl Future<Output = Result<Reply<CrawlReport>, CommandError>> + Send {
+        std::future::ready(status(ctx, &args))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sitemap_command_names_the_first_seed_host() {
+        assert_eq!(
+            sitemap_command(&["http://127.0.0.1:8080/app/".to_owned()]),
+            "teapot sitemap show 127.0.0.1"
+        );
+        assert_eq!(
+            sitemap_command(&["http://[::1]:80/".to_owned()]),
+            "teapot sitemap show ::1"
+        );
+        assert_eq!(sitemap_command(&[]), "teapot sitemap show");
+    }
+
+    #[test]
+    fn a_seed_must_be_http_or_https() {
+        assert!(seed_url("https://app.example.test/").is_ok());
+        assert_eq!(
+            seed_url("ftp://app.example.test/")
+                .map(|_| ())
+                .map_err(|e| e.reason().to_owned()),
+            Err("bad-seed".to_owned())
+        );
+        assert!(seed_url("not a url").is_err());
+    }
+}

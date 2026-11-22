@@ -220,6 +220,9 @@ pub const ALL: &[Describe] = &[
     // bn-1ocx: macros verify.
     CommandInfo::of::<macros_verify::MacrosVerify>,
     // bn-32p3: crawl start|status|stop.
+    CommandInfo::of::<crawl::CrawlStart>,
+    CommandInfo::of::<crawl::CrawlStatus>,
+    CommandInfo::of::<crawl::CrawlStop>,
 ];
 
 /// The descriptions of every public command.

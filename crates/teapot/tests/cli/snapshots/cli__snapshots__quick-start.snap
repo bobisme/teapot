@@ -32,6 +32,9 @@ Commands:
   teapot config reload           Check config.toml after an edit
   teapot config set              Set one setting in config.toml
   teapot config unset            Remove one setting from config.toml
+  teapot crawl start             Crawl a site in scope as a session, within a budget
+  teapot crawl status            Show a crawl's progress or result
+  teapot crawl stop              Stop a running crawl and show how it ended
   teapot decode                  Decode text, detecting the encoding unless told
   teapot doctor                  Check the installation and say what is wrong
   teapot encode                  Encode text as base64, URL, hex or HTML

@@ -852,6 +852,30 @@ expression: pretty(&listing)
       "name": "macros.verify",
       "streaming": false,
       "summary": "Run a macro twice and confirm it still works the second time"
+    },
+    {
+      "command": "crawl start",
+      "destructive": 2,
+      "effect": "mutating",
+      "name": "crawl.start",
+      "streaming": false,
+      "summary": "Crawl a site in scope as a session, within a budget"
+    },
+    {
+      "command": "crawl status",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "crawl.status",
+      "streaming": false,
+      "summary": "Show a crawl's progress or result"
+    },
+    {
+      "command": "crawl stop",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "crawl.stop",
+      "streaming": false,
+      "summary": "Stop a running crawl and show how it ended"
     }
   ]
 }
