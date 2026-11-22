@@ -153,10 +153,10 @@ pub struct MacroRun {
     /// The steps marked state-changing that this run sends (from 1).
     pub state_changing: Vec<u32>,
     /// Units the run spent (with `--dry-run`: would spend), one per step
-    /// sent.
+    /// sent, with or without a pass `requests` ceiling.
     pub units: u64,
-    /// Units of the pass's `requests` ceiling left; null when requests are
-    /// not metered.
+    /// Units of the pass's `requests` ceiling left; null when the pass has
+    /// no `requests` ceiling (units are not metered).
     pub units_left: Option<u64>,
     /// The steps, in order.
     pub steps: Vec<StepRun>,

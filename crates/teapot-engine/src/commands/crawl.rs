@@ -308,14 +308,17 @@ fn check_max_actions(args: &CrawlStartArgs) -> Result<u64, CommandError> {
 /// commands that force either mode.
 fn auto_prep(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<AutoPrep, CommandError> {
     check_max_actions(args)?;
-    let target = match (args.url.as_deref(), args.from.as_deref()) {
-        (Some(url), _) => shell_word(url),
-        (None, Some(from)) => format!("--from {}", shell_word(from)),
-        (None, None) => String::new(),
-    };
+    // bn-2u5h: the call's own words and arguments (its session and budgets
+    // with it; secret arguments left out) with --mode set, so the line run
+    // as printed is the same crawl in the mode it names.
+    let call = teapot_api::registry::call_line::<CrawlStart>(&CrawlStartArgs {
+        mode: None,
+        ..args.clone()
+    })
+    .unwrap_or_else(|| "teapot crawl start".to_owned());
     let overrides = ["http", "browser"]
         .iter()
-        .map(|mode| format!("teapot crawl start {target} --mode {mode}"))
+        .map(|mode| format!("{call} --mode {mode}"))
         .collect();
     let (prep, unavailable) = match browser_prep(ctx, args) {
         Ok(prep) => (Some(prep), None),

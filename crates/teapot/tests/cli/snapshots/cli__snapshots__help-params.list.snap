@@ -8,7 +8,7 @@ Usage: teapot params list [OPTIONS]
 
 Options:
       --host <HOST>          Only endpoints of this host (no case).
-      --limit <LIMIT>        Most rows, 1 to 500. [default: 50]
+  -n, --limit <LIMIT>        Most rows, 1 to 500. [default: 50]
       --location <LOCATION>  Only this location: `query`, `form`, `json`, `multipart`, `cookie`,
                              `header` or `path`. [possible values: query, form, json, multipart, cookie, header, path]
       --name <NAME>          Only names that contain this text (no case, no wildcards).

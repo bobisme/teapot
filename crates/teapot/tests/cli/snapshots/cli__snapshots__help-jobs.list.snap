@@ -11,7 +11,7 @@ Options:
                          advice of the call before (same filters).
       --kind <KIND>      Only jobs of this kind (`crawl`, `authz-compare`, `macro-run`,
                          `macro-verify`).
-      --limit <LIMIT>    Most rows, 1 to 1000. [default: 50]
+  -n, --limit <LIMIT>    Most rows, 1 to 1000. [default: 50]
       --state <STATE>    Only jobs in this state. [possible values: running, completed, stopped, budget, refused-limit, pass-stop, failed, interrupted]
   -h, --help             Print help
 

@@ -33,7 +33,7 @@ expression: pretty(schema)
           },
           "session": {
             "default": null,
-            "description": "The session whose secrets hold the credentials.",
+            "description": "The session whose secrets hold the credentials. A stored session's\nname (`anon` and `none` are not taken).",
             "type": [
               "string",
               "null"

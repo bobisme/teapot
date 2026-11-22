@@ -242,10 +242,10 @@ pub struct AuthzCompared {
     /// (`--methods all`; 0 otherwise).
     pub state_changing_per_session: u64,
     /// The requests the comparison needs: 2 per flow plus one per
-    /// candidate session.
+    /// candidate session, with or without a pass `requests` ceiling.
     pub units: u64,
-    /// Units of the pass's `requests` ceiling left; null when requests are
-    /// not metered.
+    /// Units of the pass's `requests` ceiling left; null when the pass has
+    /// no `requests` ceiling (units are not metered).
     pub units_left: Option<u64>,
     /// The job's request budget.
     pub max_requests: u64,

@@ -685,7 +685,7 @@ expression: pretty(schema)
             "type": "integer"
           },
           "units": {
-            "description": "Pass units spent (with `--dry-run`: the most the crawl may spend).",
+            "description": "Pass units spent (with `--dry-run`: the most the crawl may spend).\nUnits are counted only against a pass `requests` ceiling: with none,\na crawl's `units` is 0 (a dry run's is still the most it may spend)\nand `units_left` null (`pages`, `failed` and `blocked` count what was\nsent).",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"

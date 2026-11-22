@@ -30,7 +30,7 @@ expression: pretty(schema)
           },
           "session": {
             "default": null,
-            "description": "The session whose secrets hold the credentials; overrides the one\ngiven to `record`.",
+            "description": "The session whose secrets hold the credentials; overrides the one\ngiven to `record`. A stored session's name (`anon` and `none` are\nnot taken).",
             "type": [
               "string",
               "null"

@@ -552,14 +552,15 @@ fn help_examples_of_the_engine_commands_run() {
             "teapot intercept queue resume 1 --header 'Host: other.example.com' --dry-run",
             4,
         ),
-        // bn-wyh7: this lab has no macro `checkout` (replay_macro.rs runs
-        // them against the testbed checkout).
+        // bn-wyh7: this lab has no macro `checkout` (bn-2u5h: the M4
+        // examples test of m4_surface.rs runs them against the testbed
+        // checkout).
         (
-            "teapot flows replay --macro checkout --step 3 --set json:qty=-1 --yes",
+            "teapot flows replay --macro checkout --step 3 --session alice --set json:qty=-1 --yes",
             1,
         ),
         (
-            "teapot flows replay --macro checkout --step 3 --set json:qty=-1 --dry-run",
+            "teapot flows replay --macro checkout --step 3 --session alice --set json:qty=-1 --dry-run",
             1,
         ),
     ];

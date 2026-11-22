@@ -446,11 +446,11 @@ impl Command for FlowsReplay {
             ),
             Example::new(
                 "Step 3 of a macro with a tampered value, steps 1 and 2 run fresh",
-                "teapot flows replay --macro checkout --step 3 --set json:qty=-1 --yes",
+                "teapot flows replay --macro checkout --step 3 --session alice --set json:qty=-1 --yes",
             ),
             Example::new(
                 "What that would run and cost",
-                "teapot flows replay --macro checkout --step 3 --set json:qty=-1 --dry-run",
+                "teapot flows replay --macro checkout --step 3 --session alice --set json:qty=-1 --dry-run",
             ),
         ])
         .workflow(&[

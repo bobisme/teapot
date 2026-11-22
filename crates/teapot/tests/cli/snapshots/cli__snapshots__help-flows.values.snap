@@ -10,7 +10,7 @@ Arguments:
   <FIELD>  `tag`, `session` or `host`. [possible values: tag, session, host]
 
 Options:
-      --limit <LIMIT>    Most values, 1 to 1000. [default: 200]
+  -n, --limit <LIMIT>    Most values, 1 to 1000. [default: 200]
       --prefix <PREFIX>  Only values that start with this (case-insensitive).
   -h, --help             Print help
 

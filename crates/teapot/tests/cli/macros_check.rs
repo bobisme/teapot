@@ -587,13 +587,15 @@ fn without_flows_the_check_fails_and_no_responses_checks_only_the_file() {
     assert_eq!(found.len(), 1, "{value:#}");
     assert_eq!(found[0]["kind"], "incomplete");
     assert_eq!(found[0]["why"], "responses-not-checked");
+    // bn-2u5h: what to do is in the line; `fix` is only ever a command.
     assert!(
-        found[0]["fix"]
+        found[0]["detail"]
             .as_str()
-            .expect("fix")
+            .expect("detail")
             .contains("--flows <ids>"),
         "{value:#}"
     );
+    assert!(found[0]["fix"].is_null(), "{value:#}");
     // --no-responses: the file alone, exit 0 when clean.
     let (exit, value, _) = world.json(&["macros", "check", "order", "--no-responses"]);
     assert_eq!(exit, 0, "{value:#}");

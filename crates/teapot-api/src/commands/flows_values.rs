@@ -99,7 +99,10 @@ impl Command for FlowsValues {
                  from this command. Names are escaped in text output unless the global \
                  --raw is given. Read-only; works with no engine running.",
     )
-    .args(&[ArgHint::positional("field").value_name("FIELD")])
+    .args(&[
+        ArgHint::positional("field").value_name("FIELD"),
+        ArgHint::flag("limit").short('n'),
+    ])
     .columns(VALUES_COLUMNS)
     .examples(&[
         Example::new("Every tag in use", "teapot flows values tag"),

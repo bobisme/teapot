@@ -61,7 +61,8 @@ pub struct MacrosRecordArgs {
     /// The macro to write at `macros stop`: its file name without `.toml`.
     pub name: String,
     /// The session whose secrets hold the recording's credentials (used by
-    /// `macros stop` unless it names another).
+    /// `macros stop` unless it names another). A stored session's name
+    /// (`anon` and `none` are not taken).
     #[serde(default)]
     pub session: Option<String>,
     /// Write values that look like no credential as they are (see the help).
@@ -118,7 +119,7 @@ impl Command for MacrosRecord {
     .mutating()
     .args(&[
         ArgHint::positional("name").value_name("NAME"),
-        ArgHint::flag("session").value_name("SESSION"),
+        ArgHint::flag("session").value_name("NAME"),
     ])
     .examples(&[
         Example::new("Start recording a checkout", "teapot macros record checkout"),
@@ -143,7 +144,8 @@ impl Command for MacrosRecord {
 )]
 pub struct MacrosStopArgs {
     /// The session whose secrets hold the credentials; overrides the one
-    /// given to `record`.
+    /// given to `record`. A stored session's name (`anon` and `none` are
+    /// not taken).
     #[serde(default)]
     pub session: Option<String>,
     /// Write values that look like no credential as they are.
@@ -336,7 +338,7 @@ impl Command for MacrosStop {
     ])
     .ascii_text()
     .bool_words(&[("state_changing", "changes-state", "-")])
-    .args(&[ArgHint::flag("session").value_name("SESSION")])
+    .args(&[ArgHint::flag("session").value_name("NAME")])
     .examples(&[
         Example::new("Write the macro", "teapot macros stop"),
         Example::new(
@@ -369,7 +371,8 @@ pub struct MacrosCreateArgs {
     pub name: String,
     /// The flows, as comma-separated IDs (`401,405,412`).
     pub from: String,
-    /// The session whose secrets hold the credentials.
+    /// The session whose secrets hold the credentials. A stored session's
+    /// name (`anon` and `none` are not taken).
     #[serde(default)]
     pub session: Option<String>,
     /// Write values that look like no credential as they are.
@@ -424,7 +427,7 @@ impl Command for MacrosCreate {
     .args(&[
         ArgHint::positional("name").value_name("NAME"),
         ArgHint::flag("from").value_name("IDS"),
-        ArgHint::flag("session").value_name("SESSION"),
+        ArgHint::flag("session").value_name("NAME"),
     ])
     .examples(&[
         Example::new(

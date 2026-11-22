@@ -51,7 +51,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use teapot_core::shape::Location;
 
-use crate::registry::{Command, CommandSpec, Destructive, Example};
+use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example};
 
 /// Rows returned when `--limit` is not given.
 pub const DEFAULT_LIMIT: u32 = 50;
@@ -180,6 +180,7 @@ impl Command for ParamsList {
          capture: when it lags, the reply says by how many flows. Read-only; \
          works with or without a running engine.",
     )
+    .args(&[ArgHint::flag("limit").short('n')])
     .columns(COLUMNS)
     .destructive(Destructive::Confirm)
     .examples(&[

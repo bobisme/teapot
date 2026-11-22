@@ -7,7 +7,7 @@ Offer what to put in scope, from recorded traffic and the pass
 Usage: teapot scope suggest [OPTIONS]
 
 Options:
-      --limit <N>  Most offers to list (default 10, at most 50).
+  -n, --limit <N>  Most offers to list (default 10, at most 50).
   -h, --help       Print help
 
 Global options:

@@ -83,6 +83,13 @@ fn finding(step: Option<usize>, kind: &str, detail: String) -> CheckFinding {
     }
 }
 
+/// bn-2u5h: what to do, when it is not a command, goes in the finding's
+/// line; `fix` holds only a command that runs as printed.
+fn to_do(f: &mut CheckFinding, what: &str) {
+    f.detail.push_str("; ");
+    f.detail.push_str(what);
+}
+
 // ---- flows ----------------------------------------------------------------------
 
 /// The ids of `--flows`: numbers, separated by commas or repeated.
@@ -412,12 +419,13 @@ fn unexplained_finding(u: &Unexplained) -> CheckFinding {
         why: Some(why_word(u.why).to_owned()),
         size: Some(size.clone()),
         detail: format!(
-            "step {} sends {} `{name}` ({size}), which {}",
+            "step {} sends {} `{name}` ({size}), which {}; {}",
             u.step + 1,
             u.location.as_str(),
-            why_text(u.why)
+            why_text(u.why),
+            why_fix(u.why)
         ),
-        fix: Some(why_fix(u.why).to_owned()),
+        fix: None,
     }
 }
 
@@ -561,7 +569,10 @@ fn check_references(
             );
             f.location = Some(esc(&site.field));
             f.name = Some(esc(&session_name));
-            f.fix = Some("create the session, or take the reference out of the macro".to_owned());
+            to_do(
+                &mut f,
+                "create the session, or take the reference out of the macro",
+            );
             out.push(f);
             continue;
         };
@@ -579,9 +590,9 @@ fn check_references(
                 );
                 f.location = Some(esc(&site.field));
                 f.name = Some(esc(secret));
-                f.fix = Some(
-                    "add the secret to the session, or take the reference out of the macro"
-                        .to_owned(),
+                to_do(
+                    &mut f,
+                    "add the secret to the session, or take the reference out of the macro",
                 );
                 out.push(f);
             }
@@ -603,7 +614,10 @@ fn check_references(
             );
             f.location = Some(esc(&site.field));
             f.name = Some(esc(header));
-            f.fix = Some("set the header on the session, or take the reference out".to_owned());
+            to_do(
+                &mut f,
+                "set the header on the session, or take the reference out",
+            );
             out.push(f);
         }
         if let Some((scheme, host, port)) = origin_of(step)
@@ -669,7 +683,10 @@ fn check_recording(
                         i + 1
                     ),
                 );
-                f.fix = Some("record the macro again from flows that are still there".to_owned());
+                to_do(
+                    &mut f,
+                    "record the macro again from flows that are still there",
+                );
                 findings.push(f);
             }
             Read::Ok(loaded) if loaded.cut => {
@@ -727,7 +744,7 @@ fn check_recording(
             );
             f.location = Some(rule.from.name().to_owned());
             f.name = Some(esc(&rule.name));
-            f.fix = Some("record the step again, or write the rule by hand".to_owned());
+            to_do(&mut f, "record the step again, or write the rule by hand");
             findings.push(f);
         }
     }
@@ -830,8 +847,9 @@ fn check(
             "no recorded responses were available, so no extraction was tried and no value was compared".to_owned(),
         );
         f.why = Some("responses-not-checked".to_owned());
-        f.fix = Some(
-            "name the recorded flows, one per step: --flows <ids>; or --no-responses to check only the file".to_owned(),
+        to_do(
+            &mut f,
+            "name the recorded flows, one per step, with --flows <ids>, or check only the file with --no-responses",
         );
         findings.push(f);
     }

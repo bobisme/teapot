@@ -558,6 +558,19 @@ fn person_command(info: &CommandInfo, args: &Value) -> String {
     command_line(info, args, true)
 }
 
+/// The command line of a call of `K` with `args`, as the CLI takes it.
+///
+/// bn-2u5h: secret arguments are left out and defaults not written; for a
+/// line a command prints that repeats the call with one thing changed
+/// (`crawl start`'s mode-guess overrides). `None` only if the declaration
+/// or the arguments do not describe (never for a registered command).
+#[must_use]
+pub fn call_line<K: Command>(args: &K::Args) -> Option<String> {
+    let info = CommandInfo::of::<K>().ok()?;
+    let value = serde_json::to_value(args).ok()?;
+    Some(command_line(&info, &value, false))
+}
+
 /// The call's own words and arguments as the CLI takes them (secret
 /// arguments left out); with `preview`, a command's look ([`person_command`]).
 fn command_line(info: &CommandInfo, args: &Value, preview: bool) -> String {

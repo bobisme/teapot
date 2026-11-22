@@ -7,12 +7,13 @@ Stop recording and write the macro
 Usage: teapot macros stop [OPTIONS]
 
 Options:
-      --discard            End the recording and write nothing.
-      --keep-literals      Write values that look like no credential as they are.
-      --replace            Replace a macro of that name (destructive level 2).
-      --session <SESSION>  The session whose secrets hold the credentials; overrides the one
-                           given to `record`.
-  -h, --help               Print help
+      --discard         End the recording and write nothing.
+      --keep-literals   Write values that look like no credential as they are.
+      --replace         Replace a macro of that name (destructive level 2).
+      --session <NAME>  The session whose secrets hold the credentials; overrides the one
+                        given to `record`. A stored session's name (`anon` and `none` are
+                        not taken).
+  -h, --help            Print help
 
 Global options:
       --project <DIR>       Project directory [default: nearest .teapot/ upward from here]

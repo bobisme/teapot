@@ -10,10 +10,11 @@ Arguments:
   <NAME>  The macro to write at `macros stop`: its file name without `.toml`.
 
 Options:
-      --keep-literals      Write values that look like no credential as they are (see the help).
-      --session <SESSION>  The session whose secrets hold the recording's credentials (used by
-                           `macros stop` unless it names another).
-  -h, --help               Print help
+      --keep-literals   Write values that look like no credential as they are (see the help).
+      --session <NAME>  The session whose secrets hold the recording's credentials (used by
+                        `macros stop` unless it names another). A stored session's name
+                        (`anon` and `none` are not taken).
+  -h, --help            Print help
 
 Global options:
       --project <DIR>       Project directory [default: nearest .teapot/ upward from here]

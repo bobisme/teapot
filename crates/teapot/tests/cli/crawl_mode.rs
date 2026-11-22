@@ -24,8 +24,8 @@
 //! - The login page and a static article pick HTTP, each seed requested once.
 //! - `--mode` given skips the guess (no `mode_guess`) and spends no unit the
 //!   guess-less crawl would not.
-//! - `--dry-run` says "mode: decided at the first fetch" and whether a
-//!   Chromium was found, and sends nothing.
+//! - `--dry-run` says "mode: decided at the first fetch" and (in its
+//!   `mode_guess` block) whether a Chromium was found, and sends nothing.
 //!
 //! The ignored tests drive Playwright's real Chromium, headless (run with
 //! `--ignored`): the SPA seed with no `--mode` ends up in browser mode and
@@ -528,9 +528,18 @@ fn the_same_seed_with_no_chromium_goes_on_in_http_and_says_so() {
     assert_eq!(g["browser_available"], false);
     let why = g["browser_unavailable"].as_str().expect("why not used");
     assert!(why.contains("no Chromium"), "{why}");
+    // bn-2u5h: the advice is one sentence (mode, reason code, the other
+    // mode's override); why browser was not used is the block's.
+    let advice = value["advice"]
+        .as_array()
+        .expect("advice")
+        .iter()
+        .find(|a| a["type"] == "mode-guess")
+        .and_then(|a| a["message"].as_str())
+        .expect("the mode-guess advice");
     assert!(
-        value.to_string().contains("indicated but not used"),
-        "{value:#}"
+        advice.starts_with("mode: http (mount-element); to force browser: teapot crawl start "),
+        "{advice}"
     );
     // The seed went once; the HTTP crawl went on within its three units.
     let paths = w.flow_paths();
@@ -679,7 +688,8 @@ fn dry_run_says_the_mode_is_decided_at_the_first_fetch_and_whether_a_chromium_wa
     assert_eq!(overrides(&value).len(), 2);
     let text = with.text(&["crawl", "start", &url, "--dry-run"], 0);
     assert!(text.contains("mode: decided at the first fetch"), "{text}");
-    assert!(text.contains("a Chromium was found"), "{text}");
+    // bn-2u5h: whether a Chromium was found is the block's, not the note's.
+    assert!(text.contains("browser_available=true"), "{text}");
     assert_eq!(peer.connections(), 0, "a dry run sends nothing");
     assert!(with.fake_pids().is_empty(), "and launches nothing");
     drop(with);
@@ -687,7 +697,7 @@ fn dry_run_says_the_mode_is_decided_at_the_first_fetch_and_whether_a_chromium_wa
     let without = World::new(&[peer.addr.port()], false, None);
     let text = without.text(&["crawl", "start", &url, "--dry-run"], 0);
     assert!(text.contains("mode: decided at the first fetch"), "{text}");
-    assert!(text.contains("no usable Chromium"), "{text}");
+    assert!(text.contains("browser_available=false"), "{text}");
     insta::assert_snapshot!(
         "crawl_mode_dry_run_text",
         without.steady(&text, &[peer.addr.port()])
