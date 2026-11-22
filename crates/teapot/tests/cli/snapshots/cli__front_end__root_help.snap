@@ -19,7 +19,7 @@ Commands:
   doctor     Check the installation and say what is wrong
   encode     Encode text as base64, URL, hex or HTML
   findings   dismiss, list, show
-  flows      delete, diff, export, import, list, note, replay, show, tag, tail, values
+  flows      delete, diff, export, import, list, minimise, note, replay, show, tag, tail, values
   guide      Walk through a task, command by command
   hosts      add, list, remove, suggest
   intercept  off, on, queue, rules, status

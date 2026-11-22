@@ -28,6 +28,8 @@
 //! | `POST /app/_reset` | Test-only: users, orders, sessions and counters back to their start; `{"reset": true}` |
 //! | `GET /app/_state` | Test-only: users (no passwords), orders and the session count |
 //! | `GET /app/_params/{a}/{b}` | Test-only: the path parameters and the cookies the request carried, as JSON |
+//! | `GET /app/_tenant` | Test-only (bn-ouj1, `flows minimise`): 401 without a live `sid`, 400 without `X-Tenant`, else `{tenant, user, request_id}` (`request_id` differs every time); bumps `tenant_requests` |
+//! | `POST /app/_tenant` | Test-only: as the GET, the body read and ignored |
 //!
 //! # Adding a block (bn-3gfk, bn-1lww, bn-3qy7)
 //!
@@ -312,7 +314,38 @@ pub const ROUTES: &[AppRoute] = &[
         "params",
         "the path parameters and cookies of the request",
     ),
+    AppRoute::new(
+        "GET",
+        "/app/_tenant",
+        "tenant",
+        "the tenant and user a request names, for the minimiser",
+    ),
+    AppRoute::new(
+        "POST",
+        "/app/_tenant",
+        "tenant-post",
+        "as the GET, a state-changing method",
+    ),
 ];
+
+/// `/app/_tenant`: what the minimiser's tests need, a session cookie and a
+/// tenant header both required, and a value that differs every time.
+fn tenant(req: &Request, call: &Call) -> (u16, Value) {
+    let n = state::bump("tenant_requests");
+    let Some(user) = auth::current_user(call) else {
+        return (401, json!({ "error": "unauthorized" }));
+    };
+    let tenant = req.header("x-tenant").map_or_else(String::new, |v| {
+        String::from_utf8_lossy(v).trim().to_owned()
+    });
+    if tenant.is_empty() {
+        return (400, json!({ "error": "tenant-required" }));
+    }
+    (
+        200,
+        json!({ "tenant": tenant, "user": user.name, "request_id": format!("req-{n}") }),
+    )
+}
 
 /// Every group's table, in dispatch order. One slot per bone.
 #[must_use]
@@ -448,6 +481,15 @@ pub async fn serve<S: Stream>(conn: &mut Conn<S>, req: &Request, call: &Call) ->
             "params": call.params.iter().map(|(n, v)| (n.to_owned(), json!(v))).collect::<serde_json::Map<_, _>>(),
             "cookies": call.cookies.iter().map(|(n, v)| json!([n, v])).collect::<Vec<_>>(),
         }),
+        "tenant" | "tenant-post" => {
+            if call.id == "tenant-post" {
+                conn.read_body(req, true).await?;
+            }
+            let (status, body) = tenant(req, call);
+            return conn
+                .respond(req, status, &[JSON], body.to_string().as_bytes())
+                .await;
+        }
         _ => return conn.respond(req, 500, &[TEXT], b"unrouted\n").await,
     };
     conn.respond(req, 200, &[JSON], body.to_string().as_bytes())

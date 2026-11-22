@@ -459,6 +459,7 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-31fz: flows race.
 
     // bn-ouj1: flows minimise.
+    Registry::register::<teapot_api::commands::flows_minimise::FlowsMinimise>,
 ];
 
 /// The registry a running engine serves on its control socket. Its audit rows

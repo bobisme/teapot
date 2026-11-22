@@ -50,6 +50,7 @@ Commands:
   teapot flows export            Export flows as HAR, curl, HTTPie or raw
   teapot flows import            Import a HAR file as flows
   teapot flows list              List captured flows
+  teapot flows minimise          Find the smallest request that still gets the same answer
   teapot flows note              Set or clear a flow's note
   teapot flows replay            Send a captured request again
   teapot flows show              Show one flow

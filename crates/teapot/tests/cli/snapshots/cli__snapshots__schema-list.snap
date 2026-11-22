@@ -940,6 +940,14 @@ expression: pretty(&listing)
       "name": "findings.dismiss",
       "streaming": false,
       "summary": "Dismiss a finding with a reason; it stays dismissed when found again"
+    },
+    {
+      "command": "flows minimise",
+      "destructive": 2,
+      "effect": "mutating",
+      "name": "flows.minimise",
+      "streaming": false,
+      "summary": "Find the smallest request that still gets the same answer"
     }
   ]
 }

@@ -1,0 +1,841 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "FlowsMinimiseArgs": {
+        "description": "Arguments of `teapot flows minimise`.",
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "description": "Print the items and the upper bound of requests beside the units\nleft; send nothing.",
+            "type": "boolean"
+          },
+          "flow": {
+            "description": "The flow whose request is minimised: an id, `@last` or `@-n`.",
+            "type": "string"
+          },
+          "keep": {
+            "default": null,
+            "description": "A filter the answer must match instead of being the same as the\noriginal's: response terms only (`status:200 res.body:\"role\"`), as a\nsession's logged-out rule. The original is sent once to check it\nmatches.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_requests": {
+            "default": null,
+            "description": "The job's request budget, samples included; default 64.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "methods": {
+            "$ref": "#/$defs/Methods",
+            "default": "get",
+            "description": "`get` (default): only a GET or HEAD request is minimised. `all`: any\nmethod; every candidate repeats the action (level 2)."
+          },
+          "session": {
+            "default": null,
+            "description": "`NAME`: send as that session (its credentials go with every\ncandidate and are never removed). `anon`: with no credentials.\n`none`: the flow as recorded, its cookies and `Authorization`\nincluded as candidates. Default: the project default, else none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "flow"
+        ],
+        "type": "object"
+      },
+      "Methods": {
+        "description": "Which methods are sent.",
+        "oneOf": [
+          {
+            "const": "get",
+            "description": "`GET` and `HEAD` only.",
+            "type": "string"
+          },
+          {
+            "const": "all",
+            "description": "Every method: state-changing requests go out again (level 2).",
+            "type": "string"
+          }
+        ]
+      }
+    },
+    "$ref": "#/$defs/FlowsMinimiseArgs"
+  },
+  "command": "flows minimise",
+  "destructive": 2,
+  "effect": "mutating",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "flows.minimise",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "FlowMinimised": {
+        "description": "What `flows minimise` did, or with `--dry-run` would do.",
+        "properties": {
+          "baseline": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Summary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the baseline saw (region names, never values); null with\n`--keep` or `--dry-run`."
+          },
+          "candidate_ceiling": {
+            "description": "The most candidates the job sends: `max_requests - samples`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dry_run": {
+            "description": "Nothing was sent.",
+            "type": "boolean"
+          },
+          "end": {
+            "description": "How the search ended: `minimal` (removing any one more item was\njudged not the same), `candidate-ceiling`, or the job's budget reason\n(`budget-time`); null with `--dry-run`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "flow": {
+            "description": "The flow minimised.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "items": {
+            "description": "Items that can be removed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "job": {
+            "description": "The job; null with `--dry-run`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "judge": {
+            "description": "`baseline` (the same as the original's answers) or `keep` (matches\n`--keep`).",
+            "type": "string"
+          },
+          "judgements": {
+            "description": "Candidates judged.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "keep": {
+            "description": "The `--keep` filter; null without one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_requests": {
+            "description": "The job's request budget.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "method": {
+            "description": "Its method.",
+            "type": "string"
+          },
+          "minimal": {
+            "description": "True when the result is 1-minimal.",
+            "type": "boolean"
+          },
+          "minimised": {
+            "description": "The flow of the smallest request (a flow the job sent: the last\ncandidate judged the same, or the first sample when nothing could\ngo); null with `--dry-run` or when capture is off.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "needed": {
+            "description": "Items the smallest request keeps: each was needed (with `minimal`\nfalse, some may not have been tried alone).",
+            "items": {
+              "$ref": "#/$defs/Item"
+            },
+            "type": "array"
+          },
+          "not_needed": {
+            "description": "Items it leaves out.",
+            "items": {
+              "$ref": "#/$defs/Item"
+            },
+            "type": "array"
+          },
+          "not_tried": {
+            "description": "Parts kept without being tried, and why.",
+            "items": {
+              "$ref": "#/$defs/NotTried"
+            },
+            "type": "array"
+          },
+          "path": {
+            "description": "Its path and query, as captured (at most 200 characters).",
+            "type": "string"
+          },
+          "samples": {
+            "description": "Answers to the original sent first (3; 1 with `--keep`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sent": {
+            "description": "Requests written.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session": {
+            "$ref": "#/$defs/SessionUsed",
+            "description": "The session it was sent as and where that choice came from."
+          },
+          "state": {
+            "description": "`planned` (`--dry-run`), or the job's end state: `completed`,\n`budget`.",
+            "type": "string"
+          },
+          "summary": {
+            "description": "One line: `needed: cookie sid, header x-tenant; not needed: 14 others`.",
+            "type": "string"
+          },
+          "units": {
+            "description": "Sends that count against a ceiling (each one unit): with `--dry-run`\nthe upper bound, samples plus the candidate ceiling (0 candidates\nwhen there is no item); after a run, the sends made.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "units_left": {
+            "description": "Units of the pass's `requests` ceiling left; null when the pass has\nno `requests` ceiling.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "within_ceiling": {
+            "description": "Whether `units` fits the ceiling left; null when not metered.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "state",
+          "dry_run",
+          "flow",
+          "method",
+          "path",
+          "session",
+          "judge",
+          "items",
+          "samples",
+          "candidate_ceiling",
+          "units",
+          "max_requests",
+          "sent",
+          "judgements",
+          "minimal",
+          "needed",
+          "not_needed",
+          "not_tried",
+          "summary"
+        ],
+        "type": "object"
+      },
+      "Item": {
+        "description": "One removable part of a request, by name: never its value.",
+        "properties": {
+          "kind": {
+            "$ref": "#/$defs/ItemKind",
+            "description": "What it is."
+          },
+          "name": {
+            "description": "Its name: the lower-case header name, the cookie or parameter name,\nthe JSON path (`$.a.b`). Text from the request: escape it for a\nterminal. At most [`MAX_NAME_SHOWN`] characters.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "name"
+        ],
+        "type": "object"
+      },
+      "ItemKind": {
+        "description": "What kind of part of a request an item is.",
+        "oneOf": [
+          {
+            "const": "header",
+            "description": "A header, every line of one name.",
+            "type": "string"
+          },
+          {
+            "const": "cookie",
+            "description": "A cookie of the `Cookie` header.",
+            "type": "string"
+          },
+          {
+            "const": "query",
+            "description": "A query parameter.",
+            "type": "string"
+          },
+          {
+            "const": "form",
+            "description": "A field of a urlencoded body.",
+            "type": "string"
+          },
+          {
+            "const": "json",
+            "description": "A JSON member whose value is a leaf.",
+            "type": "string"
+          }
+        ]
+      },
+      "ItemNote": {
+        "description": "Why a part of the request was kept without being tried.",
+        "oneOf": [
+          {
+            "const": "kept",
+            "description": "The caller keeps it ([`ItemOptions`]): a session's credential.",
+            "type": "string"
+          },
+          {
+            "const": "cut",
+            "description": "Past [`MAX_ITEMS`].",
+            "type": "string"
+          },
+          {
+            "const": "long-name",
+            "description": "A name of [`crate::shape::MAX_NAME`] bytes or more: the parameter\ninventory cuts it there, so a removal could not name it.",
+            "type": "string"
+          }
+        ]
+      },
+      "NotTried": {
+        "description": "A part of the request kept without being tried.",
+        "properties": {
+          "kind": {
+            "$ref": "#/$defs/ItemKind",
+            "description": "What it is."
+          },
+          "name": {
+            "description": "Its name: the lower-case header name, the cookie or parameter name,\nthe JSON path (`$.a.b`). Text from the request: escape it for a\nterminal. At most [`MAX_NAME_SHOWN`] characters.",
+            "type": "string"
+          },
+          "why": {
+            "$ref": "#/$defs/ItemNote",
+            "description": "Why: `kept` (the session's own credential), `cut` (past 256 items)\nor `long-name`."
+          }
+        },
+        "required": [
+          "kind",
+          "name",
+          "why"
+        ],
+        "type": "object"
+      },
+      "Note": {
+        "description": "Something the caller should know about how a verdict was reached.",
+        "oneOf": [
+          {
+            "const": "hashed-over",
+            "description": "A body over 2 MiB: compared by hash and length only.",
+            "type": "string"
+          },
+          {
+            "const": "length-only",
+            "description": "The opaque bodies of the samples differed; the candidate was judged\nby length range alone.",
+            "type": "string"
+          },
+          {
+            "const": "single-sample",
+            "description": "One sample: only value classes and names are masked, nothing was\nlearned from variation (lower confidence).",
+            "type": "string"
+          },
+          {
+            "const": "unstable",
+            "description": "The samples' bodies were of different kinds (JSON and HTML, say);\nthe baseline is the first sample's.",
+            "type": "string"
+          },
+          {
+            "const": "status-varies",
+            "description": "The samples' statuses differed.",
+            "type": "string"
+          },
+          {
+            "const": "alignment-cut",
+            "description": "A body middle was too large to align; it is one region.",
+            "type": "string"
+          },
+          {
+            "const": "regions-cut",
+            "description": "A body had more than [`MAX_REGIONS`] regions.",
+            "type": "string"
+          }
+        ]
+      },
+      "Region": {
+        "description": "A part of a response that can differ.\n\nLine and node numbers are those of the first baseline sample for a\nregion that changed or was removed, and those of the candidate for one\nit added.",
+        "oneOf": [
+          {
+            "description": "The status code.",
+            "properties": {
+              "kind": {
+                "const": "status",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A header, by lower-case name (at most 64 characters).",
+            "properties": {
+              "kind": {
+                "const": "header",
+                "type": "string"
+              },
+              "name": {
+                "description": "The header name.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "name"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The body as a whole (opaque bodies, or a change of body kind).",
+            "properties": {
+              "kind": {
+                "const": "body",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A line of a text body (1-based, in the response it was found in).",
+            "properties": {
+              "kind": {
+                "const": "line",
+                "type": "string"
+              },
+              "line": {
+                "description": "The line number.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "line"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A tag of an HTML body (1-based segment number).",
+            "properties": {
+              "kind": {
+                "const": "html-tag",
+                "type": "string"
+              },
+              "node": {
+                "description": "The segment number.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "tag": {
+                "description": "The tag name, lower case (`input`, `/form`).",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "node",
+              "tag"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A text run of an HTML body (1-based segment number).",
+            "properties": {
+              "kind": {
+                "const": "html-text",
+                "type": "string"
+              },
+              "node": {
+                "description": "The segment number.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "node"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A JSON leaf, by path (`$.a.b[0]`; at most [`MAX_PATH_BYTES`]).",
+            "properties": {
+              "kind": {
+                "const": "json",
+                "type": "string"
+              },
+              "path": {
+                "description": "The path.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "path"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "SessionSource": {
+        "description": "Where a sending command's session came from.",
+        "oneOf": [
+          {
+            "const": "flag",
+            "description": "`--session` on this command (`anon` included).",
+            "type": "string"
+          },
+          {
+            "const": "default",
+            "description": "The project default (`sessions use`, `[sessions] default`).",
+            "type": "string"
+          },
+          {
+            "const": "none",
+            "description": "Neither: the request went without a session.",
+            "type": "string"
+          }
+        ]
+      },
+      "SessionUsed": {
+        "description": "The session a send used and why: in every result of a command that\nsends (`session: { name, source }`). Never a value.",
+        "properties": {
+          "name": {
+            "description": "The session's name, `anon` for `--session anon`; null when the\nrequest went with no session.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "$ref": "#/$defs/SessionSource",
+            "description": "Where the choice came from."
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "type": "object"
+      },
+      "Summary": {
+        "description": "A serializable view of a baseline, for `--json` output and logs. Holds\nregion names and sizes, never values.",
+        "properties": {
+          "blocked": {
+            "description": "A sample was challenged: every verdict is Blocked.",
+            "type": "boolean"
+          },
+          "body": {
+            "description": "`json`, `html`, `text` or `opaque`.",
+            "type": "string"
+          },
+          "length_max": {
+            "description": "Longest body, bytes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "length_min": {
+            "description": "Shortest body, bytes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "median_ms": {
+            "description": "Median time in milliseconds, when samples had times.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "notes": {
+            "description": "Notes on how the baseline was built.",
+            "items": {
+              "$ref": "#/$defs/Note"
+            },
+            "type": "array"
+          },
+          "samples": {
+            "description": "Samples taken.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "spread_ms": {
+            "description": "`max - min` in milliseconds.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "statuses": {
+            "description": "Distinct statuses (`null` for an unparsed status line).",
+            "items": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "type": "array"
+          },
+          "varying": {
+            "description": "Regions that vary on their own (at most [`MAX_VARYING_LISTED`]).",
+            "items": {
+              "$ref": "#/$defs/Region"
+            },
+            "type": "array"
+          },
+          "varying_more": {
+            "description": "More regions vary than listed.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "samples",
+          "statuses",
+          "length_min",
+          "length_max",
+          "body",
+          "varying",
+          "varying_more",
+          "notes",
+          "blocked"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "minimised": {
+        "$ref": "#/$defs/FlowMinimised"
+      }
+    },
+    "required": [
+      "minimised",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Find the smallest request that still gets the same answer"
+}
