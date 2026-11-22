@@ -1,0 +1,6 @@
+POST /login HTTP/1.1
+Host: shop.example
+Content-Type: application/x-www-form-urlencoded
+Content-Length: 58
+
+user=bob&pass=p%40ss+word&remember&a=1&a=2&=empty&z=%zz

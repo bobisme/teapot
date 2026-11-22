@@ -1,0 +1,6 @@
+POST /api/orders?dry=1 HTTP/1.1
+Host: shop.example
+Content-Type: application/json
+Content-Length: 118
+
+{"user":{"role":"u","age":30,"ok":true,"note":null},"items":[{"qty":1,"sku":"a-1"},{"qty":2,"sku":"bé\/2"}],"x":1e5}

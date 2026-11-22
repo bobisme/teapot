@@ -1,0 +1,6 @@
+POST /soap HTTP/1.1
+Host: shop.example
+Content-Type: text/xml
+Content-Length: 120
+
+<r lang="en"><id>1</id><id>2</id><e/><c><![CDATA[x<y]]></c><n xmlns:a="u" a:b="&amp;1"><d><d><d>deep</d></d></d></n></r>

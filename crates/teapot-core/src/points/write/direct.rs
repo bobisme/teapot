@@ -217,8 +217,20 @@ fn query(
     let (start, end) = ranged(point, Part::Query, qs, qe)?;
     check_raw(&target[start..end], point)?;
     let (enc, escaped) = encode_url(value, mode, b"&#");
+    let enc = with_equals(target, start, end, enc);
     changes.line = Some(with_target(line, splice(target, start, end, &enc)));
     Ok(escaped)
+}
+
+/// A pair written with no `=` (`?flag`, `a&b`) has an empty value range at
+/// the end of its name: a value spliced there needs the `=` first, or it
+/// would be part of the name (and the point's id would change). Found by the
+/// bn-2iui properties.
+fn with_equals(bytes: &[u8], start: usize, end: usize, mut enc: Vec<u8>) -> Vec<u8> {
+    if start == end && start > 0 && bytes.get(start - 1) != Some(&b'=') {
+        enc.insert(0, b'=');
+    }
+    enc
 }
 
 fn path(
@@ -247,6 +259,7 @@ fn form(
     let (start, end) = ranged(point, Part::Body, 0, src.body.len())?;
     check_raw(&src.body[start..end], point)?;
     let (enc, escaped) = encode_url(value, mode, b"&");
+    let enc = with_equals(src.body, start, end, enc);
     changes.body = Some(splice(src.body, start, end, &enc));
     Ok(escaped)
 }
@@ -492,6 +505,18 @@ fn file_name(
             SkipReason::UnwritableBytes,
             "a file name cannot carry CR, LF or NUL",
         ));
+    }
+    // The reader finds a delimiter anywhere in the body, so a file name
+    // holding one ends the part as a value would (found by the bn-2iui
+    // properties: the parts after it were lost).
+    if let Some(boundary) = boundary {
+        let delimiter = [b"--", boundary.as_bytes()].concat();
+        if memmem::find(value, &delimiter).is_some() {
+            return Err(Refused::new(
+                SkipReason::BreaksFraming,
+                "the file name contains the multipart boundary and would end the part",
+            ));
+        }
     }
     let (start, end) = boundary
         .and_then(|b| filename_range(src.body, b, name, *occurrence))

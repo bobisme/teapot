@@ -1,0 +1,19 @@
+POST /upload HTTP/1.1
+Host: shop.example
+Content-Type: multipart/form-data; boundary=B
+Content-Length: 190
+
+--B
+Content-Disposition: form-data; name="title"
+
+hello
+--B
+Content-Disposition: form-data; name="avatar"; filename="me.png"
+Content-Type: image/png
+
+PNGDATA
+--B
+Content-Disposition: form-data; name="title"
+
+again
+--B--

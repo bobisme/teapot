@@ -1,0 +1,4 @@
+GET /n?s=eyJyb2xlIjoidXNlciIsIm4iOjF9&p=%7B%22a%22%3A%7B%22b%22%3A1%7D%7D&f=lang%3Den%26theme%3Ddark HTTP/1.1
+Host: shop.example
+Cookie: data=eyJyb2xlIjoidXNlciIsImlubmVyIjoiZXlKNElqb3hmUT09In0=; jwt=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJib2IiLCJhZG1pbiI6ZmFsc2V9.c2ln; x=<r><id>1</id></r>
+

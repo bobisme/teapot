@@ -19,6 +19,7 @@ Run the commands below in `crates/teapot-core`.
 | `roundtrip` | Parse, forward, parse again, and the smuggling invariant (module docs of `tests/codec_props/cross.rs`) | control byte, cut byte, then bytes |
 | `raw` | `exact_request` / `exact_response` return the original bytes or a typed `NotExact`, never other bytes | control byte, cut byte, then bytes |
 | `filter_parse` | The filter language parser (bn-ely) | text |
+| `points` | Insertion points (bn-2iui): extraction within the cap with unique bounded ids that `--at` chooses one by one; writes at a spread of points give requests the codec reads back and keep the other points; a point's own value written back changes nothing; `--at` text and `§` templates never panic (checks in `tests/points_props/check.rs`, also run by `cargo test --test points_props`) | control byte (bit 0: JWT writes; bit 1: session cookie; bit 2: hostile header names; bits 3-5: marker weave; bit 6: no request line), then request `0xFF` `--at` text `0xFF` payload `0xFF` template. A finding goes whole into `tests/corpus/points/<what>.bin` |
 | `html` | The HTML wrapper (bn-4914): caps hold (bytes, depth, nodes, output counts), links are `http`/`https` without fragment, form plans, `GET` URLs and selections never panic | control byte (bit 0: small limits; bit 1: `http:` page), then bytes |
 
 The control byte of `head`, `framing`, `roundtrip` and `raw` is documented in
