@@ -634,6 +634,21 @@ pub fn lead_handler(lua: &Lua, script: &str, id: &str) -> Option<Function> {
         .map(|(_, f)| f.clone())
 }
 
+/// bn-1fcx: the registration of lead rule `id` of the running script
+/// `script` (its weight, title and follow-up template), to go with
+/// [`lead_handler`]. Check state only, like it.
+#[must_use]
+pub fn lead_registration(lua: &Lua, script: &str, id: &str) -> Option<crate::api::lead::LeadReg> {
+    let store = lua.app_data_ref::<Store>()?;
+    let instance = store.current.iter().find(|i| i.id.name == script)?;
+    instance
+        .registrations
+        .leads
+        .iter()
+        .find(|r| r.id == id)
+        .cloned()
+}
+
 /// One loaded revision of a script in one state.
 struct Instance {
     id: ScriptId,

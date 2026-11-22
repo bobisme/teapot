@@ -11,6 +11,17 @@
 //! [`replay`] runs the checks over history for `scan start --passive
 //! <filter>` (bn-8gw9 wires it). Never sends.
 //!
+//! # Lead rules (bn-1fcx)
+//!
+//! Beside the checks, every flow is given to each lead rule (`t.lead`) that
+//! runs ([`lead_rules`]: a later place's rule of an id replaces an earlier
+//! one's). A rule is called as a passive call under its own id (same check
+//! state, read-only flow, budgets, counters and health, so 20 failures in a
+//! row quarantine it alone); its leads come back as JSON, go through
+//! `ctx.leads.raise` (redacted, merged by rule, shape and point, ranked) and
+//! are never findings. A [`replay`] runs checks only: a lead is raised once
+//! per flow as it is captured.
+//!
 //! # Never sends, never changes anything
 //!
 //! A call is a [`JobKind::Passive`] job: the check state's scheduler
@@ -80,6 +91,7 @@ use teapot_core::flow::{Flow, FlowId, FlowState, Origin};
 use teapot_core::scope::Scope;
 use teapot_core::shape::{Input, Shape};
 use teapot_lua::api::check::CheckReg;
+use teapot_lua::api::lead::{LeadOut, LeadReg, MAX_LEADS_PER_CALL};
 use teapot_lua::error::{ErrorKind, ScriptError};
 use teapot_lua::handoff::{BodyState, FlowSnapshot};
 use teapot_lua::ops::{Caller, Job, JobError, JobKind, JobResult, PassiveCall};
@@ -90,8 +102,12 @@ use teapot_store::project::ProjectDir;
 use teapot_store::query::{BodyRead, FlowReader, ListOptions, MAX_BODY_READ, Order, SortKey};
 use teapot_store::record::MessageKind;
 
+use teapot_lua::script::Source;
+
 use crate::engine::EngineCtx;
 use crate::findings::{CheckInfo, CheckReport, RecordError};
+use crate::leads::{LeadOrigin, LeadSource, LeadsError, RaiseInput};
+use crate::lua::loader::ScriptStatus;
 
 /// Rows read per look at the store (ids and states only; flows are loaded
 /// one at a time).
@@ -805,9 +821,187 @@ fn method_of(flow: &Flow) -> String {
     })
 }
 
-/// Runs every check on one flow and records what they report. `job`: the
-/// scan job a replay runs in.
+/// Runs every check and every lead rule on one flow and records what they
+/// report. `job`: the scan job a replay runs in; a replay runs the checks
+/// only (bn-1fcx: a lead is raised once per flow as it is captured, and a
+/// replay would count the same flow's lead as seen again).
 async fn run_flow(
+    cx: &Cx,
+    ctx: &Arc<EngineCtx>,
+    shared: &Shared,
+    limits: &PassiveLimits,
+    snapshot: &Arc<FlowSnapshot>,
+    job: Option<u64>,
+) -> Result<(), Retry> {
+    run_checks(cx, ctx, shared, limits, snapshot, job).await?;
+    if job.is_none() {
+        run_leads(cx, ctx, shared, limits, snapshot).await?;
+    }
+    Ok(())
+}
+
+// ---- Lead rules (bn-1fcx) ------------------------------------------------------------
+
+/// The lead rules that run: those of every script that runs, a later
+/// place's rule replacing an earlier place's of the same id (as for
+/// checks), with the script that holds each. Sorted by id.
+fn lead_rules(ctx: &EngineCtx) -> Vec<(String, LeadReg)> {
+    let set = ctx.lua.scripts();
+    let mut by_id: BTreeMap<String, (Source, String, LeadReg)> = BTreeMap::new();
+    for entry in &set.scripts {
+        let runs = matches!(
+            entry.status,
+            ScriptStatus::Loaded
+                | ScriptStatus::Failed {
+                    previous_running: true,
+                    ..
+                }
+        );
+        if !runs {
+            continue;
+        }
+        for reg in &entry.registrations.leads {
+            let wins = by_id
+                .get(&reg.id)
+                .is_none_or(|(source, _, _)| entry.id.source > *source);
+            if wins {
+                by_id.insert(
+                    reg.id.clone(),
+                    (entry.id.source, entry.id.name.clone(), reg.clone()),
+                );
+            }
+        }
+    }
+    by_id
+        .into_values()
+        .map(|(_, script, reg)| (script, reg))
+        .collect()
+}
+
+/// The leads a lead rule's call returned (`LeadOut::to_json` of each); `None`
+/// for anything else.
+fn parse_leads(value: &Value) -> Option<Vec<LeadOut>> {
+    match value {
+        Value::Null => Some(Vec::new()),
+        Value::Object(m) if m.is_empty() => Some(Vec::new()),
+        Value::Array(items) if items.len() <= MAX_LEADS_PER_CALL => {
+            items.iter().map(LeadOut::from_json).collect()
+        }
+        _ => None,
+    }
+}
+
+/// Counts a failed call of `id` (check or lead rule) and tells health.
+fn note_failure(shared: &Shared, health: &dyn PassiveHealth, id: &str, reason: String) {
+    shared.counted(id, |c| {
+        c.calls += 1;
+        c.failures += 1;
+        c.consecutive_failures += 1;
+        match reason.as_str() {
+            "instruction-limit" => c.instruction_limits += 1,
+            "timeout" => c.timeouts += 1,
+            "not-in-passive" => c.not_in_passive += 1,
+            "bad-result" => c.bad_results += 1,
+            _ => {}
+        }
+        c.last_failure = Some(reason.clone());
+    });
+    health.observe(id, &CallOutcome::Failed { reason });
+}
+
+/// Runs every lead rule on one flow and raises what they return through the
+/// leads engine, which redacts, merges, ranks and applies dismissals.
+///
+/// A rule is called like a passive check (the same check state, read-only
+/// flow, budgets, counters under its id, and health: 20 failures in a row
+/// quarantine it). It returns leads, never findings. `Err(Retry)` leaves the
+/// flow for later (the check state or the store writer is not taking work).
+async fn run_leads(
+    cx: &Cx,
+    ctx: &Arc<EngineCtx>,
+    shared: &Shared,
+    limits: &PassiveLimits,
+    snapshot: &Arc<FlowSnapshot>,
+) -> Result<(), Retry> {
+    let rules = lead_rules(ctx);
+    if rules.is_empty() {
+        return Ok(());
+    }
+    let Some(endpoint) = endpoint_of(&snapshot.flow, false) else {
+        return Ok(());
+    };
+    let commands = read_only_commands(ctx);
+    let health = shared.health();
+    for (script, reg) in rules {
+        if !health.allow(&reg.id) {
+            shared.counted(&reg.id, |c| c.skipped += 1);
+            continue;
+        }
+        let outcome = call(cx, ctx, limits, &script, &reg.id, snapshot, &commands).await;
+        let result = match outcome {
+            Called::Unavailable => return Err(Retry),
+            Called::TimedOut => Err("timeout".to_owned()),
+            Called::Done(Ok(value)) => Ok(value),
+            Called::Done(Err(e)) => match failure_reason(&e) {
+                Some(reason) => Err(reason),
+                None => return Err(Retry),
+            },
+        };
+        let leads = match result {
+            Ok(value) => parse_leads(&value).ok_or_else(|| "bad-result".to_owned()),
+            Err(reason) => Err(reason),
+        };
+        let leads = match leads {
+            Ok(leads) => leads,
+            Err(reason) => {
+                tracing::debug!(rule = %reg.id, flow = %snapshot.flow.id, reason = %reason, "a lead rule failed");
+                note_failure(shared, health.as_ref(), &reg.id, reason);
+                continue;
+            }
+        };
+        let mut raised = 0u64;
+        if !leads.is_empty() {
+            defer_to_capture(cx, ctx).await;
+            let input = RaiseInput {
+                origin: LeadOrigin {
+                    endpoint: &endpoint,
+                    rule: &reg.id,
+                    weight: reg.weight,
+                    source: LeadSource::Lua,
+                },
+                leads: &leads,
+                flows: &[snapshot.flow.id],
+            };
+            match ctx.leads.raise(&input) {
+                Ok(done) => raised = u64::try_from(done.raised.len()).unwrap_or(u64::MAX),
+                Err(e @ (LeadsError::WriterGone | LeadsError::WriterBusy)) => {
+                    tracing::debug!(rule = %reg.id, reason = e.reason(), "a lead waits for the writer");
+                    return Err(Retry);
+                }
+                Err(e) => {
+                    // Not a thing waiting would fix: the lead is dropped.
+                    tracing::warn!(rule = %reg.id, reason = e.reason(), "a lead was not stored");
+                }
+            }
+        }
+        shared.counted(&reg.id, |c| {
+            c.calls += 1;
+            c.ok += 1;
+            c.consecutive_failures = 0;
+            c.reports += raised;
+        });
+        health.observe(
+            &reg.id,
+            &CallOutcome::Ok {
+                reports: leads.len(),
+            },
+        );
+    }
+    Ok(())
+}
+
+/// Runs every check on one flow and records what they report.
+async fn run_checks(
     cx: &Cx,
     ctx: &Arc<EngineCtx>,
     shared: &Shared,

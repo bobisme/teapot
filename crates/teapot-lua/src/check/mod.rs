@@ -1173,17 +1173,50 @@ fn run_file(lua: &Lua, path: &Path, args: &[String], source: &[u8]) -> Result<Fu
 /// the coroutine itself, so `run` may wait on a read (`t.flows.get`).
 fn passive_call(lua: &Lua, call: &PassiveCall) -> mlua::Result<Function> {
     const CALL: &str = "local run, flow = ... return function() return run(flow) end";
-    let run = crate::loader::check_handler(lua, &call.script, &call.check).ok_or_else(|| {
-        mlua::Error::runtime(format!(
+    /// bn-1fcx: a lead rule's call, whose return value `collect` checks and
+    /// turns into the leads (as JSON) in the same coroutine.
+    const LEAD_CALL: &str =
+        "local run, flow, collect = ... return function() return collect(run(flow)) end";
+    let flow = crate::flow::flow_object(lua, (*call.flow).clone())?;
+    if let Some(run) = crate::loader::check_handler(lua, &call.script, &call.check) {
+        return lua
+            .load(CALL)
+            .set_name("=passive")
+            .call::<Function>((run, flow));
+    }
+    // Ids are unique across checks and lead rules, so an id that is no check
+    // of the script may be one of its lead rules (bn-1fcx).
+    let rule = crate::loader::lead_handler(lua, &call.script, &call.check).zip(
+        crate::loader::lead_registration(lua, &call.script, &call.check),
+    );
+    let Some((run, reg)) = rule else {
+        return Err(mlua::Error::runtime(format!(
             "check {} is not registered by script {} in the running set",
             call.check,
             call.script.escape_debug()
-        ))
+        )));
+    };
+    let ctx = crate::api::lead::LeadContext {
+        flow: call.flow.flow.id,
+        host: call
+            .flow
+            .flow
+            .destination
+            .as_ref()
+            .map_or_else(String::new, |d| d.host.clone()),
+    };
+    let collect = lua.create_function(move |lua, returned: Value| {
+        let leads =
+            crate::api::lead::collect(&reg, &ctx, &returned).map_err(mlua::Error::runtime)?;
+        let json: Vec<serde_json::Value> = leads
+            .iter()
+            .map(crate::api::lead::LeadOut::to_json)
+            .collect();
+        lua.to_value(&json)
     })?;
-    let flow = crate::flow::flow_object(lua, (*call.flow).clone())?;
-    lua.load(CALL)
+    lua.load(LEAD_CALL)
         .set_name("=passive")
-        .call::<Function>((run, flow))
+        .call::<Function>((run, flow, collect))
 }
 
 /// A [`ScriptError`] of `script` from a Lua error: the kind from the error,
@@ -1332,6 +1365,8 @@ pub use crate::error::error_table;
 
 #[cfg(test)]
 mod bundled_disclosure_tests;
+#[cfg(test)]
+mod bundled_lead_tests;
 #[cfg(test)]
 mod bundled_passive_tests;
 #[cfg(test)]

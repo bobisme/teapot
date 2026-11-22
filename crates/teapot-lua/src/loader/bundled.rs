@@ -66,7 +66,10 @@ pub const ALL: &[Bundled] = &[
         text: include_str!("../../bundled/passive-csrf.lua"),
     },
     // bn-1fcx: lead rules (per flow).
-
+    Bundled {
+        name: "lead-rules",
+        text: include_str!("../../bundled/lead-rules.lua"),
+    },
     // bn-1yet: active reflected XSS.
 
     // bn-3v0p: active SQL injection.

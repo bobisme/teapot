@@ -30,7 +30,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
     "failed": 1,
     "generation": 2,
     "hooks": 2,
-    "running": 10,
+    "running": 11,
     "scripts": [
       {
         "busy": 0,
@@ -542,6 +542,108 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
         "leads": [],
         "limit_hits": 0,
         "name": "passive-csrf",
+        "note": null,
+        "overridden_by": null,
+        "p95_us": null,
+        "previous_running": false,
+        "refused_sends": 0,
+        "signatures": [],
+        "source": "bundled",
+        "state": "running",
+        "timeouts": 0
+      },
+      {
+        "busy": 0,
+        "calls": 0,
+        "checks": [],
+        "commands": [],
+        "consecutive_failures": 0,
+        "error": null,
+        "error_kind": null,
+        "error_line": null,
+        "errors": 0,
+        "file": null,
+        "fix": null,
+        "generation": 2,
+        "hooks": [],
+        "last_failure": null,
+        "last_refused_send": null,
+        "leads": [
+          {
+            "id": "lead.object-id",
+            "line": 327,
+            "state": "enabled",
+            "weight": 6
+          },
+          {
+            "id": "lead.file-param",
+            "line": 428,
+            "state": "enabled",
+            "weight": 7
+          },
+          {
+            "id": "lead.redirect-param",
+            "line": 485,
+            "state": "enabled",
+            "weight": 7
+          },
+          {
+            "id": "lead.url-param",
+            "line": 515,
+            "state": "enabled",
+            "weight": 6
+          },
+          {
+            "id": "lead.reflection",
+            "line": 558,
+            "state": "enabled",
+            "weight": 4
+          },
+          {
+            "id": "lead.admin-path",
+            "line": 648,
+            "state": "enabled",
+            "weight": 5
+          },
+          {
+            "id": "lead.csrf",
+            "line": 689,
+            "state": "enabled",
+            "weight": 4
+          },
+          {
+            "id": "lead.upload",
+            "line": 737,
+            "state": "enabled",
+            "weight": 5
+          },
+          {
+            "id": "lead.verbose-error",
+            "line": 785,
+            "state": "enabled",
+            "weight": 4
+          },
+          {
+            "id": "lead.graphql-introspection",
+            "line": 817,
+            "state": "enabled",
+            "weight": 7
+          },
+          {
+            "id": "lead.jwt",
+            "line": 929,
+            "state": "enabled",
+            "weight": 4
+          },
+          {
+            "id": "lead.oauth-no-state",
+            "line": 1013,
+            "state": "enabled",
+            "weight": 6
+          }
+        ],
+        "limit_hits": 0,
+        "name": "lead-rules",
         "note": null,
         "overridden_by": null,
         "p95_us": null,
