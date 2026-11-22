@@ -493,6 +493,11 @@ const STRUCTURAL_ONLY: &[(&str, &str)] = &[
         "crawl.stop",
         "needs a running engine and a running crawl; crawl.rs checks its real output against this schema",
     ),
+    // bn-yur1: authz compare.
+    (
+        "authz.compare",
+        "needs a running engine, logged-in sessions and recorded flows; authz_compare.rs checks every comparison's real output against this schema",
+    ),
 ];
 
 impl Validated {
@@ -1202,6 +1207,11 @@ const NOT_RUN: &[(&str, &str)] = &[
         "crawl.start",
         "needs a running engine and an origin in scope (crawl.rs runs it against the testbed)",
     ),
+    // bn-yur1: authz compare.
+    (
+        "authz.compare",
+        "needs a running engine and sessions (authz_compare.rs runs it against the testbed)",
+    ),
     (
         "crawl.stop",
         "needs a running engine and a running crawl (crawl.rs runs it against the testbed)",
@@ -1627,6 +1637,8 @@ const SHOWS_CAPTURED: &[&str] = &[
     "crawl.start",
     "crawl.status",
     "crawl.stop",
+    // bn-yur1: authz compare (methods and paths come from captured flows).
+    "authz.compare",
 ];
 
 /// Every other command, and why it prints no captured bytes. A new command is
@@ -1991,6 +2003,11 @@ const ESCAPE_TESTED_IN: &[(&str, &str)] = &[
     (
         "crawl.stop",
         "crawl.rs: the_crawl_of_the_testbed_finds_every_http_endpoint_and_never_logs_out",
+    ),
+    // bn-yur1: authz compare.
+    (
+        "authz.compare",
+        "authz_compare.rs: a_hostile_path_is_escaped_in_text_and_the_row_is_still_reported",
     ),
 ];
 

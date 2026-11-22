@@ -1,12 +1,349 @@
-//! `authz compare <filter> --sessions a,b,anon`: types (plan 7, 9.3).
+//! `authz compare [FILTER] --sessions a,b[,anon]`: types (plan 7, 9.3).
 //!
-//! A job: one representative flow per endpoint shape (unless `--all`), the
-//! reference sent twice, each listed session once, every response
-//! classified (`same`, `different`, `denied`, `blocked`; a paused session
-//! is `skipped`). GET and HEAD only unless `--methods all --yes` (level 2,
-//! the count of state-changing sends shown; lead decision). `--dry-run`
-//! prints the request count beside the pass ceiling left. Exit 0 (findings
-//! are M5). Handlers: `teapot-engine::commands::authz_compare`.
+//! A job of kind [`JOB_KIND`]: the flows the filter selects, one
+//! representative per endpoint shape (the newest; every flow with `--all`),
+//! each sent again as its reference session TWICE (fresh answers, not the
+//! stored one, which may be stale) and once as each listed session through
+//! the session sender, every candidate answer classified by
+//! `teapot_core::authz::classify` against the two references:
+//!
+//! | Class | What it means |
+//! |---|---|
+//! | `same` | the candidate got what the reference got: an IDOR when it should not have. Marked `check` when the candidate is another session and anonymous did not get the same too (`public?` then) |
+//! | `different` | answered, not the same (`similarity`) |
+//! | `denied` | refused (`reason`: `unauthorized`, `forbidden`, `not-found`, `redirect`, `soft-denial`, `logged-out`) |
+//! | `blocked` | not judged: a challenge or a refused send (`challenge`, `reference-challenge`, `egress-blocked`, or the refusal's own reason) |
+//! | `skipped` | nothing sent for this cell, with the reason ([`reasons`]) |
+//!
+//! The reference is the session the flow was recorded with, or
+//! `--reference`. A reference whose two answers are not both 2xx of one
+//! status class is `reference-not-ok` and no candidate is sent for it. Only
+//! `GET` and `HEAD` are sent unless `--methods all` (level 2: the
+//! confirmation says how many state-changing requests go out per session);
+//! the flows skipped are counted (`skipped_state_changing`).
+//!
+//! # Units
+//!
+//! Per representative flow: 2 (the references) plus one per candidate
+//! session (the reference session itself is not a candidate). `--dry-run`
+//! prints that count beside the units left under the pass ceiling and the
+//! job's request budget, and sends nothing. `--max-requests N` is the job's
+//! budget; a refused send costs no unit.
+//!
+//! # Waiting
+//!
+//! Without `--wait` the job starts and the command answers at once with the
+//! job id (`jobs list` follows it, `authz matrix` reads its rows as they are
+//! stored, one flow at a time). With `--wait` it answers when the job ends,
+//! with one row per flow and session.
+//!
+//! # Exit codes
+//!
+//! | Exit | When |
+//! |---|---|
+//! | 0 | the comparison ran (whatever the classes: findings are M5), or `--dry-run` |
+//! | 1 | usage: no `--sessions`, a bad name or session, `--methods all` without `--yes` off a terminal |
+//! | 2 | `--wait` and the job was stopped (`teapot stop`, `jobs stop`) or failed: the rows stored so far are kept |
+//! | 4 | the whole run was refused (the window, a pass stop) |
+//!
+//! Handlers: `teapot-engine::commands::authz_compare`; the job is
+//! `teapot-engine::authz`.
 //!
 //! Owner: bn-yur1 (M4, notes/m4-layout.md). `authz matrix` is
 //! `authz_matrix.rs` (bn-10kq).
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example};
+
+/// The dotted name.
+pub const NAME: &str = "authz.compare";
+
+/// The kind of the job (`jobs.kind`).
+pub const JOB_KIND: &str = "authz-compare";
+
+/// The tag on every flow the comparison sends: such flows are never
+/// selected as references by a later comparison.
+pub const TAG: &str = "authz-compare";
+
+/// Sessions `--sessions` may name at most.
+pub const MAX_SESSIONS: usize = 8;
+
+/// Representative flows one comparison takes at most; more are counted in
+/// `not_taken`.
+pub const MAX_FLOWS: usize = 500;
+
+/// Flows the selection reads at most to find the representatives.
+pub const MAX_SCANNED: usize = 20_000;
+
+/// Rows a `--wait` result lists at most (the rest are in `authz_results`).
+pub const MAX_ROWS: usize = 2_000;
+
+/// Reason codes of a `skipped` (or `blocked`) cell (kebab-case, stable).
+pub mod reasons {
+    /// The flow was recorded with no session and `--reference` was not
+    /// given.
+    pub const NO_REFERENCE_SESSION: &str = "no-reference-session";
+    /// The reference's two answers were not both 2xx of one status class:
+    /// no candidate was sent.
+    pub const REFERENCE_NOT_OK: &str = "reference-not-ok";
+    /// A state-changing method, skipped under `--methods get`.
+    pub const STATE_CHANGING: &str = "state-changing";
+    /// The session's origins do not cover the flow's destination: nothing
+    /// sent.
+    pub const SESSION_ORIGIN: &str = "session-origin";
+    /// The session is paused (before or during the run): nothing sent.
+    pub const SESSION_PAUSED: &str = "session-paused";
+    /// The job ended (stopped, a budget) before this cell was sent.
+    pub const JOB_ENDED: &str = "job-ended";
+    /// A stop cut this cell's send in flight.
+    pub const STOPPED: &str = "stopped";
+    /// The job stopped work on the host (blocked answers in a row).
+    pub const HOST_BLOCKED: &str = "host-blocked";
+    /// The answer did not complete (an unknown outcome, a broken
+    /// connection): never sent again.
+    pub const NO_ANSWER: &str = "no-answer";
+    /// The flow cannot be sent again (no destination, no request line, a
+    /// body that is not stored whole).
+    pub const UNSENDABLE: &str = "unsendable";
+}
+
+/// Which methods are sent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Methods {
+    /// `GET` and `HEAD` only.
+    #[default]
+    Get,
+    /// Every method: state-changing requests go out again (level 2).
+    All,
+}
+
+/// Arguments of `teapot authz compare`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct AuthzCompareArgs {
+    /// Filter terms selecting the flows (`host:app.example.test`,
+    /// `shape:s1-...`); every term must match. The flows this command sent
+    /// itself are never selected.
+    #[serde(default)]
+    pub filter: Vec<String>,
+    /// The sessions to send as, comma-separated (`alice,bob,anon`); `anon`
+    /// sends with no credentials. At most 8.
+    pub sessions: String,
+    /// The session the references are sent as. Default: the session each
+    /// flow was recorded with (a flow with none is skipped).
+    #[serde(default)]
+    pub reference: Option<String>,
+    /// `get` (default): only GET and HEAD are sent. `all`: every method,
+    /// state-changing ones included (level 2).
+    #[serde(default)]
+    pub methods: Methods,
+    /// Every selected flow, not one per endpoint shape.
+    #[serde(default)]
+    pub all: bool,
+    /// The job's request budget; default `[jobs] max-requests`.
+    #[serde(default)]
+    pub max_requests: Option<u64>,
+    /// Answer when the job ends, with every row; without it the command
+    /// answers at once with the job id.
+    #[serde(default)]
+    pub wait: bool,
+    /// Count the flows, the requests and the units left; send nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// One flow and session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CompareRow {
+    /// The selected flow the requests were built from.
+    pub flow: u64,
+    /// Its endpoint shape key.
+    pub shape_key: String,
+    /// The method.
+    pub method: String,
+    /// The path and query (escaped, at most 200 characters).
+    pub path: String,
+    /// The reference session; null when there is none.
+    pub reference: Option<String>,
+    /// The candidate session (`anon` for no credentials).
+    pub session: String,
+    /// `same`, `different`, `denied`, `blocked` or `skipped`.
+    pub class: String,
+    /// Why denied, blocked or skipped: a code; null otherwise.
+    pub reason: Option<String>,
+    /// The candidate's status; null without an answer.
+    pub status: Option<u16>,
+    /// The candidate's body length in bytes; null without an answer.
+    pub length: Option<u64>,
+    /// The body similarity, 0 to 1, for `different`; null otherwise.
+    pub similarity: Option<f64>,
+    /// True when what varies between the two references was masked first.
+    pub masked: bool,
+    /// The reference flows sent.
+    pub references: Vec<u64>,
+    /// The candidate flow sent; null when nothing was sent or capture is
+    /// off.
+    pub candidate: Option<u64>,
+    /// For `same` and `different`: the command that shows the difference
+    /// (`teapot flows diff <reference> <candidate>`).
+    pub diff: Option<String>,
+    /// `check: another session got the same answer`, or `public?:
+    /// anonymous got the same answer too`, on a `same` of a session other
+    /// than the reference; null otherwise.
+    pub note: Option<String>,
+}
+
+/// Cells per class.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClassCounts {
+    /// `same`.
+    pub same: u64,
+    /// `different`.
+    pub different: u64,
+    /// `denied`.
+    pub denied: u64,
+    /// `blocked`.
+    pub blocked: u64,
+    /// `skipped`.
+    pub skipped: u64,
+}
+
+/// What `authz compare` did, or with `--dry-run` would do.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AuthzCompared {
+    /// The job; null with `--dry-run`.
+    pub job: Option<u64>,
+    /// `planned` (`--dry-run`), `running` (without `--wait`), or the job's
+    /// end state: `completed`, `stopped`, `budget`, `refused-limit`,
+    /// `pass-stop`, `failed`.
+    pub state: String,
+    /// Nothing was sent.
+    pub dry_run: bool,
+    /// The candidate sessions, as given.
+    pub sessions: Vec<String>,
+    /// `--reference`; null: each flow's own session.
+    pub reference: Option<String>,
+    /// `get` or `all`.
+    pub methods: Methods,
+    /// Flows the filter matched (of those read: at most 20,000).
+    pub matched: u64,
+    /// Representative flows taken (one per shape, or every flow with
+    /// `--all`).
+    pub flows: u64,
+    /// Representatives past the most one comparison takes (500).
+    pub not_taken: u64,
+    /// Flows skipped because their method changes state (`--methods get`).
+    pub skipped_state_changing: u64,
+    /// Flows skipped because they have no reference session.
+    pub skipped_no_reference: u64,
+    /// State-changing requests the run sends per candidate session
+    /// (`--methods all`; 0 otherwise).
+    pub state_changing_per_session: u64,
+    /// The requests the comparison needs: 2 per flow plus one per
+    /// candidate session.
+    pub units: u64,
+    /// Units of the pass's `requests` ceiling left; null when requests are
+    /// not metered.
+    pub units_left: Option<u64>,
+    /// The job's request budget.
+    pub max_requests: u64,
+    /// Whether `units` fits the ceiling left; null when not metered.
+    pub within_ceiling: Option<bool>,
+    /// Requests sent (with `--wait`; 0 otherwise).
+    pub sent: u64,
+    /// Cells per class (with `--wait`).
+    pub counts: ClassCounts,
+    /// The counts in one line (`2 same, 1 denied, ...`).
+    pub summary: String,
+    /// One row per flow and session (with `--wait`; at most 2,000).
+    pub rows: Vec<CompareRow>,
+}
+
+/// `teapot authz compare`.
+#[derive(Debug)]
+pub struct AuthzCompare;
+
+impl Command for AuthzCompare {
+    type Args = AuthzCompareArgs;
+    type Output = AuthzCompared;
+    const SPEC: CommandSpec = CommandSpec::new(
+        NAME,
+        "Replay captured requests as other sessions and classify each answer",
+        "comparison",
+    )
+    .about(
+        "Selects the flows FILTER matches (one per endpoint shape, the newest, unless --all) and runs a job (`jobs list`; kind `authz-compare`): \
+         each flow's request is sent TWICE as its reference session (the session it was recorded with, or --reference), \
+         then once as each session of --sessions (`anon`: no credentials) through the session sender, which removes the recorded \
+         Cookie and Authorization and applies the session's own (its CSRF tokens too), under each session's origins. \
+         Each answer is classified against the two references: same (the candidate got what the reference got: an IDOR when it should not), \
+         different, denied (401, 403, 404, a redirect away, a short refusal, logged out), blocked (a challenge, a refused send) or skipped \
+         (a paused session, a destination outside the session's origins, a reference that did not answer 2xx). \
+         What varies between the two references (a timestamp, a request id) is masked first. \
+         Only GET and HEAD go out unless `--methods all`, which is level 2 (off a terminal it needs --yes; the confirmation says how many \
+         state-changing requests are sent per session). Each flow costs 2 units plus one per session; --dry-run prints that count beside the \
+         units left and sends nothing; --max-requests is the job's budget. \
+         Without --wait it answers at once with the job id; with --wait it answers when the job ends, one line per flow and session with the class, \
+         status, length and, for same and different, the `teapot flows diff` command. Results are stored for `authz matrix`; \
+         rows hold codes, statuses and lengths, never response text or a credential value. \
+         Exit 0 whatever the classes; exit 2 with --wait when the job was stopped; exit 4 when the run is refused. Needs a running engine.",
+    )
+    .mutating()
+    // Not `.sends()`: its sessions are named by its own flags (--sessions,
+    // --reference), so it takes no --session; listed in the EXEMPT table of
+    // `teapot-engine::commands::session_flag` with that reason.
+    .destructive(Destructive::Confirm)
+    .rows_field("rows")
+    .columns(&[
+        "flow", "method", "path", "session", "class", "status", "length", "reason", "note", "diff",
+    ])
+    .ascii_text()
+    .args(&[
+        ArgHint::positional("filter").value_name("FILTER"),
+        ArgHint::flag("sessions").value_name("SESSIONS"),
+        ArgHint::flag("reference").value_name("SESSION"),
+        ArgHint::flag("max_requests").value_name("N"),
+    ])
+    .examples(&[
+        Example::new(
+            "What a comparison would send and cost",
+            "teapot authz compare 'host:app.example.test' --sessions bob,anon --dry-run",
+        ),
+        Example::new(
+            "Compare as bob and as nobody, and wait for the rows",
+            "teapot authz compare 'host:app.example.test' --sessions bob,anon --wait",
+        ),
+        Example::new(
+            "Flows recorded with no session, against alice",
+            "teapot authz compare 'path:/api/' --reference alice --sessions bob --wait",
+        ),
+    ])
+    .workflow(&[
+        Example::new(
+            "The endpoints to compare (browse as one user first)",
+            "teapot sitemap show",
+        ),
+        Example::new(
+            "Count the requests",
+            "teapot authz compare 'host:app.example.test' --sessions bob,anon --dry-run --json",
+        ),
+        Example::new(
+            "Run it and read the rows",
+            "teapot authz compare 'host:app.example.test' --sessions bob,anon --wait --json",
+        )
+        .output(
+            r#"{"comparison":{"job":12,"state":"completed","dry_run":false,"sessions":["bob","anon"],"reference":null,"methods":"get","matched":9,"flows":4,"not_taken":0,"skipped_state_changing":1,"skipped_no_reference":0,"state_changing_per_session":0,"units":16,"units_left":84,"max_requests":10000,"within_ceiling":true,"sent":16,"counts":{"same":1,"different":1,"denied":5,"blocked":0,"skipped":1},"summary":"1 same, 1 different, 5 denied, 0 blocked, 1 skipped","rows":[{"flow":41,"shape_key":"s1-...","method":"GET","path":"/api/orders/1003","reference":"alice","session":"bob","class":"same","reason":null,"status":200,"length":131,"similarity":1.0,"masked":true,"references":[57,58],"candidate":59,"diff":"teapot flows diff 57 59","note":"check: another session got the same answer"}, ...]},"advice":[...]}"#,
+        ),
+        Example::new("Look at an IDOR", "teapot flows diff 57 59"),
+    ]);
+
+    fn destructive(args: &AuthzCompareArgs) -> Destructive {
+        if args.dry_run || args.methods == Methods::Get {
+            Destructive::Reversible
+        } else {
+            Destructive::Confirm
+        }
+    }
+}

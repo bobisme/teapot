@@ -1,4 +1,554 @@
 //! Handler of `authz compare` (`crate::authz`, a job).
 //!
 //! Owner: bn-yur1 (M4, notes/m4-layout.md). Types:
-//! `teapot_api::commands::authz_compare`.
+//! `teapot_api::commands::authz_compare`; its module doc is the contract.
+//!
+//! 1. The arguments: `--sessions` (each name as `--session` would choose it,
+//!    `commands::session_flag::choose`; `none` is refused: a comparison
+//!    always names who it sends as), `--reference`, the filter (checked
+//!    with the words `flows list` uses for a bad one), `[authz]
+//!    same-similarity` read from `config.toml` now.
+//! 2. The selection ([`crate::authz::select`]) through a read-only store
+//!    connection, and the units: 2 per flow plus one per candidate.
+//!    `--dry-run` stops here with the count beside the pass ceiling left
+//!    and the job's budget (`Jobs::plan`).
+//! 3. A job of kind `authz-compare` (settings: the sessions, the reference,
+//!    the methods, the flow count, the units; never a value). Without
+//!    `--wait` it runs on a task of the engine runtime (it outlives the
+//!    command; the reply names it). With `--wait` it runs here and the reply
+//!    lists every row.
+//!
+//! Level 2 only with `--methods all`: [`Handler::confirm_detail`] says how
+//! many state-changing requests go out per session.
+//!
+//! Engine-only: it sends. The sending is `crate::authz`'s; this file only
+//! starts and reports it.
+
+use std::future::Future;
+use std::sync::Arc;
+
+use asupersync::Cx;
+use asupersync::channel::oneshot;
+use serde_json::json;
+use teapot_api::commands::authz_compare::{
+    AuthzCompare, AuthzCompareArgs, AuthzCompared, ClassCounts, CompareRow, JOB_KIND, MAX_ROWS,
+    MAX_SESSIONS, Methods,
+};
+use teapot_api::registry::{
+    Advice, AdviceLevel, CommandError, Failure as _, Handler, Reply, reason,
+};
+use teapot_core::filter::Filter;
+use teapot_core::session::SessionRef;
+use teapot_store::config::Config;
+use teapot_store::config::authz::Authz;
+
+use super::flows::{filter_error, open_reader};
+use super::session_flag::choose;
+use crate::authz::{
+    CompareEnv, FlowOutcome, RunOutcome, SelectOptions, Selection, StoreSink, Target, notes, run,
+    select,
+};
+use crate::engine::EngineCtx;
+use crate::jobs::{JobOutcome, JobSpec, StartError};
+
+/// The sessions of `--sessions`, each chosen as `--session` would be.
+fn candidates(ctx: &EngineCtx, text: &str) -> Result<Vec<SessionRef>, CommandError> {
+    let fix = "teapot authz compare --help";
+    let mut out: Vec<SessionRef> = Vec::new();
+    for word in text.split(',').map(str::trim).filter(|w| !w.is_empty()) {
+        let chosen = choose(ctx.sessions.sessions(), Some(word), false)?;
+        let Some(session) = chosen.reference else {
+            return Err(CommandError::usage(
+                "bad-session-name",
+                "`none` cannot be compared: name sessions, or `anon` for no credentials",
+            )
+            .with_fix(fix));
+        };
+        if !out.contains(&session) {
+            out.push(session);
+        }
+    }
+    if out.is_empty() {
+        return Err(CommandError::usage(
+            reason::INVALID_ARGUMENTS,
+            "--sessions names no session: give the sessions to compare as, comma-separated (`bob,anon`)",
+        )
+        .with_fix(fix));
+    }
+    if out.len() > MAX_SESSIONS {
+        return Err(CommandError::usage(
+            reason::INVALID_ARGUMENTS,
+            format!(
+                "--sessions names {} sessions, at most {MAX_SESSIONS}",
+                out.len()
+            ),
+        )
+        .with_fix(fix));
+    }
+    Ok(out)
+}
+
+fn reference(ctx: &EngineCtx, given: Option<&str>) -> Result<Option<SessionRef>, CommandError> {
+    let Some(text) = given else {
+        return Ok(None);
+    };
+    let chosen = choose(ctx.sessions.sessions(), Some(text), false)?;
+    chosen.reference.map(Some).ok_or_else(|| {
+        CommandError::usage(
+            "bad-session-name",
+            "--reference none: leave --reference out to use each flow's own session",
+        )
+        .with_fix("teapot authz compare --help")
+    })
+}
+
+fn same_similarity(ctx: &EngineCtx) -> Result<f64, CommandError> {
+    Config::load(&ctx.project.config_path())
+        .and_then(|c| c.section::<Authz>())
+        .map_err(|e| CommandError::usage("config-invalid", e.to_string()))?
+        .resolve()
+        .map(|c| c.same_similarity)
+        .map_err(|e| {
+            CommandError::usage("config-invalid", e.to_string())
+                .with_fix("teapot config set authz.same-similarity 0.95")
+        })
+}
+
+/// The argument checks and the selection, shared by the run and the
+/// confirmation.
+struct Planned {
+    candidates: Vec<SessionRef>,
+    reference: Option<SessionRef>,
+    selection: Selection,
+    units: u64,
+}
+
+fn plan(ctx: &EngineCtx, args: &AuthzCompareArgs) -> Result<Planned, CommandError> {
+    let candidates = candidates(ctx, &args.sessions)?;
+    let reference = reference(ctx, args.reference.as_deref())?;
+    let source = args.filter.join(" ");
+    Filter::parse(&source).map_err(|e| filter_error(&source, &e, "authz compare"))?;
+    let reader = open_reader(ctx)?;
+    let selection = select(
+        &reader,
+        ctx.sessions.sessions(),
+        &SelectOptions {
+            filter: &source,
+            methods: args.methods,
+            all: args.all,
+            reference: reference.as_ref(),
+        },
+    )
+    .map_err(|e| CommandError::system(reason::INTERNAL, e))?;
+    drop(reader);
+    let units = selection.targets.iter().map(|t| t.units(&candidates)).sum();
+    Ok(Planned {
+        candidates,
+        reference,
+        selection,
+        units,
+    })
+}
+
+fn summary(c: &ClassCounts) -> String {
+    format!(
+        "{} same, {} different, {} denied, {} blocked, {} skipped",
+        c.same, c.different, c.denied, c.blocked, c.skipped
+    )
+}
+
+fn base(args: &AuthzCompareArgs, p: &Planned, ctx: &EngineCtx) -> AuthzCompared {
+    let job_plan = ctx.jobs.plan(p.units, args.max_requests);
+    let changing_per_session = if args.methods == Methods::All {
+        p.selection.state_changing
+    } else {
+        0
+    };
+    AuthzCompared {
+        job: None,
+        state: "planned".to_owned(),
+        dry_run: false,
+        sessions: p.candidates.iter().map(|s| s.as_str().to_owned()).collect(),
+        reference: p.reference.as_ref().map(|r| r.as_str().to_owned()),
+        methods: args.methods,
+        matched: p.selection.matched,
+        flows: p.selection.targets.len() as u64,
+        not_taken: p.selection.not_taken,
+        skipped_state_changing: p.selection.skipped_state_changing,
+        skipped_no_reference: p
+            .selection
+            .targets
+            .iter()
+            .filter(|t| t.reference.is_none())
+            .count() as u64,
+        state_changing_per_session: changing_per_session,
+        units: p.units,
+        units_left: job_plan.ceiling_left,
+        max_requests: job_plan.max_requests,
+        within_ceiling: job_plan.within_ceiling,
+        sent: 0,
+        counts: ClassCounts::default(),
+        summary: summary(&ClassCounts::default()),
+        rows: Vec::new(),
+    }
+}
+
+/// The words of the confirmation for `--methods all`.
+fn will_send(args: &AuthzCompareArgs, p: &Planned) -> String {
+    let names: Vec<&str> = p.candidates.iter().map(SessionRef::as_str).collect();
+    format!(
+        "authz compare --methods all will send {} state-changing request{} per session (as {}), each also sent twice as its reference session: \
+         methods other than GET and HEAD go out again and may change state on the target; {} requests in all over {} flow{}",
+        p.selection.state_changing,
+        if p.selection.state_changing == 1 { "" } else { "s" },
+        names.join(", "),
+        p.units,
+        p.selection.targets.len(),
+        if p.selection.targets.len() == 1 { "" } else { "s" },
+    )
+    .replace("  ", " ")
+        + if args.all { "" } else { " (one flow per endpoint shape)" }
+}
+
+fn start_error(e: &StartError) -> CommandError {
+    let mut error = CommandError::new(e.class(), e.reason(), e.to_string());
+    if let Some(fix) = e.fix() {
+        error = error.with_fix(fix);
+    }
+    error
+}
+
+fn spec(args: &AuthzCompareArgs, p: &Planned) -> JobSpec {
+    let mut spec = JobSpec::new(
+        JOB_KIND,
+        json!({
+            "sessions": p.candidates.iter().map(SessionRef::as_str).collect::<Vec<_>>(),
+            "reference": p.reference.as_ref().map(SessionRef::as_str),
+            "methods": args.methods,
+            "all": args.all,
+            "flows": p.selection.targets.len(),
+            "units": p.units,
+        }),
+    );
+    if let Some(n) = args.max_requests {
+        spec = spec.max_requests(n);
+    }
+    spec
+}
+
+/// The rows of a finished run, the counts and the first `check` diff.
+fn rows(targets: &[Target], run: &RunOutcome) -> (Vec<CompareRow>, ClassCounts, Option<String>) {
+    let mut out = Vec::new();
+    let mut counts = ClassCounts::default();
+    let mut first_check = None;
+    for (target, flow) in targets.iter().zip(&run.flows) {
+        let marks = notes(target.reference.as_ref(), &flow.cells);
+        for (cell, note) in flow.cells.iter().zip(marks) {
+            match cell.class {
+                "same" => counts.same += 1,
+                "different" => counts.different += 1,
+                "denied" => counts.denied += 1,
+                "blocked" => counts.blocked += 1,
+                _ => counts.skipped += 1,
+            }
+            let diff = match (cell.class, flow.references.first(), cell.candidate) {
+                ("same" | "different", Some(r), Some(c)) => {
+                    Some(format!("teapot flows diff {} {}", r.0, c.0))
+                }
+                _ => None,
+            };
+            if first_check.is_none()
+                && note.is_some_and(|n| n.starts_with("check"))
+                && let Some(d) = &diff
+            {
+                first_check = Some(d.clone());
+            }
+            if out.len() < MAX_ROWS {
+                out.push(row(target, flow, cell, note, diff));
+            }
+        }
+    }
+    (out, counts, first_check)
+}
+
+fn row(
+    target: &Target,
+    flow: &FlowOutcome,
+    cell: &crate::authz::Cell,
+    note: Option<&str>,
+    diff: Option<String>,
+) -> CompareRow {
+    CompareRow {
+        flow: target.flow.0,
+        shape_key: target.shape_key.clone(),
+        method: target.method.clone(),
+        path: target.path.clone(),
+        reference: target.reference.as_ref().map(|r| r.as_str().to_owned()),
+        session: cell.session.clone(),
+        class: cell.class.to_owned(),
+        reason: cell.reason.clone(),
+        status: cell.status,
+        length: cell.length,
+        similarity: cell.similarity,
+        masked: cell.masked,
+        references: flow.references.iter().map(|f| f.0).collect(),
+        candidate: cell.candidate.map(|f| f.0),
+        diff,
+        note: note.map(str::to_owned),
+    }
+}
+
+/// The job's stored result: counts and codes, never a value.
+fn stored(run: &RunOutcome, counts: &ClassCounts, flows: usize) -> serde_json::Value {
+    json!({
+        "flows": flows,
+        "flows_done": run.flows.iter().filter(|f| f.ended.is_none()).count(),
+        "sent": run.sent,
+        "counts": counts,
+        "rows_stored": run.stored,
+        "rows_unstored": run.unstored,
+        "ended_by": run.ended.as_ref().map(|e| e.reason.clone()),
+    })
+}
+
+/// What a finished run says, as the reply or the exit-2 error.
+fn finished(
+    mut out: AuthzCompared,
+    targets: &[Target],
+    run: &RunOutcome,
+    ended: &JobOutcome,
+) -> Result<Reply<AuthzCompared>, CommandError> {
+    let (rows, counts, first_check) = rows(targets, run);
+    out.job = Some(ended.id);
+    ended.state.as_str().clone_into(&mut out.state);
+    out.sent = run.sent;
+    out.counts = counts;
+    out.summary = summary(&counts);
+    out.rows = rows;
+    let done = format!(
+        "job {} ended {}: {} requests sent; {}; {} rows stored for authz matrix",
+        ended.id,
+        ended.state.as_str(),
+        run.sent,
+        out.summary,
+        run.stored
+    );
+    match ended.state.as_str() {
+        "completed" | "budget" | "refused-limit" => {}
+        _ => {
+            return Err(CommandError::system(
+                "job-stopped",
+                format!(
+                    "{done}; the job did not finish ({})",
+                    ended.reason.as_deref().unwrap_or("stopped")
+                ),
+            )
+            .with_advice(Advice::next("teapot jobs list")));
+        }
+    }
+    let mut reply =
+        Reply::new(out.clone()).advise(Advice::new(AdviceLevel::Info, "compared", done));
+    if ended.state.as_str() != "completed" {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            "job-ended",
+            format!(
+                "job {} ended {} before every flow was compared ({}): the rest are `skipped` with `job-ended`",
+                ended.id,
+                ended.state.as_str(),
+                ended.reason.as_deref().unwrap_or("a budget")
+            ),
+        ));
+    }
+    if run.unstored > 0 {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            "rows-unstored",
+            format!(
+                "{} rows could not be stored (capture is not running?): authz matrix will not show them",
+                run.unstored
+            ),
+        ));
+    }
+    if out.counts.same > 0 {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "same",
+            "a `same` marked `check` means another session got the reference's answer: read the diff, then decide",
+        ));
+    }
+    Ok(reply.next(first_check.unwrap_or_else(|| "teapot jobs list".to_owned())))
+}
+
+/// `--dry-run`: the count beside what is left.
+fn dry_run(out: AuthzCompared) -> Reply<AuthzCompared> {
+    let words = format!(
+        "nothing was sent: {} requests for {} flows (2 each for the reference, plus one per other session); {} units left of the pass ceiling; job budget {}",
+        out.units,
+        out.flows,
+        out.units_left
+            .map_or_else(|| "unmetered".to_owned(), |n| n.to_string()),
+        out.max_requests
+    );
+    let short_ceiling = out.within_ceiling == Some(false);
+    let short_budget = out.units > out.max_requests;
+    let mut reply = Reply::new(out).advise(Advice::new(AdviceLevel::Info, "dry-run", words));
+    if short_ceiling {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            "ceiling-short",
+            "the pass's requests ceiling has fewer units left than the comparison needs",
+        ));
+    }
+    if short_budget {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            "budget-short",
+            "the job's request budget is smaller than the comparison needs: raise --max-requests or narrow the filter",
+        ));
+    }
+    reply
+}
+
+async fn compare(
+    ctx: &EngineCtx,
+    args: AuthzCompareArgs,
+) -> Result<Reply<AuthzCompared>, CommandError> {
+    let planned = plan(ctx, &args)?;
+    let threshold = same_similarity(ctx)?;
+    let mut out = base(&args, &planned, ctx);
+    if args.dry_run {
+        out.dry_run = true;
+        return Ok(dry_run(out));
+    }
+    let cx = Cx::current().ok_or_else(|| {
+        CommandError::system(reason::INTERNAL, "authz compare has no runtime context")
+    })?;
+    let job_spec = spec(&args, &planned);
+    let Planned {
+        candidates,
+        selection,
+        ..
+    } = planned;
+    let targets = selection.targets;
+    if args.wait {
+        let job = ctx
+            .jobs
+            .start(&cx, job_spec)
+            .await
+            .map_err(|e| start_error(&e))?;
+        let env = CompareEnv {
+            sender: &ctx.sessions,
+            matcher: ctx.challenges.matcher(),
+            same_similarity: threshold,
+        };
+        let sink = StoreSink::new(ctx.capture.clone());
+        let done = Box::pin(run(
+            &cx,
+            &env,
+            &job.job_ref(),
+            &targets,
+            &candidates,
+            Some(&sink),
+            &ctx.clock,
+        ))
+        .await;
+        let (_, counts, _) = rows(&targets, &done);
+        let ended = job.finish(stored(&done, &counts, targets.len()));
+        return finished(out, &targets, &done, &ended);
+    }
+    let id = in_background(ctx, &cx, job_spec, targets, candidates, threshold).await?;
+    out.job = Some(id);
+    "running".clone_into(&mut out.state);
+    Ok(Reply::new(out)
+        .advise(Advice::new(
+            AdviceLevel::Info,
+            "running",
+            format!(
+                "job {id} runs in the engine; its rows are stored one flow at a time; `teapot jobs list` shows when it ends, `--wait` waits for it"
+            ),
+        ))
+        .next("teapot jobs list"))
+}
+
+/// Without --wait: the job runs on the engine runtime and outlives the
+/// command (`jobs` module docs, "Where the region lives"); its id once it
+/// started.
+async fn in_background(
+    ctx: &EngineCtx,
+    cx: &Cx,
+    job_spec: JobSpec,
+    targets: Vec<Target>,
+    candidates: Vec<SessionRef>,
+    threshold: f64,
+) -> Result<u64, CommandError> {
+    let (tx, mut rx) = oneshot::channel::<Result<u64, CommandError>>();
+    let jobs = ctx.jobs.clone();
+    let sender = ctx.sessions.clone();
+    let matcher = ctx.challenges.matcher();
+    let sink = StoreSink::new(ctx.capture.clone());
+    let clock = ctx.clock.clone();
+    let candidates = Arc::new(candidates);
+    let spawned = ctx.tasks.0.try_spawn_with_cx(move |tcx| async move {
+        let job = match jobs.start(&tcx, job_spec).await {
+            Ok(job) => job,
+            Err(e) => {
+                let _ = tx.send_blocking(Err(start_error(&e)));
+                return;
+            }
+        };
+        let _ = tx.send_blocking(Ok(job.id().0));
+        let env = CompareEnv {
+            sender: &sender,
+            matcher,
+            same_similarity: threshold,
+        };
+        let done = Box::pin(run(
+            &tcx,
+            &env,
+            &job.job_ref(),
+            &targets,
+            &candidates,
+            Some(&sink),
+            &clock,
+        ))
+        .await;
+        let (_, counts, _) = rows(&targets, &done);
+        let ended = job.finish(stored(&done, &counts, targets.len()));
+        tracing::info!(
+            job = ended.id,
+            state = ended.state.as_str(),
+            sent = done.sent,
+            "authz compare ended"
+        );
+    });
+    if let Err(e) = spawned {
+        return Err(CommandError::system(
+            reason::INTERNAL,
+            format!("the comparison's task did not start: {e}"),
+        ));
+    }
+    rx.recv(cx).await.map_err(|_| {
+        CommandError::system(
+            reason::INTERNAL,
+            "the comparison's task ended before it started its job",
+        )
+    })?
+}
+
+impl Handler<EngineCtx> for AuthzCompare {
+    fn run(
+        ctx: &EngineCtx,
+        args: AuthzCompareArgs,
+    ) -> impl Future<Output = Result<Reply<AuthzCompared>, CommandError>> + Send {
+        compare(ctx, args)
+    }
+
+    fn confirm_detail(ctx: &EngineCtx, args: &AuthzCompareArgs) -> Option<String> {
+        if args.methods != Methods::All {
+            return None;
+        }
+        let planned = plan(ctx, args).ok()?;
+        Some(will_send(args, &planned))
+    }
+}

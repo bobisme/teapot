@@ -640,7 +640,14 @@ pub const TOPICS: &[Topic] = &[
                 "teapot flows list 'host:app.example.test'",
             ),
             // bn-yur1: authz compare.
-
+            step(
+                "Count what replaying them as bob and as nobody costs (2 units per endpoint plus one per session)",
+                "teapot authz compare 'host:app.example.test' --sessions bob,anon --dry-run",
+            ),
+            step(
+                "Replay them and read one line per endpoint and session (`same` marked `check` is the one to look at)",
+                "teapot authz compare 'host:app.example.test' --sessions bob,anon --wait",
+            ),
             // bn-10kq: authz matrix.
         ],
     },

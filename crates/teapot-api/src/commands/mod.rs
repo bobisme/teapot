@@ -206,6 +206,7 @@ pub const ALL: &[Describe] = &[
     // bn-k64x: sessions resume.
     CommandInfo::of::<sessions::SessionsResume>,
     // bn-yur1: authz compare.
+    CommandInfo::of::<authz_compare::AuthzCompare>,
     // bn-10kq: authz matrix.
     // bn-2mm2: macros list|show|remove.
     CommandInfo::of::<macros::MacrosList>,

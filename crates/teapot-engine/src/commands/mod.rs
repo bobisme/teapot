@@ -383,6 +383,7 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-k64x: sessions resume.
     Registry::register::<teapot_api::commands::sessions::SessionsResume>,
     // bn-yur1: authz compare.
+    Registry::register::<teapot_api::commands::authz_compare::AuthzCompare>,
     // bn-10kq: authz matrix.
     // bn-2mm2: macros list|show|remove.
     Registry::register::<teapot_api::commands::macros::MacrosList>,

@@ -28,9 +28,7 @@
 //!   the parts that differ between the two answers vary on their own.
 //! - `same_similarity`: the threshold, `[authz] same-similarity` (default
 //!   [`DEFAULT_SAME_SIMILARITY`]). The config key is declared by bn-yur1
-//!   (`store/config/authz.rs`), which passes it in here.
-//!   // bn-yur1: declare `[authz] same-similarity` and pass it as
-//!   // `Context::same_similarity`.
+//!   (`store/config/authz.rs`); `authz compare` passes it in here.
 //! - `limits`: the diff limits; the similarity is the diff module's
 //!   `token_similarity` under a `Budget`.
 //!

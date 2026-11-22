@@ -179,10 +179,11 @@ pub(super) fn read_file(path: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// What one replay sends.
-struct Built {
-    message: Message,
-    destination: Destination,
+/// What one replay sends. bn-yur1: `authz compare` builds its requests
+/// with [`build`] too (no edits), so a comparison sends what a replay would.
+pub(crate) struct Built {
+    pub(crate) message: Message,
+    pub(crate) destination: Destination,
     /// The source flow's request body completeness, for raw stored bytes.
     source_body: Option<Completeness>,
     notes: Vec<String>,
@@ -317,7 +318,7 @@ fn edited(
     })
 }
 
-fn build(
+pub(crate) fn build(
     reader: &FlowReader,
     id: FlowId,
     flow: &Flow,
