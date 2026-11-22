@@ -22,9 +22,20 @@
 //!   (`crate::findings`), with the run's point, endpoint, session and job,
 //!   tested `scanned`; evidence only from flows this run sent.
 //!
+//! - `ctx:timing{...}` (bn-bgg0): the measurement of `crate::scan::timing`
+//!   on the host's exclusive timing lane ([`JobRef::timing_lane`]): every
+//!   payload is written first (a skip refuses before the lane is taken),
+//!   then each probe is admitted by the lane ([`TimingLane::admit`]: one at
+//!   a time, the job's budget, stop and window) and sent through the same
+//!   session sender, never retried, waiting at most its delay plus
+//!   `timing::SLACK` and cut `timing::GRACE` later. The lane is let go when
+//!   the measurement ends, on every path (the lane is dropped: a refusal,
+//!   an error, an ended job, a cancelled Lua job or scan). Probes count
+//!   against the run's timing allowance (`check_ctx::TIMING_PROBES`, for a
+//!   check that declares `timing = true`) and in [`ActiveOutcome::sent`].
+//!
 //! `ctx:differs` runs in the check state (`teapot_core::baseline`), not
-//! here. `ctx:timing` is bn-bgg0's (`crate::scan::timing`), added after
-//! bn-2hj1 (sequential edit).
+//! here.
 //!
 //! The response a check sees is bounded before it crosses to the check
 //! thread: the decoded body at `check_ctx::MAX_BODY` bytes, the headers at
@@ -42,7 +53,9 @@ use serde_json::Value;
 use teapot_api::registry::CommandError;
 use teapot_core::decode::{Limits as DecodeLimits, decode_body};
 use teapot_core::edit::{ApplyOptions, EditList};
-use teapot_core::findings::{Endpoint, Evidence, FindingSource, TestKind};
+use teapot_core::findings::{
+    Confidence, Endpoint, Evidence, EvidenceRole, FindingSource, TestKind,
+};
 use teapot_core::flow::body::Completeness;
 use teapot_core::flow::{Destination, FlowId, Headers, Origin, Request};
 use teapot_core::points::{self, Point, write};
@@ -52,7 +65,7 @@ use teapot_core::shape::{Input, Shape};
 use teapot_lua::api::check::CheckReg;
 use teapot_lua::api::check_ctx::{
     ActiveCall, CheckOp, CheckResponse, CheckValue, GivenBaseline, MAX_BODY, MAX_REPORTS,
-    PointEdit, ReportRequest, ResponseClass,
+    PointEdit, ReportRequest, ResponseClass, TIMING_PROBES, TimingRequest, TimingResult,
 };
 use teapot_lua::handoff::{BodyState, FlowSnapshot};
 use teapot_lua::ops::{
@@ -61,8 +74,9 @@ use teapot_lua::ops::{
 
 use crate::engine::EngineCtx;
 use crate::findings::{CheckInfo, CheckReport, point_ref};
-use crate::jobs::{AdmitError, JobEnded, JobRef, RequestTarget};
+use crate::jobs::{AdmitError, JobEnded, JobRef, ProbeError, RequestTarget, TimingLane};
 use crate::replay::{Message, Outcome, Send};
+use crate::scan::timing::{self, Interrupted, Measurement, Outcome as TimingOutcome, Probe};
 use crate::sessions::{SendOptions, SessionRequest, SessionSendError};
 use crate::stop::WorkKind;
 
@@ -87,6 +101,10 @@ pub const REPORT_LIMIT: &str = "report-limit";
 
 /// The reason of `ctx:send` in a run with no point.
 pub const NO_POINT: &str = "no-point";
+
+/// bn-bgg0: the reason of `ctx:timing` from a check that does not declare
+/// `timing = true` (the scan's estimate counts no timing for it).
+pub const TIMING_NOT_DECLARED: &str = "timing-not-declared";
 
 // ---- What a scan hands over -------------------------------------------------------
 
@@ -291,6 +309,8 @@ struct RunState {
     own: BTreeSet<FlowId>,
     baseline: Option<Arc<[CheckResponse]>>,
     ended: Option<JobEnded>,
+    /// bn-bgg0: `ctx:timing` probes admitted (against `TIMING_PROBES`).
+    timing: u32,
 }
 
 impl RunState {
@@ -443,6 +463,7 @@ pub async fn run(cx: &Cx, engine: &EngineCtx, job: JobId, op: CheckOp) -> OpResu
         CheckOp::Baseline => baseline(cx, engine, &call).await,
         CheckOp::Report(report) => report_one(cx, engine, &call, &report).await,
         // bn-bgg0: `CheckOp::Timing` (the exclusive timing lane).
+        CheckOp::Timing(request) => Box::pin(timing(cx, engine, job, &call, &request)).await,
         _ => Err(OpError {
             code: 1,
             reason: "not-available".to_owned(),
@@ -495,32 +516,12 @@ async fn send(cx: &Cx, engine: &EngineCtx, call: &Active, edit: &PointEdit) -> O
             ),
         ));
     }
-    let target = &run.target;
-    let outcome = write::write(
-        &target.source(),
-        point,
-        &edit.payload,
-        &write::Options { jwt: edit.jwt },
-        None,
-    );
-    let Some(edited) = outcome.edited else {
-        state(call).refused += 1;
-        let skip = outcome
-            .report
-            .skip
-            .map_or("not-written", write::SkipReason::as_str);
-        return response(CheckResponse::refused(
-            skip,
-            format!(
-                "the payload cannot be written at point {}: {skip}",
-                point.id.as_str()
-            ),
-        ));
-    };
-    let body = edited.body().map(<[u8]>::to_vec);
-    let message = Message::Request {
-        request: Box::new(edited.request),
-        body,
+    let message = match written(&run.target, point, edit) {
+        Ok(message) => message,
+        Err(refusal) => {
+            state(call).refused += 1;
+            return response(*refusal);
+        }
     };
     let label = format!("scan {} at {}", run.check.id, point.id.as_str());
     state(call).attempts += 1;
@@ -531,9 +532,226 @@ async fn send(cx: &Cx, engine: &EngineCtx, call: &Active, edit: &PointEdit) -> O
         message,
         label,
         Kind::Payload,
+        None,
     ))
     .await;
     answer.map(|r| OpValue::Check(CheckValue::Response(Box::new(r))))
+}
+
+/// The request with `edit` written at `point` (always from the original);
+/// the refusal when the point cannot take it.
+fn written(
+    target: &ActiveTarget,
+    point: &Point,
+    edit: &PointEdit,
+) -> Result<Message, Box<CheckResponse>> {
+    let outcome = write::write(
+        &target.source(),
+        point,
+        &edit.payload,
+        &write::Options { jwt: edit.jwt },
+        None,
+    );
+    let Some(edited) = outcome.edited else {
+        let skip = outcome
+            .report
+            .skip
+            .map_or("not-written", write::SkipReason::as_str);
+        return Err(Box::new(CheckResponse::refused(
+            skip,
+            format!(
+                "the payload cannot be written at point {}: {skip}",
+                point.id.as_str()
+            ),
+        )));
+    };
+    let body = edited.body().map(<[u8]>::to_vec);
+    Ok(Message::Request {
+        request: Box::new(edited.request),
+        body,
+    })
+}
+
+/// bn-bgg0: a `ctx:timing` that measured nothing (data, no unit).
+fn timing_refused(call: &Active, word: &str, message: String) -> OpResult {
+    state(call).refused += 1;
+    Ok(OpValue::Check(CheckValue::Timing(Box::new(
+        TimingResult::refused(word, message),
+    ))))
+}
+
+/// bn-bgg0: what a `ctx:timing` needs before it takes the lane.
+struct TimingReady {
+    /// The run's timing probes before this measurement.
+    before: u32,
+    /// What the run's timing allowance has left.
+    left: u32,
+    /// The control, then the two delays, written at the point.
+    messages: Vec<Message>,
+    /// The lane's and every probe's label.
+    label: String,
+}
+
+/// bn-bgg0: every refusal a `ctx:timing` can meet before the lane (no
+/// point, undeclared, no allowance left, a payload the point cannot take),
+/// with nothing held and nothing sent.
+fn timing_ready(call: &Active, request: &TimingRequest) -> Result<TimingReady, OpResult> {
+    let run = &call.run;
+    let Some(point) = &run.point else {
+        return Err(timing_refused(
+            call,
+            NO_POINT,
+            "this run tests the endpoint as a whole: it has no point to write at".to_owned(),
+        ));
+    };
+    if !run.check.timing {
+        return Err(timing_refused(
+            call,
+            TIMING_NOT_DECLARED,
+            format!(
+                "check {} does not declare `timing = true` in t.check.active, so the scan's estimate counts no timing requests for it",
+                run.check.id
+            ),
+        ));
+    }
+    let before = state(call).timing;
+    let left = TIMING_PROBES.saturating_sub(before);
+    if left < timing::BASE_PROBES {
+        return Err(timing_refused(
+            call,
+            PAYLOAD_CEILING,
+            format!(
+                "check {}: a timing measurement needs {} requests and the run's timing allowance ({TIMING_PROBES}) has {left} left",
+                run.check.id,
+                timing::BASE_PROBES
+            ),
+        ));
+    }
+    // Every payload is written before the lane is taken: a point that
+    // cannot take one refuses with nothing held and nothing sent.
+    let mut messages = Vec::with_capacity(3);
+    for edit in [&request.control, &request.delays[0].0, &request.delays[1].0] {
+        match written(&run.target, point, edit) {
+            Ok(message) => messages.push(message),
+            Err(refusal) => {
+                let word = refusal.refused.unwrap_or_default();
+                return Err(timing_refused(
+                    call,
+                    &word,
+                    refusal.message.unwrap_or_default(),
+                ));
+            }
+        }
+    }
+    Ok(TimingReady {
+        before,
+        left,
+        messages,
+        label: format!("timing {} at {}", run.check.id, point.id.as_str()),
+    })
+}
+
+/// bn-bgg0: `ctx:timing{...}` (module doc; the measurement is
+/// `crate::scan::timing`). `job` is the Lua job (the round orders' seed).
+async fn timing(
+    cx: &Cx,
+    engine: &EngineCtx,
+    job: JobId,
+    call: &Active,
+    request: &TimingRequest,
+) -> OpResult {
+    let run = &call.run;
+    let TimingReady {
+        before,
+        left,
+        messages,
+        label,
+    } = match timing_ready(call, request) {
+        Ok(ready) => ready,
+        Err(refused) => return refused,
+    };
+    let delays = [request.delays[0].1, request.delays[1].1];
+    let cap = engine.sessions.replay().settings().time.head;
+    let destination = &run.target.destination;
+    let target = RequestTarget::new(
+        destination.scheme.as_str(),
+        destination.host.clone(),
+        destination.port,
+    );
+    let hold = timing::hold_for(delays, cap);
+    let lane = match run.job.timing_lane(cx, label.clone(), &target, hold).await {
+        Ok(lane) => lane,
+        Err(AdmitError::Ended(ended)) => {
+            let error = ended_error(&ended);
+            state(call).ended = Some(ended);
+            return Err(error);
+        }
+        Err(AdmitError::Skipped(skipped)) => {
+            return timing_refused(call, skipped.reason, skipped.message);
+        }
+    };
+    let mut measurement = Measurement::new(delays, timing::seed_of(job.0, before), left);
+    let mut evidence: Vec<(CheckResponse, EvidenceRole)> = Vec::new();
+    while let Some(probe) = measurement.next_probe() {
+        let (message, asked, role) = match probe {
+            Probe::Control => (
+                messages[0].clone(),
+                std::time::Duration::ZERO,
+                EvidenceRole::Control,
+            ),
+            Probe::Delay(i) => (messages[1 + i].clone(), delays[i], EvidenceRole::Evidence),
+        };
+        let seen = lane.relayed_seen();
+        state(call).timing += 1;
+        let on = OnLane {
+            lane: &lane,
+            wait: timing::wait_for(asked, cap),
+        };
+        // An ended job returns here with `?`: the lane is dropped with it.
+        let r = Box::pin(send_message(
+            cx,
+            engine,
+            call,
+            message,
+            label.clone(),
+            Kind::Timing,
+            Some(on),
+        ))
+        .await?;
+        let disturbed = lane.relayed_seen() > seen;
+        match r.class {
+            ResponseClass::Answered => {
+                measurement.record(r.elapsed, disturbed);
+                evidence.push((r, role));
+            }
+            ResponseClass::Blocked => measurement.interrupt(Interrupted::Blocked),
+            ResponseClass::Unknown => measurement.interrupt(Interrupted::NoAnswer),
+            ResponseClass::Refused => {
+                let word = r.refused.unwrap_or_default();
+                measurement.interrupt(if word == crate::jobs::lanes::LANE_EXPIRED {
+                    Interrupted::LaneExpired
+                } else {
+                    Interrupted::Refused(word)
+                });
+            }
+        }
+    }
+    lane.release();
+    let verdict = measurement.verdict();
+    let confidence =
+        (verdict.outcome == TimingOutcome::Confirmed).then_some(if verdict.tentative {
+            Confidence::Tentative
+        } else {
+            Confidence::Firm
+        });
+    Ok(OpValue::Check(CheckValue::Timing(Box::new(TimingResult {
+        verdict: verdict.outcome.as_str().to_owned(),
+        reason: verdict.reason,
+        message: verdict.message,
+        confidence,
+        detail: verdict.detail,
+        evidence,
+    }))))
 }
 
 const fn profile_word(profile: Profile) -> &'static str {
@@ -551,6 +769,90 @@ const fn profile_word(profile: Profile) -> &'static str {
 enum Kind {
     Payload,
     Baseline,
+    /// bn-bgg0: a `ctx:timing` probe (counted as a payload send).
+    Timing,
+}
+
+/// bn-bgg0: a probe on a held timing lane, and how long it waits.
+#[derive(Clone, Copy)]
+struct OnLane<'a> {
+    lane: &'a TimingLane,
+    wait: std::time::Duration,
+}
+
+/// One admission for a check's send: through the job's gate, or (bn-bgg0)
+/// on a held timing lane. The outer error is the job's end; the inner one
+/// is a refusal the check sees as data.
+async fn admit_one(
+    cx: &Cx,
+    call: &Active,
+    label: &str,
+    target: &RequestTarget,
+    on_lane: Option<OnLane<'_>>,
+) -> Result<Result<crate::jobs::Admission, CheckResponse>, OpError> {
+    let job = &call.run.job;
+    let admitted = match on_lane {
+        None => job
+            .admit(cx, label.to_owned(), target)
+            .await
+            .map_err(ProbeError::Admit),
+        Some(on) => on.lane.admit(cx, label.to_owned()).await,
+    };
+    match admitted {
+        Ok(a) => Ok(Ok(a)),
+        Err(ProbeError::Admit(AdmitError::Ended(ended))) => {
+            let error = ended_error(&ended);
+            state(call).ended = Some(ended);
+            Err(error)
+        }
+        Err(ProbeError::Admit(AdmitError::Skipped(skipped))) => {
+            state(call).refused += 1;
+            Ok(Err(CheckResponse::refused(skipped.reason, skipped.message)))
+        }
+        // bn-bgg0: the lane ended: by a stop of the job (its end), or by
+        // its hold's time (data: nothing was sent).
+        Err(ProbeError::Lapsed(lapsed)) => {
+            if let Some(ended) = ending_of(job, &lapsed.message) {
+                let error = ended_error(&ended);
+                state(call).ended = Some(ended);
+                return Err(error);
+            }
+            Ok(Err(CheckResponse::refused(lapsed.reason, lapsed.message)))
+        }
+    }
+}
+
+/// The send itself. `None` (bn-bgg0) when a timing probe was cut at its
+/// wait: it waits at most `wait` for its head and between body reads, and
+/// is cut `GRACE` later whatever the peer does (a body that drips for
+/// ever). Never retried: the options leave `retry_unknown_once` off.
+async fn deliver(
+    cx: &Cx,
+    engine: &EngineCtx,
+    request: SessionRequest,
+    on_lane: Option<OnLane<'_>>,
+) -> Option<Result<crate::sessions::SessionSent, SessionSendError>> {
+    // Boxed: a send's future is large (clippy large_futures).
+    match on_lane {
+        None => Some(Box::pin(engine.sessions.send(cx, request)).await),
+        Some(on) => {
+            let sessions = engine.sessions.with_response_timeout(on.wait);
+            let sending = Box::pin(sessions.send(cx, request));
+            asupersync::time::timeout(cx.now(), on.wait + timing::GRACE, sending)
+                .await
+                .ok()
+        }
+    }
+}
+
+/// The job's end when a stop reached it (`None`: it goes on).
+fn ending_of(job: &JobRef, message: &str) -> Option<JobEnded> {
+    job.ending().map(|state| JobEnded {
+        id: job.id().0,
+        state,
+        reason: "stopped".to_owned(),
+        message: message.to_owned(),
+    })
 }
 
 async fn send_message(
@@ -560,6 +862,7 @@ async fn send_message(
     message: Message,
     label: String,
     kind: Kind,
+    on_lane: Option<OnLane<'_>>,
 ) -> Result<CheckResponse, OpError> {
     let run = &call.run;
     let job = &run.job;
@@ -569,22 +872,14 @@ async fn send_message(
         destination.host.clone(),
         destination.port,
     );
-    let admission = match job.admit(cx, label.clone(), &request_target).await {
-        Ok(a) => a,
-        Err(AdmitError::Ended(ended)) => {
-            let error = ended_error(&ended);
-            state(call).ended = Some(ended);
-            return Err(error);
-        }
-        Err(AdmitError::Skipped(skipped)) => {
-            state(call).refused += 1;
-            return Ok(CheckResponse::refused(skipped.reason, skipped.message));
-        }
+    let admission = match admit_one(cx, call, &label, &request_target, on_lane).await? {
+        Ok(admission) => admission,
+        Err(refusal) => return Ok(refusal),
     };
     {
         let mut st = state(call);
         match kind {
-            Kind::Payload => st.sent += 1,
+            Kind::Payload | Kind::Timing => st.sent += 1,
             Kind::Baseline => st.baselines += 1,
         }
     }
@@ -598,8 +893,20 @@ async fn send_message(
     send.job = Some(job.id());
     let options = SendOptions::default().in_job(job.clone());
     let request = SessionRequest::new(send, run.session.clone()).with_options(options);
-    // Boxed: a send's future is large (clippy large_futures).
-    let answered = match Box::pin(engine.sessions.send(cx, request)).await {
+    let Some(delivered) = deliver(cx, engine, request, on_lane).await else {
+        // bn-bgg0: a timing probe cut at its wait: written, no whole
+        // answer; counted as sent, an error of the job, never sent again.
+        admission.sent();
+        job.error();
+        let mut r = CheckResponse::refused(
+            "outcome-unknown",
+            "no whole answer within the timing probe's wait; it is not sent again",
+        );
+        r.class = ResponseClass::Unknown;
+        r.refused = None;
+        return Ok(r);
+    };
+    let answered = match delivered {
         Ok(answered) => answered,
         Err(error) => {
             let e = CommandError::from(&error);
@@ -786,6 +1093,7 @@ async fn baseline(cx: &Cx, engine: &EngineCtx, call: &Active) -> OpResult {
             message.clone(),
             label,
             Kind::Baseline,
+            None,
         ))
         .await?;
         if matches!(r.class, ResponseClass::Answered | ResponseClass::Blocked) {

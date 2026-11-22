@@ -117,6 +117,25 @@ impl OpRunner for Fake {
                 })));
                 return;
             }
+            // bn-bgg0: a confirmation with one control and one delay as
+            // evidence.
+            CheckOp::Timing(_) => {
+                self.seen.lock().expect("lock").push(op);
+                done(Ok(OpValue::Check(CheckValue::Timing(Box::new(
+                    TimingResult {
+                        verdict: TimingResult::CONFIRMED.to_owned(),
+                        reason: None,
+                        message: "confirmed".to_owned(),
+                        confidence: Some(Confidence::Firm),
+                        detail: serde_json::json!({"tolerance_ms": 50}),
+                        evidence: vec![
+                            (answered(b"c", 50), EvidenceRole::Control),
+                            (answered(b"d", 51), EvidenceRole::Evidence),
+                        ],
+                    },
+                )))));
+                return;
+            }
         };
         self.seen.lock().expect("lock").push(op);
         done(Ok(OpValue::Check(CheckValue::Response(Box::new(value)))));
@@ -162,6 +181,33 @@ t.check.active{
     }) do
       local ok, e = pcall(f)
       bad[#bad + 1] = { ok = ok, reason = type(e) == "table" and e.reason or tostring(e), message = type(e) == "table" and e.message or nil }
+    end
+    out.bad = bad
+    return out
+  end,
+}
+t.check.active{
+  id = "probe.timing", title = "Timing", severity = "high", timing = true,
+  run = function(ctx)
+    local t = ctx:timing{ control = "1", delays = { { ctx.point:with("1 AND SLEEP(3)"), 3 }, { "1 AND SLEEP(6)", 6.5 } } }
+    local out = { confirmed = t.confirmed, verdict = t.verdict, reason = t.reason,
+                  confidence = t.confidence, tolerance = t.detail.tolerance_ms,
+                  evidence = #t.evidence, role = t.evidence[1].role }
+    local rep = ctx:report{ confidence = t.confidence, evidence = t.evidence, detail = { timing = t.detail } }
+    out.finding = rep.finding
+    local bad = {}
+    for _, args in ipairs({
+      { control = "1" },
+      { control = "1", delays = { { "a", 3 } } },
+      { control = "1", delays = { { "a", 3 }, { "b", 3 } } },
+      { control = "1", delays = { { "a", 0 }, { "b", 3 } } },
+      { control = "1", delays = { { "a", 11 }, { "b", 3 } } },
+      { control = "1", delays = { { "a", "3" }, { "b", 4 } } },
+      { control = 7.5, delays = { { "a", 3 }, { "b", 4 } } },
+      { control = "1", delays = { { "a", 3 }, { "b", 4 } }, extra = 1 },
+    }) do
+      local ok, e = pcall(ctx.timing, ctx, args)
+      bad[#bad + 1] = ok and "ok" or e.reason
     end
     out.bad = bad
     return out
@@ -327,7 +373,7 @@ fn a_check_sends_compares_and_reports_through_its_ctx() {
     assert_eq!(out["refused"], "out-of-scope");
     assert_eq!(out["refused_class"], "refused");
     assert_eq!(out["refused_diff"], false);
-    assert_eq!(out["timing"], "not-available");
+    assert_eq!(out["timing"], "bad-argument", "an empty ctx:timing table");
     assert_eq!(
         (&out["finding"], &out["new"]),
         (&serde_json::json!(5), &serde_json::json!(true))
@@ -394,6 +440,53 @@ fn a_scan_given_baseline_compares_and_is_evidence() {
         flows[..2],
         [(40, EvidenceRole::Baseline), (41, EvidenceRole::Baseline)]
     );
+}
+
+#[test]
+fn ctx_timing_reaches_the_runner_once_and_its_result_feeds_a_report() {
+    let (out, seen) = run("probe.timing");
+    assert_eq!(out["confirmed"], true, "{out}");
+    assert_eq!(out["verdict"], "confirmed", "{out}");
+    assert!(out["reason"].is_null(), "{out}");
+    assert_eq!(out["confidence"], "firm", "{out}");
+    assert_eq!(out["tolerance"], 50, "{out}");
+    assert_eq!(out["evidence"], 2, "{out}");
+    assert_eq!(out["role"], "control", "{out}");
+    assert_eq!(out["finding"], 5, "{out}");
+    assert_eq!(
+        out["bad"],
+        serde_json::json!(vec!["bad-argument"; 8]),
+        "no bad table reaches the engine: {out}"
+    );
+    assert_eq!(seen.len(), 2, "one timing, one report: {seen:?}");
+    let CheckOp::Timing(req) = &seen[0] else {
+        panic!("a timing op: {seen:?}");
+    };
+    assert_eq!(req.control.payload, b"1");
+    assert_eq!(req.delays[0].0.payload, b"1 AND SLEEP(3)");
+    assert_eq!(req.delays[0].1, Duration::from_secs(3));
+    assert_eq!(req.delays[1].1, Duration::from_millis(6_500));
+    let CheckOp::Report(report) = &seen[1] else {
+        panic!("a report: {seen:?}");
+    };
+    let flows: Vec<(u64, EvidenceRole)> =
+        report.evidence.iter().map(|e| (e.flow.0, e.role)).collect();
+    assert_eq!(
+        flows,
+        [(50, EvidenceRole::Control), (51, EvidenceRole::Evidence)]
+    );
+    assert_eq!(report.detail["timing"]["tolerance_ms"], 50);
+}
+
+#[test]
+fn a_timing_check_declares_one_measurement_to_the_planner() {
+    let regs = register(
+        "t.check.active{ id = 'a.t', title = 'x', severity = 'low', timing = true, run = function() end }\n\
+         t.check.active{ id = 'a.u', title = 'x', severity = 'low', run = function() end }",
+    )
+    .expect("loads");
+    assert_eq!(regs[0].spec().map(|s| s.timing), Some(TIMING_PROBES));
+    assert_eq!(regs[1].spec().map(|s| s.timing), Some(0));
 }
 
 #[test]

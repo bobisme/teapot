@@ -1,5 +1,1014 @@
-//! Lab tests of the timing lane (`teapot_engine::scan::timing`).
+//! Lab tests of the timing lane's measurement (`ctx:timing`,
+//! `teapot_engine::scan::timing`). Owner: bn-bgg0 (M5,
+//! notes/m5-layout.md).
 //!
-//! On virtual
-//! time: a delay confirmed alone, jitter never confirmed, other jobs held
-//! while the lane is taken. Owner: bn-bgg0 (M5, notes/m5-layout.md).
+//! Two kinds of test:
+//!
+//! - **Simulated hosts over seeds** (no engine, no time passes): the
+//!   measurement the engine drives, fed by the testbed's own jitter
+//!   sequence (`race::jitter_ms`, 100 to 400 ms whatever the payload) and
+//!   its own sleeper reading (`race::injected_sleep`) with a seeded network
+//!   jitter on top, over 100 seeds each.
+//! - **A real engine** (`engine::run`, as `check_ctx.rs` runs it) with a
+//!   scan job and [`run_active`] as a scan calls it, against the testbed
+//!   (its sleeper and its jitter endpoint) and against a small peer here on
+//!   loopback that records when each request arrived and when its answer
+//!   began, so exclusivity and the lane's release are read at the peer.
+//!   Delays are hundreds of milliseconds and the proxy's response timeout
+//!   is 2 s, so a hostile peer ends a probe within 3 s. Nothing asserts on
+//!   how fast this machine is: the verdicts and the request counts at the
+//!   peer, and the order of the peer's own records.
+
+use std::io::{Read as _, Write as _};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use teapot_api::registry::{ClientKind, CollectItems, Confirmation};
+use teapot_api::socket::client::{ClientConfig, Connection};
+use teapot_api::socket::protocol::Hello;
+use teapot_core::dirs::Env;
+use teapot_core::flow::FlowId;
+use teapot_core::points::{self, Location, Parts, extract};
+use teapot_core::scan::{FlowInput, FlowMeta, Options as PlanOptions, Profile, ScanPlan};
+use teapot_core::shape::{Input, Shape};
+use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
+use teapot_engine::jobs::{JobCounters, JobSpec};
+use teapot_engine::lua::ops::check::{ActiveOutcome, ActiveRun, ActiveTarget, run_active};
+use teapot_engine::lua::ops::flows;
+use teapot_engine::scan::timing::{
+    BASE_PROBES, Measurement, Outcome, PROBES, Probe, Verdict, hold_for,
+};
+use teapot_engine::stop::JobId as StopJobId;
+use teapot_lua::ops::OpValue;
+use teapot_store::open::open_read;
+use teapot_store::project::ProjectDir;
+use teapot_testbed::endpoints::app::race::{injected_sleep, jitter_ms, seed_for};
+use teapot_testbed::server::Testbed;
+
+/// A hang guard for every wait in this file, not a performance bound.
+const GUARD: Duration = Duration::from_secs(90);
+
+/// The proxy's response timeout in the lab's config: the longest a timing
+/// probe waits for its answer.
+const CAP: Duration = Duration::from_secs(2);
+
+const MS: Duration = Duration::from_millis(1);
+
+// ---- Simulated hosts over a hundred seeds ------------------------------------------
+
+/// Drives one measurement against a simulated host: `answer(i, probe)` is
+/// the answer time of the `i`th request.
+fn simulate(
+    delays: [Duration; 2],
+    seed: u64,
+    mut answer: impl FnMut(u64, Probe) -> Duration,
+) -> (Verdict, u32) {
+    let mut m = Measurement::new(delays, seed, PROBES);
+    let mut i = 0;
+    while let Some(probe) = m.next_probe() {
+        m.record(answer(i, probe), false);
+        i += 1;
+    }
+    (m.verdict(), m.sent())
+}
+
+/// The testbed sleeper's delay for a payload, as its handler reads `q`.
+fn sleeper(payload: &str) -> Duration {
+    let escaped: String = payload
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'(' | b')' | b'.' | b'-' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    injected_sleep(&escaped).unwrap_or_default()
+}
+
+#[test]
+fn the_testbed_jitter_never_confirms_over_a_hundred_seeds_and_the_sleeper_always_does() {
+    // What checks ask for (bn-3v0p, bn-1stm), and delays as tight as the
+    // jitter itself.
+    let realistic = [
+        ("x' AND SLEEP(3)-- ", 3_000 * MS),
+        ("x' AND SLEEP(6)-- ", 6_000 * MS),
+    ];
+    let tight = [
+        ("x' AND SLEEP(0.2)-- ", 200 * MS),
+        ("x' AND SLEEP(0.4)-- ", 400 * MS),
+    ];
+    // The lab's own (`DELAYS`).
+    let lab = [
+        ("x' AND SLEEP(0.5)-- ", 500 * MS),
+        ("x' AND SLEEP(1)-- ", 1_000 * MS),
+    ];
+    let mut inconclusive = 0;
+    for seed in 0..100_u64 {
+        let jitter_seed = seed_for("jitter") ^ seed;
+        for set in [realistic, tight, lab] {
+            let delays = [set[0].1, set[1].1];
+            // The jitter endpoint: 100 to 400 ms, whatever the payload.
+            let (v, _) = simulate(delays, seed, |i, _| {
+                Duration::from_millis(jitter_ms(jitter_seed, i))
+            });
+            assert_ne!(
+                v.outcome,
+                Outcome::Confirmed,
+                "seed {seed}: the jitter confirmed: {}",
+                v.message
+            );
+            inconclusive += u32::from(v.outcome == Outcome::Inconclusive);
+            // The sleeper: its own reading of the payload, plus a seeded
+            // network jitter: the whole of the testbed's for the realistic
+            // delays, a tenth of it for the short ones (a sleeper behind
+            // 300 ms of jitter cannot be told at 200 ms, and says so).
+            let scale = if set == realistic { 1 } else { 10 };
+            let (v, sent) = simulate(delays, seed, |i, probe| {
+                let asked = match probe {
+                    Probe::Control => Duration::ZERO,
+                    Probe::Delay(d) => sleeper(set[d].0),
+                };
+                asked + Duration::from_millis(jitter_ms(jitter_seed, i) / scale)
+            });
+            assert_eq!(
+                v.outcome,
+                Outcome::Confirmed,
+                "seed {seed}: the sleeper did not confirm: {}",
+                v.message
+            );
+            assert_eq!(sent, BASE_PROBES, "seed {seed}");
+        }
+    }
+    // The tight delays sit inside the jitter's spread: most of them are
+    // ruled out by the spread before a delay payload is sent.
+    assert!(inconclusive > 50, "{inconclusive}");
+}
+
+#[test]
+fn the_sleepers_reading_is_the_one_the_simulation_uses() {
+    assert_eq!(sleeper("x' AND SLEEP(0.2)-- "), 200 * MS);
+    assert_eq!(sleeper("x' AND SLEEP(6)-- "), 6_000 * MS);
+    assert_eq!(sleeper("x"), Duration::ZERO);
+}
+
+// ---- A peer that records what overlapped -------------------------------------------
+
+/// One request the peer read: when its head was read and when its answer
+/// began (before the answer's bytes, so a request that only follows the
+/// answer always starts later).
+#[derive(Debug, Clone)]
+struct Visit {
+    /// Its place in the peer's log.
+    n: usize,
+    q: String,
+    start: Instant,
+    answered: Option<Instant>,
+}
+
+/// A loopback HTTP/1.1 peer, one request per connection. `q` decides:
+/// `!hang...` never answers (until the client goes), `!drip...` sends a
+/// head and one body byte every 100 ms for ever, `!cut...` sends a head
+/// promising 100 bytes, three of them, and closes; anything else answers
+/// after the `SLEEP(n)` it holds (at most 10 s).
+struct Peer {
+    addr: SocketAddr,
+    visits: Arc<Mutex<Vec<Visit>>>,
+    done: Arc<AtomicBool>,
+    accept: Option<JoinHandle<()>>,
+}
+
+impl Peer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let visits = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let (v, d) = (Arc::clone(&visits), Arc::clone(&done));
+        let accept = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if d.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(stream) = stream else { continue };
+                let v = Arc::clone(&v);
+                std::thread::spawn(move || serve(stream, &v));
+            }
+        });
+        Self {
+            addr,
+            visits,
+            done,
+            accept: Some(accept),
+        }
+    }
+
+    fn visits(&self) -> Vec<Visit> {
+        self.visits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(accept) = self.accept.take() {
+            let _ = accept.join();
+        }
+    }
+}
+
+/// Percent escapes and `+` decoded; a bad escape stays as it is.
+fn decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let hex = s
+            .get(i + 1..i + 3)
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (b[i], hex) {
+            (b'+', _) => out.push(b' '),
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 2;
+            }
+            (c, _) => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn q_of(target: &str) -> String {
+    let query = target.split_once('?').map_or("", |(_, query)| query);
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("q="))
+        .map_or_else(String::new, decode)
+}
+
+fn sleep_of(q: &str) -> Duration {
+    let upper = q.to_ascii_uppercase();
+    upper
+        .find("SLEEP(")
+        .and_then(|at| {
+            let rest = &upper[at + 6..];
+            rest.split(')').next()?.trim().parse::<f64>().ok()
+        })
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map_or(Duration::ZERO, |s| Duration::from_secs_f64(s.min(10.0)))
+}
+
+fn serve(mut stream: TcpStream, visits: &Mutex<Vec<Visit>>) {
+    let _ = stream.set_read_timeout(Some(GUARD));
+    let mut head = Vec::new();
+    let mut buf = [0_u8; 4096];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => head.extend_from_slice(&buf[..n]),
+        }
+        if head.len() > 64 * 1024 {
+            return;
+        }
+    }
+    let text = String::from_utf8_lossy(&head).into_owned();
+    let target = text.split(' ').nth(1).unwrap_or_default().to_owned();
+    let q = q_of(&target);
+    let at = {
+        let mut v = visits.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = v.len();
+        v.push(Visit {
+            n,
+            q: q.clone(),
+            start: Instant::now(),
+            answered: None,
+        });
+        v.len() - 1
+    };
+    let answered = || {
+        visits.lock().unwrap_or_else(PoisonError::into_inner)[at].answered = Some(Instant::now());
+    };
+    if q.starts_with("!hang") {
+        // Until the client gives up.
+        while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
+        answered();
+        return;
+    }
+    if q.starts_with("!drip") {
+        answered();
+        let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n",
+        );
+        let guard = Instant::now() + GUARD;
+        while Instant::now() < guard {
+            std::thread::sleep(Duration::from_millis(100));
+            if stream.write_all(b"1\r\na\r\n").is_err() {
+                break;
+            }
+        }
+        return;
+    }
+    if q.starts_with("!cut") {
+        answered();
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc");
+        return;
+    }
+    std::thread::sleep(sleep_of(&q));
+    answered();
+    let body = b"{\"results\":0}";
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(body);
+}
+
+/// No visit that `timed` picks overlaps any other visit, at the peer.
+fn assert_alone(visits: &[Visit], timed: impl Fn(&Visit) -> bool) {
+    for (i, t) in visits.iter().enumerate().filter(|(_, v)| timed(v)) {
+        let t_end = t.answered.expect("a timed probe was answered");
+        for (j, o) in visits.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let o_end = o.answered.unwrap_or(t_end);
+            assert!(
+                !(o.start < t_end && t.start < o_end),
+                "visit {j} ({:?}) overlapped timed visit {i} ({:?})",
+                o.q,
+                t.q
+            );
+        }
+    }
+}
+
+/// Every other visit after the timed ones arrived before the lane could
+/// have run out on its own: the lane was let go, not expired. The lane
+/// was granted once the host drained, so no earlier than the answer of the
+/// last other visit that began before the first timed one; on its own it
+/// would have lasted `hold` (what the measurement asked for) from there.
+fn assert_released(visits: &[Visit], timed: impl Fn(&Visit) -> bool, hold: Duration) {
+    let first = visits
+        .iter()
+        .filter(|v| timed(v))
+        .map(|v| v.start)
+        .min()
+        .expect("a timed visit");
+    let last = visits
+        .iter()
+        .filter(|v| timed(v))
+        .map(|v| v.answered.unwrap_or(v.start))
+        .max()
+        .expect("a timed visit");
+    let Some(granted) = visits
+        .iter()
+        .filter(|v| !timed(v) && v.start < first)
+        .filter_map(|v| v.answered)
+        .max()
+    else {
+        return;
+    };
+    let after: Vec<&Visit> = visits
+        .iter()
+        .filter(|v| !timed(v) && v.start > last)
+        .collect();
+    for v in after {
+        assert!(
+            v.start < granted + hold,
+            "a request waited for the lane's end, not its release"
+        );
+    }
+}
+
+// ---- A real engine -----------------------------------------------------------------
+
+struct Lab {
+    _tmp: tempfile::TempDir,
+    project: PathBuf,
+    testbed: Testbed,
+    started: Started,
+    thread: JoinHandle<Result<Stopped, EngineError>>,
+}
+
+/// One run as a test asks for it.
+#[derive(Clone)]
+struct Ask {
+    flow: FlowId,
+    check: &'static str,
+    point: (Location, &'static str),
+    options: points::Options,
+}
+
+impl Ask {
+    fn new(flow: FlowId, check: &'static str, point: (Location, &'static str)) -> Self {
+        Self {
+            flow,
+            check,
+            point,
+            options: points::Options::default(),
+        }
+    }
+
+    fn q(flow: FlowId, check: &'static str) -> Self {
+        Self::new(flow, check, (Location::Query, "q"))
+    }
+}
+
+/// One scan job's runs as they came back.
+struct JobRun {
+    /// `None`: the run was cancelled by the test.
+    outcomes: Vec<Option<ActiveOutcome>>,
+    counters: JobCounters,
+}
+
+impl Lab {
+    fn start(scripts: &[(&str, &str)]) -> Self {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let project = root.join("p");
+        std::fs::create_dir_all(project.join(".teapot")).expect("project dir");
+        std::fs::create_dir_all(root.join("run")).expect("run dir");
+        let dir = root.join("config/teapot/scripts");
+        std::fs::create_dir_all(&dir).expect("scripts dir");
+        for (name, text) in scripts {
+            std::fs::write(dir.join(format!("{name}.lua")), text).expect("script");
+        }
+        std::fs::write(
+            project.join(".teapot/config.toml"),
+            format!(
+                "[proxy]\nport = 0\nworkers = 2\nupstream-response-timeout-secs = {}\n\n[jobs]\nrate = 200\nconcurrency = 8\n",
+                CAP.as_secs()
+            ),
+        )
+        .expect("config");
+        let env = Env::new()
+            .with("XDG_RUNTIME_DIR", root.join("run"))
+            .with("XDG_DATA_HOME", root.join("data"))
+            .with("XDG_STATE_HOME", root.join("state"))
+            .with("XDG_CONFIG_HOME", root.join("config"));
+        let mut opts = EngineOptions::new(ProjectDir::new(&project), env);
+        opts.handle_signals = false;
+        opts.log = None;
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            engine::run(opts, |started| {
+                tx.send(started.clone()).expect("send started");
+            })
+        });
+        let started = rx.recv_timeout(GUARD).expect("the engine started");
+        let testbed = Testbed::start().expect("testbed");
+        let lab = Self {
+            _tmp: tmp,
+            project,
+            testbed,
+            started,
+            thread,
+        };
+        lab.ok("scope.add", &json!({"target": "127.0.0.1"}));
+        lab
+    }
+
+    fn ok(&self, command: &str, args: &Value) -> Value {
+        let mut conn = Connection::connect(
+            &self.started.control_socket,
+            &Hello::new(ClientKind::Cli, None),
+            &ClientConfig::default(),
+        )
+        .expect("control socket");
+        conn.call(
+            command,
+            args,
+            Confirmation::Yes,
+            &mut CollectItems::default(),
+        )
+        .unwrap_or_else(|e| panic!("{command}: {e:?}"))
+        .value
+    }
+
+    fn requests(&self) -> u64 {
+        self.testbed.recorder().request_count()
+    }
+
+    /// One GET through the proxy to `origin`; the stored flow's id once it
+    /// can be read.
+    fn base(&self, origin: SocketAddr, path: &str) -> FlowId {
+        let mut stream = TcpStream::connect(self.started.listener).expect("connect");
+        stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+        write!(
+            stream,
+            "GET http://{origin}{path} HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"
+        )
+        .expect("write");
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).expect("read");
+        assert!(reply.starts_with(b"HTTP/1.1 "), "a response");
+        let deadline = Instant::now() + GUARD;
+        let sql = format!(
+            "SELECT coalesce(max(m.flow_id), 0) FROM messages m JOIN flows f ON f.id = m.flow_id \
+             WHERE m.target LIKE '%{}' AND f.origin = 'proxy'",
+            path.replace('\'', "''")
+        );
+        loop {
+            let id = self.query(&sql);
+            let flow = FlowId(u64::try_from(id).expect("an id"));
+            if id > 0
+                && matches!(
+                    flows::get(&*self.started.engine, flow),
+                    Ok(OpValue::Flow(f)) if f.flow.response.is_some()
+                )
+            {
+                return flow;
+            }
+            assert!(Instant::now() < deadline, "the base flow was never stored");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn query(&self, sql: &str) -> i64 {
+        let conn = open_read(&ProjectDir::new(&self.project)).expect("reader");
+        conn.query_row(sql, [], |r| r.get::<_, i64>(0)).expect(sql)
+    }
+
+    /// Starts one scan job running every ask at once. The job's id comes
+    /// first; then the runs. `cancel_after`: each run is dropped (as a
+    /// cancelled scan drops it) that long after it began.
+    fn spawn(
+        &self,
+        asks: Vec<Ask>,
+        cancel_after: Option<Duration>,
+    ) -> (mpsc::Receiver<u64>, mpsc::Receiver<Result<JobRun, String>>) {
+        let engine = Arc::clone(&self.started.engine);
+        let (id_tx, id_rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        self.started
+            .engine
+            .tasks
+            .0
+            .try_spawn_with_cx(move |cx| async move {
+                let result = async {
+                    let registry = engine.checks.registry(&engine.lua.scripts());
+                    let handle = engine
+                        .jobs
+                        .start(&cx, JobSpec::new("scan", json!({})).max_requests(1_000))
+                        .await
+                        .map_err(|e| format!("job: {e}"))?;
+                    let _ = id_tx.send(handle.job_ref().id().0);
+                    let mut runs = Vec::new();
+                    for ask in asks {
+                        let Ok(OpValue::Flow(snapshot)) = flows::get(&*engine, ask.flow) else {
+                            return Err(format!("flow {} not readable", ask.flow.0));
+                        };
+                        let target = ActiveTarget::from_snapshot(Arc::new(*snapshot), &ask.options)
+                            .map_err(|e| e.to_string())?;
+                        let (location, name) = ask.point;
+                        let point = target
+                            .points
+                            .iter()
+                            .find(|p| p.location == location && p.name == name)
+                            .cloned()
+                            .ok_or_else(|| format!("no point {name}"))?;
+                        let entry = registry
+                            .get(ask.check)
+                            .ok_or_else(|| format!("no check {}", ask.check))?;
+                        runs.push(ActiveRun {
+                            job: handle.job_ref(),
+                            session: None,
+                            script: entry.origin.script().unwrap_or_default().to_owned(),
+                            check: entry.check.clone(),
+                            profile: Profile::Standard,
+                            target: Arc::new(target),
+                            point: Some(point),
+                            baseline: None,
+                            probe: None,
+                        });
+                    }
+                    let futures = runs.into_iter().map(|run| {
+                        let engine = Arc::clone(&engine);
+                        let cx = cx.clone();
+                        async move {
+                            let running = run_active(&cx, &engine, run);
+                            match cancel_after {
+                                None => Some(running.await),
+                                Some(after) => {
+                                    asupersync::time::timeout(cx.now(), after, Box::pin(running))
+                                        .await
+                                        .ok()
+                                }
+                            }
+                        }
+                    });
+                    let outcomes = join_all(futures.collect()).await;
+                    let counters = handle.job_ref().counters();
+                    let _ = handle.finish(json!({}));
+                    Ok(JobRun { outcomes, counters })
+                }
+                .await;
+                let _ = tx.send(result);
+            })
+            .expect("spawn");
+        (id_rx, rx)
+    }
+
+    fn run(&self, asks: Vec<Ask>) -> JobRun {
+        let (_, rx) = self.spawn(asks, None);
+        wait(&rx)
+    }
+
+    fn stop(self) {
+        self.started.shutdown.request();
+        self.thread
+            .join()
+            .expect("engine thread")
+            .expect("engine stopped cleanly");
+    }
+}
+
+fn wait(rx: &mpsc::Receiver<Result<JobRun, String>>) -> JobRun {
+    rx.recv_timeout(GUARD)
+        .expect("the runs returned")
+        .unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Polls every future to the end, together.
+async fn join_all<F: std::future::Future>(futures: Vec<F>) -> Vec<F::Output> {
+    let mut slots: Vec<Option<std::pin::Pin<Box<F>>>> =
+        futures.into_iter().map(|f| Some(Box::pin(f))).collect();
+    let mut out: Vec<Option<F::Output>> = slots.iter().map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (slot, done) in slots.iter_mut().zip(out.iter_mut()) {
+            if let Some(f) = slot {
+                match f.as_mut().poll(cx) {
+                    std::task::Poll::Ready(v) => {
+                        *done = Some(v);
+                        *slot = None;
+                    }
+                    std::task::Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    })
+    .await;
+    out.into_iter().map(|v| v.expect("ready")).collect()
+}
+
+fn value(outcome: Option<&ActiveOutcome>) -> &Value {
+    outcome
+        .expect("the run was not cancelled")
+        .result
+        .as_ref()
+        .unwrap_or_else(|e| panic!("the run failed: {e}"))
+}
+
+/// The delays every lab timing check asks for.
+const DELAYS: [Duration; 2] = [Duration::from_millis(500), Duration::from_millis(1_000)];
+
+const CHECKS: &str = r#"local t = require("teapot")
+local function result(r)
+  return { confirmed = r.confirmed, verdict = r.verdict, reason = r.reason, message = r.message,
+           confidence = r.confidence, sent = r.detail.sent, tolerance = r.detail.tolerance_ms,
+           rounds = r.detail.rounds and #r.detail.rounds or 0, evidence = #r.evidence }
+end
+t.check.active{
+  id = "lab.timing", title = "Time-based", severity = "high", timing = true, payloads = 0,
+  run = function(ctx)
+    local r = ctx:timing{ control = "x' AND 1=1-- t",
+      delays = { { ctx.point:with("x' AND SLEEP(0.5)-- t"), 0.5 }, { "x' AND SLEEP(1)-- t", 1 } } }
+    local out = result(r)
+    if r.confirmed then
+      local rep = ctx:report{ confidence = r.confidence, evidence = r.evidence, detail = { timing = r.detail } }
+      out.finding = rep.finding
+    end
+    local again = ctx:timing{ control = "x", delays = { { "a", 0.5 }, { "b", 1 } } }
+    out.again, out.again_reason = again.verdict, again.reason
+    return out
+  end,
+}
+t.check.active{
+  id = "lab.hostile", title = "Hostile peer", severity = "high", timing = true,
+  run = function(ctx)
+    local mode = "!" .. ctx.point.value
+    return result(ctx:timing{ control = "ok", delays = { { mode, 0.5 }, { mode .. "2", 1 } } })
+  end,
+}
+t.check.active{
+  id = "lab.host", title = "A delay rewrites the Host", severity = "high", timing = true,
+  run = function(ctx)
+    return result(ctx:timing{ control = ctx.point.value, delays = { { "evil.example", 0.5 }, { ctx.point.value, 1 } } })
+  end,
+}
+t.check.active{
+  id = "lab.undeclared", title = "No timing declared", severity = "high",
+  run = function(ctx)
+    return result(ctx:timing{ control = "x", delays = { { "a", 0.5 }, { "b", 1 } } })
+  end,
+}
+t.check.active{
+  id = "lab.busy", title = "Busy", severity = "info", payloads = 4,
+  run = function(ctx)
+    for i = 1, 4 do ctx:send(ctx.point:with("busy SLEEP(0.1) " .. i)) end
+    return { done = true }
+  end,
+}
+t.check.active{
+  id = "lab.after", title = "After", severity = "info", payloads = 1,
+  run = function(ctx)
+    return { class = ctx:send(ctx.point:with("after")).class }
+  end,
+}
+"#;
+
+fn is_timed(v: &Visit) -> bool {
+    !v.q.starts_with("busy") && v.q != "after" && v.q != "1"
+}
+
+// ---- The sleeper confirms, the jitter does not; units and the estimate ---------------
+
+#[test]
+fn the_testbed_sleeper_confirms_alone_the_jitter_does_not_and_every_probe_is_a_counted_unit() {
+    let lab = Lab::start(&[("lab", CHECKS)]);
+    let origin = lab.testbed.http_addr();
+    let sleeper = lab.base(origin, "/app/race/sleep?q=1");
+    let jitter = lab.base(origin, "/app/race/jitter?q=1");
+    let before = lab.requests();
+    let run = lab.run(vec![Ask::q(sleeper, "lab.timing")]);
+    let at_peer = lab.requests() - before;
+    let out = value(run.outcomes[0].as_ref());
+    assert_eq!(out["verdict"], "confirmed", "{out}");
+    assert_eq!(out["confirmed"], true, "{out}");
+    assert_eq!(out["confidence"], "firm", "{out}");
+    assert_eq!(out["rounds"], 2, "{out}");
+    assert_eq!(out["sent"], u64::from(BASE_PROBES), "{out}");
+    assert_eq!(out["evidence"], u64::from(BASE_PROBES), "{out}");
+    assert!(out["finding"].as_i64().is_some(), "{out}");
+    // A second measurement does not fit the run's allowance: refused, and
+    // nothing more reaches the peer.
+    assert_eq!(out["again"], "refused", "{out}");
+    assert_eq!(out["again_reason"], "payload-ceiling", "{out}");
+    // Every probe reached the peer once and is a unit of the job.
+    assert_eq!(at_peer, u64::from(BASE_PROBES), "never retried");
+    assert_eq!(run.counters.sent, at_peer);
+    assert_eq!(run.counters.units, at_peer);
+    assert_eq!(run.outcomes[0].as_ref().map(|o| o.sent), Some(BASE_PROBES));
+
+    let before = lab.requests();
+    let run = lab.run(vec![Ask::q(jitter, "lab.timing")]);
+    let out = value(run.outcomes[0].as_ref());
+    assert_ne!(out["verdict"], "confirmed", "{out}");
+    assert!(out["finding"].is_null(), "{out}");
+    // Both of the run's measurements (the second fits what the first left
+    // of the allowance): every probe at the peer once, each a unit.
+    let sent = u64::from(run.outcomes[0].as_ref().map_or(0, |o| o.sent));
+    assert!(sent <= u64::from(PROBES), "{sent}");
+    assert_eq!(lab.requests() - before, sent);
+    assert_eq!(run.counters.units, sent);
+
+    // The estimate counts one measurement for every work item of a check
+    // that declares `timing = true`, and none for one that does not.
+    let registry = lab
+        .started
+        .engine
+        .checks
+        .registry(&lab.started.engine.lua.scripts());
+    let timed = registry
+        .get("lab.timing")
+        .and_then(|e| e.check.spec())
+        .expect("spec");
+    let untimed = registry
+        .get("lab.busy")
+        .and_then(|e| e.check.spec())
+        .expect("spec");
+    assert_eq!(timed.timing, PROBES);
+    let Ok(OpValue::Flow(snapshot)) = flows::get(&*lab.started.engine, sleeper) else {
+        panic!("the base flow");
+    };
+    let request = &snapshot.flow.request;
+    let dest = snapshot.flow.destination.clone().expect("destination");
+    let flow = FlowInput {
+        meta: FlowMeta {
+            id: sleeper.0,
+            shape: Shape::of(&Input::from_request(&dest, request, &[]).expect("shape")),
+            answered: true,
+            in_scope: true,
+            session: None,
+            name_restricted: false,
+        },
+        extraction: extract(&Parts::of(request, b""), &points::Options::default()),
+    };
+    let plan = ScanPlan::build(&[flow], &[timed, untimed], &PlanOptions::default());
+    let items = plan.work().filter(|w| w.check.id == "lab.timing").count();
+    assert!(items > 0);
+    assert_eq!(
+        plan.estimate.stages.timing.at_most,
+        u64::from(PROBES) * u64::try_from(items).expect("count"),
+        "one measurement per work item of the timing check, none for the other"
+    );
+    assert!(plan.estimate.requests.at_most >= plan.estimate.stages.timing.at_most);
+    lab.stop();
+}
+
+// ---- Eight concurrent scan requests: the confirmation is alone at the peer -----------
+
+#[test]
+fn with_eight_concurrent_scan_requests_a_confirmation_sees_one_request_at_a_time_at_the_peer() {
+    let lab = Lab::start(&[("lab", CHECKS)]);
+    let peer = Peer::start();
+    let flow = lab.base(peer.addr, "/peer?q=1");
+    let mut asks: Vec<Ask> = (0..8).map(|_| Ask::q(flow, "lab.busy")).collect();
+    asks.insert(2, Ask::q(flow, "lab.timing"));
+    let run = lab.run(asks);
+    let out = value(run.outcomes[2].as_ref());
+    assert_eq!(out["verdict"], "confirmed", "{out}");
+    let visits = peer.visits();
+    let timed: Vec<&Visit> = visits.iter().filter(|v| is_timed(v)).collect();
+    assert_eq!(timed.len(), BASE_PROBES as usize, "{timed:?}");
+    // The busy requests really were concurrent: some overlapped others.
+    let busy: Vec<&Visit> = visits.iter().filter(|v| v.q.starts_with("busy")).collect();
+    assert_eq!(busy.len(), 32);
+    let overlapping = busy.iter().enumerate().any(|(i, a)| {
+        busy.iter().enumerate().any(|(j, b)| {
+            i != j
+                && a.start < b.answered.unwrap_or(b.start)
+                && b.start < a.answered.unwrap_or(a.start)
+        })
+    });
+    assert!(overlapping, "the scan's own requests ran at once");
+    // Each timing probe was alone at the peer, and the lane let the host
+    // go when the measurement ended.
+    assert_alone(&visits, is_timed);
+    assert_released(&visits, is_timed, hold_for(DELAYS, CAP));
+    drop(peer);
+    lab.stop();
+}
+
+// ---- Hostile peers end at the wait, and the host is let go ----------------------------
+
+#[test]
+fn a_peer_that_never_answers_drips_for_ever_or_cuts_the_answer_ends_the_measurement_and_lets_the_host_go()
+ {
+    let lab = Lab::start(&[("lab", CHECKS)]);
+    let peer = Peer::start();
+    let after = lab.base(peer.addr, "/peer?q=1");
+    for mode in ["hang", "drip", "cut"] {
+        let flow = lab.base(peer.addr, &format!("/peer?q={mode}"));
+        let mark = peer.visits().len();
+        let (timing, other) = with_other(
+            &lab,
+            &peer,
+            Ask::q(flow, "lab.hostile"),
+            after,
+            None,
+            |_| {},
+        );
+        let out = value(timing.outcomes[0].as_ref());
+        assert_eq!(out["verdict"], "inconclusive", "{mode}: {out}");
+        assert_eq!(out["reason"], "no-answer", "{mode}: {out}");
+        assert_eq!(value(other.outcomes[0].as_ref())["class"], "answered");
+        // The hostile probe was sent once (never retried), and counted.
+        let visits = peer.visits();
+        let hostile = visits
+            .iter()
+            .filter(|v| v.n >= mark && v.q.starts_with('!'))
+            .count();
+        assert_eq!(hostile, 1, "{mode}: {visits:?}");
+        assert_eq!(
+            timing.counters.units,
+            out["sent"].as_u64().expect("sent"),
+            "{mode}"
+        );
+        assert_scenario(&peer, mark, |v| v.q == "ok" || v.q.starts_with('!'));
+    }
+    drop(peer);
+    lab.stop();
+}
+
+/// Runs `ask` in one scan job and, once its first probe reached the peer,
+/// another job's `lab.after` to the same host (held by the lane); `between`
+/// gets the first job's id then. Both jobs' runs.
+fn with_other(
+    lab: &Lab,
+    peer: &Peer,
+    ask: Ask,
+    after: FlowId,
+    cancel_after: Option<Duration>,
+    between: impl FnOnce(u64),
+) -> (JobRun, JobRun) {
+    let mark = peer.visits().len();
+    let (id, timing) = lab.spawn(vec![ask], cancel_after);
+    let id = id.recv_timeout(GUARD).expect("job id");
+    let deadline = Instant::now() + GUARD;
+    while !peer.visits().iter().any(|v| v.n >= mark && v.q == "ok") {
+        assert!(Instant::now() < deadline, "the measurement never began");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (_, other) = lab.spawn(vec![Ask::q(after, "lab.after")], None);
+    between(id);
+    (wait(&timing), wait(&other))
+}
+
+/// A scenario's timing probes were alone at the peer, and the request
+/// after them went once the lane was let go (not when it ran out).
+fn assert_scenario(peer: &Peer, mark: usize, timed: impl Fn(&Visit) -> bool) {
+    let visits = peer.visits();
+    let timed = |v: &Visit| v.n >= mark && timed(v);
+    assert!(visits.iter().any(&timed), "the scenario sent probes");
+    let last = visits.iter().filter(|v| timed(v)).map(|v| v.start).max();
+    let after = visits
+        .iter()
+        .filter(|v| v.n >= mark && v.q == "after")
+        .map(|v| v.start)
+        .max();
+    assert!(after > last, "the other request went after: {visits:?}");
+    assert_alone(&visits, timed);
+    assert_released(&visits, timed, hold_for(DELAYS, CAP));
+}
+
+// ---- Every other way out lets the host go ---------------------------------------------
+
+#[test]
+fn a_stop_a_cancelled_scan_and_a_refusal_each_let_the_host_go() {
+    let lab = Lab::start(&[("lab", CHECKS)]);
+    let peer = Peer::start();
+    let hang = lab.base(peer.addr, "/peer?q=hang");
+    let after = lab.base(peer.addr, "/peer?q=1");
+    let probe = |v: &Visit| v.q == "ok" || v.q.starts_with('!');
+
+    // `jobs stop` mid-measurement: the run raises the job's end.
+    let mark = peer.visits().len();
+    let engine = Arc::clone(&lab.started.engine);
+    let (stopped, other) = with_other(
+        &lab,
+        &peer,
+        Ask::q(hang, "lab.hostile"),
+        after,
+        None,
+        move |id| {
+            let _ = engine.jobs.stop_job(StopJobId(id), "jobs stop");
+        },
+    );
+    match &stopped.outcomes[0].as_ref().expect("not cancelled").result {
+        Err(e) => assert!(e.to_string().contains("stopped"), "{e}"),
+        Ok(v) => panic!("the stop raised nothing: {v}"),
+    }
+    assert_eq!(value(other.outcomes[0].as_ref())["class"], "answered");
+    assert_scenario(&peer, mark, probe);
+
+    // A scan cancelled mid-measurement drops its run, and the lane with it.
+    let mark = peer.visits().len();
+    let (cancelled, other) = with_other(
+        &lab,
+        &peer,
+        Ask::q(hang, "lab.hostile"),
+        after,
+        Some(Duration::from_millis(1_500)),
+        |_| {},
+    );
+    assert!(cancelled.outcomes[0].is_none(), "cancelled");
+    assert_eq!(value(other.outcomes[0].as_ref())["class"], "answered");
+    assert_scenario(&peer, mark, probe);
+
+    // A delay the gate refuses mid-measurement ends it as data.
+    let host = lab.base(peer.addr, "/peer?q=ok");
+    let mut ask = Ask::new(host, "lab.host", (Location::Header, "host"));
+    ask.options = points::Options {
+        headers: vec!["Host".to_owned()],
+        session_cookies: Vec::new(),
+    };
+    let mark = peer.visits().len();
+    let (run, other) = with_other(&lab, &peer, ask, after, None, |_| {});
+    let out = value(run.outcomes[0].as_ref());
+    assert_eq!(out["verdict"], "refused", "{out}");
+    assert_eq!(out["reason"], "host-disagrees", "{out}");
+    assert_eq!(value(other.outcomes[0].as_ref())["class"], "answered");
+    assert_scenario(&peer, mark, probe);
+
+    // Undeclared: refused before any lane, nothing sent.
+    let before = peer.visits().len();
+    let run = lab.run(vec![Ask::q(after, "lab.undeclared")]);
+    let out = value(run.outcomes[0].as_ref());
+    assert_eq!(
+        (&out["verdict"], &out["reason"]),
+        (&json!("refused"), &json!("timing-not-declared")),
+        "{out}"
+    );
+    assert_eq!(peer.visits().len(), before);
+    assert_eq!(run.counters.units, 0);
+    drop(peer);
+    lab.stop();
+}

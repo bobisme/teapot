@@ -108,6 +108,9 @@ impl OpRunner for Fake {
                 finding: 5,
                 new: true,
             },
+            // bn-bgg0: the reflected-xss check never issues ctx:timing, so
+            // this fake runner never receives a Timing op.
+            CheckOp::Timing(_) => unreachable!("the reflected-xss check does not use ctx:timing"),
         };
         self.seen.lock().expect("lock").push(op);
         done(Ok(OpValue::Check(value)));
