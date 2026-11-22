@@ -105,10 +105,10 @@ const PATH_SHOWN: usize = 200;
 /// Most request-body bytes read to decide a flow's shape.
 const SHAPE_BODY: usize = 1024 * 1024;
 
-/// How often a write waits for the job's row (written by its own thread),
-/// and how long each wait is.
-const ROW_TRIES: u32 = 100;
-const ROW_WAIT: Duration = Duration::from_millis(20);
+/// A guard only: `Jobs::start` returns once the job's row is written
+/// (bn-2tqj), so result rows never find it missing on the normal path.
+/// When they do, the write is tried once more after this wait.
+const ROW_GUARD_WAIT: Duration = Duration::from_millis(500);
 
 /// One flow to compare.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -876,18 +876,20 @@ impl StoreSink {
         Self { capture }
     }
 
-    /// Writes `rows`, waiting (bounded) for the job's own row first.
+    /// Writes `rows`. The job's own row is written already (`Jobs::start`);
+    /// should it be missing, the write is tried once more after
+    /// [`ROW_GUARD_WAIT`].
     ///
     /// # Errors
     ///
     /// The writer's error, as text (capture not running, the job's row
-    /// never written).
+    /// not written).
     pub async fn write(&self, cx: &Cx, rows: Vec<NewResult>) -> Result<usize, String> {
         if rows.is_empty() {
             return Ok(0);
         }
         let rows = Arc::new(rows);
-        for _ in 0..ROW_TRIES {
+        for last in [false, true] {
             let batch = Arc::clone(&rows);
             let done = self
                 .capture
@@ -895,13 +897,14 @@ impl StoreSink {
                 .map_err(|e| e.to_string())?;
             match done {
                 Ok(n) => return Ok(n),
-                Err(InsertError::JobNotRecorded(_)) => {
-                    asupersync::time::sleep(cx.now(), ROW_WAIT).await;
+                Err(InsertError::JobNotRecorded(_)) if !last => {
+                    tracing::warn!("authz compare: the job's row is missing; trying once more");
+                    asupersync::time::sleep(cx.now(), ROW_GUARD_WAIT).await;
                 }
                 Err(e) => return Err(e.to_string()),
             }
         }
-        Err("the job's row was not written in time".to_owned())
+        Err("the job's row was not written".to_owned())
     }
 }
 

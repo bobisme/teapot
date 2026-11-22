@@ -453,15 +453,17 @@ fn dry_run(
     Ok(planned)
 }
 
-/// Ends the job `failed` with the runner's reason and answers its error.
-fn failed(
+/// Ends the job `failed` with the runner's reason and answers its error,
+/// once the end row is readable (bn-2tqj).
+async fn failed(
+    (ctx, cx): (&EngineCtx, &Cx),
     job: crate::jobs::JobHandle,
     failure: &crate::macros::run::RunFailure,
     stored: serde_json::Value,
-    sent: u64,
-    step: usize,
+    (sent, step): (u64, usize),
 ) -> CommandError {
     let ended = job.fail(failure.reason(), failure.error.message(), stored);
+    let row = ctx.jobs.end_written(cx, ended.id).await;
     let at = failure
         .step
         .map_or_else(String::new, |s| format!(" at step {s}"));
@@ -470,14 +472,18 @@ fn failed(
     } else {
         String::new()
     };
-    failure.error.clone().with_advice(Advice::new(
+    let error = failure.error.clone().with_advice(Advice::new(
         AdviceLevel::Info,
         "replay-macro-ended",
         format!(
             "job {} ended {}{at}; {sent} of {step} steps sent{held}",
             ended.id, ended.state
         ),
-    ))
+    ));
+    match row.advice(ended.id) {
+        Some(late) => error.with_advice(late),
+        None => error,
+    }
 }
 
 /// The words of the confirmation (`Handler::confirm_detail`): the steps
@@ -584,7 +590,7 @@ pub(super) async fn replay_macro(
             replay.units = sent;
             replay.units_left = ctx.allocator.left();
             let stored = serde_json::to_value(&replay).unwrap_or_else(|_| json!({}));
-            return Err(failed(job, failure, stored, sent, step));
+            return Err(failed((ctx, &cx), job, failure, stored, (sent, step)).await);
         }
         variables = prep.variables;
     }
@@ -625,9 +631,10 @@ pub(super) async fn replay_macro(
     replay.units_left = ctx.allocator.left();
     let stored = serde_json::to_value(&replay).unwrap_or_else(|_| json!({}));
     if let Some(failure) = &edited.failure {
-        return Err(failed(job, failure, stored, sent, step));
+        return Err(failed((ctx, &cx), job, failure, stored, (sent, step)).await);
     }
     let ended = job.finish(stored);
+    let row = ctx.jobs.end_written(&cx, ended.id).await;
     let flow = replay.replayed.flow;
     let destination = literal_destination(&mac.steps[step - 1])
         .map_or_else(String::new, |u| origin_text(&u.destination));
@@ -657,6 +664,9 @@ pub(super) async fn replay_macro(
             "job-ended",
             format!("job {} ended {}", ended.id, ended.state),
         ));
+    }
+    if let Some(late) = row.advice(ended.id) {
+        answer = answer.advise(late);
     }
     for note in applied.notes {
         answer = answer.advise(Advice::new(AdviceLevel::Info, "edit-note", note));

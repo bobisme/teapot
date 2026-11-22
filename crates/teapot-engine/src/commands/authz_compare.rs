@@ -49,7 +49,11 @@ use crate::authz::{
     select,
 };
 use crate::engine::EngineCtx;
-use crate::jobs::{JobOutcome, JobSpec, StartError};
+use crate::jobs::{JobHandle, JobOutcome, JobSpec, StartError};
+
+/// The reason (and the exit-2 error code) of a comparison whose result
+/// rows could not be stored.
+const ROWS_UNSTORED: &str = "rows-unstored";
 
 /// The sessions of `--sessions`, each chosen as `--session` would be.
 fn candidates(ctx: &EngineCtx, text: &str) -> Result<Vec<SessionRef>, CommandError> {
@@ -311,12 +315,56 @@ fn stored(run: &RunOutcome, counts: &ClassCounts, flows: usize) -> serde_json::V
     })
 }
 
-/// What a finished run says, as the reply or the exit-2 error.
+/// Ends the job: `failed` with [`ROWS_UNSTORED`] when result rows could
+/// not be stored (a comparison `authz matrix` cannot show is no result,
+/// lead, bn-2tqj), else as it ended.
+fn end_job(job: JobHandle, targets: &[Target], run: &RunOutcome) -> JobOutcome {
+    let (_, counts, _) = rows(targets, run);
+    let result = stored(run, &counts, targets.len());
+    if run.unstored > 0 {
+        let message = format!(
+            "{} result rows could not be stored, so authz matrix cannot show them",
+            run.unstored
+        );
+        job.fail(ROWS_UNSTORED, &message, result)
+    } else {
+        job.finish(result)
+    }
+}
+
+/// The exit-2 error of a run, if it is one: result rows not stored
+/// (whatever the job's state), or a job that did not finish.
+fn run_error(done: &str, run: &RunOutcome, ended: &JobOutcome) -> Option<CommandError> {
+    if run.unstored > 0 {
+        return Some(CommandError::system(
+            ROWS_UNSTORED,
+            format!(
+                "{done}; {} result rows could not be stored (capture is not running?), so authz matrix cannot show them: the job ended {}",
+                run.unstored,
+                ended.state.as_str()
+            ),
+        ));
+    }
+    match ended.state.as_str() {
+        "completed" | "budget" | "refused-limit" => None,
+        _ => Some(CommandError::system(
+            "job-stopped",
+            format!(
+                "{done}; the job did not finish ({})",
+                ended.reason.as_deref().unwrap_or("stopped")
+            ),
+        )),
+    }
+}
+
+/// What a finished run says, as the reply or the exit-2 error; `late`
+/// is the warning when the job's end row is not readable yet.
 fn finished(
     mut out: AuthzCompared,
     targets: &[Target],
     run: &RunOutcome,
     ended: &JobOutcome,
+    late: Option<Advice>,
 ) -> Result<Reply<AuthzCompared>, CommandError> {
     let (rows, counts, first_check) = rows(targets, run);
     out.job = Some(ended.id);
@@ -333,21 +381,17 @@ fn finished(
         out.summary,
         run.stored
     );
-    match ended.state.as_str() {
-        "completed" | "budget" | "refused-limit" => {}
-        _ => {
-            return Err(CommandError::system(
-                "job-stopped",
-                format!(
-                    "{done}; the job did not finish ({})",
-                    ended.reason.as_deref().unwrap_or("stopped")
-                ),
-            )
-            .with_advice(Advice::next("teapot jobs list")));
+    if let Some(mut error) = run_error(&done, run, ended) {
+        if let Some(late) = late {
+            error = error.with_advice(late);
         }
+        return Err(error.with_advice(Advice::next("teapot jobs list")));
     }
     let mut reply =
         Reply::new(out.clone()).advise(Advice::new(AdviceLevel::Info, "compared", done));
+    if let Some(late) = late {
+        reply = reply.advise(late);
+    }
     if ended.state.as_str() != "completed" {
         reply = reply.advise(Advice::new(
             AdviceLevel::Warn,
@@ -357,16 +401,6 @@ fn finished(
                 ended.id,
                 ended.state.as_str(),
                 ended.reason.as_deref().unwrap_or("a budget")
-            ),
-        ));
-    }
-    if run.unstored > 0 {
-        reply = reply.advise(Advice::new(
-            AdviceLevel::Warn,
-            "rows-unstored",
-            format!(
-                "{} rows could not be stored (capture is not running?): authz matrix will not show them",
-                run.unstored
             ),
         ));
     }
@@ -453,9 +487,10 @@ async fn compare(
             &ctx.clock,
         ))
         .await;
-        let (_, counts, _) = rows(&targets, &done);
-        let ended = job.finish(stored(&done, &counts, targets.len()));
-        return finished(out, &targets, &done, &ended);
+        let ended = end_job(job, &targets, &done);
+        // bn-2tqj: `jobs list` shows the end once this answers.
+        let late = ctx.jobs.end_written(&cx, ended.id).await.advice(ended.id);
+        return finished(out, &targets, &done, &ended, late);
     }
     let id = in_background(ctx, &cx, job_spec, targets, candidates, threshold).await?;
     out.job = Some(id);
@@ -513,8 +548,7 @@ async fn in_background(
             &clock,
         ))
         .await;
-        let (_, counts, _) = rows(&targets, &done);
-        let ended = job.finish(stored(&done, &counts, targets.len()));
+        let ended = end_job(job, &targets, &done);
         tracing::info!(
             job = ended.id,
             state = ended.state.as_str(),
@@ -550,5 +584,62 @@ impl Handler<EngineCtx> for AuthzCompare {
         }
         let planned = plan(ctx, args).ok()?;
         Some(will_send(args, &planned))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use teapot_api::registry::ErrorClass;
+    use teapot_store::jobs::{JobCounters, JobState};
+
+    use super::*;
+
+    fn ended(state: JobState, reason: Option<&str>) -> JobOutcome {
+        JobOutcome {
+            id: 7,
+            kind: JOB_KIND.to_owned(),
+            state,
+            reason: reason.map(str::to_owned),
+            counters: JobCounters::default(),
+            result: json!({}),
+        }
+    }
+
+    /// bn-2tqj (lead): result rows not stored are an error (exit 2), not a
+    /// warning, whatever ended the job; without them a run ends as before.
+    #[test]
+    fn rows_not_stored_are_an_exit_2_error_whatever_ended_the_job() {
+        let unstored = RunOutcome {
+            unstored: 2,
+            stored: 1,
+            ..RunOutcome::default()
+        };
+        for (state, reason) in [
+            (JobState::Failed, Some(ROWS_UNSTORED)),
+            (JobState::Budget, Some("budget-requests")),
+            (JobState::Stopped, Some("operator")),
+        ] {
+            let error = run_error("done", &unstored, &ended(state, reason)).expect("an error");
+            assert_eq!(error.reason(), ROWS_UNSTORED, "{state}");
+            assert_eq!(error.class(), ErrorClass::System, "{state}");
+            assert!(
+                error.message().contains("2 result rows"),
+                "{}",
+                error.message()
+            );
+        }
+        let stored = RunOutcome::default();
+        assert!(run_error("done", &stored, &ended(JobState::Completed, None)).is_none());
+        assert!(
+            run_error(
+                "done",
+                &stored,
+                &ended(JobState::Budget, Some("budget-requests"))
+            )
+            .is_none()
+        );
+        let stopped = run_error("done", &stored, &ended(JobState::Stopped, Some("operator")))
+            .expect("an error");
+        assert_eq!(stopped.reason(), "job-stopped");
     }
 }

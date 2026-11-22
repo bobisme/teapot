@@ -26,8 +26,8 @@
 //!   token never sent again);
 //! - `authz compare` (bn-yur1) where only a lab run makes it
 //!   deterministic: `teapot stop` during a compare, the pass window ending
-//!   during one, result rows waiting for a job row that is late or never
-//!   written (the bounded `JobNotRecorded` retry of `StoreSink`), and a
+//!   during one, a job whose row is late or never written (`Jobs::start`
+//!   waits for it, bounded, bn-2tqj; the one guard wait of `StoreSink`), and a
 //!   CSRF-protected `GET` compared as another session.
 //!
 //! Every assertion about what was sent is made at a peer: the testbed's
@@ -86,7 +86,8 @@ use teapot_engine::gate::load::{self, PassLocation, PassSource};
 use teapot_engine::gate::window::{RequestTime, Window};
 use teapot_engine::gate::{Gate, GateSettings, RelayPolicy};
 use teapot_engine::jobs::{
-    JobRecords, JobRef, JobSpec, Jobs, JobsParts, MemoryRecords, RecordOp, RequestTarget,
+    JobRecords, JobRef, JobSpec, Jobs, JobsParts, MemoryRecords, RecordOp, RequestTarget, RowAck,
+    START_ROW_WAIT, StartError,
 };
 use teapot_engine::macros::run::{MacroEnv, SecretSource, StepOutcome, Variables, run_in_job};
 use teapot_engine::obs::counters::Counters;
@@ -533,14 +534,16 @@ impl Store {
     }
 }
 
-/// Job rows that reach `project.db` late or never: the start rows are held
-/// until [`Self::release`] (never, when `never`), then written through the
-/// store writer as the engine's jobs thread writes them. Ends and counters
-/// are not written (the tests read the job's outcome from its handle).
+/// Job rows that reach `project.db` late or never: the start rows (and
+/// their acknowledgements) are held until [`Self::release`] (never, when
+/// `never`), then written through the store writer as the engine's jobs
+/// thread writes them, and acknowledged. Ends and counters are not written
+/// (the tests read the job's outcome from its handle) and acknowledged at
+/// once.
 struct HeldRows {
     capture: CaptureHandle,
     never: bool,
-    held: Mutex<Vec<NewJob>>,
+    held: Mutex<Vec<(NewJob, RowAck)>>,
 }
 
 impl std::fmt::Debug for HeldRows {
@@ -552,16 +555,17 @@ impl std::fmt::Debug for HeldRows {
 }
 
 impl HeldRows {
-    /// Writes the held start rows now.
+    /// Writes the held start rows now, and acknowledges them.
     fn release(&self) {
-        let held: Vec<NewJob> =
+        let held: Vec<(NewJob, RowAck)> =
             std::mem::take(&mut *self.held.lock().unwrap_or_else(PoisonError::into_inner));
-        for job in held {
+        for (job, ack) in held {
             self.capture
                 .run_on_writer(move |conn, _, _, _| {
                     teapot_store::jobs::insert(conn, &job).expect("job row");
                 })
                 .expect("writer");
+            ack.settle(Ok(()));
         }
     }
 }
@@ -572,14 +576,21 @@ impl JobRecords for HeldRows {
     }
 
     fn write(&self, op: RecordOp) {
-        if let RecordOp::Start(job) = op
-            && !self.never
-        {
+        let _ = self.write_acked(op);
+    }
+
+    fn write_acked(&self, op: RecordOp) -> RowAck {
+        let RecordOp::Start(job) = op else {
+            return RowAck::settled(Ok(()));
+        };
+        let ack = RowAck::new();
+        if !self.never {
             self.held
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push(*job);
+                .push((*job, ack.clone()));
         }
+        ack
     }
 
     fn flush(&self, _within: Duration) -> bool {
@@ -2020,21 +2031,34 @@ fn result_rows(job: u64, sessions: &[&str]) -> Vec<NewResult> {
         .collect()
 }
 
-/// lead (3): `authz_results` rows wait for their job's row, which the jobs
-/// thread writes later. A row that comes late (1 s, inside the bounded
-/// wait of 100 x 20 ms): every result row is stored. One that never comes:
-/// the write fails with its reason after the bound, and nothing is stored.
+/// What [`a_job_starts_once_its_row_is_written_and_not_at_all_when_it_never_is`] saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RowWait {
+    /// The start, or its error (ids come from the process-wide counter, so
+    /// they are left out).
+    started: Result<(), String>,
+    /// From `Jobs::start` called to returned.
+    start_ms: u64,
+    /// Jobs running after the start.
+    active: u64,
+    /// The result rows' write.
+    written: Result<usize, String>,
+    write_ms: u64,
+}
+
+/// bn-2tqj (lead (1), (4)): `Jobs::start` returns only once its row is
+/// written, so `authz_results` rows never wait for it. A row that comes
+/// late (1 s): the start returns then, and every result row is stored at
+/// once. One that never comes: the start fails `NotRecorded` after
+/// `START_ROW_WAIT`, no job runs and nothing is sent; result rows for a job
+/// with no row get the one bounded guard wait of `StoreSink`, then fail
+/// with their reason, and nothing is stored.
 #[test]
-fn result_rows_wait_for_a_slow_job_row_and_fail_loudly_when_it_never_comes() {
+fn a_job_starts_once_its_row_is_written_and_not_at_all_when_it_never_is() {
     for rows in [Rows::Held, Rows::Never] {
         let set = Alice { rows, ..ALICE };
         seeds(|seed| {
             let run = world(seed, set, move |cx, ctl| async move {
-                let handle = ctl
-                    .jobs
-                    .start(&cx, JobSpec::new("authz-compare", json!({})))
-                    .await
-                    .expect("job");
                 let held = ctl.held.clone().expect("held rows");
                 let mut release = cx
                     .spawn(move |tcx| async move {
@@ -2044,30 +2068,74 @@ fn result_rows_wait_for_a_slow_job_row_and_fail_loudly_when_it_never_comes() {
                     })
                     .expect("spawn");
                 let begun = cx.now().as_nanos();
-                let sink = StoreSink::new(ctl.capture.clone());
-                let written = sink
-                    .write(&cx, result_rows(handle.id().0, &["alice", "anon", "admin"]))
+                let started = ctl
+                    .jobs
+                    .start(&cx, JobSpec::new("authz-compare", json!({})))
                     .await;
-                let took = ms_since(&cx, begun);
+                let start_ms = ms_since(&cx, begun);
+                let active = ctl.jobs.active_count();
+                let (started, handle) = match started {
+                    Ok(handle) => (Ok(()), Some(handle)),
+                    Err(e) => {
+                        assert!(matches!(e, StartError::NotRecorded(_)), "{e:?}");
+                        // The words name the job's id: kept out of the trace.
+                        let words = e.to_string();
+                        assert!(words.contains("not written"), "{words}");
+                        assert!(words.contains("nothing was sent"), "{words}");
+                        (
+                            Err(teapot_api::registry::Failure::reason(&e).to_owned()),
+                            None,
+                        )
+                    }
+                };
+                let begun = cx.now().as_nanos();
+                let sink = StoreSink::new(ctl.capture.clone());
+                // The failed start's id has no row either.
+                let job = handle.as_ref().map_or(u64::MAX >> 1, |h| h.id().0);
+                let written = sink
+                    .write(&cx, result_rows(job, &["alice", "anon", "admin"]))
+                    .await;
+                let write_ms = ms_since(&cx, begun);
                 release.join(&cx).await.expect("joined");
-                let _ = handle.finish(json!({}));
-                (written, took)
+                if let Some(handle) = handle {
+                    let _ = handle.finish(json!({}));
+                }
+                RowWait {
+                    started,
+                    start_ms,
+                    active,
+                    written,
+                    write_ms,
+                }
             });
             let t = &run.output;
-            let (written, took) = &t.out;
+            let w = &t.out;
+            let bound = u64::try_from(START_ROW_WAIT.as_millis()).expect("ms");
             if rows == Rows::Held {
-                assert_eq!(written, &Ok(3), "{:?}", t.out);
+                assert!(w.started.is_ok(), "{w:?}");
                 assert!(
-                    (1_000..2_000).contains(took),
-                    "waited for the row: {took} ms"
+                    (1_000..2_000).contains(&w.start_ms),
+                    "the start waited for its row: {w:?}"
                 );
+                assert_eq!(w.active, 1, "{w:?}");
+                assert_eq!(w.written, Ok(3), "{w:?}");
+                assert!(w.write_ms < 500, "no guard wait: {w:?}");
                 assert_eq!(t.authz_rows, 3);
             } else {
-                let error = written.as_ref().expect_err("never written");
-                assert!(error.contains("not written"), "{error}");
-                assert!((2_000..3_000).contains(took), "bounded: {took} ms");
+                assert_eq!(w.started, Err("capture-not-running".to_owned()), "{w:?}");
+                assert!(
+                    (bound..bound + 1_000).contains(&w.start_ms),
+                    "bounded: {w:?}"
+                );
+                assert_eq!(w.active, 0, "no job runs: {w:?}");
+                let error = w.written.as_ref().expect_err("no job row");
+                assert!(error.contains("has no row"), "{error}");
+                assert!((500..1_000).contains(&w.write_ms), "one guard wait: {w:?}");
                 assert_eq!(t.authz_rows, 0);
             }
+            // Nothing reached a peer.
+            assert!(t.testbed.is_empty(), "{:?}", t.testbed);
+            assert!(t.edge.is_empty(), "{:?}", t.edge);
             run
         });
     }
@@ -2156,4 +2224,87 @@ fn a_csrf_protected_get_compared_as_another_session_goes_with_its_own_token() {
         assert_eq!(protected.iter().filter(|g| sid(g) == "bob").count(), 1);
         run
     });
+}
+
+// ---- what the start row's acknowledgement costs ---------------------------------------
+
+/// A clock inside the pass window for the whole measure.
+#[derive(Debug)]
+struct InWindow(std::time::Instant);
+
+impl teapot_engine::clock::Clock for InWindow {
+    fn now_utc(&self) -> time::OffsetDateTime {
+        time::macros::datetime!(2030-01-01 00:30 UTC)
+    }
+
+    fn monotonic(&self) -> Duration {
+        self.0.elapsed()
+    }
+}
+
+/// bn-2tqj (lead (5)): what waiting for the start row costs. The engine's
+/// own job row thread (`WriterRecords`) over a real store writer, on the
+/// real runtime: wall time from `Jobs::start` called to returned, over
+/// 1000 starts, each job finished before the next. Printed, never asserted
+/// (a wall-clock number depends on the machine and its load).
+#[test]
+#[ignore = "a measurement, not a check: run with --ignored --nocapture"]
+fn measure_the_start_of_a_job_with_the_real_row_writer() {
+    const STARTS: usize = 1000;
+    let store = Store::start();
+    let capture = store.handle();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clock: SharedClock = Arc::new(InWindow(std::time::Instant::now()));
+    let gate = gate(dir.path(), &clock);
+    let state_dir = StateDir::new(dir.path().join("state").join("hallpass"));
+    let records: Arc<dyn JobRecords> =
+        Arc::new(teapot_engine::jobs::WriterRecords::start(capture).expect("the jobs thread"));
+    let rt = asupersync::runtime::RuntimeBuilder::new()
+        .worker_threads(2)
+        .build()
+        .expect("runtime");
+    let mut took = rt.block_on(async move {
+        let cx = Cx::current().expect("cx");
+        let stop = StopController::new(gate.clone(), clock.clone());
+        let window = Window::new(gate.clone(), stop.clone(), clock.clone(), TIME);
+        let allocator = Allocator::with(
+            &gate,
+            &stop,
+            &clock,
+            Arc::new(StateDirSpender(state_dir)),
+            SpendOn::Caller,
+        );
+        let jobs = Jobs::new(JobsParts {
+            stop,
+            window,
+            allocator,
+            clock: clock.clone(),
+            gate: gate.clone(),
+            scope: gate.scope().clone(),
+            instance: "measure".to_owned(),
+            limits: JobLimits::default(),
+            records,
+            challenge_host_limit: 3,
+        });
+        let mut took = Vec::with_capacity(STARTS);
+        for _ in 0..STARTS {
+            let began = std::time::Instant::now();
+            let job = jobs
+                .start(&cx, JobSpec::new("measure", json!({})))
+                .await
+                .expect("a start");
+            took.push(began.elapsed());
+            let ended = job.finish(json!({}));
+            let _ = jobs.end_written(&cx, ended.id).await;
+        }
+        took
+    });
+    took.sort();
+    let at = |q: usize| took[(STARTS * q / 100).min(STARTS - 1)];
+    println!(
+        "Jobs::start over {STARTS} starts: p50 {:?}, p99 {:?}, max {:?}",
+        at(50),
+        at(99),
+        took[STARTS - 1]
+    );
 }

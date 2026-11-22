@@ -10,7 +10,10 @@
 //! budget, time budget, stop, window, then its turn in the per-host limiter
 //! every job shares: `lanes`) plus counters. Refusals cost no unit and no request budget
 //! and end the job at `[jobs] max-refused`. `JobHandle::finish(result)`
-//! writes the end state. Job I/O runs in the job's region; `stop_job`
+//! writes the end state. `start` returns once the start row is readable
+//! (at most [`START_ROW_WAIT`], else `NotRecorded` and nothing ran); a
+//! command that awaited its job calls [`Jobs::end_written`] before it
+//! answers, so the end row is readable too (bn-2tqj). Job I/O runs in the job's region; `stop_job`
 //! cancels it; completions of a cancelled job are dropped by id. A `JobPlan`
 //! gives the `--dry-run` estimate beside the pass ceiling left.
 //!
@@ -159,14 +162,14 @@ use asupersync::runtime::TaskHandle;
 use hallpass::stamp;
 use serde::Serialize;
 use serde_json::{Value, json};
-use teapot_api::registry::{ErrorClass, Failure};
+use teapot_api::registry::{Advice, AdviceLevel, ErrorClass, Failure};
 use teapot_store::config::jobs::JobLimits;
 use teapot_store::jobs::{JobEnd, NewJob, PassRef};
 use time::OffsetDateTime;
 
 pub use budget::{Account, Budget, Exhausted, JobPlan, RefusedRequest};
 pub use lanes::{HostKey, JobLane, JobWaiting, LaneError, LaneLimits, Lanes, LanesStatus};
-pub use record::{JobRecords, MemoryRecords, RecordOp, WriterRecords};
+pub use record::{JobRecords, MemoryRecords, RecordOp, RowAck, WriterRecords};
 pub use region::{JobRegion, RegionError};
 pub use teapot_store::jobs::{JobCounters, JobState};
 
@@ -184,6 +187,19 @@ use crate::stop::{
 pub const COUNTERS_EVERY: u64 = 100;
 /// How long engine teardown waits for the job rows to be written.
 pub const FLUSH_AT_STOP: Duration = Duration::from_secs(5);
+/// How long [`Jobs::start`] waits for the job's start row to be written
+/// before the start fails `NotRecorded` (bn-2tqj).
+pub const START_ROW_WAIT: Duration = Duration::from_secs(5);
+/// How long [`Jobs::end_written`] waits for a job's end row before the
+/// command answers anyway, with [`JOB_ROW_LATE`].
+pub const END_ROW_WAIT: Duration = Duration::from_secs(5);
+/// The warning of a command whose job's end row was not written in time.
+pub const JOB_ROW_LATE: &str = "job-row-late";
+/// The warning of a command whose job's end row could not be written.
+pub const JOB_ROW_UNWRITTEN: &str = "job-row-unwritten";
+/// The end acknowledgements kept for [`Jobs::end_written`] once settled
+/// with an error (the written ones are dropped as soon as they are).
+const END_ROWS_KEPT: usize = 256;
 /// Most stopped hosts listed in a job's result (`hosts_stopped`).
 pub const HOSTS_STOPPED_LISTED: usize = 100;
 /// The reason of a request skipped because its job stopped work on the host.
@@ -295,7 +311,8 @@ pub enum StartError {
     /// (exit 4).
     #[error(transparent)]
     Refused(#[from] Refused),
-    /// The row cannot be written (capture is not running).
+    /// The row cannot be written (capture is not running), or it was not
+    /// written within [`START_ROW_WAIT`].
     #[error("{0}")]
     NotRecorded(String),
     /// The runtime refused the job's region.
@@ -400,6 +417,42 @@ pub struct JobOutcome {
     pub counters: JobCounters,
     /// The result as stored.
     pub result: Value,
+}
+
+/// Whether a job's end row is readable ([`Jobs::end_written`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EndRow {
+    /// It is in the store.
+    Written,
+    /// It was not written within [`END_ROW_WAIT`] (still queued).
+    Late,
+    /// It could not be written (why).
+    Unwritten(String),
+}
+
+impl EndRow {
+    /// The warning a command answers with, when the row is not readable:
+    /// [`JOB_ROW_LATE`] or [`JOB_ROW_UNWRITTEN`].
+    #[must_use]
+    pub fn advice(&self, id: u64) -> Option<Advice> {
+        let (code, words) = match self {
+            Self::Written => return None,
+            Self::Late => (
+                JOB_ROW_LATE,
+                format!(
+                    "job {id}'s end row was not written within {} s: `teapot jobs list` may show it running for a moment",
+                    END_ROW_WAIT.as_secs()
+                ),
+            ),
+            Self::Unwritten(why) => (
+                JOB_ROW_UNWRITTEN,
+                format!(
+                    "job {id}'s end row could not be written ({why}): `teapot jobs list` will not show how it ended"
+                ),
+            ),
+        };
+        Some(Advice::new(AdviceLevel::Warn, code, words))
+    }
 }
 
 /// One running job in `proxy status --json` (`health.jobs.active`).
@@ -560,6 +613,8 @@ struct Inner {
     parts: JobsParts,
     lanes: Lanes,
     active: Mutex<BTreeMap<u64, Arc<Shared>>>,
+    /// The end rows not known written yet, by job ([`Jobs::end_written`]).
+    end_rows: Mutex<BTreeMap<u64, RowAck>>,
     started: AtomicU64,
     ended: AtomicU64,
 }
@@ -588,6 +643,7 @@ impl Jobs {
                 parts,
                 lanes,
                 active: Mutex::new(BTreeMap::new()),
+                end_rows: Mutex::new(BTreeMap::new()),
                 started: AtomicU64::new(0),
                 ended: AtomicU64::new(0),
             }),
@@ -675,7 +731,7 @@ impl Jobs {
         } else {
             json!({ "value": spec.settings })
         };
-        parts.records.write(RecordOp::Start(Box::new(NewJob {
+        let ack = parts.records.write_acked(RecordOp::Start(Box::new(NewJob {
             id: id.0,
             kind: spec.kind,
             instance: parts.instance.clone(),
@@ -690,6 +746,12 @@ impl Jobs {
             max_requests: Some(budget.max_requests),
             max_time: Some(budget.max_time),
         })));
+        // bn-2tqj: the id is not handed out before its row is readable.
+        if let Err(why) = self.start_row(cx, &shared, &ack).await {
+            shared.region.cancel("the job's row was not written");
+            drop(life);
+            return Err(StartError::NotRecorded(why));
+        }
         locked(&self.inner.active).insert(id.0, Arc::clone(&shared));
         self.inner.started.fetch_add(1, Ordering::Relaxed);
         // Any stop that reaches the job's life ticket ends it.
@@ -709,6 +771,78 @@ impl Jobs {
             },
             life: Some(life),
         })
+    }
+
+    /// Waits, at most [`START_ROW_WAIT`], for the start row behind `ack`.
+    /// When it did not come in time it may still come: its end (`failed`,
+    /// `not-recorded`) is queued behind it, so it never stays `running`.
+    async fn start_row(&self, cx: &Cx, shared: &Shared, ack: &RowAck) -> Result<(), String> {
+        match asupersync::time::timeout(cx.now(), START_ROW_WAIT, ack.wait()).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(why)) => Err(format!(
+                "job {}'s row was not written ({why}), so it did not start; nothing was sent",
+                shared.id.0
+            )),
+            Err(_) => {
+                let message = format!(
+                    "job {}'s row was not written within {} s, so it did not start; nothing was sent",
+                    shared.id.0,
+                    START_ROW_WAIT.as_secs()
+                );
+                shared.recorded.store(true, Ordering::Release);
+                self.inner.parts.records.write(RecordOp::Finish {
+                    id: shared.id.0,
+                    end: Box::new(JobEnd {
+                        state: JobState::Failed,
+                        ended_at: self.inner.parts.clock.now_utc(),
+                        reason: Some("not-recorded".to_owned()),
+                        result: json!({ "ended_because": message }),
+                        counters: JobCounters::default(),
+                    }),
+                });
+                tracing::warn!(
+                    job = shared.id.0,
+                    "a job did not start: its row was not written in time"
+                );
+                Err(message)
+            }
+        }
+    }
+
+    /// Waits, at most [`END_ROW_WAIT`], until the end row of job `id` is
+    /// written: a command that waited for its job calls it after
+    /// [`JobHandle::finish`] (or `fail`), before it answers, and adds
+    /// [`EndRow::advice`] to its answer (bn-2tqj). A job not ended here
+    /// (or whose row is long written) is [`EndRow::Written`].
+    pub async fn end_written(&self, cx: &Cx, id: u64) -> EndRow {
+        let Some(ack) = locked(&self.inner.end_rows).get(&id).cloned() else {
+            return EndRow::Written;
+        };
+        match asupersync::time::timeout(cx.now(), END_ROW_WAIT, ack.wait()).await {
+            Ok(Ok(())) => EndRow::Written,
+            Ok(Err(why)) => EndRow::Unwritten(why),
+            Err(_) => EndRow::Late,
+        }
+    }
+
+    /// Keeps `ack` for [`Self::end_written`], dropping the ones written.
+    fn keep_end_row(&self, id: u64, ack: RowAck) {
+        let mut rows = locked(&self.inner.end_rows);
+        rows.retain(|_, a| a.result() != Some(Ok(())));
+        while rows.len() >= END_ROWS_KEPT {
+            let Some(oldest) = rows
+                .iter()
+                .find(|(_, a)| a.result().is_some())
+                .map(|(k, _)| *k)
+                .or_else(|| rows.keys().next().copied())
+            else {
+                break;
+            };
+            rows.remove(&oldest);
+        }
+        if ack.result() != Some(Ok(())) {
+            rows.insert(id, ack);
+        }
     }
 
     /// The time budget's timer, in the job's region: at the deadline it
@@ -895,7 +1029,7 @@ impl Jobs {
         if shared.recorded.swap(true, Ordering::AcqRel) {
             return outcome;
         }
-        self.inner.parts.records.write(RecordOp::Finish {
+        let ack = self.inner.parts.records.write_acked(RecordOp::Finish {
             id: shared.id.0,
             end: Box::new(JobEnd {
                 state: end.state,
@@ -905,6 +1039,7 @@ impl Jobs {
                 counters,
             }),
         });
+        self.keep_end_row(shared.id.0, ack);
         locked(&self.inner.active).remove(&shared.id.0);
         self.inner.ended.fetch_add(1, Ordering::Relaxed);
         shared.region.cancel("the job ended");

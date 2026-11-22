@@ -416,10 +416,11 @@ impl World {
     }
 
     /// The job rows of `kind` (newest first), once there are `at_least` of
-    /// them and none is `running`. A job's start and end rows are both
-    /// queued to the job row thread and written after the command has
-    /// answered, so right after the last call the newest job may have no
-    /// row yet (bn-39nr); `jobs()` alone does not wait for it. Hang guard.
+    /// them and none is `running`. Since bn-2tqj a job's start row is
+    /// written before its id is handed out, and the end row before a
+    /// command that waited for its job answers, so this only waits for
+    /// background jobs (`crawl start`, `authz compare` without `--wait`)
+    /// to end; it stays as a hang guard (bn-39nr).
     pub(crate) fn jobs_of(&self, kind: &str, at_least: usize) -> Vec<teapot_store::jobs::JobRow> {
         let began = std::time::Instant::now();
         loop {

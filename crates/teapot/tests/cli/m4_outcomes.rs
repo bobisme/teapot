@@ -5,10 +5,13 @@
 //! `crates/teapot-engine/tests/lab/m4_outcomes.rs`; the commands themselves
 //! against act-then-drop are tested by their bones (`macros_run.rs`,
 //! `macros_verify.rs`, `replay_macro.rs`, `requests.rs`). What is here
-//! needs the real engine and cannot be a lab test: the job row of a
-//! command is written by the engine's `teapot-jobs` thread after the
-//! command has answered, and the question is what a person who types the
-//! next command at once sees.
+//! needs the real engine and cannot be a lab test: the job rows of a
+//! command are written by the engine's `teapot-jobs` thread, and the
+//! question is what a person who types the next command at once sees
+//! (bn-2tqj: a job id is handed out only once its start row is readable,
+//! and a command that waited for its job answers once the end row is).
+//! `authz compare` without `--wait` has the same check in
+//! `authz_compare.rs`, whose world has logged-in sessions.
 //!
 //! The fixture is `macros_run.rs`'s `World` (the built binary, a real
 //! engine on loopback, the testbed in this process, private HOME and XDG
@@ -17,7 +20,7 @@
 
 use serde_json::Value;
 
-use crate::macros_run::World;
+use crate::macros_run::{World, find};
 
 /// Crawls started and looked up at once.
 const ROUNDS: usize = 10;
@@ -33,7 +36,6 @@ fn has_id(list: &Value, id: u64) -> bool {
 /// answer "no such job" because its row is still queued for the jobs
 /// thread.
 #[test]
-#[ignore = "bn-2tqj: under load `crawl start` answers no-such-job for the crawl it just started (78 of 80 runs of 8 parallel copies); run with --ignored"]
 fn a_crawl_job_id_is_found_by_status_and_jobs_list_right_after_start() {
     let world = World::new(&[]);
     let seed = format!("{}/app/home", world.tb_origin());
@@ -75,5 +77,51 @@ fn a_crawl_job_id_is_found_by_status_and_jobs_list_right_after_start() {
     // whose `crawl start` said there was no such job).
     let rows = world.jobs_of("crawl", ROUNDS);
     assert_eq!(rows.len(), ROUNDS, "{started_ok} started as reported");
+    assert!(missed.is_empty(), "{missed:#?}");
+}
+
+/// One `GET`, nothing changed.
+const HOME: &str = r#"format = 1
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://TB/app/home"
+"#;
+
+/// `macros run` waits for its job; once it answered, `jobs list` shows the
+/// job finished, not `running` or `ending` (its end row is written first).
+#[test]
+fn a_macro_run_is_finished_in_jobs_list_right_after_it_answers() {
+    let world = World::new(&[]);
+    world.macro_file("home", HOME);
+    let mut missed = Vec::new();
+    for round in 0..ROUNDS {
+        let (exit, ran) = world.json(&["macros", "run", "home", "--session", "none", "--yes"]);
+        let Some(id) = find(&ran, "job")
+            .and_then(Value::as_u64)
+            .filter(|_| exit == 0)
+        else {
+            missed.push(format!("round {round}: macros run: exit {exit}: {ran}"));
+            continue;
+        };
+        let (exit, list) = world.json(&["jobs", "list", "--kind", "macro-run"]);
+        let state = find(&list, "jobs")
+            .and_then(Value::as_array)
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|r| r["id"].as_u64() == Some(id))
+                    .map(|r| r["state"].clone())
+            });
+        if exit != 0 || state != Some(Value::from("completed")) {
+            missed.push(format!(
+                "round {round}: jobs list: exit {exit}: job {id} is {state:?} in {list}"
+            ));
+        }
+    }
+    let rows = world.jobs_of("macro-run", ROUNDS);
+    assert_eq!(rows.len(), ROUNDS, "{rows:?}");
     assert!(missed.is_empty(), "{missed:#?}");
 }

@@ -16,6 +16,16 @@
 //! what is queued: engine teardown calls it after it ended every job.
 //! [`MemoryRecords`] keeps rows in memory with the same rules, for tests.
 //!
+//! # A row that must be readable: its acknowledgement
+//!
+//! [`JobRecords::write_acked`] queues like `write` and gives a [`RowAck`]
+//! for that one row: the records thread settles it once the row is applied
+//! or failed. It is awaited, never blocked on ([`RowAck::wait`]), so a
+//! runtime thread is not held, and `Jobs` bounds the wait (bn-2tqj: a job
+//! id is not handed out before its start row is readable, and a command
+//! that waited for its job does not answer before the end row is).
+//! [`MemoryRecords`] settles it at once, so virtual time never waits.
+//!
 //! Owner: bn-1woy (M4, notes/m4-layout.md).
 
 use std::collections::BTreeMap;
@@ -23,6 +33,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Poll, Waker};
 use std::time::Duration;
 
 // The store's re-export of SQLite's connection: this crate has no SQLite
@@ -66,6 +77,11 @@ pub trait JobRecords: Send + Sync + fmt::Debug {
     /// Queues one write. Never blocks.
     fn write(&self, op: RecordOp);
 
+    /// Queues one write like [`JobRecords::write`] and gives its
+    /// acknowledgement: settled once that row is applied (or failed).
+    /// Never blocks.
+    fn write_acked(&self, op: RecordOp) -> RowAck;
+
     /// Waits at most `within` until every write queued before the call is
     /// applied (or failed). True when it was.
     fn flush(&self, within: Duration) -> bool;
@@ -74,8 +90,86 @@ pub trait JobRecords: Send + Sync + fmt::Debug {
     fn failures(&self) -> u64;
 }
 
+/// The acknowledgement of one row write ([`JobRecords::write_acked`]):
+/// settled once, when the row was applied (`Ok`) or failed (`Err`, why).
+/// Clones share it; any number of tasks may await it.
+#[derive(Clone, Default)]
+pub struct RowAck(Arc<Mutex<AckState>>);
+
+#[derive(Default)]
+struct AckState {
+    result: Option<Result<(), String>>,
+    wakers: Vec<Waker>,
+}
+
+impl fmt::Debug for RowAck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("RowAck").field(&self.result()).finish()
+    }
+}
+
+impl RowAck {
+    /// Not settled yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Settled with `result` already.
+    #[must_use]
+    pub fn settled(result: Result<(), String>) -> Self {
+        let ack = Self::new();
+        ack.settle(result);
+        ack
+    }
+
+    fn state(&self) -> MutexGuard<'_, AckState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Settles it (the first settle wins) and wakes every waiter.
+    pub fn settle(&self, result: Result<(), String>) {
+        let wakers = {
+            let mut state = self.state();
+            if state.result.is_some() {
+                return;
+            }
+            state.result = Some(result);
+            std::mem::take(&mut state.wakers)
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    /// How it settled, once it did.
+    #[must_use]
+    pub fn result(&self) -> Option<Result<(), String>> {
+        self.state().result.clone()
+    }
+
+    /// Waits until it is settled. Cancel-safe; bound it with a timeout.
+    ///
+    /// # Errors
+    ///
+    /// Why the row was not written.
+    pub async fn wait(&self) -> Result<(), String> {
+        std::future::poll_fn(|cx| {
+            let mut state = self.state();
+            if let Some(result) = &state.result {
+                return Poll::Ready(result.clone());
+            }
+            if !state.wakers.iter().any(|w| w.will_wake(cx.waker())) {
+                state.wakers.push(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await
+    }
+}
+
 enum Msg {
-    Op(RecordOp),
+    Op(RecordOp, Option<RowAck>),
     Flush(SyncSender<()>),
 }
 
@@ -131,7 +225,7 @@ fn apply_loop(rx: &Receiver<Msg>, capture: &CaptureHandle, failures: &AtomicU64)
             Msg::Flush(done) => {
                 let _ = done.try_send(());
             }
-            Msg::Op(op) => {
+            Msg::Op(op, ack) => {
                 let what = match &op {
                     RecordOp::Start(_) => "start",
                     RecordOp::Counters { .. } => "counters",
@@ -143,9 +237,12 @@ fn apply_loop(rx: &Receiver<Msg>, capture: &CaptureHandle, failures: &AtomicU64)
                     Ok(Err(e)) => Some(e.to_string()),
                     Err(e) => Some(e.to_string()),
                 };
-                if let Some(error) = error {
+                if let Some(error) = &error {
                     failures.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(%error, what, "a job row was not written");
+                }
+                if let Some(ack) = ack {
+                    ack.settle(error.map_or(Ok(()), Err));
                 }
             }
         }
@@ -177,10 +274,20 @@ impl JobRecords for WriterRecords {
     }
 
     fn write(&self, op: RecordOp) {
-        if !self.send(Msg::Op(op)) {
+        if !self.send(Msg::Op(op, None)) {
             self.failures.fetch_add(1, Ordering::Relaxed);
             tracing::warn!("the job row thread has ended; a job row was not written");
         }
+    }
+
+    fn write_acked(&self, op: RecordOp) -> RowAck {
+        let ack = RowAck::new();
+        if !self.send(Msg::Op(op, Some(ack.clone()))) {
+            self.failures.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!("the job row thread has ended; a job row was not written");
+            ack.settle(Err("the job row thread has ended".to_owned()));
+        }
+        ack
     }
 
     fn flush(&self, within: Duration) -> bool {
@@ -265,6 +372,10 @@ impl JobRecords for MemoryRecords {
     }
 
     fn write(&self, op: RecordOp) {
+        let _ = self.write_acked(op);
+    }
+
+    fn write_acked(&self, op: RecordOp) -> RowAck {
         let mut rows = self.rows();
         let ok = match op {
             RecordOp::Start(job) => {
@@ -296,8 +407,13 @@ impl JobRecords for MemoryRecords {
             },
         };
         drop(rows);
-        if !ok {
+        if ok {
+            RowAck::settled(Ok(()))
+        } else {
             self.failures.fetch_add(1, Ordering::Relaxed);
+            RowAck::settled(Err(
+                "the store's rules refused the job row (a second start or end)".to_owned(),
+            ))
         }
     }
 

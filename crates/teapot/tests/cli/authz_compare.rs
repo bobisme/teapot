@@ -607,6 +607,44 @@ fn without_wait_the_job_runs_in_the_engine_and_stores_its_rows() {
     assert_eq!(stored[0].class, "same");
 }
 
+/// bn-2tqj: the id `authz compare` (no `--wait`) hands out is in
+/// `jobs list` at once, as the next command a person types sees it: the
+/// job's row is written before the command answers.
+#[test]
+fn without_wait_the_job_id_is_in_jobs_list_right_after_the_answer() {
+    const ROUNDS: usize = 10;
+    let w = World::new();
+    w.record("bob", "/app/api/orders/1003");
+    let mut missed = Vec::new();
+    let mut ids = Vec::new();
+    for round in 0..ROUNDS {
+        let (exit, value) = w.compare(&["path:/app/api/orders", "--sessions", "alice"]);
+        let Some(id) = value["comparison"]["job"].as_u64().filter(|_| exit == 0) else {
+            missed.push(format!(
+                "round {round}: authz compare: exit {exit}: {value}"
+            ));
+            continue;
+        };
+        ids.push(id);
+        let (exit, list) = w.json(&["jobs", "list", "--kind", "authz-compare"]);
+        let listed = list["jobs"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r["id"].as_u64() == Some(id)));
+        if exit != 0 || !listed {
+            missed.push(format!(
+                "round {round}: jobs list: exit {exit}: no {id} in {list}"
+            ));
+        }
+    }
+    assert!(missed.is_empty(), "{missed:#?}");
+    // Every job ends, completed, with its row (hang guard).
+    let rows = w.jobs();
+    for id in ids {
+        let row = rows.iter().find(|j| j.id == id).expect("the job row");
+        assert_eq!(row.state, "completed", "{row:?}");
+    }
+}
+
 #[test]
 fn a_ten_mebibyte_answer_is_compared_within_bounds() {
     let w = World::new();
