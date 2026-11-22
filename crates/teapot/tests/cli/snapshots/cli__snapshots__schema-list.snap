@@ -942,6 +942,14 @@ expression: pretty(&listing)
       "summary": "Dismiss a finding with a reason; it stays dismissed when found again"
     },
     {
+      "command": "findings export",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "findings.export",
+      "streaming": false,
+      "summary": "Export findings as JSON, SARIF or Markdown, with the approval header"
+    },
+    {
       "command": "flows minimise",
       "destructive": 2,
       "effect": "mutating",

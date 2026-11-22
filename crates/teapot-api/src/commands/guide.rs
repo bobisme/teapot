@@ -863,6 +863,14 @@ pub const TOPICS: &[Topic] = &[
             // bn-29js: findings repro and --verify.
 
             // bn-2zjr: findings export --as sarif|markdown.
+            step(
+                "Export a redacted report for the people who approved the test",
+                "teapot findings export --as markdown --output report.md",
+            ),
+            step(
+                "The same findings as SARIF, for a code-scanning upload",
+                "teapot findings export --as sarif --output findings.sarif",
+            ),
         ],
     },
     Topic {

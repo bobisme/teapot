@@ -348,6 +348,7 @@ pub static SECTIONS: &[SectionEntry] = &[
     // bn-hga0: checks::Checks.
     entry::<checks::Checks>(),
     // bn-2zjr: report::Report.
+    entry::<report::Report>(),
     // (bn-ouw4: `mode` is a key of proxy::Proxy, below; no new section.)
     entry::<proxy::Proxy>(),        // bn-1kw
     entry::<hosts::Hosts>(),        // bn-3as

@@ -1,0 +1,12 @@
+sarif-schema-2.1.0.json, in this directory, is the JSON schema of the
+Static Analysis Results Format (SARIF) Version 2.1.0, as OASIS published it:
+
+  https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json
+
+Copyright (c) OASIS Open 2020. All Rights Reserved. OASIS publishes the
+schema, a work product of its SARIF Technical Committee, under its IPR
+Policy; it may be copied and used to implement the standard.
+
+It is vendored for one test only: `findings_export.rs` checks the SARIF
+output of `teapot findings export --as sarif` against it. It is not part of
+the teapot binary, is not read at run time, and is not changed here.

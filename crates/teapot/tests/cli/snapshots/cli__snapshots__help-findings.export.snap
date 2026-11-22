@@ -1,0 +1,86 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Export findings as JSON, SARIF or Markdown, with the approval header
+
+Usage: teapot findings export [OPTIONS]
+
+Options:
+      --as <json|sarif|markdown>
+          `json` (default), `sarif` or `markdown`. [default: json] [possible values: json, sarif, markdown]
+      --bodies
+          Embed the bodies of the evidence flows (redacted unless
+          `--no-redact`, at most 64 KiB each). Without it only the size of a
+          body is given.
+      --check <CHECK>
+          Only findings of these check ids (`xss.reflected`); repeat the flag
+          or separate them by commas.
+      --group <GROUP>
+          Only findings of this group.
+      --host <HOST>
+          Only findings on this host.
+      --job <JOB>
+          Only findings this job found.
+      --min-severity <SEVERITY>
+          Only this severity or worse.
+      --no-redact
+          Do not redact: the evidence flows keep cookies, tokens and other
+          credentials as stored.
+  -o, --output <FILE>
+          Write to this file (mode 0600, a regular file there is replaced)
+          instead of standard output. A relative path is relative to where you
+          run teapot when no engine is running; a running engine (the
+          background `teapot proxy` process) works in another directory, so give
+          it an absolute path.
+      --severity <SEVERITY>
+          Only these severities (`info`, `low`, `medium`, `high`, `critical`);
+          repeat the flag or separate them by commas.
+      --state <open|dismissed|fixed|all>
+          Only these states (`open`, `dismissed`, `fixed`, or `all`); repeat the
+          flag or separate them by commas. Default: `open`, as `findings list`.
+  -h, --help
+          Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Writes the findings the filter selects (the filter of `findings list`) for other people: --as json (default, the document `teapot.findings-export` version 1), --as sarif (SARIF 2.1.0, one rule per check id, the fingerprint as `partialFingerprints`) or --as markdown (grouped by severity). Every format opens with the approval: the pass id, its owner, reference, window and digest, or `unbound` when no pass is attached, and the operator from `[report] operator` when it is set (never taken from the user name). Findings are in finding-ID order; a Markdown report lists the worst severity first. Evidence flows are embedded as request and response with headers, redacted as `flows export --as har` is (cookies, authorization, configured sensitive fields and URL parameters, secret formats): the default; --bodies adds the bodies (at most 64 KiB each), --no-redact keeps every value as stored and says so on standard error. A finding shows at most 16 evidence flows; the rest are counted. The export is read a page at a time and written as it goes: with --output the file is created mode 0600 (a regular file there is replaced, as `flows export` does) and only appears when the export is whole; without it the export is printed alone on standard output (escaped when that is a terminal), at most 4 MiB. Read-only; works with no engine running. When an engine is running it writes --output files itself from its own working directory, so give it an absolute path.
+
+Examples:
+  # Every open finding as JSON
+  teapot findings export
+
+  # High and critical findings as SARIF, for a code-scanning upload
+  teapot findings export --as sarif --min-severity high --output findings.sarif
+
+  # A Markdown report of the findings of one host, every state
+  teapot findings export --as markdown --state all --host app.example.test -o report.md
+
+  # The evidence bodies too, still redacted
+  teapot findings export --bodies -o findings.json
+
+  # Complete, credentials kept (do not share it)
+  teapot findings export --no-redact -o complete.json
+
+Agent workflow:
+  # Export what a scan found
+  teapot findings export --job 7 --as markdown --output report.md --json
+  {"export":{"format":"markdown","version":1,"matched":3,"findings":3,"evidence_flows":5,"redacted":true,"bodies":false,"approval":"bound: engagement-42","bytes":4210,"path":"report.md","mode":"0600"},"advice":[...]}
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.
