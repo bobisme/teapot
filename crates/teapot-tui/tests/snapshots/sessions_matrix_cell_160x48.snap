@@ -1,5 +1,5 @@
  teapot shop  proxy :8080  intercept -  session: alice
- Flows │ Scripts │ Sitemap │ Sessions
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings
   Sessions   Matrix   Macros   Tab: next panel
  Authorization matrix · row 1 of 3 · 1 surprising · every row (s: surprising only)
 Endpoint                                 alice   bob     anon

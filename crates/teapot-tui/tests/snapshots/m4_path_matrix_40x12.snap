@@ -1,5 +1,5 @@
  teapot shop  proxy :8080
- Flows │ Scripts │ Sitemap │ Sessions
+ Flows │ Scripts │ Sitemap │ Sessions │
   Sessions   Matrix   Macros
  Authorization matrix · row 1 of 2 · 1 …
 Endpoint         alice   bob     anon

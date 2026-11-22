@@ -1295,6 +1295,9 @@ fn the_view_keys_collide_with_nothing_and_help_lists_them_and_the_cli_only_compa
         .iter()
         .filter(|a| a.keys.iter().any(|(_, chord)| *chord == "4"))
         .map(|a| a.id)
+        // Another view's own "go to Sessions" key is the same digit in its
+        // own context (bn-3u30 and the later M5 views).
+        .filter(|id| !id.ends_with(".to-sessions"))
         .collect();
     assert_eq!(owners, ["sessions-view.show"]);
     let fake = Fake::default();

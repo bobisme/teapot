@@ -120,7 +120,7 @@ pub struct App {
     pub(crate) session_state: crate::shell::session_state::SessionsHandle,
     // M5 (notes/m5-layout.md): one field per bone, under its own slot.
     // bn-3u30: the Findings view.
-
+    pub(crate) findings: crate::views::findings::FindingsView,
     // bn-26xc: the Leads view (and the flows with a lead, for the marker).
 
     // bn-20dy: the Jobs view.
@@ -189,7 +189,7 @@ impl App {
             session_state: crate::shell::session_state::SessionsHandle::default(),
             // M5 (notes/m5-layout.md), as in the struct.
             // bn-3u30.
-
+            findings: crate::views::findings::FindingsView::default(),
             // bn-26xc.
 
             // bn-20dy.
@@ -449,6 +449,9 @@ impl App {
                 }
                 // M5 (notes/m5-layout.md): one block per bone, under its own slot.
                 // bn-3u30: the Findings view.
+                if self.shell.view() == crate::views::View::Findings {
+                    return crate::views::findings::on_mouse(self, &mouse);
+                }
 
                 // bn-26xc: the Leads view.
 
@@ -500,6 +503,7 @@ impl App {
                     shell, intercept, noise, offer, scripts, sitemap, sessions, session,
                 ];
                 // bn-3u30: the Findings view.
+                batch.push(crate::views::findings::on_tick(self, dt));
 
                 // bn-26xc: the Leads view.
 
@@ -532,7 +536,8 @@ impl App {
                 // `batch` under its own slot.
                 #[allow(unused_mut, reason = "the M5 view bones push onto it")]
                 let mut batch = vec![flows, intercept, sitemap, sessions];
-                // bn-3u30: the Findings view.
+                // bn-3u30: the Findings view (a flow Enter asked for).
+                batch.push(crate::views::findings::on_dirty(self));
 
                 // bn-26xc: the Leads view and the lead marker.
 
@@ -634,7 +639,7 @@ impl Model for App {
             crate::views::View::Sessions => self.draw_sessions(surface, areas.body),
             // M5 (notes/m5-layout.md): one arm per bone, under its own slot.
             // bn-3u30: the Findings view.
-
+            crate::views::View::Findings => self.draw_findings(surface, areas.body),
             // bn-26xc: the Leads view.
 
             // bn-20dy: the Jobs view.
