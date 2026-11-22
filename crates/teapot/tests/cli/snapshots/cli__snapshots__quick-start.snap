@@ -119,6 +119,7 @@ Commands:
   teapot sessions create         Create a session: a named identity to send requests as
   teapot sessions list           List the sessions
   teapot sessions remove         Remove a session and its secrets
+  teapot sessions resume         Make a paused session active again
   teapot sessions set            Change a session's origins, login or rule
   teapot sessions show           Show one session
   teapot sessions use            Set the project's default session

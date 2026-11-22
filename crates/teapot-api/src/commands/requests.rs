@@ -144,6 +144,9 @@ pub struct RequestSent {
     pub withheld: Option<super::sessions::WithheldHeaders>,
     /// What CSRF tracking did (bn-1143); null when nothing.
     pub csrf: Option<super::sessions::CsrfUsed>,
+    /// bn-k64x: what was done about a logged-out answer (a login, a retry,
+    /// a pause); null when no answer was logged-out.
+    pub relogin: Option<super::sessions::ReloginUsed>,
     /// The session line for text output (`session  alice (flag)`).
     pub session_text: String,
 }

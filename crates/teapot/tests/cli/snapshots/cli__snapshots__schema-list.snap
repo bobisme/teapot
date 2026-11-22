@@ -782,6 +782,14 @@ expression: pretty(&listing)
       "summary": "Check whether a session is still logged in, and propose its logged-out rule"
     },
     {
+      "command": "sessions resume",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "sessions.resume",
+      "streaming": false,
+      "summary": "Make a paused session active again"
+    },
+    {
       "command": "macros list",
       "destructive": 1,
       "effect": "read-only",

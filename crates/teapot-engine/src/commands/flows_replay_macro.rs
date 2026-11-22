@@ -397,6 +397,8 @@ fn reply_of(
         session: used,
         withheld: sent.withheld,
         csrf: sent.csrf,
+        // bn-k64x: each step's row in `macro_replay` says it.
+        relogin: None,
         macro_replay: Some(replay),
         text,
     })

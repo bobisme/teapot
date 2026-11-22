@@ -2,7 +2,7 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-capture, check, create, list, remove, set, show, use
+capture, check, create, list, remove, resume, set, show, use
 
 Usage: teapot sessions [OPTIONS] <COMMAND>
 
@@ -12,6 +12,7 @@ Commands:
   create   Create a session: a named identity to send requests as
   list     List the sessions
   remove   Remove a session and its secrets
+  resume   Make a paused session active again
   set      Change a session's origins, login or rule
   show     Show one session
   use      Set the project's default session

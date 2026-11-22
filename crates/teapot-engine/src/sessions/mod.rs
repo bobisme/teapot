@@ -8,9 +8,10 @@
 //! set. `anon` strips `Cookie`, `Authorization` and every session's extra
 //! header names. A paused session refuses with `session-paused` and the
 //! evidence. Replay, `requests send`, the crawl, `authz compare`, macro
-//! steps and script sends all go through it; the retry rules (bn-k64x,
-//! `sender.rs`) wrap the same call later without changing its signature
-//! (they add to [`SendOptions`]), so the consumers do not wait for them.
+//! steps and script sends all go through it, and so get the retry rules
+//! (bn-k64x, `sender.rs`, `login.rs`): on a logged-out answer one login of
+//! the session and one retry of a `GET` or `HEAD`, then a pause; reported
+//! in [`SessionSent::relogin`].
 //!
 //! A session applies only to traffic teapot originates and to job-listener
 //! traffic; relayed traffic is never edited by a session (lead decision,
@@ -113,9 +114,13 @@
 //! admits it (stop, window, scope and pass, one unit reserved): nothing is
 //! dialled or written. [`SessionSend::send_prepared`] writes it and
 //! follows its redirects. [`SessionSend::send`] is both in one call, for
-//! ordinary callers. A refusal at any step spends no unit; an unknown
-//! outcome is never retried here (bn-k64x adds a job's one retry of a GET
-//! or HEAD, as an option).
+//! ordinary callers. A refusal at any step spends no unit. The retry rules
+//! (`sender.rs`) run inside `send_prepared`, after the send, with what
+//! `prepare` noted (the request and the session's login generation): a
+//! logged-out answer, and a job's one retry of an unknown-outcome `GET` or
+//! `HEAD` ([`SendOptions::retry_unknown_once`]). Nothing else with an
+//! unknown outcome is ever sent again. A `sessions check` probe
+//! ([`SendOptions::probe`]) and a login's own steps get no rules.
 //!
 //! # A send for a job
 //!
@@ -206,11 +211,18 @@ use crate::upstream::system_resolver::ProductionResolver;
 /// The engine's [`SessionSend`]: the production resolver and TCP.
 pub type EngineSessionSend = SessionSend<ProductionResolver, TcpDialer>;
 
-/// Options of one send. bn-k64x adds "retry an unknown-outcome GET or HEAD
-/// of a job once" here, so no signature changes.
+/// Options of one send. bn-k64x added the job's one retry of an
+/// unknown-outcome GET or HEAD and the probe here, so no signature changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SendOptions {
+    /// bn-k64x: a job's one retry of a `GET` or `HEAD` whose outcome is
+    /// unknown ([`Self::retry_unknown_once`], `sender.rs`). Off by default.
+    pub retry_unknown_once: bool,
+    /// bn-k64x: a probe ([`Self::probe`]): a logged-out answer is reported
+    /// in [`SessionSent::logged_out`] and nothing is done about it (no
+    /// login, no retry, no pause).
+    pub probe: bool,
     /// bn-1143: names (form fields, headers, JSON keys, query parameters,
     /// matched without case) whose value the caller set itself in this
     /// send: CSRF tracking neither replaces them nor fetches a source page
@@ -240,6 +252,29 @@ impl SendOptions {
     #[must_use]
     pub fn in_job(mut self, job: crate::jobs::JobRef) -> Self {
         self.job = Some(JobAdmit(job));
+        self
+    }
+
+    /// bn-k64x: when the request is a `GET` or `HEAD` and its outcome is
+    /// unknown (written, no complete answer), send it once more, as a new
+    /// flow whose parent is the first and tagged
+    /// [`sender::RETRY_UNKNOWN_TAG`]; the second outcome is final. Only a
+    /// job sets it (the crawl), together with [`Self::in_job`]: the retry
+    /// is admitted in that job and spends its own unit. `flows replay`,
+    /// `requests send` and macro steps never set it. Set for any other
+    /// method it is a bug: a debug build panics, a release build ignores
+    /// it (a state-changing request is never sent twice).
+    #[must_use]
+    pub const fn retry_unknown_once(mut self) -> Self {
+        self.retry_unknown_once = true;
+        self
+    }
+
+    /// bn-k64x: a probe (`sessions check`): a logged-out answer is only
+    /// reported.
+    #[must_use]
+    pub const fn probe(mut self) -> Self {
+        self.probe = true;
         self
     }
 }
@@ -332,8 +367,17 @@ pub struct SessionSent {
     pub csrf: CsrfReport,
     /// bn-2pcb: the first hop whose answer matched the session's
     /// logged-out rule (`logged_out.rs`); never a blocked hop. What the
-    /// retry rules (bn-k64x) and the crawl's stop read.
+    /// retry rules (bn-k64x) and the crawl's stop read. After a retry it is
+    /// the retry's verdict ([`Self::relogin`] has the first one's flow).
     pub logged_out: Option<logged_out::LoggedOut>,
+    /// bn-k64x: what was done about a logged-out answer (`sender.rs`): the
+    /// login, the retry, the pause. When the request was sent again,
+    /// [`Self::replayed`] (and everything above) is the second send's.
+    pub relogin: Option<teapot_api::commands::sessions::ReloginUsed>,
+    /// bn-k64x: the job's one retry of an unknown-outcome `GET` or `HEAD`
+    /// ([`SendOptions::retry_unknown_once`]); [`Self::replayed`] is then
+    /// the second send's.
+    pub unknown_retry: Option<sender::UnknownRetry>,
 }
 
 /// `--times N` through a session: each send gets the jar as it is then.
@@ -355,6 +399,10 @@ pub struct SessionBatch {
     /// bn-2pcb: as [`SessionSent::logged_out`], the first over every send
     /// (its `hop` counts the answers of the whole batch).
     pub logged_out: Option<logged_out::LoggedOut>,
+    /// bn-k64x: what was done about a logged-out answer: the session is
+    /// logged in again (or paused) after the batch; nothing of it is sent
+    /// again (`not_retried: times`).
+    pub relogin: Option<teapot_api::commands::sessions::ReloginUsed>,
 }
 
 /// A send that cannot go: nothing was written and no unit was spent.
@@ -366,7 +414,10 @@ pub enum SessionSendError {
     #[error(transparent)]
     Send(#[from] SendError),
     /// The session is paused (logged out again straight after a login).
-    #[error("session {name} is paused ({reason}){}; nothing was sent", evidence_text(.evidence))]
+    #[error(
+        "session {name} is paused ({reason}){}; nothing was sent; `teapot sessions show {name}` has the evidence",
+        evidence_text(.evidence)
+    )]
     Paused {
         /// The session.
         name: String,
@@ -429,11 +480,14 @@ impl From<&SessionSendError> for CommandError {
     fn from(error: &SessionSendError) -> Self {
         match error {
             SessionSendError::Send(e) => Self::from(e),
+            // bn-k64x: `sessions resume` once the reason is dealt with;
+            // `sessions capture` logs in again (and resumes it too);
+            // `sessions show` has the evidence.
             SessionSendError::Paused { name, .. } => {
                 Self::refused("session-paused", error.to_string())
-                    .with_fix(format!("teapot sessions show {name}"))
+                    .with_fix(format!("teapot sessions resume {name}"))
                     .with_advice(Advice::next(format!(
-                        "log the session in again (teapot sessions capture {name}), or send as another session with --session"
+                        "teapot sessions capture {name} --wait --replace"
                     )))
             }
             SessionSendError::Unknown(name) => Self::usage("session-unknown", error.to_string())
@@ -618,6 +672,9 @@ pub struct PreparedSend {
     /// bn-1143: the session's turn (held until the send is read) and the
     /// source fetch made before it.
     csrf: csrf::Before,
+    /// bn-k64x: what the retry rules need after the send (`sender.rs`);
+    /// `None` when they have nothing to do with it.
+    again: Option<sender::Again>,
 }
 
 impl std::fmt::Debug for Applied {
@@ -654,6 +711,12 @@ struct Attached {
 pub struct SessionSend<R, D: Dial> {
     replay: ReplayClient<R, D>,
     sessions: Sessions,
+    /// bn-k64x: the login hook and the login generations, shared by every
+    /// clone (`login.rs`).
+    logins: Arc<login::Logins<R, D>>,
+    /// bn-k64x: the copy a login's own steps go through: their answers are
+    /// never acted on (no login inside a login).
+    in_login: bool,
 }
 
 impl<R, D: Dial> Clone for SessionSend<R, D> {
@@ -661,6 +724,8 @@ impl<R, D: Dial> Clone for SessionSend<R, D> {
         Self {
             replay: self.replay.clone(),
             sessions: self.sessions.clone(),
+            logins: Arc::clone(&self.logins),
+            in_login: self.in_login,
         }
     }
 }
@@ -674,10 +739,23 @@ impl<R, D: Dial> std::fmt::Debug for SessionSend<R, D> {
 }
 
 impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
-    /// Sends through `replay` with the sessions of `sessions`.
+    /// Sends through `replay` with the sessions of `sessions`. No session
+    /// logs in again until [`Self::attach_login`] (bn-k64x).
     #[must_use]
-    pub const fn new(replay: ReplayClient<R, D>, sessions: Sessions) -> Self {
-        Self { replay, sessions }
+    pub fn new(replay: ReplayClient<R, D>, sessions: Sessions) -> Self {
+        Self {
+            replay,
+            sessions,
+            logins: Arc::new(login::Logins::default()),
+            in_login: false,
+        }
+    }
+
+    /// bn-k64x: what runs a session's login macro (`login.rs`); the engine
+    /// attaches [`login::EngineLogin`] once its context is built. A second
+    /// call is ignored.
+    pub fn attach_login(&self, login: Arc<dyn login::Login<R, D>>) {
+        self.logins.attach(login);
     }
 
     /// The sessions.
@@ -699,6 +777,8 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         Self {
             replay: self.replay.with_response_timeout(wait),
             sessions: self.sessions.clone(),
+            logins: Arc::clone(&self.logins),
+            in_login: self.in_login,
         }
     }
 
@@ -782,10 +862,14 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         // bn-1143: the session's turn and the CSRF source fetch, when the
         // request carries a token (`csrf.rs`). A refusal below drops the
         // turn with the error.
+        // bn-k64x: what the retry rules need after it, taken first (the
+        // request as given, and the session's login generation now).
+        let again = self.again_for(&request);
         // Boxed: clippy large_futures (callers embed this future in theirs).
         let before = Box::pin(csrf::before(self, cx, &request)).await;
         let mut prepared = Box::pin(self.prepare_plain(cx, request)).await?;
         prepared.csrf = before;
+        prepared.again = again;
         Ok(prepared)
     }
 
@@ -808,6 +892,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             session,
             options,
             csrf: csrf::Before::default(),
+            again: None,
         })
     }
 
@@ -825,6 +910,11 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
 
     /// Step two: writes a prepared send and follows its redirects (each hop
     /// asked again: the session for its destination, then every check).
+    /// bn-k64x: then the retry rules (`sender.rs`): a logged-out answer
+    /// logs the session in again (one login at a time, `login.rs`) and a
+    /// `GET` or `HEAD` is sent once more, or the session is paused; a job's
+    /// unknown-outcome `GET` or `HEAD` is sent once more when it asked
+    /// ([`SendOptions::retry_unknown_once`]).
     ///
     /// # Errors
     ///
@@ -832,6 +922,38 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
     /// the connection failed). Once a byte is written the result is a
     /// [`SessionSent`] whatever happened.
     pub async fn send_prepared(
+        &self,
+        cx: &Cx,
+        mut prepared: PreparedSend,
+    ) -> Result<SessionSent, SessionSendError> {
+        let again = prepared.again.take();
+        let mut sent = Box::pin(self.send_once(cx, prepared)).await?;
+        if self.in_login {
+            // A login's own step (a sign-in page can match the rule): its
+            // answer is the login's, never a verdict on the session.
+            sent.logged_out = None;
+        }
+        match again {
+            Some(again) => Ok(Box::pin(self.after(cx, sent, again)).await),
+            None => Ok(sent),
+        }
+    }
+
+    /// bn-k64x: the request of `request` written once, with every check and
+    /// the CSRF step, and no retry rule (a retry, a login's step).
+    pub(crate) async fn send_direct(
+        &self,
+        cx: &Cx,
+        request: SessionRequest,
+    ) -> Result<SessionSent, SessionSendError> {
+        let before = Box::pin(csrf::before(self, cx, &request)).await;
+        let mut prepared = Box::pin(self.prepare_plain(cx, request)).await?;
+        prepared.csrf = before;
+        Box::pin(self.send_once(cx, prepared)).await
+    }
+
+    /// [`Self::send_prepared`] without the retry rules.
+    async fn send_once(
         &self,
         cx: &Cx,
         prepared: PreparedSend,
@@ -842,6 +964,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             session,
             options: _,
             csrf,
+            again: _,
         } = prepared;
         let job = ready.send().job;
         // Boxed: clippy large_futures (callers embed this future in theirs).
@@ -857,6 +980,8 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             learned: applied.as_ref().map_or_default(|a| a.learned()),
             csrf: report,
             logged_out: applied.as_ref().and_then(|a| a.logged_out()),
+            relogin: None,
+            unknown_retry: None,
         })
     }
 
@@ -889,6 +1014,9 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         request: SessionRequest,
         times: u32,
     ) -> Result<SessionBatch, SessionSendError> {
+        // bn-k64x: the retry rules after the batch (no request is sent
+        // again; the session is logged in again or paused).
+        let again = self.again_for(&request);
         // bn-1143: one turn and at most one source fetch for the batch.
         // Boxed: clippy large_futures (callers embed this future in theirs).
         let before = Box::pin(csrf::before(self, cx, &request)).await;
@@ -901,7 +1029,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         let batch = Box::pin(self.replay.send_times(cx, &send, times)).await?;
         let report = before.report(applied.as_ref().map(|a| &a.csrf));
         drop(before);
-        Ok(SessionBatch {
+        let mut out = SessionBatch {
             batch,
             session,
             withheld: applied.as_ref().and_then(|a| a.withheld()),
@@ -909,7 +1037,12 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             learned: applied.as_ref().map_or_default(|a| a.learned()),
             csrf: report,
             logged_out: applied.as_ref().and_then(|a| a.logged_out()),
-        })
+            relogin: None,
+        };
+        if let Some(again) = again {
+            out.relogin = Box::pin(self.after_batch(cx, &out, again)).await;
+        }
+        Ok(out)
     }
 }
 

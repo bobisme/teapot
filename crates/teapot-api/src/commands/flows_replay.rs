@@ -304,6 +304,9 @@ pub struct FlowReplayed {
     /// otherwise.
     #[serde(default)]
     pub macro_replay: Option<MacroReplay>,
+    /// bn-k64x: what was done about a logged-out answer (a login, a retry,
+    /// a pause); null when no answer was logged-out.
+    pub relogin: Option<super::sessions::ReloginUsed>,
     /// The result as text for people: one `ID  status  length  time` line
     /// per flow, or the dry run. May hold captured bytes; the CLI escapes it.
     pub text: String,

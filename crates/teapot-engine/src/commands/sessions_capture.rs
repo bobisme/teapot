@@ -338,6 +338,9 @@ fn capture_flow(
 
     let cookies_before = session.jar.len();
     built.learn_into(&mut session.jar, now);
+    // bn-k64x: a new login captured makes a paused session active again
+    // (the `Fix:` of `session-paused`).
+    session.state = teapot_core::session::SessionState::Active;
     if let Some(bearer) = &built.bearer {
         let header =
             ExtraHeader::new("Authorization", bearer.clone()).map_err(|e| session_error(&e))?;

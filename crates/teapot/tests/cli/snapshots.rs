@@ -461,6 +461,11 @@ const STRUCTURAL_ONLY: &[(&str, &str)] = &[
         "sessions.check",
         "needs a running engine and a target answering as a session and as anon; sessions_check.rs checks its real output against this schema",
     ),
+    // bn-k64x: sessions resume.
+    (
+        "sessions.resume",
+        "its useful output needs a session the engine paused; macros_run.rs (a_paused_session_resumes_...) checks its real output (paused, not paused, unknown) against this schema",
+    ),
     // bn-1752: macros record|stop (macros create is run below).
     (
         "macros.record",
@@ -1387,6 +1392,9 @@ const FIXTURES: &[(&str, &[&str])] = &[
     ("sessions.set", &["session"]),
     ("sessions.use", &["session"]),
     ("sessions.remove", &["session"]),
+    // bn-k64x: sessions resume names the session `alice` (not paused there:
+    // exit 0, nothing changes).
+    ("sessions.resume", &["session"]),
 ];
 
 #[test]
@@ -1805,6 +1813,11 @@ const NO_CAPTURED: &[(&str, &str)] = &[
     (
         "sessions.check",
         "statuses, flow ids and rule text; a literal in a proposed rule is taken from the target only when it is printable ASCII letters, digits, space and `/._~-,.!?'` (teapot_core::session::logged_out), and the text formatter escapes any string",
+    ),
+    // bn-k64x: sessions resume.
+    (
+        "sessions.resume",
+        "the session name the caller typed, the pause reason teapot wrote (bounded, no peer bytes) and flow IDs",
     ),
     // bn-1752: macros record.
     (

@@ -119,6 +119,7 @@ pub(crate) fn planned_step(mac: &Macro, i: usize, runs: bool) -> StepRun {
             reason: None,
             withheld: Vec::new(),
             csrf_refreshed: Vec::new(),
+            relogin: None,
         };
     };
     let mut row = step_run(
@@ -138,6 +139,7 @@ pub(crate) fn planned_step(mac: &Macro, i: usize, runs: bool) -> StepRun {
             reason: None,
             withheld: None,
             csrf: None,
+            relogin: None,
         },
     );
     row.set = s
@@ -187,6 +189,8 @@ pub(crate) fn step_run(mac: &Macro, report: &StepReport) -> StepRun {
             .csrf
             .as_ref()
             .map_or_default(|c| c.refreshed.iter().map(|e| e.name.clone()).collect()),
+        // bn-k64x: a logged-out answer and what the sender did about it.
+        relogin: report.relogin.clone(),
     }
 }
 

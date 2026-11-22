@@ -45,6 +45,7 @@ expression: "ports_as_text(&steady(replayed.clone()), port)"
     "notes": [],
     "parent": 1,
     "plan": null,
+    "relogin": null,
     "session": {
       "name": null,
       "source": "none"

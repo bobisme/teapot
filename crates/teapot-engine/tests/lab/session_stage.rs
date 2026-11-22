@@ -913,7 +913,13 @@ fn a_paused_unknown_or_raw_session_send_is_refused_before_anything_is_spent() {
     let (paused, unknown, raw) = ran.out;
     let command = refused(&paused, Exit::Refused, "session-paused");
     assert!(command.message().contains("flows 12, 13"), "{command:?}");
-    assert_eq!(command.fix(), Some("teapot sessions show bob"));
+    // bn-k64x: resume it once the reason is dealt with; the message points
+    // at `sessions show` for the evidence.
+    assert_eq!(command.fix(), Some("teapot sessions resume bob"));
+    assert!(
+        command.message().contains("teapot sessions show bob"),
+        "{command:?}"
+    );
     let command = refused(&unknown, Exit::Usage, "session-unknown");
     assert_eq!(command.fix(), Some("teapot sessions create carol"));
     refused(&raw, Exit::Usage, "session-raw");

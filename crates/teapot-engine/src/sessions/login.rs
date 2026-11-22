@@ -1,9 +1,837 @@
-//! One login at a time per session.
+//! One login at a time per session (plan 9.3; bn-k64x).
 //!
-//! Concurrent senders that see logged-out
-//! wait on the same login (the `login_generation` counter) instead of each
-//! logging in. The login runs the session's login macro through the macro
-//! runner (`crate::macros::run`); `teapot stop` during it cuts it and the
-//! original request is not retried.
+//! When a send as session S gets a logged-out answer, the retry rules
+//! (`sender.rs`) ask here what to do. The answer depends on the session's
+//! **login generation**: a counter per session, one more for every login
+//! the engine finished (`Session::login_generation`, kept in `project.db`).
+//! Each send notes the generation when it was prepared (the jar it went
+//! with), and on a logged-out answer:
+//!
+//! 1. The generation moved since (another send's login finished): the jar
+//!    is new already, nothing is run (`login-shared`).
+//! 2. The session is paused already: nothing is run (`paused`).
+//! 3. The generation is the one a login just made and no answer since said
+//!    it worked (**fresh**): the session is logged out again straight after
+//!    a login, so it is paused with the evidence, instead of looping.
+//! 4. Otherwise the send waits for the session's **turn** and, holding it,
+//!    looks again: a login that finished meanwhile is shared (1), one that
+//!    ended without logging in is reported as it ended, with nothing run
+//!    again; else it runs the session's login macro ONCE through the macro
+//!    runner (`crate::macros::run::run_in_job`). Concurrent senders that
+//!    see logged-out therefore cause one login, not one each.
+//!
+//! The first answer of a generation that is complete, not blocked and not
+//! logged-out ends its freshness. A probe (`sessions check`) and a login's
+//! own steps are never judged here.
+//!
+//! # Where the login runs
+//!
+//! In the caller's job when the send has one (`SendOptions::in_job`), with
+//! [`JobRef::nested`]: each step admitted in the job (budgets, stop,
+//! window, one unit each) and no turn of the per-host limiter, which the
+//! caller's own admission holds. A send outside a job (`flows replay`,
+//! `requests send`, `t.http.send`) runs it in a small job of its own,
+//! kind [`JOB_KIND`] (`relogin`), with the session on its row: its units,
+//! its stop region and its job row exist like any other job's. The new
+//! cookies are learned on the way, by the session sender's normal learning
+//! of every answer. The login's own steps go through a copy of the sender
+//! that never acts on their answers (no login inside a login).
+//!
+//! # How a login ends
+//!
+//! | Ends | Action | Paused |
+//! |---|---|---|
+//! | every step complete | `re-logged-in`, the generation moves | no |
+//! | a step's outcome unknown (nothing is sent twice), or its extraction failed | `login-failed` | yes |
+//! | a stop, a refusal (scope, the pass, the budgets), or a challenge | `login-stopped` | no: the session was not shown dead |
+//! | the macro cannot run (none declared, unreadable, a load check refused it) | `paused` in a job, `reported` outside one | in a job |
+//!
+//! A session with no login macro is treated as the last row: a job (a
+//! crawl) must not keep sending as a dead session, and a single command's
+//! send only reports it.
+//!
+//! # Locks and stops
+//!
+//! The turn is an async mutex per session; the only lock held across an
+//! await. The wait for it runs inside a stop ticket (`Ticket::cut`), so
+//! `teapot stop` releases every waiter at once, and everything the holder
+//! awaits (each step's admission and send) is cut by a stop too. The
+//! generation state is behind a plain mutex held for a few field updates,
+//! never across an await. A stop during a login cuts it: the original
+//! request is not sent again and the session is not paused.
 //!
 //! Owner: bn-k64x (M4, notes/m4-layout.md).
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::time::Duration;
+
+use asupersync::Cx;
+use asupersync::sync::OwnedMutexGuard;
+use serde_json::json;
+use teapot_api::registry::{CommandError, ErrorClass, Failure as _};
+use teapot_core::flow::FlowId;
+use teapot_core::macros::Macro;
+use teapot_core::session::{
+    MAX_EVIDENCE, MAX_SESSIONS, MacroName, SessionName, SessionRef, SessionState,
+};
+use teapot_store::export::redact::Redactor;
+use teapot_store::macros::MacroDir;
+use teapot_store::project::ProjectDir;
+
+use super::{SessionSend, Sessions};
+use crate::clock::SharedClock;
+use crate::jobs::{JobRef, JobSpec, Jobs};
+use crate::macros::run::{
+    MacroEnv, MacroOutcome, SecretSource, StepOutcome, StoreSecrets, Variables, run_in_job,
+};
+use crate::stop::{JobId, Work};
+use crate::upstream::dial::{Dial, TcpDialer};
+use crate::upstream::resolve::Resolve;
+use crate::upstream::system_resolver::ProductionResolver;
+
+/// The job kind of a login run for a send made outside a job.
+pub const JOB_KIND: &str = "relogin";
+
+/// `re-logged-in`: this send ran the login and it finished.
+pub const RELOGGED_IN: &str = "re-logged-in";
+/// `login-shared`: another login gave the new cookies.
+pub const LOGIN_SHARED: &str = "login-shared";
+/// `login-failed`: the login ran and did not finish (module docs).
+pub const LOGIN_FAILED: &str = "login-failed";
+/// `login-stopped`: a stop or a refusal cut the login.
+pub const LOGIN_STOPPED: &str = "login-stopped";
+/// `paused`: the session is paused.
+pub const PAUSED: &str = "paused";
+/// `reported`: nothing was done (no login can run, outside a job).
+pub const REPORTED: &str = "reported";
+
+/// The pause reason of a session logged out again straight after a login.
+pub const AGAIN_AFTER_LOGIN: &str =
+    "logged out again straight after a login: the login does not log it in";
+
+/// A login run, boxed.
+pub type LoginRun<'a> = Pin<Box<dyn Future<Output = MacroOutcome> + Send + 'a>>;
+
+/// What runs a session's login macro (module docs). The engine's is
+/// [`EngineLogin`]; [`MacroLogin`] serves macros held in memory (lab
+/// tests, and any caller without a project).
+pub trait Login<R, D: Dial>: Send + Sync {
+    /// The login macro `name`.
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot be read (the reason word names it; no value in it).
+    fn load(&self, name: &MacroName) -> Result<Macro, CommandError>;
+
+    /// The jobs, for the [`JOB_KIND`] job of a send made outside a job.
+    fn jobs(&self) -> &Jobs;
+
+    /// Runs `mac` as `session` in `job` with the macro runner, through
+    /// `sender` (the copy whose answers are not acted on).
+    fn run<'a>(
+        &'a self,
+        cx: &'a Cx,
+        sender: &'a SessionSend<R, D>,
+        job: &'a JobRef,
+        mac: &'a Macro,
+        session: &'a SessionRef,
+    ) -> LoginRun<'a>;
+}
+
+/// [`Login`] over macros held in memory, secret values from `secrets`, and
+/// no Lua host (a step with `compute` fails, `compute-unavailable`).
+pub struct MacroLogin<S> {
+    macros: BTreeMap<String, Macro>,
+    secrets: S,
+    jobs: Jobs,
+    clock: SharedClock,
+}
+
+impl<S> MacroLogin<S> {
+    /// Logins from `macros` (by name).
+    pub fn new(
+        macros: impl IntoIterator<Item = Macro>,
+        secrets: S,
+        jobs: Jobs,
+        clock: SharedClock,
+    ) -> Self {
+        Self {
+            macros: macros.into_iter().map(|m| (m.name.clone(), m)).collect(),
+            secrets,
+            jobs,
+            clock,
+        }
+    }
+}
+
+impl<S> std::fmt::Debug for MacroLogin<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MacroLogin")
+            .field("macros", &self.macros.keys().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
+}
+
+fn unknown_macro(name: &MacroName) -> CommandError {
+    CommandError::usage(
+        "login-macro-missing",
+        format!("the login macro {name} does not exist"),
+    )
+    .with_fix("teapot macros list")
+}
+
+impl<R, D, S> Login<R, D> for MacroLogin<S>
+where
+    R: Resolve + 'static,
+    D: Dial,
+    S: SecretSource + 'static,
+{
+    fn load(&self, name: &MacroName) -> Result<Macro, CommandError> {
+        self.macros
+            .get(name.as_str())
+            .cloned()
+            .ok_or_else(|| unknown_macro(name))
+    }
+
+    fn jobs(&self) -> &Jobs {
+        &self.jobs
+    }
+
+    fn run<'a>(
+        &'a self,
+        cx: &'a Cx,
+        sender: &'a SessionSend<R, D>,
+        job: &'a JobRef,
+        mac: &'a Macro,
+        session: &'a SessionRef,
+    ) -> LoginRun<'a> {
+        Box::pin(async move {
+            let env = MacroEnv {
+                sender,
+                clock: &self.clock,
+                secrets: &self.secrets,
+                lua: None,
+            };
+            Box::pin(run_in_job(
+                cx,
+                &env,
+                job,
+                mac,
+                Some(session),
+                Variables::new(),
+                None,
+            ))
+            .await
+        })
+    }
+}
+
+/// The engine's [`Login`]: the project's macro files and secrets, the
+/// engine's jobs, and its Lua host for `compute`.
+pub struct EngineLogin {
+    project: ProjectDir,
+    jobs: Jobs,
+    clock: SharedClock,
+    ctx: Weak<crate::engine::EngineCtx>,
+}
+
+impl EngineLogin {
+    /// The login of `ctx` (held weakly: the context holds the sender).
+    #[must_use]
+    pub fn new(ctx: &Arc<crate::engine::EngineCtx>) -> Self {
+        Self {
+            project: ctx.project.clone(),
+            jobs: ctx.jobs.clone(),
+            clock: ctx.clock.clone(),
+            ctx: Arc::downgrade(ctx),
+        }
+    }
+}
+
+impl std::fmt::Debug for EngineLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineLogin").finish_non_exhaustive()
+    }
+}
+
+impl Login<ProductionResolver, TcpDialer> for EngineLogin {
+    fn load(&self, name: &MacroName) -> Result<Macro, CommandError> {
+        MacroDir::of(&self.project)
+            .load(name.as_str(), &Redactor::standard())
+            .map(|loaded| loaded.mac)
+            .map_err(|e| {
+                CommandError::usage(
+                    "login-macro-unreadable",
+                    format!("the login macro {name} cannot be used: {e}"),
+                )
+                .with_fix(format!("teapot macros show {name}"))
+            })
+    }
+
+    fn jobs(&self) -> &Jobs {
+        &self.jobs
+    }
+
+    fn run<'a>(
+        &'a self,
+        cx: &'a Cx,
+        sender: &'a SessionSend<ProductionResolver, TcpDialer>,
+        job: &'a JobRef,
+        mac: &'a Macro,
+        session: &'a SessionRef,
+    ) -> LoginRun<'a> {
+        Box::pin(async move {
+            let ctx = self.ctx.upgrade();
+            let secrets = StoreSecrets(self.project.clone());
+            let env = MacroEnv {
+                sender,
+                clock: &self.clock,
+                secrets: &secrets,
+                lua: ctx.as_deref().map(|c| &c.lua),
+            };
+            Box::pin(run_in_job(
+                cx,
+                &env,
+                job,
+                mac,
+                Some(session),
+                Variables::new(),
+                None,
+            ))
+            .await
+        })
+    }
+}
+
+// ---- the generations ------------------------------------------------------------------
+
+/// What the retry rules decided about one logged-out answer (module docs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Handled {
+    /// [`RELOGGED_IN`], [`LOGIN_SHARED`], [`LOGIN_FAILED`],
+    /// [`LOGIN_STOPPED`], [`PAUSED`] or [`REPORTED`].
+    pub(super) action: &'static str,
+    /// This send ran the login.
+    pub(super) ran: bool,
+    /// The session's login generation after it.
+    pub(super) generation: u64,
+    /// The login's flows (when this send ran it).
+    pub(super) flows: Vec<FlowId>,
+    /// The job the login ran in.
+    pub(super) job: Option<JobId>,
+    /// The reason word of a login that did not finish, or why none ran.
+    pub(super) reason: Option<String>,
+    /// The session is paused now.
+    pub(super) paused: bool,
+}
+
+impl Handled {
+    const fn new(action: &'static str, generation: u64) -> Self {
+        Self {
+            action,
+            ran: false,
+            generation,
+            flows: Vec::new(),
+            job: None,
+            reason: None,
+            paused: false,
+        }
+    }
+
+    /// The jar is new: a safe request may be sent again.
+    pub(super) fn allows_retry(&self) -> bool {
+        self.action == RELOGGED_IN || self.action == LOGIN_SHARED
+    }
+
+    /// Why the request is not sent again, when [`Self::allows_retry`] is
+    /// false.
+    pub(super) fn not_retried(&self) -> &'static str {
+        match self.action {
+            LOGIN_FAILED => LOGIN_FAILED,
+            LOGIN_STOPPED => LOGIN_STOPPED,
+            PAUSED if self.reason.as_deref() != Some(NO_LOGIN) => PAUSED,
+            _ => NO_LOGIN,
+        }
+    }
+}
+
+/// The reason word of a session with no login macro that can run.
+pub(super) const NO_LOGIN: &str = "no-login";
+
+#[derive(Debug, Clone, Default)]
+struct GenState {
+    /// The stored generation was read.
+    loaded: bool,
+    generation: u64,
+    /// A login made this generation and no answer since said it worked.
+    fresh: bool,
+    /// Logins started so far.
+    attempts: u64,
+    /// How the last one ended: its number and what it gave.
+    last: Option<(u64, Handled)>,
+}
+
+#[derive(Default)]
+struct PerSession {
+    turn: Arc<asupersync::sync::Mutex<()>>,
+    state: Mutex<GenState>,
+}
+
+impl PerSession {
+    fn state(&self) -> MutexGuard<'_, GenState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The login hook and the login generations of every session, shared by
+/// the clones of one [`SessionSend`] (module docs). At most
+/// [`MAX_SESSIONS`] sessions plus those whose turn is held.
+pub struct Logins<R, D: Dial> {
+    hook: OnceLock<Arc<dyn Login<R, D>>>,
+    table: Mutex<BTreeMap<SessionName, Arc<PerSession>>>,
+}
+
+impl<R, D: Dial> Default for Logins<R, D> {
+    fn default() -> Self {
+        Self {
+            hook: OnceLock::new(),
+            table: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl<R, D: Dial> std::fmt::Debug for Logins<R, D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Logins")
+            .field("attached", &self.hook.get().is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The stored generation of `name` (0 when it is gone).
+fn stored_generation(sessions: &Sessions, name: &SessionName) -> u64 {
+    sessions.with(name, |s| s.login_generation).unwrap_or(0)
+}
+
+fn is_paused(sessions: &Sessions, name: &SessionName) -> bool {
+    sessions
+        .with(name, teapot_core::session::Session::is_paused)
+        .unwrap_or(false)
+}
+
+impl<R, D: Dial> Logins<R, D> {
+    pub(super) fn attach(&self, login: Arc<dyn Login<R, D>>) {
+        if self.hook.set(login).is_err() {
+            tracing::warn!("sessions: a login hook was attached twice; the first is kept");
+        }
+    }
+
+    fn per(&self, sessions: &Sessions, name: &SessionName) -> Arc<PerSession> {
+        let known = {
+            let table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(per) = table.get(name) {
+                return Arc::clone(per);
+            }
+            table.len() >= MAX_SESSIONS
+        };
+        // Full: drop what belongs to no session and is not in use.
+        let names = if known { sessions.names() } else { Vec::new() };
+        let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+        if known {
+            table.retain(|n, per| Arc::strong_count(per) > 1 || names.contains(n));
+        }
+        Arc::clone(table.entry(name.clone()).or_default())
+    }
+
+    /// The generation of `name` now: what a send prepared now goes with.
+    pub(super) fn generation(&self, sessions: &Sessions, name: &SessionName) -> u64 {
+        let per = self.per(sessions, name);
+        let mut state = per.state();
+        Self::load(&mut state, sessions, name);
+        state.generation
+    }
+
+    fn load(state: &mut GenState, sessions: &Sessions, name: &SessionName) {
+        let stored = stored_generation(sessions, name);
+        if !state.loaded || stored > state.generation {
+            state.generation = state.generation.max(stored);
+            state.loaded = true;
+        }
+    }
+
+    /// `name` was resumed (`sessions resume`): its next logged-out answer is
+    /// a first one. The generation is not fresh, and a login that ended
+    /// before the resume is not reported again to a send that waited.
+    pub(super) fn resumed(&self, sessions: &Sessions, name: &SessionName) {
+        let per = self.per(sessions, name);
+        let mut state = per.state();
+        state.fresh = false;
+        state.last = None;
+    }
+
+    /// A send made with generation `sent` got an answer that worked: the
+    /// generation is no longer fresh.
+    pub(super) fn good(&self, sessions: &Sessions, name: &SessionName, sent: u64) {
+        let per = self.per(sessions, name);
+        let mut state = per.state();
+        if state.loaded && state.generation == sent {
+            state.fresh = false;
+        }
+    }
+}
+
+/// One logged-out answer, as [`SessionSend::on_logged_out`] is told it.
+pub(super) struct Seen<'a> {
+    /// The session.
+    pub(super) name: &'a SessionName,
+    /// The generation the send went with.
+    pub(super) sent: u64,
+    /// The caller's job (`SendOptions::in_job`), if any.
+    pub(super) job: Option<&'a JobRef>,
+    /// The work a wait for the turn is, on the stop path.
+    pub(super) work: Work,
+    /// The flows that show it (the logged-out answer, and a retry's).
+    pub(super) evidence: Vec<FlowId>,
+}
+
+/// Pauses `name` with `reason` and `evidence` (bounded); false when it was
+/// paused already or is gone.
+fn pause(sessions: &Sessions, name: &SessionName, reason: &str, mut evidence: Vec<FlowId>) -> bool {
+    evidence.dedup();
+    evidence.truncate(MAX_EVIDENCE);
+    let reason: String = reason
+        .chars()
+        .take(teapot_core::session::MAX_REASON_LEN / 4)
+        .collect();
+    let Ok(state) = SessionState::paused(&reason, evidence) else {
+        return false;
+    };
+    let paused = sessions
+        .update(name, |s| {
+            if s.is_paused() {
+                false
+            } else {
+                s.state = state;
+                true
+            }
+        })
+        .unwrap_or(false);
+    if paused {
+        tracing::warn!(session = %name, %reason, "sessions: the session is paused; its sends are refused until a new login is captured");
+    }
+    paused
+}
+
+/// How a login run ended (module docs, "How a login ends").
+enum Ended {
+    LoggedIn,
+    Failed(String),
+    Cut(String),
+    CannotRun(String),
+}
+
+fn ended(outcome: &MacroOutcome) -> Ended {
+    let Some(failure) = &outcome.failure else {
+        return Ended::LoggedIn;
+    };
+    let reason = failure.reason().to_owned();
+    let Some(step) = failure
+        .step
+        .and_then(|s| outcome.steps.get(s.saturating_sub(1)))
+    else {
+        return Ended::CannotRun(reason);
+    };
+    match step.outcome {
+        StepOutcome::Failed if step.class == Some("blocked") => Ended::Cut(reason),
+        StepOutcome::Stopped | StepOutcome::Refused => Ended::Cut(reason),
+        StepOutcome::Unknown | StepOutcome::Failed => Ended::Failed(reason),
+        _ if failure.error.class() == ErrorClass::Refused => Ended::Cut(reason),
+        _ => Ended::CannotRun(reason),
+    }
+}
+
+impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
+    /// `name` was made active again (`sessions resume`, after its state was
+    /// written and the registry reread it): the login rules forget what
+    /// they remembered, so its next logged-out answer gets one login and
+    /// one retry again (module docs).
+    pub fn resumed(&self, name: &SessionName) {
+        self.logins.resumed(&self.sessions, name);
+    }
+
+    /// The copy a login's steps go through (module docs).
+    fn for_login(&self) -> Self {
+        let mut sender = self.clone();
+        sender.in_login = true;
+        sender
+    }
+
+    /// What to do about one logged-out answer (module docs): share a login,
+    /// pause, or run the login once. Never sends the original again.
+    pub(super) async fn on_logged_out(&self, cx: &Cx, seen: Seen<'_>) -> Handled {
+        let sessions = &self.sessions;
+        let name = seen.name;
+        let per = self.logins.per(sessions, name);
+        let (generation, attempts) = {
+            let mut state = per.state();
+            Logins::<R, D>::load(&mut state, sessions, name);
+            (state.generation, state.attempts)
+        };
+        if let Some(early) = self.decided(&per, &seen, generation) {
+            return early;
+        }
+        let login = sessions.with(name, |s| s.login.clone()).flatten();
+        let (Some(login), Some(hook)) = (login, self.logins.hook.get().cloned()) else {
+            return self.no_login(&seen, generation, NO_LOGIN.to_owned());
+        };
+        // The session's turn, the wait cut by any stop.
+        let ticket = match self
+            .replay
+            .window()
+            .admit(seen.work.clone(), Duration::ZERO)
+        {
+            Ok(ticket) => ticket,
+            Err(refused) => return stopped(generation, refused.reason()),
+        };
+        let guard = match ticket
+            .cut(cx, OwnedMutexGuard::lock(Arc::clone(&per.turn), cx))
+            .await
+        {
+            Ok(Ok(guard)) => guard,
+            Ok(Err(_)) => return stopped(generation, "cancelled"),
+            Err(interruption) => return stopped(generation, interruption.reason.as_str()),
+        };
+        drop(ticket);
+        // Again, holding the turn: a login may have ended while this waited.
+        let (generation, attempt) = {
+            let mut state = per.state();
+            Logins::<R, D>::load(&mut state, sessions, name);
+            let generation = state.generation;
+            if let Some(early) = self.decided_locked(&state, &seen, attempts) {
+                drop(state);
+                drop(guard);
+                return early;
+            }
+            state.attempts += 1;
+            (generation, state.attempts)
+        };
+        let handled = Box::pin(self.run_login(cx, hook, &login, &seen, generation)).await;
+        let generation = {
+            let mut state = per.state();
+            if handled.action == RELOGGED_IN {
+                state.generation += 1;
+                state.fresh = true;
+            } else if handled.paused {
+                state.fresh = false;
+            }
+            state.last = Some((attempt, handled.clone()));
+            state.generation
+        };
+        drop(guard);
+        if handled.action == RELOGGED_IN {
+            sessions.update(name, |s| s.login_generation = generation);
+        }
+        Handled {
+            generation,
+            ..handled
+        }
+    }
+
+    /// The answers that need no login: a newer jar, a paused session, a
+    /// fresh generation (paused now).
+    fn decided(&self, per: &PerSession, seen: &Seen<'_>, generation: u64) -> Option<Handled> {
+        let state = per.state();
+        if seen.sent < generation {
+            return Some(Handled::new(LOGIN_SHARED, generation));
+        }
+        let fresh = state.fresh;
+        drop(state);
+        if is_paused(&self.sessions, seen.name) {
+            return Some(Handled {
+                paused: true,
+                ..Handled::new(PAUSED, generation)
+            });
+        }
+        if fresh {
+            let paused = pause(
+                &self.sessions,
+                seen.name,
+                AGAIN_AFTER_LOGIN,
+                seen.evidence.clone(),
+            );
+            per.state().fresh = false;
+            return Some(Handled {
+                paused: paused || is_paused(&self.sessions, seen.name),
+                reason: Some("logged-out-again".to_owned()),
+                ..Handled::new(PAUSED, generation)
+            });
+        }
+        None
+    }
+
+    /// [`Self::decided`] under the turn, with the generation state held:
+    /// also a login that ended while this send waited.
+    fn decided_locked(&self, state: &GenState, seen: &Seen<'_>, attempts: u64) -> Option<Handled> {
+        if seen.sent < state.generation {
+            return Some(Handled::new(LOGIN_SHARED, state.generation));
+        }
+        if state.attempts > attempts
+            && let Some((_, last)) = &state.last
+        {
+            // It ran while this send waited and did not log in: as it ended,
+            // and nothing is run again.
+            return Some(Handled {
+                ran: false,
+                flows: Vec::new(),
+                ..last.clone()
+            });
+        }
+        if is_paused(&self.sessions, seen.name) {
+            return Some(Handled {
+                paused: true,
+                ..Handled::new(PAUSED, state.generation)
+            });
+        }
+        None
+    }
+
+    /// No login can run: a job pauses the session, a single send reports.
+    fn no_login(&self, seen: &Seen<'_>, generation: u64, reason: String) -> Handled {
+        if seen.job.is_some() {
+            let why = format!("logged out in a job and no login can run ({reason})");
+            let paused = pause(&self.sessions, seen.name, &why, seen.evidence.clone());
+            Handled {
+                paused: paused || is_paused(&self.sessions, seen.name),
+                reason: Some(reason),
+                ..Handled::new(PAUSED, generation)
+            }
+        } else {
+            Handled {
+                reason: Some(reason),
+                ..Handled::new(REPORTED, generation)
+            }
+        }
+    }
+
+    /// Runs the login once (module docs, "Where the login runs").
+    async fn run_login(
+        &self,
+        cx: &Cx,
+        hook: Arc<dyn Login<R, D>>,
+        login: &MacroName,
+        seen: &Seen<'_>,
+        generation: u64,
+    ) -> Handled {
+        let mac = match hook.load(login) {
+            Ok(mac) => mac,
+            Err(e) => return self.no_login(seen, generation, e.reason().to_owned()),
+        };
+        let session = SessionRef::Named(seen.name.clone());
+        let sender = self.for_login();
+        let (outcome, job) = if let Some(job) = seen.job {
+            let nested = job.nested();
+            let outcome = hook.run(cx, &sender, &nested, &mac, &session).await;
+            (outcome, job.id())
+        } else {
+            let spec = JobSpec::new(
+                JOB_KIND,
+                json!({"session": seen.name.as_str(), "macro": login.as_str()}),
+            )
+            .session(seen.name.as_str());
+            let handle = match hook.jobs().start(cx, spec).await {
+                Ok(handle) => handle,
+                Err(e) => return stopped(generation, e.reason()),
+            };
+            let outcome = hook
+                .run(cx, &sender, &handle.job_ref(), &mac, &session)
+                .await;
+            let id = handle.id();
+            let flows: Vec<u64> = outcome
+                .steps
+                .iter()
+                .filter_map(|s| s.flow.map(|f| f.0))
+                .collect();
+            let result = json!({
+                "session": seen.name.as_str(),
+                "macro": login.as_str(),
+                "sent": outcome.sent,
+                "flows": flows,
+            });
+            let _ended = match &outcome.failure {
+                Some(failure) => handle.fail(failure.reason(), failure.error.message(), result),
+                None => handle.finish(result),
+            };
+            (outcome, id)
+        };
+        let flows: Vec<FlowId> = outcome.steps.iter().filter_map(|s| s.flow).collect();
+        let base = |action: &'static str| Handled {
+            ran: true,
+            flows: flows.clone(),
+            job: Some(job),
+            ..Handled::new(action, generation)
+        };
+        match ended(&outcome) {
+            Ended::LoggedIn => base(RELOGGED_IN),
+            Ended::Failed(reason) => {
+                let mut evidence = seen.evidence.clone();
+                evidence.extend(flows.iter().copied());
+                let why = format!("the login macro {login} did not log it in ({reason})");
+                let paused = pause(&self.sessions, seen.name, &why, evidence);
+                Handled {
+                    paused: paused || is_paused(&self.sessions, seen.name),
+                    reason: Some(reason),
+                    ..base(LOGIN_FAILED)
+                }
+            }
+            Ended::Cut(reason) => Handled {
+                reason: Some(reason),
+                ..base(LOGIN_STOPPED)
+            },
+            Ended::CannotRun(reason) => {
+                let mut handled = self.no_login(seen, generation, reason);
+                handled.ran = true;
+                handled.flows = flows;
+                handled.job = Some(job);
+                handled
+            }
+        }
+    }
+}
+
+fn stopped(generation: u64, reason: &str) -> Handled {
+    Handled {
+        reason: Some(reason.to_owned()),
+        ..Handled::new(LOGIN_STOPPED, generation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_new_jar_allows_a_retry() {
+        for action in [RELOGGED_IN, LOGIN_SHARED] {
+            assert!(Handled::new(action, 1).allows_retry(), "{action}");
+        }
+        for action in [LOGIN_FAILED, LOGIN_STOPPED, PAUSED, REPORTED] {
+            assert!(!Handled::new(action, 1).allows_retry(), "{action}");
+        }
+    }
+
+    #[test]
+    fn why_not_retried_names_the_end() {
+        assert_eq!(Handled::new(LOGIN_FAILED, 0).not_retried(), LOGIN_FAILED);
+        assert_eq!(Handled::new(LOGIN_STOPPED, 0).not_retried(), LOGIN_STOPPED);
+        assert_eq!(Handled::new(PAUSED, 0).not_retried(), PAUSED);
+        let no_login = Handled {
+            reason: Some(NO_LOGIN.to_owned()),
+            ..Handled::new(PAUSED, 0)
+        };
+        assert_eq!(no_login.not_retried(), NO_LOGIN);
+        assert_eq!(Handled::new(REPORTED, 0).not_retried(), NO_LOGIN);
+    }
+}

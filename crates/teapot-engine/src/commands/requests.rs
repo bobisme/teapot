@@ -421,6 +421,7 @@ fn reply(
         session: used.clone(),
         withheld: withheld.cloned(),
         csrf: None,
+        relogin: None,
         session_text,
     });
     if let Some(w) = withheld {
@@ -484,6 +485,7 @@ impl Handler<EngineCtx> for RequestsSend {
                     session: chosen.used.clone(),
                     withheld: None,
                     csrf: None,
+                    relogin: None,
                 })
                 .advise(Advice::new(
                     AdviceLevel::Info,
@@ -537,6 +539,8 @@ impl Handler<EngineCtx> for RequestsSend {
                 .map_err(|e| CommandError::from(&e))?;
             let withheld = answered.withheld.map(withheld_headers);
             let csrf = csrf_used(&answered.csrf);
+            // bn-k64x: what the sender did about a logged-out answer.
+            let relogin = answered.relogin;
             let replayed = answered.replayed;
             client.committed().await;
             outcome_exit(&replayed)?;
@@ -548,6 +552,16 @@ impl Handler<EngineCtx> for RequestsSend {
                 withheld.as_ref(),
             );
             out.value.csrf = csrf;
+            if let Some(r) = &relogin {
+                out.value.session_text.push('\n');
+                out.value.session_text.push_str(&r.line());
+                if let Some(name) = &chosen.used.name {
+                    for advice in crate::sessions::sender::advice(r, name) {
+                        out = out.advise(advice);
+                    }
+                }
+            }
+            out.value.relogin = relogin;
             Ok(out)
         }
     }
