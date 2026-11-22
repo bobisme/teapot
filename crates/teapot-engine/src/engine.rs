@@ -495,6 +495,9 @@ pub struct EngineCtx {
     /// race reports go through it; it publishes `EngineEvent::FindingRecorded`.
     pub findings: Arc<crate::findings::Recorder>,
     // bn-2l53: the leads engine (`crate::leads`); bn-mnn6 runs inside it.
+    /// The leads engine (bn-2l53): raises, ranks, dismisses and promotes
+    /// leads over `capture`, through the findings recorder on a promote.
+    pub leads: Arc<crate::leads::Leads>,
 }
 
 /// The runtime handle the task counts of `proxy status` come from.
@@ -1203,6 +1206,12 @@ pub fn run(
     let _ = findings.refresh_counts();
 
     // bn-2l53: the leads engine over `capture` and the recorder.
+    let leads = Arc::new(crate::leads::Leads::new(
+        capture.clone(),
+        clock.clone(),
+        bus.clone(),
+        Arc::clone(&findings),
+    ));
 
     // bn-hga0: start the passive follower behind the writer (after the
     // registry, the recorder and the leads engine; `[checks]`).
@@ -1294,6 +1303,7 @@ pub fn run(
         // bn-89xq: the findings recorder.
         findings,
         // bn-2l53: the leads engine.
+        leads,
     });
     // The Lua threads run from here on: a failure now stops them (bn-2rim).
     let registry = match crate::commands::engine_registry(&engine_ctx) {
