@@ -1079,3 +1079,252 @@ proptest! {
         prop_assert_eq!(contains_fold(&hay, needle.as_bytes()), want);
     }
 }
+
+// ---- bn-2476: the answer from the request head ---------------------------------
+
+/// Terms the head decides, and terms it does not (they read the context,
+/// the body, the state, the tags or the connection).
+const HEAD_TERMS: &[&str] = &[
+    "host:app.test",
+    "host:*.test",
+    "host:nope.test",
+    "host~/^x/",
+    "method:get",
+    "method:post",
+    "path:/a",
+    "path:/a*",
+    "url:*x*",
+    "scheme:https",
+    "port:443",
+    "port:>1000",
+    "header:x-a",
+    "req.header:x-a=1",
+    "res.header:x-a",
+    "type:json",
+];
+const OTHER_TERMS: &[&str] = &[
+    "in:scope",
+    "is:noise",
+    "noise:static",
+    "body:x",
+    "req.body:x",
+    "word",
+    "tag:t",
+    "is:tls",
+    "is:intercepted",
+    "is:error",
+    "has:body",
+    "has:finding",
+    "has:response",
+    "has:cookie",
+    "size:>0",
+    "state:live",
+    "status:200",
+    "session:s",
+    "shape:s1-00000000000000000000000000000000",
+];
+
+fn filter_text() -> impl Strategy<Value = String> {
+    let leaf = prop_oneof![
+        3 => proptest::sample::select(HEAD_TERMS).prop_map(str::to_owned),
+        2 => proptest::sample::select(OTHER_TERMS).prop_map(str::to_owned),
+    ];
+    leaf.prop_recursive(3, 12, 3, |inner| {
+        prop_oneof![
+            (inner.clone(), inner.clone()).prop_map(|(a, b)| format!("({a} {b})")),
+            (inner.clone(), inner.clone()).prop_map(|(a, b)| format!("({a} or {b})")),
+            inner.prop_map(|a| format!("(not {a})")),
+        ]
+    })
+}
+
+/// A request in hand: method, target, headers, and the destination.
+fn head() -> impl Strategy<Value = (Request, Option<Destination>)> {
+    let target = proptest::sample::select(vec![
+        "/a",
+        "/a/b?x=1",
+        "/xyz",
+        "http://App.test/a",
+        "https://x.test:8443/ax",
+        "*",
+    ]);
+    let host = proptest::sample::select(vec![None, Some("app.test"), Some("x.test:8443")]);
+    let xa = proptest::sample::select(vec![None, Some("1"), Some("0")]);
+    let destination = proptest::sample::select(vec![
+        None,
+        Some((Scheme::Https, "app.test", 443)),
+        Some((Scheme::Http, "x.test", 8080)),
+    ]);
+    (
+        proptest::sample::select(vec!["GET", "POST"]),
+        target,
+        host,
+        xa,
+        destination,
+    )
+        .prop_map(|(method, target, host, xa, destination)| {
+            let mut headers: Vec<(&str, &[u8])> = Vec::new();
+            if let Some(h) = host {
+                headers.push(("Host", h.as_bytes()));
+            }
+            if let Some(v) = xa {
+                headers.push(("X-A", v.as_bytes()));
+            }
+            let request = request(method, target, &headers);
+            let destination = destination.map(|(scheme, host, port)| Destination {
+                scheme,
+                host: host.to_owned(),
+                port,
+            });
+            (request, destination)
+        })
+}
+
+/// Everything else a flow and a context can say, chosen freely.
+#[derive(Debug, Clone)]
+struct Rest {
+    state: FlowState,
+    origin: Origin,
+    tags: Vec<String>,
+    body: Option<Vec<u8>>,
+    tls: bool,
+    error: Option<String>,
+    in_scope: bool,
+    noise: crate::noise::NoiseClass,
+    finding: bool,
+    session: Option<String>,
+}
+
+fn rest() -> impl Strategy<Value = Rest> {
+    (
+        proptest::sample::select(vec![
+            FlowState::Live,
+            FlowState::Intercepted,
+            FlowState::Error,
+        ]),
+        proptest::sample::select(vec![Origin::Proxy, Origin::Replay]),
+        proptest::collection::vec(proptest::sample::select(vec!["t", "u"]), 0..2),
+        proptest::option::of(proptest::sample::select(vec![
+            b"x".to_vec(),
+            b"word".to_vec(),
+            b"".to_vec(),
+        ])),
+        any::<(bool, bool, bool, bool)>(),
+        proptest::sample::select(vec![
+            crate::noise::NoiseClass::None,
+            crate::noise::NoiseClass::Static,
+        ]),
+        proptest::option::of(proptest::sample::select(vec!["s", "other"])),
+    )
+        .prop_map(
+            |(state, origin, tags, body, (tls, error, in_scope, finding), noise, session)| Rest {
+                state,
+                origin,
+                tags: tags.into_iter().map(str::to_owned).collect(),
+                body,
+                tls,
+                error: error.then(|| "refused (x)".to_owned()),
+                in_scope,
+                noise,
+                finding,
+                session: session.map(str::to_owned),
+            },
+        )
+}
+
+struct RestCtx<'r>(&'r Rest);
+
+impl FlowContext for RestCtx<'_> {
+    fn in_scope(&self, _: &Flow) -> bool {
+        self.0.in_scope
+    }
+    fn session<'a>(&'a self, _: &'a Flow) -> Option<&'a str> {
+        self.0.session.as_deref()
+    }
+    fn has_finding(&self, _: &Flow) -> bool {
+        self.0.finding
+    }
+    fn noise(&self, _: &Flow) -> crate::noise::NoiseClass {
+        self.0.noise
+    }
+}
+
+/// The flow with `request` and `destination`, no response, and `rest`.
+fn flow_of(request: &Request, destination: Option<&Destination>, rest: &Rest) -> Flow {
+    let mut request = request.clone();
+    request.body = rest.body.clone().map(Body::complete_bytes);
+    let mut f = flow();
+    f.state = rest.state;
+    f.origin = rest.origin;
+    f.destination = destination.cloned();
+    f.request = request;
+    f.response = None;
+    f.error.clone_from(&rest.error);
+    f.annotations.tags = rest.tags.iter().cloned().collect();
+    if rest.tls {
+        f.connection.client_tls = Some(crate::flow::TlsFacts {
+            version: "TLSv1_3".to_owned(),
+            cipher: "x".to_owned(),
+            sni: None,
+            alpn: None,
+        });
+    }
+    f
+}
+
+fn head_answer(filter: &str, request: &Request, destination: Option<&Destination>) -> Option<bool> {
+    matcher(filter).on_request_head(&mut Scratch::new(), request, destination)
+}
+
+#[test]
+fn the_head_decides_head_terms_and_leaves_the_rest_unknown() {
+    let req = request("GET", "/a", &[("Host", b"app.test")]);
+    let dest = Destination {
+        scheme: Scheme::Https,
+        host: "app.test".to_owned(),
+        port: 443,
+    };
+    let at = |f: &str| head_answer(f, &req, Some(&dest));
+    assert_eq!(at(""), Some(true), "an empty filter matches");
+    assert_eq!(at("host:nope.test"), Some(false));
+    assert_eq!(at("host:app.test method:get path:/a port:443"), Some(true));
+    assert_eq!(at("method:post"), Some(false));
+    assert_eq!(at("type:json"), Some(false), "no response: no type");
+    assert_eq!(at("res.header:x-a"), Some(false), "no response: no header");
+    assert_eq!(at("in:scope"), None);
+    assert_eq!(at("body:x"), None);
+    assert_eq!(at("host:nope.test body:x"), Some(false), "and: one false");
+    assert_eq!(at("host:nope.test or in:scope"), None, "or: one unknown");
+    assert_eq!(at("host:app.test or in:scope"), Some(true), "or: one true");
+    assert_eq!(at("not (host:nope.test body:x)"), Some(true));
+    assert_eq!(at("not in:scope"), None);
+    assert_eq!(at("tag:t"), None, "tags are not the head's");
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2048))]
+
+    /// bn-2476: a definite answer from the head is the full evaluation's
+    /// answer on every flow with that head and no response, whatever the
+    /// rest of the flow and the context say.
+    #[test]
+    fn the_head_answer_is_the_full_answer(
+        filter in filter_text(),
+        (req, dest) in head(),
+        rests in proptest::collection::vec(rest(), 4),
+    ) {
+        let m = matcher(&filter);
+        let answer = m.on_request_head(&mut Scratch::new(), &req, dest.as_ref());
+        for rest in &rests {
+            let f = flow_of(&req, dest.as_ref(), rest);
+            let full = m.matches(&f, &RestCtx(rest));
+            if let Some(answer) = answer {
+                prop_assert_eq!(answer, full, "{} on {:?} / {:?}", filter, req.line, rest);
+            }
+        }
+        // A filter of head terms only is always decided.
+        if !OTHER_TERMS.iter().any(|t| filter.contains(t)) {
+            prop_assert!(answer.is_some(), "{}", filter);
+        }
+    }
+}

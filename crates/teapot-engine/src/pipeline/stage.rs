@@ -136,6 +136,21 @@ pub trait Stage: Send + Sync {
         false
     }
 
+    /// bn-2476: [`Stage::wants_request_body`] for the request in hand, once
+    /// every headers stage ran: `request` going to `destination`, the head
+    /// this stage's body phase will see. A stage may answer false here only
+    /// when its body phase would do nothing on that head. The default is
+    /// [`Stage::wants_request_body`].
+    ///
+    /// A stage's body phase acts only when the stage wants the body (every
+    /// stage here keeps to that), so a body stage that runs before another
+    /// and could change the head first also wants the body, and the body is
+    /// buffered anyway; the head a stage is asked about is the one it gets.
+    fn wants_request_body_for(&self, request: &Request, destination: &Destination) -> bool {
+        let _ = (request, destination);
+        self.wants_request_body()
+    }
+
     /// True when this stage needs the whole response body.
     fn wants_response_body(&self) -> bool {
         false
@@ -247,6 +262,15 @@ impl Stages {
     #[must_use]
     pub fn wants_request_body(&self) -> bool {
         self.request.iter().any(|r| r.stage.wants_request_body())
+    }
+
+    /// True when some stage needs the whole body of `request` going to
+    /// `destination` ([`Stage::wants_request_body_for`], bn-2476).
+    #[must_use]
+    pub fn wants_request_body_for(&self, request: &Request, destination: &Destination) -> bool {
+        self.request
+            .iter()
+            .any(|r| r.stage.wants_request_body_for(request, destination))
     }
 
     /// True when some stage needs the whole response body.

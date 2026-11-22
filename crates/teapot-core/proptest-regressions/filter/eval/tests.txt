@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc b066dabbc13e963b77875e7434247fcd9c1bbefc8515455a01216163cfd555d4 # shrinks to filter = "(not in:scope)", (req, dest) = (Request { line: Some(RequestLine { method: b"GET", target: b"/a", version: Http11 }), headers: [], body: None, trailers: None, raw_head: b"", anomalies: [], timing: Timing { start: 2026-11-19 10:00:00.0 +00:00:00, headers_done: None, body_done: None } }, None), rests = [Rest { state: Live, origin: Proxy, tags: [], body: None, tls: false, error: false, in_scope: false, noise: None, finding: false, session: None }, Rest { state: Live, origin: Proxy, tags: [], body: None, tls: false, error: false, in_scope: true, noise: None, finding: false, session: None }, Rest { state: Live, origin: Proxy, tags: [], body: None, tls: false, error: false, in_scope: false, noise: None, finding: false, session: None }, Rest { state: Live, origin: Proxy, tags: [], body: None, tls: false, error: false, in_scope: false, noise: None, finding: false, session: None }]

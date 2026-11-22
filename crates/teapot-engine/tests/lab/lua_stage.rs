@@ -102,6 +102,9 @@ pub struct ScriptHost {
     pub lua: Arc<Lua>,
     /// The set the load swapped in.
     pub set: Arc<ScriptSet>,
+    /// bn-2476: the stages over this host skip the head check
+    /// (`LuaStage::without_head_check`), for the equivalence tests.
+    pub no_head_check: bool,
 }
 
 impl ScriptHost {
@@ -141,15 +144,27 @@ impl ScriptHost {
             _tmp: tmp,
             lua,
             set,
+            no_head_check: false,
         }
     }
 
     /// The engine's stage over this host, with hook calls answered by
     /// [`Blocking`] (for the lab runtime).
     pub fn blocking_stage(&self, scope: teapot_engine::gate::scope::ScopeSnapshot) -> LuaStage {
-        self.lua
-            .stage(scope)
-            .with_service(Arc::new(Blocking(Arc::clone(&self.lua))))
+        self.checked(
+            self.lua
+                .stage(scope)
+                .with_service(Arc::new(Blocking(Arc::clone(&self.lua)))),
+        )
+    }
+
+    /// `stage`, without the head check when [`ScriptHost::no_head_check`].
+    pub const fn checked(&self, stage: LuaStage) -> LuaStage {
+        if self.no_head_check {
+            stage.without_head_check()
+        } else {
+            stage
+        }
     }
 }
 
@@ -385,6 +400,8 @@ pub struct Ran<T> {
     pub handed: u64,
     /// Snapshots the stage built.
     pub snapshots: u64,
+    /// Request bodies the stage was handed buffered (bn-2476).
+    pub bodies: u64,
 }
 
 fn run<T, F, Fut>(seed: u64, setup: &Setup<'_>, scenario: F) -> (Ran<T>, VirtualNet)
@@ -464,7 +481,9 @@ where
     );
     let lua = match setup.waiting {
         Waiting::Blocking => setup.host.blocking_stage(gate.scope().clone()),
-        Waiting::Real => setup.host.lua.stage(gate.scope().clone()),
+        Waiting::Real => setup
+            .host
+            .checked(setup.host.lua.stage(gate.scope().clone())),
     }
     .with_intercept(intercept.clone());
     let stage_counter = lua.clone();
@@ -570,6 +589,7 @@ where
             ledger,
             handed,
             snapshots: stage_counter.snapshots(),
+            bodies: stage_counter.buffered_bodies(),
         },
         net,
     )
@@ -966,7 +986,11 @@ fn a_flow_no_hook_wants_costs_no_snapshot_and_no_hand_off() {
         |_cx, net| async move { send(&net, &post("/a", APP, r#"{"a":1}"#)).await },
     );
     assert_eq!(ran.out.expect("reply").body, "ok");
-    assert_eq!(ran.snapshots, 2, "one per phase, for the filters");
+    // bn-2476: `host:nope.test` is answered from the request head (no
+    // snapshot, the body not buffered for it); `status:500` needs the
+    // response, so the response phase builds one.
+    assert_eq!(ran.snapshots, 1, "the response phase only");
+    assert_eq!(ran.bodies, 0, "the request body was not buffered for Lua");
     assert_eq!(host.set.table.handoffs(), 0, "nothing handed off");
     assert_eq!(host.set.table.calls_run(), 0, "the hook thread ran nothing");
     let seen = net.handle(sock(APP_IP, 80)).requests();
@@ -981,6 +1005,166 @@ fn a_flow_no_hook_wants_costs_no_snapshot_and_no_hand_off() {
         "{:?}",
         ran.flows[0].annotations
     );
+}
+
+// ---- bn-2476: hook filters answered from the request head ------------------------
+
+/// What one run showed at the boundary: the client's reply, each origin's
+/// requests (head and body bytes), and the flow's tags and provenance.
+#[derive(Debug, PartialEq, Eq)]
+struct Seen {
+    reply: Option<Reply>,
+    origins: Vec<Vec<(String, Vec<u8>)>>,
+    tags: Vec<Vec<String>>,
+    provenance: Vec<Provenance>,
+}
+
+fn seen(ran: Ran<Option<Reply>>, net: &VirtualNet) -> Seen {
+    Seen {
+        reply: ran.out,
+        origins: [APP_IP, STAGING_IP]
+            .iter()
+            .map(|ip| {
+                net.handle(sock(ip, 80))
+                    .requests()
+                    .iter()
+                    .map(|r| (head_of(r), r.body.clone()))
+                    .collect()
+            })
+            .collect(),
+        tags: ran
+            .flows
+            .iter()
+            .map(|f| f.annotations.tags.iter().cloned().collect())
+            .collect(),
+        provenance: ran.flows.iter().map(|f| f.provenance).collect(),
+    }
+}
+
+/// `bytes` through an engine over `scripts`, with and without the head
+/// check: what each showed, and the snapshots and buffered bodies of each.
+fn with_and_without(
+    seed: u64,
+    scripts: &[(&str, &str)],
+    bytes: &[u8],
+) -> ((Seen, u64, u64), (Seen, u64, u64)) {
+    let mut out = Vec::new();
+    for no_head_check in [false, true] {
+        let mut host = ScriptHost::load(scripts);
+        host.no_head_check = no_head_check;
+        let setup = Setup {
+            pass: false,
+            relay: RelayPolicy::Allow,
+            scope: scope(&[APP]),
+            host: &host,
+            waiting: Waiting::Blocking,
+        };
+        let bytes = bytes.to_vec();
+        let (ran, net) = run(seed, &setup, move |_cx, net| async move {
+            send(&net, &bytes).await
+        });
+        let (snapshots, bodies) = (ran.snapshots, ran.bodies);
+        out.push((seen(ran, &net), snapshots, bodies));
+    }
+    let without = out.pop().expect("two runs");
+    let with = out.pop().expect("two runs");
+    (with, without)
+}
+
+#[test]
+fn five_unmatched_hooks_build_no_snapshot_and_buffer_no_body() {
+    const UNMATCHED: &str = "local t = require('teapot')\nt.on('request', { filter = 'host:nope.test' }, function(flow) flow.request.headers:set('X-Bench', '1') end)\n";
+    let scripts: Vec<(String, &str)> = (1..=5).map(|i| (format!("u{i}"), UNMATCHED)).collect();
+    let scripts: Vec<(&str, &str)> = scripts.iter().map(|(n, s)| (n.as_str(), *s)).collect();
+    let bytes = post("/a", APP, r#"{"a":1}"#);
+    let ((with, snaps, bodies), (without, old_snaps, old_bodies)) =
+        with_and_without(11, &scripts, &bytes);
+    assert_eq!(snaps, 0, "five unmatched hooks: no snapshot");
+    assert_eq!(bodies, 0, "five unmatched hooks: no body buffered");
+    assert_eq!(
+        (old_snaps, old_bodies),
+        (1, 1),
+        "without the check: one of each"
+    );
+    assert_eq!(with, without, "the same reply, wire bytes and tags");
+    assert_eq!(with.origins[0].len(), 1);
+    assert_eq!(with.origins[0][0].1, br#"{"a":1}"#.to_vec());
+    assert!(
+        !with.origins[0][0]
+            .0
+            .to_ascii_lowercase()
+            .contains("x-bench")
+    );
+
+    // And with no scripts at all, the same bytes reach the origin.
+    let ((none, _, _), _) = with_and_without(11, &[], &bytes);
+    assert_eq!(none.origins, with.origins);
+}
+
+const LAB_FILTERS: &[Option<&str>] = &[
+    None,
+    Some("host:app.example.test"),
+    Some("host:nope.test"),
+    Some("host:*.example.test"),
+    Some("method:post"),
+    Some("path:/admin*"),
+    Some("in:scope"),
+    Some("host:nope.test or in:scope"),
+    Some("host:nope.test body:secret"),
+    Some("body:secret"),
+    Some("not method:get"),
+    Some("req.header:x-a"),
+];
+
+fn lab_hook(event: &str, filter: Option<&str>, n: usize, edits: bool) -> String {
+    let options = filter.map_or_else(String::new, |f| format!("{{ filter = '{f}' }}, "));
+    let edit = if edits {
+        format!("flow.request.headers:set('X-Hook-{n}', '1')")
+    } else {
+        String::new()
+    };
+    format!("t.on('{event}', {options}function(flow) flow:tag('ran-{n}') {edit} end)\n")
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig {
+        cases: 12,
+        failure_persistence: None,
+        ..proptest::prelude::ProptestConfig::default()
+    })]
+
+    /// bn-2476: for generated hooks, filters and requests, the head check
+    /// changes no hook that runs (each tags the flow), no byte on the wire
+    /// and no reply, and never builds more snapshots or buffers more bodies.
+    #[test]
+    fn the_head_check_changes_no_hook_run_and_no_wire_byte(
+        hooks in proptest::collection::vec(
+            (0..LAB_FILTERS.len(), proptest::bool::ANY, proptest::bool::ANY),
+            1..5,
+        ),
+        post_body in proptest::option::of(proptest::sample::select(vec!["secret", "plain"])),
+        target in proptest::sample::select(vec!["/a", "/admin/x"]),
+        to_app: bool,
+        x_a: bool,
+        seed in 1_u64..1000,
+    ) {
+        let mut text = String::from("local t = require('teapot')\n");
+        for (n, &(filter, headers_phase, edits)) in hooks.iter().enumerate() {
+            let event = if headers_phase { "request_headers" } else { "request" };
+            text.push_str(&lab_hook(event, LAB_FILTERS[filter], n, edits));
+        }
+        let host = if to_app { APP } else { STAGING };
+        let mut bytes = post_body.map_or_else(|| get(target, host), |body| post(target, host, body));
+        if x_a {
+            let at = bytes.windows(2).position(|w| w == b"\r\n").expect("line") + 2;
+            bytes.splice(at..at, b"X-A: 1\r\n".iter().copied());
+        }
+        let ((with, snaps, bodies), (without, old_snaps, old_bodies)) =
+            with_and_without(seed, &[("gen", &text)], &bytes);
+        proptest::prop_assert_eq!(&with, &without, "{}\n{}", text, String::from_utf8_lossy(&bytes));
+        proptest::prop_assert!(snaps <= old_snaps);
+        proptest::prop_assert!(bodies <= old_bodies);
+    }
 }
 
 #[test]
@@ -1065,6 +1249,7 @@ fn a_one_byte_change_to_a_trusted_project_hook_leaves_the_next_flows_unedited() 
         _tmp: tmp,
         lua,
         set,
+        no_head_check: false,
     };
     let setup = Setup {
         pass: false,

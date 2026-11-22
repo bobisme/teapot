@@ -859,7 +859,7 @@ impl Exchange {
 
     /// How the request body travels, once every headers stage ran.
     fn request_body_plan(&mut self, stream_asked: bool) {
-        let wants = self.parts.stages.wants_request_body();
+        let wants = self.wants_request_body();
         let plan = match (&self.working, &self.request_framing) {
             (Some(working), Some(framing)) => {
                 request_plan(framing, working, wants, stream_asked, &self.parts.limits)
@@ -877,6 +877,19 @@ impl Exchange {
                 }
                 self.gate_and_dial(OnConnect::Stream { prefix: Vec::new() });
             }
+        }
+    }
+
+    /// Whether some stage wants the whole request body, asked about the
+    /// working request and destination (bn-2476: a Lua stage none of whose
+    /// hooks can match the head does not).
+    fn wants_request_body(&self) -> bool {
+        match (&self.working, &self.destination) {
+            (Some(working), Some(destination)) => self
+                .parts
+                .stages
+                .wants_request_body_for(working, destination),
+            _ => self.parts.stages.wants_request_body(),
         }
     }
 
@@ -914,7 +927,7 @@ impl Exchange {
                     let mut prefix = buffer.into_bytes();
                     self.request_stream.from = prefix.len() as u64;
                     prefix.extend_from_slice(&data);
-                    if self.parts.stages.wants_request_body() {
+                    if self.wants_request_body() {
                         self.tag(BODY_STAGES_SKIPPED_TAG);
                         self.tag_request_streamed();
                     }

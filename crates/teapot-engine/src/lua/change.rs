@@ -268,3 +268,136 @@ pub fn apply_response(
         intercept,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use teapot_core::flow::connection::Scheme;
+    use teapot_core::flow::{
+        ConnectionFacts, Headers, HttpVersion, Request, RequestLine, Timing, WireBytes,
+    };
+    use teapot_core::scope::{Scope, ScopeEntry};
+
+    use super::*;
+    use crate::gate::scope::dry_check;
+
+    /// `Destination::edited` as it was before bn-2476 (no skip for an
+    /// unchanged authority), for a proxied request: the oracle for "as
+    /// before the change".
+    fn before_bn_2476(current: &Destination, before: &Request, after: &Request) -> Destination {
+        let target = |r: &Request| r.line.as_ref().map(|l| l.target.as_bytes().to_vec());
+        let of = |t: Option<Vec<u8>>| t.and_then(|t| Destination::of_absolute_target(&t));
+        if let Some(to) = of(target(after)).filter(|to| of(target(before)).as_ref() != Some(to)) {
+            return to;
+        }
+        let was = before.headers.get(b"host");
+        after
+            .headers
+            .get(b"host")
+            .filter(|&a| Some(a) != was)
+            .and_then(|a| Destination::of_authority(a, current.scheme))
+            .unwrap_or_else(|| current.clone())
+    }
+
+    fn request(target: &str, headers: &[(&str, &str)]) -> Request {
+        let mut h = Headers::default();
+        for (name, value) in headers {
+            h.push(*name, *value);
+        }
+        Request {
+            line: Some(RequestLine {
+                method: WireBytes::from("GET"),
+                target: WireBytes::from(target),
+                version: HttpVersion::Http11,
+            }),
+            headers: h,
+            body: None,
+            trailers: None,
+            raw_head: WireBytes::from(""),
+            anomalies: Vec::new(),
+            timing: Timing::starting(time::macros::datetime!(2026-11-21 12:00 UTC)),
+        }
+    }
+
+    /// bn-2476: the request-edit path's destination and the gate's scope
+    /// decision on it are what they were before the skip, for the edits the
+    /// lead named: the path, a header, the host's case, an IDN, the port,
+    /// and unchanged hosts that are not canonical as written.
+    #[test]
+    fn edits_go_where_they_went_and_the_gate_decides_as_it_did() {
+        let current = Destination {
+            scheme: Scheme::Http,
+            host: "app.test".to_owned(),
+            port: 80,
+        };
+        let mut scope = Scope::default();
+        assert_eq!(
+            scope.add(ScopeEntry::parse("app.test").expect("entry")),
+            Ok(true)
+        );
+        let facts = ConnectionFacts::default();
+        let h = |v: &'static str| vec![("Host", v)];
+        let cases: Vec<(&str, Request, Request)> = vec![
+            (
+                "path only",
+                request("http://app.test/a", &h("app.test")),
+                request("http://app.test/b?x", &h("app.test")),
+            ),
+            (
+                "a header only",
+                request("http://app.test/a", &h("app.test")),
+                request("http://app.test/a", &[("Host", "app.test"), ("X-A", "1")]),
+            ),
+            (
+                "the host's case",
+                request("http://app.test/a", &h("app.test")),
+                request("http://APP.Test/a", &h("app.test")),
+            ),
+            (
+                "the host to an IDN",
+                request("http://app.test/a", &h("app.test")),
+                request("http://b\u{fc}cher.test/a", &h("app.test")),
+            ),
+            (
+                "the port",
+                request("http://app.test/a", &h("app.test")),
+                request("http://app.test:8080/a", &h("app.test:8080")),
+            ),
+            (
+                "the Host header to another host",
+                request("/a", &h("app.test")),
+                request("/a", &h("other.test")),
+            ),
+            (
+                "unchanged, trailing dot",
+                request("http://app.test./a", &h("app.test.")),
+                request("http://app.test./b", &h("app.test.")),
+            ),
+            (
+                "unchanged, upper case",
+                request("http://APP.TEST/a", &h("APP.TEST")),
+                request("http://APP.TEST/b", &h("APP.TEST")),
+            ),
+            (
+                "unchanged, percent-encoded",
+                request("http://app%2etest/a", &h("app.test")),
+                request("http://app%2etest/b", &h("app.test")),
+            ),
+        ];
+        let mut refused = 0;
+        for (what, before, after) in cases {
+            let was = before_bn_2476(&current, &before, &after);
+            let now = Destination::edited(&current, &before, &after, HostEdit::MovesDestination);
+            assert_eq!(now, was, "{what}: the same destination");
+            let decision = dry_check(&scope, &after, &facts, &now);
+            assert_eq!(
+                decision,
+                dry_check(&scope, &after, &facts, &was),
+                "{what}: the same gate decision"
+            );
+            refused += usize::from(decision.is_err());
+        }
+        // Not vacuous: the IDN, the other host, the trailing dot and the
+        // percent-encoding are refused, the rest allowed.
+        assert!(refused >= 3, "{refused}");
+    }
+}

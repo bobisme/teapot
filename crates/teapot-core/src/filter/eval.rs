@@ -99,7 +99,9 @@ use super::fields::{
     BODY_IGNORE_CASE, FIELDS, FieldKind, HEADER_VALUE_IGNORE_CASE, NAME_RULES, TextMatch, TextRules,
 };
 use super::glob::Glob;
-use crate::flow::{Body, BodyRef, Flow, FlowState, Headers, Origin, Request, Response, Scheme};
+use crate::flow::{
+    Body, BodyRef, Destination, Flow, FlowState, Headers, Origin, Request, Response, Scheme,
+};
 use crate::noise::NoiseClass;
 
 /// Most body bytes one body term looks at, per body per flow: the plan's
@@ -365,6 +367,71 @@ impl Matcher {
         let mut view = View::new(flow, ctx, scratch);
         eval(root, &mut view)
     }
+
+    /// bn-2476: the filter's answer for a request in hand, from its head
+    /// alone, when the head decides it.
+    ///
+    /// `Some(answer)` means: every flow whose `request` is `request` (line
+    /// and headers; trailers and body are not read), whose `destination` is
+    /// `destination` and which has no response, gets `answer` from
+    /// [`Matcher::matches`], whatever else it holds (state, origin, tags,
+    /// bodies, connection facts) and whatever the context answers (scope,
+    /// noise, findings, session, body text). `None` when the answer may
+    /// depend on any of that.
+    ///
+    /// The head terms ([`HeadLeaf`]: `url`, `scheme`, `host`, `path`,
+    /// `type`, `method`, `port`, `header`) are evaluated by the same code as
+    /// in a full match, on the same parts; every other term is unknown. The
+    /// tree is evaluated in three values (Kleene): `and` is false when one
+    /// operand is false and true when all are true, `or` the other way,
+    /// `not` swaps true and false and keeps unknown. A definite answer
+    /// therefore holds under every value the unknown terms can take: the
+    /// full two-valued evaluation, which gives each unknown term some value,
+    /// reaches the same answer. An empty filter is `Some(true)`.
+    #[must_use]
+    pub fn on_request_head(
+        &self,
+        scratch: &mut Scratch,
+        request: &Request,
+        destination: Option<&Destination>,
+    ) -> Option<bool> {
+        let Some(root) = &self.root else {
+            return Some(true);
+        };
+        let mut head = Head::new(request, None, destination, scratch);
+        decide(root, &mut head)
+    }
+}
+
+/// [`Matcher::on_request_head`]'s three-valued evaluation: `None` is unknown.
+fn decide(node: &Node, head: &mut Head<'_>) -> Option<bool> {
+    match node {
+        Node::And(items) => {
+            let mut unknown = false;
+            for item in items {
+                match decide(item, head) {
+                    Some(false) => return Some(false),
+                    Some(true) => {}
+                    None => unknown = true,
+                }
+            }
+            (!unknown).then_some(true)
+        }
+        Node::Or(items) => {
+            let mut unknown = false;
+            for item in items {
+                match decide(item, head) {
+                    Some(true) => return Some(true),
+                    Some(false) => {}
+                    None => unknown = true,
+                }
+            }
+            (!unknown).then_some(false)
+        }
+        Node::Not(inner) => decide(inner, head).map(|b| !b),
+        Node::Leaf(Leaf::Head(leaf)) => Some(eval_head(leaf, head)),
+        Node::Leaf(_) => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -381,17 +448,12 @@ enum Node {
 #[derive(Debug, Clone)]
 enum Leaf {
     Text(Box<[u8]>),
-    Str(StrField, StrCheck),
-    Method(Box<[u8]>),
-    Port(Compare<u16>),
+    /// A term that reads the request head, the response head and the
+    /// destination only ([`HeadLeaf`]).
+    Head(HeadLeaf),
     Status(StatusTest),
     Size(SizeTerm),
     Time(Compare<u64>),
-    Header {
-        side: Side,
-        name: Box<[u8]>,
-        value: Option<Box<[u8]>>,
-    },
     Body {
         side: Side,
         test: BodyCheck,
@@ -405,6 +467,23 @@ enum Leaf {
     InScope,
     /// bn-ybs6: the request's endpoint shape key.
     Shape(Box<str>),
+}
+
+/// bn-2476: the terms that read nothing but the request (line and
+/// headers), the response head and the destination: `url`, `scheme`,
+/// `host`, `path`, `type`, `method`, `port` and `header`. One evaluation
+/// ([`eval_head`] over a [`Head`]) serves the full match and
+/// [`Matcher::on_request_head`], so the two cannot read them differently.
+#[derive(Debug, Clone)]
+enum HeadLeaf {
+    Str(StrField, StrCheck),
+    Method(Box<[u8]>),
+    Port(Compare<u16>),
+    Header {
+        side: Side,
+        name: Box<[u8]>,
+        value: Option<Box<[u8]>>,
+    },
 }
 
 /// A text comparison lowered from a [`Pattern`] or regular expression.
@@ -448,9 +527,14 @@ fn cost(node: &Node) -> u8 {
         Node::Not(inner) => cost(inner),
         Node::Leaf(leaf) => match leaf {
             Leaf::Text(_) | Leaf::Body { .. } | Leaf::Shape(_) => 3,
-            Leaf::Str(..) | Leaf::Header { .. } | Leaf::Tag(_) | Leaf::Session(_) => 2,
+            Leaf::Head(HeadLeaf::Str(..) | HeadLeaf::Header { .. })
+            | Leaf::Tag(_)
+            | Leaf::Session(_) => 2,
             Leaf::InScope | Leaf::Is(_) | Leaf::Has(_) | Leaf::State(_) | Leaf::Noise(_) => 1,
-            Leaf::Method(_) | Leaf::Port(_) | Leaf::Status(_) | Leaf::Size(_) | Leaf::Time(_) => 0,
+            Leaf::Head(HeadLeaf::Method(_) | HeadLeaf::Port(_))
+            | Leaf::Status(_)
+            | Leaf::Size(_)
+            | Leaf::Time(_) => 0,
         },
     }
 }
@@ -464,20 +548,20 @@ fn lower_term(term: &Term) -> Leaf {
                 StrTest::Glob(pattern) => lower_pattern(pattern, rules),
                 StrTest::Regex(re) => StrCheck::Regex(re.regex.clone()),
             };
-            Leaf::Str(*field, check)
+            Leaf::Head(HeadLeaf::Str(*field, check))
         }
-        Term::Method(m) => Leaf::Method(m.as_bytes().into()),
-        Term::Port(cmp) => Leaf::Port(*cmp),
+        Term::Method(m) => Leaf::Head(HeadLeaf::Method(m.as_bytes().into())),
+        Term::Port(cmp) => Leaf::Head(HeadLeaf::Port(*cmp)),
         Term::Status(test) => Leaf::Status(*test),
         Term::Size(size) => Leaf::Size(*size),
         Term::Time(cmp) => Leaf::Time(*cmp),
-        Term::Header(HeaderTerm { side, name, value }) => Leaf::Header {
+        Term::Header(HeaderTerm { side, name, value }) => Leaf::Head(HeadLeaf::Header {
             side: *side,
             name: name.to_ascii_lowercase().into_bytes().into(),
             value: value
                 .as_deref()
                 .map(|v| fold_bytes(v, HEADER_VALUE_IGNORE_CASE)),
-        },
+        }),
         Term::Body(BodyTerm { side, test }) => Leaf::Body {
             side: *side,
             test: match test {
@@ -562,13 +646,23 @@ struct Target<'a> {
     absolute: Option<&'a str>,
 }
 
-struct View<'a, C: ?Sized> {
-    flow: &'a Flow,
-    ctx: &'a C,
+/// The parts the head terms read ([`HeadLeaf`]), with the target and URL
+/// found once. A full match builds it from the flow; a head-only answer
+/// ([`Matcher::on_request_head`]) from the request in hand.
+struct Head<'a> {
+    request: &'a Request,
+    response: Option<&'a Response>,
+    destination: Option<&'a Destination>,
     scratch: &'a mut Scratch,
     target: Option<Target<'a>>,
     /// True once the URL has been built into `scratch`.
     url_built: bool,
+}
+
+struct View<'a, C: ?Sized> {
+    flow: &'a Flow,
+    ctx: &'a C,
+    head: Head<'a>,
 }
 
 impl<'a, C: FlowContext + ?Sized> View<'a, C> {
@@ -576,6 +670,43 @@ impl<'a, C: FlowContext + ?Sized> View<'a, C> {
         Self {
             flow,
             ctx,
+            head: Head::new(
+                &flow.request,
+                flow.response.as_ref(),
+                flow.destination.as_ref(),
+                scratch,
+            ),
+        }
+    }
+
+    fn url(&mut self) -> Option<&str> {
+        self.head.url()
+    }
+
+    const fn side_messages(&self, side: Side) -> (Option<&'a Request>, Option<&'a Response>) {
+        self.head.side_messages(side)
+    }
+
+    /// Body text for a side, with the limit applied.
+    fn body_text(&self, side: BodySide) -> BodyText<'a> {
+        match self.ctx.body_text(self.flow, side, MAX_BODY_TEXT) {
+            BodyText::Text(text) => BodyText::Text(cut(text, MAX_BODY_TEXT)),
+            other => other,
+        }
+    }
+}
+
+impl<'a> Head<'a> {
+    const fn new(
+        request: &'a Request,
+        response: Option<&'a Response>,
+        destination: Option<&'a Destination>,
+        scratch: &'a mut Scratch,
+    ) -> Self {
+        Self {
+            request,
+            response,
+            destination,
             scratch,
             target: None,
             url_built: false,
@@ -586,7 +717,7 @@ impl<'a, C: FlowContext + ?Sized> View<'a, C> {
         if let Some(t) = self.target {
             return t;
         }
-        let t = find_target(self.flow);
+        let t = find_target(self.request, self.destination);
         self.target = Some(t);
         t
     }
@@ -596,7 +727,7 @@ impl<'a, C: FlowContext + ?Sized> View<'a, C> {
         if let Some(abs) = t.absolute {
             return Some(abs);
         }
-        let (scheme, host, path_and_query) = (t.scheme?, t.host?, origin_form(self.flow)?);
+        let (scheme, host, path_and_query) = (t.scheme?, t.host?, origin_form(self.request)?);
         if !self.url_built {
             let url = &mut self.scratch.url;
             url.clear();
@@ -623,17 +754,9 @@ impl<'a, C: FlowContext + ?Sized> View<'a, C> {
 
     const fn side_messages(&self, side: Side) -> (Option<&'a Request>, Option<&'a Response>) {
         match side {
-            Side::Request => (Some(&self.flow.request), None),
-            Side::Response => (None, self.flow.response.as_ref()),
-            Side::Either => (Some(&self.flow.request), self.flow.response.as_ref()),
-        }
-    }
-
-    /// Body text for a side, with the limit applied.
-    fn body_text(&self, side: BodySide) -> BodyText<'a> {
-        match self.ctx.body_text(self.flow, side, MAX_BODY_TEXT) {
-            BodyText::Text(text) => BodyText::Text(cut(text, MAX_BODY_TEXT)),
-            other => other,
+            Side::Request => (Some(self.request), None),
+            Side::Response => (None, self.response),
+            Side::Either => (Some(self.request), self.response),
         }
     }
 }
@@ -661,14 +784,14 @@ const fn default_port(scheme: &str) -> Option<u16> {
 }
 
 /// The request target as a `str`, if the request has a line and it is UTF-8.
-fn target_str(flow: &Flow) -> Option<&str> {
-    let line = flow.request.line.as_ref()?;
+fn target_str(request: &Request) -> Option<&str> {
+    let line = request.line.as_ref()?;
     std::str::from_utf8(line.target.as_bytes()).ok()
 }
 
 /// The target when it is origin form (`/path?query`, or `*`).
-fn origin_form(flow: &Flow) -> Option<&str> {
-    target_str(flow).filter(|t| t.starts_with('/') || *t == "*")
+fn origin_form(request: &Request) -> Option<&str> {
+    target_str(request).filter(|t| t.starts_with('/') || *t == "*")
 }
 
 /// Split `host`, `host:port` and `[v6]:port`.
@@ -686,8 +809,8 @@ fn split_host_port(authority: &str) -> (&str, Option<u16>) {
     }
 }
 
-fn find_target(flow: &Flow) -> Target<'_> {
-    let target = target_str(flow);
+fn find_target<'a>(request: &'a Request, destination: Option<&'a Destination>) -> Target<'a> {
+    let target = target_str(request);
     let mut t = Target::default();
     let mut authority = None;
     if let Some(target) = target {
@@ -713,13 +836,12 @@ fn find_target(flow: &Flow) -> Target<'_> {
         t.host = Some(host);
         t.port = port;
     }
-    if let Some(dest) = &flow.destination {
+    if let Some(dest) = destination {
         t.scheme = Some(dest.scheme.as_str());
         t.host = Some(dest.host.as_str());
         t.port = Some(dest.port);
     } else if t.host.is_none()
-        && let Some(host) = flow
-            .request
+        && let Some(host) = request
             .headers
             .get(b"host")
             .and_then(|v| std::str::from_utf8(v).ok())
@@ -738,9 +860,7 @@ fn eval_leaf<C: FlowContext + ?Sized>(leaf: &Leaf, view: &mut View<'_, C>) -> bo
     let flow = view.flow;
     match leaf {
         Leaf::Text(needle) => eval_text(needle, view),
-        Leaf::Str(field, check) => eval_str(*field, check, view),
-        Leaf::Method(method) => flow.request.method().is_some_and(|m| m == method.as_ref()),
-        Leaf::Port(cmp) => view.target().port.is_some_and(|p| cmp.test(&p)),
+        Leaf::Head(leaf) => eval_head(leaf, &mut view.head),
         Leaf::Status(test) => flow
             .response
             .as_ref()
@@ -763,11 +883,6 @@ fn eval_leaf<C: FlowContext + ?Sized>(leaf: &Leaf, view: &mut View<'_, C>) -> bo
                 let micros = (end - flow.request.timing.start).whole_microseconds();
                 cmp.test(&u64::try_from(micros.max(0)).unwrap_or(u64::MAX))
             }),
-        Leaf::Header { side, name, value } => {
-            let (req, res) = view.side_messages(*side);
-            req.is_some_and(|r| header_matches(&r.headers, name, value.as_deref()))
-                || res.is_some_and(|r| header_matches(&r.headers, name, value.as_deref()))
-        }
         Leaf::Body { side, test } => {
             let check = |text: BodyText<'_>| match text {
                 BodyText::Text(text) => match test {
@@ -856,20 +971,29 @@ fn eval_text<C: FlowContext + ?Sized>(needle: &[u8], view: &mut View<'_, C>) -> 
         })
 }
 
-fn eval_str<C: FlowContext + ?Sized>(
-    field: StrField,
-    check: &StrCheck,
-    view: &mut View<'_, C>,
-) -> bool {
+/// A head term (bn-2476): the one evaluation a full match and a head-only
+/// answer share.
+fn eval_head(leaf: &HeadLeaf, head: &mut Head<'_>) -> bool {
+    match leaf {
+        HeadLeaf::Str(field, check) => eval_str(*field, check, head),
+        HeadLeaf::Method(method) => head.request.method().is_some_and(|m| m == method.as_ref()),
+        HeadLeaf::Port(cmp) => head.target().port.is_some_and(|p| cmp.test(&p)),
+        HeadLeaf::Header { side, name, value } => {
+            let (req, res) = head.side_messages(*side);
+            req.is_some_and(|r| header_matches(&r.headers, name, value.as_deref()))
+                || res.is_some_and(|r| header_matches(&r.headers, name, value.as_deref()))
+        }
+    }
+}
+
+fn eval_str(field: StrField, check: &StrCheck, head: &mut Head<'_>) -> bool {
     match field {
-        StrField::Url => view.url().is_some_and(|v| check_str(check, v)),
-        StrField::Scheme => view.target().scheme.is_some_and(|v| check_str(check, v)),
-        StrField::Host => view.target().host.is_some_and(|v| check_str(check, v)),
-        StrField::Path => view.target().path.is_some_and(|v| check_str(check, v)),
-        StrField::ContentType => view
-            .flow
+        StrField::Url => head.url().is_some_and(|v| check_str(check, v)),
+        StrField::Scheme => head.target().scheme.is_some_and(|v| check_str(check, v)),
+        StrField::Host => head.target().host.is_some_and(|v| check_str(check, v)),
+        StrField::Path => head.target().path.is_some_and(|v| check_str(check, v)),
+        StrField::ContentType => head
             .response
-            .as_ref()
             .and_then(|r| r.headers.get(b"content-type"))
             .and_then(|v| std::str::from_utf8(v).ok())
             .map(|v| v.split(';').next().unwrap_or("").trim())
