@@ -745,8 +745,11 @@ pub const TOPICS: &[Topic] = &[
                 "The browser's flags, without launching it",
                 "teapot crawl start https://app.example.test/ --mode browser --dry-run --json",
             ),
-            // bn-3572: the mode guess.
-
+            // bn-3572, bn-2jcp: the mode guess.
+            step(
+                "Give no --mode and the crawl guesses from the first page (a JavaScript shell and a Chromium found: browser, in the same job; else http) and says which and why; --mode http or --mode browser forces one, and mode_guess in the result shows the reason, what the page held and the override commands",
+                "teapot crawl start https://app.example.test/ --session alice --wait",
+            ),
             // bn-19mi: jobs list|stop.
             step(
                 "See what the jobs are doing and how finished ones ended",

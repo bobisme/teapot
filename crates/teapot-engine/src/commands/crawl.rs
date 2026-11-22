@@ -42,7 +42,7 @@ use serde_json::json;
 use teapot_api::commands::crawl::{
     BrowserCrawl, CrawlMode, CrawlReport, CrawlSettings, CrawlStart, CrawlStartArgs, CrawlStatus,
     CrawlStatusArgs, CrawlStop, CrawlStopArgs, DEFAULT_MAX_ACTIONS, FormsChoice, JOB_KIND,
-    MAX_MAX_ACTIONS, RobotsChoice,
+    MAX_MAX_ACTIONS, ModeGuess, RobotsChoice,
 };
 use teapot_api::commands::sessions::SessionUsed;
 use teapot_api::registry::{
@@ -72,8 +72,10 @@ use crate::crawl::browser::explore::{ExploreConfig, Forms};
 use crate::crawl::browser::{
     self, BrowserEnv, BrowserPlan, Chromium, OPEN_TIMEOUT, WATCHDOG, cookies_for,
 };
+use crate::crawl::guess;
 use crate::crawl::http::{
-    CrawlEnv, CrawlFailure, CrawlPlan, Live, blank, host_in_scope, run_in_job,
+    Auto, CrawlEnv, CrawlFailure, CrawlPlan, Live, blank, host_in_scope, run_in_job,
+    run_in_job_auto,
 };
 use crate::engine::EngineCtx;
 use crate::gate::scope::ScopeSnapshot;
@@ -81,6 +83,8 @@ use crate::jobs::listener::origin_of;
 use crate::jobs::{JobRef, JobSpec};
 use crate::sessions::Sessions;
 use crate::stop::JobId;
+use crate::upstream::dial::Dial;
+use crate::upstream::resolve::Resolve;
 
 /// How often `--wait` and `crawl stop` look whether the job ended.
 pub const POLL: Duration = Duration::from_millis(25);
@@ -101,6 +105,9 @@ struct Stored {
     seeds: Vec<String>,
     session: SessionUsed,
     settings: CrawlSettings,
+    /// bn-2jcp: the guess before the seed is read (no `--mode`).
+    #[serde(default)]
+    mode_guess: Option<ModeGuess>,
 }
 
 fn clip(text: &str) -> String {
@@ -138,12 +145,14 @@ fn sitemap_command(seeds: &[String]) -> String {
 
 /// An empty report of a crawl that has not started.
 fn base(stored: &Stored) -> CrawlReport {
-    blank(
+    let mut report = blank(
         stored.session.clone(),
         stored.seeds.clone(),
         stored.settings.clone(),
         sitemap_command(&stored.seeds),
-    )
+    );
+    report.mode_guess.clone_from(&stored.mode_guess);
+    report
 }
 
 // ---- start: checks before the job -----------------------------------------------------
@@ -268,6 +277,57 @@ struct Prepared {
     advice: Vec<Advice>,
     /// `--mode browser` (bn-11yf).
     browser: Option<BrowserPrep>,
+    /// No `--mode`: the guess (bn-2jcp).
+    auto: Option<AutoPrep>,
+}
+
+/// What a crawl with no `--mode` carries (bn-2jcp).
+struct AutoPrep {
+    /// The browser crawl, ready, when a Chromium is usable; the crawl
+    /// switches to it on a shell.
+    prep: Option<BrowserPrep>,
+    /// The guess before the seed is read.
+    pending: ModeGuess,
+}
+
+/// `--max-actions` is 1 to [`MAX_MAX_ACTIONS`].
+fn check_max_actions(args: &CrawlStartArgs) -> Result<u64, CommandError> {
+    let max_actions = args.max_actions.unwrap_or(DEFAULT_MAX_ACTIONS);
+    if max_actions == 0 || max_actions > MAX_MAX_ACTIONS {
+        return Err(usage(
+            "bad-option",
+            format!("--max-actions must be 1 to {MAX_MAX_ACTIONS}, not {max_actions}"),
+        ));
+    }
+    Ok(max_actions)
+}
+
+/// The mode guess's side of `prepare` (bn-2jcp): the probe for a Chromium
+/// (the one `--mode browser` uses, `browser_prep`; its refusal is not an
+/// error here, it is the reason browser mode cannot be used) and the
+/// commands that force either mode.
+fn auto_prep(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<AutoPrep, CommandError> {
+    check_max_actions(args)?;
+    let target = match (args.url.as_deref(), args.from.as_deref()) {
+        (Some(url), _) => shell_word(url),
+        (None, Some(from)) => format!("--from {}", shell_word(from)),
+        (None, None) => String::new(),
+    };
+    let overrides = ["http", "browser"]
+        .iter()
+        .map(|mode| format!("teapot crawl start {target} --mode {mode}"))
+        .collect();
+    let (prep, unavailable) = match browser_prep(ctx, args) {
+        Ok(prep) => (Some(prep), None),
+        Err(e) => {
+            let fix = e.fix().map_or_else(String::new, |f| format!("; fix: {f}"));
+            (None, Some(format!("{}{fix}", e.message())))
+        }
+    };
+    Ok(AutoPrep {
+        prep,
+        pending: guess::pending(unavailable, overrides),
+    })
 }
 
 #[allow(
@@ -276,13 +336,15 @@ struct Prepared {
 )]
 fn prepare(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Prepared, CommandError> {
     let browser_mode = args.mode == Some(CrawlMode::Browser);
-    if args.headed && !browser_mode {
+    // With no `--mode` these two apply if the guess picks the browser.
+    let http_mode = args.mode == Some(CrawlMode::Http);
+    if args.headed && http_mode {
         return Err(usage(
             "headed-without-browser",
             "--headed shows a browser window, and an HTTP crawl has none",
         ));
     }
-    if args.max_actions.is_some() && !browser_mode {
+    if args.max_actions.is_some() && http_mode {
         return Err(usage(
             "actions-without-browser",
             "--max-actions bounds a browser crawl's clicks and fills, and an HTTP crawl has none",
@@ -362,7 +424,16 @@ fn prepare(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Prepared, CommandEr
     let budget = ctx
         .jobs
         .budget(args.max_requests, args.max_time.map(Duration::from_secs));
-    if let Some(prep) = browser.as_mut() {
+    // bn-2jcp: no `--mode`: the probe for a Chromium and the guess.
+    let mut auto = if args.mode.is_none() {
+        Some(auto_prep(ctx, args)?)
+    } else {
+        None
+    };
+    for prep in browser
+        .iter_mut()
+        .chain(auto.iter_mut().filter_map(|a| a.prep.as_mut()))
+    {
         prep.explore.forms = match options.forms {
             FormsMode::All => Forms::All,
             FormsMode::Get => Forms::Get,
@@ -370,11 +441,13 @@ fn prepare(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Prepared, CommandEr
     }
     let settings = CrawlSettings {
         mode: if browser_mode {
-            CrawlMode::Browser
+            CrawlMode::Browser.as_str()
+        } else if auto.is_some() {
+            // Decided at the first fetch (`mode_guess`).
+            "auto"
         } else {
-            CrawlMode::Http
+            CrawlMode::Http.as_str()
         }
-        .as_str()
         .to_owned(),
         max_requests: budget.max_requests,
         max_time_secs: budget.max_time.as_secs(),
@@ -396,6 +469,7 @@ fn prepare(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Prepared, CommandEr
         seeds: inside.iter().map(|(u, _)| u.as_str().to_owned()).collect(),
         session: chosen.used.clone(),
         settings,
+        mode_guess: auto.as_ref().map(|a| a.pending.clone()),
     };
     let mut spec = JobSpec::new(
         JOB_KIND,
@@ -419,6 +493,7 @@ fn prepare(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Prepared, CommandEr
         spec,
         advice,
         browser,
+        auto,
     })
 }
 
@@ -477,13 +552,7 @@ fn browser_prep(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<BrowserPrep, C
         CommandError::usage("browser-args-refused", e.to_string())
             .with_fix("teapot config get browser.args")
     })?;
-    let max_actions = args.max_actions.unwrap_or(DEFAULT_MAX_ACTIONS);
-    if max_actions == 0 || max_actions > MAX_MAX_ACTIONS {
-        return Err(usage(
-            "bad-option",
-            format!("--max-actions must be 1 to {MAX_MAX_ACTIONS}, not {max_actions}"),
-        ));
-    }
+    let max_actions = check_max_actions(args)?;
     let quiet = Config::load(&ctx.project.config_path())
         .and_then(|c| c.section::<CrawlConfig>())
         .map_err(|e| {
@@ -527,6 +596,13 @@ fn dry_run(ctx: &EngineCtx, prepared: Prepared) -> Reply<CrawlReport> {
             "browser-not-launched",
             "no browser was launched; `browser.args` shows the flags it would start with (the \
              profile and the listener are made when it starts)",
+        ));
+    }
+    if let Some(auto) = &prepared.auto {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "mode-guess",
+            guess::describe(&auto.pending),
         ));
     }
     for note in prepared.advice {
@@ -583,6 +659,7 @@ async fn spawn(ctx: &EngineCtx, prepared: Prepared, cx: &Cx) -> Result<u64, Comm
         plan,
         spec,
         browser,
+        auto,
         ..
     } = prepared;
     ctx.tasks
@@ -603,21 +680,25 @@ async fn spawn(ctx: &EngineCtx, prepared: Prepared, cx: &Cx) -> Result<u64, Comm
             first.units_left = allocator.left();
             let live = Live::register(id, first);
             let _ = tx.send_blocking(Ok(id));
+            let env = CrawlEnv {
+                sender: &sender,
+                scope: &scope,
+            };
+            let browser_env = BrowserRun {
+                listeners: &listeners,
+                sessions: sender.sessions(),
+                scope: &scope,
+                clock: &clock,
+            };
+            let jr = job.job_ref();
             let (mut report, failure) = if let Some(prep) = browser {
                 // bn-11yf: crawl start --mode browser.
-                let env = BrowserRun {
-                    listeners: &listeners,
-                    sessions: sender.sessions(),
-                    scope: &scope,
-                    clock: &clock,
-                };
-                Box::pin(run_browser(&cx, &env, &job.job_ref(), plan, prep, &live)).await
+                Box::pin(run_browser(&cx, &browser_env, &jr, plan, prep, &live, 0)).await
+            } else if let Some(auto) = auto {
+                // bn-2jcp: no `--mode`.
+                Box::pin(run_auto(&cx, &env, &browser_env, &jr, plan, auto, &live)).await
             } else {
-                let env = CrawlEnv {
-                    sender: &sender,
-                    scope: &scope,
-                };
-                Box::pin(run_in_job(&cx, &env, &job.job_ref(), plan, &live)).await
+                Box::pin(run_in_job(&cx, &env, &jr, plan, &live)).await
             };
             // The flows can be read (`sitemap show`) once the job has ended.
             sender.committed().await;
@@ -667,6 +748,33 @@ struct BrowserRun<'a> {
     clock: &'a SharedClock,
 }
 
+/// A crawl with no `--mode` in its job (bn-2jcp): HTTP mode sends the seed;
+/// a shell and a usable Chromium go on in browser mode in this job, with
+/// the seed's fetch counted as a page.
+async fn run_auto<R: Resolve + 'static, D: Dial>(
+    cx: &Cx,
+    env: &CrawlEnv<'_, R, D>,
+    browser_env: &BrowserRun<'_>,
+    job: &JobRef,
+    plan: CrawlPlan,
+    auto: AutoPrep,
+    live: &Live,
+) -> (CrawlReport, Option<CrawlFailure>) {
+    let guess = Auto {
+        may_switch: auto.prep.is_some(),
+        pending: auto.pending,
+    };
+    let (report, failure, switch) =
+        Box::pin(run_in_job_auto(cx, env, job, plan.clone(), live, &guess)).await;
+    match auto.prep {
+        Some(prep) if switch && failure.is_none() && job.ending().is_none() => {
+            let carried = report.pages;
+            Box::pin(run_browser(cx, browser_env, job, plan, prep, live, carried)).await
+        }
+        _ => (report, failure),
+    }
+}
+
 /// The browser crawl in its job (bn-11yf): the job's listener, then
 /// `crate::crawl::browser::run_in_job`.
 async fn run_browser(
@@ -676,6 +784,7 @@ async fn run_browser(
     plan: CrawlPlan,
     prep: BrowserPrep,
     live: &Live,
+    carried_pages: u64,
 ) -> (CrawlReport, Option<CrawlFailure>) {
     let listener = match env
         .listeners
@@ -707,6 +816,7 @@ async fn run_browser(
         watchdog: WATCHDOG,
         open_timeout: OPEN_TIMEOUT,
         shown,
+        carried_pages,
     };
     let CrawlBrowser {
         found,
@@ -832,6 +942,15 @@ async fn start(ctx: &EngineCtx, args: CrawlStartArgs) -> Result<Reply<CrawlRepor
         .with_fix(crate::browser::sandbox::SANDBOX_FIX));
     }
     let mut reply = Reply::new(report.clone());
+    if let Some(guess) = &report.mode_guess {
+        // bn-2jcp: the guess, or "decided at the first fetch" while the
+        // seed is still on its way; `crawl status` shows the outcome.
+        notes.push(Advice::new(
+            AdviceLevel::Info,
+            "mode-guess",
+            guess::describe(guess),
+        ));
+    }
     if !args.wait {
         notes.push(Advice::new(
             AdviceLevel::Info,
@@ -885,6 +1004,7 @@ fn shown(row: &JobRow, engine: bool) -> CrawlReport {
                 forms: "get".to_owned(),
                 robots: "list".to_owned(),
             },
+            mode_guess: None,
         });
         let mut r = base(&stored);
         r.pages = row.counters.sent;

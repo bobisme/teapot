@@ -239,6 +239,10 @@ pub struct BrowserPlan {
     pub open_timeout: Duration,
     /// The browser part of the report as it starts (executable, flags).
     pub shown: BrowserCrawl,
+    /// Pages the same job read in HTTP mode before this crawl (the mode
+    /// guess's seed fetch, bn-2jcp), counted in the report's `pages`; 0 for
+    /// a crawl that is browser mode from the start.
+    pub carried_pages: u64,
 }
 
 impl std::fmt::Debug for BrowserPlan {
@@ -339,6 +343,8 @@ fn jar_cookies(sessions: &Sessions, name: &SessionName, seeds: &[Url]) -> Vec<Co
 /// What the thread has found so far.
 #[derive(Debug, Default)]
 struct Progress {
+    /// Pages an HTTP part of the same job read before ([`BrowserPlan::carried_pages`]).
+    carried_pages: u64,
     browser: BrowserCrawl,
     summary: Option<Summary>,
     pages_failed: u64,
@@ -908,7 +914,9 @@ fn fill(report: &mut CrawlReport, shared: &Shared, job: &JobRef) {
         })
         .collect();
     browser.never_quiet.clone_from(&progress.never_quiet);
-    report.pages = browser.pages_explored;
+    report.pages = browser
+        .pages_explored
+        .saturating_add(progress.carried_pages);
     report.failed = progress.pages_failed;
     drop(progress);
     report.blocked = counters.blocked;
@@ -996,6 +1004,7 @@ pub async fn run_in_job(
         beat: AtomicU64::new(0),
         killer: Mutex::new(None),
         progress: Mutex::new(Progress {
+            carried_pages: plan.carried_pages,
             browser: plan.shown.clone(),
             ..Progress::default()
         }),

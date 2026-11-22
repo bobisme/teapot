@@ -31,7 +31,7 @@ use asupersync::Cx;
 use asupersync::io::{AsyncReadExt, AsyncWriteExt};
 use hallpass::StateDir;
 use serde_json::json;
-use teapot_api::commands::crawl::{CrawlReport, CrawlSettings};
+use teapot_api::commands::crawl::{CrawlReport, CrawlSettings, ModeGuess};
 use teapot_api::commands::sessions::{SessionSource, SessionUsed};
 use teapot_core::crawl::Options;
 use teapot_core::flow::{
@@ -46,7 +46,10 @@ use teapot_core::session::{
 use teapot_engine::allocator::{Allocator, COUNTER, SpendOn, StateDirSpender};
 use teapot_engine::capture::bus::{BusConfig, EventBus};
 use teapot_engine::clock::SharedClock;
-use teapot_engine::crawl::http::{CrawlEnv, CrawlFailure, CrawlPlan, Live, blank, run_in_job};
+use teapot_engine::crawl::guess;
+use teapot_engine::crawl::http::{
+    Auto, CrawlEnv, CrawlFailure, CrawlPlan, Live, blank, run_in_job, run_in_job_auto,
+};
 use teapot_engine::dispatch::ConnSettings;
 use teapot_engine::gate::load::{self, PassLocation, PassSource};
 use teapot_engine::gate::scope::ScopeSnapshot;
@@ -266,6 +269,65 @@ static BIG: LazyLock<Vec<u8>> = LazyLock::new(|| {
     page
 });
 
+/// 50 MiB that start as a shell and go on as text (bn-2jcp).
+static HUGE_SHELL: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    let mut page = SHELL_PAGE.as_bytes().to_vec();
+    page.truncate(page.len() - "</body></html>".len());
+    page.extend_from_slice(b"<p>");
+    page.resize(BIG_BYTES, b'a');
+    page
+});
+
+/// The shape of a single-page app's HTML (bn-2jcp).
+const SHELL_PAGE: &str = "<!doctype html><html><head><title>App</title></head><body><div id=\"root\"></div><noscript>You need to enable JavaScript.</noscript><script src=\"/guess/app.js\"></script></body></html>";
+
+/// Every target the hostile origin was asked for, in order (bn-2jcp: the
+/// peer's own count; tests use paths of their own).
+static HITS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn hits(path: &str) -> usize {
+    HITS.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|t| t.as_str() == path)
+        .count()
+}
+
+/// The origin's pages for the mode guess (`/guess/...`).
+fn guess_page(target: &str) -> Vec<u8> {
+    match target {
+        t if t.starts_with("/guess/shell") => html(SHELL_PAGE),
+        t if t.starts_with("/guess/redirect") => redirect("/guess/shell-after-redirect"),
+        t if t.starts_with("/guess/static") => html(
+            "<html><body><article><h1>News</h1><p>A page of plain server-rendered text, long \
+             enough that nobody could call it a shell, with <a href=\"/guess/static-2\">a \
+             link</a> and no script at all.</p></article></body></html>",
+        ),
+        t if t.starts_with("/guess/json") => response(
+            "200 OK",
+            &[("Content-Type", "application/json")],
+            b"{\"a\":1}",
+        ),
+        t if t.starts_with("/guess/chain/") => {
+            let n = t["/guess/chain/".len()..].parse::<u64>().unwrap_or(0);
+            redirect(&format!("/guess/chain/{}", n + 1))
+        }
+        // A page that is a shell the first time and text after: the crawl
+        // asks once.
+        t if t.starts_with("/guess/flip") => {
+            if hits(t) <= 1 {
+                html(SHELL_PAGE)
+            } else {
+                html("<html><body><p>plain text after all</p></body></html>")
+            }
+        }
+        t if t.starts_with("/guess/huge") => {
+            response("200 OK", &[("Content-Type", "text/html")], &HUGE_SHELL)
+        }
+        _ => html("<html><body>nothing here</body></html>"),
+    }
+}
+
 fn response(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
     let mut head = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
     for (n, v) in headers {
@@ -296,6 +358,12 @@ fn redirect(to: &str) -> Vec<u8> {
 /// What the hostile origin answers for `target`.
 fn hostile(target: &str) -> Vec<u8> {
     let base = format!("http://{HOSTILE}");
+    HITS.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(target.to_owned());
+    if target.starts_with("/guess/") {
+        return guess_page(target);
+    }
     match target {
         "/many" => response("200 OK", &[("Content-Type", "text/html")], &MANY),
         "/big" => response("200 OK", &[("Content-Type", "text/html")], &BIG),
@@ -1341,4 +1409,240 @@ fn a_redirect_loop_ends_and_an_endless_chain_stops_at_its_shape_cap() {
         chain.report.skipped
     );
     assert!(chain.report.redirects >= 2 && chain.report.redirects <= 10);
+}
+
+// ---- the mode guess (bn-2jcp) ------------------------------------------------------
+
+/// A crawl with no `--mode`, as `crawl start` runs it: `run_in_job_auto`.
+/// `chromium`: a usable Chromium exists (`None`), or why not.
+async fn crawl_auto(
+    cx: &Cx,
+    ctl: &Ctl,
+    seed: &str,
+    chromium: Option<&str>,
+    max_requests: u64,
+) -> (Crawled, bool) {
+    let job = ctl
+        .jobs
+        .start(
+            cx,
+            JobSpec::new("crawl", json!({ "seeds": [seed] }))
+                .max_requests(max_requests)
+                .max_time(MAX_TIME),
+        )
+        .await
+        .expect("job");
+    let id = job.id().0;
+    let used = SessionUsed {
+        name: None,
+        source: SessionSource::Flag,
+    };
+    let pending = guess::pending(
+        chromium.map(str::to_owned),
+        vec![
+            format!("teapot crawl start {seed} --mode http"),
+            format!("teapot crawl start {seed} --mode browser"),
+        ],
+    );
+    let mut first = blank(
+        used,
+        vec![seed.to_owned()],
+        CrawlSettings {
+            mode: "auto".to_owned(),
+            ..settings(max_requests)
+        },
+        "teapot sitemap show".to_owned(),
+    );
+    first.mode_guess = Some(pending.clone());
+    let live = Live::register(id, first);
+    let env = CrawlEnv {
+        sender: &ctl.sender,
+        scope: &ctl.scope,
+    };
+    let plan = CrawlPlan {
+        seeds: vec![(Url::parse(seed).expect("seed"), None)],
+        options: Options::default(),
+        session: None,
+    };
+    let auto = Auto {
+        may_switch: chromium.is_none(),
+        pending,
+    };
+    let (report, failure, switch) = Box::pin(run_in_job_auto(
+        cx,
+        &env,
+        &job.job_ref(),
+        plan,
+        &live,
+        &auto,
+    ))
+    .await;
+    // The live report is the decision's too.
+    assert_eq!(Live::of(id).expect("live").mode_guess, report.mode_guess);
+    let stored = serde_json::to_value(&report).expect("json");
+    let outcome = match &failure {
+        Some(f) => job.fail(&f.reason, &f.message, stored),
+        None => job.finish(stored),
+    };
+    Live::unregister(id);
+    (
+        Crawled {
+            report,
+            failure,
+            outcome,
+        },
+        switch,
+    )
+}
+
+const fn guess_of(c: &Crawled) -> &ModeGuess {
+    c.report.mode_guess.as_ref().expect("a decided guess")
+}
+
+#[test]
+fn a_shell_seed_with_a_chromium_stops_the_http_part_after_one_fetch_for_the_browser() {
+    let seed = format!("http://{HOSTILE}/guess/shell-a");
+    let ran = run(20, move |cx, ctl| async move {
+        crawl_auto(&cx, &ctl, &seed, None, 5).await
+    });
+    let (crawled, switch) = &ran.out;
+    assert!(*switch && crawled.failure.is_none());
+    let guess = guess_of(crawled);
+    assert!(guess.decided && guess.browser_available);
+    assert_eq!(guess.mode.as_deref(), Some("browser"));
+    assert_eq!(guess.indicated.as_deref(), Some("browser"));
+    assert_eq!(guess.reason.as_deref(), Some("mount-element"));
+    let facts = guess.facts.as_ref().expect("facts");
+    assert_eq!(
+        (facts.mount.as_deref(), facts.scripts, facts.visible_chars),
+        (Some("#root"), 1, 0)
+    );
+    assert!(facts.noscript_hint);
+    assert_eq!(crawled.report.settings.mode, "browser");
+    // One request, one unit, one page; nothing else was fetched (no
+    // robots.txt, no sitemap, no script): the job's budget holds the rest.
+    assert_eq!(hits("/guess/shell-a"), 1);
+    assert_eq!(crawled.report.pages, 1);
+    assert_eq!(crawled.report.units, 1);
+    assert_eq!(crawled.outcome.counters.sent, 1);
+    // The guess carries no page text: reason code, counts, a table selector.
+    let json = serde_json::to_string(guess).expect("json");
+    assert!(!json.contains("enable JavaScript"), "{json}");
+}
+
+#[test]
+fn a_shell_seed_with_no_chromium_goes_on_in_http_and_says_browser_was_indicated() {
+    let seed = format!("http://{HOSTILE}/guess/shell-b");
+    let ran = run(21, move |cx, ctl| async move {
+        crawl_auto(&cx, &ctl, &seed, Some("no Chromium found"), 50).await
+    });
+    let (crawled, switch) = &ran.out;
+    assert!(!switch && crawled.failure.is_none());
+    assert_eq!(crawled.outcome.state.as_str(), "completed");
+    let guess = guess_of(crawled);
+    assert_eq!(guess.mode.as_deref(), Some("http"));
+    assert_eq!(guess.indicated.as_deref(), Some("browser"));
+    assert_eq!(guess.reason.as_deref(), Some("mount-element"));
+    assert!(!guess.browser_available);
+    assert_eq!(
+        guess.browser_unavailable.as_deref(),
+        Some("no Chromium found")
+    );
+    assert_eq!(crawled.report.settings.mode, "http");
+    // The crawl went on: the seed, its robots.txt and sitemap, the script.
+    assert_eq!(hits("/guess/shell-b"), 1);
+    assert!(crawled.report.pages >= 2, "{:?}", crawled.report);
+    assert!(hits("/guess/app.js") >= 1);
+}
+
+#[test]
+fn a_static_page_and_a_json_seed_pick_http_with_their_reasons() {
+    let (page, json) = (
+        format!("http://{HOSTILE}/guess/static-a"),
+        format!("http://{HOSTILE}/guess/json-a"),
+    );
+    let ran = run(22, move |cx, ctl| async move {
+        (
+            crawl_auto(&cx, &ctl, &page, None, 50).await,
+            crawl_auto(&cx, &ctl, &json, None, 50).await,
+        )
+    });
+    let ((page, page_switch), (json, json_switch)) = &ran.out;
+    assert!(!page_switch && !json_switch);
+    assert_eq!(guess_of(page).mode.as_deref(), Some("http"));
+    assert_eq!(guess_of(page).reason.as_deref(), Some("not-a-shell"));
+    assert!(guess_of(page).browser_unavailable.is_none());
+    assert_eq!(guess_of(json).mode.as_deref(), Some("http"));
+    assert_eq!(guess_of(json).reason.as_deref(), Some("seed-not-html"));
+    assert!(guess_of(json).facts.is_none());
+    assert_eq!(hits("/guess/static-a"), 1);
+    assert_eq!(hits("/guess/json-a"), 1);
+}
+
+#[test]
+fn a_redirect_of_the_seed_is_followed_and_the_page_that_answers_is_the_one_read() {
+    let seed = format!("http://{HOSTILE}/guess/redirect-a");
+    let ran = run(23, move |cx, ctl| async move {
+        crawl_auto(&cx, &ctl, &seed, None, 50).await
+    });
+    let (crawled, switch) = &ran.out;
+    assert!(switch);
+    assert_eq!(guess_of(crawled).reason.as_deref(), Some("mount-element"));
+    // Each page of the chain once.
+    assert_eq!(hits("/guess/redirect-a"), 1);
+    assert_eq!(hits("/guess/shell-after-redirect"), 1);
+    assert_eq!(crawled.report.redirects, 1);
+}
+
+#[test]
+fn an_endless_redirect_chain_ends_the_guess_as_seed_failed_and_http_goes_on() {
+    let seed = format!("http://{HOSTILE}/guess/chain/0");
+    let ran = run(24, move |cx, ctl| async move {
+        crawl_auto(&cx, &ctl, &seed, None, 100).await
+    });
+    let (crawled, switch) = &ran.out;
+    assert!(!switch && crawled.failure.is_none());
+    let guess = guess_of(crawled);
+    assert_eq!(guess.mode.as_deref(), Some("http"));
+    assert_eq!(guess.reason.as_deref(), Some("seed-failed"));
+    let chain = (0..40)
+        .filter(|n| hits(&format!("/guess/chain/{n}")) > 0)
+        .count();
+    assert!((1..=7).contains(&chain), "{chain} hops requested");
+}
+
+#[test]
+fn a_page_that_changes_between_fetches_is_fetched_and_inspected_once() {
+    let seed = format!("http://{HOSTILE}/guess/flip-a");
+    let ran = run(25, move |cx, ctl| async move {
+        crawl_auto(&cx, &ctl, &seed, None, 50).await
+    });
+    let (crawled, switch) = &ran.out;
+    // It looked like a shell the one time it was asked; it is not asked again.
+    assert!(switch);
+    assert_eq!(guess_of(crawled).reason.as_deref(), Some("mount-element"));
+    assert_eq!(hits("/guess/flip-a"), 1);
+}
+
+#[test]
+fn a_50_mib_seed_is_read_to_the_html_cap_and_inspected_once() {
+    let seed = format!("http://{HOSTILE}/guess/huge-a");
+    let ran = run(26, move |cx, ctl| async move {
+        crawl_auto(&cx, &ctl, &seed, None, 50).await
+    });
+    let (crawled, switch) = &ran.out;
+    // A shell's markup followed by 50 MiB of text is not a shell: the
+    // visible text is far over the limit, and the reading is cut.
+    assert!(!switch && crawled.failure.is_none());
+    let guess = guess_of(crawled);
+    assert_eq!(guess.reason.as_deref(), Some("not-a-shell"));
+    // The crawl handed the reader its 4 MiB cap, so the reader's own cut is
+    // not what shows it: the crawl's `bodies_cut` does (below).
+    assert!(guess.facts.as_ref().expect("facts").visible_chars >= 1_000_000);
+    assert!(
+        crawled.report.cut.bodies_cut >= 1,
+        "{:?}",
+        crawled.report.cut
+    );
+    assert_eq!(hits("/guess/huge-a"), 1);
 }

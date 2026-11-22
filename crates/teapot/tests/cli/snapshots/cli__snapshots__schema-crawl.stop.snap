@@ -575,6 +575,17 @@ expression: pretty(schema)
             },
             "type": "array"
           },
+          "mode_guess": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ModeGuess"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the mode guess decided and why; absent when `--mode` was given."
+          },
           "pages": {
             "description": "Responses read (pages, scripts, JSON, files).",
             "format": "uint64",
@@ -887,6 +898,71 @@ expression: pretty(schema)
         ],
         "type": "object"
       },
+      "ModeGuess": {
+        "description": "What `crawl start` with no `--mode` decided from the seed page (module\ndocs, \"The mode guess\"). Counts and selectors of a fixed table only:\nnever page text.",
+        "properties": {
+          "browser_available": {
+            "description": "A Chromium was found (the one `teapot browser` and `--mode browser`\nuse) and usable.",
+            "type": "boolean"
+          },
+          "browser_unavailable": {
+            "description": "Why browser mode was indicated but not used: the browser's own\nmessage and fix. Null otherwise.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decided": {
+            "description": "False until the seed's answer was read (`--dry-run`, and a crawl\nthat has not fetched it yet): the other fields are then empty.",
+            "type": "boolean"
+          },
+          "facts": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ShellFacts"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the page held (a shell reading was made)."
+          },
+          "indicated": {
+            "description": "The mode the page indicated; differs from `mode` only when a shell\nwas found and no usable Chromium exists.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode": {
+            "description": "The mode the crawl runs in (`http` or `browser`); null until decided.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "overrides": {
+            "description": "The commands that run this crawl in either mode.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Why: a shell reason code (`mount-element`, `noscript-hint`,\n`little-text`), or `not-a-shell`, `seed-not-html` (not an HTML page),\n`seed-failed` (no answer to read).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "decided",
+          "browser_available",
+          "overrides"
+        ],
+        "type": "object"
+      },
       "ReasonCount": {
         "description": "A count under a stable reason word.",
         "properties": {
@@ -1011,6 +1087,45 @@ expression: pretty(schema)
         },
         "required": [
           "source"
+        ],
+        "type": "object"
+      },
+      "ShellFacts": {
+        "description": "What the shell reading found (`teapot_core::crawl::shell::Facts`).",
+        "properties": {
+          "cut": {
+            "description": "The page was read only in part (a cap cut it).",
+            "type": "boolean"
+          },
+          "mount": {
+            "description": "The mount element matched: one of a fixed list of selectors.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "noscript_hint": {
+            "description": "A `<noscript>` mentions JavaScript.",
+            "type": "boolean"
+          },
+          "scripts": {
+            "description": "Module, deferred or end-of-body scripts.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "visible_chars": {
+            "description": "Visible characters of the page, whitespace collapsed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "visible_chars",
+          "scripts",
+          "noscript_hint",
+          "cut"
         ],
         "type": "object"
       },

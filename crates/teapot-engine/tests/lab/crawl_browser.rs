@@ -312,6 +312,7 @@ fn plan(seeds: &[&str], watchdog: Duration, explore: ExploreConfig) -> BrowserPl
             executable: "/fake/chromium".to_owned(),
             ..BrowserCrawl::default()
         },
+        carried_pages: 0,
     }
 }
 
@@ -475,6 +476,25 @@ fn a_completed_crawl_leaves_no_browser_and_no_profile_and_reports_the_sandbox() 
     assert!(at("Browser.setDownloadBehavior") < at("Page.navigate"));
     assert!(at("Target.setDiscoverTargets") < at("Page.navigate"));
     assert!(at("Network.setBypassServiceWorker") < at("Page.navigate"));
+    assert_eq!(ran.report.pages, 2);
+}
+
+/// bn-2jcp: a crawl that switched from HTTP mode in the same job counts the
+/// pages the HTTP part read (the seed's fetch) with its own.
+#[test]
+fn pages_an_http_part_of_the_job_read_are_carried_into_the_browser_crawl() {
+    let mut carried = plan(&["http://app.test/a"], HANG_GUARD, quick());
+    carried.carried_pages = 1;
+    let ran = crawl(
+        Mode::Normal,
+        Renderers::Sandboxed,
+        End::Itself,
+        JobSpec::new("crawl", json!({})),
+        carried,
+    );
+    assert_eq!(ran.failure, None);
+    let browser = ran.report.browser.as_ref().expect("browser");
+    assert_eq!(browser.pages_explored, 1);
     assert_eq!(ran.report.pages, 2);
 }
 
