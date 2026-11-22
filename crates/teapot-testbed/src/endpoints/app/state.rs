@@ -152,7 +152,10 @@ pub const KNOWN_COUNTERS: &[&str] = &[
     // bn-1pxa: passive pages served.
 
     // bn-1pp7: active issues hit and the fix switches.
-
+    "vuln_requests",
+    "vuln_triggered",
+    "vuln_delayed",
+    "vuln_fix_switched",
     // bn-22hg: coupons redeemed (the race's proof), jitter and sleeper calls.
 ];
 
@@ -179,7 +182,7 @@ pub struct State {
     pub(super) planted: super::planted::PlantedState,
     // M5 (notes/m5-layout.md): one field per bone (and its line in `fresh`).
     // bn-1pp7: the fix switches.
-
+    pub(super) active: super::active::ActiveState,
     // bn-22hg: the coupons and the jitter RNG's seed.
 }
 
@@ -206,7 +209,7 @@ impl State {
             planted: super::planted::PlantedState::default(),
             // M5 (notes/m5-layout.md), as in the struct.
             // bn-1pp7.
-
+            active: super::active::ActiveState::default(),
             // bn-22hg.
         }
     }

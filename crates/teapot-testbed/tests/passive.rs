@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
-use teapot_testbed::catalogue;
+use teapot_testbed::endpoints::app::passive;
 use teapot_testbed::server::Testbed;
 
 /// Hang guard for reads; never a performance bound.
@@ -62,7 +62,8 @@ fn has_header(r: &Reply, name: &str) -> bool {
 fn every_planted_row_answers_as_catalogued() {
     let tb = Testbed::start().expect("start");
     let addr = tb.http_addr();
-    let rows = catalogue::expected();
+    // This group's rows only: the chain holds the other groups' too (bn-1pp7).
+    let rows = passive::EXPECTED;
     assert_eq!(rows.len(), 39);
     for p in rows {
         let r = call(addr, p.method, p.path, p.request);
@@ -79,7 +80,7 @@ fn every_planted_row_answers_as_catalogued() {
 fn every_clean_row_answers_with_its_trap() {
     let tb = Testbed::start().expect("start");
     let addr = tb.http_addr();
-    for c in catalogue::clean() {
+    for c in passive::CLEAN {
         let r = call(addr, c.method, c.path, c.request);
         assert_eq!(r.status, c.status, "{}", c.key);
         let text = format!("{}\n{}", r.head, r.body);

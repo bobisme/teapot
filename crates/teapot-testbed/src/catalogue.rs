@@ -53,7 +53,7 @@
 //! match, and `why` is why firing on it would be wrong. Every other check
 //! must stay silent on it too.
 
-use crate::endpoints::app::passive;
+use crate::endpoints::app::{active, passive};
 
 /// The scheme a row holds on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +78,9 @@ pub struct Planted {
     pub path: &'static str,
     /// Extra request headers the issue needs.
     pub request: &'static [(&'static str, &'static str)],
+    /// The request body (a `POST` issue; its `Content-Type` is in `request`).
+    /// Added by bn-1pp7: the active issues sit in bodies.
+    pub body: &'static str,
     /// Where in the exchange the issue sits (`<where>:<name>`).
     pub point: &'static str,
     /// What is wrong.
@@ -112,6 +115,7 @@ impl Planted {
             method: "GET",
             path,
             request: &[],
+            body: "",
             point,
             what,
             present: "",
@@ -164,6 +168,13 @@ impl Planted {
         self
     }
 
+    /// The request body (bn-1pp7).
+    #[must_use]
+    pub const fn body(mut self, body: &'static str) -> Self {
+        self.body = body;
+        self
+    }
+
     /// The status the endpoint answers.
     #[must_use]
     pub const fn status(mut self, status: u16) -> Self {
@@ -197,6 +208,8 @@ pub struct Clean {
     pub path: &'static str,
     /// Extra request headers the page needs.
     pub request: &'static [(&'static str, &'static str)],
+    /// The request body (bn-1pp7; its `Content-Type` is in `request`).
+    pub body: &'static str,
     /// What a naive check would fire on.
     pub naive: &'static str,
     /// Text of the response that a naive check would match.
@@ -222,11 +235,26 @@ impl Clean {
             method: "GET",
             path,
             request: &[],
+            body: "",
             naive,
             trap,
             why,
             status: 200,
         }
+    }
+
+    /// The method, for the controls that are not `GET` (bn-1pp7).
+    #[must_use]
+    pub const fn method(mut self, method: &'static str) -> Self {
+        self.method = method;
+        self
+    }
+
+    /// The request body (bn-1pp7).
+    #[must_use]
+    pub const fn body(mut self, body: &'static str) -> Self {
+        self.body = body;
+        self
     }
 
     /// Request headers the page needs.
@@ -253,6 +281,7 @@ pub fn expected() -> Vec<&'static Planted> {
     out.extend(passive::EXPECTED.iter());
 
     // bn-1pp7: planted active issues.
+    out.extend(active::EXPECTED.iter());
 
     // bn-22hg: the coupon race, jitter and sleeper.
 
@@ -268,6 +297,7 @@ pub fn clean() -> Vec<&'static Clean> {
     out.extend(passive::CLEAN.iter());
 
     // bn-1pp7: the safe controls of the active issues.
+    out.extend(active::CLEAN.iter());
 
     // bn-22hg: the coupon control and the rest.
 
