@@ -787,6 +787,15 @@ where
         self.ctx
             .counters
             .flow(outcome(&fl.cause, finish.state, had_upstream));
+        // bn-2iph: an answer read on a job's listener goes to the job's
+        // blocked-host count, with the classify stage's own verdict.
+        if let (Some(send), Some(request), Some(_)) = (
+            fl.job.as_ref(),
+            fl.ex.sent_request(),
+            fl.ex.received_response(),
+        ) {
+            let _ = send.answered(request, fl.ex.challenge());
+        }
         // bn-241n: the job's request was sent once it had a connection.
         if let Some(send) = fl.job.take() {
             send.settle(had_upstream, matches!(fl.cause, Cause::Upstream(_)));
@@ -1065,6 +1074,15 @@ where
             && let Some(send) = fl.job.take()
         {
             send.refused(&refusal.code);
+            // The listener's own fixed `403`, as for every refusal it makes
+            // (the code in `X-Teapot-Refused`, no request text).
+            fl.cause = Cause::Refused;
+            fl.target = Some(target);
+            fl.permit = Some(permit);
+            return Got::Input(Input::Abort {
+                reason: refusal.to_string(),
+                reply: Some(crate::jobs::listener::dial_refusal_reply(&refusal.code)),
+            });
         }
         fl.target = Some(target);
         fl.permit = Some(permit);
@@ -1487,6 +1505,10 @@ where
         actions: Vec<Action>,
     ) -> Result<Option<Input>, ()> {
         let mut follow = None;
+        // bn-2avz: a job's flight cancelled while writing to its client
+        // still records the events that follow (its flow's end), so the
+        // flow is never left `live`; nothing more is written.
+        let mut cut = false;
         for action in actions {
             match action {
                 Action::Capture(event) => {
@@ -1532,13 +1554,13 @@ where
                     let write = write_all(&mut self.client, &bytes);
                     match asupersync::time::timeout(self.cx.now(), limit, write).await {
                         Ok(Ok(())) => {}
-                        Ok(Err(e)) if is_cancelled(&e) => return Err(()),
+                        Ok(Err(e)) if is_cancelled(&e) => cancelled_write(fl, &mut cut)?,
                         Ok(Err(_)) => {
                             fl.client_failed = true;
                             fl.cause = Cause::ClientGone;
                             follow = Some(Input::ClientGone);
                         }
-                        Err(_) if self.cx.is_cancel_requested() => return Err(()),
+                        Err(_) if self.cx.is_cancel_requested() => cancelled_write(fl, &mut cut)?,
                         Err(_) => {
                             fl.client_failed = true;
                             fl.cause = Cause::TimedOut(TimeoutKind::Idle);
@@ -1578,6 +1600,9 @@ where
                 }
                 Action::Finish(finish) => fl.finish = Some(finish),
             }
+        }
+        if cut {
+            return Err(());
         }
         Ok(follow)
     }
@@ -1813,6 +1838,11 @@ where
             leg.broken = true;
             leg.eof = true;
         }
+        // bn-2avz: a job listener's request that went upstream was sent: its
+        // flow ends `interrupted`, told from a request refused after.
+        if fl.job.is_some() && fl.written_total > 0 {
+            fl.ex.note_originated_written();
+        }
         let tag = CaptureEvent::Tag(revoked.reason.tag().to_owned());
         Self::capture(self.cx, self.ctx.relay.capture_give_up, fl, tag).await;
         fl.cause = Cause::Refused;
@@ -1928,7 +1958,9 @@ where
             leg.eof = true;
         }
         fl.retried = true;
-        if stopped.sent_before_stop > 0 {
+        // bn-2avz: a job listener's request that went upstream was sent,
+        // whatever the ticket's own count says.
+        if stopped.sent_before_stop > 0 || (fl.job.is_some() && fl.written_total > 0) {
             fl.ex.note_originated_written();
         }
         let tag = CaptureEvent::Tag(stopped.reason.tag().to_owned());
@@ -1953,8 +1985,33 @@ where
         if fl.head_seen {
             self.ctx.counters.flow(FlowOutcome::Cancelled);
         }
+        let mut reason = None;
+        let mut stop_tag = None;
+        let job_flight = fl.job.is_some();
+        // bn-2avz: a job's request cut by the job's end (its region is
+        // cancelled: a stop, a revocation, the window, a budget, the job
+        // completing). It was counted sent when it had its connection
+        // (`JobSend::connected`); its flow ends `interrupted` once bytes went
+        // upstream, with the stop's words as a ticket cut gives them, so the
+        // result tells it from a request refused after the stop.
+        if let Some(send) = fl.job.take() {
+            let written = fl.leg.is_some() || fl.retried;
+            let stop = fl.ticket.as_ref().and_then(|t| t.interruption());
+            reason = Some(stop.as_ref().map_or_else(
+                || "the job ended with the request in flight".to_owned(),
+                crate::stop::Interruption::error,
+            ));
+            stop_tag = stop
+                .as_ref()
+                .map(|stopped| CaptureEvent::Tag(stopped.reason.tag().to_owned()));
+            if written {
+                fl.ex.note_originated_written();
+            }
+            send.settle(written, false);
+        }
         let actions = fl.ex.handle(Input::Abort {
-            reason: "the connection was cancelled (teapot is stopping)".to_owned(),
+            reason: reason
+                .unwrap_or_else(|| "the connection was cancelled (teapot is stopping)".to_owned()),
             reply: None,
         });
         let held = fl.sent.take_held().into_iter();
@@ -1962,7 +2019,14 @@ where
             Action::Capture(event) => Some(event),
             _ => None,
         });
-        for event in held.chain(events) {
+        let give_up = self.ctx.relay.capture_give_up;
+        for event in held.chain(stop_tag).chain(events) {
+            if job_flight {
+                // bn-2avz: the job's flow must end (never `live`): the
+                // store gets the bounded wait of every other event.
+                Self::record_settled(self.cx, give_up, fl, event).await;
+                continue;
+            }
             let event = fl.sent.settle(event);
             for event in fl.sent.take_tags().into_iter().chain(event) {
                 let _ = fl.recorder.record(event, std::future::ready(())).await;
@@ -2179,6 +2243,19 @@ fn ended_for(cause: &Cause, state: FlowState) -> Ended {
             _ => Ended::Clean,
         },
     }
+}
+
+/// A client write cancelled (the connection's region is cancelled): the
+/// exchange stops (`Err`), except a job's flight (bn-2avz), which writes
+/// nothing more but still records the events after the write (its flow's
+/// end) before it stops (`cut`).
+const fn cancelled_write<S>(fl: &mut Flight<S>, cut: &mut bool) -> Result<(), ()> {
+    if fl.job.is_none() {
+        return Err(());
+    }
+    fl.client_failed = true;
+    *cut = true;
+    Ok(())
 }
 
 /// The flow-outcome counter for an exchange.

@@ -341,6 +341,13 @@ fn links(hrefs: impl IntoIterator<Item = String>) -> String {
 /// What `host` answers for `target`, after how long.
 fn route(host: &str, target: &str) -> (Duration, Vec<u8>) {
     let now = Duration::ZERO;
+    // The challenge platform's own script, image and fetch: answered.
+    if host == WAF && target.starts_with("/cdn-cgi/") {
+        return (
+            now,
+            answer("200 OK", &[("Content-Type", "text/javascript")], "ok"),
+        );
+    }
     if host == WAF {
         return (
             now,
@@ -1148,14 +1155,29 @@ async fn read_response(stream: &mut NetStream) -> String {
 /// What the fake browser got for one request: `200`, `302`, `403
 /// <refusal code>`, `closed` (no answer), `refused` (no connection).
 async fn browse(ctl: &Ctl, at: &str, request: String) -> String {
+    browse_page(ctl, at, request).await.0
+}
+
+/// As [`browse`], with the whole response as text (the page the fake
+/// browser reads its links from).
+async fn browse_page(ctl: &Ctl, at: &str, request: String) -> (String, String) {
     let Ok(mut stream) = ctl.net.client(addr(at)) else {
-        return "refused".to_owned();
+        return ("refused".to_owned(), String::new());
     };
     if stream.write_all(request.as_bytes()).await.is_err() {
-        return "closed".to_owned();
+        return ("closed".to_owned(), String::new());
     }
     let response = read_response(&mut stream).await;
-    word_of(&response)
+    (word_of(&response), response)
+}
+
+/// The `href`s of a page, in order.
+fn hrefs(page: &str) -> Vec<String> {
+    page.split("href=\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .map(str::to_owned)
+        .collect()
 }
 
 fn word_of(response: &str) -> String {
@@ -1181,6 +1203,25 @@ fn get(url: &str) -> String {
         .and_then(|rest| rest.split('/').next())
         .expect("host");
     get_as(url, host, "")
+}
+
+/// A navigation as Chromium sends it over plain HTTP (no `Sec-Fetch-*`).
+fn nav(url: &str) -> String {
+    sub(
+        url,
+        "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    )
+}
+
+/// A sub-resource or fetch of a page, with its `Accept` (`*/*` for a script
+/// or a fetch, `image/...` for an image).
+fn sub(url: &str, accept: &str) -> String {
+    let host = url
+        .split("://")
+        .nth(1)
+        .and_then(|rest| rest.split('/').next())
+        .expect("host");
+    get_as(url, host, &format!("Accept: {accept}\r\n"))
 }
 
 fn connect(target: &str) -> String {
@@ -1607,8 +1648,9 @@ fn a_name_the_pass_does_not_name_is_refused_and_the_dial_time_answer_counts() {
             // The rebind: refused at the dial (the connector's address
             // check, `Gate::check_address`), so nothing was dialled. It is
             // a refusal like any other: listed with its code, no unit, no
-            // request budget (bn-1u4m fixed both).
-            assert!(rebind.starts_with("403"), "{rebind}");
+            // request budget (bn-1u4m fixed both). Its 403 is the
+            // listener's own: the code in `X-Teapot-Refused`.
+            assert_eq!(rebind, "403 address-not-listed");
             assert_eq!(*units, 1, "only the named request spent a unit: {end:#?}");
             assert_eq!(end.counters.units, 1);
             assert_eq!(end.counters.sent, 1, "{end:#?}");
@@ -1860,13 +1902,10 @@ fn an_http_crawl_that_meets_the_challenge_three_times_stops_that_host_and_goes_o
     );
 }
 
-/// The browser crawl's path: the classify stage tags each challenge on the
-/// job's listener, but nothing reports the answer to the job
-/// (`JobRef::record_block` is called only by `crawl::http` and
-/// `sessions::sender`): the job counts no blocked answer and never stops
-/// the host, so a browser crawl behind a WAF keeps sending to it.
+/// bn-2iph: on the browser path the job listener reports each answer the
+/// classify stage judged to the job's one blocked-host count: three
+/// challenged documents in a row stop that host; the other host goes on.
 #[test]
-#[ignore = "bn-2iph: the job listener never reports challenges to its job (no host stop on the browser path)"]
 fn the_job_listener_stops_a_host_after_three_challenges_and_goes_on() {
     seeds(
         |seed| {
@@ -1874,26 +1913,176 @@ fn the_job_listener_stops_a_host_after_three_challenges_and_goes_on() {
                 let (job, listener) = ctl.start(&cx, listener_spec(), JOB).await;
                 let mut got = Vec::new();
                 for i in 0..6 {
-                    got.push(browse(&ctl, JOB, get(&format!("http://{WAF}/{}", word(i)))).await);
-                    got.push(browse(&ctl, JOB, get(&format!("http://{SHOP}/{}", word(i)))).await);
+                    got.push(browse(&ctl, JOB, nav(&format!("http://{WAF}/{}", word(i)))).await);
+                    got.push(browse(&ctl, JOB, nav(&format!("http://{SHOP}/{}", word(i)))).await);
                 }
-                (got, close(&cx, job, listener).await)
+                (got, ctl.units(), close(&cx, job, listener).await)
             })
         },
         |t| {
-            let (got, end) = &t.out;
+            let (got, units, end) = &t.out;
             assert_eq!(t.at(sock(SHOP_IP, 80)).len(), 6);
-            // Today: 6, every one a challenge.
             assert_eq!(t.at(sock(WAF_IP, 80)).len(), 3, "{:#?}", t.peers);
             assert_eq!(end.counters.blocked, 3, "{end:#?}");
             assert_eq!(end.hosts_stopped.len(), 1, "{end:#?}");
             assert!(end.hosts_stopped[0].contains(WAF), "{end:#?}");
-            // The fourth to the WAF host and later: skipped, never sent.
+            // The challenge itself reaches the browser unchanged.
             let waf: Vec<&String> = got.iter().step_by(2).collect();
             assert_eq!(&waf[..3], ["403", "403", "403"]);
+            // The fourth to the WAF host and later: skipped with the HTTP
+            // crawl's code, never sent, no unit; not a refusal.
             for w in &waf[3..] {
                 assert_eq!(*w, "403 host-blocked");
             }
+            assert!(got.iter().skip(1).step_by(2).all(|g| g == "200"), "{got:?}");
+            assert_eq!(*units, 9);
+            assert_eq!(end.counters.units, 9);
+            assert_eq!(end.counters.sent, 9);
+            assert_eq!(end.refused, []);
+        },
+    );
+}
+
+/// bn-2iph, bn-175c's "three in a row" on the browser path: one load of a
+/// challenge page is the document and its parts. Its five sub-resources
+/// (the platform's own script, image and `fetch`, answered `200`, and two
+/// challenged parts) count nothing: they neither reset the count nor burn
+/// the limit in one page load. The page counts one; a challenged
+/// `fetch()` (`Sec-Fetch-Dest: empty`) counts one too.
+#[test]
+fn a_challenge_page_with_five_sub_resources_counts_once() {
+    seeds(
+        |seed| {
+            world(seed, PLAIN, |cx, ctl| async move {
+                let (job, listener) = ctl.start(&cx, listener_spec(), JOB).await;
+                let page = |ctl: Ctl, n: usize| async move {
+                    let mut got = vec![browse(&ctl, JOB, nav(&format!("http://{WAF}/p{n}"))).await];
+                    for (path, accept) in [
+                        ("/cdn-cgi/challenge.js", "*/*"),
+                        ("/cdn-cgi/pixel.png", "image/avif,image/webp,*/*"),
+                        ("/cdn-cgi/flow", "*/*"),
+                        ("/app.js", "*/*"),
+                        ("/logo.png", "image/avif,image/webp,*/*"),
+                    ] {
+                        let url = format!("http://{WAF}{path}{n}");
+                        got.push(browse(&ctl, JOB, sub(&url, accept)).await);
+                    }
+                    got
+                };
+                let first = page(ctl.clone(), 1).await;
+                let one = ctl.jobs.status().active[0].counters.blocked;
+                // A challenged fetch of the page: the second.
+                let fetch = browse(
+                    &ctl,
+                    JOB,
+                    get_as(
+                        &format!("http://{WAF}/api/x"),
+                        WAF,
+                        "Accept: */*\r\nSec-Fetch-Dest: empty\r\n",
+                    ),
+                )
+                .await;
+                let second = page(ctl.clone(), 2).await;
+                let after = browse(&ctl, JOB, nav(&format!("http://{WAF}/p3"))).await;
+                (
+                    first,
+                    one,
+                    fetch,
+                    second,
+                    after,
+                    close(&cx, job, listener).await,
+                )
+            })
+        },
+        |t| {
+            let (first, one, fetch, second, after, end) = &t.out;
+            assert_eq!(
+                first,
+                &["403", "200", "200", "200", "403", "403"].map(str::to_owned)
+            );
+            assert_eq!(*one, 1, "one page load counts one");
+            assert_eq!(fetch, "403");
+            // The second page is the third in a row: the host stops there,
+            // so its parts are skipped and never sent.
+            assert_eq!(second[0], "403");
+            assert!(
+                second[1..].iter().all(|g| g == "403 host-blocked"),
+                "{second:?}"
+            );
+            assert_eq!(after, "403 host-blocked");
+            assert_eq!(end.counters.blocked, 3, "{end:#?}");
+            assert_eq!(end.hosts_stopped.len(), 1);
+            // At the peer: the first page and its five parts, the fetch,
+            // the second page; nothing after the stop.
+            assert_eq!(t.at(sock(WAF_IP, 80)).len(), 8, "{:#?}", t.peers);
+            assert_eq!(end.counters.sent, 8);
+        },
+    );
+}
+
+/// bn-2iph: a crawl with the fake browser over two in-scope hosts, one
+/// behind a WAF. It reads the seed page's links in order and loads each
+/// page with a script of its own host, as Chromium would. The WAF host is
+/// stopped after its third challenged page and its peer sees nothing after
+/// that; every page of the other host is read; the job's result shows
+/// `blocked` and `hosts_stopped`.
+#[test]
+fn a_browser_crawl_over_two_hosts_stops_the_challenging_one_and_reads_the_other() {
+    seeds(
+        |seed| {
+            world(seed, PLAIN, |cx, ctl| async move {
+                let (job, listener) = ctl.start(&cx, listener_spec(), JOB).await;
+                let (_, seed_page) =
+                    browse_page(&ctl, JOB, nav("http://app.example.test/waf-and-shop")).await;
+                let mut visits = Vec::new();
+                let mut stopped_at = None;
+                for link in hrefs(&seed_page) {
+                    let got = browse(&ctl, JOB, nav(&link)).await;
+                    let host = link.split('/').nth(2).unwrap_or_default().to_owned();
+                    let script = format!("http://{host}/cdn-cgi/s.js");
+                    let part = browse(&ctl, JOB, sub(&script, "*/*")).await;
+                    if stopped_at.is_none() && ctl.jobs.status().active[0].hosts_stopped > 0 {
+                        stopped_at = Some(ctl.ms(&cx));
+                    }
+                    visits.push((link, got, part));
+                }
+                (visits, stopped_at, close(&cx, job, listener).await)
+            })
+        },
+        |t| {
+            let (visits, stopped_at, end) = &t.out;
+            t.nothing_forbidden();
+            assert_eq!(visits.len(), 12);
+            let (waf, shop): (Vec<_>, Vec<_>) =
+                visits.iter().partition(|(link, _, _)| link.contains(WAF));
+            // Every page of the other host is read, with its part.
+            assert!(
+                shop.iter().all(|(_, g, p)| g == "200" && p == "200"),
+                "{shop:?}"
+            );
+            assert_eq!(t.at(sock(SHOP_IP, 80)).len(), 12);
+            // The WAF host: three challenged pages (their scripts answered),
+            // then nothing but skips.
+            for (i, (_, got, part)) in waf.iter().enumerate() {
+                if i < 3 {
+                    assert_eq!(got, "403", "{waf:?}");
+                }
+                if i >= 3 {
+                    assert_eq!(got, "403 host-blocked", "{waf:?}");
+                    assert_eq!(part, "403 host-blocked", "{waf:?}");
+                }
+            }
+            let stopped_at = stopped_at.expect("the WAF host was stopped");
+            let at_waf = t.at(sock(WAF_IP, 80));
+            assert!(at_waf.iter().all(|g| g.at_ms <= stopped_at), "{at_waf:#?}");
+            // Three pages, and the scripts of the first two (the third
+            // page's script came after the stop).
+            assert_eq!(at_waf.len(), 5, "{at_waf:#?}");
+            assert_eq!(end.counters.blocked, 3, "{end:#?}");
+            assert_eq!(end.hosts_stopped.len(), 1);
+            assert!(end.hosts_stopped[0].contains(WAF), "{end:#?}");
+            assert_eq!(end.counters.sent, 1 + 12 + 5);
+            assert_eq!(t.units, 1 + 12 + 5);
         },
     );
 }
@@ -2045,10 +2234,7 @@ async fn until_ended(cx: &Cx, job: &JobHandle) {
 }
 
 /// The fake browser's burst on the job's listener, `which` in its middle.
-/// `strict`: also that the request in flight at the stop is in the job's
-/// account (counted sent, its unit, its flow ended): see the ignored
-/// operator case.
-fn browser_halted(which: Halt, strict: bool) {
+fn browser_halted(which: Halt) {
     seeds(
         |seed| {
             world(seed, which.setup(), move |cx, ctl| async move {
@@ -2097,14 +2283,37 @@ fn browser_halted(which: Halt, strict: bool) {
             for (_, a) in &listed {
                 assert_eq!(*a, "403 revoked");
             }
-            if strict {
-                // The request in flight was sent before the stop: it is in
-                // the job's sent count and units, as at the peer and in the
-                // ledger, and its flow ended (not `live`) with the stop.
-                assert_eq!(h.end.counters.sent, t.peers.len() as u64, "{h:#?}");
-                assert_eq!(h.end.counters.units, t.peers.len() as u64);
-                assert_eq!(t.units, t.peers.len() as u64);
-                assert!(t.flows.iter().all(|f| f.state != "live"), "{:#?}", t.flows);
+            // bn-2avz: the request in flight was sent before the stop: it is
+            // in the job's sent count and units, as at the peer and in the
+            // ledger, and no flow is left `live` once the job ended.
+            let sent = t.peers.len() as u64;
+            assert_eq!(h.end.counters.sent, sent, "{h:#?}");
+            assert_eq!(h.end.counters.units, sent, "{h:#?}");
+            assert_eq!(t.units, sent);
+            assert!(t.flows.iter().all(|f| f.state != "live"), "{:#?}", t.flows);
+            // Told apart in the store: the answered flows have a status;
+            // the one cut in flight is `interrupted` with the stop's code;
+            // a refusal after the stop is never `interrupted`.
+            let cut: Vec<_> = t
+                .flows
+                .iter()
+                .filter(|f| f.state == "interrupted")
+                .collect();
+            assert_eq!(cut.len(), in_flight, "{:#?}", t.flows);
+            for f in &cut {
+                assert_eq!(f.status, None, "{f:?}");
+                let code = f.code.as_deref().unwrap_or_default();
+                match which {
+                    Halt::Operator => assert!(code.starts_with("stopped (operator)"), "{f:?}"),
+                    Halt::Revoked => assert_eq!(code, "revoked", "{f:?}"),
+                    Halt::WindowEnd => panic!("nothing is in flight at the window's end: {f:?}"),
+                }
+            }
+            let answered_flows = t.flows.iter().filter(|f| f.status == Some(200)).count();
+            assert_eq!(answered_flows, answered, "{:#?}", t.flows);
+            if which == Halt::Operator {
+                // The stop at 1.05 s lands in a 200 ms page.
+                assert_eq!(in_flight, 1, "{:?}", h.work);
             }
         },
     );
@@ -2112,30 +2321,60 @@ fn browser_halted(which: Halt, strict: bool) {
 
 #[test]
 fn teapot_stop_during_a_browser_burst_sends_nothing_new_and_names_the_stop() {
-    browser_halted(Halt::Operator, false);
+    browser_halted(Halt::Operator);
 }
 
 #[test]
 fn a_revoked_pass_during_a_browser_burst_sends_nothing_new_and_names_the_revocation() {
-    browser_halted(Halt::Revoked, false);
+    browser_halted(Halt::Revoked);
 }
 
-/// The job's end (here: `teapot stop`, or a revocation and the driver's
-/// `finish` right after) cancels its listener's region with the request
-/// in flight: that request reached the peer and spent its pass unit (the
-/// ledger has it), but the job's `sent` and `units` miss it and its flow
-/// is left `live` in the store, so the result cannot tell it from one
-/// never sent. The HTTP crawl accounts for it (`interrupted`, counted).
+/// bn-2avz: the job's end (`teapot stop` here) cancels its listener's
+/// region with the request in flight. That request reached the peer and
+/// spent its pass unit: the job counts it `sent` (from its connection on),
+/// with its unit, and its flow ends `interrupted` with the stop's code,
+/// never `live`; a request that ends the job by completing it is counted
+/// the same way.
 #[test]
-#[ignore = "bn-2avz: a request in flight on a job listener when its job ends is left live and uncounted"]
-fn a_request_in_flight_when_a_stop_ends_the_job_is_counted_and_its_flow_ended() {
-    browser_halted(Halt::Operator, true);
-    browser_halted(Halt::Revoked, true);
+fn a_request_in_flight_when_the_job_ends_is_counted_and_its_flow_ended() {
+    seeds(
+        |seed| {
+            world(seed, PLAIN, |cx, ctl| async move {
+                let (job, listener) = ctl.start(&cx, listener_spec(), JOB).await;
+                // A slow page in flight when the driver finishes the job
+                // (it completed: no stop at all).
+                let fetch = {
+                    let ctl = ctl.clone();
+                    cx.spawn(move |_| async move {
+                        browse(&ctl, JOB, get("http://app.example.test/slowaa")).await
+                    })
+                    .expect("spawn fetch")
+                };
+                sleep(cx.now(), Duration::from_millis(100)).await;
+                let end = ended(&job.finish(json!({})));
+                listener.closed(&cx).await;
+                let mut fetch = fetch;
+                (fetch.join(&cx).await.expect("fetch"), end)
+            })
+        },
+        |t| {
+            let (got, end) = &t.out;
+            assert_eq!(got, "closed");
+            assert_eq!(t.peers.len(), 1);
+            assert_eq!(end.state, JobState::Completed);
+            assert_eq!(end.counters.sent, 1, "{end:#?}");
+            assert_eq!(end.counters.units, 1);
+            assert_eq!(t.units, 1);
+            assert_eq!(t.flows.len(), 1);
+            assert_eq!(t.flows[0].state, "interrupted", "{:#?}", t.flows);
+            assert_eq!(t.flows[0].status, None);
+        },
+    );
 }
 
 #[test]
 fn the_window_ending_during_a_browser_burst_sends_nothing_new_and_names_it() {
-    browser_halted(Halt::WindowEnd, true);
+    browser_halted(Halt::WindowEnd);
 }
 
 fn crawl_halted(which: Halt) {

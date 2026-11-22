@@ -340,7 +340,8 @@ pub(crate) fn run_request_headers(
 /// Runs the response headers hooks in order. As [`run_request_headers`];
 /// `request_body` is the request body as it was sent (a response headers
 /// hook reads it, bn-s57n); `prefix` is the body prefix held for the
-/// stages, when one was (bn-175c).
+/// stages, when one was (bn-175c); `challenge` gets the classify stage's
+/// verdict (bn-2iph).
 #[allow(
     clippy::too_many_arguments,
     reason = "the working response and its parts are borrowed separately"
@@ -353,7 +354,10 @@ pub(crate) fn run_response_headers(
     tags: &mut Vec<String>,
     stream: &mut bool,
     (facts, destination, request_body): (&ConnectionFacts, Option<&Destination>, SentBody<'_>),
-    prefix: Option<&[u8]>,
+    (prefix, challenge): (
+        Option<&[u8]>,
+        &mut Option<teapot_core::challenge::Challenge>,
+    ),
 ) -> (StageOutcome, usize) {
     for (at, stage) in stages.response_order().enumerate().skip(from) {
         let mut edit = ResponseEdit {
@@ -366,6 +370,7 @@ pub(crate) fn run_response_headers(
             facts,
             destination,
             prefix,
+            challenge: Some(&mut *challenge),
         };
         let outcome = stage.response_headers(&mut edit);
         if outcome != StageOutcome::Continue {

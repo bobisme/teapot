@@ -394,6 +394,9 @@ impl Stage for ChallengeStage {
             for tag in tags_of(&challenge) {
                 edit.tag(&tag);
             }
+            // bn-2iph: the verdict itself, for a job's listener to report
+            // to its job (`JobRef::record_block`).
+            edit.classified(challenge);
         }
         StageOutcome::Continue
     }
