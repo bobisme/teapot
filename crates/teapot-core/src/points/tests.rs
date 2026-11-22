@@ -1222,7 +1222,10 @@ proptest! {
             &Options::default(),
         );
         prop_assert!(out.points.len() <= MAX_POINTS);
-        let wanted = 3 + cookies + Options::default().headers.len() + leaves * (1 + attributes);
+        // With no leaves the body is `<r></r>`: an empty element is itself a
+        // point, so the root counts once (bn-2n7z).
+        let from_xml = if leaves == 0 { 1 } else { leaves * (1 + attributes) };
+        let wanted = 3 + cookies + Options::default().headers.len() + from_xml;
         prop_assert_eq!(out.points.len(), wanted.min(MAX_POINTS));
         prop_assert_eq!(out.notes.contains(&Note::Cap), wanted > MAX_POINTS);
     }

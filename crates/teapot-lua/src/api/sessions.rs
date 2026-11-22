@@ -59,7 +59,9 @@ use super::Role;
 use super::reference::{ApiEntry, Availability};
 use crate::access::{self, NamedInfo, SessionInfo};
 use crate::check::yielding;
-use crate::error::{not_in_hook, values_in_hook};
+#[cfg(test)]
+use crate::error::not_in_hook;
+use crate::error::{Reason, api_error, raised, thrower, values_in_hook};
 use crate::ops::{OpRequest, OpValue, SessionsOp};
 
 /// The options `t.sessions.get(name, {...})` reads.
@@ -178,9 +180,7 @@ fn unexpected(api: &str) -> mlua::Error {
 
 /// What a waiting call is in the hook state: it raises [`not_in_hook`].
 fn hook_error(lua: &Lua, api: &'static str) -> mlua::Result<Function> {
-    lua.create_function(move |_, _: MultiValue| -> mlua::Result<()> {
-        Err(mlua::Error::runtime(not_in_hook(api)))
-    })
+    thrower(lua, api_error(Reason::NotInHook, api))
 }
 
 /// A hook's `list`: a snapshot from memory, no waiting, no values.
@@ -203,7 +203,7 @@ fn hook_get(lua: &Lua) -> mlua::Result<Function> {
     lua.create_function(|lua, args: MultiValue| {
         let (name, values) = get_args(args)?;
         if values {
-            return Err(mlua::Error::runtime(values_in_hook()));
+            return Err(raised(Reason::ValuesInHook.error(values_in_hook(), None)));
         }
         let found = access::of(lua)
             .and_then(|a| a.sessions)

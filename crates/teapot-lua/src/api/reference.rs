@@ -689,6 +689,18 @@ pub const REFERENCE: &[ApiEntry] = &[
     crate::api::challenge::REFERENCE,
     // M5 (notes/m5-layout.md): each bone adds its rows directly under its own
     // slot and removes its M3 "later" row above.
+    // bn-kmq3: the one error shape and its reasons (`crate::error::REFERENCE`).
+    crate::error::REFERENCE[0],
+    crate::error::REFERENCE[1],
+    crate::error::REFERENCE[2],
+    crate::error::REFERENCE[3],
+    crate::error::REFERENCE[4],
+    crate::error::REFERENCE[5],
+    crate::error::REFERENCE[6],
+    crate::error::REFERENCE[7],
+    crate::error::REFERENCE[8],
+    crate::error::REFERENCE[9],
+    crate::error::REFERENCE[10],
     // bn-2324: t.check.passive, t.check.active.
 
     // bn-2hj1: the active check's ctx (bn-bgg0 adds ctx:timing to its rows).

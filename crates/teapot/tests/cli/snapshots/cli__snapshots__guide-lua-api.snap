@@ -526,3 +526,47 @@ t.sessions.check  [check]
 t.challenge.signature  [both]
   t.challenge.signature{ id = "acme-wall", vendor = "acme", status = {403}, header = {name = "x-acme", value = "blocked*"}, body = "acme shield", prefix_bytes = 512 }
   Declare a challenge signature at a script's top level (a call from a hook raises): data only, added to the bundled ones and the config's, never replacing one. A response matching it is tagged challenge and challenge:<vendor>. id and vendor are 1 to 32 bytes of a-z, 0-9 and -; at most 64 per script and 64 in the config, 250 user signatures in all (256 with the 6 bundled); an id already used by a bundled signature, the config or another script fails the load. status (a list of codes) is required with body; body is a regex over the first prefix_bytes (1 to 16384, default 2048) of the decoded body, ASCII case-insensitive, linear time, at most 1 KiB; header is {name, value} with a glob value. At least one of header and body. A bad one fails the load with the line and the reason. An untrusted project script is not loaded, so its signatures are not either; removing a script removes its signatures at the reload.
+
+error  [both]
+  local ok, e = pcall(f); e.code, e.reason, e.message, e.fix; tostring(e)
+  What a script catches from teapot's own API, in a hook and in a command alike: a table {code, reason, message, fix} (fix is nil when there is none) whose tostring is the message. Test e.reason, a stable kebab-case word (the rows error.reason.<word> below, plus the CLI's own word for a refusal the CLI also makes: out-of-scope, session-paused, outcome-unknown, ...), never the text. e.code is the CLI's exit code. A credential value never appears in message or fix. pcall and xpcall give the table; coroutine.resume hands back an error whose tostring is the message.
+
+error.reason.not-in-hook  [both]
+  e.reason == "not-in-hook"
+  A call that waits (t.http.send, t.http.send_all, t.cmd, t.flows.list, t.flows.get, t.sessions.check) was made in a hook: a hook may not wait. Call it from a command (t.command), or keep state in t.store.
+
+error.reason.not-in-passive  [both]
+  e.reason == "not-in-passive"
+  A passive check or lead rule called something that sends or changes state (t.http.send, a mutating t.cmd): a passive check reads what teapot already recorded. Report with a finding or a lead, or move the send to an active check.
+
+error.reason.outside-coroutine  [both]
+  e.reason == "outside-coroutine"
+  A waiting call at a script's top level: it must run inside a command (t.command) or a job.
+
+error.reason.nested-coroutine  [both]
+  e.reason == "nested-coroutine"
+  A waiting call inside a coroutine the script made (coroutine.wrap or coroutine.create): its yield would never reach teapot. Call it from the command or job itself.
+
+error.reason.not-available  [both]
+  e.reason == "not-available"
+  An API of a later version of teapot, or an operation the engine cannot run here.
+
+error.reason.body-not-read  [hook]
+  e.reason == "body-not-read"
+  A body was read or set in a request_headers or response_headers hook, which runs before the body arrives. Read it in the request or response hook, or check body_state.
+
+error.reason.values-in-hook  [hook]
+  e.reason == "values-in-hook"
+  t.sessions.get(name, {values = true}) in a hook: a hook sees session names and states only; read values from a command, where the engine counts and audits the read.
+
+error.reason.not-from-script  [check]
+  e.reason == "not-from-script"
+  t.cmd of a command no script may run (exit code 4); see t.cmd for the list.
+
+error.reason.needs-stdin  [check]
+  e.reason == "needs-stdin"
+  t.cmd with `-` (standard input) as an argument: give the text itself.
+
+error.reason.call-too-deep  [check]
+  e.reason == "call-too-deep"
+  A script command called from a script command more than 8 deep.

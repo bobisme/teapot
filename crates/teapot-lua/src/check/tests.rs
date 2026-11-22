@@ -4,7 +4,8 @@ use std::sync::Condvar;
 use std::time::Duration;
 
 use super::*;
-use crate::ops::{Caller, CompletionFn, JobResult};
+use crate::error::outside_coroutine;
+use crate::ops::{Caller, CompletionFn, JobResult, OpError};
 
 /// Hang guard only (rule 11): every wait here ends in microseconds.
 const HANG: Duration = Duration::from_secs(30);

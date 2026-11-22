@@ -40,9 +40,9 @@ pub mod sessions;
 pub mod store;
 pub mod util;
 
-use mlua::{Lua, MultiValue, Table};
+use mlua::{Lua, Table};
 
-use crate::error::not_available;
+use crate::error::{Reason, api_error, install_raised, thrower};
 
 /// Which state a module is built for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -87,6 +87,8 @@ pub const NOT_YET: &[&str] = &[
 /// A Lua error while making the tables (out of memory).
 pub fn module(lua: &Lua, role: Role) -> mlua::Result<Table> {
     tracing::trace!(role = role.as_str(), "building the teapot module");
+    // bn-kmq3: the errors Rust callbacks raise index like the error table.
+    install_raised(lua)?;
     let t = lua.create_table()?;
     for name in NOT_YET {
         t.set(*name, unavailable(lua, &format!("t.{name}"))?)?;
@@ -137,6 +139,7 @@ pub fn module(lua: &Lua, role: Role) -> mlua::Result<Table> {
 ///
 /// A Lua error while making the tables (out of memory).
 pub fn read_only_module(lua: &Lua) -> mlua::Result<Table> {
+    install_raised(lua)?;
     let t = lua.create_table()?;
     for name in NOT_YET {
         t.set(*name, unavailable(lua, &format!("t.{name}"))?)?;
@@ -152,20 +155,9 @@ pub fn read_only_module(lua: &Lua) -> mlua::Result<Table> {
 fn unavailable(lua: &Lua, name: &str) -> mlua::Result<Table> {
     let table = lua.create_table()?;
     let meta = lua.create_table()?;
-    let message = not_available(name);
-    let on_index = message.clone();
-    meta.set(
-        "__index",
-        lua.create_function(move |_, _: MultiValue| -> mlua::Result<()> {
-            Err(mlua::Error::runtime(&on_index))
-        })?,
-    )?;
-    meta.set(
-        "__call",
-        lua.create_function(move |_, _: MultiValue| -> mlua::Result<()> {
-            Err(mlua::Error::runtime(&message))
-        })?,
-    )?;
+    let error = api_error(Reason::NotAvailable, name);
+    meta.set("__index", thrower(lua, error.clone())?)?;
+    meta.set("__call", thrower(lua, error)?)?;
     table.set_metatable(Some(meta))?;
     Ok(table)
 }

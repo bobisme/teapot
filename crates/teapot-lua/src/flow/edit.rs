@@ -1061,13 +1061,17 @@ pub fn run_once(
 }
 
 pub(super) fn apply(view: &RefCell<View>, edit: Edit) -> mlua::Result<()> {
-    view.borrow_mut()
-        .apply(edit)
-        .map_err(|e| mlua::Error::runtime(e.to_string()))
+    view.borrow_mut().apply(edit).map_err(|e| raise(&e))
 }
 
 fn raise(e: &EditError) -> mlua::Error {
-    mlua::Error::runtime(e.to_string())
+    match e {
+        // bn-kmq3: the one error shape: reason `body-not-read`.
+        EditError::NotRead(message) => {
+            crate::error::raised(crate::error::Reason::BodyNotRead.error(message.clone(), None))
+        }
+        other => mlua::Error::runtime(other.to_string()),
+    }
 }
 
 /// `flow:tag`, `:note`, `:drop`, `:respond`, `:intercept` (called from
