@@ -13,14 +13,3 @@ status-level = "slow"
 final-status-level = "slow"
 # Run every test even after a failure, so one run shows all of them.
 fail-fast = false
-
-# CI (`NEXTEST_PROFILE=ci`, bn-31ks). The hosted runner has 4 cores, and most
-# tests wait (on child processes, sockets, a timeout) more than they compute:
-# the first nextest run there took 1228 s on 4 test threads, about the sum of
-# the tests' times divided by 4. Twice as many threads as cores. A JUnit file
-# with every test's time, uploaded by the workflow, shows what to cut next.
-[profile.ci]
-test-threads = 8
-
-[profile.ci.junit]
-path = "junit.xml"

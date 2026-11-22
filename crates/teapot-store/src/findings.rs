@@ -732,6 +732,35 @@ pub fn set_verify(
     Ok(n > 0)
 }
 
+/// Raises finding `id`'s confidence to `to` when `to` is higher.
+///
+/// Order: `tentative` < `firm` < `certain`. It never lowers it, and the
+/// text and the severity are not touched (a merge keeps the first report's
+/// text and severity; only a check that finds more proof raises
+/// confidence, bn-89xq). Returns true when the row changed; false when it
+/// was already at `to` or above, or there is no such finding.
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn raise_confidence(conn: &Connection, id: i64, to: Confidence) -> Result<bool, FindingError> {
+    let rank = |name: &str| {
+        format!(
+            "CASE {name} WHEN 'tentative' THEN 0 WHEN 'firm' THEN 1 WHEN 'certain' THEN 2 \
+             ELSE 3 END"
+        )
+    };
+    let n = conn.execute(
+        &format!(
+            "UPDATE findings SET confidence = ?2 WHERE id = ?1 AND {} < {}",
+            rank("confidence"),
+            rank("?2")
+        ),
+        params![id, to.as_str()],
+    )?;
+    Ok(n > 0)
+}
+
 /// Sets (or with `None` clears) finding `id`'s note. Returns false when
 /// there is no such finding.
 ///
