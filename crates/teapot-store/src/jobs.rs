@@ -126,7 +126,8 @@ pub struct JobCounters {
     pub blocked: u64,
     /// Requests that failed (no connection, an unknown outcome).
     pub errors: u64,
-    /// Pass units its requests used.
+    /// Its sends that count against a pass `requests` ceiling, whether or
+    /// not the pass has one (one per request sent).
     pub units: u64,
     /// The browser's own requests refused on the job's listener (bn-241n).
     pub own_traffic_refused: u64,

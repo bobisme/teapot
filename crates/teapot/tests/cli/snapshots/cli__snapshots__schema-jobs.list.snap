@@ -357,7 +357,7 @@ expression: pretty(schema)
             "type": "string"
           },
           "units": {
-            "description": "Pass units the job's requests used.",
+            "description": "Units: the job's sends that count against a pass `requests` ceiling,\nwhether or not the pass has one.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"

@@ -55,13 +55,55 @@
 //! another host's rate. Status lists at most [`LANES_LISTED`] hosts and, per
 //! job, at most [`WAITING_LISTED`].
 //!
+//! # The timing lane (bn-2umc)
+//!
+//! A timing check measures a host's answer time, so nothing else may send
+//! to the host while it measures (plan 9.2). [`JobRef::timing_lane`] takes
+//! the host's **exclusive lane** ([`Lanes::exclusive`] underneath):
+//!
+//! 1. It queues for the host. Holds of one host are granted first come
+//!    first served, across jobs.
+//! 2. Once it is first, no new request of any job (its own job too) gets a
+//!    turn on the host, and it waits until the host's requests in flight
+//!    have ended (the drain).
+//! 3. Then it holds the host for at most its `hold` (never more than
+//!    [`MAX_HOLD`], 60 s, from the grant). Its probes go through
+//!    [`TimingLane::admit`] one at a time: a probe's turn comes only while
+//!    nothing else is in flight to the host, and still at the host's rate
+//!    and within the job's budgets, stop and window, as any request.
+//! 4. It ends when the [`TimingLane`] is dropped or released (a cancelled
+//!    or panicking task drops it), when any stop reaches the job (`teapot
+//!    stop`, `jobs stop`, the time budget, a revoked or edited pass, the end
+//!    of the window: the lane's own ticket on the stop path), or at its
+//!    `hold`. A probe after that is refused with [`LaneLapsed`]
+//!    (`lane-stopped`, `lane-expired`) and sends nothing.
+//!
+//! **Fairness, stated.** A request held by a lane waits for at most one
+//! hold (at most [`MAX_HOLD`]) plus the drain: when a hold ends, every
+//! request that was waiting on the host then is served before the next
+//! hold of the host may start draining. A job that asks for the lane again
+//! queues behind every hold already asked for. So a job asking for the
+//! lane in a loop gets at most one hold in turn, and between two of its
+//! holds the other jobs' waiting requests all go.
+//!
+//! Requests made inside a probe's held admission ([`JobRef::nested`]: a
+//! session's re-login) take no turn, as everywhere.
+//!
+//! **Relayed traffic is never held** (the proxy cannot hold a browser).
+//! The relay reports each request it lets through ([`Lanes::relayed`],
+//! from `relay::http1`); one to the held host (matched by canonical host,
+//! any scheme and port) is counted on the lane, and
+//! [`TimingLane::relayed_seen`] gives the count, so a timing confirmation
+//! that saw relayed traffic during its probes can say so and repeat once.
+//!
 //! # Not here
 //!
 //! This is not the pass's limits nor the allocator: a request still needs
-//! both. The exclusive timing lane (M5, bn-2umc) goes at
-//! [`exclusive_timing_lane`], the one seam left for it.
+//! both. The timing measurement itself (`ctx:timing`) is bn-bgg0's, in
+//! `scan/timing.rs`.
 //!
-//! Owner: bn-32mb. M4, notes/m4-layout.md.
+//! Owner: bn-32mb (M4, notes/m4-layout.md); the timing lane bn-2umc (M5,
+//! notes/m5-layout.md).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::pin::pin;
@@ -74,11 +116,18 @@ use serde::Serialize;
 use teapot_core::names::canonical::{WireHost, canonicalize_server_name};
 use teapot_store::config::jobs::JobLimits;
 
+use super::{Admission, AdmitError, JobRef, RequestTarget};
 use crate::clock::SharedClock;
-use crate::stop::JobId;
+use crate::stop::{JobId, Ticket};
 
 /// Most hosts the limiter tracks at once.
 pub const MAX_HOSTS: usize = 4_096;
+/// The longest one exclusive hold of a host lasts, from its grant.
+pub const MAX_HOLD: Duration = Duration::from_secs(60);
+/// [`LaneLapsed::reason`]: the hold reached its end.
+pub const LANE_EXPIRED: &str = "lane-expired";
+/// [`LaneLapsed::reason`]: a stop reached the job (or the lane was released).
+pub const LANE_STOPPED: &str = "lane-stopped";
 /// Most hosts listed in `proxy status` under `jobs.lanes.busiest`.
 pub const LANES_LISTED: usize = 32;
 /// Most hosts listed per job under `waiting_on`.
@@ -261,6 +310,12 @@ struct Host {
     /// Waiter ids, in arrival order.
     queue: VecDeque<u64>,
     jobs: HashMap<JobId, PerJob>,
+    /// bn-2umc: exclusive holds asked for, in arrival order; the first is
+    /// draining the host or holding it.
+    holds: VecDeque<u64>,
+    /// bn-2umc: the waiters that were queued when the last hold ended: they
+    /// go before the next hold starts (fairness, module docs).
+    first: Vec<u64>,
 }
 
 impl Host {
@@ -268,6 +323,7 @@ impl Host {
     fn idle(&self, now: Duration) -> bool {
         self.in_flight == 0
             && self.queue.is_empty()
+            && self.holds.is_empty()
             && self.next <= now
             && self
                 .jobs
@@ -278,7 +334,7 @@ impl Host {
     /// When it goes idle if nothing more is granted: `None` while requests
     /// are in flight or waiting.
     fn idle_at(&self) -> Option<Duration> {
-        (self.in_flight == 0 && self.queue.is_empty()).then(|| {
+        (self.in_flight == 0 && self.queue.is_empty() && self.holds.is_empty()).then(|| {
             self.jobs
                 .values()
                 .map(|j| j.next)
@@ -293,6 +349,69 @@ struct Waiter {
     lane: JobLane,
     key: HostKey,
     queued: bool,
+    /// bn-2umc: a probe of this hold (the only requests a held host takes).
+    probe: Option<u64>,
+}
+
+/// bn-2umc: one exclusive hold of a host, asked for or granted.
+#[derive(Debug)]
+struct Hold {
+    key: HostKey,
+    /// How long it lasts once granted (at most [`MAX_HOLD`]).
+    span: Duration,
+    /// In its host's `holds` queue.
+    queued: bool,
+    /// When it ends, once granted.
+    until: Option<Duration>,
+    /// Why it ended before its holder let go; it is out of its host's queue
+    /// then and stays here only for the holder to read.
+    lapsed: Option<LaneLapsed>,
+    /// Relayed requests to the host seen while it was held.
+    relayed: u64,
+}
+
+/// A probe asked for a turn on a lane that has ended: nothing was sent.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct LaneLapsed {
+    /// The lane's host (`scheme://host:port`).
+    pub host: String,
+    /// [`LANE_EXPIRED`] or [`LANE_STOPPED`].
+    pub reason: &'static str,
+    /// In words.
+    pub message: String,
+}
+
+impl LaneLapsed {
+    fn expired(key: &HostKey) -> Self {
+        Self {
+            host: key.to_string(),
+            reason: LANE_EXPIRED,
+            message: format!(
+                "the timing lane of {key} reached the end of its hold (at most {} s); the probe was not sent",
+                MAX_HOLD.as_secs()
+            ),
+        }
+    }
+
+    fn stopped(key: &HostKey, why: &str) -> Self {
+        Self {
+            host: key.to_string(),
+            reason: LANE_STOPPED,
+            message: format!("the timing lane of {key} ended ({why}); the probe was not sent"),
+        }
+    }
+}
+
+/// A probe's turn did not come: the job's own refusal, or its lane ended.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProbeError {
+    /// As [`JobRef::admit`]: the job is over, or its host is stopped.
+    #[error(transparent)]
+    Admit(#[from] AdmitError),
+    /// The lane ended ([`LaneLapsed`]); take it again to go on.
+    #[error(transparent)]
+    Lapsed(#[from] LaneLapsed),
 }
 
 /// What a granted turn changed, so an unused one can be given back.
@@ -304,9 +423,20 @@ struct Grant {
     job_set: Duration,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Step {
     Granted(Grant),
+    /// Look again after this long, or when the limiter changes (`None`).
+    Wait(Option<Duration>),
+    /// bn-2umc: a probe whose lane ended; it left the queue.
+    Lapsed(LaneLapsed),
+}
+
+/// bn-2umc: what asking for a hold gave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldStep {
+    /// Held until then.
+    Granted(Duration),
     /// Look again after this long, or when the limiter changes (`None`).
     Wait(Option<Duration>),
 }
@@ -315,23 +445,173 @@ fn period(rate: u32) -> Duration {
     Duration::from_secs(1) / rate.max(1)
 }
 
-/// bn-2umc (M5): the exclusive timing lane. A timing-sensitive check will
-/// hold a host alone here (no other job's request in flight to it while it
-/// measures). Until then every request may go.
-const fn exclusive_timing_lane(_host_in_flight: u32, _job: JobId) -> bool {
-    true
-}
-
 #[derive(Debug, Default)]
 struct State {
     hosts: HashMap<HostKey, Host>,
     in_flight: u32,
     waiters: BTreeMap<u64, Waiter>,
+    /// bn-2umc: holds asked for, granted, or lapsed and not yet let go.
+    holds: BTreeMap<u64, Hold>,
     next_waiter: u64,
     evicted: u64,
 }
 
 impl State {
+    /// bn-2umc: the hold that closes `host` to everything but its own
+    /// probes now: the first one asked for, once the requests that waited
+    /// through the last hold have gone, and not past its end.
+    fn active_hold(&self, host: &Host, now: Duration) -> Option<u64> {
+        if host.first.iter().any(|w| self.waiters.contains_key(w)) {
+            return None;
+        }
+        let id = *host.holds.front()?;
+        let hold = self.holds.get(&id)?;
+        match hold.until {
+            Some(until) if until <= now => None,
+            _ => Some(id),
+        }
+    }
+
+    /// bn-2umc: why probe `hold` may not go any more, if it may not.
+    fn probe_lapsed(&self, key: &HostKey, hold: u64, now: Duration) -> Option<LaneLapsed> {
+        let Some(h) = self.holds.get(&hold) else {
+            return Some(LaneLapsed::stopped(key, "it was released"));
+        };
+        if let Some(lapsed) = &h.lapsed {
+            return Some(lapsed.clone());
+        }
+        match h.until {
+            Some(until) if until <= now => Some(LaneLapsed::expired(key)),
+            Some(_) => None,
+            None => Some(LaneLapsed::stopped(key, "it was not granted")),
+        }
+    }
+
+    /// bn-2umc: ends the host's first hold when its time is up.
+    fn tidy(&mut self, key: &HostKey, now: Duration) {
+        let Some(id) = self.hosts.get(key).and_then(|h| h.holds.front().copied()) else {
+            return;
+        };
+        if self
+            .holds
+            .get(&id)
+            .is_some_and(|h| h.lapsed.is_none() && h.until.is_some_and(|u| u <= now))
+        {
+            self.end_hold(id, Some(LaneLapsed::expired(key)));
+        }
+    }
+
+    /// bn-2umc: takes hold `id` out of its host's queue. `lapsed`: it ended
+    /// before its holder let go (kept for the holder to read); `None`: let go
+    /// (forgotten). The waiters queued now go before the next hold.
+    fn end_hold(&mut self, id: u64, lapsed: Option<LaneLapsed>) {
+        let key = match lapsed {
+            Some(l) => {
+                let Some(hold) = self.holds.get_mut(&id) else {
+                    return;
+                };
+                if hold.lapsed.is_some() {
+                    return;
+                }
+                hold.lapsed = Some(l);
+                hold.key.clone()
+            }
+            None => match self.holds.remove(&id) {
+                Some(hold) => hold.key,
+                None => return,
+            },
+        };
+        let waiters = &self.waiters;
+        if let Some(host) = self.hosts.get_mut(&key) {
+            let was_first = host.holds.front() == Some(&id);
+            host.holds.retain(|h| *h != id);
+            if was_first {
+                host.first = host
+                    .queue
+                    .iter()
+                    .copied()
+                    .filter(|w| waiters.get(w).is_some_and(|w| w.probe.is_none()))
+                    .collect();
+            }
+        }
+    }
+
+    /// Makes room for `key` in the table; else when to look again.
+    fn room_for(&mut self, key: &HostKey, now: Duration) -> Result<(), Option<Duration>> {
+        if self.hosts.contains_key(key) {
+            return Ok(());
+        }
+        if self.hosts.len() >= MAX_HOSTS {
+            self.sweep(now);
+        }
+        if self.hosts.len() >= MAX_HOSTS {
+            // Room comes when a host goes idle.
+            let soonest = self.hosts.values().filter_map(Host::idle_at).min();
+            return Err(soonest.map(|at| at.saturating_sub(now)));
+        }
+        self.hosts.insert(key.clone(), Host::default());
+        Ok(())
+    }
+
+    /// bn-2umc: hold `id` looks for its grant: first in its host's queue,
+    /// the requests that waited through the last hold gone, nothing in
+    /// flight to the host.
+    fn try_hold(&mut self, id: u64, now: Duration) -> HoldStep {
+        let Some(hold) = self.holds.get(&id) else {
+            return HoldStep::Wait(None);
+        };
+        let (key, queued, span) = (hold.key.clone(), hold.queued, hold.span);
+        if !queued {
+            if let Err(wait) = self.room_for(&key, now) {
+                return HoldStep::Wait(wait);
+            }
+            if let Some(host) = self.hosts.get_mut(&key) {
+                host.holds.push_back(id);
+            }
+            if let Some(h) = self.holds.get_mut(&id) {
+                h.queued = true;
+            }
+        }
+        self.tidy(&key, now);
+        let Some(host) = self.hosts.get(&key) else {
+            return HoldStep::Wait(None);
+        };
+        if host.holds.front() != Some(&id) {
+            // The hold before it ends by its time at the latest.
+            let ahead = host
+                .holds
+                .front()
+                .and_then(|f| self.holds.get(f))
+                .and_then(|h| h.until);
+            return HoldStep::Wait(ahead.map(|u| u.saturating_sub(now)));
+        }
+        if self.active_hold(host, now) != Some(id) || host.in_flight > 0 {
+            return HoldStep::Wait(None);
+        }
+        let until = now + span;
+        if let Some(host) = self.hosts.get_mut(&key) {
+            host.first.clear();
+        }
+        if let Some(h) = self.holds.get_mut(&id) {
+            h.until = Some(until);
+        }
+        HoldStep::Granted(until)
+    }
+
+    /// bn-2umc: counts a relayed request to `host` on every hold of it now
+    /// held. True when one was.
+    fn relayed(&mut self, host: &str, now: Duration) -> bool {
+        let mut counted = false;
+        for hold in self.holds.values_mut() {
+            if hold.key.host == host && hold.lapsed.is_none() && hold.until.is_some_and(|u| u > now)
+            {
+                hold.relayed += 1;
+                counted = true;
+            }
+        }
+        counted
+    }
+
     /// Drops every idle host.
     fn sweep(&mut self, now: Duration) {
         let before = self.hosts.len();
@@ -359,27 +639,55 @@ impl State {
     /// Whether queued waiter `id` could go now as far as its host and its
     /// job go (the total cap aside); else when to look again (`None`: when
     /// the limiter changes).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one waiter's fields, passed apart so the loop over others can borrow"
+    )]
     fn readiness(
         &self,
         id: u64,
         key: &HostKey,
         job: JobId,
         lane: JobLane,
+        probe: Option<u64>,
         limits: LaneLimits,
         now: Duration,
     ) -> Result<(), Option<Duration>> {
         let Some(host) = self.hosts.get(key) else {
             return Err(None);
         };
-        // First come first served among the waiters whose own lane allows.
-        for other in &host.queue {
-            if *other == id {
-                break;
+        let held = self.active_hold(host, now);
+        match (probe, held) {
+            // bn-2umc: a probe of the hold holding the host goes alone:
+            // nothing else in flight to it, at the host's rate.
+            (Some(p), Some(h)) if p == h && self.probe_lapsed(key, p, now).is_none() => {
+                if host.in_flight > 0 {
+                    return Err(None);
+                }
             }
-            if let Some(w) = self.waiters.get(other)
-                && Self::job_allows(host, w.job, w.lane, now).is_ok()
-            {
-                return Err(None);
+            // A probe of a hold that does not hold the host (try_take
+            // turns it away).
+            (Some(_), _) => return Err(None),
+            // bn-2umc: the host is held (or draining for a hold): every
+            // other request waits, until the hold's end at the latest.
+            (None, Some(h)) => {
+                let until = self.holds.get(&h).and_then(|h| h.until);
+                return Err(until.map(|u| u.saturating_sub(now)));
+            }
+            (None, None) => {
+                // First come first served among the waiters whose own lane
+                // allows (a probe left behind by its lane leaves at once).
+                for other in &host.queue {
+                    if *other == id {
+                        break;
+                    }
+                    if let Some(w) = self.waiters.get(other)
+                        && w.probe.is_none()
+                        && Self::job_allows(host, w.job, w.lane, now).is_ok()
+                    {
+                        return Err(None);
+                    }
+                }
             }
         }
         let mut until: Option<Duration> = None;
@@ -389,7 +697,7 @@ impl State {
             Err(None) => slot = true,
             Err(Some(d)) => until = Some(d),
         }
-        if host.in_flight >= limits.concurrency || !exclusive_timing_lane(host.in_flight, job) {
+        if host.in_flight >= limits.concurrency {
             slot = true;
         }
         if host.next > now {
@@ -405,18 +713,24 @@ impl State {
         let Some(waiter) = self.waiters.get(&id) else {
             return Step::Wait(None);
         };
-        let (job, lane, key, queued) = (waiter.job, waiter.lane, waiter.key.clone(), waiter.queued);
+        let (job, lane, key, queued, probe) = (
+            waiter.job,
+            waiter.lane,
+            waiter.key.clone(),
+            waiter.queued,
+            waiter.probe,
+        );
+        // bn-2umc: a lane ends by its time on the next look at its host.
+        self.tidy(&key, now);
+        if let Some(hold) = probe
+            && let Some(lapsed) = self.probe_lapsed(&key, hold, now)
+        {
+            self.cancel(id, now);
+            return Step::Lapsed(lapsed);
+        }
         if !queued {
-            if !self.hosts.contains_key(&key) {
-                if self.hosts.len() >= MAX_HOSTS {
-                    self.sweep(now);
-                }
-                if self.hosts.len() >= MAX_HOSTS {
-                    // Room comes when a host goes idle.
-                    let soonest = self.hosts.values().filter_map(Host::idle_at).min();
-                    return Step::Wait(soonest.map(|at| at.saturating_sub(now)));
-                }
-                self.hosts.insert(key.clone(), Host::default());
+            if let Err(wait) = self.room_for(&key, now) {
+                return Step::Wait(wait);
             }
             if let Some(host) = self.hosts.get_mut(&key) {
                 host.queue.push_back(id);
@@ -425,7 +739,7 @@ impl State {
                 w.queued = true;
             }
         }
-        if let Err(wait) = self.readiness(id, &key, job, lane, limits, now) {
+        if let Err(wait) = self.readiness(id, &key, job, lane, probe, limits, now) {
             return Step::Wait(wait);
         }
         if self.in_flight >= limits.max_concurrency {
@@ -436,7 +750,7 @@ impl State {
         let earlier_ready = self.waiters.range(..id).any(|(other, w)| {
             w.queued
                 && self
-                    .readiness(*other, &w.key, w.job, w.lane, limits, now)
+                    .readiness(*other, &w.key, w.job, w.lane, w.probe, limits, now)
                     .is_ok()
         });
         if earlier_ready {
@@ -589,6 +903,23 @@ impl Lanes {
         job: JobId,
         lane: JobLane,
     ) -> Option<LaneSlot> {
+        match self.acquire_as(cx, key, job, lane, None).await {
+            Turn::Slot(slot) => Some(slot),
+            Turn::Cancelled | Turn::Lapsed(_) => None,
+        }
+    }
+
+    /// [`Lanes::acquire`], or with `probe` the turn of a probe of that hold
+    /// (bn-2umc): it goes alone on the held host, and ends
+    /// [`Turn::Lapsed`] once the hold has ended.
+    pub(super) async fn acquire_as(
+        &self,
+        cx: &Cx,
+        key: HostKey,
+        job: JobId,
+        lane: JobLane,
+        probe: Option<u64>,
+    ) -> Turn {
         let id = {
             let mut state = self.state();
             state.next_waiter += 1;
@@ -600,6 +931,7 @@ impl Lanes {
                     lane,
                     key: key.clone(),
                     queued: false,
+                    probe,
                 },
             );
             id
@@ -607,6 +939,7 @@ impl Lanes {
         let mut guard = WaitGuard {
             lanes: self,
             id,
+            hold: false,
             done: false,
         };
         loop {
@@ -618,7 +951,7 @@ impl Lanes {
                 Step::Granted(grant) => {
                     guard.done = true;
                     self.inner.notify.notify_waiters();
-                    return Some(LaneSlot {
+                    return Turn::Slot(LaneSlot {
                         lanes: self.clone(),
                         key,
                         job,
@@ -626,15 +959,124 @@ impl Lanes {
                         settled: false,
                     });
                 }
+                Step::Lapsed(lapsed) => {
+                    guard.done = true;
+                    self.inner.notify.notify_waiters();
+                    return Turn::Lapsed(lapsed);
+                }
                 Step::Wait(Some(d)) => d.min(RECHECK),
                 Step::Wait(None) => RECHECK,
             };
             // A sleep ends early when the task is cancelled.
             let _ = asupersync::time::timeout(cx.now(), wait, notified).await;
             if cx.is_cancel_requested() {
+                return Turn::Cancelled;
+            }
+        }
+    }
+
+    /// bn-2umc: waits for the exclusive lane of `key` for `job` (module
+    /// docs, "The timing lane"): first come first served among holds, then
+    /// until nothing is in flight to the host while every other request to
+    /// it waits; then held for `hold` (at most [`MAX_HOLD`]) or until the
+    /// [`HostHold`] is dropped. `None` when the task was cancelled while it
+    /// waited (dropping the future leaves the queue).
+    ///
+    /// The building block of [`JobRef::timing_lane`], which a job uses: it
+    /// ties the hold to the job's stop path and admits its probes. Do not
+    /// wait for it while holding an admission to the same host: the drain
+    /// would wait for that admission until the hold ahead (if any) ends.
+    pub async fn exclusive(&self, cx: &Cx, key: HostKey, hold: Duration) -> Option<HostHold> {
+        let id = {
+            let mut state = self.state();
+            state.next_waiter += 1;
+            let id = state.next_waiter;
+            state.holds.insert(
+                id,
+                Hold {
+                    key: key.clone(),
+                    span: hold.min(MAX_HOLD),
+                    queued: false,
+                    until: None,
+                    lapsed: None,
+                    relayed: 0,
+                },
+            );
+            id
+        };
+        let mut guard = WaitGuard {
+            lanes: self,
+            id,
+            hold: true,
+            done: false,
+        };
+        loop {
+            let mut notified = pin!(self.inner.notify.notified());
+            notified.as_mut().enable();
+            let now = self.inner.clock.monotonic();
+            let step = self.state().try_hold(id, now);
+            let wait = match step {
+                HoldStep::Granted(until) => {
+                    guard.done = true;
+                    // The requests it held see it now holds the host.
+                    self.inner.notify.notify_waiters();
+                    return Some(HostHold {
+                        lanes: self.clone(),
+                        id,
+                        key,
+                        until,
+                    });
+                }
+                HoldStep::Wait(Some(d)) => d.min(RECHECK),
+                HoldStep::Wait(None) => RECHECK,
+            };
+            let _ = asupersync::time::timeout(cx.now(), wait, notified).await;
+            if cx.is_cancel_requested() {
                 return None;
             }
         }
+    }
+
+    /// bn-2umc: the relay saw a relayed request to `host` and let it go (it
+    /// is never held). Counted on every lane of the host held now (any
+    /// scheme and port); true when one was (the relay ignores it).
+    #[allow(
+        clippy::must_use_candidate,
+        reason = "the relay calls it for the count; the answer is for tests"
+    )]
+    pub fn relayed(&self, host: &str) -> bool {
+        let host = canonical_host(host);
+        let now = self.inner.clock.monotonic();
+        self.state().relayed(&host, now)
+    }
+
+    /// bn-2umc: hold `id` ended before its holder let go (a stop reached its
+    /// job): the host opens to the others at once.
+    fn lapse(&self, id: u64, why: &str) {
+        {
+            let mut state = self.state();
+            let Some(key) = state.holds.get(&id).map(|h| h.key.clone()) else {
+                return;
+            };
+            state.end_hold(id, Some(LaneLapsed::stopped(&key, why)));
+        }
+        self.inner.notify.notify_waiters();
+    }
+
+    /// bn-2umc: hold `id` let go (granted or not).
+    fn release_hold(&self, id: u64) {
+        let now = self.inner.clock.monotonic();
+        {
+            let mut state = self.state();
+            let key = state.holds.get(&id).map(|h| h.key.clone());
+            state.end_hold(id, None);
+            if let Some(key) = key
+                && state.hosts.get(&key).is_some_and(|h| h.idle(now))
+            {
+                state.hosts.remove(&key);
+            }
+        }
+        self.inner.notify.notify_waiters();
     }
 
     fn release(&self, key: &HostKey, job: JobId, grant: Grant, used: bool) {
@@ -714,18 +1156,241 @@ impl Lanes {
     }
 }
 
-/// Leaves the queue when a wait ends without a turn.
+/// Leaves the queue when a wait ends without a turn (or, `hold`, without
+/// the hold).
 struct WaitGuard<'a> {
     lanes: &'a Lanes,
     id: u64,
+    hold: bool,
     done: bool,
 }
 
 impl Drop for WaitGuard<'_> {
     fn drop(&mut self) {
-        if !self.done {
+        if self.done {
+            return;
+        }
+        if self.hold {
+            self.lanes.release_hold(self.id);
+        } else {
             self.lanes.cancel(self.id);
         }
+    }
+}
+
+/// What [`Lanes::acquire_as`] gave.
+pub(super) enum Turn {
+    /// The turn.
+    Slot(LaneSlot),
+    /// The task was cancelled while it waited.
+    Cancelled,
+    /// bn-2umc: the probe's lane ended.
+    Lapsed(LaneLapsed),
+}
+
+/// bn-2umc: one granted exclusive hold of a host ([`Lanes::exclusive`]).
+/// Dropping it lets the host go.
+pub struct HostHold {
+    lanes: Lanes,
+    id: u64,
+    key: HostKey,
+    /// The end of the hold on the engine's monotonic clock.
+    until: Duration,
+}
+
+impl std::fmt::Debug for HostHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostHold")
+            .field("host", &self.key)
+            .field("id", &self.id)
+            .field("until", &self.until)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HostHold {
+    /// The host held.
+    #[must_use]
+    pub const fn key(&self) -> &HostKey {
+        &self.key
+    }
+
+    /// How much of the hold is left (zero once it ended by its time).
+    #[must_use]
+    pub fn left(&self) -> Duration {
+        self.until
+            .saturating_sub(self.lanes.inner.clock.monotonic())
+    }
+
+    /// Relayed requests to the host seen while it was held (they are never
+    /// held themselves). It only grows.
+    #[must_use]
+    pub fn relayed_seen(&self) -> u64 {
+        self.lanes
+            .state()
+            .holds
+            .get(&self.id)
+            .map_or(0, |h| h.relayed)
+    }
+
+    /// Why the hold ended, once it has: its time is up, or a stop reached
+    /// its job. `None` while it holds the host.
+    #[must_use]
+    pub fn lapsed(&self) -> Option<LaneLapsed> {
+        let now = self.lanes.inner.clock.monotonic();
+        self.lanes.state().probe_lapsed(&self.key, self.id, now)
+    }
+}
+
+impl Drop for HostHold {
+    fn drop(&mut self) {
+        self.lanes.release_hold(self.id);
+    }
+}
+
+/// bn-2umc: a job's exclusive timing lane of one host.
+///
+/// Taken with [`JobRef::timing_lane`] (module docs, "The timing lane"). While it is
+/// held nothing else is sent to the host by any job; its probes go one at a
+/// time through [`TimingLane::admit`]. Dropping it (or
+/// [`TimingLane::release`]) lets the host go; so does any stop of the job,
+/// and the end of its hold.
+pub struct TimingLane {
+    job: JobRef,
+    target: RequestTarget,
+    hold: HostHold,
+    /// The lane's own work on the stop path: a stop of the job ends the
+    /// lane even while nothing waits.
+    ticket: Ticket,
+}
+
+impl std::fmt::Debug for TimingLane {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TimingLane")
+            .field("job", &self.job.id())
+            .field("hold", &self.hold)
+            .finish_non_exhaustive()
+    }
+}
+
+impl JobRef {
+    /// bn-2umc: takes the exclusive timing lane of `target`'s host for this
+    /// job (module docs, "The timing lane"): waits (first come first served
+    /// among holds) until nothing is in flight to the host, every other
+    /// request of every job to it held meanwhile, then holds it for `hold`
+    /// (at most [`MAX_HOLD`], from the grant). The wait is cut by any stop
+    /// of the job and counts toward its time budget; nothing is sent and no
+    /// unit or request budget is used for the lane itself.
+    ///
+    /// Do not call it while holding an [`Admission`] to the same host.
+    ///
+    /// # Errors
+    ///
+    /// As [`JobRef::admit`]: [`AdmitError::Ended`] (the job is over, or a
+    /// stop reached it while it waited), [`AdmitError::Skipped`] (the job
+    /// stopped work on this host).
+    pub async fn timing_lane(
+        &self,
+        cx: &Cx,
+        label: impl Into<String>,
+        target: &RequestTarget,
+        hold: Duration,
+    ) -> Result<TimingLane, AdmitError> {
+        let key = HostKey::new(&target.scheme, &target.host, target.port);
+        self.host_check(&key)?;
+        let ticket = self.window_ticket(label)?;
+        let lanes = &self.jobs.inner.lanes;
+        match ticket.cut(cx, lanes.exclusive(cx, key, hold)).await {
+            Ok(Some(hold)) => {
+                // Any stop of the job from now on ends the lane at once (the
+                // callback runs after the stop's own locks are released).
+                let on_stop = lanes.clone();
+                let id = hold.id;
+                ticket.on_interrupt(Box::new(move |interruption| {
+                    on_stop.lapse(id, interruption.reason.as_str());
+                }));
+                Ok(TimingLane {
+                    job: Self {
+                        nested: false,
+                        ..self.clone()
+                    },
+                    target: target.clone(),
+                    hold,
+                    ticket,
+                })
+            }
+            Ok(None) => Err(self.ended().into()),
+            Err(interruption) => {
+                let (state, reason) = super::end_of_stop(interruption.reason);
+                self.shared.end_with(state, reason, &interruption.message);
+                Err(self.ended().into())
+            }
+        }
+    }
+}
+
+impl TimingLane {
+    /// Admits one probe: what [`JobRef::admit`] checks (the job, its
+    /// budgets, the stop, the window), then the lane's one probe turn: it
+    /// comes when nothing else is in flight to the host, at the host's
+    /// rate. Settle the [`Admission`] as any (`sent`, `refused`, drop). A
+    /// timing probe is never retried (plan 9.3): send it without
+    /// `retry_unknown_once`.
+    ///
+    /// # Errors
+    ///
+    /// [`ProbeError::Admit`] as `admit`; [`ProbeError::Lapsed`] once the
+    /// lane has ended (its time, or a stop): nothing was sent.
+    pub async fn admit(&self, cx: &Cx, label: impl Into<String>) -> Result<Admission, ProbeError> {
+        if let Some(lapsed) = self.hold.lapsed() {
+            return Err(lapsed.into());
+        }
+        self.job
+            .admit_as(cx, label.into(), &self.target, Some(self.hold.id))
+            .await
+    }
+
+    /// The host held.
+    #[must_use]
+    pub const fn host(&self) -> &HostKey {
+        self.hold.key()
+    }
+
+    /// The job holding it.
+    #[must_use]
+    pub fn job(&self) -> JobId {
+        self.job.id()
+    }
+
+    /// How much of the hold is left.
+    #[must_use]
+    pub fn left(&self) -> Duration {
+        self.hold.left()
+    }
+
+    /// Relayed requests to the host seen since the lane was granted (module
+    /// docs): read it before and after a round of probes; a rise means the
+    /// round shared the host with relayed traffic.
+    #[must_use]
+    pub fn relayed_seen(&self) -> u64 {
+        self.hold.relayed_seen()
+    }
+
+    /// Why the lane ended, once it has.
+    #[must_use]
+    pub fn lapsed(&self) -> Option<LaneLapsed> {
+        self.hold.lapsed()
+    }
+
+    /// Lets the host go now (as dropping it does).
+    pub fn release(self) {
+        drop(self);
+    }
+
+    /// The lane's ticket on the stop path (held for the lane's life).
+    #[must_use]
+    pub const fn ticket(&self) -> &Ticket {
+        &self.ticket
     }
 }
 

@@ -168,7 +168,10 @@ use teapot_store::jobs::{JobEnd, NewJob, PassRef};
 use time::OffsetDateTime;
 
 pub use budget::{Account, Budget, Exhausted, JobPlan, RefusedRequest};
-pub use lanes::{HostKey, JobLane, JobWaiting, LaneError, LaneLimits, Lanes, LanesStatus};
+pub use lanes::{
+    HostHold, HostKey, JobLane, JobWaiting, LaneError, LaneLapsed, LaneLimits, Lanes, LanesStatus,
+    ProbeError, TimingLane,
+};
 pub use record::{JobRecords, MemoryRecords, RecordOp, RowAck, WriterRecords};
 pub use region::{JobRegion, RegionError};
 pub use teapot_store::jobs::{JobCounters, JobState};
@@ -185,6 +188,12 @@ use crate::stop::{
 
 /// Counted events between two writes of a running job's counters.
 pub const COUNTERS_EVERY: u64 = 100;
+/// The job's `units` for one sent request.
+///
+/// bn-2umc, one rule in every job report: `units` is the number of sends the job made that count against
+/// a pass `requests` ceiling, whether or not the pass has one; only
+/// `units_left` depends on the ceiling (null without one).
+pub const UNITS_PER_SEND: u64 = 1;
 /// How long engine teardown waits for the job rows to be written.
 pub const FLUSH_AT_STOP: Duration = Duration::from_secs(5);
 /// How long [`Jobs::start`] waits for the job's start row to be written
@@ -1273,10 +1282,62 @@ impl JobRef {
         label: impl Into<String>,
         target: &RequestTarget,
     ) -> Result<Admission, AdmitError> {
+        match self.admit_as(cx, label.into(), target, None).await {
+            Ok(admission) => Ok(admission),
+            Err(ProbeError::Admit(e)) => Err(e),
+            // Only a probe's turn lapses with its lane (bn-2umc).
+            Err(ProbeError::Lapsed(_)) => Err(self.ended().into()),
+        }
+    }
+
+    /// [`JobRef::admit`], or with `probe` a timing probe's turn on that
+    /// held lane (bn-2umc, [`lanes::TimingLane::admit`]).
+    async fn admit_as(
+        &self,
+        cx: &Cx,
+        label: String,
+        target: &RequestTarget,
+        probe: Option<u64>,
+    ) -> Result<Admission, ProbeError> {
+        let key = HostKey::new(&target.scheme, &target.host, target.port);
+        self.host_check(&key)?;
+        let mut admission = self.admit_now(label).map_err(AdmitError::from)?;
+        // bn-k64x: inside a held admission, no second turn (`nested`).
+        if self.nested {
+            return Ok(admission);
+        }
+        let turn =
+            self.jobs
+                .inner
+                .lanes
+                .acquire_as(cx, key, self.shared.id, self.shared.lane, probe);
+        match admission.ticket.cut(cx, turn).await {
+            Ok(lanes::Turn::Slot(slot)) => {
+                admission.slot = Some(slot);
+                Ok(admission)
+            }
+            Ok(lanes::Turn::Lapsed(lapsed)) => {
+                drop(admission);
+                Err(lapsed.into())
+            }
+            Ok(lanes::Turn::Cancelled) => {
+                drop(admission);
+                Err(AdmitError::from(self.ended()).into())
+            }
+            Err(interruption) => {
+                let (state, reason) = end_of_stop(interruption.reason);
+                self.shared.end_with(state, reason, &interruption.message);
+                drop(admission);
+                Err(AdmitError::from(self.ended()).into())
+            }
+        }
+    }
+
+    /// The job is not over and has not stopped work on `key`'s host.
+    fn host_check(&self, key: &HostKey) -> Result<(), AdmitError> {
         if let Some(ended) = self.shared.ended_error() {
             return Err(ended.into());
         }
-        let key = HostKey::new(&target.scheme, &target.host, target.port);
         if locked(&self.shared.blocks).is_stopped(&key.host) {
             self.shared.skipped.fetch_add(1, Ordering::Relaxed);
             return Err(Skipped {
@@ -1284,37 +1345,12 @@ impl JobRef {
                     "job {} stopped work on {} after blocked responses in a row; the request is skipped",
                     self.shared.id.0, key.host
                 ),
-                host: key.host,
+                host: key.host.clone(),
                 reason: HOST_BLOCKED,
             }
             .into());
         }
-        let mut admission = self.admit_now(label)?;
-        // bn-k64x: inside a held admission, no second turn (`nested`).
-        if self.nested {
-            return Ok(admission);
-        }
-        let turn = self
-            .jobs
-            .inner
-            .lanes
-            .acquire(cx, key, self.shared.id, self.shared.lane);
-        match admission.ticket.cut(cx, turn).await {
-            Ok(Some(slot)) => {
-                admission.slot = Some(slot);
-                Ok(admission)
-            }
-            Ok(None) => {
-                drop(admission);
-                Err(self.ended().into())
-            }
-            Err(interruption) => {
-                let (state, reason) = end_of_stop(interruption.reason);
-                self.shared.end_with(state, reason, &interruption.message);
-                drop(admission);
-                Err(self.ended().into())
-            }
-        }
+        Ok(())
     }
 
     /// Reports the result of one request to `host` (the request's target
@@ -1370,10 +1406,8 @@ impl JobRef {
             }
             return Err(self.ended());
         }
-        match parts
-            .window
-            .admit(self.work(label), parts.window.per_request().needed())
-        {
+        let window = &parts.window;
+        match window.admit(self.work(label), window.per_request().needed()) {
             Ok(ticket) => Ok(Admission {
                 jobs: self.jobs.clone(),
                 shared: Arc::clone(&self.shared),
@@ -1384,15 +1418,30 @@ impl JobRef {
             }),
             Err(refused) => {
                 self.shared.account().released();
-                let state = match &refused {
-                    Refused::Stopped(stop) => end_of_stop(stop.reason).0,
-                    Refused::Window(_) => JobState::PassStop,
-                };
-                self.shared
-                    .end_with(state, refused.reason(), &refused.to_string());
-                Err(self.ended())
+                Err(self.window_refused(&refused))
             }
         }
+    }
+
+    /// bn-2umc: a ticket in the job on the stop path, for work that is not
+    /// a request (the timing lane): a stop has not reached the job and the
+    /// window covers one more request; else the job ends.
+    fn window_ticket(&self, label: impl Into<String>) -> Result<Ticket, JobEnded> {
+        let window = &self.jobs.inner.parts.window;
+        window
+            .admit(self.work(label), window.per_request().needed())
+            .map_err(|refused| self.window_refused(&refused))
+    }
+
+    /// The window or the stop path refused: the job ends so.
+    fn window_refused(&self, refused: &Refused) -> JobEnded {
+        let state = match refused {
+            Refused::Stopped(stop) => end_of_stop(stop.reason).0,
+            Refused::Window(_) => JobState::PassStop,
+        };
+        self.shared
+            .end_with(state, refused.reason(), &refused.to_string());
+        self.ended()
     }
 
     fn ended(&self) -> JobEnded {
@@ -1484,8 +1533,7 @@ impl Admission {
             return;
         }
         self.counted = true;
-        let units = u64::from(self.jobs.inner.parts.allocator.is_metered());
-        self.shared.account().sent(units);
+        self.shared.account().sent(UNITS_PER_SEND);
         self.jobs.counted(&self.shared);
     }
 
@@ -1497,16 +1545,15 @@ impl Admission {
     }
 
     /// The request was written (call it once its answer is read or it
-    /// failed): it counts against the request budget, with its pass unit
-    /// when requests are metered, and the host's slot frees.
+    /// failed): it counts against the request budget and in `units`
+    /// ([`UNITS_PER_SEND`], ceiling or not), and the host's slot frees.
     pub fn sent(mut self) {
         self.settled = true;
         if let Some(slot) = self.slot.take() {
             slot.sent();
         }
         if !self.counted {
-            let units = u64::from(self.jobs.inner.parts.allocator.is_metered());
-            self.shared.account().sent(units);
+            self.shared.account().sent(UNITS_PER_SEND);
             self.jobs.counted(&self.shared);
         }
     }

@@ -347,7 +347,7 @@ expression: pretty(schema)
             "type": "string"
           },
           "units": {
-            "description": "The requests the comparison needs: 2 per flow plus one per\ncandidate session, with or without a pass `requests` ceiling.",
+            "description": "Units: the requests the job sent that count against a pass\n`requests` ceiling, whether or not the pass has one (with\n`--dry-run`: the requests the comparison needs, 2 per flow plus one\nper candidate session).",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"

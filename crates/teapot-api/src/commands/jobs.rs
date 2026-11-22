@@ -148,7 +148,8 @@ pub struct JobListed {
     pub blocked: u64,
     /// Requests that failed.
     pub errors: u64,
-    /// Pass units the job's requests used.
+    /// Units: the job's sends that count against a pass `requests` ceiling,
+    /// whether or not the pass has one.
     pub units: u64,
     /// Requests admitted and not settled yet. Always 0 with no engine.
     pub waiting: u64,
@@ -179,7 +180,8 @@ impl Command for JobsList {
     .about(
         "Lists the project's jobs (crawls, authorization compares, macro runs and verifies), \
          newest first: id, kind, state, when it started, seconds elapsed, requests sent \
-         against its request budget, refused, blocked, pass units used, requests waiting, and \
+         against its request budget, refused, blocked, units (its sends that count against a \
+         pass ceiling, ceiling or not), requests waiting, and \
          why it ended. With no engine it reads the store: finished jobs with their end state \
          and reason, and a job an engine that died left running is shown as `interrupted` \
          (reason `engine-crashed`), never as running. With an engine the same rows come with \

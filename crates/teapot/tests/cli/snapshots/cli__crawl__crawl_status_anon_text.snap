@@ -15,7 +15,7 @@ refused_by_reason  -
 avoided_count      0
 login_redirects    (flow=1, from=http://127.0.0.1:<port>/app/account, location=/app/login?next=/app/account, status=302)
 blocked_hosts      -
-units              0
+units              7
 started            <time>
 ended              <time>
 browser            -

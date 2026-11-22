@@ -252,7 +252,7 @@ expression: pretty(schema)
             "type": "array"
           },
           "units": {
-            "description": "Units the run spent (with `--dry-run`: would spend), one per step\nsent, with or without a pass `requests` ceiling.",
+            "description": "Units: the steps the run sent, each counting against a pass\n`requests` ceiling whether or not the pass has one (with\n`--dry-run`: the steps it would send).",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"

@@ -245,8 +245,10 @@ pub struct AuthzCompared {
     /// State-changing requests the run sends per candidate session
     /// (`--methods all`; 0 otherwise).
     pub state_changing_per_session: u64,
-    /// The requests the comparison needs: 2 per flow plus one per
-    /// candidate session, with or without a pass `requests` ceiling.
+    /// Units: the requests the job sent that count against a pass
+    /// `requests` ceiling, whether or not the pass has one (with
+    /// `--dry-run`: the requests the comparison needs, 2 per flow plus one
+    /// per candidate session).
     pub units: u64,
     /// Units of the pass's `requests` ceiling left; null when the pass has
     /// no `requests` ceiling (units are not metered).
