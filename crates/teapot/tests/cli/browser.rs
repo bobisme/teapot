@@ -689,6 +689,12 @@ while IFS= read -r -d '' msg <&3; do
         c plain_other "http://accounts.google.com:$port/hello"
         c tunnel_path -p "http://accounts.google.com:$port/ListAccounts"
       fi
+      if [ -n "$FAKE_OWN_TLS_PORT" ]; then
+        u="https://accounts.google.com:$FAKE_OWN_TLS_PORT"
+        curl -sS --max-time 20 -k -x "$proxy" -w '%{http_code} %{num_connects};' \
+          -o /dev/null "$u/favicon.ico" -o /dev/null "$u/ListAccounts?gpsia=1" -o /dev/null "$u/favicon.ico" \
+          > "$log/tls_seq" 2>"$log/tls_seq.err"
+      fi
       printf '%s\n' "$proxy" > "$log/proxy"
       touch "$log/ready"
       i=0; while [ ! -e "$log/go" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done
@@ -903,6 +909,91 @@ fn the_browser_listener_refuses_its_own_calls_and_only_there() {
         "SELECT json_array(f.host, f.path) FROM flows f WHERE f.state = 'complete' ORDER BY f.id",
     );
     assert_eq!(complete.len(), 2, "{complete:?}");
+    world.run(&["proxy", "stop"]);
+    testbed.shutdown();
+    world.engine_gone();
+    world.assert_no_leftovers();
+}
+
+/// bn-2xy6: what a real browser does on a table host it was sent to, inside
+/// interception (HTTPS) on one kept-alive connection: the tab's
+/// `/favicon.ico`, the browser's own `/ListAccounts`, the favicon again. The
+/// origin receives the two favicon requests and never the own path, judged
+/// by the request lines the origin parsed (not by a count, which cannot
+/// tell the tab's requests from the browser's own); teapot records the
+/// favicons as relayed page flows and the own path as a refused,
+/// undialled `browser-own` flow.
+#[test]
+fn an_own_path_between_page_requests_inside_interception_never_reaches_the_origin() {
+    if curl_missing() {
+        eprintln!("curl is not installed; skipped");
+        return;
+    }
+    let world = World::new();
+    world.fake_own_browser();
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    world.config("[proxy]\nport = 0\n[hosts]\n\"accounts.google.com\" = \"127.0.0.1\"\n");
+    // `--insecure`: the testbed's certificate names localhost only.
+    let _ = world.start_engine(
+        &[("FAKE_OWN_TLS_PORT", testbed.https_addr().port().to_string())],
+        &["--insecure"],
+    );
+    let mut client = world
+        .command(&["browser", "--headless", "https://fake.test/", "--json"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("browser");
+    let run = world.ready_run();
+    // The testbed's 404 for the favicon, teapot's 403 on the same
+    // connection (curl did not connect again), the testbed's 404. teapot
+    // closes a connection after a refusal, so whether the last one reuses
+    // it is not asserted.
+    let seq = read(&run, "tls_seq");
+    let answers: Vec<&str> = seq.split(';').filter(|s| !s.is_empty()).collect();
+    assert!(
+        answers.len() == 3
+            && answers[0] == "404 1"
+            && answers[1] == "403 0"
+            && answers[2].starts_with("404 "),
+        "{seq}: {}",
+        read(&run, "tls_seq.err")
+    );
+    fs::write(run.join("go"), "").expect("go");
+    assert!(client.wait().expect("wait").success());
+    let lines: Vec<String> = testbed
+        .recorder()
+        .connections()
+        .into_iter()
+        .flat_map(|c| c.targets)
+        .collect();
+    assert_eq!(
+        lines,
+        ["GET /favicon.ico", "GET /favicon.ico"],
+        "the origin got the own path, or lost a page request"
+    );
+    let flows = world.rows(
+        "SELECT json_array(f.state, coalesce(f.path,''), coalesce(f.status,0), \
+         (SELECT group_concat(tag) FROM flow_tags t WHERE t.flow_id = f.id), \
+         json_extract(f.connection, '$.server_addr')) FROM flows f \
+         WHERE f.host = 'accounts.google.com' ORDER BY f.id",
+    );
+    assert_eq!(flows.len(), 3, "{flows:?}");
+    for (row, path) in flows
+        .iter()
+        .zip(["/favicon.ico", "/ListAccounts", "/favicon.ico"])
+    {
+        assert_eq!(row[1], path, "{flows:?}");
+        let own = row[3].as_str().is_some_and(|t| t.contains("browser-own"));
+        if path == "/ListAccounts" {
+            assert!(own && row[0] == "error", "not refused: {row}");
+            assert_eq!(row[4], Value::Null, "dialled: {row}");
+        } else {
+            assert!(!own && row[0] == "complete", "not relayed: {row}");
+            assert_eq!(row[2], 404, "{row}");
+            assert_ne!(row[4], Value::Null, "not dialled: {row}");
+        }
+    }
     world.run(&["proxy", "stop"]);
     testbed.shutdown();
     world.engine_gone();
