@@ -7,3 +7,5 @@
 cc 7fa0104acc2812b823df951d228f7068dc55a94871b1d560996b0c8347179f3b # shrinks to query = [], cookies = [], body = [("a", "")], kind = Xml, other = "�"
 cc e802b30834a95bc9bca682fb8638bf6038d8f5ad9e15d877b04c5cf9be52c723 # shrinks to cookies = 0, leaves = 0, attributes = 0
 cc 66faf1f09ba4d6293027ed9bd4e03d67c868d321c70cf95eba3da5dbea1f23eb # shrinks to cookies = 0, leaves = 0, attributes = 0
+cc 1d05642836b8476f7dd363245e463558baa649e3615c9cdee2e689036b14b61e # shrinks to query = [], cookies = [("a", "=")], body = [], kind = Form, other = "ZQVALUEMARK"
+cc 516857cb496bb17b3fc206b40a33153852e7395b93aff570f0f1e2259b8334a3 # shrinks to cookies = 0, leaves = 0, attributes = 0
