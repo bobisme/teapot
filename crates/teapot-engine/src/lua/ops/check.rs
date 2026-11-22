@@ -1135,7 +1135,14 @@ async fn report_one(
     let run = &call.run;
     let evidence = take_report(call, report)?;
     let mut out = CheckReport::new(run.target.endpoint.clone());
-    out.point = run.point.as_ref().map(point_ref);
+    out.point = run.point.as_ref().map(|p| {
+        let mut point = point_ref(p);
+        // bn-1455: a run that reports several things at one point names each.
+        if let Some(name) = &report.point {
+            point.id = format!("{}#{name}", point.id);
+        }
+        point
+    });
     out.severity = report.severity;
     out.confidence = Some(report.confidence);
     out.title.clone_from(&report.title);

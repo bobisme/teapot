@@ -90,6 +90,10 @@ pub const ALL: &[Bundled] = &[
     // bn-3vn4: active host header injection, CORS origin reflection.
 
     // bn-1455: active exposed files.
+    Bundled {
+        name: "active-exposed",
+        text: include_str!("../../bundled/active-exposed.lua"),
+    },
 ];
 
 /// The bundled modules (`require("<name>")` from any script).

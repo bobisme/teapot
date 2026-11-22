@@ -13,6 +13,7 @@ passive-jwt         bundled  not-loaded  -      0      0       -       no engine
 passive-csrf        bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
 lead-rules          bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
 active-xss          bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
+active-exposed      bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
 broken              user     not-loaded  -      0      0       -       no engine is running, so nothing is loaded
 dup                 user     not-loaded  -      0      0       -       no engine is running, so nothing is loaded
 tagger              user     not-loaded  -      0      0       -       no engine is running, so nothing is loaded

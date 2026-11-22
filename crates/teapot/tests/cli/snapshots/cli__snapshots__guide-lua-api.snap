@@ -617,7 +617,7 @@ ctx:differs  [check]
 
 ctx:report  [check]
   ctx:report{ confidence = "firm", title = "...", severity = "high", evidence = {base, r}, detail = {payload = "..."} }
-  Record a finding for this check, endpoint and point (one finding per check, endpoint shape and point id; a later report merges). confidence (tentative, firm, certain) is required; title and severity replace the registration's; detail is a string or table (at most 64 KiB as JSON; pass names, not credential values); evidence lists response objects (role evidence), baseline objects (role baseline) or {response, role = "control"} tables, at most 64, flows of this run only. Returns {finding = id, new = bool}; a recorder refusal raises its word; more than 16 reports in one run raises report-limit.
+  Record a finding for this check, endpoint and point (one finding per check, endpoint shape and point id; a later report merges). confidence (tentative, firm, certain) is required; title and severity replace the registration's; point is a name that is added to the point id, for a run that reports several things at one point (printable ASCII, at most 128 bytes); detail is a string or table (at most 64 KiB as JSON; pass names, not credential values); evidence lists response objects (role evidence), baseline objects (role baseline) or {response, role = "control"} tables, at most 64, flows of this run only. Returns {finding = id, new = bool}; a recorder refusal raises its word; more than 16 reports in one run raises report-limit.
 
 ctx:timing  [check]
   local t = ctx:timing{ control = "1", delays = { {"1 AND SLEEP(3)", 3}, {"1 AND SLEEP(6)", 6} } }

@@ -68,7 +68,11 @@
 //! # `ctx:report{...}` (yields [`CheckOp::Report`])
 //!
 //! `confidence` (`tentative`, `firm`, `certain`) is required; `title` and
-//! `severity` replace the registration's for this finding; `detail` is a
+//! `severity` replace the registration's for this finding; `point` is a
+//! name (printable ASCII, at most [`MAX_POINT_NAME`] bytes) that makes this
+//! finding's point id `<point id>#<name>`, so that one run can report several
+//! things at one endpoint and point (the names of found files) as separate
+//! findings, each with its own retest; `detail` is a
 //! string or a table (at most [`MAX_DETAIL`] bytes of JSON); `evidence` is a
 //! list of response objects (role `evidence`), baseline objects (their
 //! samples, role `baseline`) or `{response, role = "control"}` tables, at
@@ -163,7 +167,14 @@ pub const MAX_REPORTS: u32 = 16;
 const MAX_CHANGES_LISTED: usize = 64;
 
 /// The keys of `ctx:report{...}`.
-pub const REPORT_KEYS: &[&str] = &["title", "severity", "confidence", "detail", "evidence"];
+pub const REPORT_KEYS: &[&str] = &[
+    "title",
+    "severity",
+    "confidence",
+    "detail",
+    "evidence",
+    "point",
+];
 
 /// bn-bgg0: the longest delay `ctx:timing` may ask a target for (the
 /// testbed's sleepers cut at the same 10 s).
@@ -230,7 +241,7 @@ pub const REFERENCE: [ApiEntry; 9] = [
         name: "ctx:report",
         availability: Availability::CheckOnly,
         signature: "ctx:report{ confidence = \"firm\", title = \"...\", severity = \"high\", evidence = {base, r}, detail = {payload = \"...\"} }",
-        summary: "Record a finding for this check, endpoint and point (one finding per check, endpoint shape and point id; a later report merges). confidence (tentative, firm, certain) is required; title and severity replace the registration's; detail is a string or table (at most 64 KiB as JSON; pass names, not credential values); evidence lists response objects (role evidence), baseline objects (role baseline) or {response, role = \"control\"} tables, at most 64, flows of this run only. Returns {finding = id, new = bool}; a recorder refusal raises its word; more than 16 reports in one run raises report-limit.",
+        summary: "Record a finding for this check, endpoint and point (one finding per check, endpoint shape and point id; a later report merges). confidence (tentative, firm, certain) is required; title and severity replace the registration's; point is a name that is added to the point id, for a run that reports several things at one point (printable ASCII, at most 128 bytes); detail is a string or table (at most 64 KiB as JSON; pass names, not credential values); evidence lists response objects (role evidence), baseline objects (role baseline) or {response, role = \"control\"} tables, at most 64, flows of this run only. Returns {finding = id, new = bool}; a recorder refusal raises its word; more than 16 reports in one run raises report-limit.",
     },
     ApiEntry {
         name: "ctx:timing",
@@ -373,7 +384,15 @@ pub struct ReportRequest {
     pub detail: serde_json::Value,
     /// The flows behind it, at most [`MAX_EVIDENCE`].
     pub evidence: Vec<EvidenceRef>,
+    /// A name that tells this finding from the run's others at the same
+    /// endpoint and point (bn-1455: the name of a found file): the finding's
+    /// point id becomes `<point id>#<name>`. At most [`MAX_POINT_NAME`]
+    /// printable ASCII bytes.
+    pub point: Option<String>,
 }
+
+/// Longest `point` of a `ctx:report`.
+pub const MAX_POINT_NAME: usize = 128;
 
 /// What an active check's operation gave back (`OpValue::Check`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -966,6 +985,7 @@ fn report_request(lua: &Lua, args: MultiValue) -> mlua::Result<OpRequest> {
         confidence: Confidence::Firm,
         detail: serde_json::Value::Null,
         evidence: Vec::new(),
+        point: None,
     };
     let mut confidence = None;
     for (n, pair) in opts.pairs::<Value, Value>().enumerate() {
@@ -1000,6 +1020,7 @@ fn report_request(lua: &Lua, args: MultiValue) -> mlua::Result<OpRequest> {
             }
             "detail" => req.detail = detail(lua, value)?,
             "evidence" => req.evidence = evidence(&value)?,
+            "point" => req.point = Some(point_name(&value)?),
             other => {
                 let hint = teapot_core::filter::error::nearest(other, REPORT_KEYS.iter().copied())
                     .map_or_else(String::new, |k| format!(" Did you mean `{k}`?"));
@@ -1022,6 +1043,26 @@ fn report_request(lua: &Lua, args: MultiValue) -> mlua::Result<OpRequest> {
     };
     req.confidence = confidence;
     Ok(OpRequest::Check(CheckOp::Report(Box::new(req))))
+}
+
+fn point_name(value: &Value) -> mlua::Result<String> {
+    let text = match value {
+        Value::String(s) => s.to_str().ok().map(|s| s.to_string()),
+        _ => None,
+    };
+    match text {
+        Some(s)
+            if !s.is_empty()
+                && s.len() <= MAX_POINT_NAME
+                && s.bytes().all(|b| (0x20..0x7f).contains(&b)) =>
+        {
+            Ok(s)
+        }
+        _ => Err(bad(
+            "ctx:report",
+            format!("`point` is a name of 1 to {MAX_POINT_NAME} printable ASCII bytes"),
+        )),
+    }
 }
 
 fn title(value: &Value) -> mlua::Result<String> {
