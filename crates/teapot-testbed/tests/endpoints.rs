@@ -854,6 +854,8 @@ fn shutdown_leaves_no_listener_and_no_thread() {
     let testbed = Testbed::start().expect("start");
     let prefix = testbed.thread_prefix().to_owned();
     let addrs: Vec<SocketAddr> = testbed.listeners().iter().map(|l| l.addr).collect();
+    let held = inodes_listening_on(&addrs);
+    assert_eq!(held.len(), addrs.len(), "the testbed's sockets are open");
     assert!(
         !threads_named(&prefix).is_empty(),
         "the testbed's threads exist while it runs"
@@ -885,15 +887,9 @@ fn shutdown_leaves_no_listener_and_no_thread() {
         Vec::<String>::new(),
         "threads left behind"
     );
-    let listening = own_listeners();
-    for addr in &addrs {
-        assert!(!listening.contains(addr), "{addr} still listening");
-        assert_eq!(
-            TcpStream::connect(addr).map_err(|e| e.kind()).err(),
-            Some(ErrorKind::ConnectionRefused),
-            "{addr} still accepts"
-        );
-    }
+    // The testbed's own sockets are gone. A connect to the old address is no
+    // proof: another test may have been handed the freed port by the kernel.
+    assert!(!any_still_open(&held), "{addrs:?} still listening");
     assert!(
         rec.connections().iter().all(|r| r.ended),
         "a connection task outlived shutdown"
@@ -917,10 +913,72 @@ fn shutdown_leaves_no_listener_and_no_thread() {
 fn dropping_the_testbed_shuts_it_down() {
     let testbed = Testbed::start().expect("start");
     let prefix = testbed.thread_prefix().to_owned();
-    let addr = testbed.http_addr();
+    let addrs: Vec<SocketAddr> = testbed.listeners().iter().map(|l| l.addr).collect();
+    let held = inodes_listening_on(&addrs);
+    assert_eq!(held.len(), addrs.len(), "the testbed's sockets are open");
     drop(testbed);
     assert_eq!(threads_named_gone(&prefix), Vec::<String>::new());
-    assert!(TcpStream::connect(addr).is_err());
+    // What shutting down means is that the testbed's own sockets are closed.
+    // A connect to the old address proves nothing: the kernel may already have
+    // handed the freed port to another listener, which then accepts.
+    assert!(!any_still_open(&held), "{addrs:?} still listening");
+}
+
+/// The freed port of a dropped testbed is bound by someone else on purpose:
+/// a connect to the old address now succeeds, and the check must still say
+/// the testbed is gone, because it follows the testbed's own sockets.
+#[test]
+fn a_new_listener_on_the_freed_port_does_not_fool_the_shutdown_check() {
+    let testbed = Testbed::start().expect("start");
+    let prefix = testbed.thread_prefix().to_owned();
+    let addr = testbed.http_addr();
+    let held = inodes_listening_on(&[addr]);
+    assert_eq!(held.len(), 1, "the testbed's socket is open");
+    drop(testbed);
+    assert_eq!(threads_named_gone(&prefix), Vec::<String>::new());
+    // Another listener takes the very port. The port was only just freed, so
+    // a bind can meet a short delay in the kernel; retry on a condition.
+    let deadline = Instant::now() + TIMEOUT;
+    let squatter = loop {
+        match std::net::TcpListener::bind(addr) {
+            Ok(l) => break l,
+            Err(e) if Instant::now() < deadline && e.kind() == ErrorKind::AddrInUse => {
+                std::thread::yield_now();
+            }
+            Err(e) => panic!("bind {addr}: {e}"),
+        }
+    };
+    assert!(
+        TcpStream::connect(addr).is_ok(),
+        "the squatter accepts a connect at the old address"
+    );
+    assert!(
+        inodes_listening_on(&[addr]).len() == 1,
+        "the squatter listens"
+    );
+    assert!(
+        !any_still_open(&held),
+        "the squatter was taken for the testbed"
+    );
+    drop(squatter);
+}
+
+/// Inodes of this process's listening sockets on exactly these addresses.
+fn inodes_listening_on(addrs: &[SocketAddr]) -> BTreeSet<String> {
+    own_listener_inodes()
+        .into_iter()
+        .filter(|(addr, _)| addrs.contains(addr))
+        .map(|(_, inode)| inode)
+        .collect()
+}
+
+/// Whether any of these socket inodes is still a listening socket of this
+/// process. An inode names one socket for its whole life, so another
+/// listener on the same port has a different one.
+fn any_still_open(held: &BTreeSet<String>) -> bool {
+    own_listener_inodes()
+        .iter()
+        .any(|(_, inode)| held.contains(inode))
 }
 
 /// Names of this process's threads that start with `prefix`, after giving
@@ -955,6 +1013,11 @@ fn threads_named(prefix: &str) -> Vec<String> {
 /// Local addresses of this process's listening TCP sockets, read from
 /// `/proc/self/fd` and `/proc/net/tcp{,6}` (what `ss -ltnp` shows for our pid).
 fn own_listeners() -> Vec<SocketAddr> {
+    own_listener_inodes().into_iter().map(|(a, _)| a).collect()
+}
+
+/// Like [`own_listeners`], with each socket's inode.
+fn own_listener_inodes() -> Vec<(SocketAddr, String)> {
     let mut inodes = BTreeSet::new();
     for fd in std::fs::read_dir("/proc/self/fd")
         .expect("/proc/self/fd")
@@ -979,7 +1042,7 @@ fn own_listeners() -> Vec<SocketAddr> {
             if cols.len() < 10 || cols[3] != "0A" || !inodes.contains(cols[9]) {
                 continue;
             }
-            out.push(parse_proc_addr(cols[1], v6));
+            out.push((parse_proc_addr(cols[1], v6), cols[9].to_owned()));
         }
     }
     out

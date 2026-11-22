@@ -71,7 +71,7 @@ use serde_json::{Value, json};
 use teapot_testbed::server::{Options, Testbed};
 
 use crate::exit_codes::{code, stderr, stdout};
-use crate::interop::{World, json_lines, processes_mentioning, wait_for};
+use crate::interop::{World, json_lines, pid_listens_on, processes_mentioning, wait_for};
 
 /// Set to `interop-lab` in the role process.
 const ROLE_ENV: &str = "TEAPOT_INTEROP_ROLE";
@@ -547,9 +547,27 @@ fn lab_body(dir: &Path) -> Value {
         .into_iter()
         .map(|(pid, line)| format!("{pid}: {}", tail(&line, 160)))
         .collect();
-    let proxy_after = match TcpStream::connect_timeout(&listener, Duration::from_secs(5)) {
-        Ok(_) => "connected".to_owned(),
-        Err(e) => format!("{:?}", e.kind()),
+    // Whether the killed engine still holds its proxy listener, by socket
+    // identity and with no connect: the freed port may already belong to
+    // another test's engine, which would answer. Wait until every thread of
+    // the engine is gone or a zombie first (a zombie leader alone can still
+    // have threads holding the listener).
+    let engine_exited = || {
+        fs::read_dir(format!("/proc/{engine_pid}/task")).map_or(true, |tasks| {
+            tasks.flatten().all(|task| {
+                fs::read_to_string(task.path().join("stat")).map_or(true, |stat| {
+                    stat.rsplit(") ")
+                        .next()
+                        .is_some_and(|r| r.starts_with('Z') || r.starts_with('X'))
+                })
+            })
+        })
+    };
+    wait_for("the killed engine to exit", engine_exited);
+    let proxy_after = if pid_listens_on(engine_pid, listener.port()) {
+        "connected"
+    } else {
+        "closed"
     };
     let profile_left = profile.exists();
     let swept_run = browse(&world, &format!("https://{https}/interop/page"));
