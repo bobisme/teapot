@@ -63,21 +63,19 @@ mod real {
     use std::collections::BTreeSet;
     use std::io::{Read as _, Write as _};
     use std::net::{SocketAddr, TcpListener, TcpStream};
-    use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use teapot_core::discover::Url;
-    use teapot_engine::browser::{cdp, sandbox};
     use teapot_engine::clock::SystemClock;
     use teapot_engine::crawl::browser::explore::{
         AvoidList, Budget, ExploreConfig, Explorer, Forms, PageReport, StateStatus,
     };
 
-    use crate::crawl_driver::real::{Started, launch};
+    use crate::crawl_driver::real::{disk_tempdir, driver_for, end, launch};
     use teapot_engine::crawl::browser::driver::{
-        CookieParam, Driver, DriverConfig, ElementKind, Pace, PageDriver as _,
+        CookieParam, Driver, ElementKind, PageDriver as _,
     };
     use teapot_testbed::endpoints::app::spa;
     use teapot_testbed::endpoints::app::state;
@@ -287,30 +285,10 @@ mod real {
         spa::set_offscope(Some(OFF)).expect("off-scope");
         let sid = login(addr);
         let proxy = Forwarder::start(addr);
-        let cache = tempfile::tempdir().expect("cache");
-        let (child, mut cdp, profile) = launch(cache.path(), proxy.addr);
-        let started = Started(child, profile);
-        let timeout = Duration::from_secs(30);
+        let cache = disk_tempdir();
+        let mut browser = launch(cache.path(), proxy.addr);
         {
-            let session = cdp::open_page(&mut cdp, timeout).expect("open the blank tab");
-            let clock = SystemClock::new();
-            let settled = sandbox::settle(
-                Path::new("/proc"),
-                started.0.id(),
-                true,
-                sandbox::SETTLE,
-                &clock,
-                &mut std::thread::sleep,
-            );
-            assert!(settled.passed, "{settled:?}");
-            let mut driver = Driver::new(
-                cdp,
-                session,
-                SystemClock::shared(),
-                Pace::real(),
-                DriverConfig::default(),
-            );
-            driver.attach().expect("attach");
+            let mut driver = driver_for(&mut browser);
             driver
                 .set_cookies(&[CookieParam {
                     name: "sid".to_owned(),
@@ -414,11 +392,8 @@ mod real {
             // Nothing clicked the destructive button.
             assert_eq!(count("spa_delete_account"), 0);
             assert_eq!(count("account_delete"), 0);
-            driver.end();
+            end(driver, browser);
         }
-        let root = started.1.root().to_owned();
-        drop(started);
-        assert!(std::fs::symlink_metadata(&root).is_err(), "profile left");
         spa::set_offscope(None).expect("clear");
         drop(proxy);
         drop(testbed);
@@ -464,30 +439,11 @@ mod real {
         spa::set_offscope(Some(OFF)).expect("off-scope");
         let sid = login(addr);
         let proxy = Forwarder::start(addr);
-        let cache = tempfile::tempdir().expect("cache");
-        let (child, mut cdp, profile) = launch(cache.path(), proxy.addr);
-        let started = Started(child, profile);
+        let cache = disk_tempdir();
+        let mut browser = launch(cache.path(), proxy.addr);
         let mut reports = Vec::new();
         {
-            let session = cdp::open_page(&mut cdp, Duration::from_secs(30)).expect("blank tab");
-            let clock = SystemClock::new();
-            let settled = sandbox::settle(
-                Path::new("/proc"),
-                started.0.id(),
-                true,
-                sandbox::SETTLE,
-                &clock,
-                &mut std::thread::sleep,
-            );
-            assert!(settled.passed, "{settled:?}");
-            let mut driver = Driver::new(
-                cdp,
-                session,
-                SystemClock::shared(),
-                Pace::real(),
-                DriverConfig::default(),
-            );
-            driver.attach().expect("attach");
+            let mut driver = driver_for(&mut browser);
             driver
                 .set_cookies(&[CookieParam {
                     name: "sid".to_owned(),
@@ -530,11 +486,8 @@ mod real {
                 }
                 reports.push(report);
             }
-            driver.end();
+            end(driver, browser);
         }
-        let root = started.1.root().to_owned();
-        drop(started);
-        assert!(std::fs::symlink_metadata(&root).is_err(), "profile left");
         let counters = spa::counter_names()
             .into_iter()
             .chain(["account_delete", "logout"])

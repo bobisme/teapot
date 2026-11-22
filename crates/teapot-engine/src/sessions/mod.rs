@@ -197,7 +197,8 @@ use teapot_core::session::{ANON, ORIGIN_REFUSAL, SessionName, SessionRef};
 
 pub use csrf::{CsrfEdit, CsrfReport};
 pub use registry::{
-    JarChange, ListenerUse, Persist, Sessions, SessionsStatus, WriterPersist, merge_jar,
+    JarChange, ListenerLoggedOut, ListenerUse, Persist, Sessions, SessionsStatus, WriterPersist,
+    merge_jar,
 };
 
 use crate::replay::{

@@ -737,7 +737,14 @@ pub const TOPICS: &[Topic] = &[
             step("Stop it", "teapot crawl stop"),
             step("What it found", "teapot sitemap show app.example.test"),
             // bn-11yf: crawl start --mode browser.
-
+            step(
+                "A single-page app: crawl it in a headless browser (its sandbox always on; slow by design, about 25 loads a page; logout and delete buttons are never clicked)",
+                "teapot crawl start https://app.example.test/ --mode browser --session alice --max-actions 200 --wait",
+            ),
+            step(
+                "The browser's flags, without launching it",
+                "teapot crawl start https://app.example.test/ --mode browser --dry-run --json",
+            ),
             // bn-3572: the mode guess.
 
             // bn-19mi: jobs list|stop.

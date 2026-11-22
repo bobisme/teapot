@@ -56,9 +56,14 @@
 //! check uses when none is given.
 //!
 //! Job-listener traffic (the stage in `stage.rs`, the crawl browser's
-//! learn-only listener) is not judged here: it is no send of `SessionSend`
-//! and has no result to carry the verdict. bn-11yf decides whether the
-//! browser crawl needs it (the seam is `SessionStage::response_headers`).
+//! learn-only listener) is no send of `SessionSend` and has no result to
+//! carry the verdict. bn-11yf: the session stage judges the document
+//! answers on a listener bound to a named session with [`judge_document`]
+//! (an event of the session, as here) and keeps the first one's evidence
+//! per listener (`Sessions::listener_logged_out`), which the browser crawl
+//! reads to end with `session-logged-out`. Only the status line and
+//! headers are judged there unless another stage had a body prefix held:
+//! a rule with only `res.body:` terms may not match on that path.
 //!
 //! # The check
 //!
@@ -349,6 +354,31 @@ pub(crate) fn judge(
     let event = matched.as_ref().map(|_| (sessions.now(), answer.flow));
     sessions.logged_out().record(name, event, good);
     matched
+}
+
+/// Judges a document answer on a job listener bound to `name` (module
+/// docs): the rule text that matched, recorded as [`judge`] records it.
+pub(crate) fn judge_document(
+    sessions: &Sessions,
+    name: &SessionName,
+    request: &teapot_core::flow::Request,
+    response: &Response,
+    prefix: Option<&[u8]>,
+    destination: &Destination,
+) -> Option<String> {
+    judge(
+        sessions,
+        name,
+        &HopAnswer {
+            request,
+            response,
+            body: prefix.unwrap_or_default(),
+            has_body: prefix.is_some(),
+            destination,
+            flow: None,
+            blocked: false,
+        },
+    )
 }
 
 /// The logged-out events of `name` seen by this engine.

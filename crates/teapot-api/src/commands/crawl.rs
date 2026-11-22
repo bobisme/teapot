@@ -20,13 +20,26 @@
 //! | Reason | Exit | When |
 //! |---|---|---|
 //! | `no-seed`, `seed-and-from`, `bad-seed`, `bad-option`, `headed-without-browser` | 1 | the command line names no crawl that can run |
-//! | `mode-unavailable` | 1 | `--mode browser` in a build without browser crawling |
+//! | `browser-not-found` | 2 | `--mode browser` and no Chromium, Chrome, Brave or Edge (HTTP mode works) |
+//! | `browser-not-approved`, `browser-args-refused`, `no-display` | 1 | `--mode browser`: `browser.path`/`browser.args` not approved, a refused switch, `--headed` with no display |
 //! | `out-of-scope` | 4 | no seed is in scope; nothing was sent |
 //! | the job's own (`window-closed`, `pass-stopped`, ...) | 4 | the job could not start |
 //!
 //! With `--wait`, a crawl that ends because its session logged out
 //! (`session-logged-out`) answers exit 2 with the evidence; a crawl that
-//! ends on a budget or a stop answers 0 with the state in the result.
+//! ends on a budget or a stop answers 0 with the state in the result. A
+//! browser crawl whose browser runs without its sandbox ends `failed` with
+//! `browser-sandbox-off` (or `browser-sandbox-unavailable`) and the sandbox
+//! report; it is never run another way.
+//!
+//! # Browser mode (bn-11yf)
+//!
+//! The result's [`CrawlReport::browser`] holds what only a browser crawl
+//! has: the browser and its flags, states and actions, actions avoided with
+//! the word that matched, the refusals listed, the browser's own traffic
+//! refused, never-quiet pages, caps hit, dialogs dismissed, windows closed,
+//! relaunches and the sandbox report. `--max-actions` bounds the actions
+//! across all pages.
 //!
 //! # Confirmation
 //!
@@ -52,6 +65,12 @@ pub const JOB_KIND: &str = "crawl";
 /// exact.
 pub const LISTED: usize = 50;
 
+/// Browser mode: the actions across all pages without `--max-actions`.
+pub const DEFAULT_MAX_ACTIONS: u64 = 1_000;
+
+/// Browser mode: the most `--max-actions` takes.
+pub const MAX_MAX_ACTIONS: u64 = 100_000;
+
 /// How a crawl fetches pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
@@ -59,7 +78,8 @@ pub enum CrawlMode {
     /// Plain HTTP requests through the session sender; pages, scripts, JSON,
     /// source maps, `robots.txt` and `sitemap.xml` are read as text.
     Http,
-    /// A headless browser on a job listener (not available in every build).
+    /// A headless browser on a job listener: pages are loaded and explored
+    /// (clicks, fills, GET forms) and every request goes through the job.
     Browser,
 }
 
@@ -143,6 +163,10 @@ pub struct CrawlStartArgs {
     /// Most seconds the crawl runs (default `[jobs] max-time-secs`).
     #[serde(default)]
     pub max_time: Option<u64>,
+    /// Browser mode: most actions (clicks, fills, submits) across all pages
+    /// (default [`DEFAULT_MAX_ACTIONS`]).
+    #[serde(default)]
+    pub max_actions: Option<u64>,
     /// Links followed from a seed (default `[crawl] max-depth`).
     #[serde(default)]
     pub depth: Option<u64>,
@@ -355,6 +379,91 @@ pub struct CrawlReport {
     /// was retried and no login ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retries: Option<CrawlRetries>,
+    /// Browser mode only (module docs, "Browser mode"); null for an HTTP
+    /// crawl.
+    #[serde(default)]
+    pub browser: Option<BrowserCrawl>,
+}
+
+/// An action the explorer did not try because the avoid rule matched it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AvoidedAction {
+    /// The page (target text: escaped at a terminal).
+    pub page: String,
+    /// The element's selector (target text).
+    pub selector: String,
+    /// Its label (target text).
+    pub label: String,
+    /// The avoid word that matched.
+    pub rule: String,
+}
+
+/// A request the job refused, as listed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RefusedSeen {
+    /// The refusal's code (`out-of-scope`, `job-budget`, ...).
+    pub reason: String,
+    /// What was refused (a URL or `host:port`; target text).
+    pub what: String,
+}
+
+/// What only a browser crawl has (module docs, "Browser mode").
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BrowserCrawl {
+    /// The browser executable.
+    pub executable: String,
+    /// How it was found: `config`, `path` or `playwright`.
+    pub found_by: String,
+    /// Headless (false only with `--headed`).
+    pub headless: bool,
+    /// The flags it is started with (profile and listener as with the last
+    /// launch; with `--dry-run`, placeholders). Never a credential.
+    pub args: Vec<String>,
+    /// The running browser's process id; null when none runs.
+    pub pid: Option<u32>,
+    /// `--max-actions`.
+    pub max_actions: u64,
+    /// Pages (URLs) explored.
+    pub pages_explored: u64,
+    /// States (routes and DOM states) recorded.
+    pub states: u64,
+    /// Actions taken (clicks, fills, submits).
+    pub actions: u64,
+    /// Actions not tried because the avoid rule matched (the first
+    /// [`LISTED`]).
+    pub avoided_actions: Vec<AvoidedAction>,
+    /// Actions avoided in all.
+    pub avoided_actions_count: u64,
+    /// Actions not tried for another reason, by reason (`hidden`,
+    /// `off-scope-link`, ...).
+    pub skipped_actions: Vec<ReasonCount>,
+    /// Requests the browser made that the job sent (each spent a unit).
+    pub requests: u64,
+    /// Requests the job refused (the first [`LISTED`]); counts by reason are
+    /// the report's `refused_by_reason`.
+    pub refused: Vec<RefusedSeen>,
+    /// Chromium's own background requests refused (never a unit).
+    pub own_traffic: u64,
+    /// Pages that never went quiet within `[crawl] quiet-max` (the first
+    /// [`LISTED`]).
+    pub never_quiet: Vec<String>,
+    /// Never-quiet pages in all.
+    pub never_quiet_count: u64,
+    /// Explorer caps hit, by cap (`states`, `actions`, `time`,
+    /// `crawl-actions`, ...), counted in pages.
+    pub caps: Vec<ReasonCount>,
+    /// Routes found past what one page keeps.
+    pub routes_dropped: u64,
+    /// JavaScript dialogs dismissed.
+    pub dialogs: u64,
+    /// New windows the pages opened, closed at once.
+    pub windows_closed: u64,
+    /// Times the browser was started again after it was lost (at most 3).
+    pub relaunches: u64,
+    /// The last sandbox reading (renderers and their seccomp modes).
+    pub sandbox: Option<crate::commands::browser::SandboxReport>,
+    /// Every browser process group was ended and every profile removed.
+    pub cleaned_up: Option<bool>,
 }
 
 /// bn-1lsm: what the retry rules (bn-k64x) did for a crawl. Every request
@@ -398,7 +507,17 @@ impl Command for CrawlStart {
          --wait follows it to the end and prints its result; Ctrl-C stops the waiting, not \
          the crawl (`teapot crawl stop` stops it). --mode http (the default in this build) \
          sends plain requests and reads pages, scripts, JSON, source maps, robots.txt and \
-         sitemap.xml as text; --mode browser is not available in this build. Every request \
+         sitemap.xml as text. --mode browser drives a headless Chromium (its sandbox always \
+         on: a browser whose renderers lack it is ended and the crawl fails with the sandbox \
+         report) through a proxy listener of the job, so every request the page makes is \
+         judged, spent and refused like the crawl's own; Chromium's background traffic is \
+         refused and counted, never spent. Each page is loaded and explored: at most 16 \
+         states, 100 actions and 120 s a page, --max-actions across all pages; dialogs are \
+         dismissed, downloads and permission prompts denied, new windows closed, service \
+         workers bypassed, and a page that never goes quiet is left at [crawl] quiet-max. \
+         Browser mode is slow by design: one page costs about 25 loads. It has no re-login: \
+         the first logged-out page ends it. The session's cookies for the seeds' origins go \
+         into the browser, never its headers. --headed shows the window. Every request \
          goes through the session sender: --session NAME crawls as that session, `--session \
          anon` with no credentials, `--session none` with no session; without it the project \
          default (`teapot sessions use`) applies. Each request is judged by the scope and the \
@@ -416,10 +535,10 @@ impl Command for CrawlStart {
          stops (session-logged-out, with the flows as evidence) only when the login fails or \
          is stopped or the session ends up paused. The retries and the login's steps spend \
          units of the crawl's budget, and the result counts them (retries). Budgets: --max-requests, --max-time (seconds), --depth, \
-         --max-pages, --rate (requests a second per host). Bodies, links per page, the \
-         frontier and nested sitemaps are bounded, and the result says what was cut. \
-         --dry-run shows the seeds, the settings and the units, and sends nothing. Needs a \
-         running engine.",
+         --max-pages, --rate (requests a second per host), --max-actions (browser). Bodies, \
+         links per page, the frontier and nested sitemaps are bounded, and the result says \
+         what was cut. --dry-run shows the seeds, the settings and the units (and the \
+         browser's flags), and sends and launches nothing. Needs a running engine.",
     )
     .mutating()
     .sends()
@@ -448,6 +567,7 @@ impl Command for CrawlStart {
         "retries",
         "started",
         "ended",
+        "browser",
         "sitemap",
     ])
     .ascii_text()
@@ -458,6 +578,7 @@ impl Command for CrawlStart {
         ArgHint::flag("session").value_name("NAME|anon|none"),
         ArgHint::flag("max_requests").value_name("N"),
         ArgHint::flag("max_time").value_name("SECS"),
+        ArgHint::flag("max_actions").value_name("N"),
         ArgHint::flag("depth").value_name("N"),
         ArgHint::flag("max_pages").value_name("N"),
         ArgHint::flag("rate").value_name("PER_SEC"),
@@ -476,6 +597,10 @@ impl Command for CrawlStart {
         Example::new(
             "Start from the captured pages of a host",
             "teapot crawl start --from 'host:app.example.test' --mode http",
+        ),
+        Example::new(
+            "Crawl a single-page app in a headless browser as alice",
+            "teapot crawl start https://app.example.test/ --mode browser --session alice --max-actions 200 --wait",
         ),
     ])
     .workflow(&[
@@ -517,7 +642,9 @@ impl Command for CrawlStatus {
                  refused requests by reason, avoided links, blocked hosts, units, the GETs \
                  sent again and the logins run (retries, shown when there were any), start \
                  and end, and the `sitemap show` command for what it found. With no job id, the \
-                 latest crawl. While the crawl runs the numbers are live; after, they are the \
+                 latest crawl. A browser crawl also shows its browser (process id, states, actions, \
+                 refusals, own traffic, never-quiet pages, caps, sandbox). While the crawl \
+                 runs the numbers are live; after, they are the \
                  job's stored result. It reads the job's row and the crawl's counters only, \
                  never the flows, so it is cheap to call often. Works with or without a \
                  running engine (without one, a crawl left running is shown as \
@@ -542,6 +669,7 @@ impl Command for CrawlStatus {
         "retries",
         "started",
         "ended",
+        "browser",
         "sitemap",
     ])
     .ascii_text()
@@ -576,7 +704,8 @@ impl Command for CrawlStop {
     )
     .about(
         "Stops a running crawl (the latest one when no job id is given): its request in \
-         flight is cut, nothing more is sent, and the job ends `stopped`. Waits up to 10 \
+         flight is cut, nothing more is sent, a browser crawl's browser is ended and its \
+         profile removed, and the job ends `stopped`. Waits up to 10 \
          seconds for the end, then prints the crawl as `crawl status` does. Only that \
          crawl stops; `teapot stop` stops everything. It only narrows, so it asks for no \
          confirmation. A crawl that already ended is a no-op that says how it ended. Needs \

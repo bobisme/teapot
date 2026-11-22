@@ -14,6 +14,7 @@
 //!
 //! Owner: bn-1woy (M4, notes/m4-layout.md).
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -138,7 +139,14 @@ pub struct Account {
     counters: JobCounters,
     in_flight: u64,
     refused_listed: Vec<RefusedRequest>,
+    /// Refusals by reason (bn-11yf), at most [`REFUSED_REASONS`] reasons.
+    refused_by_reason: BTreeMap<String, u64>,
 }
+
+/// Most distinct refusal reasons an account counts by name; later ones
+/// count under `other`. Reasons are fixed codes, so this is never reached
+/// in practice.
+pub const REFUSED_REASONS: usize = 64;
 
 impl Account {
     /// A fresh account, started at `started` (`Clock::monotonic`).
@@ -157,7 +165,14 @@ impl Account {
             },
             in_flight: 0,
             refused_listed: Vec::new(),
+            refused_by_reason: BTreeMap::new(),
         }
+    }
+
+    /// Every refusal so far, counted by reason (bn-11yf).
+    #[must_use]
+    pub const fn refused_by_reason(&self) -> &BTreeMap<String, u64> {
+        &self.refused_by_reason
     }
 
     /// The budget.
@@ -236,6 +251,15 @@ impl Account {
     /// reaches `max_refused`.
     pub fn refused_unadmitted(&mut self, reason: &str, what: &str) -> bool {
         self.counters.refused = self.counters.refused.saturating_add(1);
+        let key = if self.refused_by_reason.len() < REFUSED_REASONS
+            || self.refused_by_reason.contains_key(reason)
+        {
+            reason
+        } else {
+            "other"
+        };
+        let count = self.refused_by_reason.entry(key.to_owned()).or_insert(0);
+        *count = count.saturating_add(1);
         if self.refused_listed.len() < REFUSED_LISTED {
             self.refused_listed.push(RefusedRequest {
                 reason: reason.to_owned(),

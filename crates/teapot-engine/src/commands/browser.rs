@@ -39,8 +39,9 @@ use teapot_store::config::browser::Browser as BrowserConfig;
 use super::doctor::{Check, DoctorCx, Outcome};
 use crate::browser::approval;
 use crate::browser::discover::{self, Found, NOT_FOUND_FIX};
-use crate::browser::flags::{self, FlagInput};
-use crate::browser::launch::{LaunchError, Session, SessionEvent, SessionSpec};
+use crate::browser::launch::{
+    self, LaunchError, LaunchSpec, Purpose, Session, SessionEvent, SessionSpec,
+};
 use crate::browser::listener::SessionListener;
 use crate::browser::profile::{self, Profile};
 use crate::browser::sandbox::{SANDBOX_FIX, sandbox_off_fix};
@@ -56,6 +57,84 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The fix for a refused `browser.path`/`browser.args`.
 pub const APPROVE_FIX: &str =
     "teapot browser --approve-config (at a terminal: it asks you to type 'browser')";
+
+/// No browser was found: doctor's warning and the browser crawl's
+/// `browser-not-found` (exit 2) say this.
+pub const NO_BROWSER: &str = "no Chromium, Chrome, Brave or Edge found; teapot browser and the browser crawl cannot run (HTTP mode works)";
+
+/// What the browser crawl (bn-11yf) launches with: the same choice of
+/// executable, approval, CA pin and profile directory as `teapot browser`.
+#[derive(Debug)]
+pub struct CrawlBrowser {
+    /// The browser.
+    pub found: Found,
+    /// The approved `browser.args`.
+    pub config_args: Vec<String>,
+    /// The CA pin.
+    pub spki_pin: String,
+    /// Where throwaway profiles go (stale ones were swept).
+    pub cache: PathBuf,
+    /// `XAUTHORITY` for a headed browser.
+    pub extra_env: Vec<(String, PathBuf)>,
+}
+
+/// The browser for a crawl (module docs of `crate::crawl::browser`):
+/// `browser-not-found` (exit 2, [`NO_BROWSER`]) when there is none.
+///
+/// # Errors
+///
+/// The [`CommandError`] the crawl refuses with; nothing was launched.
+pub fn crawl_browser(ctx: &EngineCtx, headless: bool) -> Result<CrawlBrowser, CommandError> {
+    let env = process_env();
+    let config = Config::load(&ctx.project.config_path())
+        .and_then(|c| c.section::<BrowserConfig>())
+        .map_err(|e| {
+            CommandError::usage("config-invalid", e.to_string()).with_fix("teapot config list")
+        })?;
+    let found = match executable(&env, &config) {
+        Ok(found) => found,
+        Err(e) if e.reason() == "browser-not-found" => {
+            return Err(system("browser-not-found", NO_BROWSER, NOT_FOUND_FIX));
+        }
+        Err(e) => return Err(e),
+    };
+    approved(ctx, &env, &config, &BrowserArgs::default())?;
+    check_display(&env, headless, ctx.enforced)?;
+    let minter = ctx.minter.get().ok_or_else(|| {
+        system(
+            "ca-unavailable",
+            "the engine runs without a CA, so the browser could not trust it",
+            "teapot ca show",
+        )
+    })?;
+    let spki_pin = spki_pin(&minter.authority().spki_der());
+    let cache = dirs::cache_dir(&env).map_err(|e| {
+        system(
+            "cache-dir-unknown",
+            e.to_string(),
+            "set HOME or XDG_CACHE_HOME",
+        )
+    })?;
+    let swept = profile::sweep(&cache);
+    if !swept.is_empty() {
+        tracing::info!(count = swept.len(), "removed stale browser profiles");
+    }
+    let mut extra_env = Vec::new();
+    if !headless
+        && env.get("XAUTHORITY").is_none()
+        && let Some(home) = env.get("HOME").map(PathBuf::from)
+        && home.join(".Xauthority").is_file()
+    {
+        extra_env.push(("XAUTHORITY".to_owned(), home.join(".Xauthority")));
+    }
+    Ok(CrawlBrowser {
+        found,
+        config_args: config.args,
+        spki_pin,
+        cache,
+        extra_env,
+    })
+}
 
 /// The base64 SHA-256 of a DER `SubjectPublicKeyInfo`: what
 /// `--ignore-certificate-errors-spki-list` takes.
@@ -250,21 +329,24 @@ fn prepare(
             "teapot doctor",
         )
     })?;
-    let browser_args = flags::chromium_args(&FlagInput {
-        profile: &profile.user_data_dir(),
-        proxy: listener.addr(),
-        spki_pin: &pin,
-        headless: args.headless,
-        extra: &config.args,
-        // Headless, the session loads the page itself over CDP in a tab of
-        // its own; the page on the command line as well would open a second
-        // tab and fetch everything twice (bn-3mn, seen with Chromium 147).
-        url: if args.headless {
-            None
-        } else {
-            args.url.as_deref()
-        },
-    })
+    // Headless, the session loads the page itself over CDP in a tab of its
+    // own; the page on the command line as well would open a second tab and
+    // fetch everything twice (bn-3mn, seen with Chromium 147).
+    let start_url = if args.headless {
+        None
+    } else {
+        args.url.clone()
+    };
+    // Checked here for the usage error; the launch builds the same list.
+    launch::launch_args(
+        &profile.user_data_dir(),
+        listener.addr(),
+        &pin,
+        args.headless,
+        &config.args,
+        start_url.as_deref(),
+        Purpose::Browse,
+    )
     .map_err(|e| {
         CommandError::usage("browser-args-refused", e.to_string())
             .with_fix("teapot config get browser.args")
@@ -289,17 +371,21 @@ fn prepare(
         ));
     }
     let session = Session::start(SessionSpec {
-        executable: found.executable,
-        found_by: found.found_by,
-        args: browser_args,
-        profile,
-        headless: args.headless,
+        launch: LaunchSpec {
+            executable: found.executable,
+            found_by: found.found_by,
+            profile,
+            proxy: listener.addr(),
+            spki_pin: pin,
+            headless: args.headless,
+            config_args: config.args,
+            start_url,
+            purpose: Purpose::Browse,
+            extra_env,
+            clock: ctx.clock.clone(),
+        },
         url: args.url.clone(),
         timeout: Duration::from_secs(args.timeout),
-        proxy: flags::proxy_url(listener.addr()),
-        spki_pin: pin,
-        extra_env,
-        clock: ctx.clock.clone(),
     });
     Ok((session, listener, advice))
 }
@@ -441,11 +527,7 @@ impl Check for BrowserCheck {
 
     fn run(&self, cx: &DoctorCx) -> Outcome {
         let Some(found) = discover::discover(&cx.env) else {
-            return outcome(
-                CheckStatus::Warn,
-                "no Chromium, Chrome, Brave or Edge found; teapot browser and the browser crawl cannot run (HTTP mode works)",
-                Some(NOT_FOUND_FIX),
-            );
+            return outcome(CheckStatus::Warn, NO_BROWSER, Some(NOT_FOUND_FIX));
         };
         let exe = found.executable.display();
         match cx.system.version_of(&found.executable) {
@@ -540,27 +622,22 @@ fn probe_in(executable: &Path, cache: &Path, clock: SharedClock) -> Result<Sandb
     // (9, discard), so a background request goes nowhere.
     let proxy = std::net::SocketAddr::from(([127, 0, 0, 1], 9));
     let pin = spki_pin(b"teapot doctor");
-    let args = flags::chromium_args(&FlagInput {
-        profile: &profile.user_data_dir(),
-        proxy,
-        spki_pin: &pin,
-        headless: true,
-        extra: &[],
-        url: None,
-    })
-    .map_err(|e| e.to_string())?;
     let session = Session::start(SessionSpec {
-        executable: executable.to_owned(),
-        found_by: discover::FoundBy::Path,
-        args,
-        profile,
-        headless: true,
+        launch: LaunchSpec {
+            executable: executable.to_owned(),
+            found_by: discover::FoundBy::Path,
+            profile,
+            proxy,
+            spki_pin: pin,
+            headless: true,
+            config_args: Vec::new(),
+            start_url: None,
+            purpose: Purpose::Browse,
+            extra_env: Vec::new(),
+            clock,
+        },
         url: Some("data:text/html,<title>teapot</title>".to_owned()),
         timeout: PROBE_TIMEOUT,
-        proxy: flags::proxy_url(proxy),
-        spki_pin: pin,
-        extra_env: Vec::new(),
-        clock,
     });
     for event in session.wait() {
         if let SessionEvent::Done(result) = event {

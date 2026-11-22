@@ -2,5 +2,5 @@
 source: crates/teapot/tests/cli/crawl.rs
 expression: w.steady(&browser)
 ---
-Error: --mode browser is not available in this build; --mode http crawls with plain requests (mode-unavailable)
-Fix: teapot crawl start URL --mode http --project <root>/p
+Error: no Chromium, Chrome, Brave or Edge found; teapot browser and the browser crawl cannot run (HTTP mode works) (browser-not-found)
+Fix: install Chromium or Chrome (any of chromium, google-chrome, brave-browser, microsoft-edge on PATH), or set browser.path: teapot config set browser.path /path/to/chrome

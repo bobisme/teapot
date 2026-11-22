@@ -28,6 +28,9 @@
 //! so a finished crawl reads the same way with or without an engine.
 
 use std::future::Future;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use asupersync::Cx;
@@ -37,8 +40,9 @@ use hallpass::stamp;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use teapot_api::commands::crawl::{
-    CrawlMode, CrawlReport, CrawlSettings, CrawlStart, CrawlStartArgs, CrawlStatus,
-    CrawlStatusArgs, CrawlStop, CrawlStopArgs, FormsChoice, JOB_KIND, RobotsChoice,
+    BrowserCrawl, CrawlMode, CrawlReport, CrawlSettings, CrawlStart, CrawlStartArgs, CrawlStatus,
+    CrawlStatusArgs, CrawlStop, CrawlStopArgs, DEFAULT_MAX_ACTIONS, FormsChoice, JOB_KIND,
+    MAX_MAX_ACTIONS, RobotsChoice,
 };
 use teapot_api::commands::sessions::SessionUsed;
 use teapot_api::registry::{
@@ -56,13 +60,26 @@ use teapot_store::query::ListOptions;
 use time::OffsetDateTime;
 
 use super::Offline;
+use super::browser::{CrawlBrowser, crawl_browser};
 use super::flows::{filter_error, open_reader, query_error, shell_word};
 use super::jobs::JobsCtx;
 use super::projects::existing;
-use crate::clock::Clock as _;
-use crate::crawl::http::{CrawlEnv, CrawlPlan, Live, blank, host_in_scope, run_in_job};
+use crate::browser::launch::{self, Purpose};
+use crate::browser::listener::BrowserListeners;
+use crate::clock::{Clock as _, SharedClock};
+use crate::crawl::browser::driver::DriverConfig;
+use crate::crawl::browser::explore::{ExploreConfig, Forms};
+use crate::crawl::browser::{
+    self, BrowserEnv, BrowserPlan, Chromium, OPEN_TIMEOUT, WATCHDOG, cookies_for,
+};
+use crate::crawl::http::{
+    CrawlEnv, CrawlFailure, CrawlPlan, Live, blank, host_in_scope, run_in_job,
+};
 use crate::engine::EngineCtx;
-use crate::jobs::JobSpec;
+use crate::gate::scope::ScopeSnapshot;
+use crate::jobs::listener::origin_of;
+use crate::jobs::{JobRef, JobSpec};
+use crate::sessions::Sessions;
 use crate::stop::JobId;
 
 /// How often `--wait` and `crawl stop` look whether the job ended.
@@ -249,6 +266,8 @@ struct Prepared {
     plan: CrawlPlan,
     spec: JobSpec,
     advice: Vec<Advice>,
+    /// `--mode browser` (bn-11yf).
+    browser: Option<BrowserPrep>,
 }
 
 #[allow(
@@ -256,23 +275,25 @@ struct Prepared {
     reason = "every check of the command line in the order the help gives them"
 )]
 fn prepare(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Prepared, CommandError> {
-    match args.mode {
-        Some(CrawlMode::Browser) => {
-            return Err(CommandError::usage(
-                "mode-unavailable",
-                "--mode browser is not available in this build; --mode http crawls with plain \
-                 requests",
-            )
-            .with_fix("teapot crawl start URL --mode http"));
-        }
-        Some(CrawlMode::Http) | None => {}
-    }
-    if args.headed {
+    let browser_mode = args.mode == Some(CrawlMode::Browser);
+    if args.headed && !browser_mode {
         return Err(usage(
             "headed-without-browser",
             "--headed shows a browser window, and an HTTP crawl has none",
         ));
     }
+    if args.max_actions.is_some() && !browser_mode {
+        return Err(usage(
+            "actions-without-browser",
+            "--max-actions bounds a browser crawl's clicks and fills, and an HTTP crawl has none",
+        ));
+    }
+    // bn-11yf: crawl start --mode browser.
+    let mut browser = if browser_mode {
+        Some(browser_prep(ctx, args)?)
+    } else {
+        None
+    };
     let mut advice = Vec::new();
     let seeds: Vec<(Url, Option<u64>)> = match (args.url.as_deref(), args.from.as_deref()) {
         (Some(_), Some(_)) => {
@@ -341,8 +362,20 @@ fn prepare(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Prepared, CommandEr
     let budget = ctx
         .jobs
         .budget(args.max_requests, args.max_time.map(Duration::from_secs));
+    if let Some(prep) = browser.as_mut() {
+        prep.explore.forms = match options.forms {
+            FormsMode::All => Forms::All,
+            FormsMode::Get => Forms::Get,
+        };
+    }
     let settings = CrawlSettings {
-        mode: CrawlMode::Http.as_str().to_owned(),
+        mode: if browser_mode {
+            CrawlMode::Browser
+        } else {
+            CrawlMode::Http
+        }
+        .as_str()
+        .to_owned(),
         max_requests: budget.max_requests,
         max_time_secs: budget.max_time.as_secs(),
         depth: options.max_depth,
@@ -385,6 +418,90 @@ fn prepare(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Prepared, CommandEr
         },
         spec,
         advice,
+        browser,
+    })
+}
+
+/// What a browser crawl adds to [`Prepared`] (bn-11yf).
+struct BrowserPrep {
+    setup: CrawlBrowser,
+    headless: bool,
+    explore: ExploreConfig,
+    max_actions: u64,
+}
+
+impl BrowserPrep {
+    /// The browser part of the report before a launch: the flags with the
+    /// profile and listener shown as placeholders until one runs.
+    fn shown(&self) -> BrowserCrawl {
+        let args = launch::launch_args(
+            Path::new("<profile>/profile"),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            &self.setup.spki_pin,
+            self.headless,
+            &self.setup.config_args,
+            None,
+            Purpose::Crawl,
+        )
+        .unwrap_or_default();
+        BrowserCrawl {
+            executable: self.setup.found.executable.display().to_string(),
+            found_by: self.setup.found.found_by.as_str().to_owned(),
+            headless: self.headless,
+            args,
+            max_actions: self.max_actions,
+            ..BrowserCrawl::default()
+        }
+    }
+}
+
+/// The browser crawl's checks before a job (bn-11yf): the browser
+/// (`browser-not-found`, exit 2), its approved config, the display for
+/// `--headed`, the CA, the flags, `--max-actions` and `[crawl] quiet-max`.
+/// Runs before the seeds are read, so a machine with no browser hears so
+/// first; the forms are set once the options are known.
+fn browser_prep(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<BrowserPrep, CommandError> {
+    let headless = !args.headed;
+    let setup = crawl_browser(ctx, headless)?;
+    // The same check the launch makes, as a usage error before a job.
+    launch::launch_args(
+        Path::new("/"),
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        &setup.spki_pin,
+        headless,
+        &setup.config_args,
+        None,
+        Purpose::Crawl,
+    )
+    .map_err(|e| {
+        CommandError::usage("browser-args-refused", e.to_string())
+            .with_fix("teapot config get browser.args")
+    })?;
+    let max_actions = args.max_actions.unwrap_or(DEFAULT_MAX_ACTIONS);
+    if max_actions == 0 || max_actions > MAX_MAX_ACTIONS {
+        return Err(usage(
+            "bad-option",
+            format!("--max-actions must be 1 to {MAX_MAX_ACTIONS}, not {max_actions}"),
+        ));
+    }
+    let quiet = Config::load(&ctx.project.config_path())
+        .and_then(|c| c.section::<CrawlConfig>())
+        .map_err(|e| {
+            CommandError::usage("config-invalid", e.to_string()).with_fix("teapot config list")
+        })?
+        .quiet_max_secs()
+        .map_err(|e| {
+            CommandError::usage("config-invalid", e.to_string()).with_fix("teapot config list")
+        })?;
+    let explore = ExploreConfig {
+        quiet_max: Duration::from_secs(quiet),
+        ..ExploreConfig::default()
+    };
+    Ok(BrowserPrep {
+        setup,
+        headless,
+        explore,
+        max_actions,
     })
 }
 
@@ -402,7 +519,16 @@ fn dry_run(ctx: &EngineCtx, prepared: Prepared) -> Reply<CrawlReport> {
     // Forms are found as pages are read: with `--forms all`, every request
     // may be a POST form, so the most is the whole budget.
     report.state_changing = if all { plan.would_send } else { 0 };
+    report.browser = prepared.browser.as_ref().map(BrowserPrep::shown);
     let mut reply = Reply::new(report.clone());
+    if prepared.browser.is_some() {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "browser-not-launched",
+            "no browser was launched; `browser.args` shows the flags it would start with (the \
+             profile and the listener are made when it starts)",
+        ));
+    }
     for note in prepared.advice {
         reply = reply.advise(note);
     }
@@ -451,8 +577,13 @@ async fn spawn(ctx: &EngineCtx, prepared: Prepared, cx: &Cx) -> Result<u64, Comm
     let scope = ctx.scope.clone();
     let allocator = ctx.allocator.clone();
     let clock = ctx.clock.clone();
+    let listeners = Arc::clone(&ctx.browser);
     let Prepared {
-        stored, plan, spec, ..
+        stored,
+        plan,
+        spec,
+        browser,
+        ..
     } = prepared;
     ctx.tasks
         .0
@@ -472,12 +603,22 @@ async fn spawn(ctx: &EngineCtx, prepared: Prepared, cx: &Cx) -> Result<u64, Comm
             first.units_left = allocator.left();
             let live = Live::register(id, first);
             let _ = tx.send_blocking(Ok(id));
-            let env = CrawlEnv {
-                sender: &sender,
-                scope: &scope,
+            let (mut report, failure) = if let Some(prep) = browser {
+                // bn-11yf: crawl start --mode browser.
+                let env = BrowserRun {
+                    listeners: &listeners,
+                    sessions: sender.sessions(),
+                    scope: &scope,
+                    clock: &clock,
+                };
+                Box::pin(run_browser(&cx, &env, &job.job_ref(), plan, prep, &live)).await
+            } else {
+                let env = CrawlEnv {
+                    sender: &sender,
+                    scope: &scope,
+                };
+                Box::pin(run_in_job(&cx, &env, &job.job_ref(), plan, &live)).await
             };
-            let (mut report, failure) =
-                Box::pin(run_in_job(&cx, &env, &job.job_ref(), plan, &live)).await;
             // The flows can be read (`sitemap show`) once the job has ended.
             sender.committed().await;
             report.units_left = allocator.left();
@@ -516,6 +657,87 @@ async fn spawn(ctx: &EngineCtx, prepared: Prepared, cx: &Cx) -> Result<u64, Comm
             "the crawl's task ended before its job started",
         ))
     })
+}
+
+/// Where a browser crawl runs (bn-11yf).
+struct BrowserRun<'a> {
+    listeners: &'a BrowserListeners,
+    sessions: &'a Sessions,
+    scope: &'a ScopeSnapshot,
+    clock: &'a SharedClock,
+}
+
+/// The browser crawl in its job (bn-11yf): the job's listener, then
+/// `crate::crawl::browser::run_in_job`.
+async fn run_browser(
+    cx: &Cx,
+    env: &BrowserRun<'_>,
+    job: &JobRef,
+    plan: CrawlPlan,
+    prep: BrowserPrep,
+    live: &Live,
+) -> (CrawlReport, Option<CrawlFailure>) {
+    let listener = match env
+        .listeners
+        .open_job(job, origin_of(job.kind()), Some(env.sessions))
+    {
+        Ok(listener) => listener,
+        Err(e) => {
+            return (
+                live.snapshot(),
+                Some(CrawlFailure {
+                    reason: "browser-listener".to_owned(),
+                    message: format!("cannot open the job's proxy listener for the browser: {e}"),
+                }),
+            );
+        }
+    };
+    let proxy = listener.addr();
+    let seeds: Vec<Url> = plan.seeds.iter().map(|(u, _)| u.clone()).collect();
+    let shown = prep.shown();
+    let budget = job.budget();
+    let browser_plan = BrowserPlan {
+        cookies: cookies_for(env.sessions, plan.session.as_ref(), &seeds),
+        seeds,
+        options: plan.options,
+        explore: prep.explore,
+        max_actions: prep.max_actions,
+        max_time: budget.max_time,
+        driver: DriverConfig::default(),
+        watchdog: WATCHDOG,
+        open_timeout: OPEN_TIMEOUT,
+        shown,
+    };
+    let CrawlBrowser {
+        found,
+        config_args,
+        spki_pin,
+        cache,
+        extra_env,
+    } = prep.setup;
+    let launcher = Box::new(Chromium {
+        executable: found.executable,
+        found_by: found.found_by,
+        cache,
+        spki_pin,
+        headless: prep.headless,
+        config_args,
+        extra_env,
+        clock: env.clock.clone(),
+    });
+    let scope = env.scope.clone();
+    let sessions = env.sessions.clone();
+    let browser_env = BrowserEnv {
+        proxy,
+        scope: Arc::new(move |url: &Url| host_in_scope(&scope, url)),
+        clock: env.clock.clone(),
+        logged_out: Box::new(move || sessions.listener_logged_out(proxy)),
+    };
+    let ran = browser::run_in_job(cx, browser_env, job, browser_plan, launcher, live).await;
+    // The listener lives as long as the job's region; it closes when the
+    // job ends.
+    drop(listener);
+    ran
 }
 
 /// True once the crawl `id` has no live report and its end row is
@@ -564,7 +786,12 @@ async fn start(ctx: &EngineCtx, args: CrawlStartArgs) -> Result<Reply<CrawlRepor
             ));
         }
     }
-    let report = report_of(ctx, id)?;
+    // The job's row goes through the store writer: just after the start it
+    // may not be readable yet, and the live report is the same one.
+    let report = match report_of(ctx, id) {
+        Err(e) if !args.wait => Live::of(id).ok_or(e)?,
+        other => other?,
+    };
     if args.wait && report.reason.as_deref() == Some("session-logged-out") {
         let evidence = report.logged_out.as_ref().map_or_else(String::new, |l| {
             let flow = l.flow.map_or_else(String::new, |f| format!(", flow {f}"));
@@ -578,6 +805,31 @@ async fn start(ctx: &EngineCtx, args: CrawlStartArgs) -> Result<Reply<CrawlRepor
             ),
         )
         .with_fix(format!("teapot crawl status {id}")));
+    }
+    if args.wait
+        && let Some(reason) = report
+            .reason
+            .as_deref()
+            .filter(|r| r.starts_with("browser-sandbox"))
+    {
+        let detail = report
+            .browser
+            .as_ref()
+            .and_then(|b| b.sandbox.as_ref())
+            .map_or_else(String::new, |s| format!(": {}", s.detail));
+        let reason: &'static str = if reason == "browser-sandbox-off" {
+            "browser-sandbox-off"
+        } else {
+            "browser-sandbox-unavailable"
+        };
+        return Err(CommandError::system(
+            reason,
+            format!(
+                "crawl {id} was refused: the browser ran without its sandbox, so it was ended \
+                 before any page{detail}"
+            ),
+        )
+        .with_fix(crate::browser::sandbox::SANDBOX_FIX));
     }
     let mut reply = Reply::new(report.clone());
     if !args.wait {

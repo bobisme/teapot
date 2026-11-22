@@ -29,7 +29,7 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Stops a running crawl (the latest one when no job id is given): its request in flight is cut, nothing more is sent, and the job ends `stopped`. Waits up to 10 seconds for the end, then prints the crawl as `crawl status` does. Only that crawl stops; `teapot stop` stops everything. It only narrows, so it asks for no confirmation. A crawl that already ended is a no-op that says how it ended. Needs a running engine.
+Stops a running crawl (the latest one when no job id is given): its request in flight is cut, nothing more is sent, a browser crawl's browser is ended and its profile removed, and the job ends `stopped`. Waits up to 10 seconds for the end, then prints the crawl as `crawl status` does. Only that crawl stops; `teapot stop` stops everything. It only narrows, so it asks for no confirmation. A crawl that already ended is a no-op that says how it ended. Needs a running engine.
 
 Examples:
   # Stop the running crawl
