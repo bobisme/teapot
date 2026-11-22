@@ -649,6 +649,10 @@ pub const TOPICS: &[Topic] = &[
                 "teapot authz compare 'host:app.example.test' --sessions bob,anon --wait",
             ),
             // bn-10kq: authz matrix.
+            step(
+                "Read every stored result as a grid of endpoints by session, surprising rows first (`So`: an endpoint seen only in another session's traffic that this one gets)",
+                "teapot authz matrix 'host:app.example.test' --sessions alice,bob,anon",
+            ),
         ],
     },
     Topic {

@@ -798,6 +798,14 @@ expression: pretty(&listing)
       "summary": "Replay captured requests as other sessions and classify each answer"
     },
     {
+      "command": "authz matrix",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "authz.matrix",
+      "streaming": false,
+      "summary": "Show the stored authorization results as a grid of endpoints by session, surprising cells marked"
+    },
+    {
       "command": "macros list",
       "destructive": 1,
       "effect": "read-only",

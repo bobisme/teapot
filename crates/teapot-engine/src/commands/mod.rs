@@ -228,6 +228,7 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::sessions::SessionsResume>,
     // bn-yur1: authz compare (needs an engine: no line).
     // bn-10kq: authz matrix.
+    Registry::register::<teapot_api::commands::authz_matrix::AuthzMatrixCommand>,
     // bn-2mm2: macros list|show|remove.
     Registry::register::<teapot_api::commands::macros::MacrosList>,
     Registry::register::<teapot_api::commands::macros::MacrosShow>,
@@ -385,6 +386,7 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-yur1: authz compare.
     Registry::register::<teapot_api::commands::authz_compare::AuthzCompare>,
     // bn-10kq: authz matrix.
+    Registry::register::<teapot_api::commands::authz_matrix::AuthzMatrixCommand>,
     // bn-2mm2: macros list|show|remove.
     Registry::register::<teapot_api::commands::macros::MacrosList>,
     Registry::register::<teapot_api::commands::macros::MacrosShow>,

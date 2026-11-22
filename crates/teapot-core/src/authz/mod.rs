@@ -528,3 +528,95 @@ fn compare(
         partial: cut || more_a || more_o || more_b || s.partial,
     }
 }
+
+// ---------------------------------------------------------------------------
+// Surprising cells (bn-10kq): the one rule `authz compare` (its `check` and
+// `public?` notes) and `authz matrix` (its `surprising` flag) both apply.
+
+/// Why a cell is surprising: a stable kebab-case code.
+///
+/// Every `same` cell of a session other than the reference is surprising
+/// (it is what `authz compare` marks `check`); the code says what makes it
+/// so, the first that holds:
+///
+/// 1. [`Surprise::Public`]: anonymous got the same answer too (the
+///    compare's `public?`).
+/// 2. [`Surprise::SeenOnlyAs`]: the endpoint was seen only in other named
+///    sessions' own traffic (the site map's sessions seen), never in this
+///    session's and never anonymously.
+/// 3. [`Surprise::Check`]: another session got the same answer as the
+///    reference, and nothing more is known (no sessions-seen data, or the
+///    session was seen there too).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Surprise {
+    /// Anonymous gets the same answer as the reference.
+    Public,
+    /// The endpoint was seen only in other sessions' traffic, and this
+    /// session gets the same answer.
+    SeenOnlyAs,
+    /// Another session gets the same answer as the reference.
+    Check,
+}
+
+impl Surprise {
+    /// The kebab-case code, as serialized.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::SeenOnlyAs => "seen-only-as",
+            Self::Check => "check",
+        }
+    }
+
+    /// The note `authz compare` prints on such a cell: `public?` for
+    /// [`Surprise::Public`], `check` for the others.
+    #[must_use]
+    pub const fn compare_note(self) -> &'static str {
+        match self {
+            Self::Public => "public?: anonymous got the same answer too",
+            Self::SeenOnlyAs | Self::Check => "check: another session got the same answer",
+        }
+    }
+}
+
+/// One cell, as far as [`surprise`] needs it.
+#[derive(Debug, Clone, Copy)]
+pub struct CellFacts<'a> {
+    /// The cell's session (`anon` for no credentials).
+    pub session: &'a str,
+    /// The cell's class code (`same`, `different`, `denied`, `blocked`,
+    /// `skipped`).
+    pub class: &'a str,
+    /// The reference session the answer was compared with, when known.
+    pub reference: Option<&'a str>,
+    /// Anonymous got `same` for the same endpoint (in the same flow for the
+    /// compare; its latest result for the matrix).
+    pub anon_same: bool,
+    /// The sessions the endpoint was seen in (the site map's sessions seen);
+    /// `None` when unknown (no site-map node, or the caller has none).
+    pub seen_in: Option<&'a [String]>,
+}
+
+/// Whether a cell is surprising, and why (see [`Surprise`]); `None` when it
+/// is not.
+#[must_use]
+pub fn surprise(cell: &CellFacts<'_>) -> Option<Surprise> {
+    if cell.class != "same" || cell.reference == Some(cell.session) {
+        return None;
+    }
+    if cell.anon_same {
+        return Some(Surprise::Public);
+    }
+    let seen_only_as = cell.seen_in.is_some_and(|seen| {
+        !seen.is_empty()
+            && !seen.iter().any(|s| s == cell.session)
+            && !seen.iter().any(|s| s == crate::session::ANON)
+    });
+    Some(if seen_only_as {
+        Surprise::SeenOnlyAs
+    } else {
+        Surprise::Check
+    })
+}

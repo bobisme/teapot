@@ -781,7 +781,20 @@ struct FlowRow {
     headers: Option<Vec<u8>>,
     request_done: bool,
     has_body: bool,
+    /// bn-10kq: tagged [`AUTHZ_COMPARE_TAG`]: sent by `authz compare` as a
+    /// candidate or a reference, so not its session's own traffic.
+    compared: bool,
 }
+
+/// bn-10kq: the tag `authz compare` puts on every flow it sends.
+///
+/// It is `teapot_api::commands::authz_compare::TAG` (the store does not
+/// depend on the api crate). Such a flow is folded like any other, but its session
+/// is not added to the node's sessions seen: the comparison sent it as that
+/// session to test access, so it says nothing about where the session's
+/// own traffic went, which is what `authz matrix` reads the set for (an
+/// endpoint seen only in alice's traffic that bob also gets).
+pub const AUTHZ_COMPARE_TAG: &str = "authz-compare";
 
 impl FlowRow {
     fn is_final(&self) -> bool {
@@ -822,7 +835,8 @@ const FLOWS_SQL: &str = "SELECT f.id, f.state, f.origin, f.scheme, f.host, f.por
      EXISTS (SELECT 1 FROM flow_tags WHERE flow_id = f.id AND tag = 'challenge'), \
      m.method, m.target, m.headers, \
      (m.id IS NOT NULL AND (m.body_hash IS NOT NULL OR m.body_observed IS NULL)), \
-     (m.body_hash IS NOT NULL AND coalesce(m.body_captured, 0) > 0) \
+     (m.body_hash IS NOT NULL AND coalesce(m.body_captured, 0) > 0), \
+     EXISTS (SELECT 1 FROM flow_tags WHERE flow_id = f.id AND tag = 'authz-compare') \
      FROM flows AS f LEFT JOIN messages AS m ON m.flow_id = f.id AND m.kind = 'request' \
      WHERE f.id > ?1 ORDER BY f.id LIMIT ?2";
 
@@ -850,6 +864,7 @@ fn read_rows(conn: &Connection, from: u64, limit: usize) -> rusqlite::Result<Vec
                 headers: r.get(15)?,
                 request_done: r.get(16)?,
                 has_body: r.get(17)?,
+                compared: r.get(18)?,
             })
         },
     )?;
@@ -1090,7 +1105,12 @@ fn fold(batch: &mut SitemapBatch, row: &FlowRow, analysis: &shape::Analysis) {
         }
     }
     set_add(&mut node.origins, &row.origin);
-    if let Some(session) = row.session.as_deref().filter(|s| !s.is_empty()) {
+    // bn-10kq: a comparison's own sends are not their session's traffic.
+    if let Some(session) = row
+        .session
+        .as_deref()
+        .filter(|s| !s.is_empty() && !row.compared)
+    {
         set_add(&mut node.sessions, session);
     }
     // Each (location, name) counts once per flow.

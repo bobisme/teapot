@@ -42,11 +42,39 @@ const USERS: [(&str, &str); 3] = [
     ("bob", "bob-pass-1"),
 ];
 
-struct World {
+/// The testbed world (bn-10kq's `authz_matrix.rs` reuses it).
+pub struct World {
     tmp: tempfile::TempDir,
     testbed: Testbed,
     /// Each user's `sid`, to look for in every output.
     sids: Vec<String>,
+}
+
+/// `teapot <args> --project <project>` with a private HOME, PATH and XDG
+/// directories under `root`, no inherited teapot settings (bn-10kq: shared
+/// with `authz_matrix.rs`'s offline projects).
+pub fn teapot_command(root: &Path, project: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_teapot"));
+    cmd.args(args)
+        .arg("--project")
+        .arg(project)
+        .env("HOME", root)
+        .env("PATH", root.join("bin"))
+        .env("XDG_RUNTIME_DIR", root.join("run"))
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("TEAPOT_PASS")
+        .env_remove("TEAPOT_FORMAT")
+        .env_remove("TEAPOT_PLAYPEN")
+        .env_remove("TEAPOT_ENFORCED")
+        .env_remove("TEAPOT_DETACHED")
+        .env("TERM", "xterm")
+        .env("NO_COLOR", "1")
+        .current_dir(root)
+        .stdin(Stdio::null());
+    cmd
 }
 
 fn exchange(at: SocketAddr, request: &str) -> String {
@@ -89,7 +117,7 @@ impl World {
     /// a header session on the testbed's origin; `eve` paused (written
     /// offline); an engine under a pass for the testbed, everything in
     /// scope.
-    fn new() -> Self {
+    pub fn new() -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         for dir in ["bin", "run"] {
             fs::create_dir_all(tmp.path().join(dir)).expect("dir");
@@ -166,11 +194,11 @@ impl World {
         world
     }
 
-    fn root(&self) -> &Path {
+    pub fn root(&self) -> &Path {
         self.tmp.path()
     }
 
-    fn project(&self) -> PathBuf {
+    pub fn project(&self) -> PathBuf {
         self.root().join("p")
     }
 
@@ -209,30 +237,10 @@ impl World {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_teapot"));
-        cmd.args(args)
-            .arg("--project")
-            .arg(self.project())
-            .env("HOME", self.root())
-            .env("PATH", self.root().join("bin"))
-            .env("XDG_RUNTIME_DIR", self.root().join("run"))
-            .env("XDG_DATA_HOME", self.root().join("data"))
-            .env("XDG_STATE_HOME", self.root().join("state"))
-            .env("XDG_CONFIG_HOME", self.root().join("config"))
-            .env_remove("XDG_CACHE_HOME")
-            .env_remove("TEAPOT_PASS")
-            .env_remove("TEAPOT_FORMAT")
-            .env_remove("TEAPOT_PLAYPEN")
-            .env_remove("TEAPOT_ENFORCED")
-            .env_remove("TEAPOT_DETACHED")
-            .env("TERM", "xterm")
-            .env("NO_COLOR", "1")
-            .current_dir(self.root())
-            .stdin(Stdio::null());
-        cmd
+        teapot_command(self.root(), &self.project(), args)
     }
 
-    fn run(&self, args: &[&str]) -> Output {
+    pub fn run(&self, args: &[&str]) -> Output {
         self.run_with(args, None)
     }
 
@@ -255,7 +263,7 @@ impl World {
     }
 
     /// With `--json`: the exit code and the envelope.
-    fn json(&self, args: &[&str]) -> (i32, Value) {
+    pub fn json(&self, args: &[&str]) -> (i32, Value) {
         let mut all = args.to_vec();
         all.push("--json");
         let out = self.run(&all);
@@ -280,7 +288,7 @@ impl World {
     }
 
     /// `args` as JSON, checked against the published schema.
-    fn checked(&self, args: &[&str]) -> (i32, Value) {
+    pub fn checked(&self, args: &[&str]) -> (i32, Value) {
         let (exit, value) = self.json(args);
         let infos = all().expect("registry");
         let line = format!("teapot {}", args.join(" "));
@@ -296,7 +304,7 @@ impl World {
     }
 
     /// `requests send GET <path> --session <session>`: the flow id.
-    fn record(&self, session: &str, path: &str) -> u64 {
+    pub fn record(&self, session: &str, path: &str) -> u64 {
         let url = self.url(path);
         let (exit, value) = self.json(&["requests", "send", "GET", &url, "--session", session]);
         assert_eq!(exit, 0, "{value:#}");
@@ -304,13 +312,13 @@ impl World {
     }
 
     /// `authz compare <args> --wait` as JSON, checked.
-    fn compare(&self, args: &[&str]) -> (i32, Value) {
+    pub fn compare(&self, args: &[&str]) -> (i32, Value) {
         let mut all = vec!["authz", "compare"];
         all.extend_from_slice(args);
         self.checked(&all)
     }
 
-    fn store(&self) -> teapot_store::annotate::Connection {
+    pub fn store(&self) -> teapot_store::annotate::Connection {
         teapot_store::open::open_read(&ProjectDir::new(self.project())).expect("open")
     }
 
@@ -338,7 +346,7 @@ impl World {
     }
 
     /// No session value in `text`.
-    fn assert_no_value(&self, what: &str, text: &str) {
+    pub fn assert_no_value(&self, what: &str, text: &str) {
         for sid in &self.sids {
             assert!(!text.contains(sid.as_str()), "a cookie in {what}: {text}");
         }
@@ -582,11 +590,16 @@ fn without_wait_the_job_runs_in_the_engine_and_stores_its_rows() {
     assert_eq!(exit, 0, "{value:#}");
     assert_eq!(value["comparison"]["state"], "running", "{value:#}");
     let job = value["comparison"]["job"].as_u64().expect("a job");
-    let row = w
-        .jobs()
-        .into_iter()
-        .find(|j| j.id == job)
-        .expect("the job row");
+    // The job's row is written by its own thread after the command
+    // answered: wait for it to exist (hang guard), then for it to end.
+    let began = std::time::Instant::now();
+    let row = loop {
+        if let Some(row) = w.jobs().into_iter().find(|j| j.id == job) {
+            break row;
+        }
+        assert!(began.elapsed() < GUARD, "the job row was never written");
+        std::thread::sleep(Duration::from_millis(50));
+    };
     assert_eq!(row.state, "completed", "{row:?}");
     let stored = w.results(job);
     assert_eq!(stored.len(), 1, "{stored:?}");

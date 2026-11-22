@@ -208,6 +208,7 @@ pub const ALL: &[Describe] = &[
     // bn-yur1: authz compare.
     CommandInfo::of::<authz_compare::AuthzCompare>,
     // bn-10kq: authz matrix.
+    CommandInfo::of::<authz_matrix::AuthzMatrixCommand>,
     // bn-2mm2: macros list|show|remove.
     CommandInfo::of::<macros::MacrosList>,
     CommandInfo::of::<macros::MacrosShow>,

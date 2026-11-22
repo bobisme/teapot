@@ -1,0 +1,5 @@
+---
+source: crates/teapot/tests/cli/authz_matrix.rs
+expression: stderr(&out)
+---
+

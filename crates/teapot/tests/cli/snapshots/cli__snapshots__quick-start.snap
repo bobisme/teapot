@@ -17,6 +17,7 @@ Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.
 
 Commands:
   teapot authz compare           Replay captured requests as other sessions and classify each answer
+  teapot authz matrix            Show the stored authorization results as a grid of endpoints by session, surprising cells marked
   teapot browser                 Launch a browser that uses the proxy and trusts the CA
   teapot ca export               Export the CA certificate (and, level 3, its key)
   teapot ca install              Print the steps that make browsers and the system trust the CA

@@ -289,6 +289,224 @@ pub fn latest_by_shape(
     rows.collect()
 }
 
+// ---------------------------------------------------------------------------
+// bn-10kq `authz matrix`: the shapes of one page, surprising first.
+
+/// Where a page of [`matrix_shapes`] starts: after the row with this flag
+/// and shape key (the last row of the previous page).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShapeCursor<'a> {
+    /// The row's `surprising` flag.
+    pub surprising: bool,
+    /// The row's shape key.
+    pub shape_key: &'a str,
+}
+
+/// What [`matrix_shapes`] reads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShapeQuery<'a> {
+    /// The sessions shown (`None`: every session). A shape is listed when
+    /// one of them has a result for it; it is surprising when the latest
+    /// result of one of them is `same`.
+    pub sessions: Option<&'a [String]>,
+    /// Only shapes whose site-map host is this host or below it (`host:`
+    /// without wildcards: ASCII case ignored, a label boundary).
+    pub host: Option<&'a str>,
+    /// Only shapes whose path template is this path or below it (`path:`
+    /// without wildcards: a segment boundary; a trailing `/` is ignored).
+    pub path: Option<&'a str>,
+    /// Only shapes of this method (ASCII case ignored).
+    pub method: Option<&'a str>,
+    /// Only this shape key.
+    pub shape: Option<&'a str>,
+    /// Only surprising shapes.
+    pub surprising_only: bool,
+    /// Start after this row.
+    pub after: Option<ShapeCursor<'a>>,
+    /// Most rows, 1 to [`MAX_PAGE`] + 1 (0 is [`MAX_PAGE`]): one more than
+    /// the largest page, so a caller can tell a cut page from a whole one.
+    pub limit: usize,
+}
+
+/// The site-map node of a shape, as the matrix shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ShapeNode {
+    /// `http` or `https`.
+    pub scheme: String,
+    /// The host.
+    pub host: String,
+    /// The port.
+    pub port: u16,
+    /// The method.
+    pub method: String,
+    /// The path template.
+    pub template: String,
+    /// The GraphQL operation name, when the shape has one.
+    pub operation: Option<String>,
+    /// The sessions seen (JSON array as stored; at most the site map's
+    /// `MAX_SET`).
+    pub sessions: Vec<String>,
+}
+
+/// One shape of a page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MatrixShape {
+    /// The shape key.
+    pub shape_key: String,
+    /// The latest result of one of the sessions asked for is `same`.
+    pub surprising: bool,
+    /// Its site-map node; `None` when the site map has none (not folded
+    /// yet, or rebuilt since).
+    pub node: Option<ShapeNode>,
+}
+
+/// The shapes that have results, one page, surprising first.
+///
+/// The order: surprising first; then shapes with a site-map node before
+/// those without; then by host, path template and method (as stored, byte
+/// order); then by shape key. Filtered and paged as [`ShapeQuery`] says.
+/// The latest result per (shape, session) and the flag are computed in
+/// SQL; only the page's rows are returned.
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn matrix_shapes(
+    conn: &Connection,
+    query: &ShapeQuery<'_>,
+) -> rusqlite::Result<Vec<MatrixShape>> {
+    let limit = if query.limit == 0 {
+        MAX_PAGE
+    } else {
+        query.limit.min(MAX_PAGE + 1)
+    };
+    let sessions = json_list(query.sessions)?;
+    let host = query
+        .host
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase());
+    let path = query.path.map(|p| p.trim_end_matches('/').to_owned());
+    let (after_flag, after_key) = query
+        .after
+        .map(|c| (i64::from(c.surprising), c.shape_key))
+        .unzip();
+    // The sort key, as one row value: (not surprising, no node, host,
+    // template, method, shape key). The cursor's is computed the same way
+    // from its shape key's node.
+    let sql = "WITH latest AS ( \
+           SELECT r.shape_key AS shape_key, r.class AS class FROM authz_results AS r \
+           WHERE r.id = (SELECT r2.id FROM authz_results AS r2 \
+                         WHERE r2.shape_key = r.shape_key AND r2.session = r.session \
+                         ORDER BY r2.at DESC, r2.id DESC LIMIT 1) \
+             AND (?1 IS NULL OR r.session IN (SELECT value FROM json_each(?1))) \
+         ), shapes AS ( \
+           SELECT shape_key, max(class = 'same') AS surprising FROM latest GROUP BY shape_key \
+         ), keyed AS ( \
+           SELECT s.shape_key AS shape_key, s.surprising AS surprising, \
+                  1 - s.surprising AS k0, n.id IS NULL AS k1, \
+                  coalesce(n.host, '') AS k2, coalesce(n.template, '') AS k3, \
+                  coalesce(n.method, '') AS k4, \
+                  n.scheme, n.host, n.port, n.method, n.template, n.operation, n.sessions \
+           FROM shapes AS s LEFT JOIN sitemap_nodes AS n ON n.shape_key = s.shape_key \
+         ) \
+         SELECT shape_key, surprising, scheme, host, port, method, template, operation, sessions \
+         FROM keyed \
+         WHERE (?2 IS NULL OR lower(host) = ?2 \
+                OR (length(host) > length(?2) \
+                    AND lower(substr(host, length(host) - length(?2))) = '.' || ?2)) \
+           AND (?3 IS NULL OR template = ?3 OR substr(template, 1, length(?3) + 1) = ?3 || '/') \
+           AND (?4 IS NULL OR method = ?4) \
+           AND (?5 IS NULL OR shape_key = ?5) \
+           AND (?6 = 0 OR surprising = 1) \
+           AND (?7 IS NULL OR (k0, k1, k2, k3, k4, shape_key) > \
+                (SELECT 1 - ?7, n.id IS NULL, coalesce(n.host, ''), coalesce(n.template, ''), \
+                        coalesce(n.method, ''), ?8 \
+                 FROM (SELECT 1) LEFT JOIN sitemap_nodes AS n ON n.shape_key = ?8)) \
+         ORDER BY k0, k1, k2, k3, k4, shape_key LIMIT ?9";
+    let mut stmt = conn.prepare_cached(sql)?;
+    let rows = stmt.query_map(
+        params![
+            sessions,
+            host,
+            path,
+            query.method,
+            query.shape,
+            i64::from(query.surprising_only),
+            after_flag,
+            after_key,
+            i64::try_from(limit).unwrap_or(i64::MAX)
+        ],
+        |r| {
+            let host: Option<String> = r.get(3)?;
+            let node = match host {
+                Some(host) => {
+                    let sessions: String = r.get(8)?;
+                    Some(ShapeNode {
+                        scheme: r.get(2)?,
+                        host,
+                        port: u16::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
+                        method: r.get(5)?,
+                        template: r.get(6)?,
+                        operation: r.get(7)?,
+                        // A damaged JSON column (hostile file) reads as unknown.
+                        sessions: serde_json::from_str(&sessions).unwrap_or_default(),
+                    })
+                }
+                None => None,
+            };
+            Ok(MatrixShape {
+                shape_key: r.get(0)?,
+                surprising: r.get::<_, i64>(1)? != 0,
+                node,
+            })
+        },
+    )?;
+    rows.collect()
+}
+
+/// The session names that have a result, in byte order, at most `limit`.
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn result_sessions(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn
+        .prepare_cached("SELECT DISTINCT session FROM authz_results ORDER BY session LIMIT ?1")?;
+    let rows = stmt.query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |r| r.get(0))?;
+    rows.collect()
+}
+
+/// Whether any result is stored.
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn any_result(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT EXISTS (SELECT 1 FROM authz_results)", [], |r| {
+        r.get(0)
+    })
+}
+
+/// The reference session of a shape's newest result: the job's
+/// `--reference` (`settings.reference`), else the session the selected flow
+/// was recorded with. `None` when neither is known.
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn reference_of(conn: &Connection, shape_key: &str) -> rusqlite::Result<Option<String>> {
+    conn.prepare_cached(
+        "SELECT coalesce(CASE json_type(j.settings, '$.reference') \
+                         WHEN 'text' THEN json_extract(j.settings, '$.reference') END, \
+                         CAST(f.session AS TEXT)) \
+         FROM authz_results AS r LEFT JOIN jobs AS j ON j.id = r.job \
+         LEFT JOIN flows AS f ON f.id = r.flow \
+         WHERE r.shape_key = ?1 ORDER BY r.at DESC, r.id DESC LIMIT 1",
+    )?
+    .query_row([shape_key], |r| r.get::<_, Option<String>>(0))
+    .optional()
+    .map(Option::flatten)
+}
+
 /// The rows of `job`, in the order they were written, at most `limit`
 /// (0 is [`MAX_PAGE`]; at most [`MAX_PAGE`]).
 ///
@@ -358,6 +576,154 @@ mod tests {
             reference_flows: vec![3, 4],
             at: datetime!(2030-01-01 00:00:00 UTC) + time::Duration::minutes(i64::from(minute)),
         }
+    }
+
+    fn node(conn: &Connection, key: &str, host: &str, template: &str, sessions: &str) {
+        conn.execute(
+            "INSERT INTO sitemap_nodes (shape_key, scheme, host, port, method, template, sessions) \
+             VALUES (?1, 'https', ?2, 443, 'GET', ?3, ?4)",
+            params![key, host, template, sessions],
+        )
+        .expect("node");
+    }
+
+    fn keys(rows: &[MatrixShape]) -> Vec<(&str, bool)> {
+        rows.iter()
+            .map(|r| (r.shape_key.as_str(), r.surprising))
+            .collect()
+    }
+
+    /// Three nodes and five shapes with results (two without a node).
+    fn matrix_conn() -> Connection {
+        let mut conn = conn();
+        node(
+            &conn,
+            "s1-a",
+            "app.example.test",
+            "/api/orders/{id}",
+            "[\"alice\"]",
+        );
+        node(&conn, "s1-b", "api.app.example.test", "/api/catalog", "[]");
+        node(&conn, "s1-c", "other.test", "/admin", "[]");
+        insert(
+            &mut conn,
+            &[
+                result("s1-a", "bob", "same", 1),
+                result("s1-a", "anon", "denied", 1),
+                result("s1-b", "bob", "same", 2),
+                // The latest of s1-c as bob is denied: not surprising.
+                result("s1-c", "bob", "same", 0),
+                result("s1-c", "bob", "denied", 3),
+                // No node.
+                result("s1-0", "bob", "denied", 3),
+                result("s1-z", "anon", "same", 3),
+            ],
+        )
+        .expect("insert");
+        conn
+    }
+
+    /// bn-10kq: surprising first, then by node, host, template; paged by
+    /// the cursor with the same order.
+    #[test]
+    fn matrix_shapes_are_surprising_first_and_paged_in_one_order() {
+        let conn = matrix_conn();
+        let all = matrix_shapes(&conn, &ShapeQuery::default()).expect("all");
+        assert_eq!(
+            keys(&all),
+            vec![
+                ("s1-b", true),
+                ("s1-a", true),
+                ("s1-z", true),
+                ("s1-c", false),
+                ("s1-0", false),
+            ]
+        );
+        assert!(all[2].node.is_none());
+        assert_eq!(
+            all[1].node.as_ref().map(|n| n.sessions.clone()),
+            Some(vec!["alice".to_owned()])
+        );
+        // Page by page, the same order.
+        let mut paged = Vec::new();
+        let mut after: Option<(bool, String)> = None;
+        loop {
+            let page = matrix_shapes(
+                &conn,
+                &ShapeQuery {
+                    limit: 2,
+                    after: after.as_ref().map(|(s, k)| ShapeCursor {
+                        surprising: *s,
+                        shape_key: k,
+                    }),
+                    ..ShapeQuery::default()
+                },
+            )
+            .expect("page");
+            let Some(last) = page.last() else { break };
+            after = Some((last.surprising, last.shape_key.clone()));
+            paged.extend(page);
+        }
+        assert_eq!(keys(&paged), keys(&all));
+    }
+
+    /// bn-10kq: the columns, host and path prefix, and `--surprising`.
+    #[test]
+    fn matrix_shapes_are_filtered_by_columns_host_path_and_flag() {
+        let conn = matrix_conn();
+        // Only bob's column: s1-z (anon same) is not listed.
+        let bob = vec!["bob".to_owned()];
+        let only = matrix_shapes(
+            &conn,
+            &ShapeQuery {
+                sessions: Some(&bob),
+                ..ShapeQuery::default()
+            },
+        )
+        .expect("bob");
+        assert!(only.iter().all(|r| r.shape_key != "s1-z"));
+        // host: is a label boundary, no case; path: a segment boundary.
+        let host = matrix_shapes(
+            &conn,
+            &ShapeQuery {
+                host: Some("APP.example.test."),
+                ..ShapeQuery::default()
+            },
+        )
+        .expect("host");
+        assert_eq!(keys(&host), vec![("s1-b", true), ("s1-a", true)]);
+        let path = matrix_shapes(
+            &conn,
+            &ShapeQuery {
+                path: Some("/api/orders/"),
+                ..ShapeQuery::default()
+            },
+        )
+        .expect("path");
+        assert_eq!(keys(&path), vec![("s1-a", true)]);
+        let none = matrix_shapes(
+            &conn,
+            &ShapeQuery {
+                path: Some("/api/ord"),
+                ..ShapeQuery::default()
+            },
+        )
+        .expect("prefix");
+        assert_eq!(none, Vec::<MatrixShape>::new());
+        let surprising = matrix_shapes(
+            &conn,
+            &ShapeQuery {
+                surprising_only: true,
+                ..ShapeQuery::default()
+            },
+        )
+        .expect("surprising");
+        assert_eq!(surprising.len(), 3);
+        assert_eq!(
+            result_sessions(&conn, 10).expect("sessions"),
+            vec!["anon".to_owned(), "bob".to_owned()]
+        );
+        assert!(any_result(&conn).expect("any"));
     }
 
     #[test]

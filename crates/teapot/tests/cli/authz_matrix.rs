@@ -1,1 +1,612 @@
 //! CLI tests of `authz matrix`. Owner: bn-10kq (M4, notes/m4-layout.md).
+//!
+//! - The real thing: the testbed world of `authz_compare.rs` (logged-in
+//!   sessions, a running engine), a real comparison, then the matrix with
+//!   the engine and without it (the same answer).
+//! - Offline projects whose `authz_results` and site-map rows are written
+//!   through the store: the 80-column grid with eight long session names
+//!   (snapshot), paging and order at 10,000 shapes, a hostile path, and the
+//!   empty state.
+
+use std::collections::HashSet;
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::Output;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use teapot_api::commands::all;
+use teapot_api::commands::guide::command_of;
+use teapot_store::annotate::Connection;
+use teapot_store::authz::NewResult;
+use teapot_store::project::ProjectDir;
+use time::macros::datetime;
+
+use crate::authz_compare::{World, teapot_command};
+use crate::exit_codes::{code, stderr, stdout};
+use crate::json_schema::check;
+
+/// Hang guard (not a performance bound).
+const GUARD: Duration = Duration::from_secs(60);
+
+// ---- An offline project ----------------------------------------------------------
+
+struct Lab {
+    tmp: tempfile::TempDir,
+}
+
+impl Lab {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for dir in ["bin", "run"] {
+            fs::create_dir_all(tmp.path().join(dir)).expect("dir");
+        }
+        fs::set_permissions(tmp.path().join("run"), fs::Permissions::from_mode(0o700))
+            .expect("chmod");
+        let lab = Self { tmp };
+        let out = lab.run(&["projects", "init"]);
+        assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+        lab
+    }
+
+    fn root(&self) -> &Path {
+        self.tmp.path()
+    }
+
+    fn project(&self) -> PathBuf {
+        self.root().join("p")
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        teapot_command(self.root(), &self.project(), args)
+            .output()
+            .expect("teapot runs")
+    }
+
+    /// `args --json`, checked against the published schema.
+    fn json(&self, args: &[&str]) -> (i32, Value) {
+        let mut all_args = args.to_vec();
+        all_args.push("--json");
+        let out = self.run(&all_args);
+        let exit = code(&out);
+        let text = if exit == 0 {
+            stdout(&out)
+        } else {
+            stderr(&out)
+        };
+        let value: Value = serde_json::from_str(text.trim())
+            .unwrap_or_else(|e| panic!("not JSON ({e}): {}{}", stdout(&out), stderr(&out)));
+        let infos = all().expect("registry");
+        let line = format!("teapot {}", args.join(" "));
+        let info = command_of(&infos, &line).expect("a command");
+        let schema = if exit == 0 {
+            info.schema().result.clone()
+        } else {
+            teapot_api::registry::error_schema()
+        };
+        let errors = check(&schema, &value);
+        assert!(errors.is_empty(), "{line}: {errors:#?}\n{value:#}");
+        (exit, value)
+    }
+
+    /// The store, for writing rows as `authz compare` and the follower do.
+    fn write(&self, fill: impl FnOnce(&mut Connection)) {
+        let dir = ProjectDir::new(self.project());
+        let acquired = dir.acquire("test").expect("project");
+        let mut conn = teapot_store::open::open_write(&dir, &acquired.lock).expect("open");
+        fill(&mut conn);
+    }
+}
+
+fn job(conn: &Connection, id: u64, reference: Option<&str>) {
+    teapot_store::jobs::insert(
+        conn,
+        &teapot_store::jobs::NewJob {
+            id,
+            kind: "authz-compare".to_owned(),
+            instance: "engine-1".to_owned(),
+            started_at: datetime!(2026-11-21 10:00:00 UTC),
+            session: None,
+            scope: json!([]),
+            settings: json!({ "reference": reference }),
+            pass: None,
+            max_requests: None,
+            max_time: None,
+        },
+    )
+    .expect("job");
+}
+
+fn node(conn: &Connection, key: &str, host: &str, method: &str, template: &str, seen: &[&str]) {
+    conn.execute(
+        "INSERT INTO sitemap_nodes (shape_key, scheme, host, port, method, template, sessions) \
+         VALUES (?1, 'https', ?2, 443, ?3, ?4, ?5)",
+        (key, host, method, template, json!(seen).to_string()),
+    )
+    .expect("node");
+}
+
+fn result(job: u64, shape: &str, session: &str, class: &str, reason: Option<&str>) -> NewResult {
+    let denied = class == "denied";
+    NewResult {
+        job,
+        shape_key: shape.to_owned(),
+        flow: None,
+        session: session.to_owned(),
+        class: class.to_owned(),
+        status: (class != "skipped").then_some(if denied { 403 } else { 200 }),
+        length: (class != "skipped").then_some(if denied { 21 } else { 131 }),
+        similarity: (class == "same").then_some(1.0),
+        reason: reason.map(str::to_owned),
+        candidate_flow: None,
+        reference_flows: if class == "skipped" {
+            vec![]
+        } else {
+            vec![57, 58]
+        },
+        at: datetime!(2026-11-21 10:05:00 UTC),
+    }
+}
+
+fn insert(conn: &mut Connection, rows: &[NewResult]) {
+    for chunk in rows.chunks(teapot_store::authz::MAX_INSERT) {
+        teapot_store::authz::insert(conn, chunk).expect("insert");
+    }
+}
+
+/// Every line of the grid: printable ASCII, at most 80 columns.
+fn assert_fits(text: &str) {
+    for line in text.lines() {
+        assert!(line.len() <= 80, "{} columns: {line:?}", line.len());
+        assert!(
+            line.bytes().all(|b| (0x20..0x7f).contains(&b)),
+            "not printable ASCII: {line:?}"
+        );
+    }
+}
+
+fn row<'a>(value: &'a Value, path: &str) -> &'a Value {
+    value["matrix"]["rows"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["path"] == path))
+        .unwrap_or_else(|| panic!("no row {path}: {value:#}"))
+}
+
+fn cell<'a>(row: &'a Value, session: &str) -> &'a Value {
+    row["cells"]
+        .as_array()
+        .and_then(|cells| cells.iter().find(|c| c["session"] == session))
+        .unwrap_or_else(|| panic!("no cell {session}: {row:#}"))
+}
+
+// ---- The testbed ------------------------------------------------------------------
+
+/// The bone's criterion with the real comparison: alice's order read as
+/// bob is the IDOR (`seen-only-as`, seen only in alice's traffic), alice's
+/// invoice is the control (denied to bob, not surprising), the catalogue
+/// carol browsed is `public` (anonymous gets it too). Offline and with an
+/// engine the answer is the same.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one engine and one comparison: the rows, the text, then the same read offline"
+)]
+fn after_the_testbed_compare_the_idor_is_surprising_for_bob_and_the_control_is_not() {
+    let w = World::new();
+    let order = w.record("alice", "/app/api/orders/1001");
+    w.record("alice", "/app/api/invoices/1001");
+    w.record("carol", "/app/api/catalog");
+    let (exit, compared) = w.compare(&["path:/app/api/", "--sessions", "bob,anon", "--wait"]);
+    assert_eq!(exit, 0, "{compared:#}");
+
+    // The site map folds every flow, the comparison's own too.
+    let began = Instant::now();
+    loop {
+        let counts = teapot_store::sitemap::counts(&w.store()).expect("counts");
+        if counts.backlog_flows == 0 && counts.nodes >= 3 {
+            break;
+        }
+        assert!(began.elapsed() < GUARD, "the site map never caught up");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Without --sessions the columns are the sessions with results: alice
+    // was only the reference, so she has none.
+    let (exit, default) = w.checked(&["authz", "matrix"]);
+    assert_eq!(exit, 0, "{default:#}");
+    assert_eq!(default["matrix"]["sessions"], json!(["bob", "anon"]));
+
+    let (exit, live) = w.checked(&["authz", "matrix", "--sessions", "anon,alice,bob"]);
+    assert_eq!(exit, 0, "{live:#}");
+    let m = &live["matrix"];
+    assert_eq!(m["sessions"], json!(["alice", "bob", "anon"]), "{m:#}");
+
+    let idor = row(&live, "/app/api/orders/{id}");
+    assert_eq!(idor["surprising"], true, "{idor:#}");
+    assert_eq!(idor["reasons"], json!(["seen-only-as"]), "{idor:#}");
+    // bob's own sends in the comparison are not his traffic.
+    assert_eq!(idor["seen_in"], json!(["alice"]), "{idor:#}");
+    assert_eq!(idor["reference"], "alice", "{idor:#}");
+    let bob = cell(idor, "bob");
+    assert_eq!(bob["state"], "same", "{bob:#}");
+    assert_eq!(bob["surprise"], "seen-only-as", "{bob:#}");
+    assert_eq!(bob["mark"], "So");
+    assert_eq!(bob["flow"], order);
+    let evidence = bob["evidence"].as_array().expect("evidence");
+    assert_eq!(
+        evidence.len(),
+        3,
+        "two references and the candidate: {bob:#}"
+    );
+    assert_eq!(
+        bob["diff"],
+        format!("teapot flows diff {} {}", evidence[0], evidence[2])
+    );
+    assert_eq!(cell(idor, "alice")["state"], "reference");
+    assert_eq!(cell(idor, "anon")["state"], "denied");
+    assert_eq!(cell(idor, "anon")["surprising"], false);
+
+    let control = row(&live, "/app/api/invoices/{id}");
+    assert_eq!(control["surprising"], false, "{control:#}");
+    assert_eq!(cell(control, "bob")["state"], "denied", "{control:#}");
+    assert!(control["reasons"].as_array().is_some_and(Vec::is_empty));
+
+    let public = row(&live, "/app/api/catalog");
+    assert_eq!(public["reasons"], json!(["public"]), "{public:#}");
+    assert_eq!(cell(public, "anon")["surprise"], "public");
+    assert_eq!(cell(public, "bob")["surprise"], "public");
+
+    // Surprising first: no unsurprising row before a surprising one.
+    let flags: Vec<bool> = m["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|r| r["surprising"] == true)
+        .collect();
+    assert!(flags.windows(2).all(|p| p[0] || !p[1]), "{flags:?}");
+
+    // The compare marked exactly the cells the matrix calls surprising.
+    for r in compared["comparison"]["rows"].as_array().expect("rows") {
+        let shown = m["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .find(|row| row["shape_key"] == r["shape_key"])
+            .expect("the shape");
+        let c = cell(shown, r["session"].as_str().expect("session"));
+        assert_eq!(c["surprising"], r["note"].is_string(), "{c:#} {r:#}");
+    }
+
+    // --surprising drops the control.
+    let (exit, only) = w.checked(&["authz", "matrix", "--surprising"]);
+    assert_eq!(exit, 0);
+    assert!(
+        only["matrix"]["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .all(|r| r["surprising"] == true)
+    );
+    assert_eq!(only["matrix"]["shown"], 2, "{only:#}");
+
+    // The text: the grid, the legend, the reason.
+    let out = w.run(&["authz", "matrix", "--sessions", "anon,alice,bob"]);
+    assert_eq!(code(&out), 0);
+    let text = stdout(&out);
+    assert_fits(&text);
+    assert!(text.contains("seen-only-as; seen in: alice"), "{text}");
+    assert!(text.contains("Legend:"), "{text}");
+    assert!(
+        stderr(&out).contains("Next: teapot flows diff "),
+        "{}",
+        stderr(&out)
+    );
+
+    // Nowhere a value.
+    w.assert_no_value("text", &text);
+    w.assert_no_value("json", &live.to_string());
+
+    // Offline: the same answer.
+    let stopped = w.run(&["proxy", "stop", "--timeout", "10"]);
+    assert_eq!(code(&stopped), 0, "{}", stderr(&stopped));
+    let (exit, offline) = w.checked(&["authz", "matrix", "--sessions", "anon,alice,bob"]);
+    assert_eq!(exit, 0);
+    assert_eq!(offline["matrix"], live["matrix"]);
+}
+
+// ---- Offline projects -------------------------------------------------------------
+
+const EIGHT: [&str; 8] = [
+    "administrator-of-billing",
+    "administrator-of-support",
+    "alice-the-auditor",
+    "bob",
+    "carol-from-accounting",
+    "dave",
+    "eve-external-contractor",
+    "anon",
+];
+
+/// The 80-column grid with eight sessions, long names and a long path: a
+/// snapshot, and every line fits.
+#[test]
+fn the_grid_fits_80_columns_with_eight_long_session_names() {
+    let lab = Lab::new();
+    lab.write(|conn| {
+        job(conn, 1, Some("alice-the-auditor"));
+        node(
+            conn,
+            "s1-0001",
+            "billing.example.test",
+            "GET",
+            "/api/v2/organisations/{id}/billing/invoices/{id}/line-items/{id}/adjustments/history",
+            &["alice-the-auditor"],
+        );
+        node(
+            conn,
+            "s1-0002",
+            "shop.example.test",
+            "GET",
+            "/api/catalog",
+            &["carol-from-accounting"],
+        );
+        node(
+            conn,
+            "s1-0003",
+            "shop.example.test",
+            "DELETE",
+            "/api/orders/{id}",
+            &["bob"],
+        );
+        let mut rows = Vec::new();
+        for s in EIGHT {
+            if s == "alice-the-auditor" {
+                continue;
+            }
+            let idor = match s {
+                "bob" | "dave" => "same",
+                "eve-external-contractor" => "skipped",
+                _ => "denied",
+            };
+            let reason = match idor {
+                "skipped" => Some("session-paused"),
+                "denied" => Some("forbidden"),
+                _ => None,
+            };
+            rows.push(result(1, "s1-0001", s, idor, reason));
+            rows.push(result(1, "s1-0002", s, "same", None));
+            rows.push(result(1, "s1-0003", s, "denied", Some("forbidden")));
+            // A shape the site map has no node for.
+            rows.push(result(
+                1,
+                "s1-0004",
+                s,
+                if s == "dave" { "same" } else { "different" },
+                None,
+            ));
+        }
+        insert(conn, &rows);
+    });
+    let sessions = EIGHT.join(",");
+    let out = lab.run(&["authz", "matrix", "--sessions", &sessions]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let text = stdout(&out);
+    assert_fits(&text);
+    insta::assert_snapshot!("matrix_eight_sessions_text", text);
+    insta::assert_snapshot!("matrix_eight_sessions_advice", stderr(&out));
+
+    let (exit, value) = lab.json(&["authz", "matrix", "--sessions", &sessions]);
+    assert_eq!(exit, 0);
+    let m = &value["matrix"];
+    assert_eq!(m["sessions"].as_array().map(Vec::len), Some(8));
+    assert_eq!(m["sessions"][7], "anon");
+    let idor = &m["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .find(|r| r["shape_key"] == "s1-0001")
+        .expect("row");
+    assert_eq!(cell(idor, "alice-the-auditor")["state"], "reference");
+    assert_eq!(cell(idor, "bob")["surprise"], "seen-only-as");
+    assert_eq!(
+        cell(idor, "eve-external-contractor")["reason"],
+        "session-paused"
+    );
+    assert_eq!(cell(idor, "eve-external-contractor")["mark"], "K");
+    assert_eq!(cell(idor, "bob")["evidence"], json!([57, 58]));
+    let unknown = m["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .find(|r| r["shape_key"] == "s1-0004")
+        .expect("no node");
+    assert!(unknown["seen_in"].is_null());
+    assert_eq!(unknown["reasons"], json!(["check"]));
+    assert!(text.contains("check; seen in: unknown"), "{text}");
+    // The full names are in JSON and in the Sessions line; the header has
+    // the abbreviations.
+    for name in EIGHT {
+        assert!(value.to_string().contains(name));
+    }
+}
+
+/// 10,000 shapes: every page is surprising-first in the documented order,
+/// the pages join without a gap or a repeat, and the last has no cursor.
+#[test]
+fn ten_thousand_shapes_page_in_one_order() {
+    const SHAPES: usize = 10_000;
+    let lab = Lab::new();
+    lab.write(|conn| {
+        job(conn, 1, Some("alice"));
+        let tx = conn.unchecked_transaction().expect("tx");
+        for i in (0..SHAPES).step_by(2) {
+            node(
+                &tx,
+                &format!("s1-{i:05}"),
+                &format!("h{}.test", i % 3),
+                "GET",
+                &format!("/r/{}", (i * 7919) % SHAPES),
+                &["alice"],
+            );
+        }
+        tx.commit().expect("commit");
+        let mut rows = Vec::with_capacity(2 * SHAPES);
+        for i in 0..SHAPES {
+            let key = format!("s1-{i:05}");
+            let bob = if i % 7 == 0 { "same" } else { "denied" };
+            rows.push(result(1, &key, "bob", bob, None));
+            rows.push(result(1, &key, "anon", "denied", Some("unauthorized")));
+        }
+        insert(conn, &rows);
+    });
+    let began = Instant::now();
+    let mut keys: Vec<(bool, bool, String, String, String, String)> = Vec::new();
+    let mut after: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let mut args = vec!["authz", "matrix", "--limit", "1000"];
+        if let Some(cursor) = &after {
+            args.push("--after");
+            args.push(cursor);
+        }
+        let (exit, value) = lab.json(&args);
+        assert_eq!(exit, 0, "{value:#}");
+        pages += 1;
+        assert!(pages <= 11, "more pages than shapes allow");
+        let m = &value["matrix"];
+        for r in m["rows"].as_array().expect("rows") {
+            let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+            keys.push((
+                r["surprising"] != true,
+                r["host"].is_null(),
+                text(&r["host"]),
+                text(&r["path"]),
+                text(&r["method"]),
+                text(&r["shape_key"]),
+            ));
+        }
+        match m["next_cursor"].as_str() {
+            Some(cursor) => {
+                assert_eq!(m["more"], true);
+                after = Some(cursor.to_owned());
+            }
+            None => break,
+        }
+    }
+    eprintln!(
+        "authz matrix: {} shapes in {pages} pages of 1000 read in {:?} (not asserted)",
+        keys.len(),
+        began.elapsed()
+    );
+    assert_eq!(keys.len(), SHAPES);
+    let unique: HashSet<&String> = keys.iter().map(|k| &k.5).collect();
+    assert_eq!(unique.len(), SHAPES, "a shape was repeated across pages");
+    // The documented order: surprising first, nodes first, host, template,
+    // method, key (the host label has one scheme and port, so its order is
+    // the host's).
+    assert!(
+        keys.windows(2).all(|p| p[0] <= p[1]),
+        "the pages are not in the documented order"
+    );
+    let surprising = keys.iter().filter(|k| !k.0).count();
+    assert_eq!(surprising, SHAPES.div_ceil(7));
+}
+
+/// A right-to-left override (and a zero-width space) in a path is escaped
+/// in the text and the columns stay where the header puts them; JSON has
+/// the path intact.
+#[test]
+fn a_right_to_left_override_in_a_path_does_not_move_the_columns() {
+    let lab = Lab::new();
+    let evil = "/app/\u{202e}gnp.exe\u{200b}/{id}";
+    lab.write(|conn| {
+        job(conn, 1, Some("alice"));
+        node(conn, "s1-evil", "app.example.test", "GET", evil, &["alice"]);
+        node(
+            conn,
+            "s1-plain",
+            "app.example.test",
+            "GET",
+            "/app/plain",
+            &["alice"],
+        );
+        insert(
+            conn,
+            &[
+                result(1, "s1-evil", "bob", "same", None),
+                result(1, "s1-evil", "anon", "denied", Some("unauthorized")),
+                result(1, "s1-plain", "bob", "denied", Some("forbidden")),
+                result(1, "s1-plain", "anon", "denied", Some("unauthorized")),
+            ],
+        );
+    });
+    let out = lab.run(&["authz", "matrix"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let text = stdout(&out);
+    assert_fits(&text);
+    assert!(
+        !text.contains('\u{202e}') && !text.contains('\u{200b}'),
+        "{text:?}"
+    );
+    assert!(text.contains("\\u{202e}gnp.exe\\u{200b}"), "{text}");
+    let header = text
+        .lines()
+        .find(|l| l.starts_with("  METHOD"))
+        .expect("a header");
+    let columns: Vec<usize> = ["bob", "anon"]
+        .iter()
+        .map(|a| header.find(&format!(" {a}")).expect("a column") + 1)
+        .collect();
+    let rows: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("* GET") || l.starts_with("  GET"))
+        .collect();
+    assert_eq!(rows.len(), 2, "{text}");
+    for line in rows {
+        let marks: Vec<&str> = columns
+            .iter()
+            .map(|&at| {
+                let rest = line.get(at..).unwrap_or("");
+                rest.get(..2).unwrap_or(rest).trim_end()
+            })
+            .collect();
+        assert!(
+            marks == ["So", "N"] || marks == ["N", "N"],
+            "a column moved: {line:?} {marks:?}\n{text}"
+        );
+    }
+    let (exit, value) = lab.json(&["authz", "matrix"]);
+    assert_eq!(exit, 0);
+    assert_eq!(row(&value, evil)["surprising"], true);
+}
+
+/// No result yet: exit 0, the text says so, and `Next:` is the compare.
+#[test]
+fn with_no_result_the_matrix_says_so_and_names_the_compare() {
+    let lab = Lab::new();
+    let out = lab.run(&["authz", "matrix"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "No authorization results yet: `teapot authz compare` stores them.\n"
+    );
+    assert!(
+        stderr(&out).contains("Next: teapot authz compare --sessions anon --dry-run"),
+        "{}",
+        stderr(&out)
+    );
+    let (exit, value) = lab.json(&["authz", "matrix"]);
+    assert_eq!(exit, 0);
+    assert_eq!(value["matrix"]["empty"], true);
+    assert_eq!(value["matrix"]["rows"], json!([]));
+    // A term the stored rows cannot answer is refused, not scanned.
+    let (exit, refused) = lab.json(&["authz", "matrix", "status:200"]);
+    assert_eq!(exit, 1, "{refused:#}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("would need the flows read")),
+        "{refused:#}"
+    );
+}
