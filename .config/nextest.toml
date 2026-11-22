@@ -1,0 +1,15 @@
+# cargo-nextest settings (bn-qky8, notes/build-speed.md). `just check` runs the
+# tests with nextest: every test is its own process, and the test binaries run
+# side by side, so the slowest test bounds the run instead of the slowest binary.
+
+[profile.default]
+# A test running for 60 s is reported slow; at 5 periods (5 minutes) it is
+# killed and fails. That is the hang guard: no test needs a minute here, and the
+# CI runner is a few times slower than the 64-core workstation.
+slow-timeout = { period = "60s", terminate-after = 5 }
+# Print failures and slow tests, not a line for each of the 4,400 passes; the
+# summary line still counts them.
+status-level = "slow"
+final-status-level = "slow"
+# Run every test even after a failure, so one run shows all of them.
+fail-fast = false

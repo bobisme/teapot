@@ -30,7 +30,8 @@ jobs:
 
       - uses: taiki-e/install-action@v2
         with:
-          tool: just,cargo-deny
+          # cargo-nextest: `just check` runs the tests with it (bn-qky8).
+          tool: just,cargo-deny,cargo-nextest
 
       - uses: Swatinem/rust-cache@v2
 

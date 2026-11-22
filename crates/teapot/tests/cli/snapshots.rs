@@ -1434,8 +1434,7 @@ fn help_examples_run_offline() {
             "NOT_RUN names no command: {name}"
         );
     }
-    let mut ran = 0;
-    let mut mismatches = Vec::new();
+    let mut examples = Vec::new();
     for info in infos.iter().filter(|i| !skipped.contains(i.name())) {
         assert!(
             info.spec().runs_offline() || info.spec().effect == Effect::Mutating,
@@ -1443,64 +1442,98 @@ fn help_examples_run_offline() {
             info.name()
         );
         for example in info.spec().examples {
-            // A fresh copy of the lab for every example: some change state.
-            let lab = Lab::new();
-            std::fs::create_dir_all(lab.work().join("~/backups")).expect("backups dir");
-            let fixtures = FIXTURES
-                .iter()
-                .find(|(n, _)| *n == info.name())
-                .map_or(&[][..], |(_, f)| *f);
-            for fixture in fixtures {
-                let setup: &[&str] = match *fixture {
-                    "ca" => &["ca", "regenerate", "--yes"],
-                    "pass" => &["pass", "attach", "engagement.pass.toml"],
-                    "scope" => &["scope", "add", "example.com", "--subdomains"],
-                    // bn-4rt6: a session `alice`, as the sessions examples name it.
-                    "session" => &[
-                        "sessions",
-                        "create",
-                        "alice",
-                        "--origin",
-                        "https://app.example.test",
-                        "--domain",
-                        "app.example.test",
-                        "--cookie",
-                        "sid=abc",
-                    ],
-                    _ => &["hosts", "add", "app.example.test=192.0.2.10"],
-                };
-                let out = lab.run(setup);
-                assert_eq!(code(&out), 0, "fixture {setup:?}: {}", stderr(&out));
-            }
-            // M5 (notes/m5-layout.md): an M5 command's setup lines come from
-            // its surface (`m5_surface.rs`).
-            for setup in crate::m5_surface::fixtures(info.name()) {
-                let out = lab.run(setup);
-                assert_eq!(code(&out), 0, "fixture {setup:?}: {}", stderr(&out));
-            }
-            let args = split_command_line(example.command);
-            let args: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
-            let plain = lab.run(&args);
-            let exit = code(&plain);
-            let want = EXAMPLE_EXITS
-                .iter()
-                .find(|(line, _)| *line == example.command)
-                .map(|(_, c)| *c)
-                .or_else(|| crate::m5_surface::example_exit(example.command))
-                .unwrap_or(0);
-            ran += 1;
-            if exit != want {
-                mismatches.push(format!(
-                    "{}: exit {exit}, wanted {want}: {}",
-                    example.command,
-                    stderr(&plain).trim()
-                ));
-            }
+            examples.push((info, example));
         }
     }
+    // bn-qky8: the examples run on 8 threads, each still in a fresh lab of
+    // its own; one after another they took about 24 s.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let per_thread: Vec<(usize, Vec<String>)> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..8)
+            .map(|_| scope.spawn(|| run_examples(&examples, &next)))
+            .collect();
+        threads
+            .into_iter()
+            .map(|t| {
+                t.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    });
+    let ran: usize = per_thread.iter().map(|(n, _)| n).sum();
+    let mut mismatches: Vec<String> = per_thread.into_iter().flat_map(|(_, m)| m).collect();
+    mismatches.sort();
     assert!(ran >= 60, "{ran} examples ran");
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     eprintln!("{ran} examples ran offline");
+}
+
+/// Runs the examples of [`help_examples_run_offline`] that `next` hands this
+/// thread; returns how many ran and the mismatches.
+fn run_examples(
+    examples: &[(&CommandInfo, &teapot_api::registry::command::Example)],
+    next: &std::sync::atomic::AtomicUsize,
+) -> (usize, Vec<String>) {
+    let mut ran = 0;
+    let mut mismatches = Vec::new();
+    while let Some((info, example)) =
+        examples.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    {
+        // A fresh copy of the lab for every example: some change state.
+        let lab = Lab::new();
+        std::fs::create_dir_all(lab.work().join("~/backups")).expect("backups dir");
+        let fixtures = FIXTURES
+            .iter()
+            .find(|(n, _)| *n == info.name())
+            .map_or(&[][..], |(_, f)| *f);
+        for fixture in fixtures {
+            let setup: &[&str] = match *fixture {
+                "ca" => &["ca", "regenerate", "--yes"],
+                "pass" => &["pass", "attach", "engagement.pass.toml"],
+                "scope" => &["scope", "add", "example.com", "--subdomains"],
+                // bn-4rt6: a session `alice`, as the sessions examples name it.
+                "session" => &[
+                    "sessions",
+                    "create",
+                    "alice",
+                    "--origin",
+                    "https://app.example.test",
+                    "--domain",
+                    "app.example.test",
+                    "--cookie",
+                    "sid=abc",
+                ],
+                _ => &["hosts", "add", "app.example.test=192.0.2.10"],
+            };
+            let out = lab.run(setup);
+            assert_eq!(code(&out), 0, "fixture {setup:?}: {}", stderr(&out));
+        }
+        // M5 (notes/m5-layout.md): an M5 command's setup lines come from
+        // its surface (`m5_surface.rs`).
+        for setup in crate::m5_surface::fixtures(info.name()) {
+            let out = lab.run(setup);
+            assert_eq!(code(&out), 0, "fixture {setup:?}: {}", stderr(&out));
+        }
+        let args = split_command_line(example.command);
+        let args: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
+        let plain = lab.run(&args);
+        let exit = code(&plain);
+        let want = EXAMPLE_EXITS
+            .iter()
+            .find(|(line, _)| *line == example.command)
+            .map(|(_, c)| *c)
+            .or_else(|| crate::m5_surface::example_exit(example.command))
+            .unwrap_or(0);
+        ran += 1;
+        if exit != want {
+            mismatches.push(format!(
+                "{}: exit {exit}, wanted {want}: {}",
+                example.command,
+                stderr(&plain).trim()
+            ));
+        }
+    }
+    (ran, mismatches)
 }
 
 // ------------------------------------------------------------ exit codes

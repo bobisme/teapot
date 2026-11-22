@@ -808,7 +808,11 @@ fn discovery_tells_not_running_from_busy_and_unreachable() {
     // A live engine that accepts but never answers: busy, never "absent".
     f.paths.prepare().expect("dir");
     let listener = std::os::unix::net::UnixListener::bind(f.paths.socket()).expect("bind");
-    let err = discover(&f.paths, &key(PROJECT), ClientKind::Cli, probe, &fast()).expect_err("busy");
+    // bn-qky8: the hello timeout is the whole wait here; 1 s says "busy" as
+    // surely as `fast()`'s 10 s (the listener never answers).
+    let mut quick = fast();
+    quick.client.handshake_timeout = Duration::from_secs(1);
+    let err = discover(&f.paths, &key(PROJECT), ClientKind::Cli, probe, &quick).expect_err("busy");
     assert!(
         matches!(
             err,

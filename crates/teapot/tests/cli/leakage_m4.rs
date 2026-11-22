@@ -1053,7 +1053,10 @@ fn sessions_capture_send_replay_and_a_paused_session_with_cookies_leak_no_marker
             "--values does not show the {role}: {revealed}"
         );
     }
-    let rows = lab.w.audited("sessions.show", 3);
+    // bn-qky8: two `sessions.show` rows are written (the refused values read
+    // and the one with --yes; a plain show writes none). Waiting for 3 ran
+    // into the 30 s guard every time.
+    let rows = lab.w.audited("sessions.show", 2);
     assert!(
         rows.iter()
             .any(|e| e.command == "sessions.show" && format!("{e:?}").contains("alues")),
