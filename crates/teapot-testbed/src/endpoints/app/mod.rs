@@ -11,12 +11,19 @@
 //! | `auth.rs` | login, logout, the authenticated area, rotating CSRF tokens | bn-3gfk |
 //! | `spa.rs` | the single-page section whose API only a browser crawl reaches | bn-1lww |
 //! | `planted.rs` | the IDOR, checkout with a rotating token, act-then-drop, the challenge page | bn-3qy7 |
+//! | `passive.rs` | planted passive issues and clean pages (M5) | bn-1pxa |
+//! | `active.rs` | planted active issues, their controls and fix switches (M5) | bn-1pp7 |
+//! | `race.rs` | the coupon race, the jittery and sleeping endpoints (M5) | bn-22hg |
 //!
 //! bn-11nm owns this file and the hook into `crate::routes`. M4,
-//! notes/m4-layout.md (bn-1d7b wrote this list).
+//! notes/m4-layout.md (bn-1d7b wrote this list); M5 rows bn-2qw2,
+//! notes/m5-layout.md.
 
+pub mod active;
 pub mod auth;
+pub mod passive;
 pub mod planted;
+pub mod race;
 pub mod router;
 pub mod spa;
 pub mod state;

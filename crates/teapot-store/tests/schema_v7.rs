@@ -27,8 +27,9 @@ const V6_FIXTURE: &str = r#"
 "#;
 
 #[test]
-fn version_seven_is_the_latest() {
-    assert_eq!(LATEST, 7);
+fn version_seven_is_the_last_of_m4() {
+    // Version 8 (tests/schema_m5.rs, bn-2qw2) follows it.
+    const { assert!(LATEST >= 7) };
     assert_eq!(MIGRATIONS[6].version, 7);
 }
 
@@ -51,7 +52,13 @@ fn a_version_six_project_keeps_its_sessions_with_no_origins() {
     }
 
     let acquired = dir.acquire("m4").expect("acquire migrates");
-    assert_eq!(acquired.migrated, Migrated { from: 6, to: 7 });
+    assert_eq!(
+        acquired.migrated,
+        Migrated {
+            from: 6,
+            to: LATEST
+        }
+    );
     {
         let conn = open_write(&dir, &acquired.lock).expect("open");
         let alice = SessionName::new("alice").expect("name");

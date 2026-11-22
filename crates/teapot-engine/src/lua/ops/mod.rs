@@ -25,6 +25,10 @@ pub mod flows;
 pub mod http;
 // bn-1vwh (M4, notes/m4-layout.md): `t.sessions.check`.
 pub mod sessions;
+// M5 (notes/m5-layout.md, bn-2qw2): the active check context (bn-2hj1, then
+// bn-bgg0's `ctx:timing`) and `t.findings` (bn-3jf5).
+pub mod check;
+pub mod findings;
 
 use asupersync::Cx;
 use teapot_lua::ops::{JobId, OpError, OpRequest, OpResult, OpValue};
@@ -116,6 +120,12 @@ pub async fn run(cx: &Cx, engine: Option<&EngineCtx>, job: JobId, request: OpReq
         // bn-1vwh: `t.sessions.list`, `get`, `check` (`sessions.rs`).
         // bn-k64x: with the job, so the check's probes carry it and the tag.
         OpRequest::Sessions(op) => sessions::run(engine, job, op).await,
+        // M5 (notes/m5-layout.md): one arm per bone, under its own slot.
+        // bn-2hj1: `OpRequest::Check(_)`: ctx:send, ctx:baseline, ctx:report (`check.rs`).
+
+        // bn-bgg0: `ctx:timing` (an arm of `check.rs`'s op, or its own variant there).
+
+        // bn-3jf5: `OpRequest::Findings(_)`: t.findings.list, get (`findings.rs`).
         other => Err(OpError {
             code: 1,
             reason: "not-available".to_owned(),
@@ -155,6 +165,10 @@ const fn name(request: &OpRequest) -> &'static str {
         OpRequest::FlowsGet { .. } => "t.flows.get",
         OpRequest::Sessions(_) => "t.sessions",
         OpRequest::Sleep(_) => "sleep",
+        // M5 (notes/m5-layout.md): one arm per bone, under its own slot.
+        // bn-2hj1: "ctx:send", "ctx:baseline", "ctx:report".
+
+        // bn-3jf5: "t.findings".
         _ => "operation",
     }
 }

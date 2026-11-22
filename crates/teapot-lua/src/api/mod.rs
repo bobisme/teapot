@@ -19,10 +19,18 @@
 
 // bn-1jao (M4, notes/m4-layout.md): t.challenge.
 pub mod challenge;
+// M5 (notes/m5-layout.md, bn-2qw2): t.check (bn-2324), the active check's
+// ctx (bn-2hj1, then bn-bgg0), t.findings and t.lead (bn-3jf5), t.html
+// (bn-hpz2).
+pub mod check;
+pub mod check_ctx;
 pub mod cmd;
 pub mod command;
+pub mod findings;
 pub mod flows;
+pub mod html;
 pub mod http;
+pub mod lead;
 pub mod log;
 pub mod on;
 pub mod reference;
@@ -63,7 +71,14 @@ impl Role {
 
 /// The APIs of later milestones: each raises [`crate::error::NOT_AVAILABLE`]
 /// when indexed or called.
-pub const NOT_YET: &[&str] = &["check", "lead", "findings"];
+pub const NOT_YET: &[&str] = &[
+    // M5 (notes/m5-layout.md): each bone deletes only its own line, never the
+    // comment line between them, so the two deletions never touch.
+    "check", // bn-2324 deletes this line with `t.check`.
+    // (Untouched: keeps the two deletions apart.)
+    "lead",     // bn-3jf5 deletes this line and the next with `t.lead` and `t.findings`.
+    "findings", // bn-3jf5.
+];
 
 /// Builds `t` for one state.
 ///
@@ -99,6 +114,12 @@ pub fn module(lua: &Lua, role: Role) -> mlua::Result<Table> {
 
     // bn-1jao: t.challenge.signature (data only).
     challenge::install(lua, &t, role)?;
+    // M5 (notes/m5-layout.md): one call per bone, under its own slot.
+    // bn-2324: t.check.passive, t.check.active (registration; both states).
+
+    // bn-3jf5: t.lead (registration) and t.findings.list, get (check state).
+
+    // bn-hpz2: t.html.parse (both states).
     Ok(t)
 }
 

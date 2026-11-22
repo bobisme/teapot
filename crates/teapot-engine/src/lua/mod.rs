@@ -120,6 +120,11 @@ pub struct Lua {
     /// What rebuilds the challenge matcher after each change of the script
     /// set; bound once at start-up (`bind_challenges`, `loader.rs`).
     challenge_signatures: crate::challenge::signatures::Slot,
+    // M5 (notes/m5-layout.md): one field per bone, under its own slot.
+    // bn-hga0: the passive calls' queue into the check state.
+
+    // bn-gmw9: health per check id and lead rule id lives in `health.rs`
+    // (no field here unless the bone needs one).
 }
 
 impl Lua {

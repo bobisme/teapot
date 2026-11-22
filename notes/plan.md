@@ -221,7 +221,7 @@ All checks are Lua files compiled into the binary and overridable from the proje
 - Transport: mixed content, sensitive forms over HTTP, cacheable authenticated responses.
 - JWT: `alg: none`, long or missing expiry, sensitive claims.
 - CSRF: state-changing form or request with no token and no `SameSite` protection.
-- Reflection: a request parameter value appears in the response (feeds the active XSS check).
+- Reflection: a request parameter value appears in the response. A lead (9.6) and a hint the probe stage reads (9.2), never a finding; it feeds the active XSS check.
 
 **Active** (sends requests; scope required):
 
@@ -236,7 +236,9 @@ All checks are Lua files compiled into the binary and overridable from the proje
 - CORS origin reflection.
 - XML external entities (in-band).
 - Exposed files: `.git/HEAD`, `.env`, backups, common admin paths.
-- Authorization: the `authz compare` engine run as a check.
+- Authorization: the `authz compare` engine run as a check (`authz.idor`, the one check written in Rust). It runs only when the scan names sessions (`--sessions a,b`) and follows the scan's method rule (9.2).
+
+Passive checks and lead rules run on in-scope flows of origin `proxy`, `replay`, `crawl`, `script` and macro steps, not on `scan`, `fuzz`, `race` or `minimise` flows unless `[checks] passive-origins = true`: active checks judge their own responses (M5 decision).
 
 Blind SSRF and the other out-of-band classes arrive with the interaction server in M7 (9.12), as do request smuggling and cache poisoning checks (9.9, 9.13). The codec is built to allow them from the start.
 
@@ -538,6 +540,7 @@ Each thing has one home. `config.toml` holds what a person declares and might co
 - **Headers are not rows.** A message's headers are stored as one ordered blob on `messages`, exact in bytes, order, casing and duplicates. The fields that filters use most (method, host, port, path, status, content type, sizes, duration, origin, session, scope and noise flags) are indexed columns on `flows`. A fuzz run at a few hundred requests a second would otherwise mean thousands of header-row inserts per commit. Filters on an arbitrary header go through the text index or scan the rows the other terms selected.
 - **Full-text index, built behind the writer.** One index over URLs and header text, and one over decoded text bodies keyed by body hash, so a body is indexed once however many flows share it; in a fuzz run most responses are the same page. Indexing runs on its own thread in small batches and never inside a capture commit. A new flow may take a moment to become searchable by body, and status shows the backlog. The index is complete, secrets included: finding where a token appears is a core use, and the database is owner-only. Redaction is applied to what leaves the project (section 13).
 - **M4 tables (schema version 6, `v6_m4.sql`):** `jobs` (its id is the engine's one job counter, shared with Lua jobs; rows left `running` become `interrupted` at start-up), `flows.job`, `sessions` and `session_secrets` (credential values, by session and name), `sitemap_nodes`, `params` and `sitemap_state` (the follower's watermark: the site map is filled behind the writer like the text index, never inside a capture commit, and rebuilt by resetting the watermark), `authz_results`.
+- **M5 tables (schema version 8, `v8_m5.sql`, the one M5 migration):** `findings` (one row per fingerprint: BLAKE3 of check id, endpoint shape and insertion point, versioned), `finding_evidence` (the flows behind a finding, by role; `has:finding` reads it), `leads` (one row per rule, endpoint and point), `lead_flows`, `lead_dismissals` (by lead, endpoint or rule; outlives the lead), `endpoint_tests` (what was scanned, fuzzed, raced, minimised or replayed with edits, for lead ranking and 9.15), `fuzz_results` (one row per fuzz request), `passive_state` (the passive follower's watermark), `flows.shape_key` (indexed, filled behind the writer; `shape:` narrows through it) and an index for `params list` by name. A column an M5 bone needs changes `v8_m5.sql`, and only before the first release that carries it.
 - Macros are written as TOML under `.teapot/macros/` so they can be read, edited and committed. They refer to sessions and credentials by name and never contain values: credential values are kept in `project.db` (`session_secrets`) and a macro refers to them as `{{secret:alice.password}}` or `{{session.cookie.sid}}`. A macro file with a literal sensitive value is refused on load.
 - Raw bodies are stored as received. Decoded views are computed on demand.
 - **Completeness is recorded, never implied.** Each stored body has its captured length, its observed length when known, and a state: `complete`, `truncated` (over the 20 MB default cap; the rest streamed through) or `interrupted`. An operation that needs the whole body (replay, diff, minimise) refuses when only a prefix exists and says why, so an empty or short body is never mistaken for the real one.
@@ -566,7 +569,7 @@ JSON output carries a stable `reason` beside the code. hallpass and playpen use 
 
 **Destructive commands**, by the convention's levels:
 
-- Level 2 (`--yes` when not interactive): `flows delete`, `projects remove`, `ca regenerate`, `pass detach`, `flows minimise` and `macros verify` on requests that are not `GET` or `HEAD`.
+- Level 2 (`--yes` when not interactive): `flows delete`, `projects remove`, `ca regenerate`, `pass detach`, `flows minimise` and `macros verify` on requests that are not `GET` or `HEAD`; `scan start --methods all`, and `fuzz start`, `flows race` and `findings repro --verify` on a request that is not `GET` or `HEAD` (M5).
 - Level 3 (typed confirmation at a terminal, no flag skips it): `ca export --with-key`, `smuggle probe --confirm`, `scripts trust` for a project not trusted before, `browser --unsafe-no-sandbox`.
 
 One deliberate difference: you asked for `--json` everywhere, so `--json` is a documented flag on every command (equal to `--format json`), not a hidden alias.
@@ -630,13 +633,13 @@ teapot jobs list|stop [--all]
 teapot runs save <name>|list|diff <name> baselines for CI
 
 teapot crawl start <url>|status|stop
-teapot scan start [filter|url]           --passive, --active, --checks, --profile, --points, --rate, --max-requests, --max-time
+teapot scan start [filter|url]           --passive, --checks, --profile, --points, --methods all, --sessions, --macro, --rate, --max-requests, --max-time
 teapot scan status|stop
 teapot checks list|show
-teapot fuzz start <id> --at <position> --payloads <list>   --match, --extract, --rate
+teapot fuzz start <id> --at <position> --payloads <list>   --match, --extract, --mode, --preset content, --macro, --rate
 teapot fuzz status|results|stop
 teapot findings list|show|export|dismiss      export --as json|sarif|markdown
-teapot findings repro <n>                minimal request, as teapot and curl commands; --verify resends it
+teapot findings repro <n>                minimal request, as curl and raw HTTP; --verify resends it
 
 M7:
 teapot smuggle probe <url>               request smuggling detection
@@ -657,6 +660,8 @@ teapot version
 
 Lua commands (decided 2026-11-20, bn-3pqx) exist only in a running engine that loaded the script. The CLI asks the engine for a name it does not know; with no engine running it exits 2 and says to start one (`teapot proxy start`). A Lua command is named `<script>.<name>` or any other dotted name that is not a built-in; a name that collides with a built-in command or another script's command fails that script's load.
 
+A scan seed URL selects the in-scope flows under that prefix; with none the scan refuses with the `crawl start` command as the fix (no implicit crawl). Scan pause and resume are not in version 1: a stopped or interrupted scan is run again and its findings are matched by fingerprint.
+
 The commands marked 1.1 in section 3.2 (`api`, `params discover`, `token`, `runs`, `proxy qr`, `--remote`) are listed here because the command set is designed as a whole; they ship in M6.5.
 
 Global flags: `--project`, `--pass <file>`, `--enforce` / `--no-enforce`, `--lock-policy`, `--remote <user@host>` (10.4), `--format text|pretty|json`, `--json`, `--no-color`, `--quiet`, `--yes`, `--dry-run`.
@@ -669,7 +674,7 @@ Global flags: `--project`, `--pass <file>`, `--enforce` / `--no-enforce`, `--loc
 - **No hidden state.** Nothing depends on a previous command's environment. The project is found from the working directory or `--project`. The one default a command takes from the project is declared and visible: `sessions use <name>` sets `[sessions] default` in config.toml (shown by `config list`, in the TUI header and in every sending command's output), and `--session` overrides it. Help tells agents to pass `--session`.
 - **Idempotent where possible.** `proxy start` when already running returns the running instance. `scope add` of an existing entry is a no-op.
 - **Blocking and non-blocking jobs.** `scan start --wait` blocks and exits 3 if findings at or above `--fail-on` exist, or if the run was too incomplete to judge; without `--wait` it returns a job ID for `scan status`.
-- **Budgets before sending.** Every job (the crawl, `authz compare`, `macros run|verify` in M4; scan and fuzz in M5) has a request budget and a time budget, runs in its own region so `jobs stop` and `teapot stop` cut it at once, and takes its id from the engine's one job counter, the same one Lua jobs use. A refused request costs no pass unit and none of the job's request budget; it is counted in the job's refused total and a job ends after `[jobs] max-refused` refusals (default 1,000). `--dry-run` on `scan`, `fuzz` and `crawl` prints the estimated request count beside what is left of the pass ceiling, so an agent can see the cost before it spends it.
+- **Budgets before sending.** Every job (the crawl, `authz compare`, `macros run|verify` in M4; scan, fuzz, `flows race` and `flows minimise` in M5; `findings repro --verify` sends one request and is not a job) has a request budget and a time budget, runs in its own region so `jobs stop` and `teapot stop` cut it at once, and takes its id from the engine's one job counter, the same one Lua jobs use. A refused request costs no pass unit and none of the job's request budget; it is counted in the job's refused total and a job ends after `[jobs] max-refused` refusals (default 1,000). `--dry-run` on `scan`, `fuzz` and `crawl` prints the estimated request count beside what is left of the pass ceiling, so an agent can see the cost before it spends it.
 - **Safe to hand to an agent, within stated limits.** Active commands refuse out-of-scope targets with exit 4 and name the `scope add` command. With a pass they also refuse anything the pass does not permit. An engine started with a pass locks its policy for its lifetime (section 13): no client can detach or swap the pass, loosen `pass.*`, trust scripts or run `lua eval`. That stops drift through teapot's own interface. It does not contain an agent that shares your shell, which can edit files and run other programs; that is what playpen is for. Rate limits are on by default. Every state-changing command is written to the project's audit log.
 - **"What should I look at next" is a command.** `teapot leads list --json` gives an agent a ranked work list, each lead with the command that follows it up.
 - **Terminal safety.** Captured bytes are escaped in `text` and `pretty` output so a hostile response cannot inject terminal control sequences. `--raw` is the explicit opt-out.
@@ -700,7 +705,9 @@ There are two Lua states, each on its own thread, and every script is loaded int
 - **The check state** runs passive checks, lead rules, Lua-defined commands and active checks. Calls that wait on the network (`ctx:send`, `ctx:baseline`, `ctx:timing`, `t.http.send`) yield the calling coroutine while asupersync does the I/O, so one thread carries many probes in flight, and a five-second timing probe delays nothing else. Called outside a coroutine (for example at a script's top level), `t.http.send` raises a defined error instead of yielding. A stopped job drops its coroutines and discards late responses.
 - Globals are not shared between the two. State a hook and a check both need goes through `t.store`, which the engine backs.
 - Scripts keep the whole Lua standard library (`io`, `os`, `require`, `load`); there is no sandbox (decided 2026-11-20, bn-152 default 2). Trust (8.3) is the boundary.
-- Health: a script whose hooks fail 20 times in a row is disabled until it is reloaded (bn-152 default 5); errors, timeouts and Busy count, and the flows continue unedited and tagged.
+- Health: a script whose hooks fail 20 times in a row is disabled until it is reloaded (bn-152 default 5); errors, timeouts and Busy count, and the flows continue unedited and tagged. Passive checks and lead rules are counted per check ID the same way (M5): 20 consecutive failures (error, instruction limit, input limit) disable that check until `scripts reload`; `checks list`, `scripts list` and `proxy status` give the one answer (`Health::disabled`). Each passive call gets `[checks] passive-instructions` (default 1,000,000) and sees at most 1 MiB of decoded body; bundled checks match bodies with `t.re` (linear time), not Lua patterns.
+- **Passive means no sends (M5).** In a passive check and a lead rule, `t.http.send` and a mutating `t.cmd` raise the documented error with reason `not-in-passive`; reads (`t.flows`, `t.findings`, `t.store`, `t.sessions` names) work.
+- **One error shape (M5).** Every documented error a script can catch is a table `{code, reason, message, fix}` whose `tostring` is the message, in both states; `reason` is stable (`not-in-hook`, `not-in-passive`, `outside-coroutine`, `not-available`, `out-of-scope`, ...).
 - An instruction limit applies per hook call and per coroutine resume (`Lua::set_hook` every 1,000 instructions). In the hook state it stops a runaway hook and costs little enough to leave on; the per-resume limit in the check state is still to be tested. It cannot interrupt a blocking native call, which is one more reason hooks may not make them.
 
 ### 8.1 Shape of a script
@@ -729,6 +736,8 @@ end)
 
 **What M4 adds (decided 2026-11-21, bn-1d7b):** `t.sessions` replaces M3's "not available": `list()`, `get(name)` (name, state, cookie and header names; values only in the check state and only with `values = true`), `check(name)` (check state, yields) and `session = "<name>"` on `t.http.send`. In hooks it is a read-only snapshot of names and states, never values. `t.challenge.signature{ id, vendor, status, header, body }` declares challenge signatures as data, collected at load and compiled into the Rust matcher; no Lua runs per flow (9.4). A macro step's `compute = "<command>"` calls a Lua-defined command (`t.command`) through the registry, with no new Lua API. The HTML parser arrives in M4 in teapot-core (5.3); Lua's `t.html` stays M5.
 
+**What M5 adds (decided 2026-11-21, bn-2qw2):** `t.check.passive`, `t.check.active`, `t.lead` and `t.findings` replace M3's "not available"; `t.html.parse` (both states) queries by CSS selector over teapot-core's parser, at most 2 MiB of decoded input and 10,000 nodes per query, with the hook deadline covering the parse. Check and lead rule ids are `<family>.<name>` (lower-case ASCII, digits and `-`, at most 64 bytes), unique across checks and lead rules. `run(ctx)` of an active check is called once per selected endpoint and insertion point: `ctx.point` is the point (location, name, class, original value, probe result), `ctx.flow` the base flow (read only); `ctx:send` draws from the scan job's budget through the job's admit. `t.findings.list(filter)` and `t.findings.get(id)` are check-state and read only, with values masked unless `values = true` in a command. A fuzz payload generator is a Lua command: `--payloads cmd:<name>` calls a `t.command` that returns a list, capped at 100,000 payloads; no new API. `scripts new` gains the passive, active and lead templates.
+
 - **Hooks:** `request_headers`, `request`, `response_headers`, `response`, `websocket_message`, `flow_error`, `tls_connect`, `start`, `stop`. Each takes an optional filter so the host only crosses into Lua for matching flows. The headers hooks run before the body is read and can mark a flow to be streamed (6.5); the body hooks do not run on streamed flows.
 - **Flow objects:** read and write access to method, URL parts, ordered headers, body (raw, text, JSON, form), plus `flow:tag`, `flow.note = …` (an assignment: `flow.note` also reads the note, bn-1plx), `flow:drop`, `flow:respond{…}`, `flow:intercept`, and the read-only `flow.noise` (the flow's noise class, bn-39op).
 - **Checks:** `t.check.passive{ id, title, severity, run = function(flow) … end }` and `t.check.active{ …, run = function(ctx) … end }`. An active check receives insertion points and helpers: `ctx:send(point:with(payload))`, `ctx:baseline()`, `ctx:differs(a, b)`, `ctx:timing(…)`, `ctx:report{…}`.
@@ -739,7 +748,7 @@ end)
 
 ### 8.3 Loading
 
-- Order: bundled scripts, then `~/.config/teapot/scripts/`, then `.teapot/scripts/`. A later script with the same check ID replaces an earlier one.
+- Order: bundled scripts, then `~/.config/teapot/scripts/`, then `.teapot/scripts/`. A file with a bundled script's name replaces that whole file; a check registered with an existing check ID replaces that check alone (M5). `checks list` shows where each check came from.
 - User and bundled scripts are trusted: they need no approval (decided 2026-11-20, bn-3pqx). Only project scripts (`.teapot/scripts/`) need `scripts trust`.
 - Project scripts run only at a revision the user approved. Approval is `teapot scripts trust`, stored in the user's own state directory against the project ID and each file's digest, so it does not travel with a copied project. A changed file is disabled and reported until trusted again; a trusted new revision is swapped in atomically. For script development, `teapot scripts trust --follow` approves changes to the project's scripts as they are saved, until the engine stops; it is refused while the policy is locked.
 - Trusting a new project's scripts needs a person at a terminal (level 3, 7). An agent can still write and check scripts, and re-trust a changed script with `--yes` in a project a person has trusted once (decided 2026-11-20, bn-152 default 1). A script can never call `scripts trust` in any form, re-trust included: a script that could trust scripts could approve its own changes (bn-125r).
@@ -799,15 +808,17 @@ Browser choice (applies to `teapot browser` too):
 ### 9.2 Scanner and fuzzer
 
 - **Insertion points** come from `teapot-core`: query and form parameters, JSON and XML leaves, multipart parts, cookies, selected headers, path segments, and nested values (for example JSON inside base64 inside a cookie).
-- **Scan job**: selected flows × insertion points × active checks, deduplicated by endpoint shape. Global and per-host rate limits and concurrency. Pause, resume, stop. Progress and results persisted in `jobs`.
+- **Scan job**: selected flows × insertion points × active checks, deduplicated by endpoint shape. Global and per-host rate limits and concurrency are the jobs' own (`[jobs] rate`, `concurrency`, `max-concurrency`, inside every job's admit), so a crawl and a scan of one host share one limit; `[scan]` holds the profile, extra headers and `repro-max`, no rate. Stop (`scan stop`, `jobs stop`, `teapot stop`). A stopped or interrupted scan is run again; findings are matched by fingerprint, so nothing is reported twice. Pause and resume are not in version 1. Progress and results persisted in `jobs`.
+- **Methods.** A scan sends active probes to `GET` and `HEAD` endpoints only unless `--methods all --yes` (level 2, 7); `--dry-run` shows how many state-changing requests that adds. Every scan result and `scan status` say how many points were skipped for their method and print the exact command that includes them. `fuzz start` on a request that is not `GET` or `HEAD` needs `--yes`.
+- **Passive replay.** `scan start --passive` runs the passive checks over history as a job; the live passive runner follows the writer behind a watermark (`passive_state`) as the site map does, never inside a capture commit.
 - **Keeping the product small.** Left alone, that product is ruinous: 50 endpoints with 40 insertion points each, 12 checks and 15 payloads is 360,000 requests. So:
-  - `--profile light|standard|thorough`, default `standard`, sets how much is tried.
+  - `--profile quick|standard|thorough`, default `standard`, sets how much is tried.
   - Every job has `--max-requests` and `--max-time`, with defaults. `--dry-run` prints the estimate beside the pass ceiling that is left.
   - Insertion points carry a class. Ambient ones (`User-Agent`, `Referer`, the session cookie) are tested once per host and session, not once per endpoint, except in `thorough`. `--points query,body,path` selects classes.
-  - A cheap probe goes first: two or three harmless requests per insertion point measure whether it reflects, errors or changes the response. In `light` and `standard` the heavy payload sets go only where something responded. This can miss a blind-only issue on a silent parameter, which is what `thorough` and the out-of-band checks (M7) are for.
-- **Timing checks** are confirmed alone. A suspected delay is re-tested on a per-host lane that runs one probe at a time, with other scan traffic to that host paused, and is reported only if it scales: a zero-delay control and two different delays, judged against the host's measured latency. A scanner's own concurrency otherwise produces delays that look like `SLEEP(5)`.
+  - A cheap probe goes first: two or three harmless requests per insertion point measure whether it reflects, errors or changes the response. In `quick` and `standard` the heavy payload sets go only where something responded. This can miss a blind-only issue on a silent parameter, which is what `thorough` and the out-of-band checks (M7) are for.
+- **Timing checks** are confirmed alone. A suspected delay is re-tested on a per-host lane that runs one probe at a time, with every job's traffic to that host held (the lane is per host, engine-wide), and is reported only if it scales: a zero-delay control and two different delays, judged against the host's measured latency. A scanner's own concurrency otherwise produces delays that look like `SLEEP(5)`. Relayed traffic cannot be held; a timing confirmation that saw relayed requests to the host during its probes says so and repeats once. A timing probe is never retried.
 - **Findings** carry check ID, severity, confidence, the evidence flows, the insertion point, a description and remediation text. Duplicates across endpoints are grouped.
-- **Fuzzer** is the user-driven version of the same machinery: pick positions (`--at query:id`, `--at json:user.role`, or `§markers§` in a raw request), pick payloads (file, range, bundled list, Lua generator), set match and extract rules. Results are a table with status, length, time and difference from the baseline, sortable in the TUI.
+- **Fuzzer** is the user-driven version of the same machinery: pick positions (`--at query:id`, `--at json:user.role`, or `§markers§` in a raw request), pick payloads (file, range, bundled list, Lua generator), set match and extract rules. `--macro NAME --step N` on fuzz and scan runs the earlier steps once inside the job, and again when step N's response class differs from the recorded one; `--macro-each request` re-runs them per request; every step spends a unit and counts in the job's budget, and a state-changing earlier step needs `--yes`. Results (`fuzz_results`) are a table with status, length, time and difference from the baseline, sortable in the TUI.
 - Bundled payload lists are small and curated. Larger lists are a path away (`--payloads ~/SecLists/…`).
 
 ### 9.3 Sessions and authorization
@@ -819,7 +830,7 @@ A session is a named identity: a cookie jar, extra headers, and optionally a way
 - `sessions use <name>` sets a project default in config.toml (`[sessions] default`), visible in `config list`, the TUI header and every sending command's output; `--session` overrides it (7.2).
 - Logged-out detection is inferred from the response difference between authenticated and unauthenticated requests (redirect to login, 401, marker text) and can be set explicitly. A challenged response (9.4) is blocked, never logged-out.
 - When a replay, crawl, scan or fuzz request comes back with a clear logged-out response, the server refused it, so the login macro runs once and the request is retried. A session that is logged out again straight after is paused, with the evidence, instead of looping.
-- An unknown outcome (a timeout, or a connection lost after the request was sent) is never retried by `flows replay`, `requests send` or a macro step. A job (crawl, and later scan) may send a `GET` or `HEAD` once more, as a new flow linked to the first. Nothing else is ever retried. The action may have happened: the flow shows that bytes were sent and no response came, and repeating it is the operator's decision.
+- An unknown outcome (a timeout, or a connection lost after the request was sent) is never retried by `flows replay`, `requests send` or a macro step. A job (crawl, and later scan) may send a `GET` or `HEAD` once more, as a new flow linked to the first. A timing probe and a race request are never retried (M5). Nothing else is ever retried. The action may have happened: the flow shows that bytes were sent and no response came, and repeating it is the operator's decision.
 - CSRF tokens are tracked per session and substituted into outgoing requests.
 - A session's extra headers, CSRF tokens and the macro references `{{secret:<session>.<name>}}` and `{{session.header.<name>}}` are sent only to a destination that matches the session's origins (`scheme://host[:port]`, `*.` for subdomains, at most 16; `Session::sends_credentials_to`), while cookies follow cookie matching alone. A session with no origins sends cookies only, and a sender that leaves the rest off or refuses a step says so with the reason `session-origin`.
 - `--session <name>` works on every command that sends traffic.
@@ -916,7 +927,7 @@ One gate covers every backend. Through an upstream proxy, teapot resolves the na
 **Ceilings.** teapot spends one counter, `requests`: one unit per request it generates (replay, `requests send`, crawl, scan, fuzz and the other jobs) and per relayed request whose destination it changed (`map-remote`, or an intercept edit of the destination). An edit to a request a client was sending anyway spends nothing (6.5). If the pass lists `requests`, it is enforced; if the pass has no such counter, the owner set no request limit and nothing is spent.
 
 - A hallpass spend takes a file lock, re-reads the pass, verifies the whole ledger and syncs to disk. That is right for six phone calls and too slow per request for a fuzzer, so the engine keeps one allocator for all jobs: it draws from hallpass in blocks (for example 100, shrinking as the ceiling nears) and hands exact units to whichever job asks, so several small jobs do not each strand most of a block. Single replays spend 1.
-- A command that needs a known number of requests at once reserves them all first: `flows race --times 20` obtains 20 units before it opens a connection, so a race is never half-run when the ceiling arrives.
+- A command that needs a known number of requests at once reserves them all first: `flows race --times 20` reserves the race's requests, and with `--macro` the earlier steps' units, before it opens a connection, so a race is never half-run when the ceiling arrives.
 - A block that is not used up stays spent. hallpass has no refund, and the count erring high is the safe direction.
 - When the ceiling is reached the job stops with the hallpass refusal message. The TUI header and `jobs list` show what is left.
 - Each block spend also re-checks window and revocation under the lock, which is a second path for revocation to land.
@@ -925,7 +936,7 @@ One gate covers every backend. Through an upstream proxy, teapot resolves the na
 
 **Scope and pass together.** Scope is host and path patterns and says what is interesting. The pass is addresses and says what is permitted. Attack traffic needs both. The pass's `hostname` fields grant nothing but are a good guess, so `teapot scope suggest` offers them, and `teapot scope add --from-pass` adds them together with the destinations' `names`, showing each entry before it is added. `teapot pass check <url>` explains a refusal in one line: which address the name resolved to and which rule refused it.
 
-**Evidence.** Every job and every audit-log entry records the pass ID and digest in force. Reports (`findings export`) open with the approval: owner, reference, operator, window, digest.
+**Evidence.** Every job and every audit-log entry records the pass ID and digest in force. Reports (`findings export`) open with the approval: owner, reference, operator, window, digest. The operator is `[report] operator` if set, else left out; never `$USER` (M5).
 
 **Pinned names.** `teapot hosts add app.example.test=192.0.2.10` fixes what a name resolves to for this project (useful on its own for staging hosts and virtual-host testing). The upstream connector looks here first, then asks the system resolver. With a pass attached, `teapot hosts suggest` resolves each `hostname` in the pass and each in-scope host, and offers to pin those whose address the pass lists. The operator confirms each one; the pass's text never decides what a name means, which is playpen's rule too.
 
@@ -985,11 +996,12 @@ Answered in M0 (spike 5, `notes/m0-spikes.md`): Chromium starts inside playpen's
 
 A finding claims something is wrong. A lead says "a person would look here". They are kept apart so that findings stay trustworthy and leads can be generous.
 
-- Produced by passive Lua rules (`t.lead{ id, title, weight, run = function(flow) … end }`), by the same host that runs passive checks, off the hot path.
+- Produced by passive Lua rules (`t.lead{ id, title, weight, run = function(flow) … end }`), by the same host that runs passive checks, off the hot path. Rules that compare flows (a value that differs between two sessions on the same endpoint; an endpoint in a script bundle never requested) are built into the engine over the site map and `authz_results`; they produce the same leads, ranked and dismissed the same way (M5). Reflection is a lead, never a finding.
 - Bundled rules: a parameter whose value looks like an object ID (numeric, UUID, encoded); a value that differs between two sessions on the same endpoint; a parameter that takes a URL, a file name or a file path; input reflected in the response; admin, debug, internal or versioned paths (`/v1/` when everything else is `/v3/`); state-changing requests with no CSRF defence; uploads; redirects driven by a parameter; verbose errors; GraphQL endpoints with introspection on; JWTs with unusual algorithms or claims; endpoints present in a script bundle but never requested; an OAuth flow with no `state`.
 - Ranked by weight, by how rarely the pattern appears in the project, and by whether the endpoint has been tested yet (fuzzed, scanned, replayed with edits).
 - Each lead names its follow-up command: `teapot authz compare 412 --sessions admin,user`, `teapot fuzz start 398 --at query:file --payloads traversal`.
-- `leads dismiss` takes a scope (this lead, this rule on this endpoint, this rule everywhere) so the list learns. `leads promote` turns one into a finding with your note.
+- `leads dismiss` takes a scope (this lead, this rule on this endpoint, this rule everywhere) so the list learns; a dismissal outlives the lead, so a lead raised again stays hidden. `leads promote` turns one into a finding with your note.
+- `findings list|show`, `leads list|show` and the TUI mask sensitive values as `params list` does (`--values` shows them).
 - In the TUI, a Leads tab and a marker on flows that have one.
 
 ### 9.7 Request minimiser and reproductions
@@ -1000,7 +1012,8 @@ A finding claims something is wrong. A lead says "a person would look here". The
 - "Same" means the status and the baseline-aware body similarity from the scanner (9.2), so content that varies on its own does not fool it. `--keep 'status:200 res.body:"role":"admin"'` replaces that with a filter the response must match.
 - Answers the everyday question of which cookie or header actually matters, and reports it: "needed: cookie `sid`, header `X-Tenant`; not needed: 14 others".
 - Request budget, pass spending and scope apply. Requests that are not GET or HEAD need `--yes`, since every probe repeats the action.
-- Every finding gets a minimised reproduction when the scan ends. `teapot findings repro 7` prints it as a `teapot requests send` line and a `curl` line; `--verify` sends it and says whether the finding still reproduces, which is also the retest command after a fix.
+- Every finding gets a minimised reproduction when the scan ends. The minimisation runs inside the scan's own request budget, at most `[scan] repro-max` requests per finding (default 32), on GET and HEAD unless the scan was started with `--methods all`. A finding whose minimisation did not run or did not finish keeps its evidence request as the reproduction and says `not minimised` (M5).
+- `teapot findings repro 7` prints it as a `curl` line and raw HTTP, complete (credentials included): it says so on stderr and writes `-o` files 0600. `--verify` sends it once through the finding's session (not a job; level 2 on a request that is not `GET` or `HEAD`) and says whether the finding still reproduces, which is also the retest command after a fix. `findings export` is redacted unless `--no-redact`.
 
 ### 9.8 Macros with automatic correlation
 
@@ -1034,7 +1047,8 @@ Both exist because teapot owns its HTTP stack down to the byte.
 - HTTP/2 (with M6): all requests on one connection, completed in a single packet.
 - `--with 415` races different requests against each other. `--macro … --step n` races one step of a sequence.
 - The result table groups responses by status and body so the anomaly stands out: "19 × 409 Conflict, 1 × 200 OK" is nothing; "20 × 200 OK" on a one-time coupon is a finding.
-- Needs the native backend. Counts as 20 requests against the pass.
+- Needs the native backend. Counts as 20 requests against the pass; with `--macro` the earlier steps' units are reserved with them (9.5). A race request is never retried. A race is a job (7.2) and needs `--yes` on a request that is not `GET` or `HEAD`.
+- `--once` states the action should succeed once: a race then records a `race-condition` finding when more than one response is in the success class (2xx, or the class of `--success <filter>`). Without it the result is the grouped table and advice naming `--once` (M5).
 
 **Request smuggling (M7).** `teapot smuggle probe <url>`.
 
@@ -1248,12 +1262,18 @@ Two names for what ships: M1 and M2 together are the **capture preview** (HTTP/1
 
 **M5. Find.**
 
-- Insertion points with classes. Passive and active check APIs. The bundled checks in 3.3.
-- Scan jobs with profiles, budgets, the probe-first stage and the timing lane. Fuzzer. Findings with stable fingerprints, exports (JSON, SARIF, Markdown). Findings and Jobs views.
-- Leads: rule API, bundled rules, ranking, Leads view.
-- Minimiser and `findings repro`. `flows race` (HTTP/1).
-- `--macro` on `fuzz` and `scan`.
-- Testbed, third part: one planted instance of each bundled check, clean control pages, a one-time coupon, an endpoint with random 100 to 400 ms jitter beside one that really sleeps.
+- Foundation: one migration (schema version 8, `v8_m5.sql`: findings, evidence, leads, lead flows and dismissals, endpoint tests, fuzz results, the passive watermark, `flows.shape_key`), the findings and leads store with stable fingerprints and `has:finding`, the module tree and slots. Layout, owners, lanes and merge waves: `notes/m5-layout.md`; plan fixes and the lead's answers: `notes/m5-plan-fixes.md`.
+- Insertion points with classes and ids, nested values, writing payloads back (`--at`, `§markers§`) through the edit language, with a fuzz target. Baselines and the baseline-aware differ. The scan planner: profiles, ambient points once per host and session, the estimate.
+- Check host: one error shape `{code, reason, message, fix}` in both states; `t.check.passive|active` and the check registry with `checks list|show`; the passive runner behind the writer (watermark, scope, the origins of 3.3, `not-in-passive`), with health per check ID; the active `ctx` (`ctx:send`, `ctx:baseline`, `ctx:differs`, `ctx:report`) drawing from the job's budget; `t.lead`, `t.findings`, `t.html`; templates, lint and structured listings for checks and leads.
+- Scan jobs: the job (GET and HEAD unless `--methods all --yes`, the method-skipped points always named with the command that includes them), the probe-first stage, the timing lane (an exclusive per-host lane in the jobs' admit, `ctx:timing`, never retried), reproductions at scan end inside the budget (`[scan] repro-max`), `scan start --passive` over history, `--macro` on scan and fuzz, and the built-in `authz.idor` check over `authz compare`.
+- The bundled checks of 3.3: passive headers, cookies and CORS; disclosure and transport; JWT and CSRF; active reflected XSS, SQL injection, OS command injection, SSTI, path traversal, XXE, open redirect and CRLF, host header and CORS reflection, exposed files.
+- Findings: the recorder (fingerprint, grouping, evidence, endpoint tests), `findings list|show|dismiss`, `findings export --as json|sarif|markdown` (redacted, the approval header with `[report] operator`), `findings repro` and `--verify`.
+- Leads: the model, rank, dismiss scopes and promotion; the bundled per-flow rules in Lua and the cross-flow rules in the engine; `leads list|show|dismiss|promote`.
+- Fuzzer: payload sources (bundled lists, files, ranges, `cmd:<name>`), the fuzz job with modes, match and extract rules and `fuzz status|results|stop`, `--preset content`. Minimiser and `flows minimise`. The race engine and `flows race` (HTTP/1, `--once`). Each is a job with its own origin.
+- TUI: Findings (key 5), Leads (key 6) with a marker on flows, Jobs (key 7, replacing the M4 jobs overlay), the header's findings count and a scan dialog.
+- Testbed, third part: one planted instance of each bundled check with a fix switch, clean control pages and a catalogue of what each should and should not find, a one-time coupon, an endpoint with random 100 to 400 ms jitter beside one that really sleeps.
+- Suites: false positives on the clean pages and the jitter endpoint, budget and containment of every M5 job, credential leakage of every M5 output, CLI snapshots, schemas and the five guide topics (scan, findings, leads, fuzz, checks).
+- Carried from M4 review and benchmarks: `params list` by name on a covering index; `shape:` narrowing through `flows.shape_key`; `macros check` flags a stale literal; the browser crawl as a header session; the gate extracts a request's names once.
 - Exit: `teapot scan start --wait` against the testbed finds every planted issue with no false positives on its clean pages or its jittery endpoint; the run stays inside its request budget; each finding's reproduction passes `--verify`; `flows race` finds the coupon race.
 
 **M6. Harden and widen.**

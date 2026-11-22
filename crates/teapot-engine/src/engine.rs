@@ -480,6 +480,14 @@ pub struct EngineCtx {
     /// The listener mode the engine runs in, from `--mode` or `proxy.mode`.
     /// Fixed for the engine's life: changing it needs a restart.
     pub mode: teapot_core::mode::Mode,
+    // M5 fields (notes/m5-layout.md), one per bone under its slot.
+    // bn-2324: the check registry (`crate::checks`), rebuilt on `scripts reload`.
+
+    // bn-hga0: the passive follower's handle and backlog (`crate::checks::passive`).
+
+    // bn-89xq: the findings recorder (`crate::findings`) and its event sender.
+
+    // bn-2l53: the leads engine (`crate::leads`); bn-mnn6 runs inside it.
 }
 
 /// The runtime handle the task counts of `proxy status` come from.
@@ -579,6 +587,12 @@ impl EngineCtx {
 
         // bn-1752: the macro being recorded, if any.
         health.macro_recording = self.macro_recorder.status();
+        // M5 (notes/m5-layout.md): status fields, one slot per bone.
+        // bn-hga0: `pending.passive_backlog`.
+
+        // bn-gmw9: the disabled checks and lead rules (`Health::disabled`).
+
+        // bn-89xq: the findings count by severity, for the TUI header.
         health
     }
 }
@@ -1161,6 +1175,16 @@ pub fn run(
 
     // bn-ouw4: the listener mode from `--mode` or `proxy.mode` (`crate::modes`).
     let listener_mode = proxy.mode.clone();
+    // M5 start-up steps (notes/m5-layout.md): one call per bone under its slot.
+    // bn-2324: build the check registry from the loaded scripts and the built-ins.
+
+    // bn-89xq: the findings recorder over `capture`.
+
+    // bn-2l53: the leads engine over `capture` and the recorder.
+
+    // bn-hga0: start the passive follower behind the writer (after the
+    // registry, the recorder and the leads engine; `[checks]`).
+
     let engine_ctx = Arc::new(EngineCtx {
         instance: instance.clone(),
         project_id,
@@ -1231,6 +1255,14 @@ pub fn run(
 
         // bn-ouw4: the listener mode.
         mode: listener_mode,
+        // M5 fields (notes/m5-layout.md), as in the struct.
+        // bn-2324: the check registry.
+
+        // bn-hga0: the passive follower.
+
+        // bn-89xq: the findings recorder.
+
+        // bn-2l53: the leads engine.
     });
     // The Lua threads run from here on: a failure now stops them (bn-2rim).
     let registry = match crate::commands::engine_registry(&engine_ctx) {
@@ -1271,6 +1303,11 @@ pub fn run(
             return Err(EngineError::ChallengeSignatures(e.to_string()));
         }
     }
+    // M5 (notes/m5-layout.md): what needs the finished context or registry.
+    // bn-2324: the check registry follows each script load (as bn-1jao's
+    // signatures do above).
+
+    // bn-2hj1: hand the check runner the scan's context (`crate::lua::ops::check`).
 
     // bn-6keo: the script commands join the registry's dynamic layer (`crate::lua::commands`).
     // bn-3vtc: the first load of the scripts, once the above are in place (`crate::lua::loader`).
@@ -1523,6 +1560,8 @@ pub fn run(
 
                 // bn-2de1: stop the site-map follower (it resumes from its watermark).
                 stop_ctx.discovery.shutdown();
+                // M5 (notes/m5-layout.md): teardown steps, one slot per bone.
+                // bn-hga0: stop the passive follower (it resumes from its watermark).
             },
         )
         .await;

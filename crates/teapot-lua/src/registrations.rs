@@ -22,6 +22,11 @@ pub struct Registrations {
     /// `t.challenge.signature(...)` calls (bn-1jao): data, compiled by the
     /// engine into the challenge matcher while the script runs.
     pub signatures: Vec<SignatureReg>,
+    // M5 (notes/m5-layout.md): one field per bone, under its own slot (the
+    // type defaults, so every `Registrations { .. }` keeps building).
+    // bn-2324: `checks: Vec<CheckReg>` (`t.check.passive|active`).
+
+    // bn-3jf5: `leads: Vec<LeadReg>` (`t.lead`).
 }
 
 /// One `t.challenge.signature{...}` (bn-1jao), already checked with

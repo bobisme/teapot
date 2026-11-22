@@ -1,0 +1,8 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: text
+---
+Write and run your own check
+
+1. Checks are scripts: see what is loaded
+   teapot scripts list

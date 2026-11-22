@@ -1236,7 +1236,7 @@ const NOT_PRINTED: &[(&str, &str)] = &[(
 
 /// Every `"teapot <command>..."` literal of `text` outside comments and
 /// `#[cfg(test)]`, with each `{...}` written `{}`.
-fn printed_in(text: &str, infos: &[teapot_api::registry::CommandInfo]) -> Vec<String> {
+pub fn printed_in(text: &str, infos: &[teapot_api::registry::CommandInfo]) -> Vec<String> {
     let mut out = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim_start();
@@ -1276,7 +1276,7 @@ fn printed_in(text: &str, infos: &[teapot_api::registry::CommandInfo]) -> Vec<St
     out
 }
 
-fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+pub fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
     if dir.is_file() {
         out.push(dir.to_owned());
         return;

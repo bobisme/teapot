@@ -17,25 +17,36 @@
 
 // M4 (notes/m4-layout.md, bn-1d7b): one handler file per new types file in
 // `teapot_api::commands`, same name and owner.
+// M5 (notes/m5-layout.md, bn-2qw2): the same for checks, findings,
+// findings_export, findings_repro, flows_minimise, flows_race, fuzz, leads,
+// scan.
 pub mod authz_compare;
 pub mod authz_matrix;
 pub mod browser;
 pub mod ca;
+pub mod checks;
 pub mod clients;
 pub mod config;
 pub mod crawl;
 pub mod doctor;
+pub mod findings;
+pub mod findings_export;
+pub mod findings_repro;
 pub mod flows;
 pub mod flows_annotate;
 pub mod flows_diff;
 pub mod flows_import;
+pub mod flows_minimise;
+pub mod flows_race;
 pub mod flows_replay;
 // bn-wyh7: flows replay --macro NAME --step N.
 pub mod flows_replay_macro;
 pub mod flows_values;
+pub mod fuzz;
 pub mod hosts;
 pub mod intercept;
 pub mod jobs;
+pub mod leads;
 pub mod lua_eval;
 pub mod macros;
 pub mod macros_check;
@@ -49,6 +60,7 @@ pub mod proxy;
 pub mod requests;
 pub mod rules;
 pub mod run;
+pub mod scan;
 pub mod scope;
 pub mod scope_suggest;
 pub mod script_commands;
@@ -241,6 +253,24 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // bn-1ocx: macros verify (needs an engine: no line).
     // bn-32p3: crawl status (from the store, if offline).
     Registry::register::<teapot_api::commands::crawl::CrawlStatus>,
+    // M5 (notes/m5-layout.md): each bone adds its lines directly under its own
+    // slot; a command that needs an engine has no line here (say so).
+    // bn-2324: checks list|show (from the scripts on disk).
+
+    // bn-2abw: findings list|show|dismiss.
+
+    // bn-2zjr: findings export.
+
+    // bn-29js: findings repro (without --verify).
+
+    // bn-1ae3: leads list|show|dismiss|promote.
+
+    // bn-8gw9: scan status (from the store).
+
+    // bn-1hcj: fuzz status|results (from the store).
+
+    // bn-31fz: flows race (needs an engine: no line).
+    // bn-ouj1: flows minimise (needs an engine: no line).
 ];
 
 /// The handlers of a running engine, with [`EngineCtx`] as context. Add one
@@ -405,6 +435,24 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::crawl::CrawlStart>,
     Registry::register::<teapot_api::commands::crawl::CrawlStatus>,
     Registry::register::<teapot_api::commands::crawl::CrawlStop>,
+    // M5 (notes/m5-layout.md): each bone adds its lines directly under its own slot.
+    // bn-2324: checks list|show.
+
+    // bn-2abw: findings list|show|dismiss.
+
+    // bn-2zjr: findings export.
+
+    // bn-29js: findings repro.
+
+    // bn-1ae3: leads list|show|dismiss|promote.
+
+    // bn-8gw9: scan start|status|stop.
+
+    // bn-1hcj: fuzz start|status|results|stop.
+
+    // bn-31fz: flows race.
+
+    // bn-ouj1: flows minimise.
 ];
 
 /// The registry a running engine serves on its control socket. Its audit rows
@@ -436,6 +484,8 @@ pub fn engine_registry(engine: &EngineCtx) -> Result<Registry<EngineCtx>, Regist
     // M4 (notes/m4-layout.md): registry middleware, one slot per bone.
     // bn-2ife: the `[sessions] default` session for sending commands that
     // name none (if it is done as a prepare step rather than in each handler).
+    // M5 (notes/m5-layout.md): no M5 bone adds middleware; a bone that finds
+    // it needs one says so in its report and takes a line here.
     Ok(registry)
 }
 

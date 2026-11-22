@@ -9,26 +9,37 @@
 // M4 (notes/m4-layout.md, bn-1d7b): authz_compare, authz_matrix, crawl, jobs,
 // macros, macros_check, macros_record, macros_run, macros_verify, params,
 // sessions, sessions_capture, sessions_check, sitemap; owners in each file.
+// M5 (notes/m5-layout.md, bn-2qw2): checks, findings, findings_export,
+// findings_repro, flows_minimise, flows_race, fuzz, leads, scan; owners in
+// each file.
 pub mod authz_compare;
 pub mod authz_matrix;
 pub mod browser;
 pub mod ca;
+pub mod checks;
 pub mod clients;
 pub mod config;
 pub mod crawl;
 pub mod debug;
 pub mod decode;
 pub mod doctor;
+pub mod findings;
+pub mod findings_export;
+pub mod findings_repro;
 pub mod flows;
 pub mod flows_annotate;
 pub mod flows_diff;
 pub mod flows_import;
+pub mod flows_minimise;
+pub mod flows_race;
 pub mod flows_replay;
 pub mod flows_values;
+pub mod fuzz;
 pub mod guide;
 pub mod hosts;
 pub mod intercept;
 pub mod jobs;
+pub mod leads;
 pub mod lua_eval;
 pub mod macros;
 pub mod macros_check;
@@ -42,6 +53,7 @@ pub mod proxy;
 pub mod requests;
 pub mod rules;
 pub mod run;
+pub mod scan;
 pub mod schema;
 pub mod scope;
 pub mod scope_suggest;
@@ -227,6 +239,24 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of::<crawl::CrawlStart>,
     CommandInfo::of::<crawl::CrawlStatus>,
     CommandInfo::of::<crawl::CrawlStop>,
+    // M5 (notes/m5-layout.md): each bone adds its lines directly under its own slot.
+    // bn-2324: checks list|show.
+
+    // bn-2abw: findings list|show|dismiss.
+
+    // bn-2zjr: findings export.
+
+    // bn-29js: findings repro.
+
+    // bn-1ae3: leads list|show|dismiss|promote.
+
+    // bn-8gw9: scan start|status|stop.
+
+    // bn-1hcj: fuzz start|status|results|stop.
+
+    // bn-31fz: flows race.
+
+    // bn-ouj1: flows minimise.
 ];
 
 /// The descriptions of every public command.

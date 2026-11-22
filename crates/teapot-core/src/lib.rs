@@ -9,7 +9,10 @@
 
 // M4 (notes/m4-layout.md, bn-1d7b): authz, challenge, cookie, correlate,
 // crawl, discover, html, macros, mode, session, shape; owners in each file.
+// M5 (notes/m5-layout.md, bn-2qw2): baseline, findings, fuzz, leads,
+// minimise, points, scan; owners in each file.
 pub mod authz;
+pub mod baseline;
 pub mod challenge;
 pub mod codec;
 pub mod codec_text;
@@ -22,13 +25,19 @@ pub mod dirs;
 pub mod discover;
 pub mod edit;
 pub mod filter;
+pub mod findings;
 pub mod flow;
+pub mod fuzz;
 pub mod html;
+pub mod leads;
 pub mod macros;
+pub mod minimise;
 pub mod mode;
 pub mod names;
 // bn-272e (M3, notes/m3-layout.md): noise classification.
 pub mod noise;
+pub mod points;
+pub mod scan;
 pub mod scope;
 pub mod session;
 pub mod shape;

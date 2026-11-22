@@ -19,6 +19,8 @@
 //! Owner: bn-148.
 
 pub mod curl;
+// bn-2zjr (M5, notes/m5-layout.md): findings export as JSON, SARIF, Markdown.
+pub mod findings;
 pub mod har;
 pub mod httpie;
 pub mod msg;

@@ -1,0 +1,8 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: text
+---
+Read, verify and report findings
+
+1. The flows behind any finding
+   teapot flows list has:finding

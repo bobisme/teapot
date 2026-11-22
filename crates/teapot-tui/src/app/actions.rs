@@ -104,6 +104,12 @@ pub const SITEMAP: &str = "sitemap";
 // bn-1upj: the Sessions view (`SESSIONS`).
 /// The Sessions view (bn-1upj).
 pub const SESSIONS: &str = "sessions";
+// M5 (notes/m5-layout.md): each view bone adds its context under its slot.
+// bn-3u30: the Findings view (`FINDINGS`).
+
+// bn-26xc: the Leads view (`LEADS`).
+
+// bn-20dy: the Jobs view (`JOBS`).
 
 /// What an action does.
 #[derive(Debug, Clone, Copy)]
@@ -912,6 +918,17 @@ pub const ACTIONS: &[ActionDef] = &[
     .keys(&[(EDITOR, "Ctrl+t")])
     .hint("session")
     .help("Choose the session the send goes as: default, each session, anon, none"),
+    // M5 (notes/m5-layout.md): each bone adds its lines directly under its own
+    // slot. The view keys: 5 Findings, 6 Leads, 7 Jobs.
+    // bn-3u30: Findings view (show it, move, dismiss, export, repro --verify).
+
+    // bn-26xc: Leads view (show it, move, Enter to the `:` line, dismiss).
+
+    // bn-20dy: Jobs view (show it, move, stop; the header's `jobs: N` opens
+    // it, replacing bn-31vi's overlay action above).
+
+    // bn-294t: `s` on a flow opens the scan dialog.
+
     // bn-1cq: quit behaviour.
     // bn-s1oc: a paused flow is a row of the table; Enter edits it. Last, so
     // a narrow footer drops it first.

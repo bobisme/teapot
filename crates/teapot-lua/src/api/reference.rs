@@ -39,12 +39,16 @@ pub struct ApiEntry {
 /// Every documented field. One slot per bone.
 pub const REFERENCE: &[ApiEntry] = &[
     // bn-3pqx: the APIs of later milestones.
+    // M5 (notes/m5-layout.md): each bone deletes only its own entry and keeps
+    // the comment line above it, so the two deletions never touch.
+    // bn-2324: the "later" t.check.
     ApiEntry {
         name: "t.check",
         availability: Availability::Later("M5"),
         signature: "t.check.passive{...}, t.check.active{...}",
         summary: "passive and active checks",
     },
+    // bn-3jf5: the "later" t.lead and t.findings.
     ApiEntry {
         name: "t.lead",
         availability: Availability::Later("M5"),
@@ -683,6 +687,15 @@ pub const REFERENCE: &[ApiEntry] = &[
     crate::api::sessions::REFERENCE[2],
     // bn-1jao: t.challenge.signature.
     crate::api::challenge::REFERENCE,
+    // M5 (notes/m5-layout.md): each bone adds its rows directly under its own
+    // slot and removes its M3 "later" row above.
+    // bn-2324: t.check.passive, t.check.active.
+
+    // bn-2hj1: the active check's ctx (bn-bgg0 adds ctx:timing to its rows).
+
+    // bn-3jf5: t.lead, t.findings.list, t.findings.get.
+
+    // bn-hpz2: t.html.parse and the document's methods.
 ];
 
 /// The entry named `name`.

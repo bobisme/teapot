@@ -26,7 +26,36 @@ pub struct Bundled {
 }
 
 /// The bundled scripts, in load order.
-pub const ALL: &[Bundled] = &[];
+pub const ALL: &[Bundled] = &[
+    // M5 (notes/m5-layout.md): each bone adds its rows directly under its own
+    // slot, one file per row in `crates/teapot-lua/bundled/`, named by the
+    // check family (`passive-headers.lua`, `active-xss.lua`, ...).
+    // bn-3j26: passive security headers, cookies, CORS.
+
+    // bn-3cr6: passive information disclosure and transport.
+
+    // bn-zuh1: passive JWT and CSRF.
+
+    // bn-1fcx: lead rules (per flow).
+
+    // bn-1yet: active reflected XSS.
+
+    // bn-3v0p: active SQL injection.
+
+    // bn-1stm: active OS command injection.
+
+    // bn-4xv0: active server-side template injection.
+
+    // bn-3s39: active path traversal.
+
+    // bn-3bdi: active XXE.
+
+    // bn-j2ux: active open redirect, CRLF, header injection.
+
+    // bn-3vn4: active host header injection, CORS origin reflection.
+
+    // bn-1455: active exposed files.
+];
 
 /// The bundled modules (`require("<name>")` from any script).
 pub const LIBRARY: &[Bundled] = &[];
