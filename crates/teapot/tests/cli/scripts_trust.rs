@@ -653,6 +653,14 @@ fn scripts_run_runs_a_trusted_project_script_and_refuses_it_once_changed() {
             .is_some_and(|m| m.contains("changed since it was trusted")),
         "{refused}"
     );
+    // bn-1vri: the engine's trust watcher also sees the changed file, within
+    // its watch interval, and disables the running script; a load runs while
+    // it does, and `scripts reload` then answers `reload-busy` (the right
+    // answer: try again). Which of the two gets there first depends on the
+    // machine's load, so wait for the watcher's own log line (hang guard
+    // only) and reload after it; the watcher always acts, as the script is
+    // running.
+    w.wait_for_log("a running project script was disabled");
     w.json(&["scripts", "reload"], 0);
     let listed = w.json(&["scripts", "list"], 0);
     let project = row(&listed, "project");
