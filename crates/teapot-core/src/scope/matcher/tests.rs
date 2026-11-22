@@ -731,3 +731,236 @@ fn a_port_or_scheme_refusal_names_the_narrow_entry() {
         Some("teapot scope add other.example")
     );
 }
+
+/// bn-3dh0: `Scope::check` as it was before the names could be passed in
+/// (it read them itself), kept verbatim as the reference the differential
+/// test below holds the new code to. Test-only.
+fn reference_check(
+    scope: &Scope,
+    request: &Request,
+    facts: &ConnectionFacts,
+    destination: Option<&Destination>,
+) -> Result<(), OutOfScope> {
+    let Some(destination) = destination else {
+        return Err(OutOfScope {
+            reason: Reason::NoDestination,
+            source: None,
+            host: None,
+            origin: None,
+        });
+    };
+    let mut names = vec![(
+        ScopeSource::Destination,
+        canonicalize_server_name(destination.host.as_bytes()),
+    )];
+    names.extend(
+        extract_names(request, facts)
+            .names
+            .into_iter()
+            .map(|n| (ScopeSource::Wire(n.source), n.host)),
+    );
+    if scope.is_empty() {
+        let (source, host) = names
+            .into_iter()
+            .find_map(|(s, h)| h.ok().map(|h| (s, h)))
+            .map_or((None, None), |(s, h)| (Some(s), Some(h)));
+        return Err(OutOfScope {
+            reason: Reason::EmptyScope,
+            source,
+            host,
+            origin: None,
+        });
+    }
+    let facts = Facts {
+        scheme: destination.scheme,
+        ports: ports(request, facts, destination.port),
+        paths: path_readings(request),
+    };
+    for (source, host) in names {
+        let host = match host {
+            Ok(host) => host,
+            Err(e) => {
+                return Err(OutOfScope {
+                    reason: Reason::Unreadable(e),
+                    source: Some(source),
+                    host: None,
+                    origin: None,
+                });
+            }
+        };
+        if scope.entries().iter().any(|e| e.covers(&host, &facts)) {
+            continue;
+        }
+        let (reason, origin) = if scope.covers_host(&host) {
+            let narrow = (facts.scheme, destination.port);
+            let covers = ScopeEntry::origin(&host, narrow.0, narrow.1).covers(&host, &facts);
+            (Reason::NotCovered, covers.then_some(narrow))
+        } else {
+            (Reason::HostNotCovered, None)
+        };
+        return Err(OutOfScope {
+            reason,
+            source: Some(source),
+            host: Some(host),
+            origin,
+        });
+    }
+    Ok(())
+}
+
+/// Host texts as they appear in a destination, a `Host` header, an
+/// authority or an SNI: ports, IP literals, IDNA and mixed case, trailing
+/// dots, userinfo, escapes, a full stop variant, empty.
+fn nasty_host() -> impl Strategy<Value = &'static str> {
+    proptest::sample::select(vec![
+        "app.test",
+        "APP.Test",
+        "app.test.",
+        "app.test:80",
+        "app.test:8080",
+        "App.Test:443",
+        "other.test",
+        "sub.app.test",
+        "b\u{fc}cher.test",
+        "B\u{dc}CHER.test",
+        "xn--bcher-kva.test",
+        "xn--bcher-kva.test.",
+        "app\u{3002}test",
+        "app%2etest",
+        "user@app.test",
+        "user:pw@app.test:443",
+        "127.0.0.1",
+        "127.0.0.1:18481",
+        "127.0.0.2",
+        "[::1]",
+        "[::1]:8443",
+        "[::2]",
+        "0x7f.1",
+        "*.test",
+        "xn--",
+        "a b",
+        "",
+    ])
+}
+
+fn nasty_target() -> impl Strategy<Value = String> {
+    let path = proptest::sample::select(vec!["", "/", "/a", "/a/../b", "/%2e%2e/x", "/b?x", "?q"]);
+    let scheme = proptest::sample::select(vec!["http", "HTTPS", "https", "ftp"]);
+    prop_oneof![
+        path.clone().prop_map(|p| format!("/{p}")),
+        Just("*".to_owned()),
+        nasty_host().prop_map(str::to_owned),
+        (scheme, nasty_host(), path).prop_map(|(s, h, p)| format!("{s}://{h}{p}")),
+    ]
+}
+
+fn nasty_scope() -> impl Strategy<Value = Scope> {
+    let entry = proptest::sample::select(vec![
+        "app.test",
+        "app.test +subs",
+        "other.test",
+        "bücher.test",
+        "http://app.test:8080",
+        "https://app.test",
+        "127.0.0.1",
+        "127.0.0.1:18481",
+        "[::1]",
+        "https://[::1]:8443",
+    ]);
+    proptest::collection::vec(entry, 0..4).prop_map(|entries| scope(&entries))
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(8192))]
+
+    /// bn-3dh0: handing `check_extracted` the request's names, and the
+    /// `check` that extracts them itself, both give the verdict of the old
+    /// `check` for every request, scope and destination: the same `Ok`, or
+    /// the same `OutOfScope` (reason, source, host, narrow origin).
+    #[test]
+    fn extracting_once_gives_the_old_verdict(
+        method in proptest::sample::select(vec!["GET", "CONNECT", "connect", "OPTIONS"]),
+        target in nasty_target(),
+        hosts in proptest::collection::vec(nasty_host(), 0..3),
+        no_line: bool,
+        connect_authority in proptest::option::of(nasty_host()),
+        client_sni in proptest::option::of(nasty_host()),
+        server_sni in proptest::option::of(nasty_host()),
+        scope in nasty_scope(),
+        dest_host in nasty_host(),
+        dest_port in proptest::sample::select(vec![80_u16, 443, 8080, 8443, 18481]),
+        https_dest: bool,
+        no_destination in proptest::bool::weighted(0.05),
+    ) {
+        let mut r = request(method, &target, &hosts);
+        if no_line {
+            r.line = None;
+        }
+        let tls = |name: &str| TlsFacts {
+            version: "TLSv1_3".to_owned(),
+            cipher: "TLS13_AES_128_GCM_SHA256".to_owned(),
+            sni: Some(name.to_owned()),
+            alpn: None,
+        };
+        let facts = ConnectionFacts {
+            connect_authority: connect_authority.map(WireBytes::from),
+            client_tls: client_sni.map(tls),
+            server_tls: server_sni.map(|n| crate::flow::connection::ServerTls {
+                facts: tls(n),
+                chain: Vec::new(),
+                verification: crate::flow::connection::Verification::Verified,
+            }),
+            ..ConnectionFacts::default()
+        };
+        let scheme = if https_dest { Scheme::Https } else { Scheme::Http };
+        let d = dest(scheme, dest_host, dest_port);
+        let d = (!no_destination).then_some(&d);
+        let old = reference_check(&scope, &r, &facts, d);
+        prop_assert_eq!(&scope.check(&r, &facts, d), &old);
+        prop_assert_eq!(
+            &scope.check_extracted(&r, &facts, d, &extract_names(&r, &facts)),
+            &old
+        );
+    }
+}
+
+/// bn-3dh0: what one originated gate call costs in UTS 46 passes on the
+/// benchmark's request (`GET http://127.0.0.1:<port>/hello`, `Host` the
+/// same; `notes/m4-perf.md`, section C). Before: the pass check, the
+/// spelling rule and `Scope::check` each extracted the names. Now the gate
+/// extracts once and `check_extracted` takes them.
+#[test]
+fn an_originated_gate_call_reads_the_names_once() {
+    use crate::names::canonical::tests::uts46_calls;
+    let facts = ConnectionFacts::default();
+    let s = scope(&["127.0.0.1", "app.test"]);
+    for (target, host, d, per_extraction) in [
+        (
+            "http://127.0.0.1:18481/hello",
+            "127.0.0.1:18481",
+            "127.0.0.1",
+            2,
+        ),
+        // A name is read twice (the fixed-point check), so twice the cost.
+        ("http://app.test/hello", "app.test", "app.test", 4),
+    ] {
+        let r = request("GET", target, &[host]);
+        let d = dest(Scheme::Http, d, if host.contains(':') { 18481 } else { 80 });
+        // The destination, an address: one pass; a name: two.
+        let dest_cost = per_extraction / 2;
+        let (old, old_verdict) = uts46_calls(|| {
+            // The three extractions of the old gate call.
+            let _for_the_pass = extract_names(&r, &facts);
+            let _for_the_spelling = extract_names(&r, &facts);
+            reference_check(&s, &r, &facts, Some(&d))
+        });
+        let (new, new_verdict) = uts46_calls(|| {
+            let extraction = extract_names(&r, &facts);
+            s.check_extracted(&r, &facts, Some(&d), &extraction)
+        });
+        assert_eq!(old_verdict, Ok(()));
+        assert_eq!(new_verdict, Ok(()));
+        assert_eq!(old, 3 * per_extraction + dest_cost, "{target}: before");
+        assert_eq!(new, per_extraction + dest_cost, "{target}: after");
+    }
+}

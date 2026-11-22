@@ -104,7 +104,7 @@ impl Gate {
         };
         let extraction = extract_names(query.request, query.facts);
         let permit = self.check_request(&extraction, query.provenance.policy())?;
-        self.scope_check(&query)?;
+        self.scope_check(&query, &extraction)?;
         Ok(permit)
     }
 

@@ -339,3 +339,49 @@ notes/m4-perf/t.sh 3 --project $P sitemap show big.test --filter method:GET
 notes/m4-perf/t.sh 5 --project $P flows list shape:s1-fa300eef0f854fe078e63679f98996c5   # busy page
 notes/m4-perf/t.sh 5 --project $P flows list shape:s1-f27e3a0fbd224e285e46e0b9157c4077   # quiet page
 ```
+
+## C. The gate reads a request's names once (bn-3dh0)
+
+Before: for an originated request `Gate::permit_for` ran `extract_names` for
+the pass check, `check_originated` ran it again for the spelling rule, and
+`Scope::check` canonicalised the destination and ran it a third time. On the
+benchmark's request (`GET http://127.0.0.1:P/hello`, `Host` the same) that
+is 3 x 2 + 1 = 7 UTS 46 passes per gate call (an address costs 1 per read;
+a host name costs 2, the fixed-point check, so 3 x 4 + 2 = 14 for
+`http://app.test/hello`). The HTTP/1 loop calls the gate twice per request.
+
+Now: `permit_for` extracts once and passes the `Extraction` by reference to
+`gate::scope::check_originated_extracted` and `Scope::check_extracted`
+(`check_originated`, `Scope::check`, `dry_check`, `dry_check_raw` and
+`permit_raw` keep their signatures; the last three also read once per
+request now). 2 + 1 = 3 passes per call on the bench request (4 + 2 = 6 for
+a host name). Nothing is cached between requests; the names live for one
+decision.
+
+| request | passes before | passes after |
+|---|---|---|
+| `http://127.0.0.1:18481/hello`, Host the same | 7 | 3 |
+| `http://app.test/hello`, Host the same | 14 | 6 |
+
+Counted in `scope::matcher::tests::an_originated_gate_call_reads_the_names_once`
+(teapot-core; a deterministic count, no clock).
+
+Why the decision cannot differ:
+
+- `scope::matcher::tests::extracting_once_gives_the_old_verdict` (8,192
+  cases) keeps the old `Scope::check` body as `reference_check` and holds
+  `check` and `check_extracted` to it: same `Ok` or same `OutOfScope`
+  (reason, source, host, narrow origin).
+- `gate::scope::differential::the_gate_decides_as_it_did_before` (4,096
+  cases) keeps the old `permit_for`, `check_originated`, `dry_check`,
+  `dry_check_raw` and `permit_raw` and compares the same `Permit` or the same
+  `Refusal` (code, message, fix), on a bound and an unbound gate, with
+  relayed, job, replay and edited (content, destination) provenances.
+  Generators: method (GET, CONNECT in two cases, OPTIONS), target (origin,
+  `*`, authority, absolute with http/HTTPS/ftp), 0 to 2 `Host` headers, an
+  absent request line, `CONNECT` authority and client and upstream SNI, a
+  scope of 0 to 3 entries, destination host, port and scheme. Hosts come from
+  a list with ports, IP literals, IDNA and mixed case, trailing dots,
+  userinfo, an escape, a full-stop variant, empty and junk.
+- Both were checked against mutants (the first wire name dropped from the
+  scope's names; the spelling rule dropped): each fails.

@@ -55,7 +55,7 @@ use super::Scope;
 use super::entry::{ScopeEntry, explicit_port, host_text};
 use crate::flow::{ConnectionFacts, Destination, Flow, Request, Scheme};
 use crate::names::canonical::{NameError, WireHost, canonicalize_server_name};
-use crate::names::extract::{NameSource, extract_names};
+use crate::names::extract::{Extraction, NameSource, extract_names};
 
 /// Most bytes of a path looked at; a longer path is not read (no path).
 pub const MAX_PATH_BYTES: usize = 64 * 1024;
@@ -210,6 +210,32 @@ impl Scope {
         facts: &ConnectionFacts,
         destination: Option<&Destination>,
     ) -> Result<(), OutOfScope> {
+        // No destination is refused before any name is read.
+        let extraction = if destination.is_some() {
+            extract_names(request, facts)
+        } else {
+            Extraction::default()
+        };
+        self.check_extracted(request, facts, destination, &extraction)
+    }
+
+    /// [`Scope::check`] with the request's names already extracted.
+    ///
+    /// The caller read them once (`extraction` must be
+    /// `extract_names(request, facts)`, the same request and facts) and the
+    /// verdict is the same. The gate reads the names once for the pass, the
+    /// spelling rule and this check.
+    ///
+    /// # Errors
+    ///
+    /// As [`Scope::check`].
+    pub fn check_extracted(
+        &self,
+        request: &Request,
+        facts: &ConnectionFacts,
+        destination: Option<&Destination>,
+        extraction: &Extraction,
+    ) -> Result<(), OutOfScope> {
         let Some(destination) = destination else {
             return Err(OutOfScope {
                 reason: Reason::NoDestination,
@@ -223,10 +249,10 @@ impl Scope {
             canonicalize_server_name(destination.host.as_bytes()),
         )];
         names.extend(
-            extract_names(request, facts)
+            extraction
                 .names
-                .into_iter()
-                .map(|n| (ScopeSource::Wire(n.source), n.host)),
+                .iter()
+                .map(|n| (ScopeSource::Wire(n.source), n.host.clone())),
         );
         if self.is_empty() {
             let (source, host) = names

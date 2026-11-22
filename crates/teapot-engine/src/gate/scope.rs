@@ -157,9 +157,35 @@ pub fn check_originated(
     facts: &ConnectionFacts,
     destination: &Destination,
 ) -> Result<(), Refusal> {
-    let extraction = extract_names(request, facts);
-    not_canonical(&extraction)?;
-    check_scope(scope, request, facts, destination)
+    check_originated_extracted(
+        scope,
+        request,
+        facts,
+        destination,
+        &extract_names(request, facts),
+    )
+}
+
+/// [`check_originated`] with the request's names already extracted.
+///
+/// The caller read them once (`extraction` must be `extract_names(request,
+/// facts)` for these same arguments) and the verdict is the same. The gate
+/// reads the names once for the pass, the spelling rule and the scope.
+///
+/// # Errors
+///
+/// As [`check_originated`].
+pub fn check_originated_extracted(
+    scope: &Scope,
+    request: &Request,
+    facts: &ConnectionFacts,
+    destination: &Destination,
+    extraction: &Extraction,
+) -> Result<(), Refusal> {
+    not_canonical(extraction)?;
+    scope
+        .check_extracted(request, facts, Some(destination), extraction)
+        .map_err(|out| out_of_scope(&out, destination))
 }
 
 /// What a send's request-level check would refuse, without the pass.
@@ -178,8 +204,9 @@ pub fn dry_check(
     facts: &ConnectionFacts,
     destination: &Destination,
 ) -> Result<(), Refusal> {
-    super::decide::names_check(&extract_names(request, facts))?;
-    check_originated(scope, request, facts, destination)
+    let extraction = extract_names(request, facts);
+    super::decide::names_check(&extraction)?;
+    check_originated_extracted(scope, request, facts, destination, &extraction)
 }
 
 /// [`dry_check`] for raw bytes, in the order [`Gate::permit_raw`] checks
@@ -197,22 +224,25 @@ pub fn dry_check_raw(
 ) -> Result<(), Refusal> {
     let mut extraction = Extraction::default();
     for request in &raw_requests(bytes, at)? {
-        check_scope(scope, request, facts, destination)?;
-        extraction.names.extend(extract_names(request, facts).names);
+        let names = extract_names(request, facts);
+        check_scope(scope, request, facts, destination, &names)?;
+        extraction.names.extend(names.names);
     }
     super::decide::names_check(&extraction).map(drop)
 }
 
 /// The scope half of [`check_originated`] alone: every name judged by its
-/// canonical form, with no spelling rule (a raw send's, bn-2gv).
+/// canonical form, with no spelling rule (a raw send's, bn-2gv). `names` is
+/// `extract_names(request, facts)`.
 fn check_scope(
     scope: &Scope,
     request: &Request,
     facts: &ConnectionFacts,
     destination: &Destination,
+    names: &Extraction,
 ) -> Result<(), Refusal> {
     scope
-        .check(request, facts, Some(destination))
+        .check_extracted(request, facts, Some(destination), names)
         .map_err(|out| out_of_scope(&out, destination))
 }
 
@@ -332,15 +362,20 @@ impl Gate {
 
     /// The scope half of [`Gate::permit_for`]: nothing for relayed traffic,
     /// [`check_originated`] on the current scope otherwise. Counted.
-    pub(super) fn scope_check(&self, query: &GateQuery<'_>) -> Result<(), Refusal> {
+    pub(super) fn scope_check(
+        &self,
+        query: &GateQuery<'_>,
+        extraction: &Extraction,
+    ) -> Result<(), Refusal> {
         if query.provenance.is_relayed() {
             return Ok(());
         }
-        check_originated(
+        check_originated_extracted(
             &self.inner.scope.current(),
             query.request,
             query.facts,
             query.destination,
+            extraction,
         )
         .map_err(|r| self.refuse(r))
     }
@@ -374,8 +409,9 @@ impl Gate {
         let scope = self.inner.scope.current();
         let mut extraction = Extraction::default();
         for request in &requests {
-            check_scope(&scope, request, facts, destination).map_err(|r| self.refuse(r))?;
-            extraction.names.extend(extract_names(request, facts).names);
+            let names = extract_names(request, facts);
+            check_scope(&scope, request, facts, destination, &names).map_err(|r| self.refuse(r))?;
+            extraction.names.extend(names.names);
         }
         self.check_request(&extraction, Provenance::Originated)
     }
@@ -761,5 +797,341 @@ mod tests {
         let other = CommandError::from(&Refusal::new(RefusalCode::PassRequired, "x"));
         assert!(other.fix().is_some());
         assert_eq!(other.advice(), []);
+    }
+}
+
+/// bn-3dh0: the gate reads a request's names once. The old decision code,
+/// kept as the reference, is held to the new one over generated requests,
+/// connection facts, scopes, destinations and provenances: the same `Ok`
+/// (the same [`Permit`]) or the same [`Refusal`], code, message and fix.
+#[cfg(test)]
+mod differential {
+    use std::path::Path;
+    use std::sync::{Arc, LazyLock, Mutex};
+
+    use proptest::prelude::*;
+    use teapot_core::flow::connection::Scheme;
+    use teapot_core::flow::{Origin, TlsFacts, WireBytes};
+    use teapot_core::scope::ScopeEntry;
+
+    use super::*;
+    use crate::pipeline::provenance::{EditScope, FlowProvenance, ListenerRole};
+
+    const AT: OffsetDateTime = time::macros::datetime!(2030-01-01 12:00 UTC);
+
+    #[derive(Debug)]
+    struct Noon;
+
+    impl crate::clock::Clock for Noon {
+        fn now_utc(&self) -> OffsetDateTime {
+            AT
+        }
+
+        fn monotonic(&self) -> std::time::Duration {
+            std::time::Duration::ZERO
+        }
+    }
+
+    struct Gates {
+        _dir: tempfile::TempDir,
+        unbound: Gate,
+        bound: Gate,
+    }
+
+    /// An unbound gate and one bound to a pass that lists `app.test` (by
+    /// name) and `127.0.0.1`, shared by every case (a case only replaces the
+    /// scope).
+    static GATES: LazyLock<Mutex<Gates>> = LazyLock::new(|| {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text = "format = 1\nid = \"diff\"\nname = \"diff\"\n\n[approval]\n\
+             owner = \"Owner\"\nreference = \"unit\"\noperator = \"tester\"\n\
+             valid_from = \"2030-01-01T00:00:00Z\"\nvalid_until = \"2030-01-02T00:00:00Z\"\n\
+             revoked = false\n\n[[destination]]\nlabel = \"app\"\naddress = \"192.0.2.10\"\n\
+             protocol = \"tcp\"\nports = \"80-8443\"\nnames = [\"app.test\"]\n\n\
+             [[destination]]\nlabel = \"lo\"\naddress = \"127.0.0.1\"\nprotocol = \"tcp\"\n\
+             ports = \"80-65535\"\n";
+        let path: &Path = &dir.path().join("diff.pass.toml");
+        std::fs::write(path, text).expect("write");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let bound = Gate::bound(
+            hallpass::load(path).expect("load"),
+            super::super::GateSettings::default(),
+            Arc::new(Noon),
+        );
+        let unbound = Gate::unbound(super::super::GateSettings::default(), Arc::new(Noon));
+        Mutex::new(Gates {
+            _dir: dir,
+            unbound,
+            bound,
+        })
+    });
+
+    // The old code, as it was before the names were passed in.
+
+    fn old_check_originated(
+        scope: &Scope,
+        request: &Request,
+        facts: &ConnectionFacts,
+        destination: &Destination,
+    ) -> Result<(), Refusal> {
+        let extraction = extract_names(request, facts);
+        not_canonical(&extraction)?;
+        scope
+            .check(request, facts, Some(destination))
+            .map_err(|out| out_of_scope(&out, destination))
+    }
+
+    fn old_dry_check(
+        scope: &Scope,
+        request: &Request,
+        facts: &ConnectionFacts,
+        destination: &Destination,
+    ) -> Result<(), Refusal> {
+        super::super::decide::names_check(&extract_names(request, facts))?;
+        old_check_originated(scope, request, facts, destination)
+    }
+
+    fn old_dry_check_raw(
+        scope: &Scope,
+        bytes: &[u8],
+        facts: &ConnectionFacts,
+        destination: &Destination,
+    ) -> Result<(), Refusal> {
+        let mut extraction = Extraction::default();
+        for request in &raw_requests(bytes, AT)? {
+            scope
+                .check(request, facts, Some(destination))
+                .map_err(|out| out_of_scope(&out, destination))?;
+            extraction.names.extend(extract_names(request, facts).names);
+        }
+        super::super::decide::names_check(&extraction).map(drop)
+    }
+
+    fn old_permit_raw(
+        gate: &Gate,
+        bytes: &[u8],
+        destination: &Destination,
+        facts: &ConnectionFacts,
+    ) -> Result<Permit, Refusal> {
+        let requests = raw_requests(bytes, AT).map_err(|r| gate.refuse(r))?;
+        let scope = gate.scope().current();
+        let mut extraction = Extraction::default();
+        for request in &requests {
+            scope
+                .check(request, facts, Some(destination))
+                .map_err(|out| out_of_scope(&out, destination))
+                .map_err(|r| gate.refuse(r))?;
+            extraction.names.extend(extract_names(request, facts).names);
+        }
+        gate.check_request(&extraction, Provenance::Originated)
+    }
+
+    fn old_permit_for(gate: &Gate, query: &GateQuery<'_>) -> Result<Permit, Refusal> {
+        use crate::gate::pipeline::{destination_moved, judged_facts};
+        let facts = judged_facts(query.facts, destination_moved(query));
+        let extraction = extract_names(query.request, &facts);
+        let permit = gate.check_request(&extraction, query.provenance.policy())?;
+        if !query.provenance.is_relayed() {
+            old_check_originated(
+                &gate.scope().current(),
+                query.request,
+                &facts,
+                query.destination,
+            )
+            .map_err(|r| gate.refuse(r))?;
+        }
+        Ok(permit)
+    }
+
+    // The generators.
+
+    fn nasty_host() -> impl Strategy<Value = &'static str> {
+        proptest::sample::select(vec![
+            "app.test",
+            "APP.Test",
+            "app.test.",
+            "app.test:80",
+            "app.test:8080",
+            "App.Test:443",
+            "other.test",
+            "sub.app.test",
+            "b\u{fc}cher.test",
+            "B\u{dc}CHER.test",
+            "xn--bcher-kva.test",
+            "xn--bcher-kva.test.",
+            "app\u{3002}test",
+            "app%2etest",
+            "user@app.test",
+            "user:pw@app.test:443",
+            "127.0.0.1",
+            "127.0.0.1:18481",
+            "127.0.0.2",
+            "[::1]",
+            "[::1]:8443",
+            "[::2]",
+            "0x7f.1",
+            "*.test",
+            "xn--",
+            "a b",
+            "",
+        ])
+    }
+
+    fn nasty_target() -> impl Strategy<Value = String> {
+        let path = proptest::sample::select(vec!["", "/", "/a", "/a/../b", "/%2e%2e/x", "?q"]);
+        let scheme = proptest::sample::select(vec!["http", "HTTPS", "ftp"]);
+        prop_oneof![
+            path.clone().prop_map(|p| format!("/{p}")),
+            Just("*".to_owned()),
+            nasty_host().prop_map(str::to_owned),
+            (scheme, nasty_host(), path).prop_map(|(s, h, p)| format!("{s}://{h}{p}")),
+        ]
+    }
+
+    fn nasty_scope() -> impl Strategy<Value = Scope> {
+        let entry = proptest::sample::select(vec![
+            "app.test",
+            "other.test",
+            "bücher.test",
+            "http://app.test:8080",
+            "https://app.test",
+            "127.0.0.1",
+            "127.0.0.1:18481",
+            "[::1]",
+            "https://[::1]:8443",
+        ]);
+        proptest::collection::vec(entry, 0..4).prop_map(|entries| {
+            let mut s = Scope::default();
+            for e in entries {
+                let entry = ScopeEntry::parse(e).unwrap_or_else(|err| panic!("{e}: {err}"));
+                let _ = s.add(entry);
+            }
+            s
+        })
+    }
+
+    fn request(method: &str, target: &str, hosts: &[&str], no_line: bool) -> Request {
+        let mut raw = format!("{method} {target} HTTP/1.1\r\n");
+        for h in hosts {
+            raw.push_str("Host: ");
+            raw.push_str(h);
+            raw.push_str("\r\n");
+        }
+        let mut r = super::raw_requests(raw.as_bytes(), AT)
+            .ok()
+            .and_then(|mut v| v.pop())
+            .unwrap_or_else(|| {
+                super::raw_requests(b"GET / HTTP/1.1\r\n", AT)
+                    .expect("parse")
+                    .remove(0)
+            });
+        // Set the exact bytes (the raw reader splits on line ends and
+        // trims; the headers and target must be what was generated).
+        if let Some(line) = r.line.as_mut() {
+            line.method = WireBytes::from(method);
+            line.target = WireBytes::from(target);
+        }
+        r.headers = teapot_core::flow::Headers::default();
+        for h in hosts {
+            r.headers.push("Host", *h);
+        }
+        if no_line {
+            r.line = None;
+        }
+        r
+    }
+
+    fn tls(name: &str) -> TlsFacts {
+        TlsFacts {
+            version: "TLSv1_3".to_owned(),
+            cipher: "TLS13_AES_128_GCM_SHA256".to_owned(),
+            sni: Some(name.to_owned()),
+            alpn: None,
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4096))]
+
+        /// Old and new decide every originated check the same way: the
+        /// gate's `permit_for` (bound and unbound, every provenance and
+        /// edit), `check_originated`, `dry_check`, `dry_check_raw` and
+        /// `permit_raw`.
+        #[test]
+        fn the_gate_decides_as_it_did_before(
+            method in proptest::sample::select(vec!["GET", "CONNECT", "connect", "OPTIONS"]),
+            target in nasty_target(),
+            hosts in proptest::collection::vec(nasty_host(), 0..3),
+            no_line in proptest::bool::weighted(0.05),
+            connect_authority in proptest::option::of(nasty_host()),
+            client_sni in proptest::option::of(nasty_host()),
+            server_sni in proptest::option::of(nasty_host()),
+            scope in nasty_scope(),
+            dest_host in nasty_host(),
+            dest_port in proptest::sample::select(vec![80_u16, 443, 8080, 8443, 18481]),
+            https_dest: bool,
+            provenance in 0_usize..6,
+            bound: bool,
+        ) {
+            let r = request(method, &target, &hosts, no_line);
+            let facts = ConnectionFacts {
+                connect_authority: connect_authority.map(WireBytes::from),
+                client_tls: client_sni.map(tls),
+                server_tls: server_sni.map(|n| teapot_core::flow::connection::ServerTls {
+                    facts: tls(n),
+                    chain: Vec::new(),
+                    verification: teapot_core::flow::connection::Verification::Verified,
+                }),
+                ..ConnectionFacts::default()
+            };
+            let scheme = if https_dest { Scheme::Https } else { Scheme::Http };
+            let d = Destination { scheme, host: dest_host.to_owned(), port: dest_port };
+            let mut prov = match provenance {
+                0 | 4 | 5 => FlowProvenance::from_listener(ListenerRole::Main),
+                1 => FlowProvenance::from_listener(ListenerRole::Job(Origin::Crawl)),
+                2 => FlowProvenance::originated(Origin::Replay, None),
+                _ => FlowProvenance::from_listener(ListenerRole::Unknown),
+            };
+            match provenance {
+                4 => { prov.note_edit(EditScope::Content); }
+                5 => { prov.note_edit(EditScope::Destination); }
+                _ => {}
+            }
+
+            // Pure functions.
+            prop_assert_eq!(
+                check_originated(&scope, &r, &facts, &d),
+                old_check_originated(&scope, &r, &facts, &d)
+            );
+            prop_assert_eq!(
+                dry_check(&scope, &r, &facts, &d),
+                old_dry_check(&scope, &r, &facts, &d)
+            );
+            let raw = format!(
+                "{method} {target} HTTP/1.1\r\nHost: {}\r\n\r\nGET /x HTTP/1.1\r\nHost: {dest_host}\r\n",
+                hosts.first().copied().unwrap_or("")
+            );
+            prop_assert_eq!(
+                dry_check_raw(&scope, raw.as_bytes(), &facts, &d, AT),
+                old_dry_check_raw(&scope, raw.as_bytes(), &facts, &d)
+            );
+
+            // The gate.
+            let gates = GATES.lock().unwrap_or_else(PoisonError::into_inner);
+            let gate = if bound { &gates.bound } else { &gates.unbound };
+            gate.scope().replace(scope);
+            let query = GateQuery {
+                request: &r,
+                destination: &d,
+                provenance: &prov,
+                facts: &facts,
+            };
+            prop_assert_eq!(gate.permit_for(&query), old_permit_for(gate, &query));
+            prop_assert_eq!(
+                gate.permit_raw(raw.as_bytes(), &d, &facts),
+                old_permit_raw(gate, raw.as_bytes(), &d, &facts)
+            );
+        }
     }
 }
