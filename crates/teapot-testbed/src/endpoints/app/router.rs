@@ -326,6 +326,12 @@ pub fn groups() -> Vec<&'static [AppRoute]> {
         spa::ROUTES,
         // bn-3qy7: the IDOR, checkout, act-then-drop and the challenge page.
         super::planted::ROUTES,
+        // M5 (notes/m5-layout.md): one line per bone, under its own slot.
+        // bn-1pxa: planted passive issues and clean pages.
+
+        // bn-1pp7: planted active issues and their controls.
+
+        // bn-22hg: the coupon race, jitter and sleeper.
     ]
 }
 
@@ -393,6 +399,14 @@ where
     if let Some(call) = miss.find(req, super::planted::ROUTES) {
         return super::planted::serve(conn, req, &call).await;
     }
+
+    // M5 (notes/m5-layout.md): one block per bone, under its own slot, in the
+    // order of `groups`.
+    // bn-1pxa: planted passive issues and clean pages.
+
+    // bn-1pp7: planted active issues and their controls.
+
+    // bn-22hg: the coupon race, jitter and sleeper.
 
     if miss.allow.is_empty() {
         return conn.respond(req, 404, &[TEXT], b"not found\n").await;

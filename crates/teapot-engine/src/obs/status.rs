@@ -99,6 +99,12 @@ pub struct HealthSnapshot {
     /// it started, the last flow before the mark and the session; `None`
     /// when nothing records, and in a bare snapshot.
     pub macro_recording: Option<crate::macros::record::RecordingStatus>,
+    // M5 (notes/m5-layout.md): one field per bone, under its own slot (and its
+    // `None` in `new`). A new field changes the `proxy status` schema
+    // snapshot: regenerate it.
+    // bn-gmw9: the disabled checks and lead rules, with the reason.
+
+    // bn-89xq: the findings count by severity (the TUI header).
 }
 
 /// Numbers whose source is not built yet; each is `null` until its bone
@@ -120,6 +126,8 @@ pub struct Pending {
     /// Flows not in the site map yet (bn-2de1): above the follower's
     /// watermark; `null` when the follower is not running.
     pub sitemap_backlog: Option<u64>,
+    // M5 (notes/m5-layout.md): one field per bone, under its own slot.
+    // bn-hga0: `passive_backlog`, flows above the passive follower's watermark.
 }
 
 /// The process and its runtime.
@@ -392,6 +400,10 @@ impl HealthSnapshot {
             script_refusals: None,
             jobs: None,
             macro_recording: None,
+            // M5 (notes/m5-layout.md), as in the struct.
+            // bn-gmw9.
+
+            // bn-89xq.
         }
     }
 }

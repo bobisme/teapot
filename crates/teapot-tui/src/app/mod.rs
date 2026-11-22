@@ -118,6 +118,14 @@ pub struct App {
 
     // bn-31vi: the default session and the running jobs count for the header.
     pub(crate) session_state: crate::shell::session_state::SessionsHandle,
+    // M5 (notes/m5-layout.md): one field per bone, under its own slot.
+    // bn-3u30: the Findings view.
+
+    // bn-26xc: the Leads view (and the flows with a lead, for the marker).
+
+    // bn-20dy: the Jobs view.
+
+    // bn-294t: the findings count for the header and the scan dialog.
 }
 
 impl App {
@@ -179,6 +187,14 @@ impl App {
 
             // bn-31vi.
             session_state: crate::shell::session_state::SessionsHandle::default(),
+            // M5 (notes/m5-layout.md), as in the struct.
+            // bn-3u30.
+
+            // bn-26xc.
+
+            // bn-20dy.
+
+            // bn-294t.
         }
     }
 
@@ -431,6 +447,13 @@ impl App {
                 if self.shell.view() == crate::views::View::Sessions {
                     return crate::views::sessions::on_mouse(self, &mouse);
                 }
+                // M5 (notes/m5-layout.md): one block per bone, under its own slot.
+                // bn-3u30: the Findings view.
+
+                // bn-26xc: the Leads view.
+
+                // bn-20dy: the Jobs view.
+
                 return crate::views::flows::on_mouse(self, &mouse);
             }
 
@@ -469,9 +492,22 @@ impl App {
                 // bn-31vi: the default session, now and then (at most every 2 s
                 // of tick time); the running jobs ride on the status poll.
                 let session = crate::shell::session_state::on_tick(self, dt);
-                return Cmd::Batch(vec![
+                // M5 (notes/m5-layout.md): each bone pushes its tick's `Cmd`
+                // onto `batch` under its own slot, so no bone edits the line
+                // that makes it.
+                #[allow(unused_mut, reason = "the M5 view bones push their ticks onto it")]
+                let mut batch = vec![
                     shell, intercept, noise, offer, scripts, sitemap, sessions, session,
-                ]);
+                ];
+                // bn-3u30: the Findings view.
+
+                // bn-26xc: the Leads view.
+
+                // bn-20dy: the Jobs view.
+
+                // bn-294t: the findings count (from engine events).
+
+                return Cmd::Batch(batch);
             }
 
             Event::Dirty => {
@@ -492,7 +528,17 @@ impl App {
                 let sitemap = crate::views::sitemap::on_dirty(self);
                 // bn-1upj: an evidence flow Enter asked Flows for is selected.
                 let sessions = crate::views::sessions::on_dirty(self);
-                return Cmd::Batch(vec![flows, intercept, sitemap, sessions]);
+                // M5 (notes/m5-layout.md): each bone pushes its `Cmd` onto
+                // `batch` under its own slot.
+                #[allow(unused_mut, reason = "the M5 view bones push onto it")]
+                let mut batch = vec![flows, intercept, sitemap, sessions];
+                // bn-3u30: the Findings view.
+
+                // bn-26xc: the Leads view and the lead marker.
+
+                // bn-20dy: the Jobs view.
+
+                return Cmd::Batch(batch);
             }
 
             Event::Resize { .. } | Event::Paste(_) | Event::Focus(_) => {}
@@ -586,6 +632,12 @@ impl Model for App {
             crate::views::View::Sitemap => self.draw_sitemap(surface, areas.body),
             // bn-1upj: the Sessions view.
             crate::views::View::Sessions => self.draw_sessions(surface, areas.body),
+            // M5 (notes/m5-layout.md): one arm per bone, under its own slot.
+            // bn-3u30: the Findings view.
+
+            // bn-26xc: the Leads view.
+
+            // bn-20dy: the Jobs view.
         }
         self.shell.draw_toasts(surface, areas.body);
 

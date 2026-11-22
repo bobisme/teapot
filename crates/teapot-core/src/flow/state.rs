@@ -63,6 +63,13 @@ name_enum! {
         Script = "script",
         /// Imported from a file such as a HAR (M2). Never sent by teapot.
         Import = "import",
+        // M5 (notes/m5-layout.md, bn-2qw2): the two new job kinds that send.
+        // The passive runner (bn-hga0) skips scan, fuzz, race and minimise
+        // flows by default.
+        /// A request of a race (`flows race`, bn-ubh3 and bn-31fz).
+        Race = "race",
+        /// A request of `flows minimise` or a scan's reproduction (bn-ouj1).
+        Minimise = "minimise",
     }
 }
 
@@ -110,7 +117,7 @@ mod tests {
         assert_eq!(
             Origin::ALL.iter().map(|o| o.as_str()).collect::<Vec<_>>(),
             [
-                "proxy", "replay", "crawl", "scan", "fuzz", "script", "import"
+                "proxy", "replay", "crawl", "scan", "fuzz", "script", "import", "race", "minimise"
             ]
         );
     }

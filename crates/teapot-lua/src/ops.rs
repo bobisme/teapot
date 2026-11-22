@@ -199,6 +199,13 @@ pub enum OpRequest {
     Sleep(Duration),
     /// `t.sessions.list`, `get` and `check` in the check state (bn-1vwh).
     Sessions(SessionsOp),
+    // M5 (notes/m5-layout.md): one variant per bone, under its own slot. The
+    // enum is non-exhaustive: the engine's `other =>` arm answers
+    // `not-available` until a bone's arm lands.
+    // bn-2hj1: `Check(CheckOp)`: ctx:send, ctx:baseline, ctx:report (bn-bgg0
+    // adds ctx:timing as a `CheckOp` variant, not a new one here).
+
+    // bn-3jf5: `Findings(FindingsOp)`: t.findings.list, get.
 }
 
 /// The three `t.sessions` operations of the check state (bn-1vwh).

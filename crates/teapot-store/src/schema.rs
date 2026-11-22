@@ -20,6 +20,9 @@
 //! parameters and authorization results; notes/m4-layout.md).
 //! Version 7 is `sql/v7_m4_origins.sql` (bn-39r3: `sessions.origins`,
 //! `sitemap_nodes.operation`).
+//! Version 8 is `sql/v8_m5.sql` (bn-2qw2: findings, leads, endpoint tests,
+//! fuzz results, the passive watermark, `flows.shape_key`, `params_group`;
+//! notes/m5-layout.md).
 //!
 //! Migrations run only under the engine lock (plan 5.1): see
 //! [`crate::project::ProjectDir::acquire`]. Every connection checks the result
@@ -88,6 +91,16 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 7,
         sql: &[include_str!("../sql/v7_m4_origins.sql")],
+    },
+    // M5 (notes/m5-layout.md): bn-2qw2 wrote version 8 for every M5 table and
+    // column. No M5 bone adds a version: one that needs a change edits
+    // v8_m5.sql, only before the first release carrying version 8.
+    // bn-2qw2: findings, finding_evidence, leads, lead_flows, lead_dismissals,
+    // endpoint_tests, fuzz_results, passive_state, flows.shape_key,
+    // sitemap_state.shape_backfill, params_group (tests/schema_m5.rs).
+    Migration {
+        version: 8,
+        sql: &[include_str!("../sql/v8_m5.sql")],
     },
 ];
 

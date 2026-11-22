@@ -1167,6 +1167,8 @@ impl Builder<'_> {
     fn has(&mut self, flag: HasFlag) -> Cond {
         match flag {
             // M3: findings come from the context, which answers "no" (bn-55p seam).
+            // bn-2xvu (M5, notes/m5-layout.md): EXISTS in `finding_evidence`
+            // (role 'evidence'), and the evaluator's context answers the same.
             HasFlag::Finding => Cond::exact(Sql::False),
             HasFlag::Response => Cond::exact(Sql::expr(HAS_RESPONSE)),
             HasFlag::Body => Cond::exact(Sql::expr(

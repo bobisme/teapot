@@ -1,0 +1,8 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: text
+---
+Fuzz a parameter
+
+1. Pick the parameter: every one seen, where it appears
+   teapot params list --host app.example.test

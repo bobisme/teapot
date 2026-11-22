@@ -224,6 +224,10 @@ pub const LOCKED: &[Locked] = &[
     // above, `Rule::PolicyKey`). `proxy start --mode` needs no line: while a
     // locked engine runs, a start with another mode is refused already, and
     // a new start is the stop-and-start path.
+    // M5 (notes/m5-layout.md): each bone adds its lines directly under its own
+    // slot. No M5 command is expected to be locked: none widens the pass,
+    // scope or policy. A bone that decides otherwise adds its line here and
+    // says why in its report.
 ];
 
 /// Mutating commands in the policy nouns that the lock deliberately lets
@@ -468,6 +472,23 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "crawl.stop",
         "only narrows: it stops one crawl job and sends nothing; it changes no pass, scope or policy",
     ),
+    // M5 (notes/m5-layout.md): each bone adds its lines directly under its own
+    // slot, one entry per mutating command, with the reason it is not locked.
+    // bn-8gw9: scan start|stop (originated traffic in a job, like crawl.start).
+
+    // bn-1hcj: fuzz start|stop.
+
+    // bn-31fz: flows race.
+
+    // bn-ouj1: flows minimise.
+
+    // bn-2abw: findings dismiss.
+
+    // bn-29js: findings repro (with --verify it sends once).
+
+    // bn-1ae3: leads dismiss|promote.
+
+    // bn-2zjr: findings export, if it is mutating (it writes a file only).
 ];
 
 /// The [`LOCKED`] entry for `command`.

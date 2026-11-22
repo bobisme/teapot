@@ -68,10 +68,12 @@
 //! bn-lxs.
 
 // M4 (notes/m4-layout.md, bn-1d7b): authz, challenge, crawl, jobs, sessions.
+// M5 (notes/m5-layout.md, bn-2qw2): checks, report, scan.
 pub mod authz;
 pub mod browser;
 pub mod budget;
 pub mod challenge;
+pub mod checks;
 pub mod crawl;
 pub mod hosts;
 pub mod ignore;
@@ -82,7 +84,9 @@ pub mod lua;
 pub mod noise;
 pub mod pass;
 pub mod proxy;
+pub mod report;
 pub mod rules;
+pub mod scan;
 pub mod scope;
 pub mod sessions;
 pub mod writer;
@@ -338,6 +342,12 @@ pub static SECTIONS: &[SectionEntry] = &[
     entry::<challenge::Challenge>(),
     // bn-yur1: authz::Authz.
     entry::<authz::Authz>(),
+    // M5 (notes/m5-layout.md): each bone adds its line directly under its own slot.
+    // bn-z0m3: scan::Scan (bn-zjj3 adds `repro-max` inside it).
+
+    // bn-hga0: checks::Checks.
+
+    // bn-2zjr: report::Report.
     // (bn-ouw4: `mode` is a key of proxy::Proxy, below; no new section.)
     entry::<proxy::Proxy>(),        // bn-1kw
     entry::<hosts::Hosts>(),        // bn-3as

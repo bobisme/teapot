@@ -899,9 +899,17 @@ fn real_output_validates_against_the_published_schema() {
     seen.case(&lab, &["authz", "matrix"], &[0]);
     seen.case(&lab, &["authz", "matrix", "status:200"], &[1]);
 
+    // M5 (notes/m5-layout.md): every M5 bone's cases, from its own surface
+    // (`m5_surface.rs`); no M5 bone edits this test.
+    crate::m5_surface::real_output(&mut |args, exits| seen.case(&lab, args, exits));
+
     // Which commands were checked how.
     let infos = infos();
-    let structural: BTreeSet<&str> = STRUCTURAL_ONLY.iter().map(|(n, _)| *n).collect();
+    let structural: BTreeSet<&str> = STRUCTURAL_ONLY
+        .iter()
+        .chain(crate::m5_surface::structural_only())
+        .map(|(n, _)| *n)
+        .collect();
     let names: BTreeSet<&str> = infos.iter().map(CommandInfo::name).collect();
     for name in &structural {
         assert!(
@@ -1415,7 +1423,11 @@ const FIXTURES: &[(&str, &[&str])] = &[
 #[test]
 fn help_examples_run_offline() {
     let infos = infos();
-    let skipped: BTreeSet<&str> = NOT_RUN.iter().map(|(n, _)| *n).collect();
+    let skipped: BTreeSet<&str> = NOT_RUN
+        .iter()
+        .chain(crate::m5_surface::not_run())
+        .map(|(n, _)| *n)
+        .collect();
     for name in &skipped {
         assert!(
             infos.iter().any(|i| i.name() == *name),
@@ -1460,6 +1472,12 @@ fn help_examples_run_offline() {
                 let out = lab.run(setup);
                 assert_eq!(code(&out), 0, "fixture {setup:?}: {}", stderr(&out));
             }
+            // M5 (notes/m5-layout.md): an M5 command's setup lines come from
+            // its surface (`m5_surface.rs`).
+            for setup in crate::m5_surface::fixtures(info.name()) {
+                let out = lab.run(setup);
+                assert_eq!(code(&out), 0, "fixture {setup:?}: {}", stderr(&out));
+            }
             let args = split_command_line(example.command);
             let args: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
             let plain = lab.run(&args);
@@ -1467,7 +1485,9 @@ fn help_examples_run_offline() {
             let want = EXAMPLE_EXITS
                 .iter()
                 .find(|(line, _)| *line == example.command)
-                .map_or(0, |(_, c)| *c);
+                .map(|(_, c)| *c)
+                .or_else(|| crate::m5_surface::example_exit(example.command))
+                .unwrap_or(0);
             ran += 1;
             if exit != want {
                 mismatches.push(format!(
@@ -1854,11 +1874,18 @@ const NO_CAPTURED: &[(&str, &str)] = &[
 #[test]
 fn every_command_is_classified_for_captured_data() {
     let infos = infos();
-    let listed: BTreeSet<&str> = SHOWS_CAPTURED
+    // M5 (notes/m5-layout.md): the M5 commands' rows come from their surfaces.
+    let shows: Vec<&str> = SHOWS_CAPTURED
         .iter()
+        .chain(crate::m5_surface::shows_captured())
         .copied()
-        .chain(NO_CAPTURED.iter().map(|(n, _)| *n))
         .collect();
+    let none: Vec<&str> = NO_CAPTURED
+        .iter()
+        .chain(crate::m5_surface::no_captured())
+        .map(|(n, _)| *n)
+        .collect();
+    let listed: BTreeSet<&str> = shows.iter().chain(&none).copied().collect();
     let names: BTreeSet<&str> = infos.iter().map(CommandInfo::name).collect();
     let unclassified: Vec<&&str> = names.iter().filter(|n| !listed.contains(**n)).collect();
     assert!(
@@ -1870,7 +1897,7 @@ fn every_command_is_classified_for_captured_data() {
     assert!(stale.is_empty(), "classified but not registered: {stale:?}");
     assert_eq!(
         listed.len(),
-        SHOWS_CAPTURED.len() + NO_CAPTURED.len(),
+        shows.len() + none.len(),
         "a command is in both lists"
     );
 }
@@ -2027,8 +2054,18 @@ const ESCAPE_TESTED_IN: &[(&str, &str)] = &[
 #[test]
 fn every_command_that_shows_captured_data_is_run_on_hostile_bytes_somewhere() {
     let run_here = ["flows.list", "flows.show", "flows.export"];
-    let elsewhere: BTreeSet<&str> = ESCAPE_TESTED_IN.iter().map(|(n, _)| *n).collect();
-    for name in SHOWS_CAPTURED {
+    // M5 (notes/m5-layout.md): the M5 commands' rows come from their surfaces.
+    let elsewhere: BTreeSet<&str> = ESCAPE_TESTED_IN
+        .iter()
+        .chain(crate::m5_surface::escape_tested_in())
+        .map(|(n, _)| *n)
+        .collect();
+    let shows: Vec<&str> = SHOWS_CAPTURED
+        .iter()
+        .chain(crate::m5_surface::shows_captured())
+        .copied()
+        .collect();
+    for name in &shows {
         assert!(
             run_here.contains(name) ^ elsewhere.contains(name),
             "{name} shows captured data: run it on hostile bytes in \
@@ -2037,10 +2074,7 @@ fn every_command_that_shows_captured_data_is_run_on_hostile_bytes_somewhere() {
         );
     }
     for name in &elsewhere {
-        assert!(
-            SHOWS_CAPTURED.contains(name),
-            "{name} is not in SHOWS_CAPTURED"
-        );
+        assert!(shows.contains(name), "{name} is not in SHOWS_CAPTURED");
     }
 }
 

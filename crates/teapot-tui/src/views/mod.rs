@@ -9,7 +9,12 @@
 
 use crate::app::actions;
 
+// M5 (notes/m5-layout.md, bn-2qw2): findings (bn-3u30), jobs (bn-20dy),
+// leads (bn-26xc).
+pub mod findings;
 pub mod flows;
+pub mod jobs;
+pub mod leads;
 // bn-1904 (M3, notes/m3-layout.md): the Scripts view.
 pub mod scripts;
 // bn-1upj (M4, notes/m4-layout.md): the Sessions view.
@@ -35,6 +40,12 @@ pub enum View {
     // bn-1upj: Sessions.
     /// The sessions, the authorization matrix and the macros.
     Sessions,
+    // M5 (notes/m5-layout.md): one variant per bone, under its own slot.
+    // bn-3u30: Findings (key 5).
+
+    // bn-26xc: Leads (key 6).
+
+    // bn-20dy: Jobs (key 7).
 }
 
 impl View {
@@ -50,6 +61,12 @@ impl View {
         Self::Sitemap,
         // bn-1upj: Sessions.
         Self::Sessions,
+        // M5 (notes/m5-layout.md): Findings 5, Leads 6, Jobs 7.
+        // bn-3u30: Findings.
+
+        // bn-26xc: Leads.
+
+        // bn-20dy: Jobs.
     ];
 
     /// The tab's text.
@@ -63,6 +80,12 @@ impl View {
             Self::Sitemap => "Sitemap",
             // bn-1upj: Sessions.
             Self::Sessions => "Sessions",
+            // M5 (notes/m5-layout.md): one arm per bone, under its own slot.
+            // bn-3u30: Findings.
+
+            // bn-26xc: Leads.
+
+            // bn-20dy: Jobs.
         }
     }
 
@@ -77,6 +100,12 @@ impl View {
             Self::Sitemap => actions::SITEMAP,
             // bn-1upj: actions::SESSIONS.
             Self::Sessions => actions::SESSIONS,
+            // M5 (notes/m5-layout.md): one arm per bone, under its own slot.
+            // bn-3u30: actions::FINDINGS.
+
+            // bn-26xc: actions::LEADS.
+
+            // bn-20dy: actions::JOBS.
         }
     }
 }

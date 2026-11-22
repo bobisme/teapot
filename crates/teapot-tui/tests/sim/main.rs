@@ -10,16 +10,22 @@ mod command;
 mod coverage;
 mod diff;
 mod filter;
+// M5 (notes/m5-layout.md, bn-2qw2): findings_view, jobs_view, leads_view,
+// m5_path; owners in each file.
+mod findings_view;
 mod flow_table;
 mod grid;
 mod header_session;
 mod help;
 mod hex;
 mod intercept;
+mod jobs_view;
 mod keymap;
+mod leads_view;
 mod lua_log;
 mod m2_path;
 mod m4_path;
+mod m5_path;
 mod message;
 mod mouse;
 mod noise;

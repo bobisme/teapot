@@ -70,6 +70,9 @@
 //! 1. join the failed writer (its queue is already discarded);
 //! 2. run start-up recovery ([`recovery::recover`]): flows the failed writer
 //!    left `live` become `interrupted`, temporary and orphan blob files go;
+//!    a recovery that fails while the disk still measures over a limit is
+//!    [`ResumeError::StillExhausted`] (its write had no room), not an I/O
+//!    error;
 //! 3. collect unreferenced blobs (through the backup gate);
 //! 4. measure again; still over a limit is [`ResumeError::StillExhausted`]
 //!    and the state goes back to `capture-failed`, unchanged;
@@ -1368,7 +1371,20 @@ impl CaptureSupervisor {
         last_flow: u64,
     ) -> Result<(ResumeReport, Writer), ResumeError> {
         let inner = &self.inner;
-        let recovery = recovery::recover(&inner.dir, lock)?;
+        let recovery = match recovery::recover(&inner.dir, lock) {
+            Ok(report) => report,
+            Err(err) => {
+                // A full disk can refuse recovery's own write: say the disk
+                // is full, which names the fix, rather than "disk I/O error".
+                if let Ok(usage) = inner.probe()
+                    && let Some(limit) = inner.budget.exhausted(usage)
+                {
+                    tracing::warn!(error = %err, "recovery failed on a full disk");
+                    return Err(ResumeError::StillExhausted(limit));
+                }
+                return Err(err.into());
+            }
+        };
         let collected = self.sweep(lock);
         let usage = inner.probe().map_err(ResumeError::Probe)?;
         inner.guard.measured(usage);

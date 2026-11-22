@@ -108,3 +108,12 @@ path = "fuzz_targets/discover.rs"
 test = false
 doc = false
 bench = false
+
+# M5 (notes/m5-layout.md, bn-2qw2): a stub its owner fills in.
+# bn-2iui: insertion points (extraction, nesting, writing).
+[[bin]]
+name = "points"
+path = "fuzz_targets/points.rs"
+test = false
+doc = false
+bench = false

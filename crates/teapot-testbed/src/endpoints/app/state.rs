@@ -148,6 +148,12 @@ pub const KNOWN_COUNTERS: &[&str] = &[
     "act_drop_get",
     "challenge_served",
     "challenge_passed",
+    // M5 (notes/m5-layout.md): each bone adds its names under its own slot.
+    // bn-1pxa: passive pages served.
+
+    // bn-1pp7: active issues hit and the fix switches.
+
+    // bn-22hg: coupons redeemed (the race's proof), jitter and sleeper calls.
 ];
 
 /// A live session: who it belongs to.
@@ -171,6 +177,10 @@ pub struct State {
     pub(super) auth: AuthState,
     // bn-3qy7: checkout tokens, baskets and challenge counts; reset with the rest.
     pub(super) planted: super::planted::PlantedState,
+    // M5 (notes/m5-layout.md): one field per bone (and its line in `fresh`).
+    // bn-1pp7: the fix switches.
+
+    // bn-22hg: the coupons and the jitter RNG's seed.
 }
 
 impl State {
@@ -194,6 +204,10 @@ impl State {
             counters: KNOWN_COUNTERS.iter().map(|n| (*n, 0)).collect(),
             auth: AuthState::default(),
             planted: super::planted::PlantedState::default(),
+            // M5 (notes/m5-layout.md), as in the struct.
+            // bn-1pp7.
+
+            // bn-22hg.
         }
     }
 

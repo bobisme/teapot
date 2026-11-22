@@ -802,6 +802,91 @@ pub const TOPICS: &[Topic] = &[
             ),
         ],
     },
+    // M5 (notes/m5-layout.md): five recipes. Each command bone adds its steps
+    // under its own slot; bn-bn9y orders each into one walk ("scan what you
+    // browsed", "follow the top lead", "fuzz a parameter", "race a coupon",
+    // "export a report"), drops the placeholder first step if the walk no
+    // longer needs it, and makes a test run every step against the testbed.
+    Topic {
+        name: "scan",
+        title: "Scan what you browsed",
+        summary: "plan, estimate and run an active scan of history within a budget",
+        steps: &[
+            step(
+                "A scan starts from history: browse the site through the proxy first",
+                "teapot flows list 'host:app.example.test'",
+            ),
+            // bn-8gw9: scan start|status|stop (--dry-run first, then --wait).
+
+            // bn-hga0: scan start --passive.
+
+            // bn-2324: checks list (what a profile runs).
+
+            // bn-31fz: flows race --once on a coupon.
+
+            // bn-ouj1: flows minimise.
+        ],
+    },
+    Topic {
+        name: "findings",
+        title: "Read, verify and report findings",
+        summary: "list findings, check a reproduction, dismiss and export a report",
+        steps: &[
+            step(
+                "The flows behind any finding",
+                "teapot flows list has:finding",
+            ),
+            // bn-2abw: findings list|show|dismiss.
+
+            // bn-29js: findings repro and --verify.
+
+            // bn-2zjr: findings export --as sarif|markdown.
+        ],
+    },
+    Topic {
+        name: "leads",
+        title: "Follow the top lead",
+        summary: "what looks worth testing by hand, ranked, with the command to test it",
+        steps: &[
+            step(
+                "Leads come from the endpoints seen: read the site map first",
+                "teapot sitemap show app.example.test",
+            ),
+            // bn-1ae3: leads list|show|dismiss|promote.
+        ],
+    },
+    Topic {
+        name: "fuzz",
+        title: "Fuzz a parameter",
+        summary: "send payload lists at one or more positions and sort what came back",
+        steps: &[
+            step(
+                "Pick the parameter: every one seen, where it appears",
+                "teapot params list --host app.example.test",
+            ),
+            // bn-1hcj: fuzz start|status|results|stop.
+
+            // bn-2b2e: fuzz start --preset content.
+
+            // bn-2ouu: --macro NAME --step N on fuzz start and scan start.
+        ],
+    },
+    Topic {
+        name: "checks",
+        title: "Write and run your own check",
+        summary: "the bundled checks, a passive or active check of your own, and lead rules",
+        steps: &[
+            step(
+                "Checks are scripts: see what is loaded",
+                "teapot scripts list",
+            ),
+            // bn-2324: checks list|show.
+
+            // bn-dev6: scripts new passive-check|active-check|lead.
+
+            // bn-2kig: scripts list --json and scripts check counts.
+        ],
+    },
     Topic {
         name: "agents",
         title: "How an agent should drive teapot",

@@ -5,6 +5,8 @@
 //! Endpoints are asupersync tasks generic over the stream type, so the same code
 //! serves loopback sockets and `VirtualTcpStream` in the lab.
 
+// bn-1pxa (M5, notes/m5-layout.md): the expected findings and the clean set.
+pub mod catalogue;
 pub mod endpoints;
 pub mod routes;
 pub mod server;

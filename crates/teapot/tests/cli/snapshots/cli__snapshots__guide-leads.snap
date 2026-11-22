@@ -1,0 +1,8 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: text
+---
+Follow the top lead
+
+1. Leads come from the endpoints seen: read the site map first
+   teapot sitemap show app.example.test

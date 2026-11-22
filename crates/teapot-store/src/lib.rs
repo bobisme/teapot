@@ -9,6 +9,8 @@ pub mod annotate;
 pub mod audit;
 // M4 (notes/m4-layout.md, bn-1d7b): authz, jobs, macros, sessions, sitemap;
 // owners in each file.
+// M5 (notes/m5-layout.md, bn-2qw2): findings, fuzz, leads; owners in each
+// file.
 pub mod authz;
 pub mod backup;
 pub mod blob;
@@ -17,10 +19,13 @@ pub mod config;
 pub mod delete;
 pub mod export;
 pub mod filter_sql;
+pub mod findings;
+pub mod fuzz;
 pub mod header_blob;
 pub mod import;
 pub mod index;
 pub mod jobs;
+pub mod leads;
 pub mod lock;
 pub mod macros;
 pub mod open;
