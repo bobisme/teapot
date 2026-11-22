@@ -1,0 +1,48 @@
+ teapot p  proxy :42319  intercept on  session: none
+ pass m4-exit (not enforced)  23 h left  600 of 600 requests left
+ Flows │ Scripts │ Sitemap │ S┌ sessions capture ────────────────────────────────────────────────────────────────────────────────┐
+             # Method  Host   │ ok                                                                                               │es
+ ●           1 GET     127.0.0│ capture:                                                                                         │/login → 302 Found · 0 ms
+ ●           2 POST    127.0.0│ {                                                                                                │t upstream
+ ●           3 GET     127.0.0│   "cookies": [                                                                                   │re flow-4 --from 4 --dry-run
+ ●           4 POST    127.0.0│     "sid"                                                                                        │gin HTTP/1.1
+                              │   ],                                                                                             │
+                              │   "file":                                                                                        │
+                              │ "/home/bob/src/teapot/.maw/workspaces/bn-2bre/target/scratch/m4-exit/p/.teapot/macros/login-bob. │
+                              │ toml",                                                                                           │
+                              │   "flags": [],                                                                                   │
+                              │   "flow": 4,                                                                                     │rm-urlencoded
+                              │   "gaps": [],                                                                                    │
+                              │   "headers": [],                                                                                 │n/x-www-form-urlencoded
+                              │   "login": "login-bob",                                                                          │
+                              │   "login_identity": {                                                                            │
+                              │     "field": "username",                                                                         │
+                              │     "value": "bob"                                                                               │
+                              │   },                                                                                             │
+                              │   "name": "bob",                                                                                 │
+                              │   "origin": "http://127.0.0.1:42713",                                                            │
+                              │   "origin_set": true,                                                                            │
+                              │   "origins": [                                                                                   │
+                              │     "http://127.0.0.1:42713"                                                                     │
+                              │   ],                                                                                             │
+                              │   "recognised": [                                                                                │
+                              │     "password-field",                                                                            │
+                              │     "user-and-password",                                                                         │
+                              │     "session-cookie"                                                                             │
+                              │   ],                                                                                             │
+                              │   "replaced": false,                                                                             │
+                              │   "replays": "likely",                                                                           │
+                              │   "saved": true,                                                                                 │
+                              │   "secrets": [                                                                                   │
+                              │     {                                                                                            │
+                              │       "field": "password",                                                                       │
+                              │       "location": "form",                                                                        │
+                              │       "name": "password",                                                                        │
+                              │       "step": 2,                                                                                 │
+                              │       "why": "password"                                                                          │
+                              │     }                                                                                            │
+                              │   ],                                                                                             │
+                              │ Enter :sessions show bob  Esc close  Up/Down scroll                                              │
+                              └──────────────────────────────────────────────────────────────────────────────────────────────────┘
+                                                                                                                                     0 hidden (noise) · n shows
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort

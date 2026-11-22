@@ -1,0 +1,48 @@
+ teapot p  proxy :42319  intercept on  session: alice
+ pass m4-exit (not enforced)  23 h left  447 of 600 requests left
+ Flows │ Scripts │ Sitemap │ Sessions
+             # Method  Host              Path                        St    Size Type      Time │ Request   Response   Timing   Notes
+ ●   104·crawl GET     127.0.0.1         /app/api/spa/pulse         200      11 json       0ms││#167 GET http://127.0.0.1:42713/app/api/me → 200 OK · 0 ms
+ ●   105·crawl GET     127.0.0.1         /app/api/spa/pulse         200      11 json       0ms││GET /app/api/me HTTP/1.1
+ ●   106·crawl GET     127.0.0.1         /app/api/spa/pulse         200      11 json       0ms││Host: 127.0.0.1:42713
+ ●   107·crawl GET     127.0.0.1         /app/api/spa/pulse         200      11 json       0ms││User-Agent: teapot/0.1.0
+ ●   108·crawl GET     127.0.0.1         /app/api/spa/pulse         200      11 json       0ms││Cookie: sid=sess-0001
+ ●   109·crawl GET     127.0.0.1         /app/api/spa/pulse         200      11 json       0ms││
+ ●   110·crawl GET     127.0.0.1         /app/api/spa/pulse         200      11 json       0ms││body: none · 0 bytes
+ ●   111·crawl GET     127.0.0.1         /app/api/spa/pulse         200      11 json       0ms││no body captured (state complete: the request carried no body by
+ ●   112·crawl GET     127.0.0.1         /app/api/spa/pulse         200      11 json       0ms││tes)
+ ●   113·crawl GET     127.0.0.1         /app/api/spa/pulse         200      11 json       0ms││
+ ●   114·crawl GET     127.0.0.1         /app/api/spa/pulse         200      11 json       0ms││
+ ●   115·crawl GET     127.0.0.1         /app/api/spa/pulse         200      11 json       0ms││
+ ●   116·crawl GET     127.0.0.1         /app/api/spa/pulse         200      11 json       0ms││
+ ●   117·crawl GET     127.0.0.1         /app/api/spa/pulse         200      11 json       0ms││
+ ●   118·crawl GET     127.0.0.1         /app/api/spa/pulse         200      11 json       0ms││
+ ●   119·crawl GET     127.0.0.1         /app/api/spa/pulse         200      11 json       0ms││
+ ●   120·crawl GET     127.0.0.1         /app/api/spa/pulse         200      11 json       0ms││
+ ●   123·crawl GET     127.0.0.1         /app/api/spa/config        200     189 json      97ms││
+     124·crawl GET     127.0.0.2         /app/api/spa/hello         err                       ││
+ ●   127·crawl GET     127.0.0.1         /app/api/spa/config        200     189 json      97ms││
+     130·crawl GET     127.0.0.2         /app/api/spa/hello         err                       ││
+ ●   133·crawl GET     127.0.0.1         /app/api/spa/config        200     189 json      97ms││
+ ●   134·crawl GET     127.0.0.1         /app/api/spa/items/1       200      43 json      98ms││
+ ●   137·crawl GET     127.0.0.1         /app/api/spa/config        200     189 json      97ms█│
+ ●   138·crawl GET     127.0.0.1         /app/api/spa/items/1       200      43 json      98ms█│
+ ●   141·crawl GET     127.0.0.1         /app/api/spa/config        200     189 json      97ms█│
+ ●   142·crawl GET     127.0.0.1         /app/api/spa/items/2       200      48 json      98ms█│
+ ●   145·crawl GET     127.0.0.1         /app/api/spa/config        200     189 json      97ms█│
+ ●   146·crawl GET     127.0.0.1         /app/api/spa/items/2       200      48 json      98ms█│
+ ●   149·crawl GET     127.0.0.1         /app/api/spa/config        200     189 json      96ms█│
+ ●   150·crawl GET     127.0.0.1         /app/api/spa/items/3       200      44 json      97ms█│
+ ●   153·crawl GET     127.0.0.1         /app/api/spa/config        200     189 json      97ms█│
+ ●   154·crawl GET     127.0.0.1         /app/api/spa/items/3       200      44 json      98ms█│
+ ●   157·crawl GET     127.0.0.1         /app/api/spa/config        200     189 json      97ms█│
+ ●   158·crawl GET     127.0.0.1         /app/api/spa/lookup        200      70 json      98ms█│
+ ●   161·crawl GET     127.0.0.1         /app/api/spa/config        200     189 json      97ms█│
+ ●   162·crawl GET     127.0.0.1         /app/api/spa/lookup        200      70 json      97ms█│
+ ●  164·replay GET     127.0.0.1         /app/api/orders/1001       200     130 json       3ms█│
+ ●  165·replay GET     127.0.0.1         /app/api/invoices/1001     200      63 json       0ms█│
+ ●  166·replay GET     127.0.0.1         /app/api/catalog           200     127 json       0ms█│
+ ●  167·replay GET     127.0.0.1         /app/api/me                200      37 json       0ms█│
+ filter: path:/app/api/                                                                                                                                96 shown
+                                                                                                                                     0 hidden (noise) · n shows
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort

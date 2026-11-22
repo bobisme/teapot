@@ -1,0 +1,48 @@
+ teapot p  proxy :42319  intercept on  session: alice
+ pass m4-exit (not enforced)  23 h left  389 of 600 requests left
+ Flows │ Scripts │ Sitemap │ Sessions
+  Sessions   Matrix   Macros   Tab: next panel
+Name                           Steps  Status                         Logs in                  Last run
+checkout                       3      verified                       -                        2026-11-22T06:31:04.366723223Z (completed)
+login-alice                    2      unverified                     alice                    never
+login-bob                      2      unverified                     bob                      never
+
+
+
+
+
+
+
+
+
+                              ┌ requests send ───────────────────────────────────────────────────────────────────────────────────┐
+                              │ failed: the outcome is unknown: the server closed the connection without a response; the server  │
+                              │ may have acted on the request, so it was not sent again (flow 228, 106 bytes written, state      │
+                              │ interrupted) (exit 2, outcome-unknown)                                                           │
+                              │                                                                                                  │
+                              │ next:                                                                                            │
+                              │   flow 228's outcome is unknown: the server may have acted on it; look at the target before      │
+                              │ sending it again                                                                                 │
+                              │     teapot flows replay 228                                                                      │
+                              │   teapot flows show 228                                                                          │
+                              │     teapot flows show 228                                                                        │
+                              │ Enter :flows show 228  Esc close  Up/Down scroll                                                 │
+                              └──────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+
+
+
+
+                                                             requests.send: the outcome is unknown: the server closed the connection without a response; the
+                                                             server may have acted on the request, so it was not sent again (flow 228, 106 bytes written, state
+Enter steps · r run (asks first)                             interrupted)
+ filter: path:/app/api/                                                                                                                               147 shown
+ requests.send: the outcome is unknown: the server closed the connection without a response; the server may have acted on the request, so it was not sent again
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓←→ move  Tab panel  BackTab panel  Enter open  c check  u use  R resume  a compare  s surprising  r run  ? help

@@ -19,7 +19,9 @@ use teapot_testbed::endpoints::app::state;
 
 use crate::exit_codes::{stderr, stdout};
 use crate::json_schema::check;
-use crate::macros_run::{CHECKOUT, ORDERS, SECRET_MARK, World, find, nothing_connected, serve};
+use crate::macros_run::{
+    ACT_DROP_GET, CHECKOUT, ORDERS, SECRET_MARK, World, find, nothing_connected, serve,
+};
 
 /// A value an origin answers, which the macro extracts: it must never be
 /// printed or stored.
@@ -236,6 +238,9 @@ body = { text = '{"qty":1}' }
 #[test]
 fn an_unknown_outcome_in_an_earlier_step_stops_before_step_n() {
     let _counters = ORDERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _act_drop_get = ACT_DROP_GET
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let world = World::new(&[]);

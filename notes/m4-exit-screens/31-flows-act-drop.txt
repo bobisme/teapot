@@ -1,0 +1,48 @@
+ teapot p  proxy :42319  intercept on  session: alice
+ pass m4-exit (not enforced)  23 h left  389 of 600 requests left
+ Flows │ Scripts │ Sitemap │ Sessions
+             # Method  Host              Path                        St    Size Type      Time │ Request   Response   Timing   Notes
+ ●     178↻165 GET     127.0.0.1         /app/api/invoices/1001     403      21 json       0ms││#228 GET http://127.0.0.1:42713/app/api/act-drop
+ ●     179↻165 GET     127.0.0.1         /app/api/invoices/1001     401      24 json       0ms││GET /app/api/act-drop HTTP/1.1
+ ●     180↻164 GET     127.0.0.1         /app/api/orders/1001       200     130 json       0ms││Host: 127.0.0.1:42713
+ ●     181↻164 GET     127.0.0.1         /app/api/orders/1001       200     130 json       0ms││User-Agent: teapot/0.1.0
+ ●     182↻164 GET     127.0.0.1         /app/api/orders/1001       200     130 json       0ms││Cookie: sid=sess-0001
+ ●     183↻164 GET     127.0.0.1         /app/api/orders/1001       401      24 json       0ms││
+ ●     184↻162 GET     127.0.0.1         /app/api/spa/lookup        200      70 json       0ms││body: none · 0 bytes
+ ●     185↻162 GET     127.0.0.1         /app/api/spa/lookup        200      70 json       0ms││no body captured (state interrupted: the request carried no body
+ ●     186↻162 GET     127.0.0.1         /app/api/spa/lookup        200      70 json       0ms││ bytes)
+ ●     187↻162 GET     127.0.0.1         /app/api/spa/lookup        401      24 json       0ms││
+ ●     188↻161 GET     127.0.0.1         /app/api/spa/config        200     189 json       0ms││
+ ●     189↻161 GET     127.0.0.1         /app/api/spa/config        200     189 json       0ms││
+ ●     190↻161 GET     127.0.0.1         /app/api/spa/config        200     189 json       0ms││
+ ●     191↻161 GET     127.0.0.1         /app/api/spa/config        401      24 json       0ms││
+ ●     192↻154 GET     127.0.0.1         /app/api/spa/items/3       200      44 json       0ms││
+ ●     193↻154 GET     127.0.0.1         /app/api/spa/items/3       200      44 json       0ms││
+ ●     194↻154 GET     127.0.0.1         /app/api/spa/items/3       200      44 json       0ms││
+ ●     195↻154 GET     127.0.0.1         /app/api/spa/items/3       401      24 json       0ms││
+ ●     196↻120 GET     127.0.0.1         /app/api/spa/pulse         200      11 json       0ms││
+ ●     197↻120 GET     127.0.0.1         /app/api/spa/pulse         200      11 json       0ms││
+ ●     198↻120 GET     127.0.0.1         /app/api/spa/pulse         200      11 json       0ms││
+ ●     199↻120 GET     127.0.0.1         /app/api/spa/pulse         401      24 json       0ms││
+ ●      200↻43 GET     127.0.0.1         /app/api/spa/items         200     239 json       0ms││
+ ●      201↻43 GET     127.0.0.1         /app/api/spa/items         200     239 json       0ms││
+ ●      202↻43 GET     127.0.0.1         /app/api/spa/items         200     239 json       0ms││
+ ●      203↻43 GET     127.0.0.1         /app/api/spa/items         401      24 json       0ms││
+ ●      204↻38 GET     127.0.0.1         /app/api/spa/summary       200      21 json       0ms││
+ ●      205↻38 GET     127.0.0.1         /app/api/spa/summary       200      21 json       0ms││
+ ●      206↻38 GET     127.0.0.1         /app/api/spa/summary       200      21 json       0ms││
+ ●      207↻38 GET     127.0.0.1         /app/api/spa/summary       401      24 json       0ms││
+ ●  208·replay GET     127.0.0.1         /app/api/orders/1003       200     129 json       0ms█│
+ ●     209↻208 GET     127.0.0.1         /app/api/orders/1003       200     129 json       0ms█│
+ ●     210↻208 GET     127.0.0.1         /app/api/orders/1003       200     129 json       0ms█│
+ ●     211↻208 GET     127.0.0.1         /app/api/orders/1003       200     129 json       0ms█│
+ ●     212↻208 GET     127.0.0.1         /app/api/orders/1003       401      24 json       0ms█│
+ ●         214 POST    127.0.0.1         /app/api/basket            200      98 json       0ms█│
+ ●  217·replay POST    127.0.0.1         /app/api/basket            200      98 json       0ms█│
+ ●  220·replay POST    127.0.0.1         /app/api/basket            200      98 json       0ms█│
+ ●  223·replay POST    127.0.0.1         /app/api/basket     requests.send: the outcome is unknown: the server closed the connection without a response; the
+ ●  226·replay POST    127.0.0.1         /app/api/basket     server may have acted on the request, so it was not sent again (flow 228, 106 bytes written, state
+ ●  228·replay GET     127.0.0.1         /app/api/act-drop   interrupted)
+ filter: path:/app/api/                                                                                                                               147 shown
+ requests.send: the outcome is unknown: the server closed the connection without a response; the server may have acted on the request0 hidden (noise) · n shows
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort

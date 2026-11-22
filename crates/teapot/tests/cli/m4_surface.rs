@@ -448,6 +448,7 @@ const AUTHZ_WALK: &[(&str, i32)] = &[
 /// flows are diffed.
 #[test]
 fn the_authz_guide_walks_from_browsing_to_the_matrix_and_a_diff() {
+    let _reads = crate::authz_compare::order_reads();
     let w = World::new(&[]);
     let (sid, _, login) = log_in(&w, "alice", "alice-pass-1");
     let mut last = login;
@@ -1665,6 +1666,7 @@ fn help_examples_of_the_m4_engine_commands_run_against_the_testbed() {
     let _orders = ORDERS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _reads = crate::authz_compare::order_reads();
     let infos = all().expect("registry");
     for name in EXAMPLES_OF {
         let info = infos.iter().find(|i| i.name() == *name).expect("a command");

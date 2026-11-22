@@ -1,0 +1,48 @@
+ teapot p  proxy :42319  intercept on  session: alice
+ pass m4-exit (not enforced)  23 h lef┌Help──────────────────────────────────────────────────────────────────────────────┐
+ Flows │ Scripts │ Sitemap │ Sessions │ Sessions                                                                         │
+  Sessions   Matrix   Macros   Tab: ne│ 1        Show the Flows view                                                     │
+Name                           Steps  │ 2        Show the Scripts view                                                   │
+checkout                       3      │ 3        Show the Sitemap view                                                   │3Z (completed)
+login-alice                    2      │ ↑↓←→     Move: j/k or Up/Down, h/l or Left/Right across the matrix,              │
+login-bob                      2      │          PageUp/PageDown, Home/End (g g, G)                                      │
+                                      │ Tab      Show the next panel: Sessions, Matrix, Macros                           │
+                                      │ BackTab  Show the previous panel                                                 │
+                                      │ Enter    Sessions: show or hide the details; on an evidence flow, open           │
+                                      │          it in Flows. Matrix: diff the cell's reference and candidate            │
+                                      │          flows. Macros: show the steps. The diff shows the two captured          │
+                                      │          flows as stored, including their Cookie and Authorization               │
+                                      │          headers                                                                 │
+                                      │ c        Check the selected session is logged in (sessions check: 2              │
+                                      │          requests)                                                               │
+                                      │ u        Make the selected session the project default (sessions use)            │
+                                      │ R        Make the selected paused session active again (sessions                 │
+                                      │          resume; asks first)                                                     │
+                                      │ a        Compare the flows of the Flows filter as other sessions (authz          │
+                                      │          compare, GET and HEAD only; counts first, then asks)                    │
+                                      │ s        Show only the surprising rows of the matrix, or every row               │
+                                      │ r        Run the selected macro (macros run; asks first, naming the              │
+                                      │          steps that change state)                                                │
+                                      │ Ctrl+r   Read the sessions, the matrix and the macros again                      │
+                                      │                                                                                  │
+                                      │ Everywhere                                                                       │
+                                      │ q        Quit teapot                                                             │
+                                      │ Ctrl+c   Quit teapot                                                             │
+                                      │ Ctrl+x   Stop every job and send teapot started                                  │
+                                      │ :        Open the command line                                                   │
+                                      │ Ctrl+p   Open the command palette                                                │
+                                      │ ?        Show the keys that work here                                            │
+                                      │ L        Show the in-app log                                                     │
+                                      │ i        Open the intercept queue: paused flows, the rules and the               │
+                                      │          switch                                                                  │
+                                      │ B        Show the running jobs (the header's jobs: N)                            │
+                                      │                                                                                  │
+                                      │ The same from a shell or an agent                                                │
+                                      │ teapot sessions list      the Sessions panel; sessions show NAME for one         │
+                                      │ teapot sessions resume NAME   make a paused session active (R here)              │
+                                      │ teapot authz matrix       the Matrix panel; --surprising, --after CURSOR         │connection without a response; the
+                                      │ teapot authz compare F --sessions a,anon   what `a` runs (GET and HEAD)          │n (flow 228, 106 bytes written, state
+Enter steps · r run (asks first)      │ teapot authz compare ... --methods all   state-changing too: CLI only            │
+ filter: path:/app/api/               │ ▼ more below  j/k PgUp/PgDn scroll  Esc closes                                   │                            147 shown
+ requests.send: the outcome is unknown└──────────────────────────────────────────────────────────────────────────────────┘the request, so it was not sent again
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓←→ move  Tab panel  BackTab panel  Enter open  c check  u use  R resume  a compare  s surprising  r run  ? help

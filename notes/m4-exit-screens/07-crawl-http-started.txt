@@ -1,0 +1,48 @@
+ teapot p  proxy :42319  intercept on  session: alice
+ pass m4-exit (not enforced)  23 h left  588 of 600 requests left
+ Flows │ Scripts │ Sitemap │ S┌ crawl start ─────────────────────────────────────────────────────────────────────────────────────┐
+  Sessions   Matrix   Macros  │ ok                                                                                               │
+  Name                     Sta│ crawl:                                                                                           │
+* alice                    act│ {                                                                                                │
+  bob                      act│   "avoided": [],                                                                                 │
+                              │   "avoided_count": 0,                                                                            │
+                              │   "blocked": 0,                                                                                  │
+                              │   "blocked_hosts": [],                                                                           │
+                              │   "browser": null,                                                                               │
+                              │   "cut": {                                                                                       │
+                              │     "bodies_cut": 0,                                                                             │
+                              │     "discovery_truncated": 0,                                                                    │
+                              │     "forms_truncated": 0,                                                                        │
+                              │     "links_truncated": 0,                                                                        │
+                              │     "pages_cut": 0,                                                                              │
+                              │     "routes_dropped": 0,                                                                         │
+                              │     "source_maps_skipped": 0                                                                     │
+                              │   },                                                                                             │
+                              │   "ended": null,                                                                                 │
+                              │   "failed": 0,                                                                                   │
+                              │   "frontier": 0,                                                                                 │
+                              │   "job": 1,                                                                                      │
+                              │   "logged_out": null,                                                                            │
+                              │   "login_redirects": [],                                                                         │
+                              │   "pages": 0,                                                                                    │
+                              │   "queued": 0,                                                                                   │
+                              │   "reason": null,                                                                                │
+                              │   "redirects": 0,                                                                                │
+                              │   "refused_by_reason": [],                                                                       │
+                              │   "refused_total": 0,                                                                            │
+                              │   "seeds": [                                                                                     │
+                              │     "http://127.0.0.1:42713/app/account"                                                         │
+                              │   ],                                                                                             │
+                              │   "session": {                                                                                   │
+                              │     "name": "alice",                                                                             │
+                              │     "source": "default"                                                                          │
+                              │   },                                                                                             │
+                              │   "settings": {                                                                                  │
+                              │     "depth": 5,                                                                                  │
+                              │     "forms": "get",                                                                              │
+                              │     "max_pages": 10000,                                                                          │
+                              │     "max_requests": 200,                                                                         │
+* the project default · c chec│ Enter :crawl status 1  Esc close  Up/Down scroll                                                 │
+                              └──────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓←→ move  Tab panel  BackTab panel  Enter open  c check  u use  R resume  a compare  s surprising  r run  ? help

@@ -1259,6 +1259,7 @@ Two names for what ships: M1 and M2 together are the **capture preview** (HTTP/1
 - Testbed, second part: a login and an authenticated area, a single-page section, a planted IDOR, a checkout with a rotating token and an order counter that can be reset, an endpoint that performs its action and then drops the connection. It lives under a routed `/app/` group with path parameters (`/app/api/orders/{id}`), beside the first part's exact route table, which stays exact.
 - The exit runs on a loopback testbed under a pass, so it needs bn-2803 fixed (playpen refuses a loopback destination), or it records an unenforced run and says why.
 - Exit: crawl the testbed while authenticated, including its single-page section, whose API endpoints only the browser crawl can reach; a page script's request to an off-scope host from the crawl browser is refused; `authz compare` finds the planted IDOR; the checkout macro replays with a rotating token and passes `macros verify`; the dropped-connection endpoint is recorded as unknown outcome and its counter shows one action, not two.
+- **Done 2026-11-22.** The record is `notes/m4-exit.md`: each criterion with the CLI and TUI sessions that show it (on the loopback testbed, unenforced: playpen cannot enforce a loopback pass), the audit of every closed M4 bone against its merge, the decisions made on the way, the defects the suites and the exit found, and what went to M5 (bn-142).
 
 **M5. Find.**
 

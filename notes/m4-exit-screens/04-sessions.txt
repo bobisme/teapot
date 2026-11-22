@@ -1,0 +1,48 @@
+ teapot p  proxy :42319  intercept on  session: none
+ pass m4-exit (not enforced)  23 h left  600 of 600 requests left
+ Flows │ Scripts │ Sitemap │ Sessions
+  Sessions   Matrix   Macros   Tab: next panel
+  Name                     State                                    Sends            Login macro              Logged-out rule
+  alice                    active                                   1 origin         login-alice              -
+  bob                      active                                   1 origin         login-bob                -
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+* the project default · c check · u use · R resume · Enter details
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓←→ move  Tab panel  BackTab panel  Enter open  c check  u use  R resume  a compare  s surprising  r run  ? help

@@ -23,7 +23,7 @@ use teapot_store::authz::NewResult;
 use teapot_store::project::ProjectDir;
 use time::macros::datetime;
 
-use crate::authz_compare::{World, teapot_command};
+use crate::authz_compare::{World, order_reads, teapot_command};
 use crate::exit_codes::{code, stderr, stdout};
 use crate::json_schema::check;
 
@@ -193,6 +193,7 @@ fn cell<'a>(row: &'a Value, session: &str) -> &'a Value {
     reason = "one engine and one comparison: the rows, the text, then the same read offline"
 )]
 fn after_the_testbed_compare_the_idor_is_surprising_for_bob_and_the_control_is_not() {
+    let _reads = order_reads();
     let w = World::new();
     let order = w.record("alice", "/app/api/orders/1001");
     w.record("alice", "/app/api/invoices/1001");
@@ -379,6 +380,7 @@ fn after_the_testbed_compare_the_idor_is_surprising_for_bob_and_the_control_is_n
 /// from compare 1, names alice as its own reference.
 #[test]
 fn a_row_compared_against_two_references_names_each_cell_s_own() {
+    let _reads = order_reads();
     let w = World::new();
     w.record("alice", "/app/api/orders/1001");
     let (exit, first) = w.compare(&["path:/app/api/", "--sessions", "admin,bob,anon", "--wait"]);

@@ -1,0 +1,48 @@
+ teapot p  proxy :42319  intercept on  session: alice
+ pass m4-exit (not enforced)  23 h left  447 of 600 requests left
+ Flows │ Scripts │ Sitemap │ Sessions
+             # Method  Host              Path                        St    Size Type      Time │ Request   Response   Timing   Notes
+     124·crawl GET     127.0.0.2         /app/api/spa/hello         err                       ││#167 GET http://127.0.0.1:42713/app/api/me → 200 OK · 0 ms
+ ●   125·crawl GET     127.0.0.1         /app/spa/partners          200     237 html      15ms││GET /app/api/me HTTP/1.1
+ ●   126·crawl GET     127.0.0.1         /app/spa/app.js            200  11.5kb js        80ms││Host: 127.0.0.1:42713
+ ●   127·crawl GET     127.0.0.1         /app/api/spa/config        200     189 json      97ms││User-Agent: teapot/0.1.0
+     130·crawl GET     127.0.0.2         /app/api/spa/hello         err                       ││Cookie: sid=sess-0001
+ ●   131·crawl GET     127.0.0.1         /app/spa/items/1           200     237 html       0ms││
+ ●   132·crawl GET     127.0.0.1         /app/spa/app.js            200  11.5kb js        95ms││body: none · 0 bytes
+ ●   133·crawl GET     127.0.0.1         /app/api/spa/config        200     189 json      97ms││no body captured (state complete: the request carried no body by
+ ●   134·crawl GET     127.0.0.1         /app/api/spa/items/1       200      43 json      98ms││tes)
+ ●   135·crawl GET     127.0.0.1         /app/spa/items/1           200     237 html       0ms││
+ ●   136·crawl GET     127.0.0.1         /app/spa/app.js            200  11.5kb js        95ms││
+ ●   137·crawl GET     127.0.0.1         /app/api/spa/config        200     189 json      97ms││
+ ●   138·crawl GET     127.0.0.1         /app/api/spa/items/1       200      43 json      98ms││
+ ●   139·crawl GET     127.0.0.1         /app/spa/items/2           200     237 html       0ms││
+ ●   140·crawl GET     127.0.0.1         /app/spa/app.js            200  11.5kb js        95ms││
+ ●   141·crawl GET     127.0.0.1         /app/api/spa/config        200     189 json      97ms││
+ ●   142·crawl GET     127.0.0.1         /app/api/spa/items/2       200      48 json      98ms││
+ ●   143·crawl GET     127.0.0.1         /app/spa/items/2           200     237 html       0ms││
+ ●   144·crawl GET     127.0.0.1         /app/spa/app.js            200  11.5kb js        95ms││
+ ●   145·crawl GET     127.0.0.1         /app/api/spa/config        200     189 json      97ms││
+ ●   146·crawl GET     127.0.0.1         /app/api/spa/items/2       200      48 json      98ms││
+ ●   147·crawl GET     127.0.0.1         /app/spa/items/3           200     237 html       0ms││
+ ●   148·crawl GET     127.0.0.1         /app/spa/app.js            200  11.5kb js        88ms││
+ ●   149·crawl GET     127.0.0.1         /app/api/spa/config        200     189 json      96ms││
+ ●   150·crawl GET     127.0.0.1         /app/api/spa/items/3       200      44 json      97ms││
+ ●   151·crawl GET     127.0.0.1         /app/spa/items/3           200     237 html       0ms││
+ ●   152·crawl GET     127.0.0.1         /app/spa/app.js            200  11.5kb js        95ms││
+ ●   153·crawl GET     127.0.0.1         /app/api/spa/config        200     189 json      97ms││
+ ●   154·crawl GET     127.0.0.1         /app/api/spa/items/3       200      44 json      98ms││
+ ●   155·crawl GET     127.0.0.1         /app/spa/search            200     237 html       0ms││
+ ●   156·crawl GET     127.0.0.1         /app/spa/app.js            200  11.5kb js        95ms█│
+ ●   157·crawl GET     127.0.0.1         /app/api/spa/config        200     189 json      97ms█│
+ ●   158·crawl GET     127.0.0.1         /app/api/spa/lookup        200      70 json      98ms█│
+ ●   159·crawl GET     127.0.0.1         /app/spa/search            200     237 html       0ms█│
+ ●   160·crawl GET     127.0.0.1         /app/spa/app.js            200  11.5kb js        95ms█│
+ ●   161·crawl GET     127.0.0.1         /app/api/spa/config        200     189 json      97ms█│
+ ●   162·crawl GET     127.0.0.1         /app/api/spa/lookup        200      70 json      97ms█│
+ ●  164·replay GET     127.0.0.1         /app/api/orders/1001       200     130 json       3ms█│
+ ●  165·replay GET     127.0.0.1         /app/api/invoices/1001     200      63 json       0ms█│
+ ●  166·replay GET     127.0.0.1         /app/api/catalog           200     127 json       0ms█│
+ ●  167·replay GET     127.0.0.1         /app/api/me                200      37 json       0ms█│
+ filter: host:example.com status:5xx  (Tab completes)
+
+ Enter keep  Esc cancel  Tab complete  Up/Down history

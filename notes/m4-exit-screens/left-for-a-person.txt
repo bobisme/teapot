@@ -1,0 +1,3 @@
+LEFT FOR A PERSON: authz compare from the Sessions view (dialog 18-compare-asks.txt); run as: teapot authz compare 'path:/app/api/' --sessions bob,anon --wait
+LEFT FOR A PERSON: macros run from the Macros panel (dialog 27-macro-run-asks.txt); run as: teapot macros run checkout --session alice --yes (twice)
+LEFT FOR A PERSON: macros verify (dialog 28-macro-verify-asks.txt); run as: teapot macros verify checkout --session alice --yes
