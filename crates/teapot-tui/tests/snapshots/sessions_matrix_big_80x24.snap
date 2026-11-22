@@ -1,0 +1,24 @@
+ teapot shop  proxy :8080  intercept -  session: user-0
+ Flows │ Sitemap │ Sessions │ Scripts
+  Sessions   Matrix   Macros   Tab: next panel
+ Authorization matrix · row 1 of 50+ · 0 surprising · every row (s: surprising …
+Endpoint                   user-0  user-1  user-2  user-3  user-4  user-5  user…
+GET /api/item/000          R       N 403   N 403   N 403   N 403   N 403   N 403
+GET /api/item/001          R       N 403   N 403   N 403   N 403   N 403   N 403
+GET /api/item/002          R       N 403   N 403   N 403   N 403   N 403   N 403
+GET /api/item/003          R       N 403   N 403   N 403   N 403   N 403   N 403
+GET /api/item/004          R       N 403   N 403   N 403   N 403   N 403   N 403
+GET /api/item/005          R       N 403   N 403   N 403   N 403   N 403   N 403
+GET /api/item/006          R       N 403   N 403   N 403   N 403   N 403   N 403
+GET /api/item/007          R       N 403   N 403   N 403   N 403   N 403   N 403
+GET /api/item/008          R       N 403   N 403   N 403   N 403   N 403   N 403
+GET /api/item/009          R       N 403   N 403   N 403   N 403   N 403   N 403
+GET /api/item/010          R       N 403   N 403   N 403   N 403   N 403   N 403
+GET /api/item/011          R       N 403   N 403   N 403   N 403   N 403   N 403
+GET /api/item/012          R       N 403   N 403   N 403   N 403   N 403   N 403
+user-0 on GET /api/item/000 https://shop.test: the reference session of this en…
+seen in: user-0 · no diff (Enter says why)
+Sp public · So seen only as · S! check · D different · N denied · B blocked · K…
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  : command  Ctrl+p palette  ? help  ↑↓←→ move

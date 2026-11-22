@@ -344,6 +344,16 @@ expression: pretty(schema)
             },
             "type": "array"
           },
+          "paused_evidence": {
+            "default": [],
+            "description": "bn-1upj: the flows that showed it was logged out (IDs only, as\n`sessions resume` lists them); empty when it is active.",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
           "paused_reason": {
             "description": "Why it is paused, when it is.",
             "type": [

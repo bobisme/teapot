@@ -1,0 +1,48 @@
+ teapot shop  proxy :8080  intercept -  session: none
+ Flows │ Sitemap │ Sessions │ Scripts
+  Sessions   Matrix   Macros   Tab: next panel
+ No authorization results yet: compare sessions first.
+ Next: teapot authz compare 'host:app.example.test' --sessions bob,anon --wait
+ a compares the flows of the Flows filter as the sessions you choose.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  : command  Ctrl+p palette  ? help  L log  i intercept  1 flows  2 scripts  3 sitemap  ↑↓←→ move  Tab panel  BackTab panel

@@ -257,6 +257,15 @@ impl Shell {
         self.status = Some((role, escape(text)));
     }
 
+    /// bn-1upj: a command's result or refusal that a view ran itself, on the
+    /// status line (escaped) in place of whatever is there, as the shell's
+    /// own command results are: a refusal stays until the next result, any
+    /// other result for as long as a command's result does.
+    pub fn show_result(&mut self, role: Role, text: &str) {
+        self.result_life = (role != Role::Error).then_some(toasts::INFO_FOR);
+        self.status = Some((role, escape(text)));
+    }
+
     /// Ages the toasts, the status poll timer and a command's result on the
     /// status line by `dt`.
     pub fn age(&mut self, dt: Duration) {

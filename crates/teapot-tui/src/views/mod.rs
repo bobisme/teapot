@@ -33,6 +33,8 @@ pub enum View {
     /// The site map: hosts, paths and endpoints, with an endpoint's flows.
     Sitemap,
     // bn-1upj: Sessions.
+    /// The sessions, the authorization matrix and the macros.
+    Sessions,
 }
 
 impl View {
@@ -44,6 +46,7 @@ impl View {
         // bn-1ygk: Sitemap.
         Self::Sitemap,
         // bn-1upj: Sessions.
+        Self::Sessions,
         Self::Scripts,
     ];
 
@@ -57,6 +60,7 @@ impl View {
             // bn-1ygk: Sitemap.
             Self::Sitemap => "Sitemap",
             // bn-1upj: Sessions.
+            Self::Sessions => "Sessions",
         }
     }
 
@@ -70,6 +74,7 @@ impl View {
             // bn-1ygk: actions::SITEMAP.
             Self::Sitemap => actions::SITEMAP,
             // bn-1upj: actions::SESSIONS.
+            Self::Sessions => actions::SESSIONS,
         }
     }
 }
