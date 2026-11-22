@@ -18,7 +18,10 @@
 //!   it inside a scan with the scan's job): the reference sent twice, then
 //!   each candidate session once, every send admitted by the job first
 //!   ([`JobRef::admit`]) and sent through the session sender, every answer
-//!   classified with [`teapot_core::authz::classify`].
+//!   classified with [`teapot_core::authz::classify`]. bn-3twn:
+//!   [`compare_flow_with`] is the same with a [`Sending`]: the scan's
+//!   `authz.idor` sends as origin `scan`, takes three references and, on a
+//!   small `different`, one confirming reference (lead, bn-22hg).
 //! - [`run`] is the job loop: every target in turn, each flow's rows stored
 //!   as soon as the flow is done ([`StoreSink`]), so a stop keeps what was
 //!   done.
@@ -375,6 +378,52 @@ fn consider(
     Ok(())
 }
 
+/// Most changed body regions of a `different` cell that one more reference
+/// sample may confirm (lead, bn-22hg; [`Sending::confirm`]).
+pub const CONFIRM_MAX_REGIONS: usize = 8;
+
+/// How [`compare_flow_with`] sends and judges (bn-3twn). `authz compare`
+/// uses [`Sending::compare`] (what [`compare_flow`] does); the scan's
+/// built-in `authz.idor` (`crate::checks::authz`) its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sending {
+    /// The origin of every flow sent.
+    pub origin: Origin,
+    /// The tags of every flow sent.
+    pub tags: Vec<String>,
+    /// The start of every send's label (`authz compare`).
+    pub label: String,
+    /// Reference answers taken before any candidate: at least 2, at most
+    /// `baseline::MAX_SAMPLES - 1`.
+    pub references: u32,
+    /// When a judged cell is a small `different` (the same status, at most
+    /// [`CONFIRM_MAX_REGIONS`] body regions changed outside what varies),
+    /// send the reference ONCE more, rebuild the baseline with it and judge
+    /// every cell again (lead, bn-22hg: a value that agreed by luck in every
+    /// sample gets a second chance to show that it varies).
+    pub confirm: bool,
+}
+
+impl Sending {
+    /// `authz compare`'s: origin `replay`, tag `authz-compare`, two
+    /// references, no confirming sample.
+    #[must_use]
+    pub fn compare() -> Self {
+        Self {
+            origin: Origin::Replay,
+            tags: vec![TAG.to_owned()],
+            label: "authz compare".to_owned(),
+            references: 2,
+            confirm: false,
+        }
+    }
+
+    fn reference_count(&self) -> u32 {
+        let most = u32::try_from(teapot_core::baseline::MAX_SAMPLES.saturating_sub(1)).unwrap_or(2);
+        self.references.clamp(2, most.max(2))
+    }
+}
+
 /// What [`compare_flow`] needs besides the job.
 #[derive(Debug)]
 pub struct CompareEnv<'a, R, D: Dial> {
@@ -520,6 +569,9 @@ pub struct FlowOutcome {
     pub sent: u64,
     /// The job ended during (or before) this flow.
     pub ended: Option<JobEnded>,
+    /// bn-3twn: a confirming reference was taken and every cell judged
+    /// again with it ([`Sending::confirm`]).
+    pub confirmed: bool,
 }
 
 fn decoded(headers: &Headers, wire: &[u8]) -> Vec<u8> {
@@ -549,6 +601,7 @@ fn stripped(message: &Message, strip: &[String]) -> Message {
 async fn send_one<R: Resolve + 'static, D: Dial>(
     cx: &Cx,
     env: &CompareEnv<'_, R, D>,
+    how: &Sending,
     job: &JobRef,
     target: &Target,
     session: &SessionRef,
@@ -563,7 +616,8 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
         destination.port,
     );
     let label = format!(
-        "authz compare flow {} as {} ({role})",
+        "{} flow {} as {} ({role})",
+        how.label,
         target.flow.0,
         session.as_str()
     );
@@ -578,12 +632,12 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
         destination.clone(),
         Some(target.flow),
     );
-    send.origin = Origin::Replay;
+    send.origin = how.origin;
     send.kind = WorkKind::Job;
     send.label = label;
     send.follow = 0;
     send.keep_answer = true;
-    send.tags = vec![TAG.to_owned()];
+    send.tags.clone_from(&how.tags);
     send.job = Some(job.id());
     let listed = format!("{} {}", target.method, target.path);
     let options = SendOptions::default().in_job(job.clone());
@@ -686,15 +740,19 @@ const fn reply(a: &Answer) -> Reply<'_> {
     }
 }
 
-/// The classification of one answered candidate.
+/// The classification of one answered candidate against the reference
+/// answers `refs` (at least two: the caller checked).
 fn judged(
     session: String,
-    reference: &Answer,
-    second: &Answer,
+    refs: &[Answer],
     candidate: &Answer,
     env_matcher: &Matcher,
     same_similarity: f64,
 ) -> Cell {
+    let (Some(reference), Some(second)) = (refs.first(), refs.get(1)) else {
+        return Cell::skipped(session, reasons::REFERENCE_NOT_OK);
+    };
+    let more: Vec<Reply<'_>> = refs.iter().skip(2).map(reply).collect();
     let mut cell = Cell {
         session,
         class: "blocked",
@@ -718,6 +776,7 @@ fn judged(
             egress_blocked: false,
             challenge: Some(env_matcher),
             second_reference: Some(reply(second)),
+            more_references: &more,
             same_similarity,
             ..Context::default()
         },
@@ -741,12 +800,96 @@ fn judged(
     cell
 }
 
-/// Compares ONE flow (module docs): the reference twice, then each
-/// candidate other than the reference session. Never fails: everything
-/// that goes wrong is a cell's class and reason.
+/// Whether a `different` candidate is one more reference sample may
+/// confirm ([`Sending::confirm`]): the reference's status, at most
+/// [`CONFIRM_MAX_REGIONS`] body regions changed outside what varies in
+/// `refs`, and none of them the status.
+fn small_difference(refs: &[Answer], candidate: &Answer, matcher: &Matcher) -> bool {
+    use teapot_core::baseline::{
+        Baseline, Class as BaseClass, Options as BaseOptions, Region, Sample,
+    };
+    if refs.iter().any(|r| r.status != candidate.status) {
+        return false;
+    }
+    let samples: Vec<Sample<'_>> = refs
+        .iter()
+        .map(|r| Sample::new(r.status, &r.headers, &r.body))
+        .collect();
+    let options = BaseOptions {
+        challenge: Some(matcher),
+    };
+    let Ok(base) = Baseline::of_with(&samples, &options) else {
+        return false;
+    };
+    let verdict = base.differs_with(
+        &Sample::new(candidate.status, &candidate.headers, &candidate.body),
+        &options,
+    );
+    match verdict.class {
+        BaseClass::Different { changes, more } => {
+            let body = changes
+                .iter()
+                .filter(|c| !matches!(c.region, Region::Header { .. }))
+                .count();
+            !more
+                && body <= CONFIRM_MAX_REGIONS
+                && !changes.iter().any(|c| c.region == Region::Status)
+        }
+        _ => false,
+    }
+}
+
+/// Judges every answered candidate (`answered`: the index of its cell and
+/// its answer) against `refs`.
+fn judge_all(
+    out: &mut FlowOutcome,
+    answered: &[(usize, Answer)],
+    refs: &[Answer],
+    env_matcher: &Matcher,
+    same_similarity: f64,
+) {
+    for (at, answer) in answered {
+        if let Some(cell) = out.cells.get_mut(*at) {
+            let session = std::mem::take(&mut cell.session);
+            *cell = judged(session, refs, answer, env_matcher, same_similarity);
+        }
+    }
+}
+
+/// Compares ONE flow (module docs).
+///
+/// The reference twice, then each candidate other than the reference
+/// session. Never fails: everything that goes wrong is a cell's class and
+/// reason. [`compare_flow_with`] with [`Sending::compare`].
 pub async fn compare_flow<R: Resolve + 'static, D: Dial>(
     cx: &Cx,
     env: &CompareEnv<'_, R, D>,
+    job: &JobRef,
+    target: &Target,
+    candidates: &[SessionRef],
+) -> FlowOutcome {
+    Box::pin(compare_flow_with(
+        cx,
+        env,
+        &Sending::compare(),
+        job,
+        target,
+        candidates,
+    ))
+    .await
+}
+
+/// [`compare_flow`] as `how` says (bn-3twn): its origin and tags, its
+/// number of references, and the confirming sample. Every send is still
+/// admitted by `job` first and goes through the session sender.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the references, the candidates and the confirming sample in order, with the end checks between them"
+)]
+pub async fn compare_flow_with<R: Resolve + 'static, D: Dial>(
+    cx: &Cx,
+    env: &CompareEnv<'_, R, D>,
+    how: &Sending,
     job: &JobRef,
     target: &Target,
     candidates: &[SessionRef],
@@ -756,6 +899,7 @@ pub async fn compare_flow<R: Resolve + 'static, D: Dial>(
         cells: Vec::new(),
         sent: 0,
         ended: None,
+        confirmed: false,
     };
     let Some(reference) = &target.reference else {
         out.cells = candidates
@@ -780,8 +924,9 @@ pub async fn compare_flow<R: Resolve + 'static, D: Dial>(
         return out;
     }
     let mut answers: Vec<Answer> = Vec::new();
-    for role in ["reference 1", "reference 2"] {
-        match send_one(cx, env, job, target, reference, role)
+    for n in 1..=how.reference_count() {
+        let role = format!("reference {n}");
+        match send_one(cx, env, how, job, target, reference, &role)
             .await
             .answer(job, true)
         {
@@ -800,18 +945,19 @@ pub async fn compare_flow<R: Resolve + 'static, D: Dial>(
             }
         }
     }
-    let (Some(first), Some(second)) = (answers.first(), answers.get(1)) else {
+    if answers.len() < 2 {
         all(&mut out, "skipped", reasons::REFERENCE_NOT_OK);
         return out;
-    };
-    if first.blocked.is_some() || second.blocked.is_some() {
+    }
+    if answers.iter().any(|a| a.blocked.is_some()) {
         all(&mut out, "blocked", "reference-challenge");
         return out;
     }
-    if !(is_success(first.status) && is_success(second.status)) {
+    if !answers.iter().all(|a| is_success(a.status)) {
         all(&mut out, "skipped", reasons::REFERENCE_NOT_OK);
         return out;
     }
+    let mut answered: Vec<(usize, Answer)> = Vec::new();
     for candidate in others {
         let name = candidate.as_str().to_owned();
         if out.ended.is_some() {
@@ -823,13 +969,15 @@ pub async fn compare_flow<R: Resolve + 'static, D: Dial>(
             out.cells.push(Cell::skipped(name, why));
             continue;
         }
-        let cell = match send_one(cx, env, job, target, candidate, "candidate")
+        let cell = match send_one(cx, env, how, job, target, candidate, "candidate")
             .await
             .answer(job, false)
         {
             Ok(a) => {
                 out.sent += 1;
-                judged(name, first, second, &a, &env.matcher, env.same_similarity)
+                // Judged once every candidate answered (`judge_all`).
+                answered.push((out.cells.len(), *a));
+                Cell::skipped(name, reasons::NO_ANSWER)
             }
             Err(missed) => {
                 out.sent += u64::from(missed.written);
@@ -838,6 +986,51 @@ pub async fn compare_flow<R: Resolve + 'static, D: Dial>(
             }
         };
         out.cells.push(cell);
+    }
+    judge_all(
+        &mut out,
+        &answered,
+        &answers,
+        &env.matcher,
+        env.same_similarity,
+    );
+    let doubtful = answered.iter().any(|(at, a)| {
+        out.cells.get(*at).is_some_and(|c| c.class == "different")
+            && small_difference(&answers, a, &env.matcher)
+    });
+    if how.confirm
+        && doubtful
+        && out.ended.is_none()
+        && answers.len() < teapot_core::baseline::MAX_SAMPLES
+    {
+        match send_one(cx, env, how, job, target, reference, "reference confirm")
+            .await
+            .answer(job, true)
+        {
+            Ok(a) => {
+                out.sent += 1;
+                if let Some(id) = a.flow {
+                    out.references.push(id);
+                }
+                // A challenged or refused confirmation proves nothing: the
+                // cells stay as judged.
+                if a.blocked.is_none() && is_success(a.status) {
+                    answers.push(*a);
+                    out.confirmed = true;
+                    judge_all(
+                        &mut out,
+                        &answered,
+                        &answers,
+                        &env.matcher,
+                        env.same_similarity,
+                    );
+                }
+            }
+            Err(missed) => {
+                out.sent += u64::from(missed.written);
+                out.ended = missed.ended;
+            }
+        }
     }
     out
 }
@@ -936,8 +1129,9 @@ pub struct RunOutcome {
     pub ended: Option<JobEnded>,
 }
 
-/// The rows of one flow.
-fn rows_of(
+/// The rows of one flow (bn-3twn: the scan's `authz.idor` stores its cells
+/// the same way, under the scan's job).
+pub(crate) fn rows_of(
     job: &JobRef,
     target: &Target,
     flow: &FlowOutcome,
@@ -992,6 +1186,7 @@ pub async fn run<R: Resolve + 'static, D: Dial>(
                     .collect(),
                 sent: 0,
                 ended: Some(ended),
+                confirmed: false,
             }
         } else {
             // Boxed: one flow's sends make a large future.
@@ -1081,6 +1276,86 @@ mod tests {
         assert_eq!(target.units(&[alice.clone(), bob, SessionRef::Anon]), 4);
         target.reference = None;
         assert_eq!(target.units(&[alice]), 0);
+    }
+
+    /// The testbed's record of `user` at `step` as an answer.
+    fn record_answer(user: &str, step: u64, status: u16) -> Answer {
+        let (body, date) =
+            teapot_testbed::endpoints::app::race::record(user, step).expect("a record");
+        let mut headers = Headers::default();
+        headers.push("content-type", "application/json");
+        headers.push("date", date.as_bytes());
+        let body = body.to_string().into_bytes();
+        Answer {
+            flow: None,
+            status: Some(status),
+            length: Some(body.len() as u64),
+            headers,
+            body,
+            blocked: None,
+            logged_out: None,
+        }
+    }
+
+    #[test]
+    fn a_small_difference_with_the_same_status_is_confirmed_and_a_refusal_is_not() {
+        let matcher = Matcher::bundled();
+        let refs: Vec<Answer> = (0..3).map(|s| record_answer("alice", s, 200)).collect();
+        // `ref` agreed by luck in the references (bn-22hg's row).
+        assert!(small_difference(
+            &refs,
+            &record_answer("alice", 3, 200),
+            matcher
+        ));
+        // Another status is never confirmed.
+        assert!(!small_difference(
+            &refs,
+            &record_answer("alice", 3, 403),
+            matcher
+        ));
+        // The same answer is not a difference.
+        assert!(!small_difference(
+            &refs,
+            &record_answer("alice", 2, 200),
+            matcher
+        ));
+        // The judge with the confirming answer: same for alice, not for bob.
+        let mut four = refs;
+        four.push(record_answer("alice", 4, 200));
+        let same = judged(
+            "bob".to_owned(),
+            &four,
+            &record_answer("alice", 3, 200),
+            matcher,
+            0.95,
+        );
+        assert_eq!(same.class, "same");
+        let other = judged(
+            "bob".to_owned(),
+            &four,
+            &record_answer("bob", 3, 200),
+            matcher,
+            0.95,
+        );
+        assert_eq!(other.class, "different");
+    }
+
+    #[test]
+    fn the_compare_sending_is_what_authz_compare_always_did() {
+        let how = Sending::compare();
+        assert_eq!(how.origin, Origin::Replay);
+        assert_eq!(how.tags, [TAG]);
+        assert_eq!(how.reference_count(), 2);
+        assert!(!how.confirm);
+        let most = Sending {
+            references: 100,
+            ..Sending::compare()
+        };
+        assert_eq!(
+            most.reference_count() as usize,
+            teapot_core::baseline::MAX_SAMPLES - 1,
+            "room for the confirming sample"
+        );
     }
 
     #[test]

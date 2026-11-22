@@ -73,7 +73,8 @@
 //!
 //! With a second reference the similarity is the baseline-aware one of
 //! [`crate::baseline`] (bn-bwr2; one implementation for authz and the
-//! scanner): a [`Baseline`] of the two references, and
+//! scanner): a [`Baseline`] of the two references (and of
+//! [`Context::more_references`] when the caller took more, bn-3twn), and
 //! [`Baseline::similarity`] of the candidate against it. What varies on its
 //! own is left out on both sides: regions (JSON leaves by path, HTML tags
 //! and text runs, lines) and token positions where the two references
@@ -151,6 +152,11 @@ pub struct Context<'a> {
     pub challenge: Option<&'a Matcher>,
     /// The reference request sent a second time (same session), for masking.
     pub second_reference: Option<Reply<'a>>,
+    /// More answers of the reference request (bn-3twn: the authorization
+    /// check takes `baseline::RECOMMENDED_SAMPLES` and one confirming
+    /// sample); used with `second_reference` only, at most
+    /// `baseline::MAX_SAMPLES` in all.
+    pub more_references: &'a [Reply<'a>],
     /// `[authz] same-similarity`: the similarity at or above which two
     /// bodies are the same. A value outside 0..=1 (or NaN) is the default.
     pub same_similarity: f64,
@@ -165,6 +171,7 @@ impl Default for Context<'_> {
             egress_blocked: false,
             challenge: None,
             second_reference: None,
+            more_references: &[],
             same_similarity: DEFAULT_SAME_SIMILARITY,
             limits: DiffLimits::default(),
         }
@@ -456,9 +463,26 @@ fn compare(
     // One implementation of "what varies on its own": the baseline's
     // (crate::baseline, bn-bwr2). Challenges were decided above, so only its
     // similarity is read.
-    let first = Sample::new(reference.status, reference.headers, a);
-    let again = Sample::new(second.status, second.headers, other);
-    let Ok(base) = Baseline::of(&[first, again]) else {
+    let mut samples = vec![
+        Sample::new(reference.status, reference.headers, a),
+        Sample::new(second.status, second.headers, other),
+    ];
+    // bn-3twn: more samples of the reference, when the caller took them (a
+    // binary one is left out, as the second is above).
+    let mut cut = cut;
+    for more in ctx
+        .more_references
+        .iter()
+        .take(crate::baseline::MAX_SAMPLES.saturating_sub(2))
+    {
+        let body = more.body.get(..MAX_COMPARE_BODY).unwrap_or(more.body);
+        if binary(body) {
+            continue;
+        }
+        cut = cut || body.len() < more.body.len();
+        samples.push(Sample::new(more.status, more.headers, body));
+    }
+    let Ok(base) = Baseline::of(&samples) else {
         // Two samples always build; keep the unmasked answer if not.
         let s = token_similarity(&text_a, &text_b, max, budget);
         return Compared {

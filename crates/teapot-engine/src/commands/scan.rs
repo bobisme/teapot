@@ -658,7 +658,16 @@ async fn prepare(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Prepared, Comm
         // Module docs: no session cookie names yet.
         session_cookies: Vec::new(),
     };
-    let (specs, by_id) = checks(ctx, flags.profile, args.checks.as_deref())?;
+    let (mut specs, mut by_id) = checks(ctx, flags.profile, args.checks.as_deref())?;
+    // bn-3twn: the built-in authz.idor, planned only with two --sessions.
+    let authz_skip = crate::checks::authz::plan(
+        ctx,
+        args.sessions.as_deref(),
+        args.checks.as_deref(),
+        flags.active,
+        &mut specs,
+        &mut by_id,
+    )?;
     let shown = selection.shown;
     let passive_source = selection.passive;
     let (inputs, targets, unusable) = load(ctx, selection.flows, &point_options);
@@ -707,6 +716,12 @@ async fn prepare(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Prepared, Comm
             ),
         ));
     }
+    // bn-3twn: why authz.idor did not run, said.
+    advice.extend(
+        authz_skip
+            .as_ref()
+            .map(crate::checks::authz::Skipped::advice),
+    );
     let skipped_method = plan.skipped_for_method();
     let methods = MethodSkips {
         points: skipped_method,
@@ -756,7 +771,10 @@ async fn prepare(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Prepared, Comm
                     .collect()
             }),
         },
-        plan: planned_of(&plan, budget.max_requests, left),
+        plan: crate::checks::authz::with_skip(
+            planned_of(&plan, budget.max_requests, left),
+            authz_skip.as_ref(),
+        ),
         endpoints: plan
             .endpoints
             .iter()

@@ -67,6 +67,7 @@ use crate::lua::loader::{ScriptSet, ScriptStatus};
 /// (`origin` [`Origin::Builtin`]). bn-3twn adds `authz.idor` under its slot.
 pub const BUILTIN: &[fn() -> CheckReg] = &[
     // bn-3twn: the built-in authz.idor (`authz::registration`).
+    authz::registration,
 ];
 
 /// Where a registration comes from.
