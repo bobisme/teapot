@@ -1,17 +1,1299 @@
 //! The passive check runner (plan 3.2, 3.3, 6.5, 8).
 //!
-//! A follower behind the
-//! writer, like the site-map follower (`crate::discovery`). It takes
-//! committed flows in id order from `passive_state.watermark`
-//! (`sql/v8_m5.sql`, survives restart), skips out-of-scope flows and, unless
-//! `[checks] passive-origins`, flows of origin scan, fuzz, race and
-//! minimise, and submits each to the check state where every enabled
-//! passive check and lead rule runs on a read-only snapshot with at most
-//! `[checks] passive-body` bytes of decoded body and
-//! `[checks] passive-instructions` per call. `t.http.send` and mutating
-//! `t.cmd` raise `not-in-passive` (bn-kmq3's error shape). A bounded queue:
-//! when full the follower waits; capture never waits. `proxy status` shows
-//! the backlog (`Pending::passive_backlog`). `scan start --passive
-//! <filter>` replays history through it as a job. Never sends.
+//! A follower behind the writer, like the site-map follower
+//! (`crate::discovery`). It takes committed flows in id order from
+//! `passive_state.watermark` (`sql/v8_m5.sql`, survives restart), skips
+//! out-of-scope flows and, unless `[checks] passive-origins`, flows of
+//! origin scan, fuzz, race and minimise, and runs every enabled passive
+//! check on each of the others in the check state, on a read-only snapshot
+//! with at most `[checks] passive-body` bytes of decoded body per message.
+//! `proxy status` shows the backlog (`Pending::passive_backlog`).
+//! [`replay`] runs the checks over history for `scan start --passive
+//! <filter>` (bn-8gw9 wires it). Never sends.
+//!
+//! # Never sends, never changes anything
+//!
+//! A call is a [`JobKind::Passive`] job: the check state's scheduler
+//! refuses every operation of it except the reads (`t.flows.list`,
+//! `t.flows.get`, `t.sessions.list`, `t.sessions.get` without values, and
+//! `t.cmd` of a built-in read-only command that sends nothing, the list
+//! [`read_only_commands`] computes), before any runner sees it:
+//! `t.http.send`, `t.http.send_all`, any other `t.cmd` and anything an
+//! later milestone adds raise `not-in-passive` (`{code, reason, message,
+//! fix}`, `teapot_lua::error`). The flow object is read-only. A check
+//! reports by returning: [`parse_reports`].
+//!
+//! # Off the hot path
+//!
+//! The runner is one task on the engine runtime. Its reads (rows, flows,
+//! bodies) run on its own reader thread over its own read connection, so
+//! no capture write ever waits for it; its writes (findings through the
+//! recorder, the watermark) are writer jobs, deferred while capture records
+//! wait for the writer. It holds one flow at a time (a bounded queue of
+//! one: rows are read [`BATCH`] at a time, ids only), so when it falls
+//! behind the backlog grows in `pending.passive_backlog`, a warning says so
+//! once past [`BEHIND`] flows, and it catches up from the store.
+//!
+//! # Budgets
+//!
+//! Each call (one check on one flow) gets `[checks] passive-instructions`
+//! Lua instructions across all its resumes and `[checks] passive-time-ms`
+//! of runtime time; past either it fails, the failure is counted for its
+//! check id ([`CheckCounters`]), and the next check and the next flow go
+//! on. The time bound is what covers native calls the instruction count
+//! sees as one (`t.html.parse` of the same body in a loop): the job is
+//! ended at its first instruction after the deadline.
+//!
+//! # Restart
+//!
+//! The watermark is written after a batch's findings: a kill between a
+//! finding and the watermark checks those flows again at the next start,
+//! and the fingerprint merge (`teapot_store::findings::record`) makes the
+//! second report the same finding with the same evidence row. No flow is
+//! skipped: the watermark never passes a flow that was not decided.
+//!
+//! # Credentials
+//!
+//! Reports go through the recorder, which redacts. This module's logs,
+//! counters and errors hold check ids, flow ids and reason words, never a
+//! header, body or Lua message.
 //!
 //! Owner: bn-hga0 (M5, notes/m5-layout.md).
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
+
+use asupersync::Cx;
+use asupersync::channel::oneshot;
+use asupersync::time::{sleep, timeout};
+use serde::Serialize;
+use serde_json::Value;
+use teapot_api::registry::Effect;
+use teapot_core::filter::Filter;
+use teapot_core::findings::{
+    Confidence, Endpoint, Evidence, EvidenceRole, FindingSource, PointRef, Severity,
+};
+use teapot_core::flow::body::Completeness;
+use teapot_core::flow::{Flow, FlowId, FlowState, Origin};
+use teapot_core::scope::Scope;
+use teapot_core::shape::{Input, Shape};
+use teapot_lua::api::check::CheckReg;
+use teapot_lua::error::{ErrorKind, ScriptError};
+use teapot_lua::handoff::{BodyState, FlowSnapshot};
+use teapot_lua::ops::{Caller, Job, JobError, JobKind, JobResult, PassiveCall};
+use teapot_store::budget::CaptureState;
+use teapot_store::config::checks::PassiveLimits;
+use teapot_store::index::{IndexSink as _, WriterLoad};
+use teapot_store::project::ProjectDir;
+use teapot_store::query::{BodyRead, FlowReader, ListOptions, MAX_BODY_READ, Order, SortKey};
+use teapot_store::record::MessageKind;
+
+use crate::engine::EngineCtx;
+use crate::findings::{CheckInfo, CheckReport, RecordError};
+
+/// Rows read per look at the store (ids and states only; flows are loaded
+/// one at a time).
+pub const BATCH: usize = 64;
+
+/// Backlog past which the runner says it is behind (a warning, once).
+pub const BEHIND: u64 = 1_000;
+
+/// Reports one call may return; the rest are dropped and counted.
+pub const MAX_REPORTS_PER_CALL: usize = 16;
+
+/// Flows one [`replay`] checks at most.
+pub const MAX_REPLAY_FLOWS: u64 = 100_000;
+
+/// The wait between looks when nothing is new, on the runtime clock.
+const IDLE: Duration = Duration::from_millis(50);
+
+/// The wait before trying again when the check state or the writer is not
+/// taking work (a stop latched, capture paused).
+const RETRY: Duration = Duration::from_millis(250);
+
+/// How long a call ended by its time budget may take to hand back its
+/// result (a native call it is in finishes first).
+const CANCEL_GRACE: Duration = Duration::from_secs(5);
+
+/// A hang guard for one read on the reader thread.
+const READ_GUARD: Duration = Duration::from_secs(30);
+
+/// The longest the runner defers a writer job while capture records wait
+/// for the writer; then it goes ahead (the writer runs jobs between
+/// batches, so it never holds a capture commit).
+const WRITER_DEFER: Duration = Duration::from_secs(2);
+
+/// Counters of one check id: the seam bn-gmw9's health reads.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct CheckCounters {
+    /// Calls made (one per flow the check applies to).
+    pub calls: u64,
+    /// Calls that returned (with or without reports).
+    pub ok: u64,
+    /// Calls that failed, every kind below included.
+    pub failures: u64,
+    /// Of those, past `[checks] passive-instructions`.
+    pub instruction_limits: u64,
+    /// Of those, past `[checks] passive-time-ms`.
+    pub timeouts: u64,
+    /// Of those, an uncaught `not-in-passive` (a send or a change tried).
+    pub not_in_passive: u64,
+    /// Of those, a return value that is not reports.
+    pub bad_results: u64,
+    /// Failures in a row, up to the last call.
+    pub consecutive_failures: u64,
+    /// Reports recorded.
+    pub reports: u64,
+    /// Reports the recorder refused (bad field) or that were over
+    /// [`MAX_REPORTS_PER_CALL`].
+    pub reports_dropped: u64,
+    /// Calls skipped because health said no ([`PassiveHealth::allow`]).
+    pub skipped: u64,
+    /// The reason word of the last failure (`instruction-limit`,
+    /// `timeout`, `not-in-passive`, `error`, ...): never a message.
+    pub last_failure: Option<String>,
+}
+
+/// What one call ended with, as health sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallOutcome {
+    /// It returned this many reports.
+    Ok {
+        /// Reports it returned.
+        reports: usize,
+    },
+    /// It failed; the reason word.
+    Failed {
+        /// `instruction-limit`, `timeout`, `not-in-passive`, `bad-result`,
+        /// `error`, or another reason or error kind word.
+        reason: String,
+    },
+}
+
+/// The health seam (bn-gmw9): asked before each call, told after it.
+/// The runner keeps its own [`CheckCounters`] whatever this does.
+pub trait PassiveHealth: Send + Sync {
+    /// False to skip the call (a disabled check). Calls already decided
+    /// for a flow ask again, so a disable reaches the next call.
+    fn allow(&self, check: &str) -> bool;
+    /// One call's outcome.
+    fn observe(&self, check: &str, outcome: &CallOutcome);
+}
+
+/// Health that allows every call (until bn-gmw9 attaches its own).
+#[derive(Debug, Default)]
+struct AllowAll;
+
+impl PassiveHealth for AllowAll {
+    fn allow(&self, _check: &str) -> bool {
+        true
+    }
+    fn observe(&self, _check: &str, _outcome: &CallOutcome) {}
+}
+
+/// The runner's numbers, for `proxy status` and tests.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct PassiveStatus {
+    /// `starting`, `running`, `waiting` (capture paused, a stop latched,
+    /// the check state not taking jobs), `failed` (no reader) or `stopped`.
+    pub state: String,
+    /// The stored watermark: every flow at or below it was decided.
+    pub watermark: u64,
+    /// The flows decided in this run up to (written at the next batch end).
+    pub decided: u64,
+    /// The newest flow id seen.
+    pub newest: u64,
+    /// Flows above `decided`.
+    pub backlog: u64,
+    /// True while the backlog is past [`BEHIND`].
+    pub behind: bool,
+    /// Flows the checks ran on.
+    pub flows_checked: u64,
+    /// Flows skipped: out of scope.
+    pub skipped_out_of_scope: u64,
+    /// Flows skipped: origin scan, fuzz, race or minimise.
+    pub skipped_origin: u64,
+    /// Flows skipped: nothing to check (malformed, passthrough, no
+    /// request line, teapot's own browser traffic).
+    pub skipped_other: u64,
+    /// Per check id.
+    pub checks: BTreeMap<String, CheckCounters>,
+}
+
+#[derive(Default)]
+struct Shared {
+    stop: AtomicBool,
+    status: Mutex<PassiveStatus>,
+    health: Mutex<Option<Arc<dyn PassiveHealth>>>,
+}
+
+impl Shared {
+    fn status(&self) -> std::sync::MutexGuard<'_, PassiveStatus> {
+        self.status.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn health(&self) -> Arc<dyn PassiveHealth> {
+        self.health
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| Arc::new(AllowAll))
+    }
+
+    fn set_state(&self, state: &str) {
+        let mut s = self.status();
+        if s.state != state && s.state != "stopped" {
+            state.clone_into(&mut s.state);
+        }
+    }
+
+    fn counted(&self, check: &str, f: impl FnOnce(&mut CheckCounters)) {
+        let mut s = self.status();
+        f(s.checks.entry(check.to_owned()).or_default());
+    }
+}
+
+/// The engine's passive runner (`EngineCtx::passive`).
+pub struct Passive {
+    limits: PassiveLimits,
+    shared: Arc<Shared>,
+    started: AtomicBool,
+}
+
+impl std::fmt::Debug for Passive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Passive")
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Passive {
+    /// A runner with `[checks]` limits, not started.
+    #[must_use]
+    pub fn new(limits: PassiveLimits) -> Self {
+        let shared = Shared::default();
+        "starting".clone_into(&mut shared.status().state);
+        Self {
+            limits,
+            shared: Arc::new(shared),
+            started: AtomicBool::new(false),
+        }
+    }
+
+    /// The limits in force.
+    #[must_use]
+    pub const fn limits(&self) -> PassiveLimits {
+        self.limits
+    }
+
+    /// Starts the follower on the engine runtime. Call once, after the
+    /// first script load (so the first flows meet the loaded checks); a
+    /// second call does nothing. A failure is logged; capture never
+    /// depends on the runner.
+    pub fn start(&self, engine: &Arc<EngineCtx>) {
+        if self.started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let weak = Arc::downgrade(engine);
+        let shared = Arc::clone(&self.shared);
+        let limits = self.limits;
+        let project = engine.project.clone();
+        if let Err(e) = engine.tasks.0.try_spawn_with_cx(move |cx| async move {
+            follow(&cx, weak, shared, limits, project).await;
+        }) {
+            tracing::warn!(error = ?e, "the passive check runner did not start: no passive checks run");
+            self.shared.set_state("failed");
+        }
+    }
+
+    /// The runner's numbers.
+    #[must_use]
+    pub fn status(&self) -> PassiveStatus {
+        self.shared.status().clone()
+    }
+
+    /// Flows not yet handed to the checks (`pending.passive_backlog`);
+    /// `None` when the runner is not running.
+    #[must_use]
+    pub fn backlog(&self) -> Option<u64> {
+        let s = self.shared.status();
+        matches!(s.state.as_str(), "running" | "waiting").then_some(s.backlog)
+    }
+
+    /// The counters of each check id (bn-gmw9).
+    #[must_use]
+    pub fn counters(&self) -> BTreeMap<String, CheckCounters> {
+        self.shared.status().checks.clone()
+    }
+
+    /// Zeroes the counters of `check` (bn-gmw9: a reload re-enables it).
+    pub fn reset_counters(&self, check: &str) {
+        self.shared.status().checks.remove(check);
+    }
+
+    /// Attaches bn-gmw9's health: asked before each call, told after.
+    pub fn attach_health(&self, health: Arc<dyn PassiveHealth>) {
+        *self
+            .shared
+            .health
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(health);
+    }
+
+    /// Stops the follower: it ends at its next step; the watermark it
+    /// wrote stays, and the next start resumes there. Idempotent.
+    pub fn shutdown(&self) {
+        self.shared.stop.store(true, Ordering::Release);
+        self.shared.set_state("stopped");
+    }
+}
+
+// ---- The reader thread ---------------------------------------------------------------
+
+type ReadFn = Box<dyn FnOnce(&mut FlowReader) + Send>;
+
+/// The runner's reads, on a thread of their own with a read connection.
+struct Reader {
+    tx: std::sync::mpsc::Sender<ReadFn>,
+}
+
+impl Reader {
+    fn open(project: &ProjectDir) -> Result<Self, String> {
+        let reader = FlowReader::open(project).map_err(|e| e.to_string())?;
+        let (tx, rx) = std::sync::mpsc::channel::<ReadFn>();
+        std::thread::Builder::new()
+            .name("teapot-passive-read".to_owned())
+            .spawn(move || {
+                let mut reader = reader;
+                while let Ok(f) = rx.recv() {
+                    f(&mut reader);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self { tx })
+    }
+
+    /// Runs `f` on the reader thread; `None` when the thread is gone or
+    /// the guard ran out.
+    async fn with<T: Send + 'static>(
+        &self,
+        cx: &Cx,
+        f: impl FnOnce(&mut FlowReader) -> T + Send + 'static,
+    ) -> Option<T> {
+        let (tx, mut rx) = oneshot::channel::<T>();
+        let job: ReadFn = Box::new(move |reader| {
+            let _ = tx.send_blocking(f(reader));
+        });
+        self.tx.send(job).ok()?;
+        match timeout(cx.now(), READ_GUARD, rx.recv(cx)).await {
+            Ok(Ok(value)) => Some(value),
+            _ => None,
+        }
+    }
+}
+
+// ---- Rows ----------------------------------------------------------------------------
+
+/// One row above the watermark: enough to decide whether to load it.
+#[derive(Debug, Clone)]
+struct Row {
+    id: u64,
+    origin: String,
+    ready: bool,
+    excluded: bool,
+}
+
+const ROWS_SQL: &str = "SELECT f.id, f.state, f.origin, f.status IS NOT NULL, \
+     (m.id IS NOT NULL AND (m.body_hash IS NOT NULL OR m.body_observed IS NULL)), \
+     m.method IS NOT NULL AND m.target IS NOT NULL AND f.host IS NOT NULL, \
+     EXISTS (SELECT 1 FROM flow_tags WHERE flow_id = f.id AND tag = 'browser-own') \
+     FROM flows AS f LEFT JOIN messages AS m ON m.flow_id = f.id AND m.kind = 'request' \
+     WHERE f.id > ?1 ORDER BY f.id LIMIT ?2";
+
+/// The stored watermark, the newest flow id, and up to [`BATCH`] rows
+/// above `from`.
+fn read_rows(reader: &FlowReader, from: u64) -> Result<(u64, u64, Vec<Row>), String> {
+    let conn = reader.connection();
+    let text = |e: &dyn std::fmt::Display| e.to_string();
+    let tx = conn.unchecked_transaction().map_err(|e| text(&e))?;
+    let stored: i64 = tx
+        .query_row(
+            "SELECT watermark FROM passive_state WHERE singleton = 1",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| text(&e))?;
+    let newest: i64 = tx
+        .query_row("SELECT coalesce(max(id), 0) FROM flows", [], |r| r.get(0))
+        .map_err(|e| text(&e))?;
+    let rows = {
+        let mut stmt = tx.prepare_cached(ROWS_SQL).map_err(|e| text(&e))?;
+        let limit = i64::try_from(BATCH).unwrap_or(i64::MAX);
+        stmt.query_map([i64::try_from(from).unwrap_or(i64::MAX), limit], |r| {
+            let state: String = r.get(1)?;
+            let has_status: bool = r.get(3)?;
+            let request_done: bool = r.get(4)?;
+            let has_line: bool = r.get(5)?;
+            let browser_own: bool = r.get(6)?;
+            let id: i64 = r.get(0)?;
+            Ok(Row {
+                id: u64::try_from(id).unwrap_or(0),
+                ready: ready(&state, has_status, request_done),
+                excluded: browser_own
+                    || !has_line
+                    || matches!(state.as_str(), "malformed" | "passthrough"),
+                origin: r.get(2)?,
+            })
+        })
+        .map_err(|e| text(&e))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| text(&e))?
+    };
+    tx.commit().map_err(|e| text(&e))?;
+    Ok((
+        u64::try_from(stored).unwrap_or(0),
+        u64::try_from(newest).unwrap_or(0),
+        rows,
+    ))
+}
+
+/// A flow the checks can see: final; held at intercept (checked from its
+/// request, as the site map folds it, so a held flow never stops the
+/// runner); or live with its response head in and its request ended (a
+/// long stream is checked from the head and the body so far, which reads
+/// back as not complete).
+fn ready(state: &str, has_status: bool, request_done: bool) -> bool {
+    match state.parse::<FlowState>() {
+        Ok(s) if s.is_final() => true,
+        Ok(FlowState::Intercepted) => true,
+        Ok(FlowState::Live) => has_status && request_done,
+        // A state a newer teapot wrote: treat it as ended.
+        _ => !matches!(state, "live" | "intercepted"),
+    }
+}
+
+/// Origins skipped unless `[checks] passive-origins`: teapot's own active
+/// traffic, where a passive finding would be about teapot's payload.
+#[must_use]
+pub fn skipped_origin(origin: &str) -> bool {
+    origin.parse::<Origin>().is_ok_and(|o| {
+        matches!(
+            o,
+            Origin::Scan | Origin::Fuzz | Origin::Race | Origin::Minimise
+        )
+    })
+}
+
+// ---- Snapshots -----------------------------------------------------------------------
+
+/// A flow as the checks see it, or why it is not checked.
+enum Loaded {
+    Check(Arc<FlowSnapshot>),
+    OutOfScope,
+    Gone,
+}
+
+/// Loads flow `id` with bodies cut to `body` bytes: a cut body is marked
+/// not complete (`body_complete` false). WebSocket messages are left out.
+fn load(
+    reader: &mut FlowReader,
+    id: u64,
+    scope: Arc<Scope>,
+    body: usize,
+) -> Result<Loaded, String> {
+    reader.set_scope(scope);
+    let Some(fid) = i64::try_from(id).ok().and_then(FlowId::from_rowid) else {
+        return Ok(Loaded::Gone);
+    };
+    let Some(mut flow) = reader.get(fid).map_err(|e| e.to_string())? else {
+        return Ok(Loaded::Gone);
+    };
+    if reader.flow_in_scope(&flow) != Some(true) {
+        return Ok(Loaded::OutOfScope);
+    }
+    flow.websocket = None;
+    let request_body = body_of(reader, &mut flow, MessageKind::Request, body)?;
+    let response_body = body_of(reader, &mut flow, MessageKind::Response, body)?;
+    Ok(Loaded::Check(Arc::new(FlowSnapshot {
+        flow,
+        request_body,
+        response_body,
+        in_scope: true,
+    })))
+}
+
+/// One message's decoded body, at most `max` bytes (and the store's read
+/// cap). A cut body's completeness becomes `truncated`.
+fn body_of(
+    reader: &FlowReader,
+    flow: &mut Flow,
+    kind: MessageKind,
+    max: usize,
+) -> Result<BodyState, String> {
+    let has = match kind {
+        MessageKind::Request => flow.request.body.is_some(),
+        _ => flow.response.as_ref().is_some_and(|r| r.body.is_some()),
+    };
+    if !has {
+        return Ok(BodyState::None);
+    }
+    let read = BodyRead {
+        decode: true,
+        max_bytes: max.min(MAX_BODY_READ),
+    };
+    let Some(got) = reader
+        .read_body(flow.id, kind, read)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(BodyState::NotRead);
+    };
+    if got.cut {
+        let body = match kind {
+            MessageKind::Request => flow.request.body.as_mut(),
+            _ => flow.response.as_mut().and_then(|r| r.body.as_mut()),
+        };
+        if let Some(b) = body {
+            b.completeness = Completeness::Truncated;
+        }
+    }
+    Ok(BodyState::Buffered {
+        decoded: got.bytes,
+        raw: None,
+    })
+}
+
+// ---- The follower --------------------------------------------------------------------
+
+/// Why a flow's checks stopped before the end: try the flow again later.
+#[derive(Debug)]
+struct Retry;
+
+async fn follow(
+    cx: &Cx,
+    engine: Weak<EngineCtx>,
+    shared: Arc<Shared>,
+    limits: PassiveLimits,
+    project: ProjectDir,
+) {
+    let reader = match Reader::open(&project) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(error = %e, "the passive check runner has no reader: no passive checks run");
+            shared.set_state("failed");
+            return;
+        }
+    };
+    let stopping =
+        |shared: &Shared| shared.stop.load(Ordering::Acquire) || cx.is_cancel_requested();
+    let mut decided: Option<u64> = None;
+    let mut stored = 0u64;
+    let mut warned = false;
+    loop {
+        if stopping(&shared) {
+            return;
+        }
+        let Some(ctx) = engine.upgrade() else { return };
+        if ctx.shutdown.is_requested() {
+            return;
+        }
+        if ctx.capture.state() != CaptureState::Capturing {
+            shared.set_state("waiting");
+            drop(ctx);
+            sleep(cx.now(), RETRY).await;
+            continue;
+        }
+        let from = decided.unwrap_or(0);
+        let read = reader.with(cx, move |r| read_rows(r, from)).await;
+        let (watermark, newest, rows) = match read {
+            Some(Ok(v)) => v,
+            Some(Err(e)) => {
+                tracing::warn!(error = %e, "passive checks: the store could not be read");
+                drop(ctx);
+                sleep(cx.now(), RETRY).await;
+                continue;
+            }
+            None => {
+                drop(ctx);
+                sleep(cx.now(), RETRY).await;
+                continue;
+            }
+        };
+        stored = stored.max(watermark);
+        // The first look starts at the stored watermark.
+        let Some(at) = decided else {
+            decided = Some(watermark);
+            continue;
+        };
+        let mut done = at;
+        let mut retry = false;
+        for row in &rows {
+            if stopping(&shared) {
+                break;
+            }
+            if !row.ready {
+                break;
+            }
+            if decide(cx, &ctx, &shared, &reader, &limits, row)
+                .await
+                .is_err()
+            {
+                retry = true;
+                break;
+            }
+            done = row.id;
+            publish(&shared, stored, done, newest.max(done), &mut warned);
+        }
+        decided = Some(done);
+        publish(&shared, stored, done, newest.max(done), &mut warned);
+        if done > stored && write_watermark(cx, &ctx, done).await {
+            stored = done;
+            publish(&shared, stored, done, newest.max(done), &mut warned);
+        }
+        let idle = retry || rows.is_empty() || done == at;
+        drop(ctx);
+        if idle {
+            if retry {
+                shared.set_state("waiting");
+            }
+            sleep(cx.now(), if retry { RETRY } else { IDLE }).await;
+        }
+    }
+}
+
+fn publish(shared: &Shared, stored: u64, decided: u64, newest: u64, warned: &mut bool) {
+    let mut s = shared.status();
+    s.watermark = stored;
+    s.decided = decided;
+    s.newest = newest;
+    s.backlog = newest.saturating_sub(decided);
+    s.behind = s.backlog > BEHIND;
+    if s.state != "stopped" {
+        "running".clone_into(&mut s.state);
+    }
+    if s.behind && !*warned {
+        *warned = true;
+        tracing::warn!(
+            backlog = s.backlog,
+            "passive checks are behind capture; they catch up from the store"
+        );
+    } else if !s.behind && *warned {
+        *warned = false;
+        tracing::info!("passive checks caught up");
+    }
+}
+
+/// Checks one row (or skips it). `Err(Retry)` leaves it for later.
+async fn decide(
+    cx: &Cx,
+    ctx: &Arc<EngineCtx>,
+    shared: &Shared,
+    reader: &Reader,
+    limits: &PassiveLimits,
+    row: &Row,
+) -> Result<(), Retry> {
+    if row.excluded {
+        shared.status().skipped_other += 1;
+        return Ok(());
+    }
+    if !limits.all_origins && skipped_origin(&row.origin) {
+        shared.status().skipped_origin += 1;
+        return Ok(());
+    }
+    let scope = ctx.scope.current();
+    let (id, body) = (row.id, limits.body);
+    let loaded = match reader.with(cx, move |r| load(r, id, scope, body)).await {
+        Some(Ok(l)) => l,
+        Some(Err(e)) => {
+            tracing::warn!(flow = id, error = %e, "passive checks: a flow could not be read");
+            return Err(Retry);
+        }
+        None => return Err(Retry),
+    };
+    match loaded {
+        Loaded::Gone => shared.status().skipped_other += 1,
+        Loaded::OutOfScope => shared.status().skipped_out_of_scope += 1,
+        Loaded::Check(snapshot) => {
+            run_flow(cx, ctx, shared, limits, &snapshot, None).await?;
+            shared.status().flows_checked += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Writes the watermark (a writer job; deferred while capture records
+/// wait). False when the writer did not take it.
+async fn write_watermark(cx: &Cx, ctx: &EngineCtx, to: u64) -> bool {
+    defer_to_capture(cx, ctx).await;
+    let Ok(to) = i64::try_from(to) else {
+        return false;
+    };
+    let written = ctx.capture.run_on_writer(move |conn, _, _, _| {
+        conn.execute(
+            "UPDATE passive_state SET watermark = ?1 WHERE singleton = 1 AND watermark < ?1",
+            [to],
+        )
+        .map_err(|e| e.to_string())
+    });
+    match written {
+        Ok(Ok(_)) => true,
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "passive checks: the watermark was not written");
+            false
+        }
+        Err(e) => {
+            tracing::debug!(error = %e, "passive checks: the writer did not take the watermark");
+            false
+        }
+    }
+}
+
+/// Waits (at most [`WRITER_DEFER`]) while capture records wait for the
+/// writer, so a runner job never goes ahead of them.
+async fn defer_to_capture(cx: &Cx, ctx: &EngineCtx) {
+    let mut waited = Duration::ZERO;
+    while waited < WRITER_DEFER {
+        let saturated = ctx
+            .capture
+            .audit_sender()
+            .is_some_and(|s| s.writer_load() == WriterLoad::Saturated);
+        if !saturated {
+            return;
+        }
+        sleep(cx.now(), IDLE).await;
+        waited += IDLE;
+    }
+}
+
+// ---- One flow ------------------------------------------------------------------------
+
+/// The built-in commands a passive check may call through `t.cmd`: those
+/// that read only and send nothing. Script commands never (their job would
+/// not be passive).
+#[must_use]
+pub fn read_only_commands(ctx: &EngineCtx) -> Arc<[String]> {
+    ctx.lua.registry().map_or_else(
+        || Arc::from(Vec::new()),
+        |registry| {
+            registry
+                .commands()
+                .filter(|c| !c.is_dynamic())
+                .filter(|c| c.spec().effect == Effect::ReadOnly && !c.spec().sends)
+                .map(|c| c.name().to_owned())
+                .collect::<Vec<_>>()
+                .into()
+        },
+    )
+}
+
+/// The checks a flow gets: running passive checks whose methods include
+/// the flow's (or name none), with their script.
+fn checks_for(ctx: &EngineCtx, method: &str) -> Vec<(String, CheckReg)> {
+    let registry = ctx.checks.registry(&ctx.lua.scripts());
+    registry
+        .passive()
+        .filter(|e| e.check.methods.is_empty() || e.check.methods.iter().any(|m| m == method))
+        .filter_map(|e| Some((e.origin.script()?.to_owned(), e.check.clone())))
+        .collect()
+}
+
+fn method_of(flow: &Flow) -> String {
+    flow.request.line.as_ref().map_or_else(String::new, |l| {
+        String::from_utf8_lossy(&l.method.0).to_ascii_uppercase()
+    })
+}
+
+/// Runs every check on one flow and records what they report. `job`: the
+/// scan job a replay runs in.
+async fn run_flow(
+    cx: &Cx,
+    ctx: &Arc<EngineCtx>,
+    shared: &Shared,
+    limits: &PassiveLimits,
+    snapshot: &Arc<FlowSnapshot>,
+    job: Option<u64>,
+) -> Result<(), Retry> {
+    let method = method_of(&snapshot.flow);
+    let checks = checks_for(ctx, &method);
+    if checks.is_empty() {
+        return Ok(());
+    }
+    let commands = read_only_commands(ctx);
+    let health = shared.health();
+    for (script, check) in checks {
+        if !health.allow(&check.id) {
+            shared.counted(&check.id, |c| c.skipped += 1);
+            continue;
+        }
+        let outcome = call(cx, ctx, limits, &script, &check.id, snapshot, &commands).await;
+        let result = match outcome {
+            Called::Unavailable => return Err(Retry),
+            Called::TimedOut => Err("timeout".to_owned()),
+            Called::Done(Ok(value)) => Ok(value),
+            Called::Done(Err(e)) => match failure_reason(&e) {
+                Some(reason) => Err(reason),
+                None => return Err(Retry),
+            },
+        };
+        match result {
+            Err(reason) => {
+                shared.counted(&check.id, |c| {
+                    c.calls += 1;
+                    c.failures += 1;
+                    c.consecutive_failures += 1;
+                    match reason.as_str() {
+                        "instruction-limit" => c.instruction_limits += 1,
+                        "timeout" => c.timeouts += 1,
+                        "not-in-passive" => c.not_in_passive += 1,
+                        "bad-result" => c.bad_results += 1,
+                        _ => {}
+                    }
+                    c.last_failure = Some(reason.clone());
+                });
+                tracing::debug!(check = %check.id, flow = %snapshot.flow.id, reason = %reason, "a passive check failed");
+                health.observe(&check.id, &CallOutcome::Failed { reason });
+            }
+            Ok(value) => {
+                let Ok(reports) = parse_reports(&value) else {
+                    let reason = "bad-result".to_owned();
+                    shared.counted(&check.id, |c| {
+                        c.calls += 1;
+                        c.failures += 1;
+                        c.consecutive_failures += 1;
+                        c.bad_results += 1;
+                        c.last_failure = Some(reason.clone());
+                    });
+                    health.observe(&check.id, &CallOutcome::Failed { reason });
+                    continue;
+                };
+                let (kept, over) = if reports.len() > MAX_REPORTS_PER_CALL {
+                    (
+                        &reports[..MAX_REPORTS_PER_CALL],
+                        reports.len() - MAX_REPORTS_PER_CALL,
+                    )
+                } else {
+                    (&reports[..], 0)
+                };
+                let info = info_of(&check);
+                let mut recorded = 0u64;
+                let mut dropped = u64::try_from(over).unwrap_or(u64::MAX);
+                for report in kept {
+                    let Some(built) = build_report(report, &snapshot.flow, job) else {
+                        dropped += 1;
+                        continue;
+                    };
+                    defer_to_capture(cx, ctx).await;
+                    match ctx.findings.record(cx, &info, built).await {
+                        Ok(_) => recorded += 1,
+                        Err(RecordError::Invalid { .. }) => dropped += 1,
+                        Err(e) => {
+                            tracing::debug!(check = %check.id, reason = e.reason(), "a passive report waits for the writer");
+                            return Err(Retry);
+                        }
+                    }
+                }
+                shared.counted(&check.id, |c| {
+                    c.calls += 1;
+                    c.ok += 1;
+                    c.consecutive_failures = 0;
+                    c.reports += recorded;
+                    c.reports_dropped += dropped;
+                });
+                health.observe(
+                    &check.id,
+                    &CallOutcome::Ok {
+                        reports: kept.len(),
+                    },
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The reason word of a call's failure; `None` when the call did not run
+/// to a verdict (the check state stopping, a stop of the engine's stop
+/// path): the flow is tried again.
+fn failure_reason(error: &JobError) -> Option<String> {
+    match error {
+        JobError::Refused(op) => Some(op.reason.clone()),
+        JobError::Script(e) if e.stop.is_some() || e.kind == ErrorKind::Stopped => None,
+        JobError::Script(e) => Some(e.kind.as_str().to_owned()),
+        JobError::Cancelled | JobError::Unavailable(_) => None,
+        _ => Some("error".to_owned()),
+    }
+}
+
+enum Called {
+    Done(JobResult),
+    TimedOut,
+    Unavailable,
+}
+
+/// One check on one flow, in the check state, with both budgets.
+async fn call(
+    cx: &Cx,
+    ctx: &EngineCtx,
+    limits: &PassiveLimits,
+    script: &str,
+    check: &str,
+    snapshot: &Arc<FlowSnapshot>,
+    commands: &Arc<[String]>,
+) -> Called {
+    let id = crate::lua::next_job_id();
+    let (tx, mut rx) = oneshot::channel::<JobResult>();
+    let job = Job {
+        id,
+        kind: JobKind::Passive(Box::new(PassiveCall {
+            script: script.to_owned(),
+            check: check.to_owned(),
+            flow: Arc::clone(snapshot),
+            instructions: limits.instructions,
+            read_only_commands: Arc::clone(commands),
+        })),
+        caller: Caller {
+            script: Some(script.to_owned()),
+            depth: 0,
+        },
+        done: Box::new(move |result| {
+            let _ = tx.send_blocking(result);
+        }),
+    };
+    if ctx.lua.submit(job).is_err() {
+        return Called::Unavailable;
+    }
+    match timeout(cx.now(), limits.time, rx.recv(cx)).await {
+        Ok(Ok(result)) => Called::Done(result),
+        Ok(Err(_)) => Called::Unavailable,
+        Err(_) => {
+            let ms = limits.time.as_millis();
+            ctx.lua.cancel_job_with(
+                id,
+                JobError::Script(ScriptError::new(
+                    script,
+                    ErrorKind::Timeout,
+                    format!(
+                        "passive check {check} ran more than {ms} ms on one flow (limit [checks] passive-time-ms)"
+                    ),
+                )),
+            );
+            // Its result, or nothing: either way the call is over.
+            let _ = timeout(cx.now(), CANCEL_GRACE, rx.recv(cx)).await;
+            Called::TimedOut
+        }
+    }
+}
+
+// ---- Reports -------------------------------------------------------------------------
+
+/// One report as a passive check returns it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PassiveReport {
+    /// `endpoint` (default: the flow's endpoint shape) or `host` (the
+    /// host's root shape, `GET /`: one finding per host).
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// The point: its id (`p1:query:id`), or a table with `id` and more
+    /// (`name`, `location`) kept as the point's JSON.
+    #[serde(default)]
+    pub point: Option<Value>,
+    /// Instead of the check's declared severity.
+    #[serde(default)]
+    pub severity: Option<Severity>,
+    /// Instead of the check's default confidence.
+    #[serde(default)]
+    pub confidence: Option<Confidence>,
+    /// Instead of the check's title.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Instead of the check's description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// What the check found beyond the fixed fields (redacted).
+    #[serde(default)]
+    pub detail: Option<Value>,
+    /// What this flow shows, the evidence note (redacted).
+    #[serde(default)]
+    pub note: Option<Value>,
+}
+
+/// A passive call's return value as reports: `nil` (none), one report
+/// table, or a list of them (an empty Lua table is none).
+///
+/// # Errors
+///
+/// Anything else, or a report with an unknown key or a bad value: the call
+/// counts as `bad-result`.
+pub fn parse_reports(value: &Value) -> Result<Vec<PassiveReport>, String> {
+    let one = |v: &Value| -> Result<PassiveReport, String> {
+        let r: PassiveReport = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
+        match r.scope.as_deref() {
+            None | Some("endpoint" | "host") => {}
+            Some(_) => return Err("scope must be endpoint or host".to_owned()),
+        }
+        match &r.point {
+            None | Some(Value::String(_)) => {}
+            Some(Value::Object(m)) if m.get("id").is_some_and(Value::is_string) => {}
+            Some(_) => return Err("point must be an id or a table with an id".to_owned()),
+        }
+        Ok(r)
+    };
+    match value {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(items) => items.iter().map(one).collect(),
+        Value::Object(m) if m.is_empty() => Ok(Vec::new()),
+        Value::Object(_) => one(value).map(|r| vec![r]),
+        _ => Err("a passive check returns nil, a report or a list of reports".to_owned()),
+    }
+}
+
+fn info_of(check: &CheckReg) -> CheckInfo {
+    CheckInfo {
+        id: check.id.clone(),
+        title: check.title.clone(),
+        description: check.description.clone().unwrap_or_default(),
+        remediation: check.remediation.clone().unwrap_or_default(),
+        severity: check.severity,
+        confidence: check.confidence,
+        source: FindingSource::Passive,
+    }
+}
+
+/// The endpoint of `flow` (its shape), or of its host (the root shape).
+fn endpoint_of(flow: &Flow, host_wide: bool) -> Option<Endpoint> {
+    let dest = flow.destination.as_ref()?;
+    let shape = if host_wide {
+        Shape::of(&Input::new(
+            b"GET",
+            dest.scheme.as_str(),
+            &dest.host,
+            dest.port,
+            b"/",
+        ))
+    } else {
+        // The shape from the request line and headers; body-derived names
+        // are the site map's business.
+        Shape::of(&Input::from_request(dest, &flow.request, &[])?)
+    };
+    Some(Endpoint {
+        shape_key: shape.key().as_str().to_owned(),
+        scheme: shape.scheme().to_owned(),
+        host: shape.host().to_owned(),
+        port: shape.port(),
+        method: shape.method().to_owned(),
+        template: shape.template().to_owned(),
+    })
+}
+
+fn build_report(report: &PassiveReport, flow: &Flow, job: Option<u64>) -> Option<CheckReport> {
+    let endpoint = endpoint_of(flow, report.scope.as_deref() == Some("host"))?;
+    let point = report.point.as_ref().map(|p| match p {
+        Value::String(id) => PointRef {
+            id: id.clone(),
+            point: serde_json::json!({ "id": id }),
+        },
+        other => PointRef {
+            id: other
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            point: other.clone(),
+        },
+    });
+    let mut out = CheckReport::new(endpoint);
+    out.point = point;
+    out.severity = report.severity;
+    out.confidence = report.confidence;
+    out.title.clone_from(&report.title);
+    out.description.clone_from(&report.description);
+    out.detail = report.detail.clone().unwrap_or(Value::Null);
+    out.evidence = vec![Evidence {
+        flow: Some(flow.id),
+        role: EvidenceRole::Evidence,
+        note: match &report.note {
+            None => serde_json::json!({}),
+            Some(v @ Value::Object(_)) => v.clone(),
+            Some(v) => serde_json::json!({ "note": v }),
+        },
+    }];
+    out.job = job;
+    Some(out)
+}
+
+// ---- History (bn-8gw9) ---------------------------------------------------------------
+
+/// What [`replay`] runs over.
+#[derive(Debug, Clone)]
+pub struct ReplayRequest {
+    /// The flows (a `flows list` filter). In-scope only, whatever it says,
+    /// and the origin rule of `[checks] passive-origins`.
+    pub filter: Filter,
+    /// At most this many flows checked (at most [`MAX_REPLAY_FLOWS`]).
+    pub limit: u64,
+    /// The scan job the findings belong to (`CheckReport::job`).
+    pub job: Option<u64>,
+}
+
+/// What [`replay`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ReplayReport {
+    /// Flows the checks ran on.
+    pub checked: u64,
+    /// Flows the filter matched that were skipped (out of scope, origin,
+    /// nothing to check).
+    pub skipped: u64,
+    /// True when `limit` stopped it with flows left.
+    pub limited: bool,
+    /// True when it was cancelled (the task's cx, or `cancel`).
+    pub cancelled: bool,
+}
+
+/// Why [`replay`] could not run.
+#[derive(Debug, thiserror::Error)]
+pub enum ReplayError {
+    /// The store could not be read (the message names no value).
+    #[error("the store could not be read: {0}")]
+    Store(String),
+    /// The check state or the writer stopped taking work.
+    #[error(
+        "passive checks are not running: the check state or the store writer is not taking work"
+    )]
+    Unavailable,
+}
+
+/// Runs the passive checks over stored flows matching `request.filter`.
+///
+/// Oldest first: bounded by `request.limit` (and [`MAX_REPLAY_FLOWS`]),
+/// cancelled by `cx` or by `cancel` going true (checked between flows),
+/// with the same budgets, snapshot and recorder as the follower. Sends
+/// nothing; leaves the watermark alone. The per-check counters of
+/// `ctx.passive` count its calls. `progress` gets the report so far after
+/// each flow.
+///
+/// # Errors
+///
+/// [`ReplayError`].
+pub async fn replay(
+    cx: &Cx,
+    ctx: &Arc<EngineCtx>,
+    request: ReplayRequest,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(&ReplayReport),
+) -> Result<ReplayReport, ReplayError> {
+    let limits = ctx.passive.limits;
+    let shared = Arc::clone(&ctx.passive.shared);
+    let reader = Reader::open(&ctx.project).map_err(ReplayError::Store)?;
+    let limit = request.limit.min(MAX_REPLAY_FLOWS);
+    let mut report = ReplayReport::default();
+    let mut after = None;
+    let filter = Arc::new(request.filter);
+    loop {
+        let f = Arc::clone(&filter);
+        let opts = ListOptions {
+            sort: SortKey::Id,
+            order: Order::OldestFirst,
+            after,
+            limit: BATCH,
+            ..ListOptions::default()
+        };
+        let page = reader
+            .with(cx, move |r| r.list(&f, &opts).map_err(|e| e.to_string()))
+            .await
+            .ok_or(ReplayError::Unavailable)?
+            .map_err(ReplayError::Store)?;
+        for summary in &page.flows {
+            if cancel.load(Ordering::Acquire) || cx.is_cancel_requested() {
+                report.cancelled = true;
+                return Ok(report);
+            }
+            if report.checked >= limit {
+                report.limited = true;
+                return Ok(report);
+            }
+            if !limits.all_origins && skipped_origin(&summary.origin) {
+                report.skipped += 1;
+                continue;
+            }
+            let id = summary.id.0;
+            let scope = ctx.scope.current();
+            let body = limits.body;
+            let loaded = reader
+                .with(cx, move |r| load(r, id, scope, body))
+                .await
+                .ok_or(ReplayError::Unavailable)?
+                .map_err(ReplayError::Store)?;
+            let Loaded::Check(snapshot) = loaded else {
+                report.skipped += 1;
+                continue;
+            };
+            if snapshot.flow.request.line.is_none() {
+                report.skipped += 1;
+                continue;
+            }
+            run_flow(cx, ctx, &shared, &limits, &snapshot, request.job)
+                .await
+                .map_err(|Retry| ReplayError::Unavailable)?;
+            report.checked += 1;
+            progress(&report);
+        }
+        match page.next {
+            Some(next) => after = Some(next),
+            None => return Ok(report),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_return_value_is_none_one_or_a_list_of_reports() {
+        assert_eq!(parse_reports(&Value::Null), Ok(Vec::new()));
+        assert_eq!(parse_reports(&json!({})), Ok(Vec::new()));
+        let one = parse_reports(&json!({"detail": {"a": 1}, "scope": "host", "severity": "high"}))
+            .expect("one");
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].severity, Some(Severity::High));
+        let list = parse_reports(
+            &json!([{"point": "p1:query:id"}, {"point": {"id": "p1:cookie:s", "name": "s"}}]),
+        )
+        .expect("list");
+        assert_eq!(list.len(), 2);
+        for bad in [
+            json!(true),
+            json!("text"),
+            json!({"detial": {}}),
+            json!({"scope": "everywhere"}),
+            json!({"severity": "huge"}),
+            json!({"point": 3}),
+            json!({"point": {"name": "no id"}}),
+            json!([{"ok": 1}]),
+        ] {
+            assert!(parse_reports(&bad).is_err(), "accepted: {bad}");
+        }
+    }
+
+    #[test]
+    fn teapots_own_active_origins_are_skipped_and_held_or_streaming_flows_are_ready() {
+        for o in ["scan", "fuzz", "race", "minimise"] {
+            assert!(skipped_origin(o), "{o}");
+        }
+        for o in ["proxy", "replay", "crawl", "script", "import", "a-new-one"] {
+            assert!(!skipped_origin(o), "{o}");
+        }
+        assert!(ready("complete", true, true));
+        assert!(ready("error", false, false));
+        assert!(ready("intercepted", false, false));
+        assert!(ready("live", true, true));
+        assert!(!ready("live", true, false));
+        assert!(!ready("live", false, true));
+        assert!(ready("a-new-state", false, false));
+    }
+}

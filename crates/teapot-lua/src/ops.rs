@@ -98,6 +98,39 @@ pub enum JobKind {
         /// again.
         source: Box<[u8]>,
     },
+    /// bn-hga0: one passive check on one flow (`teapot_engine::checks::passive`).
+    Passive(Box<PassiveCall>),
+}
+
+/// One passive call (bn-hga0): check `check` of script `script` runs as
+/// `run(flow)` on a read-only snapshot.
+///
+/// The check state enforces what passive means: an operation that sends or
+/// changes anything (`t.http.send`, `t.http.send_all`,
+/// `t.sessions.check`, `t.sessions.get` with values, a `t.cmd` of a
+/// command not in [`PassiveCall::read_only_commands`], and any operation
+/// not known to read) is answered with `not-in-passive`
+/// ([`crate::error::Reason::NotInPassive`]) before it reaches the
+/// [`OpRunner`], so nothing of it runs. The call has its own instruction
+/// budget across all its resumes; the job's result is `run`'s return value
+/// as JSON (the reports).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PassiveCall {
+    /// The script that registered the check.
+    pub script: String,
+    /// The check's id.
+    pub check: String,
+    /// The flow, bodies already cut to the engine's bound; shared by the
+    /// calls of every check on that flow (copied into the state when the
+    /// call begins).
+    pub flow: std::sync::Arc<FlowSnapshot>,
+    /// Lua instructions for the whole call (`[checks] passive-instructions`);
+    /// the per-resume limit still applies when it is lower.
+    pub instructions: u64,
+    /// Commands a passive `t.cmd` may call: registry commands that change
+    /// nothing. Script commands are never in it (their job would not be
+    /// passive).
+    pub read_only_commands: std::sync::Arc<[String]>,
 }
 
 /// A job for the check state.

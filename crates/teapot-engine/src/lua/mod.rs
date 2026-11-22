@@ -428,6 +428,15 @@ impl Lua {
             check.cancel(job);
         }
     }
+
+    /// bn-hga0: ends a job of the check state with `error` instead of
+    /// [`JobError::Cancelled`] (the passive runner's time budget): a parked
+    /// job ends at once, a running one at its next instruction step.
+    pub fn cancel_job_with(&self, job: JobId, error: JobError) {
+        if let Some(check) = self.check.current() {
+            check.canceller().cancel_with(job, error);
+        }
+    }
 }
 
 /// The next id for a job of the check state: unique in the process, so jobs

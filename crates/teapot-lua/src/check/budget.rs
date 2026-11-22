@@ -77,6 +77,24 @@ pub fn job_error(budget: &Budget, script: &str, job: JobId) -> ScriptError {
     }
 }
 
+/// bn-hga0: the error of a passive call that spent its whole budget
+/// (`limit` instructions over all its resumes) in check `check` of
+/// `script`, with the line of the overrun when Lua knew it.
+#[must_use]
+pub fn passive_error(limit: u64, check: &str, script: &str, line: Option<u32>) -> ScriptError {
+    let error = ScriptError::new(
+        script,
+        ErrorKind::InstructionLimit,
+        format!(
+            "passive check {check} ran more than {limit} Lua instructions on one flow (limit [checks] passive-instructions)"
+        ),
+    );
+    match line {
+        None => error,
+        Some(line) => error.at_line(line),
+    }
+}
+
 /// The error the instruction hook raises when a resume runs out of budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("the job ran past its per-resume instruction limit (lua.check-instructions)")]

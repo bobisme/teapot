@@ -173,6 +173,9 @@ pub struct Budget {
 struct BudgetInner {
     /// The limit per call or resume.
     limit: u64,
+    /// bn-hga0: the limit of the current run: [`BudgetInner::limit`], or
+    /// less after [`Budget::leave`] (a passive call's rest).
+    cap: AtomicU64,
     /// Instructions run since the last reset, in steps.
     used: AtomicU64,
     /// The line the hook was on when the budget first ran out (0: unknown).
@@ -186,6 +189,7 @@ impl Budget {
         Self {
             inner: Arc::new(BudgetInner {
                 limit,
+                cap: AtomicU64::new(limit),
                 used: AtomicU64::new(0),
                 line: AtomicU32::new(0),
             }),
@@ -202,12 +206,29 @@ impl Budget {
     pub fn reset(&self) {
         self.inner.used.store(0, Ordering::Relaxed);
         self.inner.line.store(0, Ordering::Relaxed);
+        self.inner.cap.store(self.inner.limit, Ordering::Relaxed);
+    }
+
+    /// bn-hga0: after a [`Budget::reset`], this run may spend at most
+    /// `left` (when that is below the limit): a passive call's budget spans
+    /// all its resumes.
+    pub fn leave(&self, left: u64) {
+        self.inner
+            .cap
+            .store(left.min(self.inner.limit), Ordering::Relaxed);
+    }
+
+    /// bn-hga0: instructions spent since the last reset (in steps of
+    /// [`INSTRUCTION_STEP`]).
+    #[must_use]
+    pub fn used(&self) -> u64 {
+        self.inner.used.load(Ordering::Relaxed)
     }
 
     /// True when more than the limit was spent since the last reset.
     #[must_use]
     pub fn exceeded(&self) -> bool {
-        self.inner.used.load(Ordering::Relaxed) > self.inner.limit
+        self.inner.used.load(Ordering::Relaxed) > self.inner.cap.load(Ordering::Relaxed)
     }
 
     /// The line of the first overrun since the last reset, when Lua knew it.
@@ -229,7 +250,7 @@ impl Budget {
             .load(Ordering::Relaxed)
             .saturating_add(u64::from(INSTRUCTION_STEP));
         self.inner.used.store(used, Ordering::Relaxed);
-        let over = used > self.inner.limit;
+        let over = used > self.inner.cap.load(Ordering::Relaxed);
         if over && self.inner.line.load(Ordering::Relaxed) == 0 {
             let line = line().and_then(|l| u32::try_from(l).ok()).unwrap_or(0);
             self.inner.line.store(line, Ordering::Relaxed);
