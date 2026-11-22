@@ -1,0 +1,73 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Print a finding's reproduction as teapot and curl commands; --verify resends it once
+
+Usage: teapot findings repro [OPTIONS] <ID|FINGERPRINT>
+
+Arguments:
+  <ID|FINGERPRINT>  The finding's id (from `findings list`) or its fingerprint (`f1-`
+                    and 32 hex digits).
+
+Options:
+  -o, --output <FILE>             Write the reproduction to this file, mode 0600, instead of printing
+                                  it. A running engine takes absolute paths only.
+      --session <NAME|anon|none>  `NAME`: send as that session; `anon`: with no credentials; `none`:
+                                  with no session. Default: the finding's own session, else `none` (the
+                                  project default session is never used).
+      --verify                    Send the request once and say whether the finding still reproduces
+                                  (`reproduces`, `fixed`, `changed` or `blocked`). Level 2 for a request that is
+                                  not `GET` or `HEAD`.
+  -h, --help                      Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Prints the finding's minimal request, the smallest one `flows minimise` (or the scan's end-of-run minimisation) found, as a `teapot requests send` line and a `curl` command, complete: cookies, tokens and every other credential the request carried are in it, because the lines exist to be run again. It says so on standard error, and `-o FILE` writes the file mode 0600 (a running engine takes absolute paths only). A finding that was not minimised reproduces from its first evidence flow, whole, and says `not minimised`. The teapot line names the finding's session (`--session`), or `none`: the project default session is never used. `--verify` sends the request ONCE through the finding's session (not a job: scope and pass decide, one unit of the requests ceiling is spent, a refused send costs nothing, nothing is retried) and answers `reproduces`, `fixed` (the retest after a fix), `changed` or `blocked` (a challenge page or a logged-out session answered, so nothing is concluded). The answer is judged by the finding's recorded condition (`detail.verify`, a response rule as `flows minimise --keep` reads) or, with none, compared with the reproduction's own recorded answer by the baseline: the same answer reproduces, a different one is `changed` (inconclusive: one sample cannot tell a fix from a page that varies by itself; it names `flows diff` to look). The verdict is stored on the finding; `fixed` (condition only) marks an open finding fixed and `reproduces` opens a fixed one again; `changed` and `blocked` change no state. A request that is not `GET` or `HEAD` repeats its action on the target: it is level 2 and needs `--yes` (off a terminal). The exit is 0 for every verdict. Without `--verify` it reads the store and works with no engine; `--verify` needs one.
+
+Examples:
+  # The reproduction of finding 4
+  teapot findings repro 4
+
+  # Into a file, owner-only (complete: credentials included)
+  teapot findings repro 4 -o /tmp/finding-4.sh
+
+  # Retest after a fix: does it still reproduce?
+  teapot findings repro 4 --verify
+
+  # A request that changes state, confirmed
+  teapot findings repro 4 --verify --yes
+
+  # As JSON for an agent
+  teapot findings repro 4 --json
+
+Agent workflow:
+  # Read the finding
+  teapot findings show 4
+
+  # Take the reproduction
+  teapot findings repro 4 --json
+  {"repro":{"id":4,"source":"reproduction","repro_state":"minimised","flow":220,"method":"GET","session":"none","complete":true,"teapot":"teapot requests send GET ... --session none","curl":"curl ...","notes":[]},"advice":[{"level":"warn","type":"not-redacted",...}]}
+
+  # After the fix, retest
+  teapot findings repro 4 --verify --json
+  {"repro":{"id":4,"verify":{"verdict":"fixed","judged_by":"condition","flow":231,"status":200,"state_before":"open","state_after":"fixed"},...},"advice":[...]}
+
+Changes state; runs without an engine when none is running.
+Destructive (level 2): confirm with --yes when not at a terminal.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

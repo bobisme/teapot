@@ -553,6 +553,142 @@ fn destructive_levels_need_their_confirmation() {
     assert!(invoke(&r, &key.confirmed(Confirmation::Typed)).is_ok());
 }
 
+// ---- A context lowers a level, never raises it (bn-29js) ------------------------
+
+/// Arguments of the three level commands: what the context answers.
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
+struct LevelArgs {
+    /// The level `confirm_level` answers: 1 none, 2 confirm; absent: the
+    /// declared one.
+    #[serde(default)]
+    answer: Option<u8>,
+}
+
+const fn level_of(answer: Option<u8>, declared: Destructive) -> Destructive {
+    match answer {
+        Some(1) => Destructive::Reversible,
+        Some(2) => Destructive::Confirm,
+        _ => declared,
+    }
+}
+
+/// Declared level 1 (reversible): a context answer of 2 must be clamped.
+struct LevelsRaise;
+
+impl Command for LevelsRaise {
+    type Args = LevelArgs;
+    type Output = u8;
+    const SPEC: CommandSpec = CommandSpec::new("levels.raise", "Declared reversible", "level")
+        .mutating()
+        .destructive(Destructive::Confirm)
+        .examples(&[Example::new("Run", "teapot levels raise")])
+        .workflow(&[Example::new("Run", "teapot levels raise")]);
+
+    fn destructive(_: &LevelArgs) -> Destructive {
+        Destructive::Reversible
+    }
+}
+
+impl Handler<Ctx> for LevelsRaise {
+    async fn run(ctx: &Ctx, _: LevelArgs) -> Result<Reply<u8>, CommandError> {
+        ctx.runs.fetch_add(1, Ordering::SeqCst);
+        Ok(1.into())
+    }
+
+    fn confirm_level(_: &Ctx, args: &LevelArgs, declared: Destructive) -> Destructive {
+        level_of(args.answer, declared)
+    }
+}
+
+/// Declared level 2: the context may lower it.
+struct LevelsLower;
+
+impl Command for LevelsLower {
+    type Args = LevelArgs;
+    type Output = u8;
+    const SPEC: CommandSpec = CommandSpec::new("levels.lower", "Declared confirm", "level")
+        .mutating()
+        .destructive(Destructive::Confirm)
+        .examples(&[Example::new("Run", "teapot levels lower")])
+        .workflow(&[Example::new("Run", "teapot levels lower")]);
+}
+
+impl Handler<Ctx> for LevelsLower {
+    async fn run(ctx: &Ctx, _: LevelArgs) -> Result<Reply<u8>, CommandError> {
+        ctx.runs.fetch_add(1, Ordering::SeqCst);
+        Ok(2.into())
+    }
+
+    fn confirm_level(_: &Ctx, args: &LevelArgs, declared: Destructive) -> Destructive {
+        level_of(args.answer, declared)
+    }
+}
+
+/// Declared level 2 and the default `confirm_level`.
+struct LevelsDefault;
+
+impl Command for LevelsDefault {
+    type Args = LevelArgs;
+    type Output = u8;
+    const SPEC: CommandSpec = CommandSpec::new("levels.keep", "Declared confirm", "level")
+        .mutating()
+        .destructive(Destructive::Confirm)
+        .examples(&[Example::new("Run", "teapot levels keep")])
+        .workflow(&[Example::new("Run", "teapot levels keep")]);
+}
+
+impl Handler<Ctx> for LevelsDefault {
+    async fn run(ctx: &Ctx, _: LevelArgs) -> Result<Reply<u8>, CommandError> {
+        ctx.runs.fetch_add(1, Ordering::SeqCst);
+        Ok(3.into())
+    }
+}
+
+fn levels() -> Registry<Ctx> {
+    let mut r = Registry::new();
+    r.register::<LevelsRaise>().expect("raise");
+    r.register::<LevelsLower>().expect("lower");
+    r.register::<LevelsDefault>().expect("keep");
+    r
+}
+
+#[test]
+fn a_context_cannot_raise_the_level_above_the_declared_one() {
+    let r = levels();
+    let ctx = Ctx::default();
+    // Declared level 1, the context answers 2: clamped, it runs unconfirmed.
+    let req = request("levels.raise", json!({"answer": 2}));
+    assert!(block_on(r.invoke(&ctx, &req, &mut NoItems)).is_ok());
+    assert_eq!(ctx.runs.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_context_can_lower_confirm_to_none_and_otherwise_confirm_holds() {
+    let r = levels();
+    let ctx = Ctx::default();
+    // Lowered: runs without --yes.
+    let lowered = request("levels.lower", json!({"answer": 1}));
+    assert!(block_on(r.invoke(&ctx, &lowered, &mut NoItems)).is_ok());
+    assert_eq!(ctx.runs.load(Ordering::SeqCst), 1);
+    // The context answers the declared level: --yes is needed.
+    let kept = request("levels.lower", json!({"answer": 2}));
+    let err = block_on(r.invoke(&ctx, &kept, &mut NoItems)).expect_err("needs --yes");
+    assert_eq!(err.reason(), reason::CONFIRMATION_REQUIRED);
+    assert_eq!(ctx.runs.load(Ordering::SeqCst), 1, "nothing ran");
+    assert!(block_on(r.invoke(&ctx, &kept.confirmed(Confirmation::Yes), &mut NoItems)).is_ok());
+}
+
+#[test]
+fn the_default_confirm_level_keeps_the_declared_level() {
+    let r = levels();
+    let ctx = Ctx::default();
+    let req = request("levels.keep", json!({}));
+    let err = block_on(r.invoke(&ctx, &req, &mut NoItems)).expect_err("needs --yes");
+    assert_eq!(err.reason(), reason::CONFIRMATION_REQUIRED);
+    assert_eq!(ctx.runs.load(Ordering::SeqCst), 0);
+    assert!(block_on(r.invoke(&ctx, &req.confirmed(Confirmation::Yes), &mut NoItems)).is_ok());
+}
+
 #[test]
 fn sibling_exit_codes_translate() {
     assert_eq!(Exit::from_sibling_tool(Some(0)), Exit::Success);

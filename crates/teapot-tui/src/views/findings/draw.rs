@@ -41,21 +41,13 @@ pub(super) fn links_of(detail: &FindingDetail) -> Vec<u64> {
         .collect()
 }
 
-/// What `findings repro --verify` answered, in a word: the first of the
-/// result's `verify`, `outcome`, `result` and `state` that is text.
+/// What `findings repro --verify` answered, in a word: `verify.verdict` of
+/// its result (`reproduces`, `fixed` or `blocked`).
 pub(super) fn verify_word(value: &Value) -> String {
-    for key in ["verify", "outcome", "result", "state"] {
-        match value.get(key) {
-            Some(Value::String(s)) => return words(s, 60),
-            Some(Value::Object(o)) => {
-                if let Some(Value::String(s)) = o.get("state").or_else(|| o.get("outcome")) {
-                    return words(s, 60);
-                }
-            }
-            _ => {}
-        }
+    match value.pointer("/verify/verdict") {
+        Some(Value::String(s)) => words(s, 60),
+        _ => "done".to_owned(),
     }
-    "done".to_owned()
 }
 
 /// The question of the verify confirm: the command's own words.

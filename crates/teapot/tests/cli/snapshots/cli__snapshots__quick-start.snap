@@ -45,6 +45,7 @@ Commands:
   teapot findings dismiss        Dismiss a finding with a reason; it stays dismissed when found again
   teapot findings export         Export findings as JSON, SARIF or Markdown, with the approval header
   teapot findings list           List findings, duplicates grouped, with counts by severity
+  teapot findings repro          Print a finding's reproduction as teapot and curl commands; --verify resends it once
   teapot findings show           Show one finding: where, how sure, its evidence flows and what to do next
   teapot flows delete            Delete flows and the bodies only they hold
   teapot flows diff              Compare two flows

@@ -732,6 +732,28 @@ pub fn set_verify(
     Ok(n > 0)
 }
 
+/// The state a `--verify` leaves a finding in (bn-29js).
+///
+/// With `fixed`, an open finding becomes `fixed`; without, a `fixed`
+/// finding is open again. A dismissed finding stays dismissed either way.
+/// Returns true when the row changed.
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn set_fixed(conn: &Connection, id: i64, fixed: bool) -> Result<bool, FindingError> {
+    let (from, to) = if fixed {
+        ("open", "fixed")
+    } else {
+        ("fixed", "open")
+    };
+    let n = conn.execute(
+        "UPDATE findings SET state = ?3 WHERE id = ?1 AND state = ?2",
+        params![id, from, to],
+    )?;
+    Ok(n > 0)
+}
+
 /// Raises finding `id`'s confidence to `to` when `to` is higher.
 ///
 /// Order: `tentative` < `firm` < `certain`. It never lowers it, and the

@@ -494,7 +494,10 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "marks a finding dismissed with a reason, reversibly; it sends nothing and changes no pass, scope or what the proxy may reach, and the audit log keeps the record",
     ),
     // bn-29js: findings repro (with --verify it sends once).
-
+    (
+        "findings.repro",
+        "prints a finding's stored request as commands; with --verify it sends that one request once through the session sender, so scope and the pass decide and a unit is spent, and records the verdict; changes no pass, scope or policy",
+    ),
     // bn-1ae3: leads dismiss|promote.
 
     // bn-2zjr: findings export, if it is mutating (it writes a file only).

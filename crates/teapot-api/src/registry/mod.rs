@@ -160,11 +160,15 @@ pub const WILL_DO: &str = "will-do";
 /// bn-1ocx: what a command adds to its confirmation (`Handler::confirm_detail`).
 type DetailFn<C> = fn(&C, &Parsed) -> Option<String>;
 
+/// bn-29js: the level the context lowers a call to (`Handler::confirm_level`).
+type LevelFn<C> = fn(&C, &Parsed, Destructive) -> Destructive;
+
 struct Entry<C> {
     info: CommandInfo,
     parse: ParseFn,
     run: RunFn<C>,
     detail: DetailFn<C>,
+    level: LevelFn<C>,
 }
 
 /// The future a [`Dynamic`] command's run returns.
@@ -244,6 +248,7 @@ impl<C: Sync + 'static> Registry<C> {
             parse: parse::<K>,
             run: run::<C, K>,
             detail: detail::<C, K>,
+            level: level::<C, K>,
         })
     }
 
@@ -259,6 +264,7 @@ impl<C: Sync + 'static> Registry<C> {
             parse: parse::<K>,
             run: run_streaming::<C, K>,
             detail: |_, _| None,
+            level: |_, _, declared| declared,
         })
     }
 
@@ -362,9 +368,11 @@ impl<C: Sync + 'static> Registry<C> {
         };
         let args = check_args(&entry.info, &request.args)?;
         let help = format!("teapot {} --help", entry.info.spec().words());
-        let (parsed, destructive) = (entry.parse)(args).map_err(|e| {
+        let (parsed, declared) = (entry.parse)(args).map_err(|e| {
             CommandError::usage(reason::INVALID_ARGUMENTS, e.to_string()).with_fix(help.clone())
         })?;
+        // bn-29js: a context may lower the level, never raise it.
+        let destructive = (entry.level)(ctx, &parsed, declared).min(declared);
         let invocation = Invocation {
             command: &entry.info,
             request,
@@ -700,6 +708,16 @@ fn detail<C: Sync + 'static, K: Handler<C>>(ctx: &C, parsed: &Parsed) -> Option<
     parsed
         .downcast_ref::<K::Args>()
         .and_then(|args| K::confirm_detail(ctx, args))
+}
+
+fn level<C: Sync + 'static, K: Handler<C>>(
+    ctx: &C,
+    parsed: &Parsed,
+    declared: Destructive,
+) -> Destructive {
+    parsed
+        .downcast_ref::<K::Args>()
+        .map_or(declared, |args| K::confirm_level(ctx, args, declared))
 }
 
 fn parse<K: Command>(args: Value) -> Result<(Parsed, Destructive), serde_json::Error> {

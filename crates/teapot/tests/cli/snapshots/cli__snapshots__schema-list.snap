@@ -950,6 +950,14 @@ expression: pretty(&listing)
       "summary": "Export findings as JSON, SARIF or Markdown, with the approval header"
     },
     {
+      "command": "findings repro",
+      "destructive": 2,
+      "effect": "mutating",
+      "name": "findings.repro",
+      "streaming": false,
+      "summary": "Print a finding's reproduction as teapot and curl commands; --verify resends it once"
+    },
+    {
       "command": "flows race",
       "destructive": 2,
       "effect": "mutating",

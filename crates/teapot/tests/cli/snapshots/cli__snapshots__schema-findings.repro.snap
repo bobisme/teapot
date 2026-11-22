@@ -1,0 +1,407 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "FindingsReproArgs": {
+        "description": "Arguments of `teapot findings repro`.",
+        "properties": {
+          "output": {
+            "default": null,
+            "description": "Write the reproduction to this file, mode 0600, instead of printing\nit. A running engine takes absolute paths only.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "session": {
+            "default": null,
+            "description": "`NAME`: send as that session; `anon`: with no credentials; `none`:\nwith no session. Default: the finding's own session, else `none` (the\nproject default session is never used).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "description": "The finding's id (from `findings list`) or its fingerprint (`f1-`\nand 32 hex digits).",
+            "type": "string"
+          },
+          "verify": {
+            "default": false,
+            "description": "Send the request once and say whether the finding still reproduces\n(`reproduces`, `fixed`, `changed` or `blocked`). Level 2 for a request that is\nnot `GET` or `HEAD`.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/FindingsReproArgs"
+  },
+  "command": "findings repro",
+  "destructive": 2,
+  "effect": "mutating",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "findings.repro",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "FindingReproduced": {
+        "description": "What `findings repro` returns.",
+        "properties": {
+          "check": {
+            "description": "The check's id.",
+            "type": "string"
+          },
+          "complete": {
+            "description": "Always true: credentials are included.",
+            "type": "boolean"
+          },
+          "curl": {
+            "description": "The `curl` command, with the comment lines `flows export --as curl`\nwrites above it. Empty with `--output`.",
+            "type": "string"
+          },
+          "fingerprint": {
+            "description": "Its fingerprint.",
+            "type": "string"
+          },
+          "flow": {
+            "description": "The flow the request was read from.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "description": "The finding.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "method": {
+            "description": "The method.",
+            "type": "string"
+          },
+          "mode": {
+            "description": "The file's mode, with `--output`: always `0600`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "notes": {
+            "description": "What the commands do not reproduce, one line each.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "path": {
+            "description": "The file written, with `--output`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repro_state": {
+            "description": "The reproduction state as stored (`minimised`, `not-minimised`,\n`none`, ...).",
+            "type": "string"
+          },
+          "session": {
+            "description": "The session the lines send as: a name, `anon` or `none`.",
+            "type": "string"
+          },
+          "source": {
+            "description": "Where the request comes from: `reproduction` (the stored minimised\nrequest) or `evidence` (the first evidence flow, not minimised).",
+            "type": "string"
+          },
+          "state": {
+            "description": "The finding's state.",
+            "type": "string"
+          },
+          "teapot": {
+            "description": "The `teapot requests send` command line. Empty with `--output`: the\ncredentials are in the file only.",
+            "type": "string"
+          },
+          "text": {
+            "description": "The text page: both lines (complete, so not for a ticket), then with\n`--verify` the verdict as a comment. With `--output` only a comment\nthat names the file.",
+            "type": "string"
+          },
+          "verify": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ReproVerified"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `--verify`: what the one send found."
+          }
+        },
+        "required": [
+          "id",
+          "fingerprint",
+          "check",
+          "state",
+          "source",
+          "repro_state",
+          "flow",
+          "method",
+          "session",
+          "complete",
+          "teapot",
+          "curl",
+          "notes",
+          "text"
+        ],
+        "type": "object"
+      },
+      "ReproVerified": {
+        "description": "What `--verify` found.",
+        "properties": {
+          "blocked_by": {
+            "description": "Why it is `blocked`: `challenge`, `host-blocked` or `logged-out`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "flow": {
+            "description": "The flow of the verification request; null when nothing was stored.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "judged_by": {
+            "description": "How it was judged: `condition` (the finding's recorded condition) or\n`baseline` (compared with the reproduction's recorded answer).",
+            "type": "string"
+          },
+          "reference_status": {
+            "description": "The recorded answer's status the baseline used; null with a\ncondition.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "state_after": {
+            "description": "The finding's state after.",
+            "type": "string"
+          },
+          "state_before": {
+            "description": "The finding's state before.",
+            "type": "string"
+          },
+          "status": {
+            "description": "The answer's status; null when there was none.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "summary": {
+            "description": "Why, in words (never a value).",
+            "type": "string"
+          },
+          "verdict": {
+            "description": "`reproduces`, `fixed`, `changed` or `blocked`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "verdict",
+          "judged_by",
+          "summary",
+          "state_before",
+          "state_after"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "repro": {
+        "$ref": "#/$defs/FindingReproduced"
+      }
+    },
+    "required": [
+      "repro",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Print a finding's reproduction as teapot and curl commands; --verify resends it once"
+}

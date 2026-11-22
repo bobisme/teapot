@@ -265,7 +265,7 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // bn-2zjr: findings export.
     Registry::register::<teapot_api::commands::findings_export::FindingsExport>,
     // bn-29js: findings repro (without --verify).
-
+    Registry::register::<teapot_api::commands::findings_repro::FindingsRepro>,
     // bn-1ae3: leads list|show|dismiss|promote.
 
     // bn-8gw9: scan status (from the store).
@@ -449,7 +449,7 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-2zjr: findings export.
     Registry::register::<teapot_api::commands::findings_export::FindingsExport>,
     // bn-29js: findings repro.
-
+    Registry::register::<teapot_api::commands::findings_repro::FindingsRepro>,
     // bn-1ae3: leads list|show|dismiss|promote.
 
     // bn-8gw9: scan start|status|stop.
