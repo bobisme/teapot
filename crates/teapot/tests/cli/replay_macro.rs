@@ -11,8 +11,6 @@
 //! of 30 s or more; nothing asserts a wall-clock duration; every send goes to
 //! `127.0.0.1`.
 
-use std::time::Duration;
-
 use serde_json::Value;
 use teapot_api::commands::all;
 use teapot_api::commands::guide::command_of;
@@ -21,9 +19,7 @@ use teapot_testbed::endpoints::app::state;
 
 use crate::exit_codes::{stderr, stdout};
 use crate::json_schema::check;
-use crate::macros_run::{
-    CHECKOUT, GUARD, ORDERS, SECRET_MARK, World, find, nothing_connected, serve,
-};
+use crate::macros_run::{CHECKOUT, ORDERS, SECRET_MARK, World, find, nothing_connected, serve};
 
 /// A value an origin answers, which the macro extracts: it must never be
 /// printed or stored.
@@ -77,19 +73,7 @@ fn replay_jobs(world: &World) -> Vec<teapot_store::jobs::JobRow> {
 /// row yet (bn-39nr: a count read too early was one short under load).
 /// Hang guard as everywhere.
 fn replay_jobs_at_least(world: &World, at_least: usize) -> Vec<teapot_store::jobs::JobRow> {
-    let began = std::time::Instant::now();
-    loop {
-        let rows: Vec<_> = world
-            .jobs()
-            .into_iter()
-            .filter(|j| j.kind == "replay-macro")
-            .collect();
-        let settled = rows.len() >= at_least && rows.iter().all(|j| j.state != "running");
-        if settled || began.elapsed() > GUARD {
-            return rows;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    world.jobs_of("replay-macro", at_least)
 }
 
 /// The `checkout_token` the page of a flow offered.

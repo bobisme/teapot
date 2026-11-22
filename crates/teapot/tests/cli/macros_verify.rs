@@ -140,11 +140,7 @@ fn the_testbed_checkout_verifies_places_two_orders_and_writes_the_marker() {
     assert_ne!(token("first"), token("second"));
 
     // One job of the verify kind, completed, on alice, with the macro named.
-    let jobs: Vec<_> = world
-        .jobs()
-        .into_iter()
-        .filter(|j| j.kind == "macro-verify")
-        .collect();
+    let jobs = world.jobs_of("macro-verify", 1);
     assert_eq!(jobs.len(), 1, "{jobs:?}");
     assert_eq!(jobs[0].state, "completed", "{jobs:?}");
     assert_eq!(jobs[0].session.as_deref(), Some("alice"));
@@ -318,9 +314,9 @@ url = "http://TB/hello"
     // The server acted exactly once: no retry, no second run.
     assert_eq!(state::counter("act_drop"), before + 1);
     let job = world
-        .jobs()
+        .jobs_of("macro-verify", 1)
         .into_iter()
-        .find(|j| j.kind == "macro-verify")
+        .next()
         .expect("job");
     assert_eq!(job.state, "failed", "{job:?}");
     assert_eq!(
@@ -462,7 +458,8 @@ fn no_token_cookie_or_secret_value_reaches_output_audit_or_job_rows() {
     for mark in &marks {
         assert!(!printed.contains(mark.as_str()), "{mark} printed");
         assert!(!file.contains(mark.as_str()), "{mark} in the macro file");
-        for job in world.jobs() {
+        // Two verify jobs ran: the JSON run and the `--yes` text run.
+        for job in world.jobs_of("macro-verify", 2) {
             let row = format!(
                 "{:?} {} {:?} {}",
                 job.result, job.settings, job.end_reason, job.scope
