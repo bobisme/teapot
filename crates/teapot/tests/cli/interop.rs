@@ -49,6 +49,40 @@ pub fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// Whether process `pid` holds a listening TCP socket on `port`, by socket
+/// identity: a LISTEN entry in `/proc/net/tcp{,6}` whose inode is one of the
+/// process's own `socket:[inode]` descriptors. No connect is made, so another
+/// test's listener that was handed the freed port cannot be mistaken for the
+/// process, and a process that is gone (or a zombie) holds none.
+pub fn pid_listens_on(pid: u64, port: u16) -> bool {
+    let mut inodes = std::collections::BTreeSet::new();
+    if let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) {
+        for fd in fds.flatten() {
+            if let Ok(target) = fs::read_link(fd.path())
+                && let Some(inode) = target
+                    .to_str()
+                    .and_then(|t| t.strip_prefix("socket:["))
+                    .and_then(|t| t.strip_suffix(']'))
+            {
+                inodes.insert(inode.to_owned());
+            }
+        }
+    }
+    ["/proc/net/tcp", "/proc/net/tcp6"].iter().any(|table| {
+        fs::read_to_string(table).is_ok_and(|text| {
+            text.lines().skip(1).any(|line| {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                cols.len() > 9
+                    && cols[3] == "0A"
+                    && cols[1]
+                        .rsplit_once(':')
+                        .is_some_and(|(_, p)| u16::from_str_radix(p, 16) == Ok(port))
+                    && inodes.contains(cols[9])
+            })
+        })
+    })
+}
+
 /// Every JSON line of `text`.
 pub fn json_lines(text: &str) -> Vec<Value> {
     text.lines()
@@ -521,13 +555,9 @@ while IFS= read -r -d '' msg <&3; do
 done
 # The DevTools pipe is closed: the engine is going away. A dying process
 # closes its descriptors one by one, so the pipe can close before the
-# listener does; the probe waits until the test says the engine has exited.
+# listener does; the test checks the listener itself, from outside.
 if [ -n "$FAKE_BROWSER_HANG" ]; then
   touch "$log/orphaned"
-  while [ ! -e "$log/engine-gone" ]; do sleep 0.05; done
-  host="${proxy%:*}"; port="${proxy##*:}"
-  if (exec 5<>"/dev/tcp/$host/$port") 2>/dev/null; then echo connected; else echo refused; fi > "$log/proxy-after.tmp"
-  mv "$log/proxy-after.tmp" "$log/proxy-after"
   exec sleep 300
 fi
 exit 0
@@ -663,6 +693,13 @@ fn an_engine_killed_with_sigkill_leaves_its_browser_and_the_next_launch_sweeps_t
     let pid = engine["pid"]
         .as_u64()
         .unwrap_or_else(|| panic!("no pid in {engine:#}"));
+    let engine_port: u16 = engine["listener"]
+        .as_str()
+        .and_then(|l| l.parse::<std::net::SocketAddr>().ok())
+        .map_or_else(|| panic!("no listener in {engine:#}"), |a| a.port());
+    // Before the kill the engine really does listen there (the check below
+    // would pass vacuously on a wrong port otherwise).
+    assert!(pid_listens_on(pid, engine_port), "{engine:#}");
 
     let mut client: Child = world
         .command(&["browser", "--headless", "https://fake.test/", "--json"])
@@ -691,13 +728,10 @@ fn an_engine_killed_with_sigkill_leaves_its_browser_and_the_next_launch_sweeps_t
         run.join("orphaned").exists()
     });
     // The kernel closes a dying process's descriptors in turn, so the pipe
-    // is seen closed before the listener is. Release the browser's probe
-    // only once the engine has really exited: every thread gone or a
-    // zombie (bn-35lx: a zombie leader alone is not enough, its other
-    // threads can still hold the listener. "The dead engine's proxy port
-    // still answers" failed once in 48 runs of the whole binary, 8 at a
-    // time; this is the likely cause, the other being a new engine of
-    // another test bound to the freed port).
+    // is seen closed before the listener is. Look at the listener only
+    // once the engine has really exited: every thread gone or a zombie
+    // (bn-35lx: a zombie leader alone is not enough, its other threads
+    // can still hold the listener).
     wait_for("the killed engine to exit", || {
         fs::read_dir(format!("/proc/{pid}/task")).map_or(true, |tasks| {
             tasks.flatten().all(|task| {
@@ -709,10 +743,13 @@ fn an_engine_killed_with_sigkill_leaves_its_browser_and_the_next_launch_sweeps_t
             })
         })
     });
-    fs::write(run.join("engine-gone"), "").expect("engine-gone");
-    wait_for("the orphan to probe its proxy", || {
-        run.join("proxy-after").exists()
-    });
+    // The engine has exited, so it holds no listener. Checked by socket
+    // identity, with no connect: the freed port may already belong to
+    // another test's engine, which would answer.
+    assert!(
+        !pid_listens_on(pid, engine_port),
+        "the dead engine's proxy port is still listened on by it"
+    );
     let status = client.wait().expect("client");
     assert!(!status.success(), "the client of a killed engine succeeded");
 
@@ -722,13 +759,6 @@ fn an_engine_killed_with_sigkill_leaves_its_browser_and_the_next_launch_sweeps_t
         "the orphan exited"
     );
     assert!(profile.exists(), "the profile is gone already");
-    assert_eq!(
-        fs::read_to_string(run.join("proxy-after"))
-            .expect("proxy-after")
-            .trim(),
-        "refused",
-        "the dead engine's proxy port still answers"
-    );
 
     // The next launch (a new engine) sweeps the dead engine's profile.
     let out = world.run(&["browser", "--headless", "https://fake.test/", "--json"]);

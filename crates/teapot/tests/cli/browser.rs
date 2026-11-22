@@ -21,6 +21,7 @@ use teapot_store::lock::EngineLock;
 use teapot_store::project::ProjectDir;
 
 use crate::exit_codes::{code, stderr, stdout};
+use crate::interop::pid_listens_on;
 
 /// Hang guard for one wait.
 const GUARD: Duration = Duration::from_secs(45);
@@ -783,6 +784,7 @@ fn the_browser_listener_refuses_its_own_calls_and_only_there() {
     );
     let engine = world.start_engine(&[("FAKE_OWN_PORT", port.to_string())], &[]);
     let main = engine["listener"].as_str().expect("listener").to_owned();
+    let engine_pid = engine["pid"].as_u64().expect("engine pid");
 
     let mut client = world
         .command(&["browser", "--headless", "https://fake.test/", "--json"])
@@ -877,9 +879,13 @@ fn the_browser_listener_refuses_its_own_calls_and_only_there() {
         "{health:#}"
     );
     assert_eq!(health["browser"]["refused_own_traffic"], 4);
+    // The health listing above is the engine's own word that the listener is
+    // closed; this is the kernel's. A connect would prove nothing (the port
+    // may have been handed to another test's engine), so ask whether the
+    // engine process itself still holds a listening socket on the port.
     assert!(
-        std::net::TcpStream::connect_timeout(&session, Duration::from_secs(5)).is_err(),
-        "the session's listener still accepts"
+        !pid_listens_on(engine_pid, session.port()),
+        "the engine still listens on the session's port {session}"
     );
 
     // Four flows tagged browser-own, in state error, none dialled; the
