@@ -147,6 +147,47 @@ impl LeadOut {
     pub fn detail_json(&self) -> serde_json::Value {
         serde_json::json!({ "text": self.detail })
     }
+
+    /// This lead as the check state hands it across (bn-1fcx): `title`,
+    /// `detail`, and `point` (`<class>:<name>`) and `follow_up` when there
+    /// are some. [`Self::from_json`] reads it back.
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut out = serde_json::json!({ "title": self.title, "detail": self.detail });
+        if let Some(point) = &self.point {
+            out["point"] = serde_json::Value::String(point.to_string());
+        }
+        if let Some(follow_up) = &self.follow_up {
+            out["follow_up"] = serde_json::Value::String(follow_up.clone());
+        }
+        out
+    }
+
+    /// A lead from what [`Self::to_json`] wrote; `None` for anything else.
+    #[must_use]
+    pub fn from_json(value: &serde_json::Value) -> Option<Self> {
+        let text = |key: &str| value.get(key).and_then(serde_json::Value::as_str);
+        let point = match text("point") {
+            None => None,
+            Some(given) => {
+                let (class, name) = given.split_once(':')?;
+                let class = PointClass::ALL
+                    .iter()
+                    .copied()
+                    .find(|c| c.as_str() == class)?;
+                Some(LeadPoint {
+                    class,
+                    name: name.to_owned(),
+                })
+            }
+        };
+        Some(Self {
+            title: text("title")?.to_owned(),
+            detail: text("detail")?.to_owned(),
+            point,
+            follow_up: text("follow_up").map(str::to_owned),
+        })
+    }
 }
 
 /// The point a lead is about, as `<class>:<name>` (`query:q`).
