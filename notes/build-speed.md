@@ -317,3 +317,68 @@ All three rejected. O makes the cold build 12 % longer and the tests no faster
 beyond the noise: the CPU time of those tests is in our own crates. M: this
 toolchain already links with rust-lld (`readelf -p .comment` on a test binary
 says LLD), so mold has nothing to win. S: within the noise.
+
+## CI test time (bn-1sxt)
+
+Run 45064386889 (the hosted runner, 4 vCPU): build 5 min 59 s, tests 1264.8 s
+for 5062 tests, 27 min the job. Per binary, the sum of the tests' own times
+over 8 threads (JUnit): `teapot::cli` 4446 s, `teapot-engine::lab` 2641 s,
+`teapot-store` 929 s, `teapot-core` 823 s, `teapot-tui::sim` 254 s,
+`teapot-engine` 229 s; 10,035 s in all, which over 8 threads on 4 cores is the
+whole run: the run was CPU-bound, not waiting. The same tests pinned to 4
+cores on the workstation (`taskset -c 0-3`, `--profile ci`) take 256 s
+(748 s user, 97 s system): a core of the runner is about 5 times slower than
+one here, so only ratios carry over. Local numbers below are that pinned run,
+5299 tests (main had grown), machine load 20 to 50 on 64 cores.
+
+What the numbers said:
+
+- Starting the `teapot` binary is not the cost: `--version` 20 ms, `help` 25
+  ms, `schema` 50 ms (debug build, 150 MB). The snapshot tests are slow
+  because of what runs in them (schemas, snapshots, the registry in unoptimised
+  code), not because of 100 process starts.
+- Dependencies at opt-level 0 were the largest share. With
+  `[profile.dev.package."*"] opt-level = 2` the pinned run goes from 256 s
+  (845 s CPU) to 166 s (505 s CPU), tests of the hot list 1.2 to 2.3 times
+  faster (`deep_nesting_never_overflows_the_stack` 13.1 to 6.5 s,
+  `random_filters_over_random_flows_equal_the_evaluator` 10.3 to 6.3 s).
+  bn-31ks tried five crates at opt-level 2 and saw no gain in wall time under
+  a loaded machine; the CPU time (user) shows it, and `*` is more than those
+  five (regex, serde_json, schemars, rusqlite's SQLite, the Lua VM, tendril).
+- `teapot-core` and `teapot-store` at opt-level 1 (their own code is the hot
+  loop of the property tests): 166 s to 130 s (382 s CPU).
+- Also `teapot-api` and `teapot`: 117 s (347 s CPU). Not taken: 10 % more for
+  two crates that every CLI edit rebuilds.
+- opt-level 1 for every crate: 126 s, but two lab tests then fail every time
+  (`lua_http::a_send_the_scope_or_the_pass_refuses_leaves_an_audit_row_without_path_query_or_body`:
+  the trace buffer holds 4096 events and the scenario pushes 4224;
+  `lua_load::a_thousand_flows_during_twenty_reloads_see_the_old_or_the_new_hooks`
+  sees `new-a;new-b;` where it expects `old-a;old-b;`). Their outcome depends
+  on how fast the engine code runs: that is a finding about those tests or
+  that code, and nobody changed an assertion to hide it. Rejected, and the
+  cold build doubles (CPU 2564 s against 1249 s).
+
+Chosen (`Cargo.toml`): `"*"` at 2, `teapot-core` and `teapot-store` at 1.
+Debug assertions and overflow checks are unchanged. Hosted build: the 4-core
+rebuild of the workspace crates alone is 121 s before and 134 s after (CPU 298
+to 425 s); the dependencies are in the cache.
+
+The tests also run as four jobs side by side (`just test-slice N/4`, nextest
+`--partition hash:N/4`; the doctests in slice 1): 1336, 1256, 1281 and 1426
+tests, 5299 together (the same as one run). Pinned to 4 cores one after
+another: 38, 48, 29 and 26 s (the whole in one run: 130 s).
+
+The workstation loop (default profile, incremental on, load 40 to 100, so
+noisy; seconds):
+
+| Step | before | after |
+|---|---|---|
+| cold build of the tests | 208 (CPU 616 + 97) | 253 (CPU 1643 + 117) |
+| no-op rebuild | 0.4 | 0.4 |
+| one line in `teapot-engine` | 38, 29 | 17, 11 |
+| one line in `teapot-core` | 34, 52 | 37, 43 |
+
+A cold target costs about 45 s more (the dependencies are built once at
+opt-level 2); a rebuild after an edit is no slower (the smaller dependency
+code links faster). `maw` workspaces seeded from a built target pay the cold
+cost only when the seed is rebuilt.

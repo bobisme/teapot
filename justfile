@@ -19,6 +19,16 @@ test: _nextest
     cargo nextest run --workspace --locked
     cargo test --workspace --locked --doc
 
+# bn-1sxt: one slice of `test` for CI, which runs the slices side by side (one
+# job each). `slice` is `N/M`: the tests whose name hashes to N of M, so the M
+# slices together run every test exactly once. Locally: `just test-slice 1/4`.
+test-slice slice: _nextest
+    cargo nextest run --workspace --locked --partition hash:{{slice}}
+
+# The doctests alone (nextest does not run them); CI runs them in slice 1.
+doctests:
+    cargo test --workspace --locked --doc
+
 # bn-31ks: a property test that fails one run in a few passes a single `check`
 # (points::tests::the_cap_is_never_exceeded failed one run in three on main).
 # About 15 s a run on the workstation; CI runs it on pushes to main.

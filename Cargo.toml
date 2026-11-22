@@ -121,3 +121,19 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+# bn-1sxt (notes/build-speed.md, "CI test time"): dependencies are optimised.
+# SQLite, html5ever, regex, the Lua VM and the rest are not edited here, so
+# they are built once per cold target (a warm incremental rebuild never touches
+# them) and every test that runs them is 1.3 to 2 times faster. Only the
+# optimisation level changes: debug assertions and overflow checks stay on.
+opt-level = 2
+
+# The two crates whose own code is the hot loop of the property tests (the
+# query evaluator, the shape and filter engines, the crawl shell). Level 1, not
+# 2, and only these two: opt-level 1 on every crate made two lab tests fail
+# (they depend on how fast the engine runs), see the note.
+[profile.dev.package.teapot-core]
+opt-level = 1
+
+[profile.dev.package.teapot-store]
+opt-level = 1
