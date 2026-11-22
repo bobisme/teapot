@@ -11,7 +11,10 @@
 //! ([`Document::select`], `input[name=x]`) or by input name
 //! ([`Document::field_values`]) for correlation and CSRF discovery. Nothing
 //! else in teapot names `scraper` or `html5ever`, and no type of theirs is
-//! in this API, so the parser can be swapped. Lua's `t.html` stays M5.
+//! in this API, so the parser can be swapped. Lua's `t.html` (bn-hpz2) reads
+//! pages through [`Query`] and [`Document::query`] (`html/query.rs`): a
+//! selector subset matched in work counted in steps, with node handles
+//! instead of copies.
 //! Fuzz target: `fuzz/fuzz_targets/html.rs`.
 //!
 //! # Caps ([`Limits`])
@@ -60,6 +63,7 @@
 
 mod forms;
 mod links;
+mod query;
 mod scan;
 mod sink;
 #[cfg(test)]
@@ -77,6 +81,10 @@ use thiserror::Error;
 
 pub use url::Url;
 
+pub use query::{
+    Found, MAX_COMPOUNDS, MAX_DOCUMENT_STEPS, MAX_HTML_BYTES, MAX_PARTS, MAX_QUERY_STEPS,
+    MAX_SELECTORS, NodeHandle, Query, SelectorError, WorkExhausted,
+};
 use sink::{CappedSink, Handle, Shared};
 
 /// Default for [`Limits::max_bytes`]: 4 MiB.
@@ -666,6 +674,10 @@ pub struct Document {
     stats: Stats,
     owners: HashMap<Handle, Handle>,
     limits: Limits,
+    /// Steps spent by [`Document::query`] and the node readers (`query.rs`).
+    work: std::cell::Cell<u64>,
+    /// The node handles given out (`query.rs`).
+    handles: std::cell::RefCell<query::Registry>,
 }
 
 impl fmt::Debug for Document {
@@ -806,6 +818,8 @@ impl Document {
             stats,
             owners,
             limits: *limits,
+            work: std::cell::Cell::new(0),
+            handles: std::cell::RefCell::default(),
         }
     }
 

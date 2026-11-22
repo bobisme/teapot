@@ -696,6 +696,9 @@ pub const REFERENCE: &[ApiEntry] = &[
     crate::error::REFERENCE[9],
     crate::error::REFERENCE[10],
     crate::error::REFERENCE[11],
+    crate::error::REFERENCE[12],
+    crate::error::REFERENCE[13],
+    crate::error::REFERENCE[14],
     // bn-2324: t.check.passive, t.check.active.
     crate::api::check::REFERENCE[0],
     crate::api::check::REFERENCE[1],
@@ -704,6 +707,18 @@ pub const REFERENCE: &[ApiEntry] = &[
     // bn-3jf5: t.lead, t.findings.list, t.findings.get.
 
     // bn-hpz2: t.html.parse and the document's methods.
+    crate::api::html::REFERENCE[0],
+    crate::api::html::REFERENCE[1],
+    crate::api::html::REFERENCE[2],
+    crate::api::html::REFERENCE[3],
+    crate::api::html::REFERENCE[4],
+    crate::api::html::REFERENCE[5],
+    crate::api::html::REFERENCE[6],
+    crate::api::html::REFERENCE[7],
+    crate::api::html::REFERENCE[8],
+    crate::api::html::REFERENCE[9],
+    crate::api::html::REFERENCE[10],
+    crate::api::html::REFERENCE[11],
 ];
 
 /// The entry named `name`.
