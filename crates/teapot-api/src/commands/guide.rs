@@ -840,7 +840,22 @@ pub const TOPICS: &[Topic] = &[
                 "teapot flows list has:finding",
             ),
             // bn-2abw: findings list|show|dismiss.
-
+            step(
+                "The open findings, duplicates grouped, with counts by severity",
+                "teapot findings list",
+            ),
+            step(
+                "One finding: where, how sure, its evidence flows (the id is in the list)",
+                "teapot findings show 1",
+            ),
+            step(
+                "Not a problem: dismiss it with a reason; it stays dismissed when found again",
+                "teapot findings dismiss 1 --reason \"accepted risk\"",
+            ),
+            step(
+                "Gate a run on what is left: exit 3 when an open high or worse remains",
+                "teapot findings list --fail-on high",
+            ),
             // bn-29js: findings repro and --verify.
 
             // bn-2zjr: findings export --as sarif|markdown.

@@ -244,7 +244,9 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of::<checks::ChecksList>,
     CommandInfo::of::<checks::ChecksShow>,
     // bn-2abw: findings list|show|dismiss.
-
+    CommandInfo::of::<findings::FindingsList>,
+    CommandInfo::of::<findings::FindingsShow>,
+    CommandInfo::of::<findings::FindingsDismiss>,
     // bn-2zjr: findings export.
 
     // bn-29js: findings repro.

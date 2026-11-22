@@ -6,3 +6,15 @@ Read, verify and report findings
 
 1. The flows behind any finding
    teapot flows list has:finding
+
+2. The open findings, duplicates grouped, with counts by severity
+   teapot findings list
+
+3. One finding: where, how sure, its evidence flows (the id is in the list)
+   teapot findings show 1
+
+4. Not a problem: dismiss it with a reason; it stays dismissed when found again
+   teapot findings dismiss 1 --reason "accepted risk"
+
+5. Gate a run on what is left: exit 3 when an open high or worse remains
+   teapot findings list --fail-on high

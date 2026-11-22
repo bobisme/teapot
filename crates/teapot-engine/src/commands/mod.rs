@@ -258,8 +258,10 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // bn-2324: checks list|show (from the scripts on disk).
     Registry::register::<teapot_api::commands::checks::ChecksList>,
     Registry::register::<teapot_api::commands::checks::ChecksShow>,
-    // bn-2abw: findings list|show|dismiss.
-
+    // bn-2abw: findings list|show|dismiss (dismiss is `.offline()`).
+    Registry::register::<teapot_api::commands::findings::FindingsList>,
+    Registry::register::<teapot_api::commands::findings::FindingsShow>,
+    Registry::register::<teapot_api::commands::findings::FindingsDismiss>,
     // bn-2zjr: findings export.
 
     // bn-29js: findings repro (without --verify).
@@ -441,7 +443,9 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::checks::ChecksList>,
     Registry::register::<teapot_api::commands::checks::ChecksShow>,
     // bn-2abw: findings list|show|dismiss.
-
+    Registry::register::<teapot_api::commands::findings::FindingsList>,
+    Registry::register::<teapot_api::commands::findings::FindingsShow>,
+    Registry::register::<teapot_api::commands::findings::FindingsDismiss>,
     // bn-2zjr: findings export.
 
     // bn-29js: findings repro.

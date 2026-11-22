@@ -483,7 +483,10 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
     // bn-ouj1: flows minimise.
 
     // bn-2abw: findings dismiss.
-
+    (
+        "findings.dismiss",
+        "marks a finding dismissed with a reason, reversibly; it sends nothing and changes no pass, scope or what the proxy may reach, and the audit log keeps the record",
+    ),
     // bn-29js: findings repro (with --verify it sends once).
 
     // bn-1ae3: leads dismiss|promote.
