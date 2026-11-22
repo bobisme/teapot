@@ -1,0 +1,6 @@
+POST /sniffed HTTP/1.1
+Host: shop.example
+Content-Type: text/plain
+Content-Length: 30
+
+{"sniffed":["json","body"],"n":1}

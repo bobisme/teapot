@@ -63,4 +63,37 @@ for dir in heads bodies regress; do
         count=$((count + 1))
     done
 done
+
+# The points target (bn-2iui) takes: control byte, request, 0xFF, --at text,
+# 0xFF, payload, 0xFF, raw template. Its own seeds are written with bare LF
+# (so they are readable); the request gets CRLF here. The codec's request
+# heads are seeded too (as they are). `points/*.bin` are whole inputs the
+# fuzzer found and are copied as they are.
+points_tail="$(printf '\xffall\xff\x27"><&;%%+\\/ x\xffGET /?q=\xc2\xa7a\xc2\xa7 HTTP/1.1\r\n\r\n')"
+for file in "$src/points"/*.http "$src/heads"/req_*.http; do
+    [ -f "$file" ] || continue
+    base=$(basename "$file")
+    case "$file" in
+        */points/*) crlf=1 ;;
+        *) crlf=0 ;;
+    esac
+    # control: bit 0 = write in JWTs, 1 = session cookie, 2 = hostile header
+    # names, 3-5 = marker weave, 6 = no request line
+    for control in 00 01 02 0f 11 29 40; do
+        dest="$out/points/points-$control-$base"
+        mkdir -p "$out/points"
+        {
+            printf "\\x$control"
+            if [ "$crlf" = 1 ]; then sed 's/$/\r/' "$file"; else cat "$file"; fi
+            printf '%s' "$points_tail"
+        } >"$dest"
+    done
+    count=$((count + 1))
+done
+for file in "$src/points"/*.bin; do
+    [ -f "$file" ] || continue
+    mkdir -p "$out/points"
+    cp "$file" "$out/points/points-regress-$(basename "$file")"
+    count=$((count + 1))
+done
 echo "seeded $count corpus files into $out"

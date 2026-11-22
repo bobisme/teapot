@@ -446,6 +446,15 @@ pub fn write(
 /// The write of exactly `bytes`, with no marker.
 fn write_bytes(src: &Source<'_>, point: &Point, bytes: &[u8], options: Options) -> Outcome {
     let skip = |reason, detail: String| Outcome::skipped(point, bytes.len(), reason, detail);
+    // A request with no line cannot be serialised, whatever the point: a
+    // header or cookie write would be a request that is never sendable
+    // (found by the bn-2iui properties).
+    if src.request.line.is_none() {
+        return skip(
+            SkipReason::NoRequestLine,
+            "the request line did not parse, so the request cannot be sent".into(),
+        );
+    }
     let mut notes = Vec::new();
     // Where it really goes: a nested point is written at its outermost one
     // with the value the rewrite computed.

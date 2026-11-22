@@ -1,0 +1,6 @@
+GET /users/42/edit?id=7&tag=a&tag=b&flag&q=a%20b+c HTTP/1.1
+Host: shop.example
+User-Agent: seed
+Referer: https://shop.example/
+Cookie: sid=abc; theme=dark; flag
+

@@ -1,0 +1,8 @@
+POST /api HTTP/1.1
+Host: shop.example
+X-Api: key
+X-Forwarded-For: 10.0.0.1
+Content-Type: application/json
+Content-Length: 75
+
+{"data":"{\"role\":1,\"deep\":\"{\\\"k\\\":\\\"v\\\"}\"}","token":"a.b.c","n":[[],{}]}
