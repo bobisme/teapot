@@ -48,7 +48,10 @@
 //!   refused flow tagged `browser-own`. A table host browsed to
 //!   (`accounts.google.com`, pinned to the testbed): a page on it loads, and
 //!   the browser's own path on it (`/ListAccounts`) is refused inside
-//!   interception without reaching the testbed.
+//!   interception, and no request on a path the table refuses reaches the
+//!   testbed in the whole run (bn-2xy6: counted by request line at the
+//!   testbed, so the tab's `/favicon.ico` for the refusal page, which is
+//!   page traffic, is not taken for an own call; it must be a relayed flow).
 //! - SIGKILL to the engine while the browser polls: what is left, that no
 //!   request reaches the testbed after the proxy is gone (no direct
 //!   fallback), the proxy port refuses, and the next launch sweeps the
@@ -331,6 +334,46 @@ fn requests_by_port(testbed: &Testbed) -> Value {
     Value::Object(out)
 }
 
+/// The request lines (`METHOD target`) the testbed parsed in `after` that it
+/// had not parsed in `before` (two snapshots of one recorder).
+fn targets_since(
+    before: &[teapot_testbed::server::ConnRecord],
+    after: &[teapot_testbed::server::ConnRecord],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for conn in after {
+        let seen = before
+            .iter()
+            .find(|b| b.id == conn.id)
+            .map_or(0, |b| b.targets.len());
+        out.extend(conn.targets.iter().skip(seen).cloned());
+        let kept = conn.targets.len() as u64;
+        if conn.requests > kept {
+            out.push(format!(
+                "({} more request lines on connection {} not kept)",
+                conn.requests - kept,
+                conn.id
+            ));
+        }
+    }
+    out
+}
+
+/// The request lines in `targets` whose path the own-traffic table refuses
+/// on `host` (bn-2xy6: an own call that reached the origin).
+fn own_calls_in(host: &str, targets: &[String]) -> Vec<String> {
+    targets
+        .iter()
+        .filter(|t| {
+            t.split_whitespace().nth(1).is_some_and(|target| {
+                teapot_engine::browser::own_traffic::request_entry(host, target.as_bytes())
+                    .is_some()
+            })
+        })
+        .cloned()
+        .collect()
+}
+
 /// The role: everything inside the private network.
 #[test]
 #[ignore = "a role of interop_lab::real_chromium_in_a_private_network, run by it"]
@@ -469,7 +512,7 @@ fn lab_body(dir: &Path) -> Value {
         &world,
         &format!("https://accounts.google.com:{}/interop/page", https.port()),
     );
-    let before_own = testbed.recorder().request_count();
+    let before_own = testbed.recorder().connections();
     let table_path = browse(
         &world,
         &format!(
@@ -477,13 +520,18 @@ fn lab_body(dir: &Path) -> Value {
             https.port()
         ),
     );
-    let own_reached = testbed.recorder().request_count() - before_own;
+    // bn-2xy6: what reached the testbed while the own path was browsed, by
+    // request line. The browser also asks for the page's `/favicon.ico` (the
+    // refusal is a page it shows): that is the tab's own request to the
+    // host the person browsed to, relayed like any page request.
+    let during_own_path = targets_since(&before_own, &testbed.recorder().connections());
     world.stop_engine();
     let table_flows = query_rows(
         &project,
         "SELECT json_array(f.id, f.state, coalesce(f.path,''), coalesce(f.status,0), \
          (SELECT group_concat(tag) FROM flow_tags t WHERE t.flow_id = f.id), \
-         json_extract(f.connection, '$.server_addr')) FROM flows f WHERE f.host = 'accounts.google.com' ORDER BY f.id",
+         json_extract(f.connection, '$.server_addr'), f.method, coalesce(f.query,'')) \
+         FROM flows f WHERE f.host = 'accounts.google.com' ORDER BY f.id",
     );
 
     // ---- SIGKILL to the engine while the browser polls.
@@ -582,6 +630,15 @@ fn lab_body(dir: &Path) -> Value {
     let stun_count = stun.finish();
     let quic_count = quic.finish();
     let decoy_port = decoy.http_addr().port();
+    // bn-2xy6: over the whole run (every section), the request lines that
+    // reached the testbed on a path the table refuses on the table host.
+    // Only the table-host section's names point there, and nothing else in
+    // the lab asks for such a path, so any one of them is an own call that
+    // left teapot.
+    let own_reached = own_calls_in(
+        "accounts.google.com",
+        &targets_since(&[], &testbed.recorder().connections()),
+    );
     testbed.shutdown();
     decoy.shutdown();
     json!({
@@ -600,7 +657,9 @@ fn lab_body(dir: &Path) -> Value {
         "table_host": {
             "page": table_page,
             "own_path": table_path,
-            "own_path_reached_testbed": own_reached,
+            "own_path_reached_testbed": own_reached.len(),
+            "own_calls_at_testbed": own_reached,
+            "reached_during_own_path": during_own_path,
             "flows": table_flows,
         },
         "orphan": {
@@ -820,8 +879,39 @@ fn real_chromium_in_a_private_network() {
             .is_some_and(|t| t.starts_with("page:ok:proto=http/1.1:scheme=https:")),
         "a page on accounts.google.com did not load: {table:#}"
     );
-    assert_eq!(table["own_path_reached_testbed"], 0, "{table:#}");
+    assert_eq!(
+        table["own_path_reached_testbed"], 0,
+        "an own call of the browser reached the testbed: {table:#}"
+    );
     let table_flows = table["flows"].as_array().expect("flows");
+    // bn-2xy6: what else reached the testbed while the own path was browsed
+    // (the tab's `/favicon.ico`) is page traffic that teapot recorded and
+    // relayed: each request line is one flow on the table host, sent, not
+    // tagged browser-own.
+    let mut relayed: Vec<&Value> = table_flows
+        .iter()
+        .filter(|f| {
+            f[5] != Value::Null && !f[4].as_str().is_some_and(|t| t.contains("browser-own"))
+        })
+        .collect();
+    for line in table["reached_during_own_path"]
+        .as_array()
+        .expect("reached_during_own_path")
+    {
+        let line = line.as_str().expect("line");
+        let (method, target) = line.split_once(' ').expect("METHOD target");
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let at = relayed.iter().position(|f| {
+            f[6].as_str()
+                .is_some_and(|m| m.eq_ignore_ascii_case(method))
+                && f[2] == path
+                && f[7] == query
+        });
+        let Some(at) = at else {
+            panic!("the testbed got `{line}` with no relayed page flow for it: {table:#}");
+        };
+        relayed.swap_remove(at);
+    }
     let own: Vec<&Value> = table_flows
         .iter()
         .filter(|f| f[2] == "/ListAccounts")
