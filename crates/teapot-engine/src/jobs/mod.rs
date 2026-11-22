@@ -1372,6 +1372,7 @@ impl JobRef {
                 ticket,
                 slot: None,
                 settled: false,
+                counted: false,
             }),
             Err(refused) => {
                 self.shared.account().released();
@@ -1459,9 +1460,27 @@ pub struct Admission {
     /// The host's turn and concurrency slot (`lanes`).
     slot: Option<lanes::LaneSlot>,
     settled: bool,
+    /// Counted sent already ([`connected`](Self::connected)).
+    counted: bool,
 }
 
 impl Admission {
+    /// The request has its upstream connection (bn-2avz: the job
+    /// listener): it counts as sent now, against the request budget and
+    /// with its pass unit, so a job that ends while it is in flight (its
+    /// region cancels the exchange before it settles) still has it in
+    /// `sent` and `units`. Once only; [`sent`](Self::sent) after it, or a
+    /// drop, then only frees the host's slot.
+    pub fn connected(&mut self) {
+        if self.counted {
+            return;
+        }
+        self.counted = true;
+        let units = u64::from(self.jobs.inner.parts.allocator.is_metered());
+        self.shared.account().sent(units);
+        self.jobs.counted(&self.shared);
+    }
+
     /// The request's ticket on the stop path, in the job: `check()` before
     /// each write, every wait inside `cut()`.
     #[must_use]
@@ -1477,9 +1496,11 @@ impl Admission {
         if let Some(slot) = self.slot.take() {
             slot.sent();
         }
-        let units = u64::from(self.jobs.inner.parts.allocator.is_metered());
-        self.shared.account().sent(units);
-        self.jobs.counted(&self.shared);
+        if !self.counted {
+            let units = u64::from(self.jobs.inner.parts.allocator.is_metered());
+            self.shared.account().sent(units);
+            self.jobs.counted(&self.shared);
+        }
     }
 
     /// The request was refused (scope, pass, a redirect off scope) and not
@@ -1516,7 +1537,16 @@ fn refusal_counted(jobs: &Jobs, shared: &Shared, reason: &str, what: &str) {
 
 impl Drop for Admission {
     fn drop(&mut self) {
-        if !self.settled {
+        if self.settled {
+            return;
+        }
+        if self.counted {
+            // Sent (`connected`) and cut before it settled: its turn was
+            // used; the host's slot frees.
+            if let Some(slot) = self.slot.take() {
+                slot.sent();
+            }
+        } else {
             self.shared.account().released();
         }
     }

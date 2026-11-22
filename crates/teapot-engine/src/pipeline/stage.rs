@@ -481,6 +481,9 @@ pub struct ResponseEdit<'a> {
     pub(crate) destination: Option<&'a Destination>,
     /// bn-175c: the body prefix held for the headers phase, when one was.
     pub(crate) prefix: Option<&'a [u8]>,
+    /// bn-2iph: where the classify stage leaves its verdict, in the
+    /// headers phase (`None` elsewhere).
+    pub(crate) challenge: Option<&'a mut Option<teapot_core::challenge::Challenge>>,
 }
 
 impl ResponseEdit<'_> {
@@ -551,6 +554,16 @@ impl ResponseEdit<'_> {
         if !self.tags.iter().any(|t| t == tag) {
             self.tags.push(tag.to_owned());
         }
+    }
+
+    /// In the headers phase, the classify stage's verdict on this response
+    /// (bn-2iph): the exchange keeps it (`Exchange::challenge`) so a job's
+    /// listener reports it to its job. False outside the headers phase.
+    pub fn classified(&mut self, challenge: teapot_core::challenge::Challenge) -> bool {
+        self.challenge
+            .as_deref_mut()
+            .map(|slot| *slot = Some(challenge))
+            .is_some()
     }
 
     /// In the headers phase, asks for the body to be streamed.

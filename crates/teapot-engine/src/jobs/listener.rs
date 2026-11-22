@@ -68,6 +68,40 @@
 //!    after step 3) is the job's refusal, listed with its code, its unit
 //!    given back (`JobSend::refused`, bn-1u4m).
 //!
+//! # Challenges (bn-2iph)
+//!
+//! The classify stage (`crate::challenge::ChallengeStage`, first on the
+//! response side) leaves its verdict on the exchange
+//! (`ResponseEdit::classified`, `Exchange::challenge`); once the answer is
+//! read, the relay hands it to [`JobSend::answered`], which reports it to
+//! the job's one blocked-host count (`JobRef::record_block`, bn-175c: the
+//! counter the HTTP crawl and the session sender use). No second
+//! classifier, no second counter. The report is made here, on the
+//! listener's response path, and not by the stage: the stage runs on every
+//! listener and knows no job, while the relay holds the job's admission
+//! for this very request.
+//!
+//! bn-175c's rule is "`host-limit` blocked responses in a row". On the
+//! browser path one page load is many requests, so what counts is the
+//! request the browser made for its own sake ([`Fetched::of`]):
+//!
+//! - a **document** (a navigation, a frame) classified a challenge counts
+//!   one; an answered document starts the host's count again;
+//! - a **fetch** (`Sec-Fetch-Dest: empty`) classified a challenge counts
+//!   one; an answered fetch is not reported (a challenge page's own
+//!   `fetch` of its platform is answered `200` and must not reset it);
+//! - a **sub-resource** (script, image, style, font) is never reported:
+//!   a challenge page with five sub-resources counts one, whether they are
+//!   answered (they would reset the count) or challenged too (they would
+//!   burn the limit in one page load).
+//!
+//! After the limit the job stops work on the host: `admit()` skips its
+//! later requests (`host-blocked`, the code the HTTP crawl reports), before
+//! any unit is reserved; they are counted in the result as the crawl's are
+//! (`skipped_host_blocked`, with the host in `hosts_stopped`), not in
+//! `refused`, which counts toward `[jobs] max-refused` and would end the
+//! job. Other hosts go on.
+//!
 //! # Why deferring the pipeline's gate is safe
 //!
 //! On a job's listener the pipeline's gate ([`deferring_gate`]) lets a
@@ -318,18 +352,35 @@ impl JobRefusal {
     /// words, no request text.
     #[must_use]
     pub fn reply(&self) -> LocalReply {
-        let mut reply = local_reply::reply(
-            403,
-            "Forbidden",
-            &local_reply::Problem {
-                code: self.code,
-                message: self.words,
-                fix: None,
-            },
-        );
-        reply.headers.push(REFUSED_HEADER, self.code);
-        reply
+        fixed_refusal(self.code, self.words)
     }
+}
+
+/// The fixed `403` of a request refused at the dial on a job's listener.
+///
+/// `code` is the gate's address check's. It is the same reply as every
+/// other refusal of the listener ([`JobRefusal::reply`]): the code in
+/// [`REFUSED_HEADER`] and the body, no request text.
+#[must_use]
+pub fn dial_refusal_reply(code: &str) -> LocalReply {
+    fixed_refusal(
+        code,
+        "this job's listener refused the request; it is listed in the job's result",
+    )
+}
+
+fn fixed_refusal(code: &str, words: &str) -> LocalReply {
+    let mut reply = local_reply::reply(
+        403,
+        "Forbidden",
+        &local_reply::Problem {
+            code,
+            message: words,
+            fix: None,
+        },
+    );
+    reply.headers.push(REFUSED_HEADER, code);
+    reply
 }
 
 // ---- one job's traffic ------------------------------------------------------------
@@ -371,17 +422,78 @@ pub struct JobSend {
     units: Option<crate::allocator::Units>,
     /// What a refusal at the dial is listed as.
     what: String,
+    /// The request's target host, for the job's blocked-host count.
+    host: String,
+}
+
+/// What a request on a job's listener is, for the blocked-host count
+/// (bn-2iph, module docs "Challenges").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fetched {
+    /// A page the browser navigated to (or a frame).
+    Document,
+    /// A `fetch()` or XHR of the page.
+    Fetch,
+    /// A script, an image, a style sheet, a font: a part of a page.
+    SubResource,
+}
+
+impl Fetched {
+    /// What `request` is, from what Chromium sends: `Sec-Fetch-Dest` when it
+    /// is there (`document`, `iframe`, `frame`; `empty` for a fetch), and
+    /// over plain HTTP, where Chromium sends no `Sec-Fetch-*`, the `Accept`
+    /// of a navigation (it names `text/html`; a script asks `*/*`, an image
+    /// `image/...`).
+    #[must_use]
+    pub fn of(request: &teapot_core::flow::Request) -> Self {
+        let header = |name: &[u8]| {
+            request
+                .headers
+                .get(name)
+                .map(|v| String::from_utf8_lossy(v).trim().to_ascii_lowercase())
+        };
+        match header(b"sec-fetch-dest").as_deref() {
+            Some("document" | "iframe" | "frame") => Self::Document,
+            Some("empty") => Self::Fetch,
+            None if header(b"accept").is_some_and(|a| a.contains("text/html")) => Self::Document,
+            Some(_) | None => Self::SubResource,
+        }
+    }
 }
 
 impl JobSend {
-    /// A connection is made for the request: its unit is used. Nothing is
-    /// written upstream before this (bn-1u4m).
+    /// bn-2iph: the answer to the request was read, and the classify stage
+    /// gave `challenge` (its verdict, `None` for an answer). It goes to the
+    /// job's one blocked-host count, `JobRef::record_block`, as the HTTP
+    /// crawl's and the session sender's answers do, by this rule (module
+    /// docs, "Challenges"): a challenge on a document or a fetch counts
+    /// one; an answered document starts the host's count again; a
+    /// sub-resource is not reported at all, challenged or not, so the
+    /// challenge page's own script and image neither burn the limit in one
+    /// page load nor reset it. Returns the host's verdict when reported.
+    pub fn answered(
+        &self,
+        request: &teapot_core::flow::Request,
+        challenge: Option<&teapot_core::challenge::Challenge>,
+    ) -> Option<crate::challenge::HostVerdict> {
+        let blocked = challenge.cloned().map(crate::challenge::Blocked::from);
+        match (Fetched::of(request), blocked) {
+            (Fetched::SubResource, _) | (Fetched::Fetch, None) => None,
+            (_, blocked) => Some(self.job.record_block(&self.host, blocked.as_ref())),
+        }
+    }
+
+    /// A connection is made for the request: its unit is used and it
+    /// counts as sent in the job now (bn-2avz: a request in flight when the
+    /// job ends is in its `sent` and `units`, as at the peer and in the
+    /// ledger). Nothing is written upstream before this (bn-1u4m).
     pub fn connected(&mut self) {
         if let Some(mut units) = self.units.take() {
             // One unit was reserved for this request (`decide_request`
             // refuses a reservation with none left).
             let _ = units.use_one();
         }
+        self.admission.connected();
     }
 
     /// The connector refused the request at the dial (`code`: the gate's
@@ -568,6 +680,7 @@ impl JobTraffic {
                 job: self.job.clone(),
                 units: Some(units),
                 what,
+                host: target.host,
             },
         })
     }

@@ -422,6 +422,8 @@ pub struct Exchange {
     response_stream: Streamed,
     // Bookkeeping.
     tags: Vec<String>,
+    /// bn-2iph: the classify stage's verdict on the response, if any.
+    challenge: Option<teapot_core::challenge::Challenge>,
     tags_sent: usize,
     connected: bool,
     client_written: bool,
@@ -481,6 +483,7 @@ impl Exchange {
                 captured: 0,
             },
             tags: Vec::new(),
+            challenge: None,
             tags_sent: 0,
             connected: false,
             client_written: false,
@@ -535,6 +538,13 @@ impl Exchange {
     #[must_use]
     pub fn tags(&self) -> &[String] {
         &self.tags
+    }
+
+    /// The classify stage's verdict on the response, once its headers
+    /// stages ran (bn-2iph: a job's listener reports it to its job).
+    #[must_use]
+    pub const fn challenge(&self) -> Option<&teapot_core::challenge::Challenge> {
+        self.challenge.as_ref()
     }
 
     /// The request as written upstream, once sent (bn-qap: the WebSocket
@@ -1110,6 +1120,8 @@ impl Exchange {
             facts: &self.parts.facts,
             destination: self.destination.as_ref(),
             prefix: self.response_prefix.as_deref(),
+            // The classify stage runs first, never after a hook call.
+            challenge: None,
         };
         let resumed = resume.on_response(reply, &mut edit);
         self.working_response = Some(working);
@@ -1187,6 +1199,7 @@ impl Exchange {
                     facts: &self.parts.facts,
                     destination: self.destination.as_ref(),
                     prefix: None,
+                    challenge: None,
                 };
                 let resumed = resume.on_response(reply, &mut edit);
                 self.working_response = Some(working);
@@ -1905,7 +1918,7 @@ impl Exchange {
             &mut self.tags,
             &mut stream,
             (&self.parts.facts, self.destination.as_ref(), request_body),
-            self.response_prefix.as_deref(),
+            (self.response_prefix.as_deref(), &mut self.challenge),
         );
         self.flush_tags();
         self.working_response = Some(working);
