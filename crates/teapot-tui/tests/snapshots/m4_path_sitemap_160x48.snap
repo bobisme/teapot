@@ -1,0 +1,48 @@
+ teapot shop  proxy :8080  intercept -  session: alice
+ Flows │ Sitemap │ Sessions │ Scripts
+ 1 host, 5 endpoints · the map is up to date
+Site map ▸ keys here                                         Method   Flows Blk/Ref Status     │ Select an endpoint (a row with a method) to list its flows
+▾ https://shop.test (5)                                                                        │
+    /                                                        GET          1         200        │
+  ▸ /api (3)                                                                                   │
+    /login                                                   GET          1         200        │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  l open  Right open  h close  Left close  Enter open/close  Tab pane  f filter flows  o out of scope  ? help

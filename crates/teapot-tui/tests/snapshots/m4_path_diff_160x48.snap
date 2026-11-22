@@ -1,0 +1,48 @@
+ teapot shop  proxy :8080  intercept -  session: alice
+ ┌Diff #57 and #59 · side by side─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+ │ A #57 200   B #59 200   status same                                                                                                                        │
+ │ body 100% similar · response time 8 ms · different                                                                                                         │
+E│ A  #57                                                                        B  #59                                                                       │
+G│ == request ==                                                                                                                                              │
+G│ - Cookie: sid=alice-1                                                       │ + Cookie: sid=bob-1                                                          │
+ │ request body: same                                                                                                                                         │
+ │ == response ==                                                                                                                                             │
+ │ start line and headers: no changes                                                                                                                         │
+ │ response body: same                                                                                                                                        │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+b│                                                                                                                                                            │
+s│                                                                                                                                                            │
+S│                                                                                                                                                            │
+ │ s layout  j/k scroll  PgUp/PgDn  Esc close   lines 1-40                                                                                                    │
+ └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓←→ move  Tab panel  BackTab panel  Enter open  c check  u use  R resume  a compare  s surprising  r run  ? help

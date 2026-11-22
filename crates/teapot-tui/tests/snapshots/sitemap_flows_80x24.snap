@@ -21,4 +21,4 @@ Site map ▸ keys here     Method   Flows Blk/Ref│ 12 flows of GET /api/orders
                                                │
 
 
- q quit  Ctrl+c quit  Ctrl+x stop  : command  Ctrl+p palette  ? help  ↑↓ move
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  l open  Right open  h close  ? help

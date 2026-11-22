@@ -1,0 +1,48 @@
+ teapot shop  proxy :8080  intercept -  session: alice
+ Flows │ Sitemap │ Sessions │ Scripts
+  Sessions   Matrix   Macros   Tab: next panel
+  Name                     State                                    Sends            Login macro              Logged-out rule
+* alice                    active                                   cookies only     -                        status:401
+  bob                      active                                   cookies only     -                        status:401
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+* the project default · c check · u use · R resume · Enter details
+ filter: shape:s1-00000000000000000000000000000002                                                                                                      4 shown
+
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓←→ move  Tab panel  BackTab panel  Enter open  c check  u use  R resume  a compare  s surprising  r run  ? help

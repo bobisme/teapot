@@ -1,0 +1,48 @@
+ teapot shop  proxy :8080  intercept -  session: alice
+ Flows │ Sitemap │ Sessions │ Scripts
+             # Method  Host              Path                         St    Size Type      Time│ Request   Response   Timing   Notes
+            57 GET     shop.test         /api/orders/1001            200    131b json       8ms│#60 GET https://shop.test/api/orders/1001 → 200 OK · 8 ms
+            58 GET     shop.test         /api/orders/1001            200    131b json       8ms│GET /api/orders/1001 HTTP/1.1
+            59 GET     shop.test         /api/orders/1001            200    131b json       8ms│Host: shop.test
+            60 GET     shop.test         /api/orders/1001            401    131b json       8ms│Cookie: (redacted)
+                                                                                               │
+                                                                                               │body: json · 2 bytes · application/json
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+ filter: shape:s1-00000000000000000000000000000002                                                                                                      4 shown
+                                                                                                                                       noise shown · n hides it
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort
