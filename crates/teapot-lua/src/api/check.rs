@@ -128,7 +128,9 @@ pub const PASSIVE_KEYS: &[&str] = &[
     "run",
 ];
 
-/// The keys of `t.check.active{...}`: the passive keys, `points` and `timing`.
+/// The keys of `t.check.active{...}`: the passive keys, `points` and
+/// `timing`, and (bn-2hj1) what the scan planner needs to bound its
+/// estimate: `payloads`, `baselines`, `needs_reaction`, `foreign_host`.
 pub const ACTIVE_KEYS: &[&str] = &[
     "id",
     "title",
@@ -140,8 +142,46 @@ pub const ACTIVE_KEYS: &[&str] = &[
     "methods",
     "points",
     "timing",
+    "payloads",
+    "baselines",
+    "needs_reaction",
+    "foreign_host",
     "run",
 ];
+
+/// The keys only an active check has (a passive check that names one is
+/// told so).
+const ACTIVE_ONLY: &[&str] = &[
+    "points",
+    "timing",
+    "payloads",
+    "baselines",
+    "needs_reaction",
+    "foreign_host",
+];
+
+/// bn-2hj1: an active check's payload sends per run, when undeclared.
+///
+/// One run is one endpoint and point; the count is the ceiling `ctx:send`
+/// enforces and the planner's estimate (`CheckSpec::payloads`).
+pub const DEFAULT_PAYLOADS: Payloads = Payloads {
+    quick: 8,
+    standard: 16,
+    thorough: 32,
+};
+
+/// bn-2hj1: the most payload sends one run may declare, per profile.
+pub const MAX_PAYLOADS: u32 = 1_000;
+
+/// bn-2hj1: the most baseline requests (`ctx:baseline` sending the
+/// unmodified request) one run may declare: a baseline's own limit.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "MAX_SAMPLES is 8; a test keeps them equal"
+)]
+pub const MAX_BASELINES: u32 = teapot_core::baseline::MAX_SAMPLES as u32;
+
+pub use teapot_core::scan::{CheckSpec, Payloads};
 
 /// The reference rows of `t.check.passive` and `t.check.active`
 /// (`api/reference.rs`, slot bn-2324).
@@ -155,8 +195,8 @@ pub const REFERENCE: [ApiEntry; 2] = [
     ApiEntry {
         name: "t.check.active",
         availability: Availability::Both,
-        signature: "t.check.active{ id = \"xss.reflected\", title = \"...\", severity = \"high\", points = {\"query\", \"body\"}, timing = false, run = function(ctx) ... end }",
-        summary: "Register an active check at a script's top level: the passive keys plus points (the point classes it tests: query, body, path, cookie, header, ambient; default every class) and timing (true when run uses ctx:timing). run(ctx) is called by a scan once per selected endpoint and insertion point; it sends only through ctx:send, within the scan's budget, scope and pass. The same id rules as t.check.passive.",
+        signature: "t.check.active{ id = \"xss.reflected\", title = \"...\", severity = \"high\", points = {\"query\", \"body\"}, timing = false, payloads = {quick = 4, standard = 12, thorough = 40}, baselines = 0, needs_reaction = false, foreign_host = false, run = function(ctx) ... end }",
+        summary: "Register an active check at a script's top level: the passive keys plus points (the point classes it tests: query, body, path, cookie, header, ambient; default every class) and timing (true when run uses ctx:timing). payloads is the most ctx:send calls one run makes, one number or {quick, standard, thorough} (default 8, 16, 32; at most 1000): the scan's estimate counts it and ctx:send refuses past it (refused = \"payload-ceiling\"). baselines is how many times ctx:baseline may send the unmodified request when the scan gave the run no baseline (default 0, at most 8). needs_reaction = true: in the quick and standard profiles the scan runs it only where its probe saw a reaction. foreign_host = true: it writes a Host that is not the destination's, so the scan skips it where the pass names the host. run(ctx) is called by a scan once per selected endpoint and insertion point; it sends only through ctx:send, within the scan's budget, scope and pass. The same id rules as t.check.passive.",
     },
 ];
 
@@ -272,8 +312,41 @@ pub struct CheckReg {
     /// An active check that uses `ctx:timing` (the scan runs it on the
     /// timing lane, bn-bgg0). Always false for a passive check.
     pub timing: bool,
+    /// bn-2hj1: the most `ctx:send` calls one run makes, per profile
+    /// ([`DEFAULT_PAYLOADS`] when not declared): enforced by the check
+    /// context, counted by the planner. Zero for a passive check.
+    pub payloads: Payloads,
+    /// bn-2hj1: how many times `ctx:baseline` may send the unmodified
+    /// request when the scan gave the run no baseline (default 0).
+    pub baselines: u32,
+    /// bn-2hj1: in `quick` and `standard`, the scan runs it only where the
+    /// probe stage saw a reaction.
+    pub needs_reaction: bool,
+    /// bn-2hj1: it writes a `Host` that is not the destination's.
+    pub foreign_host: bool,
     /// The line of the call.
     pub line: Option<u32>,
+}
+
+impl CheckReg {
+    /// bn-2hj1: what the scan planner (`teapot_core::scan`) knows of this
+    /// check; `None` for a passive check. The timing confirmation count is
+    /// bn-bgg0's (`CheckSpec::timing`, 0 until it lands).
+    #[must_use]
+    pub fn spec(&self) -> Option<CheckSpec> {
+        (self.kind == CheckKind::Active).then(|| CheckSpec {
+            id: self.id.clone(),
+            target: teapot_core::scan::Target::Point,
+            classes: self.points.clone(),
+            payloads: self.payloads,
+            baselines: self.baselines,
+            needs_reaction: self.needs_reaction,
+            // bn-bgg0: the requests of one ctx:timing confirmation when
+            // `self.timing`.
+            timing: 0,
+            foreign_host: self.foreign_host,
+        })
+    }
 }
 
 /// One check a script's top level registered, as the state keeps it.
@@ -465,7 +538,7 @@ fn register(lua: &Lua, kind: CheckKind, args: MultiValue) -> mlua::Result<()> {
 
 fn unknown_key(kind: CheckKind, key: &str) -> String {
     let api = kind.api();
-    if kind == CheckKind::Passive && matches!(key, "points" | "timing") {
+    if kind == CheckKind::Passive && ACTIVE_ONLY.contains(&key) {
         return format!(
             "{api}: `{key}` is for active checks (t.check.active); a passive check reads the flow it is given"
         );
@@ -585,6 +658,81 @@ fn points(api: &str, value: &Value) -> Result<Vec<PointClass>, String> {
     Ok(out)
 }
 
+/// bn-2hj1: a whole number from 0 to `max`.
+fn count(api: &str, key: &str, value: &Value, max: u32) -> Result<u32, String> {
+    let n = match value {
+        Value::Integer(n) => Some(*n),
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "only a float with no fraction inside the i64 range is taken"
+        )]
+        Value::Number(f) if f.fract() == 0.0 && f.abs() < 9.0e15 => Some(*f as i64),
+        _ => None,
+    };
+    n.and_then(|n| u32::try_from(n).ok())
+        .filter(|n| *n <= max)
+        .ok_or_else(|| {
+            format!(
+                "{api}: `{key}` is a whole number from 0 to {max}, not {}",
+                match value {
+                    Value::Integer(_) | Value::Number(_) => "that number".to_owned(),
+                    other => other.type_name().to_owned(),
+                }
+            )
+        })
+}
+
+/// bn-2hj1: true or false.
+fn flag(api: &str, key: &str, value: &Value) -> Result<bool, String> {
+    match value {
+        Value::Boolean(b) => Ok(*b),
+        other => Err(format!(
+            "{api}: `{key}` is true or false, not {}",
+            other.type_name()
+        )),
+    }
+}
+
+/// bn-2hj1: `payloads = 12` (every profile) or `payloads = {quick = 4,
+/// standard = 12, thorough = 40}` (a profile not named keeps its
+/// [`DEFAULT_PAYLOADS`] count).
+fn payloads(api: &str, value: &Value) -> Result<Payloads, String> {
+    let Value::Table(table) = value else {
+        return count(api, "payloads", value, MAX_PAYLOADS).map(Payloads::flat);
+    };
+    let mut out = DEFAULT_PAYLOADS;
+    for (n, pair) in table.pairs::<Value, Value>().enumerate() {
+        if n >= Profile::ALL.len() {
+            return Err(format!(
+                "{api}: `payloads` names at most quick, standard and thorough"
+            ));
+        }
+        let (key, v) = pair.map_err(|e| e.to_string())?;
+        let name = match &key {
+            Value::String(s) => s.to_string_lossy(),
+            other => {
+                return Err(format!(
+                    "{api}: `payloads` is a number or a table keyed quick, standard, thorough, not one keyed by {}",
+                    other.type_name()
+                ));
+            }
+        };
+        let n = count(api, "payloads", &v, MAX_PAYLOADS)?;
+        match Profile::parse(&name) {
+            Some(Profile::Quick) => out.quick = n,
+            Some(Profile::Standard) => out.standard = n,
+            Some(Profile::Thorough) => out.thorough = n,
+            None => {
+                return Err(format!(
+                    "{api}: `payloads` is keyed quick, standard and thorough, not `{}`",
+                    bounded(&name).escape_default()
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The keys without a default, as read.
 #[derive(Default)]
 struct Required {
@@ -639,6 +787,17 @@ fn read_key(
             };
             reg.timing = b;
         }
+        // bn-2hj1: the declared sends of one run.
+        "payloads" if kind == CheckKind::Active => reg.payloads = payloads(api, &value)?,
+        "baselines" if kind == CheckKind::Active => {
+            reg.baselines = count(api, "baselines", &value, MAX_BASELINES)?;
+        }
+        "needs_reaction" if kind == CheckKind::Active => {
+            reg.needs_reaction = flag(api, "needs_reaction", &value)?;
+        }
+        "foreign_host" if kind == CheckKind::Active => {
+            reg.foreign_host = flag(api, "foreign_host", &value)?;
+        }
         "run" => {
             let Value::Function(f) = value else {
                 return Err(format!(
@@ -673,6 +832,14 @@ fn read(
         methods: Vec::new(),
         points: Vec::new(),
         timing: false,
+        payloads: if kind == CheckKind::Active {
+            DEFAULT_PAYLOADS
+        } else {
+            Payloads::flat(0)
+        },
+        baselines: 0,
+        needs_reaction: false,
+        foreign_host: false,
         line,
     };
     let mut required = Required::default();

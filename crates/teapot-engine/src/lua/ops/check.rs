@@ -1,12 +1,893 @@
-//! The active check context's operations (plan 8.2, 9.2).
+//! The active check context's operations (plan 8.2, 9.2; bn-2hj1).
 //!
-//! `ctx:send(edited)`
-//! (through the scan job's `JobRef::admit` and `ctx.sessions`, flows of
-//! origin `scan`; a response object with status, headers, capped body text,
-//! time, `blocked`, `class`), `ctx:baseline()` (the point's baseline from
-//! the probe stage), `ctx:report{...}` (to the findings recorder,
-//! `crate::findings`). `ctx:differs` runs in the check state
-//! (`teapot_core::baseline`), not here. `ctx:timing` is bn-bgg0's
-//! (`crate::scan::timing`), added after bn-2hj1 (sequential edit).
+//! A scan (bn-8gw9) runs one active check on one endpoint and point with
+//! [`run_active`]: the call is registered here under its Lua job id, the
+//! check state runs `run(ctx)` (`teapot_lua::api::check_ctx`), and each
+//! `ctx:send`, `ctx:baseline` and `ctx:report` the coroutine yields comes
+//! to [`run`] through the runner, in the job's own region:
+//!
+//! - `ctx:send(edit)`: the payload is written at the run's point with
+//!   `teapot_core::points::write` (always from the original request), then
+//!   admitted in the scan job ([`JobRef::admit`]: budget, lane, stop,
+//!   window) and sent through `ctx.sessions` (the gate, scope and allocator
+//!   are its), origin `scan`, the job's id, tags `scan` and `check:<id>`,
+//!   no redirect followed. No second sender, gate check or limiter.
+//!   Refusals that end nothing come back as data and cost no unit; a job
+//!   that ended raises its state word (`budget`, `stopped`, ...), and a
+//!   send after that ends the Lua job.
+//! - `ctx:baseline()`: the scan's baseline ([`GivenBaseline`], the probe
+//!   stage's), else the original request sent
+//!   the registration's `baselines` times (once per run, then cached).
+//! - `ctx:report{...}`: one `CheckReport` to the findings recorder
+//!   (`crate::findings`), with the run's point, endpoint, session and job,
+//!   tested `scanned`; evidence only from flows this run sent.
+//!
+//! `ctx:differs` runs in the check state (`teapot_core::baseline`), not
+//! here. `ctx:timing` is bn-bgg0's (`crate::scan::timing`), added after
+//! bn-2hj1 (sequential edit).
+//!
+//! The response a check sees is bounded before it crosses to the check
+//! thread: the decoded body at `check_ctx::MAX_BODY` bytes, the headers at
+//! `check_ctx::MAX_HEADERS` fields. No value of the request, payload or
+//! response is logged or formatted into an error here.
 //!
 //! Owner: bn-2hj1 (M5, notes/m5-layout.md).
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+
+use asupersync::Cx;
+use asupersync::channel::oneshot;
+use serde_json::Value;
+use teapot_api::registry::CommandError;
+use teapot_core::decode::{Limits as DecodeLimits, decode_body};
+use teapot_core::edit::{ApplyOptions, EditList};
+use teapot_core::findings::{Endpoint, Evidence, FindingSource, TestKind};
+use teapot_core::flow::body::Completeness;
+use teapot_core::flow::{Destination, FlowId, Headers, Origin, Request};
+use teapot_core::points::{self, Point, write};
+use teapot_core::scan::Profile;
+use teapot_core::session::SessionRef;
+use teapot_core::shape::{Input, Shape};
+use teapot_lua::api::check::CheckReg;
+use teapot_lua::api::check_ctx::{
+    ActiveCall, CheckOp, CheckResponse, CheckValue, GivenBaseline, MAX_BODY, MAX_REPORTS,
+    PointEdit, ReportRequest, ResponseClass,
+};
+use teapot_lua::handoff::{BodyState, FlowSnapshot};
+use teapot_lua::ops::{
+    Caller, Job, JobError, JobId, JobKind, JobResult, OpError, OpResult, OpValue,
+};
+
+use crate::engine::EngineCtx;
+use crate::findings::{CheckInfo, CheckReport, point_ref};
+use crate::jobs::{AdmitError, JobEnded, JobRef, RequestTarget};
+use crate::replay::{Message, Outcome, Send};
+use crate::sessions::{SendOptions, SessionRequest, SessionSendError};
+use crate::stop::WorkKind;
+
+/// The tag on every flow a check sends (with `check:<id>`).
+pub const TAG: &str = "scan";
+
+/// Most flows one run remembers as its own (evidence is checked against
+/// them); past it, later flows cannot be evidence.
+const MAX_OWN_FLOWS: usize = 4_096;
+
+/// The reason of an operation from a job that is not an active call.
+pub const NOT_IN_ACTIVE_CHECK: &str = "not-in-active-check";
+
+/// The reason of a send past the registration's `payloads`.
+pub const PAYLOAD_CEILING: &str = "payload-ceiling";
+
+/// The reason of `ctx:baseline` with no baseline to give.
+pub const NO_BASELINE: &str = "no-baseline";
+
+/// The reason of a report past [`MAX_REPORTS`].
+pub const REPORT_LIMIT: &str = "report-limit";
+
+/// The reason of `ctx:send` in a run with no point.
+pub const NO_POINT: &str = "no-point";
+
+// ---- What a scan hands over -------------------------------------------------------
+
+/// One endpoint's request, ready for writes: shared by every point and
+/// check the scan runs on it.
+#[derive(Clone)]
+pub struct ActiveTarget {
+    /// The base flow, with its bodies (`ctx.flow`).
+    pub flow: Arc<FlowSnapshot>,
+    /// Its request as captured.
+    pub request: Request,
+    /// The request body, content-decoded: what the points were read from.
+    pub body: Vec<u8>,
+    /// The body as captured when a content-coding was removed.
+    pub raw_body: Option<Vec<u8>>,
+    /// The request's points ([`points::extract`] with the scan's options).
+    pub points: Arc<[Point]>,
+    /// Where every send goes (the base flow's destination; a payload never
+    /// moves it).
+    pub destination: Destination,
+    /// The endpoint findings are recorded against.
+    pub endpoint: Endpoint,
+}
+
+impl std::fmt::Debug for ActiveTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActiveTarget")
+            .field("flow", &self.flow.flow.id)
+            .field("body", &self.body.len())
+            .field("points", &self.points.len())
+            .field("endpoint", &self.endpoint.shape_key)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why a flow cannot be a scan's target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TargetError {
+    /// The flow has no destination.
+    #[error("the flow has no destination")]
+    NoDestination,
+    /// The request line did not parse (no shape).
+    #[error("the flow's request line did not parse")]
+    NoShape,
+    /// The request body was not kept whole (too large, streamed).
+    #[error("the flow's request body was not kept whole")]
+    BodyNotKept,
+}
+
+impl ActiveTarget {
+    /// The target of `flow` (loaded with its bodies, as `t.flows.get` gives
+    /// it), with the points `options` select.
+    ///
+    /// # Errors
+    ///
+    /// [`TargetError`]: nothing to write into.
+    pub fn from_snapshot(
+        flow: Arc<FlowSnapshot>,
+        options: &points::Options,
+    ) -> Result<Self, TargetError> {
+        let destination = flow
+            .flow
+            .destination
+            .clone()
+            .ok_or(TargetError::NoDestination)?;
+        let (body, raw_body) = match &flow.request_body {
+            BodyState::None => (Vec::new(), None),
+            BodyState::Buffered { decoded, raw } => (decoded.clone(), raw.clone()),
+            _ => return Err(TargetError::BodyNotKept),
+        };
+        let request = flow.flow.request.clone();
+        let endpoint = endpoint_of(&destination, &request).ok_or(TargetError::NoShape)?;
+        let points: Arc<[Point]> = points::points(&request, &body, options).into();
+        Ok(Self {
+            flow,
+            request,
+            body,
+            raw_body,
+            points,
+            destination,
+            endpoint,
+        })
+    }
+
+    fn source(&self) -> write::Source<'_> {
+        let src = write::Source::new(&self.request, &self.body, &self.points);
+        self.raw_body
+            .as_ref()
+            .map_or(src, |raw| src.with_raw_body(raw))
+    }
+
+    /// The unmodified request as a message.
+    fn original(&self) -> Option<Message> {
+        let supplied = self.raw_body.as_deref().or_else(|| {
+            let coded = self.request.headers.contains(b"content-encoding");
+            (!coded && !self.body.is_empty()).then_some(self.body.as_slice())
+        });
+        let edited = EditList::new()
+            .apply(&self.request, supplied, &ApplyOptions::default())
+            .ok()?;
+        let body = edited.body().map(<[u8]>::to_vec);
+        Some(Message::Request {
+            request: Box::new(edited.request),
+            body,
+        })
+    }
+}
+
+/// The endpoint (shape) of a request to `dest`.
+#[must_use]
+pub fn endpoint_of(dest: &Destination, request: &Request) -> Option<Endpoint> {
+    let shape = Shape::of(&Input::from_request(dest, request, &[])?);
+    Some(Endpoint {
+        shape_key: shape.key().as_str().to_owned(),
+        scheme: shape.scheme().to_owned(),
+        host: shape.host().to_owned(),
+        port: shape.port(),
+        method: shape.method().to_owned(),
+        template: shape.template().to_owned(),
+    })
+}
+
+/// One run of one active check: what [`run_active`] takes.
+#[derive(Clone)]
+pub struct ActiveRun {
+    /// The scan job every send is admitted in.
+    pub job: JobRef,
+    /// The session the sends go as (`None`: the request as captured).
+    pub session: Option<SessionRef>,
+    /// The script that registered the check.
+    pub script: String,
+    /// The check's registration (title, severity, `payloads`, `baselines`).
+    pub check: CheckReg,
+    /// The scan's profile: picks the `payloads` ceiling.
+    pub profile: Profile,
+    /// The endpoint.
+    pub target: Arc<ActiveTarget>,
+    /// The point under test (one of `target.points`); `None` for a check
+    /// that tests the endpoint as a whole.
+    pub point: Option<Point>,
+    /// The scan's baseline of this endpoint (`ctx:baseline` gives it as
+    /// is): from the probe stage's `EndpointProbes.base` (bn-2x8g),
+    /// `GivenBaseline { baseline: Arc::new(b.baseline().clone()), flows,
+    /// blocked: b.blocked }`. Its flows may be evidence of the run.
+    pub baseline: Option<GivenBaseline>,
+    /// What the probe stage saw at the point (`ctx.point.probe`).
+    pub probe: Option<Value>,
+}
+
+impl std::fmt::Debug for ActiveRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActiveRun")
+            .field("job", &self.job.id())
+            .field("script", &self.script)
+            .field("check", &self.check.id)
+            .field("profile", &self.profile)
+            .field("target", &self.target)
+            .field("point", &self.point.as_ref().map(|p| p.id.as_str()))
+            .finish_non_exhaustive()
+    }
+}
+
+/// What one [`run_active`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveOutcome {
+    /// The Lua job of the run.
+    pub lua_job: JobId,
+    /// `run`'s plain return value (ignored by a scan), or why the run
+    /// ended without one (a script error, a stop, `teapot stop`).
+    pub result: JobResult,
+    /// Payload sends admitted (sent or refused after admission).
+    pub sent: u32,
+    /// Baseline requests sent.
+    pub baselines: u32,
+    /// Sends refused before admission (write skips, the ceiling,
+    /// `host-blocked`) and after it (the gate, the session).
+    pub refused: u32,
+    /// The findings `ctx:report` recorded (row ids).
+    pub findings: Vec<i64>,
+    /// The scan job's end, when a send found it over.
+    pub ended: Option<JobEnded>,
+}
+
+// ---- The calls in flight ----------------------------------------------------------
+
+/// One registered call.
+struct Active {
+    run: ActiveRun,
+    state: Mutex<RunState>,
+}
+
+#[derive(Default)]
+struct RunState {
+    /// `ctx:send` calls that were written (the `payloads` ceiling counts
+    /// them, refused or not).
+    attempts: u32,
+    sent: u32,
+    baselines: u32,
+    refused: u32,
+    reports: u32,
+    findings: Vec<i64>,
+    own: BTreeSet<FlowId>,
+    baseline: Option<Arc<[CheckResponse]>>,
+    ended: Option<JobEnded>,
+}
+
+impl RunState {
+    fn own(&mut self, flow: Option<FlowId>) {
+        if let Some(flow) = flow
+            && self.own.len() < MAX_OWN_FLOWS
+        {
+            self.own.insert(flow);
+        }
+    }
+}
+
+/// Every active call in flight, by Lua job id (ids are process-wide,
+/// `crate::lua::next_job_id`).
+static CALLS: LazyLock<Mutex<HashMap<JobId, Arc<Active>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn calls() -> std::sync::MutexGuard<'static, HashMap<JobId, Arc<Active>>> {
+    CALLS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn active(job: JobId) -> Option<Arc<Active>> {
+    calls().get(&job).cloned()
+}
+
+fn state(active: &Active) -> std::sync::MutexGuard<'_, RunState> {
+    active.state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Active calls in flight for the scan job `job` (0 once each
+/// [`run_active`] of it returned).
+#[must_use]
+pub fn active_calls_of(job: crate::stop::JobId) -> usize {
+    calls().values().filter(|a| a.run.job.id() == job).count()
+}
+
+/// Takes the call out of the registry and cancels its Lua job, when
+/// [`run_active`] returns or its future is dropped.
+struct Registered<'a> {
+    id: JobId,
+    engine: &'a EngineCtx,
+    done: bool,
+}
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        calls().remove(&self.id);
+        if !self.done {
+            self.engine.lua.cancel_job(self.id);
+        }
+    }
+}
+
+/// Runs one active check on one endpoint and point (module doc).
+///
+/// It registers the call, queues `run(ctx)` in the check state and waits
+/// for it. Never fails: a refusal, an error and a
+/// stop are in the outcome. When the future is dropped (the scan was
+/// cancelled), the Lua job is cancelled with it.
+pub async fn run_active(cx: &Cx, engine: &EngineCtx, run: ActiveRun) -> ActiveOutcome {
+    let id = crate::lua::next_job_id();
+    let call = ActiveCall {
+        script: run.script.clone(),
+        check: run.check.id.clone(),
+        flow: Arc::clone(&run.target.flow),
+        point: run.point.clone(),
+        probe: run.probe.clone(),
+    };
+    let caller = Caller {
+        script: Some(run.script.clone()),
+        depth: 0,
+    };
+    let registered = Arc::new(Active {
+        run,
+        state: Mutex::new(RunState::default()),
+    });
+    calls().insert(id, Arc::clone(&registered));
+    let mut guard = Registered {
+        id,
+        engine,
+        done: false,
+    };
+    let (tx, mut rx) = oneshot::channel::<JobResult>();
+    let job = Job {
+        id,
+        kind: JobKind::Active(Box::new(call)),
+        caller,
+        done: Box::new(move |result| {
+            let _ = tx.send_blocking(result);
+        }),
+    };
+    let result = match engine.lua.submit(job) {
+        Err(error) => Err(error),
+        Ok(()) => rx.recv(cx).await.unwrap_or(Err(JobError::Cancelled)),
+    };
+    guard.done = true;
+    drop(guard);
+    let mut st = state(&registered);
+    ActiveOutcome {
+        lua_job: id,
+        result,
+        sent: st.sent,
+        baselines: st.baselines,
+        refused: st.refused,
+        findings: std::mem::take(&mut st.findings),
+        ended: st.ended.take(),
+    }
+}
+
+// ---- The operations ---------------------------------------------------------------
+
+/// Runs one `ctx` operation of Lua job `job`.
+///
+/// # Errors
+///
+/// [`OpError`]: the job is not an active call (`not-in-active-check`), the
+/// scan job ended (its state word, exit 4), no baseline, a recorder
+/// refusal (its word), the report limit.
+pub async fn run(cx: &Cx, engine: &EngineCtx, job: JobId, op: CheckOp) -> OpResult {
+    let Some(call) = active(job) else {
+        return Err(OpError {
+            code: 1,
+            reason: NOT_IN_ACTIVE_CHECK.to_owned(),
+            message: "ctx operations work only in an active check's run, which a scan calls"
+                .to_owned(),
+            fix: None,
+        });
+    };
+    // A job that already ended: the check sent again after the error, so
+    // its run ends here.
+    let over = state(&call).ended.clone();
+    if let Some(ended) = over {
+        let error = ended_error(&ended);
+        engine
+            .lua
+            .cancel_job_with(job, JobError::Refused(error.clone()));
+        return Err(error);
+    }
+    let result = match op {
+        CheckOp::Send(edit) => send(cx, engine, &call, &edit).await,
+        CheckOp::Baseline => baseline(cx, engine, &call).await,
+        CheckOp::Report(report) => report_one(cx, engine, &call, &report).await,
+        // bn-bgg0: `CheckOp::Timing` (the exclusive timing lane).
+        _ => Err(OpError {
+            code: 1,
+            reason: "not-available".to_owned(),
+            message: "this ctx operation is not available yet".to_owned(),
+            fix: None,
+        }),
+    };
+    if let Err(error) = &result {
+        tracing::debug!(%job, reason = %error.reason, "ctx operation refused");
+    }
+    result
+}
+
+/// The error a script sees when the scan job is over.
+fn ended_error(ended: &JobEnded) -> OpError {
+    OpError {
+        code: 4,
+        reason: ended.state.as_str().to_owned(),
+        message: format!(
+            "the scan job {} has ended ({}): {}",
+            ended.id, ended.reason, ended.message
+        ),
+        fix: None,
+    }
+}
+
+fn response(value: CheckResponse) -> OpResult {
+    Ok(OpValue::Check(CheckValue::Response(Box::new(value))))
+}
+
+async fn send(cx: &Cx, engine: &EngineCtx, call: &Active, edit: &PointEdit) -> OpResult {
+    let run = &call.run;
+    let Some(point) = &run.point else {
+        state(call).refused += 1;
+        return response(CheckResponse::refused(
+            NO_POINT,
+            "this run tests the endpoint as a whole: it has no point to write at",
+        ));
+    };
+    let ceiling = run.check.payloads.of(run.profile);
+    let spent = state(call).attempts >= ceiling;
+    if spent {
+        state(call).refused += 1;
+        return response(CheckResponse::refused(
+            PAYLOAD_CEILING,
+            format!(
+                "check {} declares {ceiling} payload sends a run in the {} profile; it sent them all (raise `payloads` in t.check.active)",
+                run.check.id,
+                profile_word(run.profile)
+            ),
+        ));
+    }
+    let target = &run.target;
+    let outcome = write::write(
+        &target.source(),
+        point,
+        &edit.payload,
+        &write::Options { jwt: edit.jwt },
+        None,
+    );
+    let Some(edited) = outcome.edited else {
+        state(call).refused += 1;
+        let skip = outcome
+            .report
+            .skip
+            .map_or("not-written", write::SkipReason::as_str);
+        return response(CheckResponse::refused(
+            skip,
+            format!(
+                "the payload cannot be written at point {}: {skip}",
+                point.id.as_str()
+            ),
+        ));
+    };
+    let body = edited.body().map(<[u8]>::to_vec);
+    let message = Message::Request {
+        request: Box::new(edited.request),
+        body,
+    };
+    let label = format!("scan {} at {}", run.check.id, point.id.as_str());
+    state(call).attempts += 1;
+    let answer = Box::pin(send_message(
+        cx,
+        engine,
+        call,
+        message,
+        label,
+        Kind::Payload,
+    ))
+    .await;
+    answer.map(|r| OpValue::Check(CheckValue::Response(Box::new(r))))
+}
+
+const fn profile_word(profile: Profile) -> &'static str {
+    match profile {
+        Profile::Quick => "quick",
+        Profile::Standard => "standard",
+        Profile::Thorough => "thorough",
+    }
+}
+
+/// One admission and one send of `message` in the scan job: the response
+/// object, or the job's end as an error.
+/// What a send is, for the counts.
+#[derive(Clone, Copy)]
+enum Kind {
+    Payload,
+    Baseline,
+}
+
+async fn send_message(
+    cx: &Cx,
+    engine: &EngineCtx,
+    call: &Active,
+    message: Message,
+    label: String,
+    kind: Kind,
+) -> Result<CheckResponse, OpError> {
+    let run = &call.run;
+    let job = &run.job;
+    let destination = &run.target.destination;
+    let request_target = RequestTarget::new(
+        destination.scheme.as_str(),
+        destination.host.clone(),
+        destination.port,
+    );
+    let admission = match job.admit(cx, label.clone(), &request_target).await {
+        Ok(a) => a,
+        Err(AdmitError::Ended(ended)) => {
+            let error = ended_error(&ended);
+            state(call).ended = Some(ended);
+            return Err(error);
+        }
+        Err(AdmitError::Skipped(skipped)) => {
+            state(call).refused += 1;
+            return Ok(CheckResponse::refused(skipped.reason, skipped.message));
+        }
+    };
+    {
+        let mut st = state(call);
+        match kind {
+            Kind::Payload => st.sent += 1,
+            Kind::Baseline => st.baselines += 1,
+        }
+    }
+    let mut send = Send::replay(message, destination.clone(), Some(run.target.flow.flow.id));
+    send.origin = Origin::Scan;
+    send.kind = WorkKind::Job;
+    send.label = label;
+    send.follow = 0;
+    send.keep_answer = true;
+    send.tags = vec![TAG.to_owned(), format!("check:{}", run.check.id)];
+    send.job = Some(job.id());
+    let options = SendOptions::default().in_job(job.clone());
+    let request = SessionRequest::new(send, run.session.clone()).with_options(options);
+    // Boxed: a send's future is large (clippy large_futures).
+    let answered = match Box::pin(engine.sessions.send(cx, request)).await {
+        Ok(answered) => answered,
+        Err(error) => {
+            let e = CommandError::from(&error);
+            let what = format!("check {}", run.check.id);
+            admission.refused(e.reason(), &what);
+            state(call).refused += 1;
+            if let Some(blocked) = error.blocked() {
+                job.record_block(&request_target.host, Some(&blocked));
+                let mut r = CheckResponse::refused(blocked.reason(), blocked.describe());
+                r.class = ResponseClass::Blocked;
+                r.blocked = Some(blocked.reason().to_owned());
+                return Ok(r);
+            }
+            let reason = match &error {
+                SessionSendError::Paused { .. } => "session-paused".to_owned(),
+                _ => e.reason().to_owned(),
+            };
+            return Ok(CheckResponse::refused(reason, e.message().to_owned()));
+        }
+    };
+    admission.sent();
+    let blocked = answered.blocked().cloned();
+    job.record_block(&request_target.host, blocked.as_ref());
+    // As `t.http.send`: the flow is readable (and evidence) once this
+    // returns.
+    engine.replay.committed().await;
+    let Some(hop) = answered.replayed.hops.into_iter().next() else {
+        job.error();
+        let mut r = CheckResponse::refused("outcome-unknown", "the send recorded no hop");
+        r.class = ResponseClass::Unknown;
+        r.refused = None;
+        return Ok(r);
+    };
+    state(call).own(hop.flow);
+    hop_response(call, job, hop, blocked.as_ref())
+}
+
+/// What the check sees of a sent hop; the job's end when a stop cut it.
+fn hop_response(
+    call: &Active,
+    job: &JobRef,
+    hop: crate::replay::Hop,
+    blocked: Option<&crate::challenge::Blocked>,
+) -> Result<CheckResponse, OpError> {
+    match &hop.outcome {
+        Outcome::Complete => {}
+        Outcome::Unknown { .. } => {
+            job.error();
+            let mut r = CheckResponse::refused(
+                "outcome-unknown",
+                "the request was written and no whole answer came; it is not sent again",
+            );
+            r.class = ResponseClass::Unknown;
+            r.refused = None;
+            r.flow = hop.flow;
+            r.status = hop.status;
+            return Ok(r);
+        }
+        Outcome::Stopped { .. } => {
+            if let Some(ended) = job.ending().map(|state| JobEnded {
+                id: job.id().0,
+                state,
+                reason: "stopped".to_owned(),
+                message: "a stop cut the send in flight".to_owned(),
+            }) {
+                let error = ended_error(&ended);
+                state(call).ended = Some(ended);
+                return Err(error);
+            }
+            let mut r = CheckResponse::refused("stopped", "a stop cut the send in flight");
+            r.class = ResponseClass::Unknown;
+            r.refused = None;
+            r.flow = hop.flow;
+            return Ok(r);
+        }
+    }
+    Ok(bounded_response(hop, blocked))
+}
+
+/// The response object of a whole hop, bounded (module doc).
+fn bounded_response(
+    hop: crate::replay::Hop,
+    blocked: Option<&crate::challenge::Blocked>,
+) -> CheckResponse {
+    let answer = hop.answer.map(|a| *a);
+    let headers = answer
+        .as_ref()
+        .and_then(|a| a.response.as_ref())
+        .map_or_else(Headers::default, |r| {
+            CheckResponse::bounded_headers(&r.headers)
+        });
+    let complete = answer
+        .as_ref()
+        .is_none_or(|a| a.response_complete == Completeness::Complete);
+    let full_headers = answer
+        .as_ref()
+        .and_then(|a| a.response.as_ref())
+        .map_or_else(Headers::default, |r| r.headers.clone());
+    let wire = answer.and_then(|a| a.response_body).unwrap_or_default();
+    let (body, cut) = decoded(&full_headers, &wire);
+    CheckResponse {
+        class: if blocked.is_some() {
+            ResponseClass::Blocked
+        } else {
+            ResponseClass::Answered
+        },
+        status: hop.status,
+        headers,
+        body,
+        length: hop.length.unwrap_or(wire.len() as u64),
+        truncated: cut || !complete,
+        elapsed: hop.elapsed,
+        blocked: blocked.map(|b| match b {
+            crate::challenge::Blocked::Challenge { vendor, signature } => {
+                format!("{vendor}/{signature}")
+            }
+            crate::challenge::Blocked::EgressBlocked => b.reason().to_owned(),
+        }),
+        flow: hop.flow,
+        refused: None,
+        message: None,
+    }
+}
+
+/// The body content-decoded and cut at [`MAX_BODY`]; true when cut.
+fn decoded(headers: &Headers, wire: &[u8]) -> (Vec<u8>, bool) {
+    let limits = DecodeLimits {
+        max_output: MAX_BODY,
+        ..DecodeLimits::default()
+    };
+    match decode_body(headers, wire, &limits) {
+        Ok(d) if !d.codings.is_empty() => {
+            let cut = !d.is_complete();
+            (d.data, cut)
+        }
+        _ => {
+            let kept = wire.get(..MAX_BODY).unwrap_or(wire);
+            (kept.to_vec(), kept.len() < wire.len())
+        }
+    }
+}
+
+async fn baseline(cx: &Cx, engine: &EngineCtx, call: &Active) -> OpResult {
+    let run = &call.run;
+    if let Some(given) = &run.baseline {
+        let mut st = state(call);
+        for flow in &given.flows {
+            st.own(Some(*flow));
+        }
+        drop(st);
+        return Ok(OpValue::Check(CheckValue::Given(given.clone())));
+    }
+    let cached = state(call).baseline.clone();
+    if let Some(samples) = cached {
+        return Ok(OpValue::Check(CheckValue::Baseline(samples.to_vec())));
+    }
+    let wanted = run.check.baselines;
+    if wanted == 0 {
+        return Err(OpError {
+            code: 1,
+            reason: NO_BASELINE.to_owned(),
+            message: format!(
+                "the scan gave check {} no baseline here, and it declares no baseline requests (set `baselines` in t.check.active)",
+                run.check.id
+            ),
+            fix: None,
+        });
+    }
+    let Some(message) = run.target.original() else {
+        return Err(OpError {
+            code: 1,
+            reason: NO_BASELINE.to_owned(),
+            message: "the endpoint's request cannot be rebuilt for a baseline".to_owned(),
+            fix: None,
+        });
+    };
+    let mut samples = Vec::new();
+    for _ in 0..wanted {
+        let label = format!("scan {} baseline", run.check.id);
+        let r = Box::pin(send_message(
+            cx,
+            engine,
+            call,
+            message.clone(),
+            label,
+            Kind::Baseline,
+        ))
+        .await?;
+        if matches!(r.class, ResponseClass::Answered | ResponseClass::Blocked) {
+            samples.push(r);
+        }
+    }
+    if samples.is_empty() {
+        return Err(OpError {
+            code: 1,
+            reason: NO_BASELINE.to_owned(),
+            message: "no baseline request got an answer".to_owned(),
+            fix: None,
+        });
+    }
+    let samples: Arc<[CheckResponse]> = samples.into();
+    state(call).baseline = Some(Arc::clone(&samples));
+    Ok(OpValue::Check(CheckValue::Baseline(samples.to_vec())))
+}
+
+/// What `ctx:report` records under (bn-89xq).
+fn info_of(check: &CheckReg) -> CheckInfo {
+    CheckInfo {
+        id: check.id.clone(),
+        title: check.title.clone(),
+        description: check.description.clone().unwrap_or_default(),
+        remediation: check.remediation.clone().unwrap_or_default(),
+        severity: check.severity,
+        confidence: check.confidence,
+        source: FindingSource::Active,
+    }
+}
+
+async fn report_one(
+    cx: &Cx,
+    engine: &EngineCtx,
+    call: &Active,
+    report: &ReportRequest,
+) -> OpResult {
+    let run = &call.run;
+    let evidence = take_report(call, report)?;
+    let mut out = CheckReport::new(run.target.endpoint.clone());
+    out.point = run.point.as_ref().map(point_ref);
+    out.severity = report.severity;
+    out.confidence = Some(report.confidence);
+    out.title.clone_from(&report.title);
+    out.detail = report.detail.clone();
+    out.evidence = evidence;
+    out.session = run.job.session().map(str::to_owned);
+    out.job = Some(run.job.id().0);
+    out.tested = Some(TestKind::Scanned);
+    match engine.findings.record(cx, &info_of(&run.check), out).await {
+        Ok(outcome) => {
+            state(call).findings.push(outcome.recorded.id);
+            Ok(OpValue::Check(CheckValue::Reported {
+                finding: outcome.recorded.id,
+                new: outcome.recorded.new,
+            }))
+        }
+        Err(error) => Err(OpError {
+            code: if error.reason() == "invalid" { 1 } else { 4 },
+            reason: error.reason().to_owned(),
+            message: format!("ctx:report: {error}"),
+            fix: None,
+        }),
+    }
+}
+
+/// Counts one report against [`MAX_REPORTS`]; its evidence, only the
+/// flows this run sent or was given.
+fn take_report(call: &Active, report: &ReportRequest) -> Result<Vec<Evidence>, OpError> {
+    let run = &call.run;
+    let mut st = state(call);
+    if st.reports >= MAX_REPORTS {
+        drop(st);
+        return Err(OpError {
+            code: 1,
+            reason: REPORT_LIMIT.to_owned(),
+            message: format!(
+                "check {} reported {MAX_REPORTS} times in one run; a run reports at most that many",
+                run.check.id
+            ),
+            fix: None,
+        });
+    }
+    st.reports += 1;
+    let evidence: Vec<Evidence> = report
+        .evidence
+        .iter()
+        .filter(|e| st.own.contains(&e.flow))
+        .map(|e| Evidence {
+            flow: Some(e.flow),
+            role: e.role,
+            note: serde_json::json!({}),
+        })
+        .collect();
+    drop(st);
+    Ok(evidence)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_body_is_cut_at_the_bound() {
+        let wire = vec![b'a'; MAX_BODY + 10];
+        let (body, cut) = decoded(&Headers::default(), &wire);
+        assert_eq!(body.len(), MAX_BODY);
+        assert!(cut);
+        let (body, cut) = decoded(&Headers::default(), b"short");
+        assert_eq!(body, b"short");
+        assert!(!cut);
+    }
+}

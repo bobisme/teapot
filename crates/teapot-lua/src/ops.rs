@@ -100,6 +100,10 @@ pub enum JobKind {
     },
     /// bn-hga0: one passive check on one flow (`teapot_engine::checks::passive`).
     Passive(Box<PassiveCall>),
+    /// bn-2hj1: one active check on one endpoint and point
+    /// (`teapot_engine::lua::ops::check::run_active`): `run(ctx)` with the
+    /// active ctx (`crate::api::check_ctx`).
+    Active(Box<crate::api::check_ctx::ActiveCall>),
 }
 
 /// One passive call (bn-hga0): check `check` of script `script` runs as
@@ -237,6 +241,10 @@ pub enum OpRequest {
     // `not-available` until a bone's arm lands.
     // bn-2hj1: `Check(CheckOp)`: ctx:send, ctx:baseline, ctx:report (bn-bgg0
     // adds ctx:timing as a `CheckOp` variant, not a new one here).
+    /// An active check's `ctx:send`, `ctx:baseline`, `ctx:report` (bn-2hj1;
+    /// `crate::api::check_ctx`): only in a [`JobKind::Active`] job;
+    /// answered with [`OpValue::Check`].
+    Check(crate::api::check_ctx::CheckOp),
 
     // bn-3jf5: `Findings(FindingsOp)`: t.findings.list, get.
     /// `t.findings.list` and `t.findings.get` in the check state (bn-3jf5):
@@ -376,6 +384,8 @@ pub enum OpValue {
     Session(Option<Box<SessionInfo>>),
     /// `t.sessions.check(name)` (bn-1vwh).
     SessionCheck(SessionCheck),
+    /// bn-2hj1: an active check's operation ([`OpRequest::Check`]).
+    Check(crate::api::check_ctx::CheckValue),
 }
 
 /// Why an operation failed. Raised in Lua as a table with these fields

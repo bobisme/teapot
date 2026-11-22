@@ -1225,6 +1225,10 @@ mod health_tests {
                 methods: Vec::new(),
                 points: Vec::new(),
                 timing: false,
+                payloads: teapot_core::scan::Payloads::flat(0),
+                baselines: 0,
+                needs_reaction: false,
+                foreign_host: false,
                 line: Some(12),
             }],
             ..Registrations::default()

@@ -1,13 +1,1150 @@
-//! The active check's `ctx` (plan 8.2, 9.2).
+//! The active check's `ctx` (plan 8.2, 9.2; m5-plan-fixes fix 14).
 //!
-//! `ctx.point` (location, name,
-//! class, original value, probe result), `ctx.flow` (read only),
-//! `ctx:send(edited)` (yields `OpRequest::Check`), `ctx:baseline()`,
-//! `ctx:differs(a, b)` (in the state, `teapot_core::baseline`),
-//! `ctx:report{ title?, severity?, confidence, evidence = {responses},
-//! detail }`. `ctx:timing{...}` is declared by bn-2hj1 (raises
-//! `not-available`) and filled by bn-bgg0. Errors use bn-kmq3's one shape
-//! `{code, reason, message, fix}`.
+//! A scan calls an active check's `run(ctx)` once per selected endpoint and
+//! insertion point, as a [`crate::ops::JobKind::Active`] job of the check
+//! state ([`ActiveCall`]). `ctx` is:
+//!
+//! | Member | What |
+//! |---|---|
+//! | `ctx.check` | the check's id |
+//! | `ctx.point` | the point under test: `id`, `location`, `name`, `class`, `value` (the original, decoded), `present`, `file`, `encoding` (a nested point's chain), `probe` (the probe stage's result, or nil); `nil` for a run with no point |
+//! | `ctx.point:with(payload, {jwt = false})` | the point with `payload` written in: an edit for `ctx:send` (nothing is sent yet) |
+//! | `ctx.flow` | the endpoint's base flow, read only (as `t.flows.get` gives it) |
+//! | `ctx:send(edit)` | sends the edit through the scan job: a response object (below) |
+//! | `ctx:baseline()` | the point's baseline: the scan's, or the unmodified request sent `baselines` times |
+//! | `ctx:differs(a, b)` | is response `b` different from `a` (a baseline or a response)? Baseline-aware ([`teapot_core::baseline`]), runs here, sends nothing |
+//! | `ctx:report{title?, severity?, confidence, evidence = {...}, detail}` | a finding, through the engine's findings recorder |
+//! | `ctx:timing{...}` | declared here; raises `not-available` until bn-bgg0 |
+//!
+//! # `ctx:send` (yields [`CheckOp::Send`])
+//!
+//! The engine (`teapot_engine::lua::ops::check`) writes the payload at the
+//! run's point with `teapot_core::points::write` (always from the original
+//! request, so no send moves another point), admits it in the scan job
+//! (`JobRef::admit`: budget, lane, stop, window), and sends it through the
+//! session sender (`ctx.sessions`) with origin `scan` and the job's id; no
+//! other sender, gate check or limiter. The answer is a **response
+//! object** ([`CheckResponse`]):
+//!
+//! | Field | What |
+//! |---|---|
+//! | `class` | `answered`, `blocked` (a challenge or `egress-blocked`: not an answer), `unknown` (written, no whole answer; never sent again) or `refused` (not sent) |
+//! | `status`, `headers` (lower-case name to value), `r:header(name)` | the response head (at most [`MAX_HEADERS`] fields, values cut at [`MAX_HEADER_VALUE`] bytes) |
+//! | `body`, `length`, `truncated` | the decoded body text, at most [`MAX_BODY`] bytes; the bytes the peer sent; true when cut |
+//! | `time_ms` | time to the answer, on the engine's clock |
+//! | `blocked`, `challenge` | true for `blocked`; the vendor and signature (`cloudflare/cloudflare-mitigated`) or `egress-blocked` |
+//! | `flow` | the stored flow's id (evidence for `ctx:report`) |
+//! | `refused`, `message` | for `refused`: the reason word and why (no value) |
+//!
+//! A refusal that ends nothing comes back as data and costs no unit:
+//! `out-of-scope` and the gate's other words, `host-blocked`, a write the
+//! point cannot take (`unwritable-bytes`, `read-only`, ... from
+//! `teapot_core::points::write::SkipReason`), and `payload-ceiling` (the
+//! run already sent the `payloads` its registration declares for this
+//! profile). A **job that ended** raises instead: `{reason = "budget"}`
+//! (its request or time budget), `"stopped"`, `"pass-stop"`,
+//! `"refused-limit"`: nothing more can be sent, so the check's run ends
+//! unless it catches it; a second send after that ends the run at once.
+//!
+//! A `blocked` response never reaches `ctx:differs` as content: comparing
+//! it gives `false` and class `blocked`, so a challenge is never a finding.
+//!
+//! # `ctx:baseline()` (yields [`CheckOp::Baseline`])
+//!
+//! A baseline object: `samples`, `statuses`, `blocked`, `notes`,
+//! `median_ms`, `flows`. The scan's baseline for the endpoint when it gave
+//! one; else the unmodified request sent the registration's `baselines`
+//! times (each admitted and counted like a send); with neither it raises
+//! `no-baseline`.
+//!
+//! # `ctx:differs(a, b)`
+//!
+//! `different, verdict`: `different` is true only when `b` is Different
+//! from `a` outside what varies on its own; `verdict` is `{class =
+//! "same"|"different"|"blocked"|"not-sent", similarity, changes = {region,
+//! ...}, more, notes}` (region names, never values). Bounded by the
+//! baseline module's linear work on at most [`MAX_BODY`] bytes a side.
+//!
+//! # `ctx:report{...}` (yields [`CheckOp::Report`])
+//!
+//! `confidence` (`tentative`, `firm`, `certain`) is required; `title` and
+//! `severity` replace the registration's for this finding; `detail` is a
+//! string or a table (at most [`MAX_DETAIL`] bytes of JSON); `evidence` is a
+//! list of response objects (role `evidence`), baseline objects (their
+//! samples, role `baseline`) or `{response, role = "control"}` tables, at
+//! most [`MAX_EVIDENCE`]: only flows this run sent are kept. The engine's
+//! recorder fingerprints (check id, endpoint shape, point id), redacts and
+//! stores it; the result is `{finding = id, new = bool}`. A recorder
+//! refusal raises with its word (`invalid`, `job-not-recorded`,
+//! `writer-gone`, `writer-busy`, `store`); more than
+//! [`MAX_REPORTS`] in one run raises `report-limit`.
+//!
+//! # Credentials
+//!
+//! Nothing here logs or formats a value: `Debug` of [`PointEdit`],
+//! [`CheckResponse`] and [`ActiveCall`] shows sizes and ids only. A check
+//! passes names, not values, in a report's detail (the recorder redacts by
+//! format only).
 //!
 //! Owner: bn-2hj1, then bn-bgg0 (`ctx:timing`, sequential edit). M5,
 //! notes/m5-layout.md.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use mlua::serde::SerializeOptions;
+use mlua::{
+    AnyUserData, Function, Lua, LuaSerdeExt, MetaMethod, MultiValue, Table, UserData,
+    UserDataFields, UserDataMethods, Value,
+};
+use teapot_core::baseline::{Baseline, Class, Sample};
+use teapot_core::findings::{Confidence, EvidenceRole, Severity};
+use teapot_core::flow::{FlowId, Headers};
+use teapot_core::points::Point;
+
+use crate::api::reference::{ApiEntry, Availability};
+use crate::check::yielding;
+use crate::error::{Reason, api_error, raised, thrower};
+use crate::handoff::FlowSnapshot;
+use crate::ops::{OpError, OpRequest, OpValue};
+
+/// Most decoded body bytes a response object holds (and `ctx:differs`
+/// compares); the rest is cut and `truncated` is true.
+pub const MAX_BODY: usize = 1024 * 1024;
+
+/// Most header fields a response object holds.
+pub const MAX_HEADERS: usize = 100;
+
+/// Most bytes of one header value a response object holds.
+pub const MAX_HEADER_VALUE: usize = 8 * 1024;
+
+/// Most evidence entries one `ctx:report` takes.
+pub const MAX_EVIDENCE: usize = 64;
+
+/// Most bytes of a report's `detail`, as JSON.
+pub const MAX_DETAIL: usize = 64 * 1024;
+
+/// Most `ctx:report` calls one run makes.
+pub const MAX_REPORTS: u32 = 16;
+
+/// Most changed regions `ctx:differs` lists.
+const MAX_CHANGES_LISTED: usize = 64;
+
+/// The keys of `ctx:report{...}`.
+pub const REPORT_KEYS: &[&str] = &["title", "severity", "confidence", "detail", "evidence"];
+
+/// The named registry slot of the shared methods table.
+const METHODS: &str = "teapot.check_ctx.methods";
+
+/// The reference rows of the active ctx (`api/reference.rs`, slot bn-2hj1).
+pub const REFERENCE: [ApiEntry; 9] = [
+    ApiEntry {
+        name: "ctx.point",
+        availability: Availability::CheckOnly,
+        signature: "ctx.point.id, .location, .name, .class, .value, .present, .file, .encoding, .probe",
+        summary: "The insertion point an active check's run(ctx) tests (a scan calls run once per endpoint and point): its stable id (p1:query:id), location, name, class (query, body, path, cookie, header, ambient), the original value (decoded), present (false for a configured header the request lacks), file (a multipart file name), encoding (a nested point's chain, outermost first) and probe (what the scan's probe stage saw, or nil). nil for a run with no point.",
+    },
+    ApiEntry {
+        name: "ctx.point:with",
+        availability: Availability::CheckOnly,
+        signature: "local edit = ctx.point:with(payload, {jwt = false})",
+        summary: "The point with payload (a string of bytes, at most 4 MiB) written in, for ctx:send: nothing is sent yet. The bytes go in as given with only the escaping the location needs; jwt = true writes inside a JWT payload (read-only otherwise).",
+    },
+    ApiEntry {
+        name: "ctx.flow",
+        availability: Availability::CheckOnly,
+        signature: "ctx.flow",
+        summary: "The endpoint's base flow, read only (the object t.flows.get gives).",
+    },
+    ApiEntry {
+        name: "ctx.check",
+        availability: Availability::CheckOnly,
+        signature: "ctx.check",
+        summary: "The id of the check being run.",
+    },
+    ApiEntry {
+        name: "ctx:send",
+        availability: Availability::CheckOnly,
+        signature: "local r = ctx:send(ctx.point:with(payload))",
+        summary: "Send the edit through the scan job (its request budget, the per-host lane, the stop and the window, then the session sender, the gate and the allocator; origin scan, the job's id on the flow). Returns a response object: r.class (answered, blocked, unknown, refused), r.status, r.headers (lower-case name to value), r:header(name), r.body (decoded text, at most 1 MiB), r.length, r.truncated, r.time_ms, r.blocked and r.challenge (a challenge or egress-blocked: never an answer to compare), r.flow, r.refused and r.message. A refusal that ends nothing is data and costs no unit: out-of-scope and the gate's words, host-blocked, a write the point cannot take (unwritable-bytes, read-only, ...), payload-ceiling (past the registration's payloads). A job that ended raises {reason = budget, stopped, pass-stop or refused-limit}.",
+    },
+    ApiEntry {
+        name: "ctx:baseline",
+        availability: Availability::CheckOnly,
+        signature: "local base = ctx:baseline()",
+        summary: "The point's baseline: the scan's, or the unmodified request sent the registration's baselines times (each admitted and counted like a send); raises no-baseline with neither. Fields: samples, statuses, blocked, notes, median_ms, flows. Use it as the first argument of ctx:differs and as evidence (role baseline).",
+    },
+    ApiEntry {
+        name: "ctx:differs",
+        availability: Availability::CheckOnly,
+        signature: "local different, verdict = ctx:differs(base_or_response, response)",
+        summary: "Baseline-aware comparison in the check state (sends nothing): different is true only when the response changed outside what varies on its own; verdict = {class = same, different, blocked or not-sent, similarity, changes = {region names}, more, notes}. A blocked response or baseline (a challenge) is never different.",
+    },
+    ApiEntry {
+        name: "ctx:report",
+        availability: Availability::CheckOnly,
+        signature: "ctx:report{ confidence = \"firm\", title = \"...\", severity = \"high\", evidence = {base, r}, detail = {payload = \"...\"} }",
+        summary: "Record a finding for this check, endpoint and point (one finding per check, endpoint shape and point id; a later report merges). confidence (tentative, firm, certain) is required; title and severity replace the registration's; detail is a string or table (at most 64 KiB as JSON; pass names, not credential values); evidence lists response objects (role evidence), baseline objects (role baseline) or {response, role = \"control\"} tables, at most 64, flows of this run only. Returns {finding = id, new = bool}; a recorder refusal raises its word; more than 16 reports in one run raises report-limit.",
+    },
+    ApiEntry {
+        name: "ctx:timing",
+        availability: Availability::Later("M5 (bn-bgg0, the timing lane)"),
+        signature: "ctx:timing{...}",
+        summary: "Timing confirmation on the exclusive timing lane; raises not-available until the timing lane lands.",
+    },
+];
+
+// ---- The call ---------------------------------------------------------------------
+
+/// One active call (bn-2hj1): check `check` of script `script` runs as
+/// `run(ctx)` for one endpoint (its base flow) and one point.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ActiveCall {
+    /// The script that registered the check.
+    pub script: String,
+    /// The check's id.
+    pub check: String,
+    /// The endpoint's base flow, with its bodies.
+    pub flow: Arc<FlowSnapshot>,
+    /// The point under test; `None` for a run with no point.
+    pub point: Option<Point>,
+    /// What the probe stage saw at the point (bn-2x8g), as JSON.
+    pub probe: Option<serde_json::Value>,
+}
+
+impl fmt::Debug for ActiveCall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActiveCall")
+            .field("script", &self.script)
+            .field("check", &self.check)
+            .field("flow", &self.flow.flow.id)
+            .field("point", &self.point.as_ref().map(|p| p.id.as_str()))
+            .field("probe", &self.probe.is_some())
+            .finish()
+    }
+}
+
+/// An active check's waiting operation (`OpRequest::Check`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CheckOp {
+    /// `ctx:send(edit)`.
+    Send(PointEdit),
+    /// `ctx:baseline()`.
+    Baseline,
+    /// `ctx:report{...}`.
+    Report(Box<ReportRequest>),
+    // bn-bgg0: `Timing(...)`: ctx:timing on the exclusive timing lane.
+}
+
+/// `ctx.point:with(payload, opts)`: what to write at the run's point.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PointEdit {
+    /// The payload bytes, at most `teapot_core::points::write::MAX_PAYLOAD`.
+    pub payload: Vec<u8>,
+    /// Write inside a JWT payload (`Options::jwt`).
+    pub jwt: bool,
+}
+
+impl fmt::Debug for PointEdit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PointEdit")
+            .field("payload", &format_args!("<{} bytes>", self.payload.len()))
+            .field("jwt", &self.jwt)
+            .finish()
+    }
+}
+
+/// One flow behind a report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvidenceRef {
+    /// The flow (one this run sent; the engine drops any other).
+    pub flow: FlowId,
+    /// What it shows.
+    pub role: EvidenceRole,
+}
+
+/// `ctx:report{...}` as read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportRequest {
+    /// Instead of the check's title.
+    pub title: Option<String>,
+    /// Instead of the check's severity.
+    pub severity: Option<Severity>,
+    /// How sure the check is.
+    pub confidence: Confidence,
+    /// What it found (JSON, at most [`MAX_DETAIL`] bytes).
+    pub detail: serde_json::Value,
+    /// The flows behind it, at most [`MAX_EVIDENCE`].
+    pub evidence: Vec<EvidenceRef>,
+}
+
+/// What an active check's operation gave back (`OpValue::Check`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CheckValue {
+    /// `ctx:send`.
+    Response(Box<CheckResponse>),
+    /// `ctx:baseline`: the samples (each answered or blocked) the run sent.
+    Baseline(Vec<CheckResponse>),
+    /// `ctx:baseline`: the scan's baseline of the endpoint, as built.
+    Given(GivenBaseline),
+    /// `ctx:report`.
+    Reported {
+        /// The finding's number.
+        finding: i64,
+        /// A new finding (not a merge).
+        new: bool,
+    },
+}
+
+/// The scan's baseline of an endpoint (the probe stage's
+/// `EndpointBaseline`, bn-2x8g): `ctx:baseline()` gives it as is.
+#[derive(Clone)]
+pub struct GivenBaseline {
+    /// The baseline (`EndpointBaseline::baseline()`).
+    pub baseline: Arc<Baseline>,
+    /// Its sample flows (evidence of role `baseline`).
+    pub flows: Vec<FlowId>,
+    /// A sample was challenged: nothing is judged against it.
+    pub blocked: bool,
+}
+
+impl PartialEq for GivenBaseline {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.baseline, &other.baseline)
+            && self.flows == other.flows
+            && self.blocked == other.blocked
+    }
+}
+
+impl Eq for GivenBaseline {}
+
+impl fmt::Debug for GivenBaseline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GivenBaseline")
+            .field("samples", &self.baseline.samples())
+            .field("flows", &self.flows)
+            .field("blocked", &self.blocked)
+            .finish()
+    }
+}
+
+/// What became of one send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResponseClass {
+    /// A whole answer.
+    Answered,
+    /// A challenge or `egress-blocked`: not an answer to compare.
+    Blocked,
+    /// Written, and no whole answer came (never sent again).
+    Unknown,
+    /// Not sent (the reason is in [`CheckResponse::refused`]).
+    Refused,
+}
+
+impl ResponseClass {
+    /// The stable word.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Answered => "answered",
+            Self::Blocked => "blocked",
+            Self::Unknown => "unknown",
+            Self::Refused => "refused",
+        }
+    }
+}
+
+/// One response as a check sees it (module doc). Bounded: the engine cuts
+/// the body to [`MAX_BODY`] and the headers to [`MAX_HEADERS`] fields of
+/// [`MAX_HEADER_VALUE`] bytes before it crosses to the check thread.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CheckResponse {
+    /// What became of the send.
+    pub class: ResponseClass,
+    /// The status, when a head arrived.
+    pub status: Option<u16>,
+    /// The response headers (bounded).
+    pub headers: Headers,
+    /// The decoded body, at most [`MAX_BODY`] bytes.
+    pub body: Vec<u8>,
+    /// Body bytes the peer sent (before decoding and cutting).
+    pub length: u64,
+    /// The body was cut (by [`MAX_BODY`], the capture cap or decoding).
+    pub truncated: bool,
+    /// Time to the answer, on the engine's clock.
+    pub elapsed: Duration,
+    /// For [`ResponseClass::Blocked`]: `vendor/signature` or
+    /// `egress-blocked`.
+    pub blocked: Option<String>,
+    /// The flow stored for it.
+    pub flow: Option<FlowId>,
+    /// For [`ResponseClass::Refused`]: the reason word.
+    pub refused: Option<String>,
+    /// Why, for a refusal or an unknown outcome (no value).
+    pub message: Option<String>,
+}
+
+impl fmt::Debug for CheckResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CheckResponse")
+            .field("class", &self.class)
+            .field("status", &self.status)
+            .field("headers", &self.headers.len())
+            .field("body", &format_args!("<{} bytes>", self.body.len()))
+            .field("length", &self.length)
+            .field("truncated", &self.truncated)
+            .field("elapsed", &self.elapsed)
+            .field("blocked", &self.blocked)
+            .field("flow", &self.flow)
+            .field("refused", &self.refused)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CheckResponse {
+    /// A send that was not made: `reason` is the word, `message` why.
+    #[must_use]
+    pub fn refused(reason: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            class: ResponseClass::Refused,
+            status: None,
+            headers: Headers::new(),
+            body: Vec::new(),
+            length: 0,
+            truncated: false,
+            elapsed: Duration::ZERO,
+            blocked: None,
+            flow: None,
+            refused: Some(reason.into()),
+            message: Some(message.into()),
+        }
+    }
+
+    /// The response as a baseline sample.
+    #[must_use]
+    pub fn sample(&self) -> Sample<'_> {
+        Sample::new(self.status, &self.headers, &self.body).with_elapsed(self.elapsed)
+    }
+
+    /// The headers of `from`, bounded ([`MAX_HEADERS`] fields, values cut at
+    /// [`MAX_HEADER_VALUE`] bytes).
+    #[must_use]
+    pub fn bounded_headers(from: &Headers) -> Headers {
+        let mut out = Headers::with_capacity(from.len().min(MAX_HEADERS));
+        for h in from.iter().take(MAX_HEADERS) {
+            let value = h.value();
+            out.push(
+                h.name().to_vec(),
+                value.get(..MAX_HEADER_VALUE).unwrap_or(value).to_vec(),
+            );
+        }
+        out
+    }
+}
+
+// ---- The job ----------------------------------------------------------------------
+
+/// The function an active call's coroutine runs: `run(ctx)`.
+///
+/// Findings go through `ctx:report`; a plain return value (a
+/// table, string, number or boolean) is the job's result, which the scan
+/// ignores, and anything else is dropped.
+///
+/// # Errors
+///
+/// The check is not in the running set, or Lua could not allocate.
+pub fn job(lua: &Lua, call: &ActiveCall) -> mlua::Result<Function> {
+    const CALL: &str = "local run, ctx = ... return function() \
+        local r = run(ctx) local k = type(r) \
+        if k == 'table' or k == 'string' or k == 'number' or k == 'boolean' then return r end \
+        return nil end";
+    let run = crate::loader::check_handler(lua, &call.script, &call.check).ok_or_else(|| {
+        mlua::Error::runtime(format!(
+            "check {} is not registered by script {} in the running set",
+            call.check,
+            call.script.escape_debug()
+        ))
+    })?;
+    let ctx = ctx_object(lua, call)?;
+    lua.load(CALL)
+        .set_name("=active")
+        .call::<Function>((run, ctx))
+}
+
+/// The `ctx` table of `call` (module doc).
+///
+/// # Errors
+///
+/// Lua could not allocate.
+pub fn ctx_object(lua: &Lua, call: &ActiveCall) -> mlua::Result<Table> {
+    let ctx = lua.create_table()?;
+    ctx.set("check", call.check.as_str())?;
+    ctx.set("flow", crate::flow::flow_object(lua, (*call.flow).clone())?)?;
+    if let Some(point) = &call.point {
+        ctx.set("point", point_table(lua, point, call.probe.as_ref())?)?;
+    }
+    let meta = lua.create_table()?;
+    meta.set("__index", methods(lua)?)?;
+    ctx.set_metatable(Some(meta))?;
+    Ok(ctx)
+}
+
+fn point_table(lua: &Lua, point: &Point, probe: Option<&serde_json::Value>) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    t.set("id", point.id.as_str())?;
+    t.set("location", point.location.as_str())?;
+    t.set("name", point.name.as_str())?;
+    t.set("class", point.class.as_str())?;
+    t.set("value", point.value.as_str())?;
+    t.set("present", point.present)?;
+    t.set("file", point.file)?;
+    let encoding = lua.create_sequence_from(encoding_chain(point))?;
+    t.set("encoding", encoding)?;
+    if let Some(probe) = probe {
+        t.set("probe", to_lua(lua, probe)?)?;
+    }
+    t.set("with", lua.create_function(with)?)?;
+    Ok(t)
+}
+
+/// A nested point's encodings, outermost first.
+fn encoding_chain(point: &Point) -> Vec<String> {
+    use teapot_core::points::Address;
+    let mut chain = Vec::new();
+    let mut at = &point.address;
+    while let Address::Nested {
+        outer, encoding, ..
+    } = at
+    {
+        chain.push(encoding.clone());
+        at = &outer.address;
+    }
+    chain.reverse();
+    chain
+}
+
+/// `ctx.point:with(payload, opts)` (also `ctx.point.with(payload, opts)`).
+fn with(_: &Lua, args: MultiValue) -> mlua::Result<EditUd> {
+    let mut args: Vec<Value> = args.into_iter().collect();
+    if matches!(args.first(), Some(Value::Table(_))) {
+        args.remove(0);
+    }
+    let mut args = args.into_iter();
+    let payload = match args.next() {
+        Some(Value::String(s)) => s.as_bytes().to_vec(),
+        Some(Value::Integer(n)) => n.to_string().into_bytes(),
+        other => {
+            return Err(bad(
+                "ctx.point:with",
+                format!(
+                    "the payload is a string, not {}",
+                    other.as_ref().map_or("nothing", Value::type_name)
+                ),
+            ));
+        }
+    };
+    if payload.len() > teapot_core::points::write::MAX_PAYLOAD {
+        return Err(bad(
+            "ctx.point:with",
+            format!(
+                "the payload is {} bytes; at most {}",
+                payload.len(),
+                teapot_core::points::write::MAX_PAYLOAD
+            ),
+        ));
+    }
+    let jwt = match args.next() {
+        None | Some(Value::Nil) => false,
+        Some(Value::Table(opts)) => {
+            for pair in opts.pairs::<Value, Value>().take(8) {
+                let (key, _) = pair?;
+                let ok = matches!(&key, Value::String(s) if s.as_bytes().as_ref() == b"jwt");
+                if !ok {
+                    return Err(bad(
+                        "ctx.point:with",
+                        "the options table takes `jwt` only".to_owned(),
+                    ));
+                }
+            }
+            match opts.get::<Value>("jwt")? {
+                Value::Nil => false,
+                Value::Boolean(b) => b,
+                other => {
+                    return Err(bad(
+                        "ctx.point:with",
+                        format!("`jwt` is true or false, not {}", other.type_name()),
+                    ));
+                }
+            }
+        }
+        Some(other) => {
+            return Err(bad(
+                "ctx.point:with",
+                format!("the options are a table, not {}", other.type_name()),
+            ));
+        }
+    };
+    Ok(EditUd(PointEdit { payload, jwt }))
+}
+
+/// A wrong call: raised as the one error shape, reason `bad-argument`.
+fn bad(api: &str, mut message: String) -> mlua::Error {
+    message.insert_str(0, ": ");
+    message.insert_str(0, api);
+    raised(OpError {
+        code: 1,
+        reason: "bad-argument".to_owned(),
+        message,
+        fix: None,
+    })
+}
+
+/// The methods every ctx shares, made once per state.
+fn methods(lua: &Lua) -> mlua::Result<Table> {
+    if let Ok(Some(t)) = lua.named_registry_value::<Option<Table>>(METHODS) {
+        return Ok(t);
+    }
+    let m = lua.create_table()?;
+    m.set("send", yielding(lua, "ctx:send", send_request, send_value)?)?;
+    m.set(
+        "baseline",
+        yielding(lua, "ctx:baseline", baseline_request, baseline_value)?,
+    )?;
+    m.set(
+        "report",
+        yielding(lua, "ctx:report", report_request, report_value)?,
+    )?;
+    m.set("differs", lua.create_function(differs)?)?;
+    // bn-bgg0: ctx:timing (a `CheckOp` variant, yielded like ctx:send).
+    m.set(
+        "timing",
+        thrower(lua, api_error(Reason::NotAvailable, "ctx:timing"))?,
+    )?;
+    lua.set_named_registry_value(METHODS, &m)?;
+    Ok(m)
+}
+
+fn unexpected(api: &str) -> mlua::Error {
+    mlua::Error::runtime(format!("{api}: the engine answered with something else"))
+}
+
+fn send_request(_: &Lua, args: MultiValue) -> mlua::Result<OpRequest> {
+    let edit = args.into_iter().nth(1);
+    let Some(Value::UserData(ud)) = edit else {
+        return Err(bad(
+            "ctx:send",
+            "send an edit: ctx:send(ctx.point:with(payload))".to_owned(),
+        ));
+    };
+    let edit = ud
+        .borrow::<EditUd>()
+        .map_err(|_| {
+            bad(
+                "ctx:send",
+                "send an edit: ctx:send(ctx.point:with(payload))".to_owned(),
+            )
+        })?
+        .0
+        .clone();
+    Ok(OpRequest::Check(CheckOp::Send(edit)))
+}
+
+fn send_value(lua: &Lua, value: OpValue) -> mlua::Result<Value> {
+    match value {
+        OpValue::Check(CheckValue::Response(r)) => lua
+            .create_userdata(ResponseUd(Arc::new(*r)))
+            .map(Value::UserData),
+        _ => Err(unexpected("ctx:send")),
+    }
+}
+
+fn baseline_request(_: &Lua, _: MultiValue) -> mlua::Result<OpRequest> {
+    Ok(OpRequest::Check(CheckOp::Baseline))
+}
+
+fn baseline_value(lua: &Lua, value: OpValue) -> mlua::Result<Value> {
+    let ud = match value {
+        OpValue::Check(CheckValue::Baseline(samples)) => BaselineUd::of(&samples)?,
+        OpValue::Check(CheckValue::Given(given)) => BaselineUd {
+            statuses: given.baseline.statuses().to_vec(),
+            blocked: given.blocked || given.baseline.blocked().is_some(),
+            flows: given.flows,
+            baseline: given.baseline,
+        },
+        _ => return Err(unexpected("ctx:baseline")),
+    };
+    lua.create_userdata(ud).map(Value::UserData)
+}
+
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "the signature `yielding` takes for every finish"
+)]
+fn report_value(lua: &Lua, value: OpValue) -> mlua::Result<Value> {
+    let OpValue::Check(CheckValue::Reported { finding, new }) = value else {
+        return Err(unexpected("ctx:report"));
+    };
+    let t = lua.create_table()?;
+    t.set("finding", finding)?;
+    t.set("new", new)?;
+    Ok(Value::Table(t))
+}
+
+fn to_lua(lua: &Lua, json: &serde_json::Value) -> mlua::Result<Value> {
+    lua.to_value_with(
+        json,
+        SerializeOptions::new()
+            .serialize_none_to_null(false)
+            .serialize_unit_to_null(false),
+    )
+}
+
+// ---- ctx:report -------------------------------------------------------------------
+
+fn report_request(lua: &Lua, args: MultiValue) -> mlua::Result<OpRequest> {
+    const API: &str = "ctx:report";
+    let Some(Value::Table(opts)) = args.into_iter().nth(1) else {
+        return Err(bad(
+            API,
+            "takes one table: ctx:report{ confidence = \"firm\", evidence = {r}, detail = {...} }"
+                .to_owned(),
+        ));
+    };
+    let mut req = ReportRequest {
+        title: None,
+        severity: None,
+        confidence: Confidence::Firm,
+        detail: serde_json::Value::Null,
+        evidence: Vec::new(),
+    };
+    let mut confidence = None;
+    for (n, pair) in opts.pairs::<Value, Value>().enumerate() {
+        if n >= REPORT_KEYS.len() {
+            return Err(bad(
+                API,
+                format!("the table has more than {} keys", REPORT_KEYS.len()),
+            ));
+        }
+        let (key, value) = pair?;
+        let key = match key {
+            Value::String(s) => s.to_string_lossy(),
+            other => {
+                return Err(bad(
+                    API,
+                    format!("keys are names, not {}", other.type_name()),
+                ));
+            }
+        };
+        match key.as_str() {
+            "title" => req.title = Some(title(&value)?),
+            "severity" => {
+                req.severity = Some(word(&value, "severity", Severity::ALL, Severity::as_str)?);
+            }
+            "confidence" => {
+                confidence = Some(word(
+                    &value,
+                    "confidence",
+                    Confidence::ALL,
+                    Confidence::as_str,
+                )?);
+            }
+            "detail" => req.detail = detail(lua, value)?,
+            "evidence" => req.evidence = evidence(&value)?,
+            other => {
+                let hint = teapot_core::filter::error::nearest(other, REPORT_KEYS.iter().copied())
+                    .map_or_else(String::new, |k| format!(" Did you mean `{k}`?"));
+                return Err(bad(
+                    API,
+                    format!(
+                        "unknown key `{}`.{hint} Keys are: {}",
+                        other.chars().take(32).collect::<String>().escape_default(),
+                        REPORT_KEYS.join(", ")
+                    ),
+                ));
+            }
+        }
+    }
+    let Some(confidence) = confidence else {
+        return Err(bad(
+            API,
+            "needs `confidence`: tentative, firm or certain".to_owned(),
+        ));
+    };
+    req.confidence = confidence;
+    Ok(OpRequest::Check(CheckOp::Report(Box::new(req))))
+}
+
+fn title(value: &Value) -> mlua::Result<String> {
+    let Value::String(s) = value else {
+        return Err(bad("ctx:report", "`title` is a string".to_owned()));
+    };
+    let s = s
+        .to_str()
+        .map_err(|_| bad("ctx:report", "`title` is UTF-8 text".to_owned()))?;
+    if s.trim().is_empty() || s.contains(['\n', '\r']) || s.len() > crate::api::check::MAX_TITLE {
+        return Err(bad(
+            "ctx:report",
+            format!(
+                "`title` is one non-empty line of at most {} bytes",
+                crate::api::check::MAX_TITLE
+            ),
+        ));
+    }
+    Ok(s.to_string())
+}
+
+fn word<T: Copy>(
+    value: &Value,
+    key: &str,
+    all: &[T],
+    name: fn(T) -> &'static str,
+) -> mlua::Result<T> {
+    let names = || all.iter().map(|v| name(*v)).collect::<Vec<_>>().join(", ");
+    let Value::String(s) = value else {
+        return Err(bad("ctx:report", format!("`{key}` is one of {}", names())));
+    };
+    let given = s.to_string_lossy();
+    all.iter()
+        .copied()
+        .find(|v| name(*v) == given)
+        .ok_or_else(|| bad("ctx:report", format!("`{key}` is one of {}", names())))
+}
+
+fn detail(lua: &Lua, value: Value) -> mlua::Result<serde_json::Value> {
+    let json: serde_json::Value = match value {
+        Value::Nil => return Ok(serde_json::Value::Null),
+        Value::String(s) => serde_json::Value::String(s.to_string_lossy()),
+        Value::Table(_) => lua
+            .from_value(value)
+            .map_err(|e| bad("ctx:report", format!("`detail` is not JSON: {e}")))?,
+        other => {
+            return Err(bad(
+                "ctx:report",
+                format!("`detail` is a string or a table, not {}", other.type_name()),
+            ));
+        }
+    };
+    let len = serde_json::to_vec(&json).map_or(usize::MAX, |v| v.len());
+    if len > MAX_DETAIL {
+        return Err(bad(
+            "ctx:report",
+            format!("`detail` is {len} bytes as JSON; at most {MAX_DETAIL}"),
+        ));
+    }
+    Ok(json)
+}
+
+fn evidence(value: &Value) -> mlua::Result<Vec<EvidenceRef>> {
+    const API: &str = "ctx:report";
+    let Value::Table(list) = value else {
+        return Err(bad(API, "`evidence` is a list of responses".to_owned()));
+    };
+    let mut out: Vec<EvidenceRef> = Vec::new();
+    let push = |out: &mut Vec<EvidenceRef>, e: EvidenceRef| -> mlua::Result<()> {
+        if out.len() >= MAX_EVIDENCE {
+            return Err(bad(
+                API,
+                format!("`evidence` lists more than {MAX_EVIDENCE} flows"),
+            ));
+        }
+        if !out.contains(&e) {
+            out.push(e);
+        }
+        Ok(())
+    };
+    for item in list.sequence_values::<Value>() {
+        let item = item?;
+        let (ud, role) = match item {
+            Value::UserData(ud) => (ud, None),
+            Value::Table(t) => {
+                let Value::UserData(ud) = t.get::<Value>(1)? else {
+                    return Err(bad(
+                        API,
+                        "an evidence table is {response, role = \"control\"}".to_owned(),
+                    ));
+                };
+                let role = match t.get::<Value>("role")? {
+                    Value::Nil => None,
+                    v => Some(word(&v, "role", EvidenceRole::ALL, EvidenceRole::as_str)?),
+                };
+                (ud, role)
+            }
+            other => {
+                return Err(bad(
+                    API,
+                    format!(
+                        "`evidence` holds responses and baselines, not {}",
+                        other.type_name()
+                    ),
+                ));
+            }
+        };
+        if let Ok(r) = ud.borrow::<ResponseUd>() {
+            if let Some(flow) = r.0.flow {
+                push(
+                    &mut out,
+                    EvidenceRef {
+                        flow,
+                        role: role.unwrap_or(EvidenceRole::Evidence),
+                    },
+                )?;
+            }
+        } else if let Ok(b) = ud.borrow::<BaselineUd>() {
+            for flow in &b.flows {
+                push(
+                    &mut out,
+                    EvidenceRef {
+                        flow: *flow,
+                        role: role.unwrap_or(EvidenceRole::Baseline),
+                    },
+                )?;
+            }
+        } else {
+            return Err(bad(
+                API,
+                "`evidence` holds responses (ctx:send) and baselines (ctx:baseline)".to_owned(),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+// ---- ctx:differs ------------------------------------------------------------------
+
+/// What `ctx:differs` compares `b` against.
+enum Reference<'a> {
+    Baseline(&'a BaselineUd),
+    Response(&'a CheckResponse),
+}
+
+fn differs(lua: &Lua, args: MultiValue) -> mlua::Result<(bool, Table)> {
+    const API: &str = "ctx:differs";
+    let mut args = args.into_iter().skip(1);
+    let (Some(Value::UserData(a)), Some(Value::UserData(b))) = (args.next(), args.next()) else {
+        return Err(bad(
+            API,
+            "compares a baseline or a response with a response: ctx:differs(base, r)".to_owned(),
+        ));
+    };
+    let b = b.borrow::<ResponseUd>().map_err(|_| {
+        bad(
+            API,
+            "the second argument is a response (ctx:send)".to_owned(),
+        )
+    })?;
+    let base_ud = a.borrow::<BaselineUd>().ok();
+    let resp_ud = a.borrow::<ResponseUd>().ok();
+    let reference = match (&base_ud, &resp_ud) {
+        (Some(base), _) => Reference::Baseline(base),
+        (None, Some(r)) => Reference::Response(&r.0),
+        (None, None) => {
+            return Err(bad(
+                API,
+                "the first argument is a baseline (ctx:baseline) or a response (ctx:send)"
+                    .to_owned(),
+            ));
+        }
+    };
+    let verdict = lua.create_table()?;
+    let plain = |class: &str| -> mlua::Result<(bool, Table)> {
+        verdict.set("class", class)?;
+        verdict.set("similarity", 1.0)?;
+        verdict.set("changes", lua.create_table()?)?;
+        verdict.set("more", false)?;
+        verdict.set("notes", lua.create_table()?)?;
+        Ok((false, verdict.clone()))
+    };
+    let usable = |r: &CheckResponse| match r.class {
+        ResponseClass::Answered => Ok(()),
+        ResponseClass::Blocked => Err("blocked"),
+        ResponseClass::Unknown | ResponseClass::Refused => Err("not-sent"),
+    };
+    if let Err(class) = usable(&b.0) {
+        return plain(class);
+    }
+    let single;
+    let baseline = match reference {
+        Reference::Baseline(base) if base.blocked => return plain("blocked"),
+        Reference::Baseline(base) => &*base.baseline,
+        Reference::Response(r) => {
+            if let Err(class) = usable(r) {
+                return plain(class);
+            }
+            single = Baseline::of(&[r.sample()]).map_err(|e| bad(API, e.to_string()))?;
+            &single
+        }
+    };
+    let found = baseline.differs(&b.0.sample());
+    let class = match &found.class {
+        Class::Same => "same",
+        Class::Different { .. } => "different",
+        Class::Blocked { .. } => return plain("blocked"),
+    };
+    verdict.set("class", class)?;
+    verdict.set("similarity", found.similarity)?;
+    let listed = found.changes();
+    let changes = lua.create_sequence_from(
+        listed
+            .iter()
+            .take(MAX_CHANGES_LISTED)
+            .map(|c| c.region.to_string()),
+    )?;
+    verdict.set("changes", changes)?;
+    let more = matches!(found.class, Class::Different { more: true, .. })
+        || listed.len() > MAX_CHANGES_LISTED;
+    verdict.set("more", more)?;
+    verdict.set(
+        "notes",
+        lua.create_sequence_from(found.notes.iter().map(|n| n.as_str()))?,
+    )?;
+    Ok((found.is_different(), verdict))
+}
+
+// ---- Objects ----------------------------------------------------------------------
+
+/// `ctx.point:with(...)`.
+struct EditUd(PointEdit);
+
+impl UserData for EditUd {
+    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+        fields.add_field_method_get("length", |_, this| Ok(this.0.payload.len()));
+        fields.add_field_method_get("jwt", |_, this| Ok(this.0.jwt));
+    }
+
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            Ok(format!("point edit ({} bytes)", this.0.payload.len()))
+        });
+    }
+}
+
+/// A response object (module doc).
+struct ResponseUd(Arc<CheckResponse>);
+
+impl UserData for ResponseUd {
+    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+        fields.add_field_method_get("class", |_, this| Ok(this.0.class.as_str()));
+        fields.add_field_method_get("status", |_, this| Ok(this.0.status));
+        fields.add_field_method_get("headers", |lua, this| {
+            let t = lua.create_table()?;
+            for h in this.0.headers.iter().take(MAX_HEADERS) {
+                let name = String::from_utf8_lossy(h.name()).to_ascii_lowercase();
+                if t.contains_key(name.as_str())? {
+                    continue;
+                }
+                t.set(name, lua.create_string(h.value())?)?;
+            }
+            Ok(t)
+        });
+        fields.add_field_method_get("body", |lua, this| lua.create_string(&this.0.body));
+        fields.add_field_method_get("length", |_, this| Ok(this.0.length));
+        fields.add_field_method_get("truncated", |_, this| Ok(this.0.truncated));
+        fields.add_field_method_get("time_ms", |_, this| {
+            Ok(u64::try_from(this.0.elapsed.as_millis()).unwrap_or(u64::MAX))
+        });
+        fields.add_field_method_get("blocked", |_, this| {
+            Ok(this.0.class == ResponseClass::Blocked)
+        });
+        fields.add_field_method_get("challenge", |_, this| Ok(this.0.blocked.clone()));
+        fields.add_field_method_get("flow", |_, this| Ok(this.0.flow.map(|f| f.0)));
+        fields.add_field_method_get("refused", |_, this| Ok(this.0.refused.clone()));
+        fields.add_field_method_get("message", |_, this| Ok(this.0.message.clone()));
+    }
+
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("header", |lua, this, name: mlua::LuaString| {
+            let name = name.as_bytes();
+            this.0
+                .headers
+                .get(&name)
+                .map(|v| lua.create_string(v))
+                .transpose()
+        });
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            let class = this.0.class.as_str();
+            Ok(this.0.status.map_or_else(
+                || format!("response ({class})"),
+                |s| format!("response {s} ({class})"),
+            ))
+        });
+    }
+}
+
+/// A baseline object (module doc).
+struct BaselineUd {
+    baseline: Arc<Baseline>,
+    flows: Vec<FlowId>,
+    blocked: bool,
+    statuses: Vec<Option<u16>>,
+}
+
+impl BaselineUd {
+    fn of(samples: &[CheckResponse]) -> mlua::Result<Self> {
+        let blocked = samples.iter().any(|s| s.class == ResponseClass::Blocked);
+        let usable: Vec<&CheckResponse> = samples
+            .iter()
+            .filter(|s| matches!(s.class, ResponseClass::Answered | ResponseClass::Blocked))
+            .take(teapot_core::baseline::MAX_SAMPLES)
+            .collect();
+        let refs: Vec<Sample<'_>> = usable.iter().map(|s| s.sample()).collect();
+        let baseline = Baseline::of(&refs).map_err(|e| {
+            raised(OpError {
+                code: 1,
+                reason: "no-baseline".to_owned(),
+                message: format!("ctx:baseline: {e}"),
+                fix: None,
+            })
+        })?;
+        Ok(Self {
+            statuses: baseline.statuses().to_vec(),
+            flows: usable.iter().filter_map(|s| s.flow).collect(),
+            blocked: blocked || baseline.blocked().is_some(),
+            baseline: Arc::new(baseline),
+        })
+    }
+}
+
+impl UserData for BaselineUd {
+    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+        fields.add_field_method_get("samples", |_, this| Ok(this.baseline.samples()));
+        fields.add_field_method_get("blocked", |_, this| Ok(this.blocked));
+        fields.add_field_method_get("statuses", |lua, this| {
+            lua.create_sequence_from(this.statuses.iter().filter_map(|s| *s))
+        });
+        fields.add_field_method_get("notes", |lua, this| {
+            lua.create_sequence_from(
+                this.baseline
+                    .notes()
+                    .into_iter()
+                    .map(teapot_core::baseline::Note::as_str),
+            )
+        });
+        fields.add_field_method_get("median_ms", |_, this| {
+            Ok(this
+                .baseline
+                .timing()
+                .map(|t| u64::try_from(t.median.as_millis()).unwrap_or(u64::MAX)))
+        });
+        fields.add_field_method_get("flows", |lua, this| {
+            lua.create_sequence_from(this.flows.iter().map(|f| f.0))
+        });
+    }
+
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            Ok(format!("baseline ({} samples)", this.baseline.samples()))
+        });
+    }
+}
+
+/// The edit userdata's payload, for tests and the lint state.
+#[must_use]
+pub fn edit_of(ud: &AnyUserData) -> Option<PointEdit> {
+    ud.borrow::<EditUd>().ok().map(|e| e.0.clone())
+}
+
+#[cfg(test)]
+mod tests;

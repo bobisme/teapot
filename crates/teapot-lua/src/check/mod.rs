@@ -790,6 +790,7 @@ impl Scheduler {
         };
         let script = match &kind {
             JobKind::Passive(call) => call.script.clone(),
+            JobKind::Active(call) => call.script.clone(),
             _ => caller.script.unwrap_or_else(|| EVAL_NAME.to_owned()),
         };
         let depth = caller.depth;
@@ -1129,6 +1130,8 @@ fn resolve(lua: &Lua, kind: &JobKind) -> Result<Function, Resolve> {
         JobKind::RunFile { path, args, source } => run_file(lua, path, args, source),
         // bn-hga0: the check's `run`, called with the read-only flow.
         JobKind::Passive(call) => passive_call(lua, call).map_err(Resolve::Lua),
+        // bn-2hj1: the active check's `run`, called with its ctx.
+        JobKind::Active(call) => crate::api::check_ctx::job(lua, call).map_err(Resolve::Lua),
         // bn-6keo: `JobKind::Command`, the function `t.command` registered.
         JobKind::Command { name, args } => {
             let Some((_, handler)) = crate::loader::command_handler(lua, name) else {
