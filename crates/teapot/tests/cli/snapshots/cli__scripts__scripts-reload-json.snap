@@ -30,7 +30,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
     "failed": 1,
     "generation": 2,
     "hooks": 2,
-    "running": 11,
+    "running": 12,
     "scripts": [
       {
         "busy": 0,
@@ -644,6 +644,43 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
         ],
         "limit_hits": 0,
         "name": "lead-rules",
+        "note": null,
+        "overridden_by": null,
+        "p95_us": null,
+        "previous_running": false,
+        "refused_sends": 0,
+        "signatures": [],
+        "source": "bundled",
+        "state": "running",
+        "timeouts": 0
+      },
+      {
+        "busy": 0,
+        "calls": 0,
+        "checks": [
+          {
+            "id": "xss.reflected",
+            "kind": "active",
+            "line": 288,
+            "severity": "medium",
+            "state": "enabled"
+          }
+        ],
+        "commands": [],
+        "consecutive_failures": 0,
+        "error": null,
+        "error_kind": null,
+        "error_line": null,
+        "errors": 0,
+        "file": null,
+        "fix": null,
+        "generation": 2,
+        "hooks": [],
+        "last_failure": null,
+        "last_refused_send": null,
+        "leads": [],
+        "limit_hits": 0,
+        "name": "active-xss",
         "note": null,
         "overridden_by": null,
         "p95_us": null,
