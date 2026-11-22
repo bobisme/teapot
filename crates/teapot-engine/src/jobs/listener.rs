@@ -61,7 +61,12 @@
 //!    budget's last gets `403` [`JOB_BUDGET`].
 //! 5. **The unit**: `Draw::in_job` on the listener's allocator (the
 //!    engine's), and a stop ticket in the job, so `jobs stop` and `teapot
-//!    stop` cut the request in flight.
+//!    stop` cut the request in flight. The unit is reserved here and used
+//!    when the connector has a connection (`JobSend::connected`), as the
+//!    replay client does: the connector checks every address it dials
+//!    again, and a refusal there (a DNS answer that moved off the pass
+//!    after step 3) is the job's refusal, listed with its code, its unit
+//!    given back (`JobSend::refused`, bn-1u4m).
 //!
 //! # Why deferring the pipeline's gate is safe
 //!
@@ -360,9 +365,35 @@ impl JobGo {
 pub struct JobSend {
     admission: Admission,
     job: JobRef,
+    /// The request's pass unit, reserved and not used yet: used when a
+    /// connection is made ([`JobSend::connected`]), given back when it is
+    /// dropped unused.
+    units: Option<crate::allocator::Units>,
+    /// What a refusal at the dial is listed as.
+    what: String,
 }
 
 impl JobSend {
+    /// A connection is made for the request: its unit is used. Nothing is
+    /// written upstream before this (bn-1u4m).
+    pub fn connected(&mut self) {
+        if let Some(mut units) = self.units.take() {
+            // One unit was reserved for this request (`decide_request`
+            // refuses a reservation with none left).
+            let _ = units.use_one();
+        }
+    }
+
+    /// The connector refused the request at the dial (`code`: the gate's
+    /// address check, for a DNS answer that moved off the pass after the
+    /// job's check): nothing was dialled or written, so no unit (it is
+    /// given back) and no request budget; counted and listed in the
+    /// job's result like every other refusal (bn-1u4m).
+    pub fn refused(self, code: &str) {
+        drop(self.units);
+        self.admission.refused(code, &self.what);
+    }
+
     /// The exchange is over: `sent` when it had an upstream connection (it
     /// counts against the request budget, with its unit); otherwise its
     /// slot is freed, and `failed` (the upstream could not be reached)
@@ -493,20 +524,28 @@ impl JobTraffic {
             .admit(cx, label.clone(), &target)
             .await
             .map_err(|e| JobRefusal::not_admitted(&e))?;
-        let used = match ctx.allocator.reserve(cx, self.job.draw()).await {
-            Ok(mut units) => units.use_one(),
+        // bn-1u4m: the unit is reserved here and used only once a
+        // connection is made (`JobSend::connected`), as the replay client
+        // does: a refusal at the dial (a DNS answer that moved off the pass
+        // between this check and the connector's) gives it back.
+        let reserved = match ctx.allocator.reserve(cx, self.job.draw()).await {
+            Ok(units) if units.left() > 0 => Ok(units),
+            Ok(_) => Err(crate::allocator::AllocError::Exhausted),
             Err(e) => Err(e),
         };
-        if let Err(e) = used {
-            use teapot_api::registry::Failure as _;
-            // The ceiling stops the job (`Draw::in_job`); nothing was sent.
-            drop(admission);
-            return Err(JobRefusal::new(
-                e.reason(),
-                "the pass's request ceiling refused the request",
-                format!("refused ({}): {e}", e.reason()),
-            ));
-        }
+        let units = match reserved {
+            Ok(units) => units,
+            Err(e) => {
+                use teapot_api::registry::Failure as _;
+                // The ceiling stops the job (`Draw::in_job`); nothing was sent.
+                drop(admission);
+                return Err(JobRefusal::new(
+                    e.reason(),
+                    "the pass's request ceiling refused the request",
+                    format!("refused ({}): {e}", e.reason()),
+                ));
+            }
+        };
         let ticket = match &ctx.stop {
             Some(stop) => match stop.admit(self.job.work(label)) {
                 Ok(ticket) => Some(ticket),
@@ -527,6 +566,8 @@ impl JobTraffic {
             send: JobSend {
                 admission,
                 job: self.job.clone(),
+                units: Some(units),
+                what,
             },
         })
     }
