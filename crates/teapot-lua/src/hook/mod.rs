@@ -740,6 +740,16 @@ mod tests {
         };
         let (third, _third_rx) = call(3, HookEvent::Response);
         assert_eq!(host.try_call(third), Err(Refused::Busy));
+        // bn-1nkg: the first call has left the queue, but the loop reads the
+        // stop flag between taking a message and starting it, and a call
+        // stopped there is dropped unanswered like a queued one. Wait until
+        // it runs (it shows on the gauge) so the stop below ends it mid-call.
+        let mut waited = 0;
+        while host.gauge().running().is_none() {
+            assert!(waited < 30_000, "the call never started");
+            std::thread::sleep(Duration::from_millis(1));
+            waited += 1;
+        }
         // Stop ends the spinning call and drops the queued one.
         assert_eq!(host.stop(), StopOutcome::Joined);
         assert_eq!(
