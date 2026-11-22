@@ -311,6 +311,24 @@ expression: pretty(schema)
         ],
         "type": "object"
       },
+      "LoginIdentity": {
+        "description": "The user name a login sent (bn-y9m6).",
+        "properties": {
+          "field": {
+            "description": "The field (`username`).",
+            "type": "string"
+          },
+          "value": {
+            "description": "Its value as sent (`alice`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "field",
+          "value"
+        ],
+        "type": "object"
+      },
       "ReplayGap": {
         "description": "A value the macro sends that nothing explains, by where it is. No value.",
         "properties": {
@@ -392,6 +410,17 @@ expression: pretty(schema)
           "login": {
             "description": "The login macro's name.",
             "type": "string"
+          },
+          "login_identity": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/LoginIdentity"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "bn-y9m6: who the login logs in as: the first form or JSON field of\nthe login request named `username`, `user`, `login` or `email`\n(ignoring case) and its value; null when there is none, or it is\nstored as a secret. No other field is shown."
           },
           "name": {
             "description": "The session name.",

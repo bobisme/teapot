@@ -33,7 +33,7 @@
 //! another bone.
 
 use std::fmt::Write as _;
-use std::future::{Future, ready};
+use std::future::Future;
 
 use teapot_api::commands::flows_annotate::{
     FlowsDelete, FlowsDeleteArgs, FlowsDeleted, FlowsNote, FlowsNoteArgs, FlowsNoted, FlowsTag,
@@ -51,10 +51,12 @@ use teapot_store::delete::{self, Collection, DELETE_MAX, DeleteError, DeleteRepo
 use teapot_store::lock::{EngineLock, LockError};
 use teapot_store::open::{self, OpenError};
 use teapot_store::query::{FlowReader, ListOptions};
-use teapot_store::selector::{self, Selector};
+use teapot_store::selector::Selector;
 
 use super::Offline;
-use super::flows::{filter_error, open_reader, query_error, selector_error, shell_word};
+use super::flows::{
+    Written, filter_error, open_reader, query_error, selector_error, shell_word, written,
+};
 use super::projects::{ProjectCtx, existing};
 use crate::engine::EngineCtx;
 
@@ -212,6 +214,7 @@ fn selectors(target: &str) -> Option<Vec<Selector>> {
 /// now (at most `max`). At least one flow.
 fn resolve(
     reader: &FlowReader,
+    written: &Written,
     target: &str,
     verb: &str,
     max: usize,
@@ -227,8 +230,9 @@ fn resolve(
     let mut ids: Vec<FlowId> = Vec::new();
     if let Some(selectors) = selectors(target) {
         for s in selectors {
-            let id =
-                selector::resolve(reader.connection(), s).map_err(|e| selector_error(&e, verb))?;
+            let id = written
+                .resolve(reader, s)
+                .map_err(|e| selector_error(&e, verb))?;
             if !matches!(s, Selector::Id(_)) {
                 advice.push(Advice::new(
                     AdviceLevel::Info,
@@ -298,7 +302,11 @@ fn count(ids: &[FlowId]) -> u64 {
 
 // ---- tag ----------------------------------------------------------------------
 
-fn tag(ctx: &impl Writes, args: &FlowsTagArgs) -> Result<Reply<FlowsTagged>, CommandError> {
+fn tag(
+    ctx: &impl Writes,
+    written: &Written,
+    args: &FlowsTagArgs,
+) -> Result<Reply<FlowsTagged>, CommandError> {
     if args.tags.is_empty() {
         return Err(CommandError::usage("no-tags", "give at least one tag")
             .with_fix("teapot flows tag @last todo"));
@@ -311,6 +319,7 @@ fn tag(ctx: &impl Writes, args: &FlowsTagArgs) -> Result<Reply<FlowsTagged>, Com
         let reader = open_reader(ctx)?;
         resolve(
             &reader,
+            written,
             &args.target,
             "tag",
             annotate::FLOWS_MAX,
@@ -348,7 +357,11 @@ fn tag(ctx: &impl Writes, args: &FlowsTagArgs) -> Result<Reply<FlowsTagged>, Com
 
 // ---- note ---------------------------------------------------------------------
 
-fn note(ctx: &impl Writes, args: &FlowsNoteArgs) -> Result<Reply<FlowsNoted>, CommandError> {
+fn note(
+    ctx: &impl Writes,
+    written: &Written,
+    args: &FlowsNoteArgs,
+) -> Result<Reply<FlowsNoted>, CommandError> {
     let text = match (&args.text, args.clear) {
         (Some(_), true) => {
             return Err(CommandError::usage(
@@ -368,7 +381,9 @@ fn note(ctx: &impl Writes, args: &FlowsNoteArgs) -> Result<Reply<FlowsNoted>, Co
     let selector: Selector = args.flow.parse().map_err(|e| selector_error(&e, "note"))?;
     let id = {
         let reader = open_reader(ctx)?;
-        selector::resolve(reader.connection(), selector).map_err(|e| selector_error(&e, "note"))?
+        written
+            .resolve(&reader, selector)
+            .map_err(|e| selector_error(&e, "note"))?
     };
     let job_text = text.clone();
     let report = ctx
@@ -394,11 +409,22 @@ const fn collection_name(collection: &Collection) -> &'static str {
     }
 }
 
-fn delete(ctx: &impl Writes, args: &FlowsDeleteArgs) -> Result<Reply<FlowsDeleted>, CommandError> {
+fn delete(
+    ctx: &impl Writes,
+    written: &Written,
+    args: &FlowsDeleteArgs,
+) -> Result<Reply<FlowsDeleted>, CommandError> {
     let mut advice = Vec::new();
     let ids = {
         let reader = open_reader(ctx)?;
-        let ids = resolve(&reader, &args.target, "delete", DELETE_MAX, &mut advice)?;
+        let ids = resolve(
+            &reader,
+            written,
+            &args.target,
+            "delete",
+            DELETE_MAX,
+            &mut advice,
+        )?;
         // The same check the write makes, so a dry run refuses what the real
         // run would.
         delete::check(reader.connection(), &ids).map_err(|e| delete_error(&e))?;
@@ -490,7 +516,7 @@ macro_rules! annotate_handlers {
                 ctx: &$ctx,
                 args: FlowsTagArgs,
             ) -> impl Future<Output = Result<Reply<FlowsTagged>, CommandError>> + Send {
-                ready(tag(ctx, &args))
+                async move { tag(ctx, &written(ctx).await?, &args) }
             }
         }
         impl Handler<$ctx> for FlowsNote {
@@ -498,7 +524,7 @@ macro_rules! annotate_handlers {
                 ctx: &$ctx,
                 args: FlowsNoteArgs,
             ) -> impl Future<Output = Result<Reply<FlowsNoted>, CommandError>> + Send {
-                ready(note(ctx, &args))
+                async move { note(ctx, &written(ctx).await?, &args) }
             }
         }
         impl Handler<$ctx> for FlowsDelete {
@@ -506,7 +532,7 @@ macro_rules! annotate_handlers {
                 ctx: &$ctx,
                 args: FlowsDeleteArgs,
             ) -> impl Future<Output = Result<Reply<FlowsDeleted>, CommandError>> + Send {
-                ready(delete(ctx, &args))
+                async move { delete(ctx, &written(ctx).await?, &args) }
             }
         }
     };

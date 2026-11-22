@@ -43,11 +43,11 @@ use teapot_store::export::redact::Redactor;
 use teapot_store::macros::{MacroDir, MacroError, SecretValue, WriteMode, canonical_toml};
 use teapot_store::query::{BodyRead, Decoding, FlowReader};
 use teapot_store::record::MessageKind;
-use teapot_store::selector::{self, Selector, SelectorError};
+use teapot_store::selector::{Selector, SelectorError};
 use teapot_store::sessions::{self as store, SessionStoreError};
 
 use super::Offline;
-use super::flows::{open_reader, query_error, selector_error};
+use super::flows::{Written, open_reader, query_error, selector_error, written};
 use super::projects::existing;
 use super::sessions::{
     SessionHost, declared, load_config, load_session, origin_texts, reader, save_config, sends,
@@ -239,9 +239,54 @@ fn check_args(args: &SessionsCaptureArgs) -> Result<SessionName, CommandError> {
     }
 }
 
-fn resolve_from(reader: &FlowReader, from: &str) -> Result<FlowId, CommandError> {
+fn resolve_from(
+    reader: &FlowReader,
+    written: &Written,
+    from: &str,
+) -> Result<FlowId, CommandError> {
     let selector: Selector = from.parse().map_err(|e| selector_error(&e, "show"))?;
-    selector::resolve(reader.connection(), selector).map_err(|e| selector_error(&e, "show"))
+    written
+        .resolve(reader, selector)
+        .map_err(|e| selector_error(&e, "show"))
+}
+
+/// How many of the newest flows a refused capture looks through for a login
+/// (bn-y9m6).
+pub const LOOK_BACK: u64 = 50;
+
+/// bn-y9m6: `flow` is not a login. The fix captures the newest flow among
+/// the last [`LOOK_BACK`] that the capture would accept, named in the
+/// message; with none, a `flows list` of the POST requests, newest first.
+fn not_a_login(
+    error: &CaptureError,
+    flows: &FlowReader,
+    written: &Written,
+    name: &SessionName,
+    flow: FlowId,
+) -> CommandError {
+    let top = written
+        .resolve(flows, Selector::Back(1))
+        .map_or(flow.0, |id| id.0.max(flow.0));
+    let floor = top.saturating_sub(LOOK_BACK);
+    let found = (floor + 1..=top).rev().find_map(|id| {
+        if id == flow.0 {
+            return None;
+        }
+        let candidate = flows.get(FlowId(id)).ok()??;
+        candidate.request.line.as_ref()?;
+        let loaded = with_bodies(flows, candidate).ok()?;
+        capture::recognise_flow(&loaded)?;
+        Some((id, loaded.method_path()?))
+    });
+    let refused = CommandError::usage("not-a-login", error.to_string());
+    match found {
+        Some((id, what)) => CommandError::usage(
+            "not-a-login",
+            format!("{error}; flow {id} looks like the login: {what}"),
+        )
+        .with_fix(format!("teapot sessions capture {name} --from {id}")),
+        None => refused.with_fix("teapot flows list method:POST --limit 20"),
+    }
 }
 
 /// The fix of a refusal: the same capture with `--replace`.
@@ -252,6 +297,7 @@ fn replace_fix(name: &SessionName, flow: FlowId) -> String {
 #[allow(clippy::too_many_lines)]
 fn capture_flow(
     ctx: &impl SessionHost,
+    written: &Written,
     args: &SessionsCaptureArgs,
     name: &SessionName,
     flow: FlowId,
@@ -271,7 +317,10 @@ fn capture_flow(
             secret_fields: &args.hide_field,
         },
     )
-    .map_err(|e| capture_error(&e, flow))?;
+    .map_err(|e| match e {
+        CaptureError::NotALogin(_) => not_a_login(&e, &flows, written, name, flow),
+        _ => capture_error(&e, flow),
+    })?;
     let origin = built.origin();
 
     // What exists.
@@ -488,9 +537,29 @@ fn capture_flow(
         .to_owned(),
         gaps: built.gaps.clone(),
         steps: built.steps.clone(),
+        login_identity: built.identity.clone(),
     };
 
     let mut reply = Reply::new(result);
+    // bn-y9m6: who the login logged in as, so a session named for one user
+    // holding another's login is visible. Names are free: info only.
+    if let Some(identity) = &built.identity {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "login-identity",
+            format!("login sent {}: {}", identity.field, identity.value),
+        ));
+        if !identity.value.eq_ignore_ascii_case(name.as_str()) {
+            reply = reply.advise(Advice::new(
+                AdviceLevel::Info,
+                "identity-differs",
+                format!(
+                    "the login logged in as {}; this session is named {name}",
+                    identity.value
+                ),
+            ));
+        }
+    }
     if waited {
         reply = reply.advise(Advice::new(
             AdviceLevel::Info,
@@ -599,16 +668,18 @@ fn capture_flow(
 
 fn from_flow(
     ctx: &impl SessionHost,
+    written: &Written,
     args: &SessionsCaptureArgs,
 ) -> Result<Reply<SessionCaptured>, CommandError> {
     let name = check_args(args)?;
     let from = args.from.as_deref().unwrap_or("@last");
-    let flow = resolve_from(&open_reader(ctx)?, from)?;
-    capture_flow(ctx, args, &name, flow, false)
+    let flow = resolve_from(&open_reader(ctx)?, written, from)?;
+    capture_flow(ctx, written, args, &name, flow, false)
 }
 
 fn offline(
     ctx: &Offline,
+    written: &Written,
     args: &SessionsCaptureArgs,
 ) -> Result<Reply<SessionCaptured>, CommandError> {
     if args.wait {
@@ -619,12 +690,12 @@ fn offline(
         )
         .with_fix("teapot proxy start --detach"));
     }
-    from_flow(ctx, args)
+    from_flow(ctx, written, args)
 }
 
 /// The highest flow ID now (0 when there is none).
-fn highest(reader: &FlowReader) -> Result<u64, CommandError> {
-    match selector::resolve(reader.connection(), Selector::Back(1)) {
+fn highest(reader: &FlowReader, written: &Written) -> Result<u64, CommandError> {
+    match written.resolve(reader, Selector::Back(1)) {
         Ok(id) => Ok(id.0),
         Err(SelectorError::NoSuchFlow(_) | SelectorError::NotEnoughFlows { .. }) => Ok(0),
         Err(e) => Err(selector_error(&e, "show")),
@@ -636,15 +707,18 @@ async fn wait(
     args: SessionsCaptureArgs,
 ) -> Result<Reply<SessionCaptured>, CommandError> {
     let name = check_args(&args)?;
+    // bn-y9m6: `@last` and the flow `--wait` starts after both see every
+    // flow captured when the command arrived.
+    let written = written(ctx).await?;
     if !args.wait {
-        return from_flow(ctx, &args);
+        return from_flow(ctx, &written, &args);
     }
     let timeout = timeout_of(&args)?;
     let cx = Cx::current().ok_or_else(|| {
         CommandError::system("internal", "sessions capture --wait has no runtime context")
     })?;
     let flows = open_reader(ctx)?;
-    let mut next = highest(&flows)? + 1;
+    let mut next = highest(&flows, &written)? + 1;
     let deadline = ctx.clock.monotonic().saturating_add(timeout);
     loop {
         if ctx.shutdown.is_requested() || cx.is_cancel_requested() {
@@ -653,7 +727,7 @@ async fn wait(
                 "the engine is stopping; no login was captured",
             ));
         }
-        let top = highest(&flows)?;
+        let top = highest(&flows, &written)?;
         let mut read = 0;
         while next <= top && read < WAIT_FLOWS_PER_TICK {
             let id = FlowId(next);
@@ -674,7 +748,7 @@ async fn wait(
             if let Ok(loaded) = with_bodies(&flows, flow)
                 && capture::recognise_flow(&loaded).is_some()
             {
-                return capture_flow(ctx, &args, &name, id, true);
+                return capture_flow(ctx, &written, &args, &name, id, true);
             }
         }
         if ctx.clock.monotonic() >= deadline {
@@ -695,11 +769,12 @@ async fn wait(
 }
 
 impl Handler<Offline> for SessionsCapture {
-    fn run(
+    async fn run(
         ctx: &Offline,
         args: SessionsCaptureArgs,
-    ) -> impl Future<Output = Result<Reply<SessionCaptured>, CommandError>> + Send {
-        std::future::ready(offline(ctx, &args))
+    ) -> Result<Reply<SessionCaptured>, CommandError> {
+        // Offline there is no writer: `written` is ready at once.
+        offline(ctx, &written(ctx).await?, &args)
     }
 }
 

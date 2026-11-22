@@ -200,6 +200,20 @@ pub struct SessionCaptured {
     pub gaps: Vec<ReplayGap>,
     /// The macro's steps, in order.
     pub steps: Vec<CapturedStep>,
+    /// bn-y9m6: who the login logs in as: the first form or JSON field of
+    /// the login request named `username`, `user`, `login` or `email`
+    /// (ignoring case) and its value; null when there is none, or it is
+    /// stored as a secret. No other field is shown.
+    pub login_identity: Option<LoginIdentity>,
+}
+
+/// The user name a login sent (bn-y9m6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LoginIdentity {
+    /// The field (`username`).
+    pub field: String,
+    /// Its value as sent (`alice`).
+    pub value: String,
 }
 
 /// `teapot sessions capture <name>`.

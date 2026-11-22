@@ -1477,3 +1477,64 @@ fn a_live_body_that_grew_between_the_two_reads_is_shown_as_the_flow_saw_it() {
     assert_eq!(v.text.as_deref(), Some("hello\n"));
     assert!(v.info.whole);
 }
+
+/// bn-y9m6: with the writer held, a flow is captured (its records are
+/// queued) but not committed: `@last` read straight from the store is the
+/// flow before it. The reference barrier waits, errors with
+/// `flows-not-written` once [`REFERENCE_WAIT`] has passed (virtual time),
+/// and never answers that stale flow; once the writer goes on, the same
+/// barrier passes and `@last` is the new flow.
+#[test]
+fn a_reference_waits_for_the_writer_and_errors_past_the_bound_instead_of_answering_stale() {
+    use std::sync::mpsc;
+
+    use teapot_lab::driver::Lab;
+    use teapot_store::writer::WriterJob;
+
+    let project = Project::new();
+    let older = project.store(&plain("/older", 200));
+    let (started_tx, started) = mpsc::channel::<()>();
+    let (release, held) = mpsc::channel::<()>();
+    project
+        .writer
+        .request_job(WriterJob::new(move |_, _| {
+            let _ = started_tx.send(());
+            let _ = held.recv();
+        }))
+        .map_err(|(e, _)| e)
+        .expect("hold the writer");
+    started.recv().expect("the writer is held");
+    let tx = project.writer.sender();
+    let newer = store(&tx, &plain("/newer", 200));
+    assert!(newer > older);
+
+    let reader = project.reader();
+    let stale = selector::resolve(reader.connection(), Selector::Back(1)).expect("stale");
+    assert_eq!(stale, older, "the store is behind while the writer is held");
+
+    let writers = vec![tx.clone()];
+    let run = Lab::new("reference barrier, writer held").run(7, move |_cx| async move {
+        written_within(&writers, REFERENCE_WAIT)
+            .await
+            .map(|_| ())
+            .map_err(|e| (e.reason().to_owned(), e.to_string()))
+    });
+    let (reason, message) = run.output.expect_err("past the bound");
+    assert_eq!(reason, FLOWS_NOT_WRITTEN, "{message}");
+    assert!(message.contains("within 5 s"), "{message}");
+    assert!(
+        run.report.now_nanos >= u64::try_from(REFERENCE_WAIT.as_nanos()).unwrap_or(u64::MAX),
+        "it waited the whole bound: {:?}",
+        run.report.now_nanos
+    );
+
+    release.send(()).expect("release the writer");
+    project.committed();
+    let writers = vec![tx];
+    let run = Lab::new("reference barrier, writer free").run(8, move |_cx| async move {
+        written_within(&writers, REFERENCE_WAIT).await.is_ok()
+    });
+    assert!(run.output, "the barrier passes once the writer committed");
+    let written = Written(());
+    assert_eq!(written.resolve(&reader, Selector::Back(1)), Ok(newer));
+}

@@ -59,7 +59,9 @@ use std::future::{Future, ready};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Poll, Waker};
+use std::time::Duration;
 
+use asupersync::Cx;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use teapot_api::commands::flows::{
@@ -1240,16 +1242,20 @@ fn changed_advice(detail: &FlowDetail, id: FlowId, advice: &mut Vec<Advice>) {
     }
 }
 
-fn show(ctx: &impl ProjectCtx, args: &FlowsShowArgs) -> Result<Reply<FlowDetail>, CommandError> {
+fn show(
+    ctx: &impl ProjectCtx,
+    written: &Written,
+    args: &FlowsShowArgs,
+) -> Result<Reply<FlowDetail>, CommandError> {
     check_max_body(args)?;
     let selector: Selector = args.flow.parse().map_err(|e| selector_error(&e, "show"))?;
     let reader = open_reader(ctx)?;
-    let id =
-        selector::resolve(reader.connection(), selector).map_err(|e| selector_error(&e, "show"))?;
+    let shown = |e: &SelectorError| selector_error(e, "show");
+    let id = written.resolve(&reader, selector).map_err(|e| shown(&e))?;
     let flow = reader
         .get(id)
         .map_err(query_error)?
-        .ok_or_else(|| selector_error(&SelectorError::NoSuchFlow(id), "show"))?;
+        .ok_or_else(|| shown(&SelectorError::NoSuchFlow(id)))?;
     let heads = matches!(
         args.part,
         Part::All | Part::Request | Part::Response | Part::Headers
@@ -1389,6 +1395,7 @@ fn export_error(error: &ExportError) -> CommandError {
 /// otherwise a filter (newest first, at most `limit`).
 fn export_ids(
     reader: &FlowReader,
+    written: &Written,
     args: &FlowsExportArgs,
     reply_advice: &mut Vec<Advice>,
 ) -> Result<Vec<FlowId>, CommandError> {
@@ -1408,7 +1415,8 @@ fn export_ids(
         Some(selectors) if !selectors.is_empty() => {
             let mut ids = Vec::with_capacity(selectors.len());
             for s in selectors {
-                let id = selector::resolve(reader.connection(), s)
+                let id = written
+                    .resolve(reader, s)
                     .map_err(|e| selector_error(&e, "export"))?;
                 if !matches!(s, Selector::Id(_)) {
                     reply_advice.push(Advice::new(
@@ -1528,6 +1536,7 @@ fn deliver(
 
 fn export_flows(
     ctx: &impl ProjectCtx,
+    written: &Written,
     args: &FlowsExportArgs,
 ) -> Result<Reply<ExportResult>, CommandError> {
     if args.limit == 0 || args.limit > MAX_EXPORT_LIMIT {
@@ -1546,7 +1555,7 @@ fn export_flows(
         .transpose()?;
     let reader = open_reader(ctx)?;
     let mut advice = Vec::new();
-    let ids = export_ids(&reader, args, &mut advice)?;
+    let ids = export_ids(&reader, written, args, &mut advice)?;
     let format = match args.format {
         ExportFormat::Har => export::Format::Har,
         ExportFormat::Curl => export::Format::Curl,
@@ -2370,8 +2379,9 @@ macro_rules! flows_handlers {
                 args: FlowsShowArgs,
             ) -> impl Future<Output = Result<Reply<FlowDetail>, CommandError>> + Send {
                 async move {
-                    ctx.settled().await;
-                    show(ctx, &args)
+                    // bn-y9m6: the barrier `flows list` waits on, bounded.
+                    let written = written(ctx).await?;
+                    show(ctx, &written, &args)
                 }
             }
         }
@@ -2380,7 +2390,10 @@ macro_rules! flows_handlers {
                 ctx: &$ctx,
                 args: FlowsExportArgs,
             ) -> impl Future<Output = Result<Reply<ExportResult>, CommandError>> + Send {
-                ready(export_flows(ctx, &args))
+                async move {
+                    let written = written(ctx).await?;
+                    export_flows(ctx, &written, &args)
+                }
             }
         }
     };
@@ -2392,24 +2405,119 @@ macro_rules! flows_handlers {
 /// batch window). Offline there is nothing to wait for.
 pub(crate) trait Settle {
     fn settled(&self) -> impl Future<Output = ()> + Send;
+
+    /// bn-y9m6: the store writers [`Settle::settled`] waits for (none
+    /// offline).
+    fn writers(&self) -> Vec<Sender>;
 }
 
 impl Settle for Offline {
     fn settled(&self) -> impl Future<Output = ()> + Send {
         ready(())
     }
+
+    fn writers(&self) -> Vec<Sender> {
+        Vec::new()
+    }
 }
 
 impl Settle for EngineCtx {
     fn settled(&self) -> impl Future<Output = ()> + Send {
-        // The same set `flows tail --since` waits for (bn-hg6e): every writer
-        // that may still commit, also one that failed or is being replaced.
-        let writers = self.capture.commit_senders();
+        let writers = self.writers();
         async move {
             for writer in &writers {
                 committed_so_far(writer).await;
             }
         }
+    }
+
+    fn writers(&self) -> Vec<Sender> {
+        // The same set `flows tail --since` waits for (bn-hg6e): every writer
+        // that may still commit, also one that failed or is being replaced.
+        self.capture.commit_senders()
+    }
+}
+
+// ---- Flow references (bn-y9m6) ----------------------------------------------------
+
+/// How long a command waits for the store writers before it resolves a flow
+/// reference; as long as a job waits for its start row
+/// ([`crate::jobs::START_ROW_WAIT`]).
+pub const REFERENCE_WAIT: Duration = Duration::from_secs(5);
+
+/// The writers did not commit, within [`REFERENCE_WAIT`], the flows the
+/// engine had captured when the command arrived.
+pub const FLOWS_NOT_WRITTEN: &str = "flows-not-written";
+
+/// Proof that the store shows every flow the engine had captured when the
+/// command arrived: every record its writers had accepted then is committed
+/// ([`committed_so_far`], the barrier `flows list` and `flows show` wait
+/// on). The proxy hands a flow's start, heads and bodies to the writer
+/// before it writes the answer to the client, so a flow whose client has
+/// its answer is covered, also when its end is not recorded yet; an
+/// exchange still in flight is not waited for.
+///
+/// Only [`written`] makes one, and [`Written::resolve`] is the one place a
+/// command resolves a flow reference (`@last`, `@-n`, an ID): `@last` never
+/// names the flow before the one the client was just answered.
+#[derive(Debug)]
+pub(crate) struct Written(());
+
+impl Written {
+    /// The flow `selector` names in `reader`'s store.
+    #[allow(
+        clippy::unused_self,
+        reason = "the proof is the point: no reference resolves without the barrier behind it"
+    )]
+    pub(crate) fn resolve(
+        &self,
+        reader: &FlowReader,
+        selector: Selector,
+    ) -> Result<FlowId, SelectorError> {
+        selector::resolve(reader.connection(), selector)
+    }
+}
+
+/// Waits, at most [`REFERENCE_WAIT`], until the store shows every flow the
+/// engine had captured when this was called. Offline there is no writer and
+/// no wait.
+///
+/// # Errors
+///
+/// [`FLOWS_NOT_WRITTEN`] past the bound: never a stale answer.
+pub(crate) fn written<C: Settle>(
+    ctx: &C,
+) -> impl Future<Output = Result<Written, CommandError>> + Send + use<C> {
+    let writers = ctx.writers();
+    async move { written_within(&writers, REFERENCE_WAIT).await }
+}
+
+/// [`written`] over `writers`, at most `bound`.
+pub(crate) async fn written_within(
+    writers: &[Sender],
+    bound: Duration,
+) -> Result<Written, CommandError> {
+    if writers.is_empty() {
+        return Ok(Written(()));
+    }
+    let cx = Cx::current().ok_or_else(|| {
+        CommandError::system(reason::INTERNAL, "a flow reference has no runtime context")
+    })?;
+    let all = async {
+        for writer in writers {
+            committed_so_far(writer).await;
+        }
+    };
+    match asupersync::time::timeout(cx.now(), bound, all).await {
+        Ok(()) => Ok(Written(())),
+        Err(_) => Err(CommandError::system(
+            FLOWS_NOT_WRITTEN,
+            format!(
+                "the store writer did not commit the flows already captured within {} s, so a flow reference (@last, @-n, an ID) would be resolved against a store that is behind; nothing was done",
+                bound.as_secs()
+            ),
+        )
+        .with_fix("teapot doctor")),
     }
 }
 
