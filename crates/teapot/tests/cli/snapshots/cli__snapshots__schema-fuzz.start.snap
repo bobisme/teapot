@@ -85,6 +85,14 @@ expression: pretty(schema)
             },
             "type": "array"
           },
+          "preset": {
+            "default": null,
+            "description": "A ready-made run. `content`: content discovery. The target is a flow or an\n`http(s)` URL; the position is a path segment after its directory, the\npayloads are `list:common-paths` unless `--payloads` names another, and the\nrows marked found are the answers that do not look like a missing path.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "rate": {
             "default": null,
             "description": "Requests a second to the host, at most `[jobs] rate`.",
@@ -499,7 +507,7 @@ expression: pretty(schema)
             "type": "integer"
           },
           "source": {
-            "description": "`points` (`--at`) or `raw` (a template).",
+            "description": "`points` (`--at`), `raw` (a template) or `content` (`--preset content`).",
             "type": "string"
           },
           "started": {

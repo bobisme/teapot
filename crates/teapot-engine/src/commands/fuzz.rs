@@ -76,6 +76,7 @@ use crate::authz::is_safe_method;
 use crate::clock::Clock as _;
 use crate::engine::EngineCtx;
 use crate::fuzz::build::{PointSet, Positions, point_options};
+use crate::fuzz::content::{self, Built};
 use crate::fuzz::{Env, MAX_LIST_BYTES, Plan, Refusal, RunOutcome, Stop, StoreSink, Target, run};
 use crate::jobs::{JobSpec, StartError};
 use crate::stop::JobId;
@@ -204,6 +205,9 @@ fn rerun(args: &FuzzStartArgs, extra: &str) -> String {
     if let Some(raw) = &args.raw_file {
         let _ = write!(line, " --raw-file {}", shell_word(raw));
     }
+    if let Some(preset) = &args.preset {
+        let _ = write!(line, " --preset {}", shell_word(preset));
+    }
     for source in &args.payloads {
         let _ = write!(line, " --payloads {}", shell_word(source));
     }
@@ -216,7 +220,9 @@ fn rerun(args: &FuzzStartArgs, extra: &str) -> String {
     for rule in &args.extract {
         let _ = write!(line, " --extract {}", shell_word(rule));
     }
-    if let Some(n) = args.max_requests {
+    if let Some(n) = args.max_requests
+        && !extra.starts_with("--max-requests")
+    {
         let _ = write!(line, " --max-requests {n}");
     }
     if let Some(name) = &args.session {
@@ -441,6 +447,38 @@ fn method_of(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
+/// The options of `--preset content` that make no run (bn-2b2e).
+fn check_preset(args: &FuzzStartArgs, preset: &str) -> Result<(), CommandError> {
+    let bad = |why: String| usage(reasons::BAD_OPTION, why);
+    if preset != content::PRESET {
+        return Err(bad(format!(
+            "--preset takes `{}`, not `{}`",
+            content::PRESET,
+            clip(preset)
+        )));
+    }
+    if !args.at.is_empty() || args.raw_file.is_some() {
+        return Err(bad(
+            "--preset content names its own position (a path segment after the directory): leave out --at and --raw-file"
+                .to_owned(),
+        ));
+    }
+    if args.mode != Mode::Sniper || args.payloads.len() > 1 {
+        return Err(bad(
+            "--preset content has one position: one --payloads source and --mode sniper".to_owned(),
+        ));
+    }
+    if let Some(n) = args.baseline
+        && n < content::MIN_BASELINE
+    {
+        return Err(bad(format!(
+            "--baseline takes {} to {MAX_BASELINE} with --preset content: the made-up names are what a missing path looks like, and one cannot show what varies",
+            content::MIN_BASELINE
+        )));
+    }
+    Ok(())
+}
+
 fn check_options(args: &FuzzStartArgs) -> Result<(), CommandError> {
     let bad = |why: String| usage(reasons::BAD_OPTION, why);
     if args.baseline.is_some_and(|n| n > MAX_BASELINE) {
@@ -454,6 +492,11 @@ fn check_options(args: &FuzzStartArgs) -> Result<(), CommandError> {
     }
     if args.rate == Some(0) {
         return Err(bad("--rate must be at least 1".to_owned()));
+    }
+    // bn-2b2e: --preset content names its own position and, unless given,
+    // its own list.
+    if let Some(preset) = &args.preset {
+        return check_preset(args, preset);
     }
     if args.raw_file.is_some() && !args.at.is_empty() {
         return Err(bad(
@@ -473,6 +516,71 @@ fn check_options(args: &FuzzStartArgs) -> Result<(), CommandError> {
         ));
     }
     Ok(())
+}
+
+/// `--preset content`: the directory to look in, the names, the made-up names
+/// of the baseline (module docs of [`crate::fuzz::content`]).
+async fn content_inputs(
+    ctx: &EngineCtx,
+    args: &FuzzStartArgs,
+    list: Vec<Payload>,
+    notes: &mut Vec<String>,
+) -> Result<Built, CommandError> {
+    let bad = |e: content::BuildError| usage(reasons::BAD_TARGET, e.to_string());
+    let (flow, destination, dir) = if args.target.contains("://") {
+        let destination = url_destination(&args.target)?;
+        let url = Url::parse(&args.target).map_err(|_| {
+            usage(
+                reasons::BAD_TARGET,
+                format!("`{}` is not an http:// or https:// URL", clip(&args.target)),
+            )
+        })?;
+        let dir = content::directory_of_url(&url).map_err(bad)?;
+        (None, destination, dir)
+    } else {
+        let written = written(ctx).await?;
+        let reader = open_reader(ctx)?;
+        let (id, flow, _) = resolve(&reader, &written, &args.target)
+            .map_err(|e| usage(reasons::BAD_TARGET, e.message().to_owned()))?;
+        drop(reader);
+        let destination = destination(id, &flow)?;
+        let target = flow.request.line.as_ref().map_or_else(String::new, |l| {
+            String::from_utf8_lossy(l.target.as_bytes()).into_owned()
+        });
+        let dir = content::directory_of_target(&target).map_err(bad)?;
+        (Some(id), destination, dir)
+    };
+    let known = content::known_names(&existing(ctx)?, &destination, &dir);
+    let mut seed = [0_u8; 8];
+    getrandom::fill(&mut seed).map_err(|e| {
+        CommandError::system(
+            reason::INTERNAL,
+            format!("no random seed for the names: {e}"),
+        )
+    })?;
+    let baseline = args.baseline.unwrap_or(content::DEFAULT_BASELINE);
+    let built = content::build(content::Inputs {
+        flow,
+        destination,
+        dir: &dir,
+        list,
+        known: &known,
+        seed: u64::from_le_bytes(seed),
+        baseline,
+        now: ctx.clock.now_utc(),
+    })
+    .map_err(bad)?;
+    let names = built.lists.first().map_or(0, Vec::len);
+    notes.push(format!(
+        "content discovery of {}: {names} name(s) to try, {} already known to exist in the site map left out; {baseline} made-up name(s) first show what a missing path looks like",
+        clip(&dir),
+        built.left_out
+    ));
+    notes.push(
+        "found = not a challenge, different from the made-up names, status 2xx, 3xx, 401, 403 or 405; one directory, no recursion"
+            .to_owned(),
+    );
+    Ok(built)
 }
 
 #[allow(
@@ -516,12 +624,27 @@ async fn prepare(ctx: &EngineCtx, args: &FuzzStartArgs) -> Result<Prepared, Comm
         ));
     }
     let mut notes = Vec::new();
-    let lists = collect_lists(ctx, &args.payloads, &mut notes).await?;
+    // bn-2b2e: the preset's list is the bundled one unless --payloads names
+    // another.
+    let sources: Vec<String> = if args.preset.is_some() && args.payloads.is_empty() {
+        vec![content::DEFAULT_LIST.to_owned()]
+    } else {
+        args.payloads.clone()
+    };
+    let mut lists = collect_lists(ctx, &sources, &mut notes).await?;
+    let mut content_plan = None;
 
     // The request and where it goes.
     let now = ctx.clock.now_utc();
     let by_url = template.is_some() && args.target.contains("://");
-    let (target, positions, method) = if by_url {
+    let (target, positions, method) = if args.preset.is_some() {
+        // bn-2b2e: a path segment after the directory, GET only.
+        let first = lists.pop().unwrap_or_default();
+        let built = content_inputs(ctx, args, first, &mut notes).await?;
+        lists = built.lists;
+        content_plan = Some(built.content);
+        (built.target, built.positions, "GET".to_owned())
+    } else if by_url {
         let template = template
             .ok_or_else(|| CommandError::system(reason::INTERNAL, "a template went missing"))?;
         let destination = url_destination(&args.target)?;
@@ -609,7 +732,12 @@ async fn prepare(ctx: &EngineCtx, args: &FuzzStartArgs) -> Result<Prepared, Comm
     let lens: Vec<usize> = lists.iter().map(Vec::len).collect();
     let shape = Shape::new(args.mode, positions.len(), lens)
         .map_err(|e| usage(reasons::BAD_MODE, e.to_string()))?;
-    let baseline = args.baseline.unwrap_or(BASELINE_SAMPLES);
+    let default_baseline = if content_plan.is_some() {
+        content::DEFAULT_BASELINE
+    } else {
+        BASELINE_SAMPLES
+    };
+    let baseline = args.baseline.unwrap_or(default_baseline);
     let planned = shape.total();
     let estimate = baseline.saturating_add(planned);
     let job_plan = ctx.jobs.plan(estimate, args.max_requests);
@@ -621,7 +749,13 @@ async fn prepare(ctx: &EngineCtx, args: &FuzzStartArgs) -> Result<Prepared, Comm
                 "--max-requests {max_requests} leaves no payload after the {baseline} answers to the original: give more than {baseline}, or --baseline 0"
             ),
         )
-        .with_fix(rerun(args, "--baseline 0")));
+        .with_fix(if content_plan.is_some() {
+            // --baseline 0 is no fix for a preset: the made-up names are
+            // what it judges by.
+            rerun(args, &format!("--max-requests {}", baseline + 1))
+        } else {
+            rerun(args, "--baseline 0")
+        }));
     }
     let would_send = job_plan
         .would_send
@@ -649,14 +783,22 @@ async fn prepare(ctx: &EngineCtx, args: &FuzzStartArgs) -> Result<Prepared, Comm
         method: clip(&method),
         path,
         mode: args.mode.as_str().to_owned(),
-        source: positions.source().to_owned(),
+        source: if content_plan.is_some() {
+            content::PRESET.to_owned()
+        } else {
+            positions.source().to_owned()
+        },
         positions: positions.describe(),
-        payloads: args.payloads.iter().map(|p| clip(p)).collect(),
+        payloads: sources.iter().map(|p| clip(p)).collect(),
         planned,
         baseline_samples: baseline,
         max_requests,
         state_changing,
-        matching: matching.as_ref().map(|m| m.text().to_owned()),
+        matching: if content_plan.is_some() {
+            Some(content::rule_text(matching.as_ref().map(MatchRule::text)))
+        } else {
+            matching.as_ref().map(|m| m.text().to_owned())
+        },
         extract: extract.iter().map(|e| e.name().to_owned()).collect(),
         notes,
     };
@@ -670,7 +812,7 @@ async fn prepare(ctx: &EngineCtx, args: &FuzzStartArgs) -> Result<Prepared, Comm
     if let Some(secs) = args.max_time {
         spec = spec.max_time(Duration::from_secs(secs));
     }
-    // bn-2b2e: `--preset content` builds `positions` and `lists` here.
+    // bn-2b2e: `--preset content` builds `positions` and `lists` in `content_inputs`.
     // bn-2ouu: `--macro NAME --step N` runs the earlier steps before the job.
     Ok(Prepared {
         stored,
@@ -682,6 +824,7 @@ async fn prepare(ctx: &EngineCtx, args: &FuzzStartArgs) -> Result<Prepared, Comm
             baseline,
             matching,
             extract,
+            content: content_plan,
         },
         spec,
         session: if raw { None } else { chosen.reference },
@@ -711,11 +854,16 @@ fn dry_run(prepared: &Prepared) -> Reply<FuzzReport> {
     } else {
         String::new()
     };
+    let first = if report.source == content::PRESET {
+        "answers to made-up names"
+    } else {
+        "answers to the original"
+    };
     reply = reply.advise(Advice::new(
         AdviceLevel::Info,
         "dry-run",
         format!(
-            "nothing was sent; the run sends at most {} request(s) ({} answers to the original, then {} payload request(s)) and spends a unit for each{state}; {} unit(s) left of the pass ceiling",
+            "nothing was sent; the run sends at most {} request(s) ({} {first}, then {} payload request(s)) and spends a unit for each{state}; {} unit(s) left of the pass ceiling",
             report.units,
             report.baseline_samples,
             report.units.saturating_sub(report.baseline_samples),

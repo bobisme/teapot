@@ -963,7 +963,15 @@ pub const TOPICS: &[Topic] = &[
             ),
             step("Stop a run that goes on too long", "teapot fuzz stop"),
             // bn-2b2e: fuzz start --preset content.
-
+            step(
+                "Look for paths the site does not link: count the names under a directory first",
+                "teapot fuzz start http://app.example.test/app/ --preset content --dry-run",
+            ),
+            step(
+                "Run it: a row is found only if it differs from what a made-up name gets",
+                "teapot fuzz start http://app.example.test/app/ --preset content --wait",
+            ),
+            step("Read the paths found", "teapot fuzz results --matched"),
             // bn-2ouu: --macro NAME --step N on fuzz start and scan start.
         ],
     },
