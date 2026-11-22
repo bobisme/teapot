@@ -1,0 +1,86 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+List findings, duplicates grouped, with counts by severity
+
+Usage: teapot findings list [OPTIONS]
+
+Options:
+      --after <ID>
+          Continue after this id: the `after` of the `next-page` advice of the
+          call before (same filters).
+      --check <CHECK>
+          Only these check ids (`xss.reflected`); repeat or separate with commas.
+      --fail-on <SEVERITY>
+          Exit 3 (reason `findings`) when an open finding of this severity or
+          worse matches the filters.
+      --group <GROUP>
+          Only this group (a `group` value of a row).
+      --host <HOST>
+          Only this host (no case).
+      --job <JOB>
+          Only findings this job found (from `jobs list`).
+  -n, --limit <LIMIT>
+          Most rows, 1 to 1000. [default: 50]
+      --min-severity <SEVERITY>
+          Only this severity or worse.
+      --severity <SEVERITY>
+          Only these severities (`info`, `low`, `medium`, `high`, `critical`);
+          repeat the flag or separate with commas.
+      --state <open|dismissed|fixed|all>
+          Only these states (`open`, `dismissed`, `fixed`, or `all`). Default:
+          `open`.
+      --ungrouped
+          One row per finding, not per group.
+  -h, --help
+          Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Lists the findings of the project, by id. Findings of one check at the same point on several endpoints are one group (the group key is the check id and the point name): a grouped row names its first finding, how many findings and endpoints it holds and their ids; `--ungrouped` lists every finding. Only open findings are listed unless `--state` says otherwise (`dismissed`, `fixed`, `all`). Filters: `--severity` (repeat), `--min-severity`, `--check` (repeat), `--state` (repeat), `--host`, `--job`, `--group`. A value that is not one of the allowed ones is refused with the allowed values. The reply counts the matching findings by severity, whatever the page. `-n/--limit` bounds the page (default 50, at most 1000); `--after` continues it, and the `next-page` advice and a `Next:` line carry the command. `--fail-on <severity>` exits 3 with reason `findings` when an open finding of that severity or worse matches the filters, and 0 otherwise: a gate for CI. Titles and names come from checks and targets and are escaped in text. Read-only; works with or without a running engine.
+
+Examples:
+  # The open findings, grouped
+  teapot findings list
+
+  # Medium and worse, one row per finding
+  teapot findings list --min-severity medium --ungrouped
+
+  # One check on one host
+  teapot findings list --check xss.reflected --host app.example.test
+
+  # What was dismissed
+  teapot findings list --state dismissed
+
+  # Fail a CI run on a high
+  teapot findings list --fail-on high
+
+  # As JSON for an agent
+  teapot findings list --json
+
+Agent workflow:
+  # List the findings
+  teapot findings list --json
+  {"findings":{"grouped":true,"total":3,"counts":{"critical":0,"high":1,"medium":2,"low":0,"info":0},"rows":[{"id":4,"check":"xss.reflected","severity":"high","host":"app.example.test","path":"/search","point":"q","findings":2,"ids":[4,7],...}],"more":false},"advice":[{"level":"info","type":"next","message":"teapot findings show 4","command":"teapot findings show 4"}]}
+
+  # Read one
+  teapot findings show 4
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

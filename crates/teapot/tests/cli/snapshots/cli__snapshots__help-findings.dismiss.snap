@@ -1,0 +1,54 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Dismiss a finding with a reason; it stays dismissed when found again
+
+Usage: teapot findings dismiss [OPTIONS] --reason <TEXT> <ID|FINGERPRINT>
+
+Arguments:
+  <ID|FINGERPRINT>  The finding's id or fingerprint.
+
+Options:
+      --reason <TEXT>  Why it is not a problem (at most 4 KiB).
+  -h, --help           Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Marks the finding (id or fingerprint) dismissed with your reason. A dismissed fingerprint that a later scan finds again stays dismissed (its seen count and evidence still grow), so it does not come back into `findings list`; `findings list --state dismissed` shows what was dismissed and why. It never asks for a confirmation: it deletes nothing. Dismissing a dismissed finding changes nothing and says `already dismissed`, with the reason it has. With no engine running the command takes the project lock; with one it writes through the engine's store writer, and the findings count in the header follows.
+
+Examples:
+  # Dismiss a finding
+  teapot findings dismiss 4 --reason "test account, not a real user"
+
+  # As JSON for an agent
+  teapot findings dismiss 4 --reason "accepted risk" --json
+
+Agent workflow:
+  # Read it first
+  teapot findings show 4
+
+  # Dismiss it
+  teapot findings dismiss 4 --reason "accepted risk" --json
+  {"finding":{"id":4,"state":"dismissed","reason":"accepted risk","changed":true,"result":"dismissed",...},"advice":[...]}
+
+  # See what is left
+  teapot findings list
+
+Changes state; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

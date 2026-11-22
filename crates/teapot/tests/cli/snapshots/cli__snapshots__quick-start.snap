@@ -42,6 +42,9 @@ Commands:
   teapot decode                  Decode text, detecting the encoding unless told
   teapot doctor                  Check the installation and say what is wrong
   teapot encode                  Encode text as base64, URL, hex or HTML
+  teapot findings dismiss        Dismiss a finding with a reason; it stays dismissed when found again
+  teapot findings list           List findings, duplicates grouped, with counts by severity
+  teapot findings show           Show one finding: where, how sure, its evidence flows and what to do next
   teapot flows delete            Delete flows and the bodies only they hold
   teapot flows diff              Compare two flows
   teapot flows export            Export flows as HAR, curl, HTTPie or raw

@@ -1,3 +1,1191 @@
-//! Handlers of `findings list|show|dismiss` (offline from the store too;
-//! `dismiss` through the writer). Owner: bn-2abw (M5, notes/m5-layout.md).
-//! Types: `teapot_api::commands::findings`.
+//! Handlers of `findings list|show|dismiss`.
+//!
+//! Owner: bn-2abw (M5, notes/m5-layout.md). Types:
+//! `teapot_api::commands::findings`; rows: `teapot_store::findings`.
+//!
+//! # Reading
+//!
+//! `list` and `show` open `project.db` read-only in both contexts (an
+//! engine and no engine), as `sessions list` does. Everything printed comes
+//! from the store, which holds text the recorder redacted
+//! (`crate::findings`); it is masked again here with the export redaction
+//! rules ([`Mask`]) unless `show --values` says otherwise, so a value that
+//! reached the store another way is still not printed. Text pages escape
+//! everything that is not printable ASCII (titles and details come from
+//! scripts and responses).
+//!
+//! # Writing
+//!
+//! `dismiss` follows `flows tag` and `sessions remove` (one rule for every
+//! command that writes `project.db`): with an engine it is a job for the
+//! store writer thread (`CaptureHandle::run_on_writer`); with no engine the
+//! process takes the engine lock, opens a write connection, writes and lets
+//! go (`engine-running` when an engine holds it). The read that decides
+//! `already dismissed` runs inside the same job as the write, so two
+//! dismissals cannot both claim to have changed it.
+//!
+//! # Grouping
+//!
+//! The store pages findings by id. A grouped list reads every match once
+//! (at most [`MAX_SCANNED`] rows), builds the groups in the order of their
+//! first finding and cuts the page from that: a page boundary never splits
+//! a group, and the cursor is the id of the page's last group's first
+//! finding.
+
+use std::collections::{BTreeSet, HashMap};
+use std::fmt::Write as _;
+use std::future::{Future, ready};
+
+use serde_json::{Map, Value};
+use teapot_api::commands::findings::{
+    DEFAULT_LIMIT, EvidenceFlow, FindingDetail, FindingDismissed, FindingEndpoint, FindingListRow,
+    FindingPoint, FindingRepro, FindingsDismiss, FindingsDismissArgs, FindingsList,
+    FindingsListArgs, FindingsListed, FindingsShow, FindingsShowArgs, MAX_EVIDENCE, MAX_LIMIT,
+    MAX_REASON, SeverityCounts,
+};
+use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply};
+use teapot_core::filter::error::nearest;
+use teapot_core::findings::{FindingState, Fingerprint, Severity, UnknownName};
+use teapot_store::annotate::Connection;
+use teapot_store::budget::GcError;
+use teapot_store::export::redact::{MASK, Redactor};
+use teapot_store::findings::{self as store, EvidenceRow, FindingError, FindingQuery, FindingRow};
+use teapot_store::lock::{EngineLock, LockError};
+use teapot_store::open::{self, OpenError};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+use super::Offline;
+use super::flows::shell_word;
+use super::projects::{ProjectCtx, existing};
+use crate::clock::{SharedClock, SystemClock};
+use crate::engine::EngineCtx;
+
+/// Rows a grouped list reads at most to build its groups.
+pub const MAX_SCANNED: usize = 100_000;
+
+/// Ids a group row names at most.
+const GROUP_IDS: usize = 20;
+
+/// The width of a text page.
+const WIDTH: usize = 80;
+
+/// The deepest JSON the print-time mask walks; below it a value is masked.
+const MASK_DEPTH: usize = 16;
+
+// ---- Context --------------------------------------------------------------------
+
+/// A context that reads the store and can write findings: through the
+/// engine's store writer, or directly under the engine lock.
+pub(crate) trait FindingsHost: ProjectCtx {
+    /// "Now", for the time a dismissal is written.
+    fn clock(&self) -> SharedClock {
+        SystemClock::shared()
+    }
+
+    /// Runs `job` where writes to `project.db` happen in this context.
+    fn write<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Connection) -> R + Send + 'static,
+    ) -> Result<R, CommandError>;
+
+    /// Findings were dismissed: a running engine refreshes the counts of its
+    /// header. Offline there is none.
+    fn changed(&self) {}
+}
+
+impl FindingsHost for Offline {
+    fn write<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Connection) -> R + Send + 'static,
+    ) -> Result<R, CommandError> {
+        let dir = existing(self)?;
+        let lock = EngineLock::acquire(
+            &dir.lock_path(),
+            &format!("findings-{}", std::process::id()),
+        )
+        .map_err(|e| lock_error(&e))?;
+        let mut conn = open::open_write(&dir, &lock).map_err(|e| open_error(&e))?;
+        Ok(job(&mut conn))
+    }
+}
+
+impl FindingsHost for EngineCtx {
+    fn clock(&self) -> SharedClock {
+        self.clock.clone()
+    }
+
+    fn write<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Connection) -> R + Send + 'static,
+    ) -> Result<R, CommandError> {
+        self.capture
+            .run_on_writer(move |conn, _blobs, _gate, _rows| job(conn))
+            .map_err(|e| match e {
+                GcError::WriterGone => CommandError::system(
+                    "capture-not-running",
+                    "the store writer is not running, so the engine cannot change findings",
+                )
+                .with_fix("teapot proxy capture resume"),
+                GcError::Busy | GcError::Timeout => CommandError::system(
+                    "writer-busy",
+                    "the store writer did not take the change in time; try again",
+                ),
+                GcError::Blob(e) => CommandError::system("store-error", e.to_string()),
+            })
+    }
+
+    /// The header count follows a dismissal (bn-89xq's recorder rereads the
+    /// open counts by severity from the store).
+    fn changed(&self) {
+        if let Err(e) = self.findings.refresh_counts() {
+            tracing::warn!(error = %e, "findings: the open counts were not refreshed after a dismissal");
+        }
+    }
+}
+
+// ---- Errors ---------------------------------------------------------------------
+
+fn lock_error(error: &LockError) -> CommandError {
+    match error {
+        LockError::Held { .. } => {
+            CommandError::system("engine-running", error.to_string()).with_fix("teapot proxy stop")
+        }
+        other => CommandError::system("engine-lock", other.to_string()),
+    }
+}
+
+fn open_error(error: &OpenError) -> CommandError {
+    CommandError::system("project-unreadable", error.to_string()).with_fix("teapot projects verify")
+}
+
+fn sql_error(error: &impl std::fmt::Display) -> CommandError {
+    CommandError::system("store-error", error.to_string()).with_fix("teapot projects verify")
+}
+
+fn finding_error(error: &FindingError) -> CommandError {
+    match error {
+        FindingError::Invalid(message) => CommandError::usage("invalid-finding-text", message),
+        other => CommandError::system("store-error", other.to_string())
+            .with_fix("teapot projects verify"),
+    }
+}
+
+fn reader(ctx: &impl ProjectCtx) -> Result<Connection, CommandError> {
+    let dir = existing(ctx)?;
+    open::open_read(&dir).map_err(|e| open_error(&e))
+}
+
+fn no_such_finding(what: &str) -> CommandError {
+    CommandError::usage(
+        "no-such-finding",
+        format!("there is no finding {what}; `findings list --state all` lists every finding"),
+    )
+    .with_fix("teapot findings list")
+}
+
+// ---- Arguments ------------------------------------------------------------------
+
+/// The comma-separated words of repeated flag values.
+fn words(values: &[String]) -> Vec<&str> {
+    values
+        .iter()
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// A bad flag value: what is allowed, and the nearest allowed word.
+fn bad_value(flag: &str, error: &UnknownName, allowed: &[&str]) -> CommandError {
+    let hint = nearest(&error.name, allowed.iter().copied())
+        .map_or_else(String::new, |n| format!("; did you mean `{n}`?"));
+    let reason = match flag {
+        "severity" => "bad-severity",
+        "min-severity" => "bad-min-severity",
+        "fail-on" => "bad-fail-on",
+        _ => "bad-state",
+    };
+    CommandError::usage(
+        reason,
+        format!(
+            "--{flag}: `{}` is not a {}; allowed: {}{hint}",
+            error.name.escape_debug(),
+            error.what,
+            error.expected
+        ),
+    )
+}
+
+fn severity(flag: &str, word: &str) -> Result<Severity, CommandError> {
+    word.parse::<Severity>().map_err(|e| {
+        let allowed: Vec<&str> = Severity::ALL.iter().map(|s| s.as_str()).collect();
+        bad_value(flag, &e, &allowed)
+    })
+}
+
+/// The states `--state` names; empty means open, `all` means every state.
+fn states(values: &[String]) -> Result<Vec<FindingState>, CommandError> {
+    let words = words(values);
+    if words.is_empty() {
+        return Ok(vec![FindingState::Open]);
+    }
+    let mut out = Vec::new();
+    for word in words {
+        if word == "all" {
+            return Ok(Vec::new());
+        }
+        let state = word.parse::<FindingState>().map_err(|e| {
+            let mut allowed: Vec<&str> = FindingState::ALL.iter().map(|s| s.as_str()).collect();
+            allowed.push("all");
+            let mut error = e;
+            error.expected = "open, dismissed, fixed, all";
+            bad_value("state", &error, &allowed)
+        })?;
+        if !out.contains(&state) {
+            out.push(state);
+        }
+    }
+    Ok(out)
+}
+
+/// What `--severity`, `--check` and the rest select, parsed.
+struct Filters {
+    severities: Vec<Severity>,
+    min: Option<Severity>,
+    checks: Vec<String>,
+    states: Vec<FindingState>,
+    fail_on: Option<Severity>,
+}
+
+fn filters(args: &FindingsListArgs) -> Result<Filters, CommandError> {
+    if args.limit == 0 || args.limit > MAX_LIMIT {
+        return Err(CommandError::usage(
+            "bad-limit",
+            format!("--limit is 1 to {MAX_LIMIT}, not {}", args.limit),
+        ));
+    }
+    let mut severities = Vec::new();
+    for word in words(&args.severity) {
+        let s = severity("severity", word)?;
+        if !severities.contains(&s) {
+            severities.push(s);
+        }
+    }
+    Ok(Filters {
+        severities,
+        min: args
+            .min_severity
+            .as_deref()
+            .map(|w| severity("min-severity", w.trim()))
+            .transpose()?,
+        checks: words(&args.check).into_iter().map(str::to_owned).collect(),
+        states: states(&args.state)?,
+        fail_on: args
+            .fail_on
+            .as_deref()
+            .map(|w| severity("fail-on", w.trim()))
+            .transpose()?,
+    })
+}
+
+/// A finding named by id or by fingerprint.
+enum Target {
+    Id(i64),
+    Fingerprint(Fingerprint),
+}
+
+fn target(text: &str) -> Result<Target, CommandError> {
+    let text = text.trim();
+    if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
+        return text
+            .parse::<i64>()
+            .map(Target::Id)
+            .map_err(|_| no_such_finding(text));
+    }
+    text.parse::<Fingerprint>().map(Target::Fingerprint).map_err(|_| {
+        CommandError::usage(
+            "bad-finding",
+            format!(
+                "`{}` is neither a finding id (a number from `findings list`) nor a fingerprint (f1- and 32 hex digits)",
+                text.chars().take(48).collect::<String>().escape_debug()
+            ),
+        )
+        .with_fix("teapot findings list")
+    })
+}
+
+fn find(conn: &Connection, target: &Target) -> Result<Option<FindingRow>, CommandError> {
+    match target {
+        Target::Id(id) => store::get(conn, *id),
+        Target::Fingerprint(f) => store::get_by_fingerprint(conn, f),
+    }
+    .map_err(|e| sql_error(&e))
+}
+
+// ---- Masking and text -------------------------------------------------------------
+
+/// The print-time mask: the export redaction rules over free text and JSON.
+struct Mask {
+    on: bool,
+    redactor: Redactor,
+}
+
+impl Mask {
+    fn new(on: bool) -> Self {
+        Self {
+            on,
+            redactor: Redactor::standard(),
+        }
+    }
+
+    fn text(&self, text: &str) -> String {
+        if self.on {
+            self.redactor.text(text)
+        } else {
+            text.to_owned()
+        }
+    }
+
+    fn json(&self, value: &Value) -> Value {
+        if self.on {
+            self.walk(value, 0)
+        } else {
+            value.clone()
+        }
+    }
+
+    fn walk(&self, value: &Value, depth: usize) -> Value {
+        if depth > MASK_DEPTH {
+            return Value::String(String::from_utf8_lossy(MASK).into_owned());
+        }
+        match value {
+            Value::String(s) => Value::String(self.redactor.text(s)),
+            Value::Array(items) => {
+                Value::Array(items.iter().map(|v| self.walk(v, depth + 1)).collect())
+            }
+            Value::Object(map) => {
+                let mut out = Map::new();
+                for (k, v) in map {
+                    let hidden = self.redactor.is_sensitive_name(k.as_bytes())
+                        && !matches!(v, Value::Null | Value::Bool(_));
+                    out.insert(
+                        self.redactor.text(k),
+                        if hidden {
+                            Value::String(String::from_utf8_lossy(MASK).into_owned())
+                        } else {
+                            self.walk(v, depth + 1)
+                        },
+                    );
+                }
+                Value::Object(out)
+            }
+            other => other.clone(),
+        }
+    }
+}
+
+/// `text` as printable ASCII on one line: whitespace runs are one space,
+/// everything else that is not printable ASCII is `\u{..}`.
+fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut space = false;
+    for c in text.chars() {
+        if c.is_whitespace() && (c == ' ' || c.is_control() || !c.is_ascii()) {
+            if !space && !out.is_empty() {
+                out.push(' ');
+            }
+            space = true;
+            continue;
+        }
+        space = false;
+        if c.is_ascii_graphic() || c == ' ' {
+            out.push(c);
+        } else {
+            let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// `text` (plain) broken at spaces into lines of at most `width`; a word
+/// longer than that is cut.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for mut word in text.split(' ').filter(|w| !w.is_empty()) {
+        loop {
+            let used = line.len();
+            if used == 0 && word.len() <= width {
+                line.push_str(word);
+                break;
+            }
+            if used > 0 && used + 1 + word.len() <= width {
+                line.push(' ');
+                line.push_str(word);
+                break;
+            }
+            if used > 0 {
+                lines.push(std::mem::take(&mut line));
+                continue;
+            }
+            // All ASCII here, so a byte cut is a character cut.
+            let (head, tail) = word.split_at(width);
+            lines.push(head.to_owned());
+            word = tail;
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+/// A JSON value on one line: scalars as they are, containers as
+/// `key=value, ...` and `(a; b)`.
+fn compact(value: &Value) -> String {
+    match value {
+        Value::Null => "-".to_owned(),
+        Value::String(s) => plain(s),
+        Value::Array(items) => items
+            .iter()
+            .map(|v| match v {
+                Value::Array(_) | Value::Object(_) => format!("({})", compact(v)),
+                other => compact(other),
+            })
+            .collect::<Vec<_>>()
+            .join("; "),
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| {
+                let inner = match v {
+                    Value::Array(_) | Value::Object(_) => format!("({})", compact(v)),
+                    other => compact(other),
+                };
+                format!("{}={inner}", plain(k))
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        other => other.to_string(),
+    }
+}
+
+// ---- Rows -----------------------------------------------------------------------
+
+fn time_text(at: OffsetDateTime) -> String {
+    at.format(&Rfc3339).unwrap_or_default()
+}
+
+fn point_text(row: &FindingRow, key: &str) -> Option<String> {
+    row.point
+        .as_ref()
+        .and_then(|p| p.point.get(key))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+}
+
+fn list_row(row: &FindingRow) -> FindingListRow {
+    FindingListRow {
+        id: row.id,
+        fingerprint: row.fingerprint.to_string(),
+        check: row.check_id.clone(),
+        severity: row.severity.as_str().to_owned(),
+        confidence: row.confidence.as_str().to_owned(),
+        state: row.state.as_str().to_owned(),
+        title: row.title.clone(),
+        host: row.endpoint.host.clone(),
+        method: row.endpoint.method.clone(),
+        path: row.endpoint.template.clone(),
+        point: point_text(row, "name"),
+        seen: row.seen_count,
+        group: row.group_key.clone(),
+        findings: 1,
+        endpoints: 1,
+        ids: vec![row.id],
+        last_seen: time_text(row.last_seen_at),
+    }
+}
+
+// ---- list -----------------------------------------------------------------------
+
+/// A group being built: its first finding's row and what the others add.
+struct Group {
+    row: FindingListRow,
+    worst: Severity,
+    shapes: BTreeSet<String>,
+}
+
+fn query<'a>(f: &'a Filters, args: &'a FindingsListArgs) -> FindingQuery<'a> {
+    FindingQuery {
+        severities: &f.severities,
+        min_severity: f.min,
+        checks: &f.checks,
+        states: &f.states,
+        host: args.host.as_deref(),
+        job: args.job,
+        group: args.group.as_deref(),
+        after: None,
+        limit: 0,
+    }
+}
+
+/// The matches by severity: the filters with each severity in turn.
+fn counts(conn: &Connection, base: &FindingQuery<'_>) -> Result<SeverityCounts, CommandError> {
+    let mut out = SeverityCounts::default();
+    for s in Severity::ALL {
+        let one = [*s];
+        let n = if (base.severities.is_empty() || base.severities.contains(s))
+            && base.min_severity.is_none_or(|min| *s >= min)
+        {
+            store::count(
+                conn,
+                &FindingQuery {
+                    severities: &one,
+                    min_severity: None,
+                    ..*base
+                },
+            )
+            .map_err(|e| sql_error(&e))?
+        } else {
+            0
+        };
+        match s {
+            Severity::Critical => out.critical = n,
+            Severity::High => out.high = n,
+            Severity::Medium => out.medium = n,
+            Severity::Low => out.low = n,
+            Severity::Info => out.info = n,
+        }
+    }
+    Ok(out)
+}
+
+/// The command for the page after `after`, with the filters of `args`.
+fn page_command(args: &FindingsListArgs, after: i64) -> String {
+    let mut cmd = String::from("teapot findings list");
+    for (flag, values) in [
+        ("--severity", &args.severity),
+        ("--check", &args.check),
+        ("--state", &args.state),
+    ] {
+        for v in values {
+            let _ = write!(cmd, " {flag} {}", shell_word(v));
+        }
+    }
+    for (flag, value) in [
+        ("--min-severity", &args.min_severity),
+        ("--host", &args.host),
+        ("--group", &args.group),
+        ("--fail-on", &args.fail_on),
+    ] {
+        if let Some(v) = value {
+            let _ = write!(cmd, " {flag} {}", shell_word(v));
+        }
+    }
+    if let Some(job) = args.job {
+        let _ = write!(cmd, " --job {job}");
+    }
+    if args.ungrouped {
+        cmd.push_str(" --ungrouped");
+    }
+    if args.limit != DEFAULT_LIMIT {
+        let _ = write!(cmd, " --limit {}", args.limit);
+    }
+    let _ = write!(cmd, " --after {after}");
+    cmd
+}
+
+/// `--fail-on`: the open findings at or above the threshold under the
+/// filters; `None` without the flag.
+fn failing_count(
+    conn: &Connection,
+    f: &Filters,
+    base: &FindingQuery<'_>,
+) -> Result<Option<u64>, CommandError> {
+    let Some(threshold) = f.fail_on else {
+        return Ok(None);
+    };
+    let open = [FindingState::Open];
+    // Only an open finding fails a run, whatever `--state` lists.
+    if !(f.states.is_empty() || f.states.contains(&FindingState::Open)) {
+        return Ok(Some(0));
+    }
+    store::count(
+        conn,
+        &FindingQuery {
+            states: &open,
+            min_severity: Some(f.min.map_or(threshold, |m| m.max(threshold))),
+            ..*base
+        },
+    )
+    .map(Some)
+    .map_err(|e| sql_error(&e))
+}
+
+/// The page of `args` over `conn`.
+///
+/// # Errors
+///
+/// A usage error for a bad filter value or limit; a system error when the
+/// store cannot be read.
+pub fn list_reply(
+    conn: &Connection,
+    args: &FindingsListArgs,
+) -> Result<Reply<FindingsListed>, CommandError> {
+    let f = filters(args)?;
+    let base = query(&f, args);
+    let total = store::count(conn, &base).map_err(|e| sql_error(&e))?;
+    let counts = counts(conn, &base)?;
+    let limit = args.limit as usize;
+    let after = args
+        .after
+        .map_or(0, |a| i64::try_from(a).unwrap_or(i64::MAX));
+
+    let failing = failing_count(conn, &f, &base)?;
+
+    let mut notes: Vec<Advice> = Vec::new();
+    let (mut rows, more, groups) = if args.ungrouped {
+        let mut page = store::list(
+            conn,
+            &FindingQuery {
+                after: Some(after),
+                limit: limit + 1,
+                ..base
+            },
+        )
+        .map_err(|e| sql_error(&e))?;
+        let more = page.len() > limit;
+        page.truncate(limit);
+        (page.iter().map(list_row).collect::<Vec<_>>(), more, None)
+    } else {
+        grouped(conn, &base, after, limit, &mut notes)?
+    };
+    // The store's text is masked again at print time.
+    let mask = Mask::new(true);
+    for row in &mut rows {
+        row.title = mask.text(&row.title);
+    }
+
+    let cursor = rows.last().map(|r| r.id);
+    let first = rows.first().cloned();
+    let mut reply = Reply::new(FindingsListed {
+        grouped: !args.ungrouped,
+        total,
+        groups,
+        counts,
+        failing,
+        more,
+        rows,
+    });
+    for note in notes {
+        reply = reply.advise(note);
+    }
+    if more && let Some(cursor) = cursor {
+        reply = reply.advise(
+            Advice::new(AdviceLevel::Info, "next-page", format!("after {cursor}"))
+                .with_command(page_command(args, cursor)),
+        );
+    }
+    if let Some(first) = &first {
+        reply = reply.next(format!("teapot findings show {}", first.id));
+        if first.findings > 1
+            && let Some(group) = &first.group
+        {
+            reply = reply.advise(
+                Advice::new(
+                    AdviceLevel::Info,
+                    "group",
+                    format!("{} findings share this group", first.findings),
+                )
+                .with_command(format!(
+                    "teapot findings list --group {} --ungrouped",
+                    shell_word(group)
+                )),
+            );
+        }
+    } else {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "no-findings",
+            if total == 0 && args.after.is_none() {
+                "no finding matches; `--state all` includes dismissed and fixed ones"
+            } else {
+                "no more findings"
+            },
+        ));
+    }
+    if let (Some(threshold), Some(n)) = (f.fail_on, failing)
+        && n > 0
+    {
+        reply = reply.fail_gate(
+            "findings",
+            format!(
+                "{n} open finding(s) of severity {} or worse",
+                threshold.as_str()
+            ),
+        );
+    }
+    Ok(reply)
+}
+
+/// The groups after `after`, at most `limit`, and whether more follow.
+fn grouped(
+    conn: &Connection,
+    base: &FindingQuery<'_>,
+    after: i64,
+    limit: usize,
+    notes: &mut Vec<Advice>,
+) -> Result<(Vec<FindingListRow>, bool, Option<u64>), CommandError> {
+    let mut order: Vec<Group> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut scanned = 0usize;
+    let mut cursor: Option<i64> = None;
+    let mut cut = false;
+    loop {
+        let page = store::list(
+            conn,
+            &FindingQuery {
+                after: cursor,
+                limit: store::MAX_PAGE,
+                ..*base
+            },
+        )
+        .map_err(|e| sql_error(&e))?;
+        let Some(last) = page.last().map(|r| r.id) else {
+            break;
+        };
+        let full = page.len() >= store::MAX_PAGE;
+        for row in &page {
+            // A finding with no group key is a group of its own.
+            let key = row
+                .group_key
+                .clone()
+                .unwrap_or_else(|| format!("#{}", row.id));
+            if let Some(&at) = index.get(&key) {
+                let g = &mut order[at];
+                g.row.findings += 1;
+                if g.row.ids.len() < GROUP_IDS {
+                    g.row.ids.push(row.id);
+                }
+                g.worst = g.worst.max(row.severity);
+                g.shapes.insert(row.endpoint.shape_key.clone());
+            } else {
+                index.insert(key, order.len());
+                order.push(Group {
+                    row: list_row(row),
+                    worst: row.severity,
+                    shapes: BTreeSet::from([row.endpoint.shape_key.clone()]),
+                });
+            }
+        }
+        scanned += page.len();
+        cursor = Some(last);
+        if !full {
+            break;
+        }
+        if scanned >= MAX_SCANNED {
+            cut = true;
+            break;
+        }
+    }
+    if cut {
+        notes.push(Advice::new(
+            AdviceLevel::Warn,
+            "scan-stopped",
+            format!(
+                "grouping stopped after {MAX_SCANNED} findings; narrow the filters or use --ungrouped"
+            ),
+        ));
+    }
+    let groups = order.len() as u64;
+    let mut rows: Vec<FindingListRow> = order
+        .into_iter()
+        .filter(|g| g.row.id > after)
+        .map(|g| {
+            let mut row = g.row;
+            g.worst.as_str().clone_into(&mut row.severity);
+            row.endpoints = g.shapes.len() as u64;
+            row
+        })
+        .collect();
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    Ok((rows, more, Some(groups)))
+}
+
+// ---- show -----------------------------------------------------------------------
+
+fn evidence_flow(row: &EvidenceRow, mask: &Mask) -> EvidenceFlow {
+    EvidenceFlow {
+        flow: row.flow.map(|f| f.0),
+        role: row.role.as_str().to_owned(),
+        job: row.job,
+        note: mask.json(&row.note),
+        at: time_text(row.at),
+    }
+}
+
+fn section(page: &mut String, title: &str, body: &str) {
+    if body.is_empty() {
+        return;
+    }
+    let _ = writeln!(page, "\n{title}");
+    for line in wrap(&plain(body), WIDTH - 2) {
+        let _ = writeln!(page, "  {line}");
+    }
+}
+
+/// One `label  value` line of the page's header, the value wrapped under
+/// itself.
+fn fact(page: &mut String, label: &str, value: &str) {
+    const LABEL: usize = 13;
+    let mut lines = wrap(&plain(value), WIDTH - 2 - LABEL).into_iter();
+    let _ = writeln!(
+        page,
+        "  {label:<LABEL$}{}",
+        lines.next().unwrap_or_default()
+    );
+    for line in lines {
+        let _ = writeln!(page, "  {:<LABEL$}{line}", "");
+    }
+}
+
+/// The page `findings show` prints in text.
+fn page(d: &FindingDetail) -> String {
+    let mut page = String::new();
+    let title = wrap(&plain(&d.title), WIDTH - 2);
+    let _ = writeln!(page, "Finding {}", d.id);
+    for line in &title {
+        let _ = writeln!(page, "  {line}");
+    }
+    page.push('\n');
+    fact(
+        &mut page,
+        "severity",
+        &format!("{} ({})", d.severity, d.confidence),
+    );
+    fact(&mut page, "check", &d.check);
+    fact(&mut page, "state", &d.state);
+    if let Some(reason) = &d.dismissed_reason {
+        fact(&mut page, "reason", reason);
+    }
+    let e = &d.endpoint;
+    fact(
+        &mut page,
+        "endpoint",
+        &format!(
+            "{} {}://{}:{}{}",
+            e.method, e.scheme, e.host, e.port, e.path
+        ),
+    );
+    if let Some(p) = &d.point {
+        fact(
+            &mut page,
+            "point",
+            &format!(
+                "{} ({})",
+                p.name.as_deref().unwrap_or("-"),
+                p.location.as_deref().unwrap_or("-")
+            ),
+        );
+        fact(&mut page, "point id", &p.id);
+    }
+    if let Some(group) = &d.group {
+        fact(&mut page, "group", group);
+    }
+    fact(
+        &mut page,
+        "seen",
+        &format!("{} time(s), last {}", d.seen, d.last_seen),
+    );
+    if !d.jobs.is_empty() {
+        fact(
+            &mut page,
+            "jobs",
+            &d.jobs
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+    }
+    if let Some(session) = &d.session {
+        fact(&mut page, "session", session);
+    }
+    fact(&mut page, "fingerprint", &d.fingerprint);
+    section(&mut page, "Description", &d.description);
+    section(&mut page, "Remediation", &d.remediation);
+    if d.detail.as_object().is_some_and(|m| !m.is_empty()) {
+        section(&mut page, "Detail", &compact(&d.detail));
+    }
+    let r = &d.reproduction;
+    let mut repro = r.state.clone();
+    if let Some(flow) = r.flow {
+        let _ = write!(repro, ", flow {flow}");
+    }
+    if let Some(verify) = &r.verify {
+        let _ = write!(repro, ", verify {verify}");
+    }
+    section(&mut page, "Reproduction", &repro);
+    if let Some(note) = &r.note {
+        let text = compact(note);
+        if text != "-" {
+            for line in wrap(&text, WIDTH - 4) {
+                let _ = writeln!(page, "    {line}");
+            }
+        }
+    }
+    evidence_section(&mut page, d);
+    page
+}
+
+/// The evidence flows of the page: each flow with its role and job, then
+/// the note the recorder wrote for it.
+fn evidence_section(page: &mut String, d: &FindingDetail) {
+    if d.evidence.is_empty() {
+        return;
+    }
+    let _ = writeln!(page, "\nEvidence");
+    for ev in &d.evidence {
+        let flow = ev
+            .flow
+            .map_or_else(|| "(no flow)".to_owned(), |f| format!("flow {f}"));
+        let job = ev.job.map_or_else(String::new, |j| format!("  job {j}"));
+        let _ = writeln!(page, "  {flow}  {}{job}", ev.role);
+        let note = compact(&ev.note);
+        if note != "-" && note != "(-)" && !note.is_empty() {
+            for line in wrap(&note, WIDTH - 4) {
+                let _ = writeln!(page, "    {line}");
+            }
+        }
+    }
+    if d.evidence_more {
+        let _ = writeln!(page, "  and more (the first {MAX_EVIDENCE} are listed)");
+    }
+}
+
+/// `findings show` of `args.target` over `conn`.
+///
+/// # Errors
+///
+/// A usage error for a target that is neither id nor fingerprint, or that
+/// names no finding; a system error when the store cannot be read.
+pub fn show_reply(
+    conn: &Connection,
+    args: &FindingsShowArgs,
+) -> Result<Reply<FindingDetail>, CommandError> {
+    let found = find(conn, &target(&args.target)?)?
+        .ok_or_else(|| no_such_finding(&plain(args.target.trim())))?;
+    let mask = Mask::new(!args.values);
+    let rows = store::evidence(conn, found.id, MAX_EVIDENCE + 1).map_err(|e| sql_error(&e))?;
+    let more = rows.len() > MAX_EVIDENCE;
+    let evidence: Vec<EvidenceFlow> = rows
+        .iter()
+        .take(MAX_EVIDENCE)
+        .map(|r| evidence_flow(r, &mask))
+        .collect();
+    let mut jobs: BTreeSet<u64> = BTreeSet::new();
+    jobs.extend(found.first_job);
+    jobs.extend(found.last_job);
+    jobs.extend(rows.iter().filter_map(|r| r.job));
+    let first_flow = rows
+        .iter()
+        .find(|r| r.role == teapot_core::findings::EvidenceRole::Evidence && r.flow.is_some())
+        .or_else(|| rows.iter().find(|r| r.flow.is_some()))
+        .and_then(|r| r.flow);
+    let e = &found.endpoint;
+    let mut detail = FindingDetail {
+        id: found.id,
+        fingerprint: found.fingerprint.to_string(),
+        check: found.check_id.clone(),
+        severity: found.severity.as_str().to_owned(),
+        confidence: found.confidence.as_str().to_owned(),
+        state: found.state.as_str().to_owned(),
+        source: found.source.as_str().to_owned(),
+        title: mask.text(&found.title),
+        description: mask.text(&found.description),
+        remediation: mask.text(&found.remediation),
+        endpoint: FindingEndpoint {
+            scheme: e.scheme.clone(),
+            host: e.host.clone(),
+            port: e.port,
+            method: e.method.clone(),
+            path: e.template.clone(),
+            shape: e.shape_key.clone(),
+        },
+        point: found.point.as_ref().map(|p| FindingPoint {
+            id: p.id.clone(),
+            name: point_text(&found, "name"),
+            location: point_text(&found, "location"),
+            class: point_text(&found, "class"),
+        }),
+        group: found.group_key.clone(),
+        session: found.session.clone(),
+        seen: found.seen_count,
+        first_seen: time_text(found.first_seen_at),
+        last_seen: time_text(found.last_seen_at),
+        jobs: jobs.into_iter().collect(),
+        dismissed_reason: found.dismissed_reason.as_deref().map(|r| mask.text(r)),
+        dismissed_at: found.dismissed_at.map(time_text),
+        note: found.note.as_deref().map(|n| mask.text(n)),
+        detail: mask.json(&found.detail),
+        reproduction: FindingRepro {
+            state: found.repro_state.clone(),
+            flow: found.repro_flow.map(|f| f.0),
+            note: found.repro_note.as_ref().map(|n| mask.json(n)),
+            verify: found.verify_state.clone(),
+            verified_at: found.verified_at.map(time_text),
+        },
+        evidence,
+        evidence_more: more,
+        values_shown: args.values,
+        text: String::new(),
+    };
+    detail.text = page(&detail);
+    let mut reply = Reply::new(detail);
+    reply = match first_flow {
+        Some(flow) => reply.next(format!("teapot flows show {flow}")),
+        None => reply.next("teapot findings list"),
+    };
+    if args.values {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            "sensitive-output",
+            "this output was printed without the print-time mask: keep it out of reports, tickets and chats",
+        ));
+    }
+    Ok(reply)
+}
+
+// ---- dismiss --------------------------------------------------------------------
+
+/// What the writer job found and did.
+enum Dismissal {
+    Missing,
+    Already(FindingRow),
+    Done(FindingRow),
+}
+
+fn dismiss_reply<C: FindingsHost>(
+    ctx: &C,
+    args: &FindingsDismissArgs,
+) -> Result<Reply<FindingDismissed>, CommandError> {
+    let reason = args.reason.trim().to_owned();
+    if reason.is_empty() {
+        return Err(CommandError::usage(
+            "no-reason",
+            "say why with --reason TEXT: a dismissal without a reason cannot be reviewed later",
+        ));
+    }
+    if reason.len() > MAX_REASON {
+        return Err(CommandError::usage(
+            "reason-too-long",
+            format!("--reason is at most {MAX_REASON} bytes"),
+        ));
+    }
+    let wanted = target(&args.target)?;
+    let now = ctx.clock().now_utc();
+    let done = ctx.write(move |conn| -> Result<Dismissal, CommandError> {
+        let Some(row) = find(conn, &wanted)? else {
+            return Ok(Dismissal::Missing);
+        };
+        if row.state == FindingState::Dismissed {
+            return Ok(Dismissal::Already(row));
+        }
+        store::dismiss(conn, row.id, &reason, now)
+            .map_err(|e| finding_error(&e))?
+            .map(Dismissal::Done)
+            .ok_or_else(|| no_such_finding(&row.id.to_string()))
+    })??;
+    let (row, changed) = match done {
+        Dismissal::Missing => return Err(no_such_finding(&plain(args.target.trim()))),
+        Dismissal::Already(row) => (row, false),
+        Dismissal::Done(row) => (row, true),
+    };
+    if changed {
+        ctx.changed();
+    }
+    let kept = row.dismissed_reason.clone().unwrap_or_default();
+    let result = if changed {
+        "dismissed".to_owned()
+    } else {
+        "already dismissed".to_owned()
+    };
+    let out = FindingDismissed {
+        id: row.id,
+        fingerprint: row.fingerprint.to_string(),
+        check: row.check_id.clone(),
+        state: row.state.as_str().to_owned(),
+        reason: Mask::new(true).text(&kept),
+        changed,
+        result,
+    };
+    let mut reply = Reply::new(out);
+    if !changed {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "already-dismissed",
+            "already dismissed: nothing changed, and its reason is the one it has",
+        ));
+    }
+    Ok(reply.next("teapot findings list"))
+}
+
+// ---- Handlers -------------------------------------------------------------------
+
+impl Handler<Offline> for FindingsList {
+    fn run(
+        ctx: &Offline,
+        args: FindingsListArgs,
+    ) -> impl Future<Output = Result<Reply<FindingsListed>, CommandError>> + Send {
+        ready(reader(ctx).and_then(|conn| list_reply(&conn, &args)))
+    }
+}
+
+impl Handler<EngineCtx> for FindingsList {
+    fn run(
+        ctx: &EngineCtx,
+        args: FindingsListArgs,
+    ) -> impl Future<Output = Result<Reply<FindingsListed>, CommandError>> + Send {
+        ready(reader(ctx).and_then(|conn| list_reply(&conn, &args)))
+    }
+}
+
+impl Handler<Offline> for FindingsShow {
+    fn run(
+        ctx: &Offline,
+        args: FindingsShowArgs,
+    ) -> impl Future<Output = Result<Reply<FindingDetail>, CommandError>> + Send {
+        ready(reader(ctx).and_then(|conn| show_reply(&conn, &args)))
+    }
+}
+
+impl Handler<EngineCtx> for FindingsShow {
+    fn run(
+        ctx: &EngineCtx,
+        args: FindingsShowArgs,
+    ) -> impl Future<Output = Result<Reply<FindingDetail>, CommandError>> + Send {
+        ready(reader(ctx).and_then(|conn| show_reply(&conn, &args)))
+    }
+}
+
+impl Handler<Offline> for FindingsDismiss {
+    fn run(
+        ctx: &Offline,
+        args: FindingsDismissArgs,
+    ) -> impl Future<Output = Result<Reply<FindingDismissed>, CommandError>> + Send {
+        ready(dismiss_reply(ctx, &args))
+    }
+}
+
+impl Handler<EngineCtx> for FindingsDismiss {
+    fn run(
+        ctx: &EngineCtx,
+        args: FindingsDismissArgs,
+    ) -> impl Future<Output = Result<Reply<FindingDismissed>, CommandError>> + Send {
+        ready(dismiss_reply(ctx, &args))
+    }
+}

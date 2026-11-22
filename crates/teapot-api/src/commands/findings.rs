@@ -1,11 +1,547 @@
-//! `findings list [<filter>]`, `findings show <n>`, `findings dismiss <n>
-//! --reason <text>`: types (plan 9.15, 7.1).
+//! `findings list`, `findings show <id|fingerprint>`, `findings dismiss <id>
+//! --reason <text>`: types (plan 7.1, 9.2, 9.15; notes/m5-plan-fixes.md
+//! question 9).
 //!
-//! `list` filters by severity, check, host, state, job; grouped by default
-//! (`--ungrouped`), `--fail-on <severity>` exits 3, `--limit`. `show`:
-//! description, remediation, point, evidence flows, reproduction, next
-//! commands (`findings repro <n>`, `flows show <id>`). `dismiss` is level 1;
-//! a dismissed fingerprint stays dismissed. No credential value in any
-//! output (bn-3srj's suite).
+//! # list
 //!
-//! Owner: bn-2abw (M5, notes/m5-layout.md).
+//! Filters map one to one to the store's `FindingQuery`: `--severity`
+//! (repeat), `--min-severity`, `--check` (repeat), `--state` (repeat; the
+//! default is `open`, `all` lists every state), `--host`, `--job`,
+//! `--group`. Duplicates across endpoints are grouped by the group key the
+//! recorder wrote (check id and point name): one row per group, with how
+//! many findings and endpoints it holds and the id of its first finding;
+//! `--ungrouped` lists every finding. `-n/--limit` bounds the page, `--after`
+//! continues it (the `next-page` advice and a `Next:` line carry the
+//! cursor). The reply counts the matches by severity. `--fail-on <severity>`
+//! exits 3 (reason `findings`) when an open finding of that severity or
+//! worse matches.
+//!
+//! # show
+//!
+//! One finding by id or fingerprint: what, where (endpoint and point id and
+//! name, never a point's value), how sure, state, how often seen and by
+//! which jobs, its description and remediation, the reproduction state and
+//! its evidence flows as ids with their roles. Text is a page of at most 80
+//! columns (`text` in the result, printed alone, as `authz matrix` does);
+//! JSON has every field.
+//!
+//! # Masking
+//!
+//! The store holds text the recorder redacted. Every free text and JSON
+//! value of a finding (detail, evidence notes, reproduction note) is masked
+//! again at print time with the export redaction rules, so a value that
+//! reached the store some other way is still not printed. `show --values`
+//! prints what the store holds, without that second mask; it is destructive
+//! level 2 (off a terminal it needs `--yes`) and recorded in the audit log
+//! without any value.
+//!
+//! # dismiss
+//!
+//! Level 1 (reversible); never asks. A dismissed fingerprint stays
+//! dismissed when found again. Dismissing a dismissed finding changes
+//! nothing and says so (`already dismissed`). With no engine it takes the
+//! project lock as `flows tag` does; with one it writes through the
+//! engine's store writer.
+//!
+//! Owner: bn-2abw (M5, notes/m5-layout.md). Handlers:
+//! `teapot_engine::commands::findings`.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example};
+
+/// Rows `findings list` returns when `--limit` is not given.
+pub const DEFAULT_LIMIT: u32 = 50;
+
+/// Most rows one `findings list` call returns.
+pub const MAX_LIMIT: u32 = 1_000;
+
+/// Longest `--reason`, in bytes.
+pub const MAX_REASON: usize = 4 * 1024;
+
+/// Most evidence flows `findings show` lists.
+pub const MAX_EVIDENCE: usize = 256;
+
+/// The text columns of `findings list`.
+const LIST_COLUMNS: &[&str] = &[
+    "id",
+    "severity",
+    "confidence",
+    "check",
+    "host",
+    "path",
+    "point",
+    "findings",
+    "state",
+];
+
+const fn default_limit() -> u32 {
+    DEFAULT_LIMIT
+}
+
+// ---- list ---------------------------------------------------------------------
+
+/// Arguments of `teapot findings list`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct FindingsListArgs {
+    /// Only these severities (`info`, `low`, `medium`, `high`, `critical`);
+    /// repeat the flag or separate with commas.
+    #[serde(default)]
+    pub severity: Vec<String>,
+    /// Only this severity or worse.
+    #[serde(default)]
+    pub min_severity: Option<String>,
+    /// Only these check ids (`xss.reflected`); repeat or separate with commas.
+    #[serde(default)]
+    pub check: Vec<String>,
+    /// Only these states (`open`, `dismissed`, `fixed`, or `all`). Default:
+    /// `open`.
+    #[serde(default)]
+    pub state: Vec<String>,
+    /// Only this host (no case).
+    #[serde(default)]
+    pub host: Option<String>,
+    /// Only findings this job found (from `jobs list`).
+    #[serde(default)]
+    pub job: Option<u64>,
+    /// Only this group (a `group` value of a row).
+    #[serde(default)]
+    pub group: Option<String>,
+    /// One row per finding, not per group.
+    #[serde(default)]
+    pub ungrouped: bool,
+    /// Exit 3 (reason `findings`) when an open finding of this severity or
+    /// worse matches the filters.
+    #[serde(default)]
+    pub fail_on: Option<String>,
+    /// Most rows, 1 to 1000.
+    #[serde(default = "default_limit")]
+    pub limit: u32,
+    /// Continue after this id: the `after` of the `next-page` advice of the
+    /// call before (same filters).
+    #[serde(default)]
+    pub after: Option<u64>,
+}
+
+impl Default for FindingsListArgs {
+    fn default() -> Self {
+        Self {
+            severity: Vec::new(),
+            min_severity: None,
+            check: Vec::new(),
+            state: Vec::new(),
+            host: None,
+            job: None,
+            group: None,
+            ungrouped: false,
+            fail_on: None,
+            limit: DEFAULT_LIMIT,
+            after: None,
+        }
+    }
+}
+
+/// How many findings match, by severity.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SeverityCounts {
+    /// Critical findings.
+    pub critical: u64,
+    /// High findings.
+    pub high: u64,
+    /// Medium findings.
+    pub medium: u64,
+    /// Low findings.
+    pub low: u64,
+    /// Informational findings.
+    pub info: u64,
+}
+
+/// One row of `findings list`: a finding, or with grouping a group of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FindingListRow {
+    /// The finding (a group: its first finding), for `findings show`.
+    pub id: i64,
+    /// The finding's fingerprint (a group: the first finding's).
+    pub fingerprint: String,
+    /// The check's id.
+    pub check: String,
+    /// `info`, `low`, `medium`, `high` or `critical` (a group: the worst).
+    pub severity: String,
+    /// `tentative`, `firm` or `certain`.
+    pub confidence: String,
+    /// `open`, `dismissed` or `fixed`.
+    pub state: String,
+    /// What the finding is called.
+    pub title: String,
+    /// The endpoint's host.
+    pub host: String,
+    /// The endpoint's method.
+    pub method: String,
+    /// The endpoint's path template.
+    pub path: String,
+    /// The point's name; null for the endpoint as a whole.
+    pub point: Option<String>,
+    /// How many times it was found (a group: the first finding's).
+    pub seen: u64,
+    /// The group key (check id and point name); null for none.
+    pub group: Option<String>,
+    /// Findings in this row: 1 when ungrouped.
+    pub findings: u64,
+    /// Distinct endpoints those findings are on.
+    pub endpoints: u64,
+    /// The ids of those findings, at most 20 (the first is `id`).
+    pub ids: Vec<i64>,
+    /// When it was last seen (RFC 3339).
+    pub last_seen: String,
+}
+
+/// What `findings list` returns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FindingsListed {
+    /// Rows are groups.
+    pub grouped: bool,
+    /// Findings the filters match (every page).
+    pub total: u64,
+    /// Groups the filters match; null when ungrouped.
+    pub groups: Option<u64>,
+    /// The matches by severity.
+    pub counts: SeverityCounts,
+    /// Open findings at or above `--fail-on`; null without it.
+    pub failing: Option<u64>,
+    /// More rows follow: the `next-page` advice has the command.
+    pub more: bool,
+    /// The page.
+    pub rows: Vec<FindingListRow>,
+}
+
+/// `teapot findings list`.
+#[derive(Debug)]
+pub struct FindingsList;
+
+impl Command for FindingsList {
+    type Args = FindingsListArgs;
+    type Output = FindingsListed;
+    const SPEC: CommandSpec = CommandSpec::new(
+        "findings.list",
+        "List findings, duplicates grouped, with counts by severity",
+        "findings",
+    )
+    .about(
+        "Lists the findings of the project, by id. Findings of one check at the same \
+         point on several endpoints are one group (the group key is the check id and the \
+         point name): a grouped row names its first finding, how many findings and \
+         endpoints it holds and their ids; `--ungrouped` lists every finding. Only open \
+         findings are listed unless `--state` says otherwise (`dismissed`, `fixed`, \
+         `all`). Filters: `--severity` (repeat), `--min-severity`, `--check` (repeat), \
+         `--state` (repeat), `--host`, `--job`, `--group`. A value that is not one of the \
+         allowed ones is refused with the allowed values. The reply counts the matching \
+         findings by severity, whatever the page. `-n/--limit` bounds the page (default \
+         50, at most 1000); `--after` continues it, and the `next-page` advice and a \
+         `Next:` line carry the command. `--fail-on <severity>` exits 3 with reason \
+         `findings` when an open finding of that severity or worse matches the filters, \
+         and 0 otherwise: a gate for CI. Titles and names come from checks and targets \
+         and are escaped in text. Read-only; works with or without a running engine.",
+    )
+    .args(&[
+        ArgHint::flag("severity").value_name("SEVERITY"),
+        ArgHint::flag("min_severity").value_name("SEVERITY"),
+        ArgHint::flag("check").value_name("CHECK"),
+        ArgHint::flag("state").value_name("open|dismissed|fixed|all"),
+        ArgHint::flag("host").value_name("HOST"),
+        ArgHint::flag("job").value_name("JOB"),
+        ArgHint::flag("group").value_name("GROUP"),
+        ArgHint::flag("fail_on").value_name("SEVERITY"),
+        ArgHint::flag("limit").short('n'),
+        ArgHint::flag("after").value_name("ID"),
+    ])
+    .rows_field("rows")
+    .columns(LIST_COLUMNS)
+    .ascii_text()
+    .wide_as_blocks()
+    .examples(&[
+        Example::new("The open findings, grouped", "teapot findings list"),
+        Example::new(
+            "Medium and worse, one row per finding",
+            "teapot findings list --min-severity medium --ungrouped",
+        ),
+        Example::new(
+            "One check on one host",
+            "teapot findings list --check xss.reflected --host app.example.test",
+        ),
+        Example::new("What was dismissed", "teapot findings list --state dismissed"),
+        Example::new("Fail a CI run on a high", "teapot findings list --fail-on high"),
+        Example::new("As JSON for an agent", "teapot findings list --json"),
+    ])
+    .workflow(&[
+        Example::new("List the findings", "teapot findings list --json").output(
+            r#"{"findings":{"grouped":true,"total":3,"counts":{"critical":0,"high":1,"medium":2,"low":0,"info":0},"rows":[{"id":4,"check":"xss.reflected","severity":"high","host":"app.example.test","path":"/search","point":"q","findings":2,"ids":[4,7],...}],"more":false},"advice":[{"level":"info","type":"next","message":"teapot findings show 4","command":"teapot findings show 4"}]}"#,
+        ),
+        Example::new("Read one", "teapot findings show 4"),
+    ]);
+}
+
+// ---- show ---------------------------------------------------------------------
+
+/// Arguments of `teapot findings show`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct FindingsShowArgs {
+    /// The finding's id (from `findings list`) or its fingerprint
+    /// (`f1-` and 32 hex digits).
+    pub target: String,
+    /// Print what the store holds without the print-time mask (level 2).
+    #[serde(default)]
+    pub values: bool,
+}
+
+/// The endpoint a finding is on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FindingEndpoint {
+    /// `http` or `https`.
+    pub scheme: String,
+    /// The host.
+    pub host: String,
+    /// The port.
+    pub port: u16,
+    /// The method.
+    pub method: String,
+    /// The path template.
+    pub path: String,
+    /// The endpoint's shape key (`teapot flows list shape:<key>`).
+    pub shape: String,
+}
+
+/// The insertion point of a finding: where, never the value there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FindingPoint {
+    /// The point's stable id.
+    pub id: String,
+    /// The point's name (a parameter, a header, a JSON path).
+    pub name: Option<String>,
+    /// Where it is (`query`, `header`, ...).
+    pub location: Option<String>,
+    /// Its class.
+    pub class: Option<String>,
+}
+
+/// One flow behind a finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct EvidenceFlow {
+    /// The flow; null when it was not saved or was deleted.
+    pub flow: Option<u64>,
+    /// `evidence`, `baseline`, `control` or `reference`.
+    pub role: String,
+    /// The job that recorded it.
+    pub job: Option<u64>,
+    /// What the flow shows, as the recorder wrote it (masked).
+    pub note: serde_json::Value,
+    /// When it was recorded (RFC 3339).
+    pub at: String,
+}
+
+/// The reproduction of a finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FindingRepro {
+    /// `none`, `minimised`, `not-minimised`, ... as stored.
+    pub state: String,
+    /// The reproduction flow; null when there is none.
+    pub flow: Option<u64>,
+    /// Why, as stored (masked).
+    pub note: Option<serde_json::Value>,
+    /// The verify state; null when never verified.
+    pub verify: Option<String>,
+    /// When it was verified (RFC 3339).
+    pub verified_at: Option<String>,
+}
+
+/// One finding, as `findings show` shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FindingDetail {
+    /// The id.
+    pub id: i64,
+    /// The fingerprint.
+    pub fingerprint: String,
+    /// The check's id.
+    pub check: String,
+    /// `info`, `low`, `medium`, `high` or `critical`.
+    pub severity: String,
+    /// `tentative`, `firm` or `certain`.
+    pub confidence: String,
+    /// `open`, `dismissed` or `fixed`.
+    pub state: String,
+    /// `passive`, `active`, `builtin` or `lead`.
+    pub source: String,
+    /// What it is called.
+    pub title: String,
+    /// What is wrong.
+    pub description: String,
+    /// How to fix it.
+    pub remediation: String,
+    /// The endpoint.
+    pub endpoint: FindingEndpoint,
+    /// The insertion point; null for the endpoint as a whole.
+    pub point: Option<FindingPoint>,
+    /// The group key.
+    pub group: Option<String>,
+    /// The session the finding was found as (its name).
+    pub session: Option<String>,
+    /// How many times it was found.
+    pub seen: u64,
+    /// When it was first found (RFC 3339).
+    pub first_seen: String,
+    /// When it was last found (RFC 3339).
+    pub last_seen: String,
+    /// The jobs that found it, lowest first.
+    pub jobs: Vec<u64>,
+    /// Why it was dismissed.
+    pub dismissed_reason: Option<String>,
+    /// When it was dismissed (RFC 3339).
+    pub dismissed_at: Option<String>,
+    /// A person's note.
+    pub note: Option<String>,
+    /// What the check recorded besides (masked).
+    pub detail: serde_json::Value,
+    /// The reproduction.
+    pub reproduction: FindingRepro,
+    /// The flows behind it.
+    pub evidence: Vec<EvidenceFlow>,
+    /// More evidence rows exist than were listed.
+    pub evidence_more: bool,
+    /// `--values` was given: nothing was masked at print time.
+    pub values_shown: bool,
+    /// The page text prints: printable ASCII, at most 80 columns.
+    pub text: String,
+}
+
+/// `teapot findings show`.
+#[derive(Debug)]
+pub struct FindingsShow;
+
+impl Command for FindingsShow {
+    type Args = FindingsShowArgs;
+    type Output = FindingDetail;
+    const SPEC: CommandSpec = CommandSpec::new(
+        "findings.show",
+        "Show one finding: where, how sure, its evidence flows and what to do next",
+        "finding",
+    )
+    .about(
+        "Shows the finding with this id (or fingerprint): check, severity, confidence, \
+         state, the endpoint, the insertion point (its id and name, never a value), how \
+         many times it was seen and which jobs found it, the description and remediation \
+         the check declared, the reproduction state, and the flows behind it with their \
+         roles (`evidence`, `baseline`, `control`, `reference`) as ids: `teapot flows show \
+         <id>` reads one. Text is a page of at most 80 columns; --json has every field. \
+         The store holds text the recorder redacted; free text and JSON of the finding \
+         are masked again at print time. `--values` prints the stored text without that \
+         second mask: it is destructive level 2 (off a terminal it needs `--yes`) and \
+         recorded in the audit log without any value. An unknown id is an error with \
+         `teapot findings list` as the fix. Read-only; works with or without a running engine.",
+    )
+    .document("text")
+    .destructive(Destructive::Confirm)
+    .args(&[ArgHint::positional("target").value_name("ID|FINGERPRINT")])
+    .examples(&[
+        Example::new("Read a finding", "teapot findings show 4"),
+        Example::new("As JSON for an agent", "teapot findings show 4 --json"),
+        Example::new(
+            "Without the print-time mask (level 2, audited)",
+            "teapot findings show 4 --values --yes",
+        ),
+    ])
+    .workflow(&[
+        Example::new("Find the finding", "teapot findings list"),
+        Example::new("Read it", "teapot findings show 4 --json").output(
+            r#"{"finding":{"id":4,"check":"xss.reflected","severity":"high","state":"open","endpoint":{"host":"app.example.test","method":"GET","path":"/search",...},"point":{"id":"p1-...","name":"q"},"seen":2,"jobs":[3],"evidence":[{"flow":212,"role":"evidence","job":3,...},{"flow":209,"role":"baseline",...}],...},"advice":[{"level":"info","type":"next","message":"teapot flows show 212","command":"teapot flows show 212"}]}"#,
+        ),
+        Example::new("Look at the evidence flow", "teapot flows show 212"),
+        Example::new("Dismiss it with a reason", "teapot findings dismiss 4 --reason \"test account\""),
+    ]);
+
+    fn destructive(args: &FindingsShowArgs) -> Destructive {
+        if args.values {
+            Destructive::Confirm
+        } else {
+            Destructive::Reversible
+        }
+    }
+}
+
+// ---- dismiss ------------------------------------------------------------------
+
+/// Arguments of `teapot findings dismiss`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct FindingsDismissArgs {
+    /// The finding's id or fingerprint.
+    pub target: String,
+    /// Why it is not a problem (at most 4 KiB).
+    pub reason: String,
+}
+
+/// What `findings dismiss` did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FindingDismissed {
+    /// The finding.
+    pub id: i64,
+    /// Its fingerprint.
+    pub fingerprint: String,
+    /// The check's id.
+    pub check: String,
+    /// The state now: `dismissed`.
+    pub state: String,
+    /// The reason it is dismissed with: the one given, or, when it was
+    /// dismissed before, the earlier one.
+    pub reason: String,
+    /// True when this call dismissed it; false for `already dismissed`.
+    pub changed: bool,
+    /// What happened, in words.
+    pub result: String,
+}
+
+/// `teapot findings dismiss`.
+#[derive(Debug)]
+pub struct FindingsDismiss;
+
+impl Command for FindingsDismiss {
+    type Args = FindingsDismissArgs;
+    type Output = FindingDismissed;
+    const SPEC: CommandSpec = CommandSpec::new(
+        "findings.dismiss",
+        "Dismiss a finding with a reason; it stays dismissed when found again",
+        "finding",
+    )
+    .about(
+        "Marks the finding (id or fingerprint) dismissed with your reason. A dismissed \
+         fingerprint that a later scan finds again stays dismissed (its seen count and \
+         evidence still grow), so it does not come back into `findings list`; \
+         `findings list --state dismissed` shows what was dismissed and why. It never \
+         asks for a confirmation: it deletes nothing. Dismissing a dismissed finding \
+         changes nothing and says `already dismissed`, with the reason it has. With no \
+         engine running the command takes the project lock; with one it writes through \
+         the engine's store writer, and the findings count in the header follows.",
+    )
+    .mutating()
+    .offline()
+    .args(&[
+        ArgHint::positional("target").value_name("ID|FINGERPRINT"),
+        ArgHint::flag("reason").value_name("TEXT"),
+    ])
+    .examples(&[
+        Example::new(
+            "Dismiss a finding",
+            "teapot findings dismiss 4 --reason \"test account, not a real user\"",
+        ),
+        Example::new(
+            "As JSON for an agent",
+            "teapot findings dismiss 4 --reason \"accepted risk\" --json",
+        ),
+    ])
+    .workflow(&[
+        Example::new("Read it first", "teapot findings show 4"),
+        Example::new("Dismiss it", "teapot findings dismiss 4 --reason \"accepted risk\" --json")
+            .output(
+                r#"{"finding":{"id":4,"state":"dismissed","reason":"accepted risk","changed":true,"result":"dismissed",...},"advice":[...]}"#,
+            ),
+        Example::new("See what is left", "teapot findings list"),
+    ]);
+}

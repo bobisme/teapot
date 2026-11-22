@@ -1,0 +1,536 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "FindingsShowArgs": {
+        "description": "Arguments of `teapot findings show`.",
+        "properties": {
+          "target": {
+            "description": "The finding's id (from `findings list`) or its fingerprint\n(`f1-` and 32 hex digits).",
+            "type": "string"
+          },
+          "values": {
+            "default": false,
+            "description": "Print what the store holds without the print-time mask (level 2).",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/FindingsShowArgs"
+  },
+  "command": "findings show",
+  "destructive": 2,
+  "effect": "read-only",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "findings.show",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "EvidenceFlow": {
+        "description": "One flow behind a finding.",
+        "properties": {
+          "at": {
+            "description": "When it was recorded (RFC 3339).",
+            "type": "string"
+          },
+          "flow": {
+            "description": "The flow; null when it was not saved or was deleted.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "job": {
+            "description": "The job that recorded it.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "note": {
+            "description": "What the flow shows, as the recorder wrote it (masked)."
+          },
+          "role": {
+            "description": "`evidence`, `baseline`, `control` or `reference`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "note",
+          "at"
+        ],
+        "type": "object"
+      },
+      "FindingDetail": {
+        "description": "One finding, as `findings show` shows it.",
+        "properties": {
+          "check": {
+            "description": "The check's id.",
+            "type": "string"
+          },
+          "confidence": {
+            "description": "`tentative`, `firm` or `certain`.",
+            "type": "string"
+          },
+          "description": {
+            "description": "What is wrong.",
+            "type": "string"
+          },
+          "detail": {
+            "description": "What the check recorded besides (masked)."
+          },
+          "dismissed_at": {
+            "description": "When it was dismissed (RFC 3339).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dismissed_reason": {
+            "description": "Why it was dismissed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "endpoint": {
+            "$ref": "#/$defs/FindingEndpoint",
+            "description": "The endpoint."
+          },
+          "evidence": {
+            "description": "The flows behind it.",
+            "items": {
+              "$ref": "#/$defs/EvidenceFlow"
+            },
+            "type": "array"
+          },
+          "evidence_more": {
+            "description": "More evidence rows exist than were listed.",
+            "type": "boolean"
+          },
+          "fingerprint": {
+            "description": "The fingerprint.",
+            "type": "string"
+          },
+          "first_seen": {
+            "description": "When it was first found (RFC 3339).",
+            "type": "string"
+          },
+          "group": {
+            "description": "The group key.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "The id.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "jobs": {
+            "description": "The jobs that found it, lowest first.",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "last_seen": {
+            "description": "When it was last found (RFC 3339).",
+            "type": "string"
+          },
+          "note": {
+            "description": "A person's note.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "point": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/FindingPoint"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The insertion point; null for the endpoint as a whole."
+          },
+          "remediation": {
+            "description": "How to fix it.",
+            "type": "string"
+          },
+          "reproduction": {
+            "$ref": "#/$defs/FindingRepro",
+            "description": "The reproduction."
+          },
+          "seen": {
+            "description": "How many times it was found.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session": {
+            "description": "The session the finding was found as (its name).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "severity": {
+            "description": "`info`, `low`, `medium`, `high` or `critical`.",
+            "type": "string"
+          },
+          "source": {
+            "description": "`passive`, `active`, `builtin` or `lead`.",
+            "type": "string"
+          },
+          "state": {
+            "description": "`open`, `dismissed` or `fixed`.",
+            "type": "string"
+          },
+          "text": {
+            "description": "The page text prints: printable ASCII, at most 80 columns.",
+            "type": "string"
+          },
+          "title": {
+            "description": "What it is called.",
+            "type": "string"
+          },
+          "values_shown": {
+            "description": "`--values` was given: nothing was masked at print time.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "fingerprint",
+          "check",
+          "severity",
+          "confidence",
+          "state",
+          "source",
+          "title",
+          "description",
+          "remediation",
+          "endpoint",
+          "seen",
+          "first_seen",
+          "last_seen",
+          "jobs",
+          "detail",
+          "reproduction",
+          "evidence",
+          "evidence_more",
+          "values_shown",
+          "text"
+        ],
+        "type": "object"
+      },
+      "FindingEndpoint": {
+        "description": "The endpoint a finding is on.",
+        "properties": {
+          "host": {
+            "description": "The host.",
+            "type": "string"
+          },
+          "method": {
+            "description": "The method.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The path template.",
+            "type": "string"
+          },
+          "port": {
+            "description": "The port.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scheme": {
+            "description": "`http` or `https`.",
+            "type": "string"
+          },
+          "shape": {
+            "description": "The endpoint's shape key (`teapot flows list shape:<key>`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scheme",
+          "host",
+          "port",
+          "method",
+          "path",
+          "shape"
+        ],
+        "type": "object"
+      },
+      "FindingPoint": {
+        "description": "The insertion point of a finding: where, never the value there.",
+        "properties": {
+          "class": {
+            "description": "Its class.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "The point's stable id.",
+            "type": "string"
+          },
+          "location": {
+            "description": "Where it is (`query`, `header`, ...).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "The point's name (a parameter, a header, a JSON path).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "FindingRepro": {
+        "description": "The reproduction of a finding.",
+        "properties": {
+          "flow": {
+            "description": "The reproduction flow; null when there is none.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "note": {
+            "description": "Why, as stored (masked)."
+          },
+          "state": {
+            "description": "`none`, `minimised`, `not-minimised`, ... as stored.",
+            "type": "string"
+          },
+          "verified_at": {
+            "description": "When it was verified (RFC 3339).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "verify": {
+            "description": "The verify state; null when never verified.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "finding": {
+        "$ref": "#/$defs/FindingDetail"
+      }
+    },
+    "required": [
+      "finding",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Show one finding: where, how sure, its evidence flows and what to do next"
+}

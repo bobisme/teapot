@@ -916,6 +916,30 @@ expression: pretty(&listing)
       "name": "checks.show",
       "streaming": false,
       "summary": "Show one check: what it reports, where it is registered, and what it replaced"
+    },
+    {
+      "command": "findings list",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "findings.list",
+      "streaming": false,
+      "summary": "List findings, duplicates grouped, with counts by severity"
+    },
+    {
+      "command": "findings show",
+      "destructive": 2,
+      "effect": "read-only",
+      "name": "findings.show",
+      "streaming": false,
+      "summary": "Show one finding: where, how sure, its evidence flows and what to do next"
+    },
+    {
+      "command": "findings dismiss",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "findings.dismiss",
+      "streaming": false,
+      "summary": "Dismiss a finding with a reason; it stays dismissed when found again"
     }
   ]
 }
