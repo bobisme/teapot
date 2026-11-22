@@ -447,6 +447,10 @@ fn unfinished(batch: &Batch, flows: &[ReplayedFlow]) -> Option<CommandError> {
         ));
     }
     if let Some(shown) = hop.flow {
+        // bn-32pm: what an unknown outcome means, as `flows show` says it.
+        if !matches!(hop.outcome, Outcome::Stopped { .. }) {
+            error = error.with_advice(super::flows::outcome_unknown_advice(shown.0));
+        }
         let show = format!("teapot flows show {shown}");
         error = error.with_fix(show.clone()).with_advice(Advice::next(show));
     }

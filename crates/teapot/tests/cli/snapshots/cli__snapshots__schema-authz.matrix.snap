@@ -565,7 +565,7 @@ expression: pretty(schema)
         "type": "object"
       },
       "Surprise": {
-        "description": "Why a cell is surprising: a stable kebab-case code.\n\nEvery `same` cell of a session other than the reference is surprising\n(it is what `authz compare` marks `check`); the code says what makes it\nso, the first that holds:\n\n1. [`Surprise::Public`]: anonymous got the same answer too (the\n   compare's `public?`).\n2. [`Surprise::SeenOnlyAs`]: the endpoint was seen only in other named\n   sessions' own traffic (the site map's sessions seen), never in this\n   session's and never anonymously.\n3. [`Surprise::Check`]: another session got the same answer as the\n   reference, and nothing more is known (no sessions-seen data, or the\n   session was seen there too).",
+        "description": "Why a cell is surprising: a stable kebab-case code.\n\nEvery `same` cell of a session other than the reference is surprising\n(`authz compare` marks it with this code too: bn-32pm); the code says\nwhat makes it so, the first that holds:\n\n1. [`Surprise::Public`]: anonymous got the same answer too.\n2. [`Surprise::SeenOnlyAs`]: the endpoint was seen only in other named\n   sessions' own traffic (the site map's sessions seen), never in this\n   session's and never anonymously.\n3. [`Surprise::Check`]: another session got the same answer as the\n   reference, and nothing more is known (no sessions-seen data, or the\n   session was seen there too).",
         "oneOf": [
           {
             "const": "public",

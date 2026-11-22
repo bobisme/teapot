@@ -359,6 +359,77 @@ pub(crate) fn written_literally(step: &Step, value: &str) -> bool {
 
 // ---- reporting ---------------------------------------------------------------------
 
+/// bn-32pm: the advice at the end of a create or check that left values
+/// unexplained: the usual cause, the `flows list` that finds the flow whose
+/// response carries the first such name (not a cookie), and the recording
+/// that captures the whole sequence. `values`: `(location, name)` of each,
+/// names escaped. `None` when there is none.
+pub(crate) fn unexplained_advice(
+    values: &[(&str, &str)],
+    name: &str,
+    session: Option<&str>,
+) -> Option<Advice> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut names: Vec<&str> = Vec::new();
+    for (_, n) in values {
+        if !names.contains(n) {
+            names.push(n);
+        }
+    }
+    let record = session.map_or_else(
+        || format!("teapot macros record {name}"),
+        |s| format!("teapot macros record {name} --session {s}"),
+    );
+    // The word a response body carries: a JSON path's last member; a value
+    // of the body or the query first (a page's form field), then a header.
+    let rank = |location: &str| usize::from(location == "header");
+    let mut ranked: Vec<&(&str, &str)> = values
+        .iter()
+        .filter(|(location, _)| *location != "cookie")
+        .collect();
+    ranked.sort_by_key(|(location, _)| rank(location));
+    let searchable = ranked.into_iter().find_map(|(_, n)| {
+        let word = n.rsplit('.').next()?.split('[').next()?;
+        (!word.is_empty()
+            && word
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .then_some(word)
+    });
+    let cause = format!(
+        "{} unexplained ({}): usually the response that issued the value is not one of the \
+         steps (a rotating token comes in the page before the form), and a cookie comes from \
+         the session",
+        if names.len() == 1 {
+            "a value is"
+        } else {
+            "values are"
+        },
+        names.join(", ")
+    );
+    Some(match searchable {
+        Some(word) => {
+            let find = format!("teapot flows list res.body:{word}");
+            Advice::new(
+                AdviceLevel::Info,
+                "unexplained-values",
+                format!(
+                    "{cause}; find the flow whose response carries `{word}` ({find}) and put it among the steps, or record the whole sequence: {record}"
+                ),
+            )
+            .with_command(find)
+        }
+        None => Advice::new(
+            AdviceLevel::Info,
+            "unexplained-values",
+            format!("{cause}; record the whole sequence: {record}"),
+        )
+        .with_command(record),
+    })
+}
+
 const fn why_word(why: Why) -> &'static str {
     match why {
         Why::NotFound => "not-found",
@@ -877,6 +948,15 @@ fn check(
         state_changing,
     };
     let mut reply = Reply::new(checked.clone());
+    let unexplained: Vec<(&str, &str)> = checked
+        .findings
+        .iter()
+        .filter(|f| f.kind == kinds::UNEXPLAINED)
+        .filter_map(|f| Some((f.location.as_deref()?, f.name.as_deref()?)))
+        .collect();
+    if let Some(advice) = unexplained_advice(&unexplained, &mac.name, args.session.as_deref()) {
+        reply = reply.advise(advice);
+    }
     if !responses_checked && args.no_responses {
         reply = reply.advise(Advice::new(
             AdviceLevel::Info,

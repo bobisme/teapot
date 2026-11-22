@@ -387,6 +387,10 @@ fn outcome_exit(replayed: &Replayed) -> Result<(), CommandError> {
         ),
     };
     if let Some(id) = hop.flow {
+        // bn-32pm: what an unknown outcome means, as `flows show` says it.
+        if !matches!(hop.outcome, Outcome::Stopped { .. }) {
+            error = error.with_advice(super::flows::outcome_unknown_advice(id.0));
+        }
         error = error.with_advice(Advice::next(format!("teapot flows show {}", id.0)));
     }
     Err(error)

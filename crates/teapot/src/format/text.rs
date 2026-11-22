@@ -440,6 +440,34 @@ fn push_row(out: &mut String, row: &[Cow<'_, str>], widths: &[usize]) {
     }
 }
 
+/// How deep [`flatten`] goes before a nested object is one cell again.
+const FACT_DEPTH: usize = 6;
+
+/// bn-32pm: `value` under `key` as facts: a non-empty object becomes its
+/// members under `key.member`, to `depth` levels; anything else is one fact.
+fn flatten<'a>(
+    out: &mut Vec<(String, &'a Value)>,
+    key: String,
+    value: &'a Value,
+    style: &Style,
+    depth: usize,
+) {
+    match value {
+        Value::Object(members) if !members.is_empty() && depth > 0 => {
+            for (k, v) in members {
+                flatten(
+                    out,
+                    format!("{key}.{}", text(k, style)),
+                    v,
+                    style,
+                    depth - 1,
+                );
+            }
+        }
+        _ => out.push((key, value)),
+    }
+}
+
 /// One object: `key  value` lines. With `--fields` (or default columns) the
 /// keys the object has, in that order. A string with line breaks (a body, a
 /// head) is a block: the key on its own line, then each line of the value
@@ -468,9 +496,29 @@ fn record(out: &mut String, map: &Map<String, Value>, style: &Style) {
         }
         return;
     }
-    let width = keys.iter().map(|k| k.chars().count()).max().unwrap_or(0);
+    // bn-32pm: a command that opts in shows its nested objects one fact per
+    // line, under dotted keys (`health.flows.total`).
+    let mut facts: Vec<(String, &Value)> = Vec::new();
     for key in &keys {
         let raw = map.get(key.as_str()).unwrap_or(&Value::Null);
+        if style.facts {
+            flatten(
+                &mut facts,
+                text(key, style).into_owned(),
+                raw,
+                style,
+                FACT_DEPTH,
+            );
+        } else {
+            facts.push((key.clone(), raw));
+        }
+    }
+    let width = facts
+        .iter()
+        .map(|(k, _)| k.chars().count())
+        .max()
+        .unwrap_or(0);
+    for (key, raw) in facts {
         if let Value::String(s) = raw
             && s.contains('\n')
         {
@@ -530,6 +578,7 @@ mod tests {
             header: true,
             bool_words: &[],
             rows_field: None,
+            facts: false,
         }
     }
 
@@ -694,6 +743,25 @@ mod tests {
             envelope(&e, &style(Format::Text)),
             "id      7\nstatus  200\ntags    a\n"
         );
+    }
+
+    #[test]
+    fn facts_as_lines_puts_each_nested_member_on_its_own_line() {
+        // bn-32pm: `proxy status` opts in.
+        let e = env(
+            json!({"running": true, "health": {"flows": {"total": 3, "error": 0}, "pass": {}}}),
+            vec![],
+        );
+        let facts = Style {
+            facts: true,
+            ..style(Format::Text)
+        };
+        assert_eq!(
+            envelope(&e, &facts),
+            "health.flows.error  0\nhealth.flows.total  3\nhealth.pass         -\nrunning             true\n"
+        );
+        // Not opted in: the object is one line, as before.
+        assert!(envelope(&e, &style(Format::Text)).contains("health   flows=(error=0, total=3)"));
     }
 
     #[test]

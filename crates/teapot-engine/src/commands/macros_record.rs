@@ -774,6 +774,17 @@ fn make(
     for need in &built.compute_needed {
         reply_advice.push(Advice::new(AdviceLevel::Warn, "compute-needed", esc(need)));
     }
+    // bn-32pm: values no rule reproduces: the usual cause and what to do.
+    let unexplained: Vec<(&str, &str)> = view
+        .unexplained
+        .iter()
+        .map(|n| (n.location.as_str(), n.name.as_str()))
+        .collect();
+    if let Some(advice) =
+        super::macros_check::unexplained_advice(&unexplained, make.name, make.session.as_deref())
+    {
+        reply_advice.push(advice);
+    }
     if let Some(cut) = make.cut {
         let left_out = cut.left_out;
         reply_advice.push(Advice::new(
@@ -1027,7 +1038,42 @@ fn create(
         flows: candidates.len(),
         cut: None,
     };
-    make(ctx, &reader, &candidates, false, Tally::default(), &options)
+    let reply = make(ctx, &reader, &candidates, false, Tally::default(), &options)?;
+    // bn-32pm: the steps are in flow order (later steps use values from
+    // earlier answers); say so when the order given was another.
+    let given = given_order(&args.from);
+    Ok(if given == ids {
+        reply
+    } else {
+        reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "steps-in-flow-order",
+            format!(
+                "the steps are in flow order, not the order --from gave ({}): {from}",
+                given
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        ))
+    })
+}
+
+/// The `--from` IDs in the order given, each once (bn-32pm); only for
+/// comparing with the order used, after [`parse_from`] accepted the text.
+fn given_order(text: &str) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    for id in text
+        .split(',')
+        .filter_map(|p| p.trim().parse::<u64>().ok())
+        .take(MAX_FROM * 4)
+    {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
 }
 
 // ---- Handlers -------------------------------------------------------------------

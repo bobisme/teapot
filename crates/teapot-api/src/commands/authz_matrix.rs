@@ -22,7 +22,7 @@
 //! # Surprising
 //!
 //! The rule is `teapot_core::authz::surprise`, the one `authz compare`
-//! applies for its `check` and `public?` notes, so the two never disagree:
+//! applies for its notes (by the same codes: bn-32pm), so the two never disagree:
 //! every `same` cell is surprising (each stored row is a candidate of its
 //! own comparison, never its reference), with the first reason that holds:
 //! `public` (anonymous gets `same` too), `seen-only-as` (the site map saw
@@ -55,8 +55,9 @@
 //!
 //! A grid at most [`WIDTH`] columns wide: a header, one line per shape (a
 //! host line before each run of shapes of one host), a note line under a
-//! row that is surprising or has a skipped cell, the session abbreviations
-//! and the legend. Every string from the target or the project (paths,
+//! row that is surprising or has a skipped cell (a note several rows share
+//! is printed once after the grid, with those rows: bn-32pm), the session
+//! abbreviations and the legend. Every string from the target or the project (paths,
 //! hosts, session names) is escaped to printable ASCII (`\u{202e}`) before
 //! it is measured, so no character can move the columns; a long path is
 //! cut in the middle with `...`. JSON has every value whole.

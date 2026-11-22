@@ -530,17 +530,16 @@ fn compare(
 }
 
 // ---------------------------------------------------------------------------
-// Surprising cells (bn-10kq): the one rule `authz compare` (its `check` and
-// `public?` notes) and `authz matrix` (its `surprising` flag) both apply.
+// Surprising cells (bn-10kq): the one rule `authz compare` (its notes) and
+// `authz matrix` (its `surprising` flag) both apply, by the same codes.
 
 /// Why a cell is surprising: a stable kebab-case code.
 ///
 /// Every `same` cell of a session other than the reference is surprising
-/// (it is what `authz compare` marks `check`); the code says what makes it
-/// so, the first that holds:
+/// (`authz compare` marks it with this code too: bn-32pm); the code says
+/// what makes it so, the first that holds:
 ///
-/// 1. [`Surprise::Public`]: anonymous got the same answer too (the
-///    compare's `public?`).
+/// 1. [`Surprise::Public`]: anonymous got the same answer too.
 /// 2. [`Surprise::SeenOnlyAs`]: the endpoint was seen only in other named
 ///    sessions' own traffic (the site map's sessions seen), never in this
 ///    session's and never anonymously.
@@ -570,13 +569,18 @@ impl Surprise {
         }
     }
 
-    /// The note `authz compare` prints on such a cell: `public?` for
-    /// [`Surprise::Public`], `check` for the others.
+    /// The note `authz compare` prints on such a cell: its code, then what
+    /// it means (bn-32pm: the word `authz matrix` shows for the cell, so
+    /// one flaw has one name).
     #[must_use]
     pub const fn compare_note(self) -> &'static str {
         match self {
-            Self::Public => "public?: anonymous got the same answer too",
-            Self::SeenOnlyAs | Self::Check => "check: another session got the same answer",
+            Self::Public => "public: anonymous got the same answer too",
+            Self::SeenOnlyAs => {
+                "seen-only-as: the site map saw it only in other sessions' traffic, and this \
+                 session got the same answer"
+            }
+            Self::Check => "check: another session got the same answer",
         }
     }
 }

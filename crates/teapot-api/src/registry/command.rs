@@ -516,6 +516,11 @@ pub struct CommandSpec {
     /// so a list keeps one line per row whatever its data. Not in JSON.
     #[serde(skip)]
     pub wide_as_blocks: bool,
+    /// bn-32pm: text and pretty output show a result's nested objects one
+    /// fact per line (`health.flows.total  12`) instead of each object as
+    /// one `key=value, ...` line. Not in JSON.
+    #[serde(skip)]
+    pub facts_as_lines: bool,
     /// bn-21o9: text and pretty output show every character that is not
     /// plain ASCII escaped (`h\u{43e}\u{43e}k`), so a script name or path
     /// that only looks like another reads as what it is. Not in JSON.
@@ -584,6 +589,7 @@ impl CommandSpec {
             args: &[],
             columns: &[],
             wide_as_blocks: false,
+            facts_as_lines: false,
             ascii_text: false,
             bool_words: &[],
             rows_field: None,
@@ -668,6 +674,14 @@ impl CommandSpec {
     #[must_use]
     pub const fn wide_as_blocks(mut self) -> Self {
         self.wide_as_blocks = true;
+        self
+    }
+
+    /// Shows nested objects one fact per line; see
+    /// [`CommandSpec::facts_as_lines`].
+    #[must_use]
+    pub const fn facts_as_lines(mut self) -> Self {
+        self.facts_as_lines = true;
         self
     }
 

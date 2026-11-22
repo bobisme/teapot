@@ -369,7 +369,9 @@ impl Command for MacrosStop {
 pub struct MacrosCreateArgs {
     /// The macro: its file name without `.toml`.
     pub name: String,
-    /// The flows, as comma-separated IDs (`401,405,412`).
+    /// The flows, as comma-separated IDs (`401,405,412`). The steps are
+    /// in flow order whatever the order given (later steps use values from
+    /// earlier answers).
     pub from: String,
     /// The session whose secrets hold the credentials. A stored session's
     /// name (`anon` and `none` are not taken).

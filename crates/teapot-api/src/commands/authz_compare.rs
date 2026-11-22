@@ -9,7 +9,7 @@
 //!
 //! | Class | What it means |
 //! |---|---|
-//! | `same` | the candidate got what the reference got: an IDOR when it should not have. Marked `check` when the candidate is another session and anonymous did not get the same too (`public?` then) |
+//! | `same` | the candidate got what the reference got: an IDOR when it should not have. Marked, when the candidate is another session, with the code `authz matrix` shows for the cell (`surprise`: `public` when anonymous got the same too, `seen-only-as` when the site map saw it only in other sessions' traffic, else `check`) |
 //! | `different` | answered, not the same (`similarity`) |
 //! | `denied` | refused (`reason`: `unauthorized`, `forbidden`, `not-found`, `redirect`, `soft-denial`, `logged-out`) |
 //! | `blocked` | not judged: a challenge or a refused send (`challenge`, `reference-challenge`, `egress-blocked`, or the refusal's own reason) |
@@ -189,10 +189,14 @@ pub struct CompareRow {
     /// For `same` and `different`: the command that shows the difference
     /// (`teapot flows diff <reference> <candidate>`).
     pub diff: Option<String>,
-    /// `check: another session got the same answer`, or `public?:
-    /// anonymous got the same answer too`, on a `same` of a session other
-    /// than the reference; null otherwise.
+    /// On a `same` of a session other than the reference: the code of
+    /// `surprise`, then what it means (`check: another session got the same
+    /// answer`); null otherwise.
     pub note: Option<String>,
+    /// Why the cell is surprising: `public`, `seen-only-as` or `check`, the
+    /// word `authz matrix` shows for the same cell (bn-32pm); null when it
+    /// is not.
+    pub surprise: Option<teapot_core::authz::Surprise>,
 }
 
 /// Cells per class.

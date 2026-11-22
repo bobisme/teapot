@@ -197,6 +197,17 @@ fn after_the_testbed_compare_the_idor_is_surprising_for_bob_and_the_control_is_n
     let order = w.record("alice", "/app/api/orders/1001");
     w.record("alice", "/app/api/invoices/1001");
     w.record("carol", "/app/api/catalog");
+    // bn-32pm: the site map has the three endpoints before the compare, so
+    // the compare names each cell as the matrix does (`seen-only-as`).
+    let began = Instant::now();
+    while teapot_store::sitemap::counts(&w.store())
+        .expect("counts")
+        .nodes
+        < 3
+    {
+        assert!(began.elapsed() < GUARD, "the site map never caught up");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let (exit, compared) = w.compare(&["path:/app/api/", "--sessions", "bob,anon", "--wait"]);
     assert_eq!(exit, 0, "{compared:#}");
 
@@ -301,7 +312,21 @@ fn after_the_testbed_compare_the_idor_is_surprising_for_bob_and_the_control_is_n
             .expect("the shape");
         let c = cell(shown, r["session"].as_str().expect("session"));
         assert_eq!(c["surprising"], r["note"].is_string(), "{c:#} {r:#}");
+        // bn-32pm: and by the same word (bob's order is `seen-only-as`).
+        assert_eq!(c["surprise"], r["surprise"], "{c:#} {r:#}");
+        if let Some(word) = r["surprise"].as_str() {
+            let note = r["note"].as_str().expect("note");
+            assert!(note.starts_with(&format!("{word}:")), "{note}");
+        }
     }
+    assert!(
+        compared["comparison"]["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .any(|r| r["surprise"] == "seen-only-as"),
+        "{compared:#}"
+    );
 
     // --surprising drops the control.
     let (exit, only) = w.checked(&["authz", "matrix", "--surprising"]);
@@ -763,5 +788,76 @@ fn with_no_result_the_matrix_says_so_and_names_the_compare() {
             .as_str()
             .is_some_and(|m| m.contains("would need the flows read")),
         "{refused:#}"
+    );
+}
+
+/// bn-32pm: `path:/app/api/*` is the prefix `path:/app/api`; another
+/// wildcard is refused with the same call, the term cut at the wildcard,
+/// as its fix (run as printed), or with no fix when nothing usable is
+/// left; a note several rows share is printed once with its rows.
+#[test]
+fn a_trailing_star_is_a_prefix_and_a_shared_note_is_printed_once() {
+    let lab = Lab::new();
+    lab.write(|conn| {
+        job(conn, 1, Some("alice"));
+        for (key, template) in [
+            ("s1-0001", "/app/api/orders/{id}"),
+            ("s1-0002", "/app/api/invoices/{id}"),
+            ("s1-0003", "/app/api/carts/{id}"),
+            ("s1-0004", "/other/{id}"),
+        ] {
+            node(conn, key, "shop.example.test", "GET", template, &["alice"]);
+        }
+        let mut rows = Vec::new();
+        for key in ["s1-0001", "s1-0002", "s1-0003", "s1-0004"] {
+            rows.push(result(1, key, "bob", "same", None));
+            rows.push(result(1, key, "anon", "denied", Some("forbidden")));
+        }
+        insert(conn, &rows);
+    });
+    let (exit, star) = lab.json(&["authz", "matrix", "path:/app/api/*"]);
+    assert_eq!(exit, 0, "{star:#}");
+    let (exit, prefix) = lab.json(&["authz", "matrix", "path:/app/api"]);
+    assert_eq!(exit, 0, "{prefix:#}");
+    assert_eq!(star["matrix"]["rows"], prefix["matrix"]["rows"]);
+    assert_eq!(star["matrix"]["shown"], 3, "{star:#}");
+
+    // Another wildcard: refused, and the fix is the call with the term cut.
+    let (exit, refused) = lab.json(&[
+        "authz",
+        "matrix",
+        "path:/app/*/orders",
+        "--sessions",
+        "bob,anon",
+    ]);
+    assert_eq!(exit, 1, "{refused:#}");
+    let fix = refused["error"]["fix"].as_str().expect("a fix");
+    // The CLI adds the project it ran in; run it with the lab's own.
+    let fix = fix.split(" --project ").next().unwrap_or(fix);
+    assert_eq!(fix, "teapot authz matrix path:/app --sessions bob,anon");
+    let words = teapot_api::commands::guide::split_command_line(fix);
+    let out = lab.run(&words[1..].iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(code(&out), 0, "{fix}: {}", stderr(&out));
+    // Nothing usable left: no fix, and the message names the terms.
+    for bad in ["host:*.example.test", "path:/ord*"] {
+        let (exit, refused) = lab.json(&["authz", "matrix", bad]);
+        assert_eq!(exit, 1, "{refused:#}");
+        assert!(refused["error"]["fix"].is_null(), "{bad}: {refused:#}");
+        let message = refused["error"]["message"].as_str().expect("message");
+        assert!(message.contains("the matrix takes host:"), "{message}");
+    }
+
+    // Four rows seen only in alice's traffic: their note once, after the
+    // grid, with the rows it applies to.
+    let out = lab.run(&["authz", "matrix", "--sessions", "bob,anon"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let text = stdout(&out);
+    assert_fits(&text);
+    assert_eq!(text.matches("seen in: alice").count(), 1, "{text}");
+    assert!(
+        text.contains(
+            "Note on 4 rows: seen-only-as; seen in: alice\n    GET /app/api/carts/{id}\n    GET /app/api/invoices/{id}\n    GET /app/api/orders/{id}\n    and 1 more\n"
+        ),
+        "{text}"
     );
 }

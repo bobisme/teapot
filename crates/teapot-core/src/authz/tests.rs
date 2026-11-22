@@ -92,12 +92,13 @@ fn a_same_of_another_session_is_surprising_and_the_code_says_why() {
         surprise(&facts("bob", "same", true, Some(&alice))),
         Some(Surprise::Public)
     );
-    assert!(Surprise::Public.compare_note().starts_with("public?"));
-    assert!(Surprise::Check.compare_note().starts_with("check:"));
-    assert_eq!(
-        Surprise::SeenOnlyAs.compare_note(),
-        Surprise::Check.compare_note()
-    );
+    // bn-32pm: each note starts with the code the matrix shows.
+    for s in [Surprise::Public, Surprise::SeenOnlyAs, Surprise::Check] {
+        assert!(
+            s.compare_note().starts_with(&format!("{}:", s.as_str())),
+            "{s:?}"
+        );
+    }
     assert_eq!(
         serde_json::to_value(Surprise::SeenOnlyAs).expect("json"),
         serde_json::json!(Surprise::SeenOnlyAs.as_str())

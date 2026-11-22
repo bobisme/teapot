@@ -240,14 +240,46 @@ fn spec(args: &AuthzCompareArgs, p: &Planned) -> JobSpec {
     spec
 }
 
+/// The site map's sessions seen per shape key (bn-32pm), the facts the
+/// matrix marks `seen-only-as` from; a shape with no node is absent.
+type Seen = std::collections::HashMap<String, Vec<String>>;
+
+/// [`Seen`] for the targets. Unreadable: empty, and the cells read as the
+/// matrix reads a shape with no node (`public` or `check`).
+fn seen_in(ctx: &EngineCtx, targets: &[Target]) -> Seen {
+    let Ok(reader) = open_reader(ctx) else {
+        return Seen::new();
+    };
+    let mut out = Seen::new();
+    for t in targets {
+        if out.contains_key(&t.shape_key) {
+            continue;
+        }
+        if let Ok(Some(sessions)) = teapot_store::authz::seen_in(reader.connection(), &t.shape_key)
+        {
+            out.insert(t.shape_key.clone(), sessions);
+        }
+    }
+    out
+}
+
 /// The rows of a finished run, the counts and the first `check` diff.
-fn rows(targets: &[Target], run: &RunOutcome) -> (Vec<CompareRow>, ClassCounts, Option<String>) {
+fn rows(
+    targets: &[Target],
+    seen: &Seen,
+    run: &RunOutcome,
+) -> (Vec<CompareRow>, ClassCounts, Option<String>) {
     let mut out = Vec::new();
     let mut counts = ClassCounts::default();
     let mut first_check = None;
     for (target, flow) in targets.iter().zip(&run.flows) {
-        let marks = notes(target.reference.as_ref(), &flow.cells);
-        for (cell, note) in flow.cells.iter().zip(marks) {
+        let marks = notes(
+            target.reference.as_ref(),
+            &flow.cells,
+            seen.get(&target.shape_key).map(Vec::as_slice),
+        );
+        for (cell, mark) in flow.cells.iter().zip(marks) {
+            let note = mark.map(teapot_core::authz::Surprise::compare_note);
             match cell.class {
                 "same" => counts.same += 1,
                 "different" => counts.different += 1,
@@ -262,13 +294,15 @@ fn rows(targets: &[Target], run: &RunOutcome) -> (Vec<CompareRow>, ClassCounts, 
                 _ => None,
             };
             if first_check.is_none()
-                && note.is_some_and(|n| n.starts_with("check"))
+                && mark.is_some_and(|m| m != teapot_core::authz::Surprise::Public)
                 && let Some(d) = &diff
             {
                 first_check = Some(d.clone());
             }
             if out.len() < MAX_ROWS {
-                out.push(row(target, flow, cell, note, diff));
+                let mut r = row(target, flow, cell, note, diff);
+                r.surprise = mark;
+                out.push(r);
             }
         }
     }
@@ -299,6 +333,7 @@ fn row(
         candidate: cell.candidate.map(|f| f.0),
         diff,
         note: note.map(str::to_owned),
+        surprise: None,
     }
 }
 
@@ -319,7 +354,7 @@ fn stored(run: &RunOutcome, counts: &ClassCounts, flows: usize) -> serde_json::V
 /// not be stored (a comparison `authz matrix` cannot show is no result,
 /// lead, bn-2tqj), else as it ended.
 fn end_job(job: JobHandle, targets: &[Target], run: &RunOutcome) -> JobOutcome {
-    let (_, counts, _) = rows(targets, run);
+    let (_, counts, _) = rows(targets, &Seen::new(), run);
     let result = stored(run, &counts, targets.len());
     if run.unstored > 0 {
         let message = format!(
@@ -362,11 +397,12 @@ fn run_error(done: &str, run: &RunOutcome, ended: &JobOutcome) -> Option<Command
 fn finished(
     mut out: AuthzCompared,
     targets: &[Target],
+    seen: &Seen,
     run: &RunOutcome,
     ended: &JobOutcome,
     late: Option<Advice>,
 ) -> Result<Reply<AuthzCompared>, CommandError> {
-    let (rows, counts, first_check) = rows(targets, run);
+    let (rows, counts, first_check) = rows(targets, seen, run);
     out.job = Some(ended.id);
     ended.state.as_str().clone_into(&mut out.state);
     out.sent = run.sent;
@@ -408,7 +444,7 @@ fn finished(
         reply = reply.advise(Advice::new(
             AdviceLevel::Info,
             "same",
-            "a `same` marked `check` means another session got the reference's answer: read the diff, then decide",
+            "a `same` marked public, seen-only-as or check (the word authz matrix shows for the cell) means another session got the reference's answer: read the diff, then decide",
         ));
     }
     Ok(reply.next(first_check.unwrap_or_else(|| "teapot jobs list".to_owned())))
@@ -490,7 +526,8 @@ async fn compare(
         let ended = end_job(job, &targets, &done);
         // bn-2tqj: `jobs list` shows the end once this answers.
         let late = ctx.jobs.end_written(&cx, ended.id).await.advice(ended.id);
-        return finished(out, &targets, &done, &ended, late);
+        let seen = seen_in(ctx, &targets);
+        return finished(out, &targets, &seen, &done, &ended, late);
     }
     let id = in_background(ctx, &cx, job_spec, targets, candidates, threshold).await?;
     out.job = Some(id);
