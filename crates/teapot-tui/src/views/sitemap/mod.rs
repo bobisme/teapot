@@ -892,13 +892,22 @@ fn root_args(include_out: bool) -> SitemapShowArgs {
     }
 }
 
+/// The rows a branch reply has before the branch's own: the host row and
+/// at most one row per segment of its path.
+fn above(path: &str) -> u32 {
+    segments(path).saturating_add(1)
+}
+
 fn branch_args(key: &BranchKey, all: bool, include_out: bool) -> SitemapShowArgs {
     let path = (key.path != "/").then(|| key.path.clone());
     SitemapShowArgs {
         host: Some(bare_host(&key.host)),
         depth: Some(segments(&key.path).saturating_add(1)),
         path,
-        limit: EXPAND_LIMIT,
+        // bn-slr6: `--limit` bounds every row of the reply, and the host row
+        // and the rows of the path above the branch come first: room for
+        // them, so the branch still lists EXPAND_LIMIT endpoints.
+        limit: EXPAND_LIMIT.saturating_add(above(&key.path)),
         all,
         include_out_of_scope: include_out,
         ..SitemapShowArgs::default()
@@ -1759,7 +1768,8 @@ mod tests {
         assert_eq!(args.path.as_deref(), Some("/api/v1"));
         assert_eq!(args.depth, Some(3));
         assert!(args.all);
-        assert_eq!(args.limit, EXPAND_LIMIT);
+        // The host row and the two rows of `/api/v1` above the branch.
+        assert_eq!(args.limit, EXPAND_LIMIT + 3);
         let host = BranchKey {
             host: "https://shop.test".to_owned(),
             path: "/".to_owned(),

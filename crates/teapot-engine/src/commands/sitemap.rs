@@ -178,8 +178,9 @@ struct Level {
 enum Event {
     /// The node shown at this index.
     Node(usize),
-    /// A node below `--depth`: counted at the directory at the depth.
-    Below(Vec<String>),
+    /// Nodes below `--depth` (how many, met one after the other): counted at
+    /// the directory at the depth.
+    Below(Vec<String>, u64),
 }
 
 /// A fold: a directory, the children left out and the nodes below them.
@@ -201,6 +202,9 @@ struct Walk {
     more: u64,
     /// Nodes folded into a `... and K more` line.
     folded: u64,
+    /// Directories that hold only nodes below `--depth` so far: each is a
+    /// row, so each takes room as a shown node does (bn-slr6).
+    below_dirs: usize,
 }
 
 impl Walk {
@@ -216,7 +220,23 @@ impl Walk {
             counted: 0,
             more: 0,
             folded: 0,
+            below_dirs: 0,
         }
+    }
+
+    /// No room is left for another row.
+    const fn full(&self) -> bool {
+        self.shown.len() + self.below_dirs >= self.room
+    }
+
+    /// A node left for `--limit`: the directories down to it are cut, so
+    /// their later children are `more` too.
+    fn cut(&mut self, segments: usize) {
+        let upto = segments.min(self.levels.len());
+        for level in &mut self.levels[..upto] {
+            level.cut = true;
+        }
+        self.more += 1;
     }
 
     /// Ends the directories from level `from` down: a directory that folded
@@ -280,15 +300,24 @@ impl Walk {
             }
         }
         if self.depth.is_some_and(|d| segs.len() > d) {
-            self.events.push(Event::Below(segs[..seen].to_vec()));
+            // Nodes below one directory come one after the other in tree
+            // order: one event per directory, however many nodes.
+            if let Some(Event::Below(path, n)) = self.events.last_mut()
+                && path[..] == segs[..seen]
+            {
+                *n += 1;
+                return;
+            }
+            if self.full() {
+                self.cut(seen);
+                return;
+            }
+            self.below_dirs += 1;
+            self.events.push(Event::Below(segs[..seen].to_vec(), 1));
             return;
         }
-        if self.shown.len() >= self.room {
-            let upto = segs.len().min(self.levels.len());
-            for level in &mut self.levels[..upto] {
-                level.cut = true;
-            }
-            self.more += 1;
+        if self.full() {
+            self.cut(segs.len());
             return;
         }
         self.events.push(Event::Node(self.shown.len()));
@@ -711,7 +740,7 @@ fn show(
         ..Totals::default()
     };
     let hosts_result = sitemap::visit_hosts(conn, args.host.as_deref(), &mut |row| {
-        if !source.trim().is_empty() && totals.shown >= limit {
+        if !source.trim().is_empty() && totals.rows.len() >= limit {
             // Hosts past the limit are not searched: their nodes are not counted.
             totals.filter_cut = true;
             return false;
@@ -822,8 +851,16 @@ fn one_host(
         path: args.path.as_deref(),
     };
     let filtering = !source.trim().is_empty();
-    let budget = limit.saturating_sub(totals.shown);
-    let mut walk = Walk::new(fold, args.depth.map(|d| d as usize), budget);
+    // bn-slr6: `--limit` bounds the rows of the reply, every kind. The
+    // host's own row takes one; the walk keeps one per node shown and per
+    // directory that holds only nodes below `--depth`; what the layout adds
+    // (directory and fold rows) is cut below.
+    let budget = limit.saturating_sub(totals.rows.len());
+    let mut walk = Walk::new(
+        fold,
+        args.depth.map(|d| d as usize),
+        budget.saturating_sub(1),
+    );
     let mut failure: Option<CommandError> = None;
     let walked = sitemap::visit_tree_order(conn, &under, &mut |slot| {
         if filtering {
@@ -859,6 +896,12 @@ fn one_host(
     if walk.counted == 0 {
         return Ok(());
     }
+    if budget == 0 {
+        // No row is left for this host: its nodes are counted, not shown.
+        totals.nodes += walk.counted;
+        totals.more += walk.more;
+        return Ok(());
+    }
 
     let ids: Vec<i64> = walk.shown.iter().map(|s| s.id).collect();
     let mut nodes = BTreeMap::new();
@@ -874,7 +917,7 @@ fn one_host(
                 let segs = segments(&walk.shown[*i].template);
                 root.at(&segs).own.push(*i);
             }
-            Event::Below(path) => root.at(path).below += 1,
+            Event::Below(path, n) => root.at(path).below += n,
         }
     }
     for (path, hidden, hidden_nodes) in &walk.folds {
@@ -921,11 +964,33 @@ fn one_host(
         layout.rows.push(fold_row);
     }
 
+    // The rows past the budget go, in tree order; what they stood for is
+    // counted in `more`.
+    let mut dropped_nodes = 0;
+    let mut more = walk.more;
+    let mut folded = walk.folded;
+    if layout.rows.len() > budget {
+        for row in layout.rows.drain(budget..) {
+            let below = row.below.unwrap_or(0);
+            match row.kind.as_str() {
+                NODE => {
+                    dropped_nodes += 1;
+                    more += 1 + below;
+                }
+                FOLD => {
+                    let hidden = row.hidden_nodes.unwrap_or(0);
+                    folded = folded.saturating_sub(hidden);
+                    more += hidden;
+                }
+                _ => more += below,
+            }
+        }
+    }
     totals.hosts += 1;
     totals.nodes += walk.counted;
-    totals.shown += walk.shown.len();
-    totals.more += walk.more;
-    totals.folded += walk.folded;
+    totals.shown += walk.shown.len() - dropped_nodes;
+    totals.more += more;
+    totals.folded += folded;
     if totals.first_command.is_none() {
         totals.first_command = layout.rows.iter().find_map(|r| r.flows_command.clone());
     }
@@ -1016,7 +1081,7 @@ fn advise(
                 AdviceLevel::Info,
                 "more",
                 format!(
-                    "{} more nodes are not shown: `--limit` is {}",
+                    "{} more nodes are not shown: `--limit` {} bounds the rows of the reply, host, directory and fold rows included",
                     shown.more, args.limit
                 ),
             )

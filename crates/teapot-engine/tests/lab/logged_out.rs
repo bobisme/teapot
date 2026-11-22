@@ -525,10 +525,10 @@ fn a_check_spends_two_units_and_a_refused_or_dry_run_check_spends_none() {
     assert_eq!(off.exit(), Exit::Refused, "{off:?}");
     assert_eq!(no_url.exit(), Exit::Usage);
     assert_eq!(no_url.reason(), "probe-url-needed");
-    assert!(
-        no_url.fix().is_some_and(|f| f.contains("--url")),
-        "{no_url:?}"
-    );
+    // bn-slr6: the message says to pass --url; the fix runs as printed and
+    // lists the pages to choose from (it was a made-up URL).
+    assert!(no_url.message().contains("--url"), "{no_url:?}");
+    assert_eq!(no_url.fix(), Some("teapot sitemap show"), "{no_url:?}");
     assert_eq!(anon.reason(), "bad-session-name");
     assert_eq!(unknown.reason(), "no-such-session");
     assert!(plan.dry_run);

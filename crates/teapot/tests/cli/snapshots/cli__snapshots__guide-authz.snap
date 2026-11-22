@@ -15,3 +15,6 @@ Find IDORs
 
 4. Read every stored result as a grid of endpoints by session, surprising rows first (`So`: an endpoint seen only in another session's traffic that this one gets)
    teapot authz matrix 'host:app.example.test' --sessions alice,bob,anon
+
+5. Read one cell's two answers side by side: the reference flow and the session's (compare and the matrix give the IDs)
+   teapot flows diff 401 412

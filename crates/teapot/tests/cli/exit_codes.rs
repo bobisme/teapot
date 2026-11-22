@@ -155,7 +155,8 @@ fn confirmation_levels_off_a_terminal() {
     let out = teapot(&["debug", "echo", "x", "--level", "2"]);
     assert_eq!(code(&out), 1);
     assert!(
-        stderr(&out).contains("Fix: teapot debug echo --yes"),
+        // bn-slr6: the whole call, so the fix runs as printed.
+        stderr(&out).contains("Fix: teapot debug echo x --level 2 --yes"),
         "{}",
         stderr(&out)
     );

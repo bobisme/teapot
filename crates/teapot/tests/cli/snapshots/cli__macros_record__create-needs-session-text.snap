@@ -2,5 +2,5 @@
 source: crates/teapot/tests/cli/macros_record.rs
 expression: text
 ---
-Error: 2 value(s) may be credentials, and a macro file never holds one: step 2 (flow 3) cookie sid (27 bytes); step 2 (flow 3) header authorization (28 bytes). Name a session whose secrets will hold them (`teapot sessions create <session> --project <project>` makes one); values that look like no credential can stay with --keep-literals (credentials-need-session)
-Fix: teapot macros create checkout --from 1,3,5 --session <session> --project <project>
+Error: 2 value(s) may be credentials, and a macro file never holds one: step 2 (flow 3) cookie sid (27 bytes); step 2 (flow 3) header authorization (28 bytes). Name a session whose secrets will hold them: `teapot macros create checkout --from 1,3,5 --session NAME --project <project>` (`teapot sessions create NAME --project <project>` makes one); values that look like no credential can stay with --keep-literals (credentials-need-session)
+Fix: teapot sessions list --project <project>

@@ -86,8 +86,8 @@ use teapot_engine::gate::load::{self, PassLocation, PassSource};
 use teapot_engine::gate::window::{RequestTime, Window};
 use teapot_engine::gate::{Gate, GateSettings, RelayPolicy};
 use teapot_engine::jobs::{
-    JobRecords, JobRef, JobSpec, Jobs, JobsParts, MemoryRecords, RecordOp, RequestTarget, RowAck,
-    START_ROW_WAIT, StartError,
+    END_ROW_WAIT, EndRow, JOB_ROW_LATE, JobRecords, JobRef, JobSpec, Jobs, JobsParts,
+    MemoryRecords, RecordOp, RequestTarget, RowAck, START_ROW_WAIT, StartError,
 };
 use teapot_engine::macros::run::{MacroEnv, SecretSource, StepOutcome, Variables, run_in_job};
 use teapot_engine::obs::counters::Counters;
@@ -544,6 +544,10 @@ struct HeldRows {
     capture: CaptureHandle,
     never: bool,
     held: Mutex<Vec<(NewJob, RowAck)>>,
+    /// bn-slr6 ([`Rows::LateEnd`]): start rows are acknowledged at once and
+    /// end rows are held until [`Self::release_ends`].
+    late_ends: bool,
+    ends: Mutex<Vec<RowAck>>,
 }
 
 impl std::fmt::Debug for HeldRows {
@@ -568,6 +572,16 @@ impl HeldRows {
             ack.settle(Ok(()));
         }
     }
+
+    /// Acknowledges the held end rows now (they are not written: the tests
+    /// read a job's end from its handle).
+    fn release_ends(&self) {
+        let ends: Vec<RowAck> =
+            std::mem::take(&mut *self.ends.lock().unwrap_or_else(PoisonError::into_inner));
+        for ack in ends {
+            ack.settle(Ok(()));
+        }
+    }
 }
 
 impl JobRecords for HeldRows {
@@ -580,6 +594,19 @@ impl JobRecords for HeldRows {
     }
 
     fn write_acked(&self, op: RecordOp) -> RowAck {
+        if self.late_ends {
+            return match op {
+                RecordOp::Finish { .. } => {
+                    let ack = RowAck::new();
+                    self.ends
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(ack.clone());
+                    ack
+                }
+                _ => RowAck::settled(Ok(())),
+            };
+        }
         let RecordOp::Start(job) = op else {
             return RowAck::settled(Ok(()));
         };
@@ -670,6 +697,9 @@ enum Rows {
     Held,
     /// Never into `project.db`.
     Never,
+    /// Start rows at once; end rows acknowledged only when the scenario
+    /// calls `HeldRows::release_ends` (bn-slr6).
+    LateEnd,
 }
 
 /// alice's login set-up for a run, and where job rows go.
@@ -799,6 +829,8 @@ where
             capture: capture.clone(),
             never: set.rows == Rows::Never,
             held: Mutex::new(Vec::new()),
+            late_ends: set.rows == Rows::LateEnd,
+            ends: Mutex::new(Vec::new()),
         })
     });
     let records: Arc<dyn JobRecords> = match &held {
@@ -2077,10 +2109,16 @@ fn a_job_starts_once_its_row_is_written_and_not_at_all_when_it_never_is() {
                 let (started, handle) = match started {
                     Ok(handle) => (Ok(()), Some(handle)),
                     Err(e) => {
-                        assert!(matches!(e, StartError::NotRecorded(_)), "{e:?}");
+                        // bn-slr6: capture runs, the row is late: its own
+                        // reason, and `teapot doctor`, not `capture resume`.
+                        assert!(matches!(e, StartError::RowLate(_)), "{e:?}");
+                        assert_eq!(
+                            teapot_api::registry::Failure::fix(&e).as_deref(),
+                            Some("teapot doctor")
+                        );
                         // The words name the job's id: kept out of the trace.
                         let words = e.to_string();
-                        assert!(words.contains("not written"), "{words}");
+                        assert!(words.contains("not written within 5 s"), "{words}");
                         assert!(words.contains("nothing was sent"), "{words}");
                         (
                             Err(teapot_api::registry::Failure::reason(&e).to_owned()),
@@ -2122,7 +2160,7 @@ fn a_job_starts_once_its_row_is_written_and_not_at_all_when_it_never_is() {
                 assert!(w.write_ms < 500, "no guard wait: {w:?}");
                 assert_eq!(t.authz_rows, 3);
             } else {
-                assert_eq!(w.started, Err("capture-not-running".to_owned()), "{w:?}");
+                assert_eq!(w.started, Err("job-not-recorded".to_owned()), "{w:?}");
                 assert!(
                     (bound..bound + 1_000).contains(&w.start_ms),
                     "bounded: {w:?}"
@@ -2139,6 +2177,66 @@ fn a_job_starts_once_its_row_is_written_and_not_at_all_when_it_never_is() {
             run
         });
     }
+}
+
+/// bn-slr6 (lead (12)): a job's end row that the records write past
+/// [`END_ROW_WAIT`]: `Jobs::end_written` gives up at the bound (virtual
+/// time, not later), answers `Late`, and its advice is the `job-row-late`
+/// warning that names the job and says `jobs list` may show it running for
+/// a moment. Once the row is written, it is `Written`.
+#[test]
+fn an_end_row_written_past_the_bound_answers_job_row_late() {
+    let set = Alice {
+        rows: Rows::LateEnd,
+        ..ALICE
+    };
+    seeds(|seed| {
+        let run = world(seed, set, |cx, ctl| async move {
+            let held = ctl.held.clone().expect("held rows");
+            let job = ctl
+                .jobs
+                .start(&cx, JobSpec::new("authz-compare", json!({})))
+                .await
+                .expect("the start row is acknowledged at once");
+            let ended = job.finish(json!({}));
+            let begun = cx.now().as_nanos();
+            let row = ctl.jobs.end_written(&cx, ended.id).await;
+            let waited_ms = ms_since(&cx, begun);
+            let late = matches!(row, EndRow::Late);
+            // The words name the job's id: checked here, kept out of the trace.
+            let advice = row.advice(ended.id).map(|a| {
+                assert!(
+                    a.message.contains(&format!(
+                        "job {}'s end row was not written within 5 s",
+                        ended.id
+                    )),
+                    "{a:?}"
+                );
+                assert!(a.message.contains("`teapot jobs list`"), "{a:?}");
+                (a.kind.into_owned(), format!("{:?}", a.level))
+            });
+            held.release_ends();
+            let after = matches!(ctl.jobs.end_written(&cx, ended.id).await, EndRow::Written);
+            (late, waited_ms, advice, after)
+        });
+        let (late, waited_ms, advice, after) = &run.output.out;
+        let bound = u64::try_from(END_ROW_WAIT.as_millis()).expect("ms");
+        assert!(late, "{:?}", run.output.out);
+        assert!(
+            (bound..bound + 1_000).contains(waited_ms),
+            "the wait is bounded: {waited_ms} ms"
+        );
+        assert_eq!(
+            advice
+                .as_ref()
+                .map(|(kind, level)| (kind.as_str(), level.as_str())),
+            Some((JOB_ROW_LATE, "Warn"))
+        );
+        assert!(after, "written once the row came");
+        // Nothing was sent.
+        assert!(run.output.testbed.is_empty(), "{:?}", run.output.testbed);
+        run
+    });
 }
 
 /// lead (4): a `GET` that the site protects with a CSRF header, compared

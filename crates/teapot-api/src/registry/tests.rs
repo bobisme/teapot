@@ -534,7 +534,8 @@ fn destructive_levels_need_their_confirmation() {
         (err.exit().code(), err.reason()),
         (1, reason::CONFIRMATION_REQUIRED)
     );
-    assert_eq!(err.fix(), Some("teapot items delete --yes"));
+    // bn-slr6: the whole call, so the fix runs as printed.
+    assert_eq!(err.fix(), Some("teapot items delete 1 --yes"));
     assert_eq!(ctx.runs.load(Ordering::SeqCst), 0);
     // --dry-run lowers the level; --yes satisfies level 2.
     let dry = request("items.delete", json!({"ids": [1], "dry_run": true}));

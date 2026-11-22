@@ -311,10 +311,15 @@ pub enum StartError {
     /// (exit 4).
     #[error(transparent)]
     Refused(#[from] Refused),
-    /// The row cannot be written (capture is not running), or it was not
-    /// written within [`START_ROW_WAIT`].
+    /// The row cannot be written: capture is not running, or the writer
+    /// refused the row (`capture-not-running`).
     #[error("{0}")]
     NotRecorded(String),
+    /// Capture runs but the row was not written within [`START_ROW_WAIT`]
+    /// (`job-not-recorded`, bn-slr6): nothing was sent; `teapot doctor`
+    /// says what is slow.
+    #[error("{0}")]
+    RowLate(String),
     /// The runtime refused the job's region.
     #[error("the job's region could not be opened: {0}")]
     Region(String),
@@ -328,7 +333,7 @@ impl Failure for StartError {
     fn class(&self) -> ErrorClass {
         match self {
             Self::Refused(e) => e.class(),
-            Self::NotRecorded(_) | Self::Region(_) => ErrorClass::System,
+            Self::NotRecorded(_) | Self::RowLate(_) | Self::Region(_) => ErrorClass::System,
             Self::Lane(_) => ErrorClass::Usage,
         }
     }
@@ -337,6 +342,7 @@ impl Failure for StartError {
         match self {
             Self::Refused(e) => e.reason(),
             Self::NotRecorded(_) => "capture-not-running",
+            Self::RowLate(_) => "job-not-recorded",
             Self::Region(_) => "job-region",
             Self::Lane(e) => e.reason(),
         }
@@ -346,6 +352,7 @@ impl Failure for StartError {
         match self {
             Self::Refused(e) => e.fix(),
             Self::NotRecorded(_) => Some("teapot proxy capture resume".to_owned()),
+            Self::RowLate(_) => Some("teapot doctor".to_owned()),
             Self::Region(_) => None,
             Self::Lane(e) => Some(e.fix()),
         }
@@ -747,10 +754,10 @@ impl Jobs {
             max_time: Some(budget.max_time),
         })));
         // bn-2tqj: the id is not handed out before its row is readable.
-        if let Err(why) = self.start_row(cx, &shared, &ack).await {
+        if let Err(error) = self.start_row(cx, &shared, &ack).await {
             shared.region.cancel("the job's row was not written");
             drop(life);
-            return Err(StartError::NotRecorded(why));
+            return Err(error);
         }
         locked(&self.inner.active).insert(id.0, Arc::clone(&shared));
         self.inner.started.fetch_add(1, Ordering::Relaxed);
@@ -776,13 +783,13 @@ impl Jobs {
     /// Waits, at most [`START_ROW_WAIT`], for the start row behind `ack`.
     /// When it did not come in time it may still come: its end (`failed`,
     /// `not-recorded`) is queued behind it, so it never stays `running`.
-    async fn start_row(&self, cx: &Cx, shared: &Shared, ack: &RowAck) -> Result<(), String> {
+    async fn start_row(&self, cx: &Cx, shared: &Shared, ack: &RowAck) -> Result<(), StartError> {
         match asupersync::time::timeout(cx.now(), START_ROW_WAIT, ack.wait()).await {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(why)) => Err(format!(
+            Ok(Err(why)) => Err(StartError::NotRecorded(format!(
                 "job {}'s row was not written ({why}), so it did not start; nothing was sent",
                 shared.id.0
-            )),
+            ))),
             Err(_) => {
                 let message = format!(
                     "job {}'s row was not written within {} s, so it did not start; nothing was sent",
@@ -804,7 +811,8 @@ impl Jobs {
                     job = shared.id.0,
                     "a job did not start: its row was not written in time"
                 );
-                Err(message)
+                // Capture runs; it is slow (bn-slr6): not `capture-not-running`.
+                Err(StartError::RowLate(message))
             }
         }
     }

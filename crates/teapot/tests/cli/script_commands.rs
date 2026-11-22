@@ -268,7 +268,8 @@ fn the_8_1_command_runs_from_the_cli_and_is_listed_while_the_engine_runs() {
     assert_eq!(
         error["error"]["fix"],
         format!(
-            "teapot orders show --yes --project {}",
+            // bn-slr6: the whole call, so the fix runs as printed.
+            "teapot orders show 1 --yes --project {}",
             lab.project.display()
         ),
         "{error}"

@@ -483,9 +483,9 @@ fn resolve(sessions: &Sessions, probe: &Probe) -> Result<Planned, CommandError> 
                              {name} to use instead)"
                         ),
                     )
-                    .with_fix(format!(
-                        "teapot sessions check {name} --url https://app.example.test/app/account"
-                    ))
+                    // bn-slr6: a fix runs as printed: the map lists the
+                    // pages to choose from, not a made-up URL.
+                    .with_fix("teapot sitemap show")
                 })?
                 .url(),
             "last-used",

@@ -438,15 +438,16 @@ fn foreign_secret(mac: &Macro, others: &BTreeSet<&str>, runs_as: &str) -> Comman
             list.join(", ")
         ),
     );
-    let error = if let [only] = list.as_slice() {
-        error.with_fix(format!("teapot macros run {} --session {only}", mac.name))
+    // bn-slr6: a Next line is a command only (it was prose before it), so
+    // it runs as printed; the steps that name them are in `macros show`.
+    let show = format!("teapot macros show {}", mac.name);
+    if let [only] = list.as_slice() {
+        error
+            .with_fix(format!("teapot macros run {} --session {only}", mac.name))
+            .with_advice(Advice::next(show))
     } else {
-        error.with_fix(format!("teapot macros show {}", mac.name))
-    };
-    error.with_advice(Advice::next(format!(
-        "read which steps name them: teapot macros show {}",
-        mac.name
-    )))
+        error.with_fix(show)
+    }
 }
 
 /// The load checks (module docs): the session the macro may name, the
@@ -455,7 +456,7 @@ fn foreign_secret(mac: &Macro, others: &BTreeSet<&str>, runs_as: &str) -> Comman
 /// # Errors
 ///
 /// [`RunFailure`] with no step: `macro-foreign-secret`,
-/// `macro-needs-session`, `session-unknown`, `secret-missing`,
+/// `macro-needs-session`, `no-such-session`, `secret-missing`,
 /// `secret-unreadable`.
 pub fn check(
     mac: &Macro,
@@ -491,12 +492,12 @@ pub fn check(
             CommandError::usage(
                 "macro-needs-session",
                 format!(
-                    "macro {} uses {reference}, which needs a named session, and it runs as {as_words}; nothing was sent",
+                    "macro {} uses {reference}, which needs a named session, and it runs as {as_words}: pass --session with a session's name; nothing was sent",
                     mac.name
                 ),
             )
-            .with_fix(format!("teapot macros run {} --session <name>", mac.name))
-            .with_advice(Advice::next("teapot sessions list")),
+            // bn-slr6: a fix runs as printed; the list gives the names.
+            .with_fix("teapot sessions list"),
         ));
     }
     let Some(name) = named else {
@@ -504,12 +505,13 @@ pub fn check(
     };
     if sessions.with(name, |_| ()).is_none() {
         return Err(RunFailure::load(
+            // bn-slr6: the same reason and fix as every sender's `--session`
+            // (`commands::session_flag`).
             CommandError::usage(
-                "session-unknown",
+                "no-such-session",
                 format!("there is no session named {name}; nothing was sent"),
             )
-            .with_fix(format!("teapot sessions create {name}"))
-            .with_advice(Advice::next("teapot sessions list")),
+            .with_fix("teapot sessions list"),
         ));
     }
     let mut checked = Checked::default();
@@ -715,12 +717,13 @@ fn resolver_for<'a>(
     });
     let Some((allowed, headers, cookies)) = found else {
         return Err(CommandError::usage(
-            "session-unknown",
+            "no-such-session",
             format!(
                 "session {name} was removed while the run went on; {} was not sent",
                 step_words(index, step)
             ),
-        ));
+        )
+        .with_fix("teapot sessions list"));
     };
     if !allowed && let Some(first) = credentials.first() {
         return Err(CommandError::refused(

@@ -21,7 +21,9 @@
 //!
 //! # What bounds it
 //!
-//! - `--limit` (default 50): most node rows. The rest is counted in `more`
+//! - `--limit` (default 50): most rows of the reply, of every kind (host,
+//!   `dir`, `fold` and node rows), so `--all` with `--depth` cannot make a
+//!   reply longer than the limit. The nodes left out are counted in `more`
 //!   with the command that shows the next page's worth (`--limit` larger).
 //! - A directory with more than `--fold` (default 20) distinct literal
 //!   children (a segment that is not a placeholder: `/users/alice`,
@@ -105,7 +107,8 @@ pub struct SitemapShowArgs {
     /// Show only nodes with at most this many path segments.
     #[serde(default)]
     pub depth: Option<u32>,
-    /// Most node rows, 1 to 10000.
+    /// Most rows of the reply (host, directory, fold and node rows), 1 to
+    /// 10000.
     #[serde(default = "default_limit")]
     pub limit: u32,
     /// Literal children of a directory shown before the rest are folded
@@ -236,7 +239,8 @@ pub struct SitemapShown {
     pub nodes: u64,
     /// Node rows shown.
     pub shown: u64,
-    /// Nodes left out by `--limit`.
+    /// Nodes left out by `--limit` (with `--depth`, the nodes below a row
+    /// that was left out too).
     pub more: u64,
     /// Nodes left out by folding.
     pub folded: u64,
@@ -272,7 +276,8 @@ impl Command for SitemapShow {
          `crawl`, ...), sessions, and how many flows were `blocked` (challenged) or \
          `refused`; with `--json` it also has its shape key and the command that lists \
          its flows (`teapot flows list shape:<key>`). The view is bounded: \
-         `--limit` node rows (the rest is counted and the next command is given), a \
+         `--limit` rows in all, directory and fold rows included (the rest is \
+         counted and the next command is given), a \
          directory with more than `--fold` literal children (`/users/alice`, \
          `/users/bob`) shows the first ones and one line that says how many more \
          there are and how to show them, and `--depth` cuts deep paths. With scope \

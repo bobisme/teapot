@@ -192,7 +192,9 @@ pub struct CrawlStartArgs {
     /// Most requests the crawl queues in all (default `[crawl] max-pages`).
     #[serde(default)]
     pub max_pages: Option<u64>,
-    /// Requests a second to one host, at most `[jobs] rate`.
+    /// Requests a second to one host, at most `[jobs] rate`. The crawl is
+    /// sequential (one request at a time), so this is a ceiling, not a
+    /// concurrency.
     #[serde(default)]
     pub rate: Option<u32>,
     /// `get` (default `[crawl] forms`): GET forms with dummy values; `all`:
@@ -355,7 +357,9 @@ pub struct CrawlReport {
     pub queued: u64,
     /// Endpoint shapes requested.
     pub shapes: u64,
-    /// `POST` forms sent (only with `--forms all`).
+    /// `POST` forms sent (only with `--forms all`). With `--dry-run` it is
+    /// an upper bound: the whole request budget (forms are found as pages
+    /// are read).
     pub state_changing: u64,
     /// Requests refused by the scope or the pass (no unit spent), by
     /// reason.
@@ -608,7 +612,8 @@ impl Command for CrawlStart {
          stops (session-logged-out, with the flows as evidence) only when the login fails or \
          is stopped or the session ends up paused. The retries and the login's steps spend \
          units of the crawl's budget, and the result counts them (retries). Budgets: --max-requests, --max-time (seconds), --depth, \
-         --max-pages, --rate (requests a second per host), --max-actions (browser). Bodies, \
+         --max-pages, --rate (requests a second per host; the crawl sends one request at a \
+         time, so it is a ceiling, not a concurrency), --max-actions (browser). Bodies, \
          links per page, the frontier and nested sitemaps are bounded, and the result says \
          what was cut. --dry-run shows the seeds, the settings and the units (and the \
          browser's flags), and sends and launches nothing. Needs a running engine.",

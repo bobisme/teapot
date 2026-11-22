@@ -622,7 +622,8 @@ fn create(
         return Err(no_origin_for_values(
             name.as_str(),
             holds,
-            format!("teapot sessions create {name} --origin https://app.example.test"),
+            // bn-slr6: no made-up origin in a fix (the message has the example).
+            "teapot sessions create --help".to_owned(),
         ));
     }
 
@@ -697,7 +698,23 @@ fn list(ctx: &impl ProjectCtx) -> Result<Reply<Vec<SessionRow>>, CommandError> {
         || "teapot sessions create --help".to_owned(),
         |row| format!("teapot sessions show {}", row.name),
     );
-    Ok(Reply::new(rows).next(next))
+    let mut reply = Reply::new(rows);
+    // bn-slr6: a `default = "anon"` from before `sessions use` refused it.
+    if sessions
+        .default
+        .as_deref()
+        .is_some_and(teapot_store::config::sessions::is_anon_default)
+    {
+        reply = reply.advise(
+            teapot_api::registry::Advice::new(
+                teapot_api::registry::AdviceLevel::Warn,
+                "default-anon",
+                "config.toml has `[sessions] default = \"anon\"`: anon is not a session, so it is treated as no default and a send names its session with --session; `teapot sessions use --none` removes the line",
+            )
+            .with_command("teapot sessions use --none"),
+        );
+    }
+    Ok(reply.next(next))
 }
 
 /// bn-k64x: the way back from a pause, after the person has dealt with the
@@ -877,7 +894,7 @@ fn set(
             } else {
                 "headers"
             },
-            format!("teapot sessions set {name} --add-origin https://app.example.test"),
+            "teapot sessions set --help".to_owned(),
         ));
     }
     if let Some(login) = &args.login {

@@ -232,11 +232,8 @@ expression: pretty(schema)
             "type": "string"
           },
           "session": {
-            "description": "The session the steps went as; null for none.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "$ref": "#/$defs/SessionUsed",
+            "description": "The session the steps went as and where the choice came from, as\nevery sending command reports it (`{\"name\": \"alice\", \"source\":\n\"flag\"}`; `name` is null with no session, `--session none` included)."
           },
           "state_changing": {
             "description": "The steps marked state-changing that this run sends (from 1).",
@@ -279,6 +276,7 @@ expression: pretty(schema)
         },
         "required": [
           "name",
+          "session",
           "dry_run",
           "outcome",
           "state_changing",
@@ -383,6 +381,46 @@ expression: pretty(schema)
           "login_flows",
           "retried",
           "paused"
+        ],
+        "type": "object"
+      },
+      "SessionSource": {
+        "description": "Where a sending command's session came from.",
+        "oneOf": [
+          {
+            "const": "flag",
+            "description": "`--session` on this command (`anon` included).",
+            "type": "string"
+          },
+          {
+            "const": "default",
+            "description": "The project default (`sessions use`, `[sessions] default`).",
+            "type": "string"
+          },
+          {
+            "const": "none",
+            "description": "Neither: the request went without a session.",
+            "type": "string"
+          }
+        ]
+      },
+      "SessionUsed": {
+        "description": "The session a send used and why: in every result of a command that\nsends (`session: { name, source }`). Never a value.",
+        "properties": {
+          "name": {
+            "description": "The session's name, `anon` for `--session anon`; null when the\nrequest went with no session.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "$ref": "#/$defs/SessionSource",
+            "description": "Where the choice came from."
+          }
+        },
+        "required": [
+          "source"
         ],
         "type": "object"
       },

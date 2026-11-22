@@ -402,7 +402,11 @@ fn prepare(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Prepared, CommandEr
         return Err(CommandError::refused(
             "out-of-scope",
             format!(
-                "{} is not in scope, so the crawl would send nothing; nothing was sent",
+                // bn-slr6 (bn-7121): the engagement caution every
+                // out-of-scope fix has (gate/scope.rs `out_of_scope`).
+                "{} is not in scope, so the crawl would send nothing; nothing was sent; adding it \
+                 to the scope (the fix) is right only if {} belongs to the engagement",
+                clip(host),
                 clip(host)
             ),
         )
@@ -610,8 +614,10 @@ fn dry_run(ctx: &EngineCtx, prepared: Prepared) -> Reply<CrawlReport> {
     }
     let forms = if all {
         format!(
-            "; with --forms all every POST form found is sent: up to {} state-changing \
-             request(s)",
+            // bn-slr6 (lead item 9): an upper bound, not a count.
+            "; with --forms all every POST form found is sent: at most {} state-changing \
+             request(s) (an upper bound: the forms are found as pages are read, so every \
+             request of the budget may be one)",
             report.state_changing
         )
     } else {
@@ -896,12 +902,11 @@ async fn start(ctx: &EngineCtx, args: CrawlStartArgs) -> Result<Reply<CrawlRepor
             ));
         }
     }
-    // The job's row goes through the store writer: just after the start it
-    // may not be readable yet, and the live report is the same one.
-    let report = match report_of(ctx, id) {
-        Err(e) if !args.wait => Live::of(id).ok_or(e)?,
-        other => other?,
-    };
+    // bn-slr6 (lead item 13): `Jobs::start` returns only once the start row
+    // is readable (bn-2tqj), so the row is there; the live-report fallback
+    // that covered an unwritten row is gone (it could only hide a real
+    // store error now).
+    let report = report_of(ctx, id)?;
     if args.wait && report.reason.as_deref() == Some("session-logged-out") {
         let evidence = report.logged_out.as_ref().map_or_else(String::new, |l| {
             let flow = l.flow.map_or_else(String::new, |f| format!(", flow {f}"));
@@ -1069,7 +1074,8 @@ fn row_of(ctx: &impl JobsCtx, id: Option<u64>, running: bool) -> Result<JobRow, 
             "no crawl has run in this project yet"
         };
         CommandError::usage("no-crawl", what)
-            .with_fix("teapot crawl start https://app.example.test/ --mode http")
+            // bn-slr6: a fix runs as printed (it was a made-up seed URL).
+            .with_fix("teapot crawl start --help")
     })
 }
 
@@ -1136,6 +1142,21 @@ impl Handler<EngineCtx> for CrawlStart {
         args: CrawlStartArgs,
     ) -> impl Future<Output = Result<Reply<CrawlReport>, CommandError>> + Send {
         start(ctx, args)
+    }
+
+    /// bn-slr6 (lead items 6, 7): `--forms all` is level 2; its
+    /// confirmation says what it will do and how much of it.
+    fn confirm_detail(ctx: &EngineCtx, args: &CrawlStartArgs) -> Option<String> {
+        (args.forms == Some(FormsChoice::All)).then(|| {
+            let budget = ctx
+                .jobs
+                .budget(args.max_requests, args.max_time.map(Duration::from_secs));
+            format!(
+                "POST forms found on crawled pages are submitted with dummy values, up to the \
+                 request budget of {}",
+                budget.max_requests
+            )
+        })
     }
 }
 

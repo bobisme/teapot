@@ -238,7 +238,7 @@ fn apply_edits(
         return Err(CommandError::refused(
             "edit-moves-destination",
             format!(
-                "an edit changes where the step goes ({}): a macro step keeps its scheme, host and port{}; nothing was sent",
+                "an edit changes where the step goes ({}): a macro step keeps its scheme, host and port{}: replay the step without that edit; nothing was sent",
                 if destination == built.url.destination {
                     "the Host header"
                 } else {
@@ -251,7 +251,8 @@ fn apply_edits(
                 }
             ),
         )
-        .with_fix("teapot flows replay --macro <name> --step <n> without that edit"));
+        // bn-slr6: a fix runs as printed (the message says to leave the edit out).
+        .with_fix("teapot flows replay --help"));
     }
     applied.replaced = replaced_by(list, &built.substitutions);
     applied.notes = edited.notes.iter().map(ToString::to_string).collect();

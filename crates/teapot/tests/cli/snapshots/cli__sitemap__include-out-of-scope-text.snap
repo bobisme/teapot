@@ -10,9 +10,9 @@ hidden_hosts  0
 hidden_nodes  0
 hosts         3
 map           current: every flow up to 0 is folded
-more          28
+more          31
 nodes         34
-shown         6
+shown         3
 view          every host, out-of-scope ones included
 tree                  method  count  statuses  origins  sessions  blocked  refused  scope
 https://ads.test      -       -      -         -        -         -        -        out
@@ -21,8 +21,5 @@ https://ads.test      -       -      -         -        -         -        -    
 http://new.test:8080  -       -      -         -        -         -        -        unknown
   /health             GET     1      200=1     proxy    -         0        0        unknown
 https://shop.test     -       -      -         -        -         -        -        in
-  /                   GET     1      200=1     proxy    -         0        0        in
-  /api/orders         GET     1      200=1     proxy    -         0        0        in
-  /api/orders         POST    2      201=2     proxy    -         1        1        in
-Note: 28 more nodes are not shown: `--limit` is 6  teapot sitemap show --include-out-of-scope --limit 34 --project <project>
+Note: 31 more nodes are not shown: `--limit` 6 bounds the rows of the reply, host, directory and fold rows included  teapot sitemap show --include-out-of-scope --limit 34 --project <project>
 Next: teapot flows list shape:s1-00000000000000000000000000000006 --project <project>

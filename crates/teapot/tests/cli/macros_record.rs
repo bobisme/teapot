@@ -659,13 +659,19 @@ fn credentials_of_a_recording_reach_no_file_output_error_or_audit_row() {
         err["error"]["reason"], "credentials-need-session",
         "{err:#}"
     );
+    // bn-slr6: the fix runs as printed (the names to pass); the message
+    // says where --session goes.
     assert!(
         err["error"]["fix"]
             .as_str()
-            .is_some_and(|f| f.contains("--session")),
+            .is_some_and(|f| f.starts_with("teapot sessions list")),
         "{err:#}"
     );
     let message = err["error"]["message"].as_str().expect("message");
+    assert!(
+        message.contains("teapot macros stop --session NAME"),
+        "{message}"
+    );
     for place in [
         "form password",
         "header authorization",

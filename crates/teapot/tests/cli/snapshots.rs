@@ -469,11 +469,11 @@ const STRUCTURAL_ONLY: &[(&str, &str)] = &[
     // bn-1752: macros record|stop (macros create is run below).
     (
         "macros.record",
-        "needs a running engine; macros_record.rs records against one and reads its JSON",
+        "needs a running engine; m4_surface.rs records against one and checks its real output (success and error) against this schema",
     ),
     (
         "macros.stop",
-        "needs a running engine and a recording; macros_record.rs stops one and reads its JSON, the same shape `macros create` is checked with here",
+        "needs a running engine and a recording; m4_surface.rs stops one (with and without --dry-run) and checks its real output against this schema",
     ),
     // bn-1ocx: macros verify.
     (
@@ -1186,40 +1186,40 @@ const NOT_RUN: &[(&str, &str)] = &[
     // bn-3v8u: macros run.
     (
         "macros.run",
-        "needs a running engine, a session and an origin (macros_run.rs runs it against the testbed)",
+        "needs a running engine, a session and an origin (m4_surface.rs runs its examples against the testbed)",
     ),
     // bn-2pcb: sessions check.
     (
         "sessions.check",
-        "needs a running engine and a target answering as a session and as anon (sessions_check.rs runs it against one)",
+        "needs a running engine and a target answering as a session and as anon (m4_surface.rs runs its examples against the testbed)",
     ),
     // bn-1752: macros record|stop.
     (
         "macros.record",
-        "needs a running engine (macros_record.rs records against one)",
+        "needs a running engine (m4_surface.rs runs its examples against the testbed)",
     ),
     (
         "macros.stop",
-        "needs a running engine and a recording (macros_record.rs stops one)",
+        "needs a running engine and a recording (m4_surface.rs runs its examples against the testbed)",
     ),
     // bn-1ocx: macros verify.
     (
         "macros.verify",
-        "needs a running engine, a session and an origin (macros_verify.rs runs it against the testbed)",
+        "needs a running engine, a session and an origin (m4_surface.rs runs its examples against the testbed)",
     ),
     // bn-32p3: crawl start|stop.
     (
         "crawl.start",
-        "needs a running engine and an origin in scope (crawl.rs runs it against the testbed)",
+        "needs a running engine and an origin in scope (m4_surface.rs runs its examples against the testbed; the browser one is skipped there, with its reason)",
     ),
     // bn-yur1: authz compare.
     (
         "authz.compare",
-        "needs a running engine and sessions (authz_compare.rs runs it against the testbed)",
+        "needs a running engine and sessions (m4_surface.rs runs its examples against the testbed)",
     ),
     (
         "crawl.stop",
-        "needs a running engine and a running crawl (crawl.rs runs it against the testbed)",
+        "needs a running engine and a running crawl (m4_surface.rs runs its examples against the testbed)",
     ),
 ];
 

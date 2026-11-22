@@ -198,10 +198,11 @@ fn build_error(error: &BuildError, again: &str) -> CommandError {
         BuildError::NeedsSession(_) => CommandError::usage(
             "credentials-need-session",
             format!(
-                "{text}. Name a session whose secrets will hold them (`teapot sessions create <session>` makes one); values that look like no credential can stay with --keep-literals"
+                "{text}. Name a session whose secrets will hold them: `{again} --session NAME` (`teapot sessions create NAME` makes one); values that look like no credential can stay with --keep-literals"
             ),
         )
-        .with_fix(format!("{again} --session <session>")),
+        // bn-slr6: a fix runs as printed; the list gives the names.
+        .with_fix("teapot sessions list"),
         BuildError::Unplaced(_) => CommandError::usage("value-not-placed", text),
         BuildError::TooManySubstitutes { .. } => CommandError::usage("too-many-substitutes", text),
         BuildError::NoSecretName(_) => {

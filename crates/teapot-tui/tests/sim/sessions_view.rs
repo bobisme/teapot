@@ -221,7 +221,9 @@ impl Engine {
                         "reason": null, "relogin": null})
                     })
                     .collect();
-                json!({"name": name, "session": call.args["session"], "job": 31,
+                // bn-slr6: the shared `session: {name, source}` of a send.
+                json!({"name": name,
+                    "session": {"name": call.args["session"], "source": "flag"}, "job": 31,
                     "dry_run": false, "outcome": "completed", "state_changing": [2, 3],
                     "units": 3, "units_left": 81, "variables": [], "steps": steps})
             }
