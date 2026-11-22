@@ -2920,3 +2920,9 @@
 1795307677679908	teapot-gyf0rt	itc:AQ		item.move	bn-1vri	{"state":"doing"}	blake3:cvrDL3RyawzbX_oPTlKPEdmFquIWT6L4JKKzz4iVuTU
 1795307677687674	teapot-gyf0rt	itc:AQ		item.assign	bn-1vri	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:y63esfw4rdq83RoRIeGDcRYDVmXnFM9AZxv56TcT6KE
 1795308067085458	teapot-gyf0rt	itc:AQ		item.move	bn-yur1	{"reason":"Merged 87e46a0e; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:PLAyiYqD-bK4uJ6YVL9kAECY0ULehXyHFgXkXaRisvc
+1795308084801925	teapot-gyf0rt	itc:AQ		item.move	bn-10kq	{"state":"doing"}	blake3:K0is917u46IGD4iWnRmdbblTkHetknzuiYZ-ZDbzapA
+1795308084810834	teapot-gyf0rt	itc:AQ		item.assign	bn-10kq	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:GU_0yJHD7E_d25QT-A18fRmzcBS3KqH-1uyQAiraIqo
+1795308085223080	teapot-gyf0rt	itc:AQ		item.move	bn-pr9j	{"state":"doing"}	blake3:yKpq5R_chOJbB46GWOOj1K5Oq9zQcvcfq0zbBm6hxrU
+1795308085241333	teapot-gyf0rt	itc:AQ		item.assign	bn-pr9j	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:RxwMj7UrSc__vQy-IbayqSmRCjVtd0JjOdVSS8GUU54
+1795308625103672	teapot-gyf0rt	itc:AQ		item.comment	bn-slr6	{"body":"Lead 2026-11-21, from bn-1vri: (10) a person who edits a trusted script and runs `scripts reload` at once can get `reload-busy` (exit 2, \"a script load is already running; try again\") because the trust watcher is disabling the changed script at that moment. Correct and fail-closed, but the message should say what is happening: when the busy load is the watcher disabling a changed script, say so and give the `scripts trust` Next line. Text only; no behaviour change."}	blake3:hNrj8BhbwpZa0clgl_U37d87o_uJAsGdPOomv2_xJ0Y
+1795308955248457	teapot-gyf0rt	itc:AQ		item.move	bn-1vri	{"reason":"Merged 9aa4fe17; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:DOwaNCU6OppfSfPMkPzoWoFtkDVJ1NjtzoI_6VGtayM
