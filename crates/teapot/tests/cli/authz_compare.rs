@@ -720,3 +720,157 @@ fn methods_all_asks_and_names_the_state_changing_requests() {
     );
     assert_eq!(value["comparison"]["flows"], 1, "{value:#}");
 }
+
+// ---- bn-1lsm: the retry rules in the compare ---------------------------------------------------
+
+/// `alicia`'s login macro: the testbed's form as alice, with her own
+/// `password` secret.
+const ALICIA_LOGIN: &str = r#"format = 1
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://TB/app/login"
+
+[[steps.extract]]
+name = "login_csrf"
+from = "css_selector"
+expr = "input[name=csrf_token]"
+
+[[steps]]
+state_changing = true
+
+[steps.request]
+method = "POST"
+url = "http://TB/app/login"
+headers = [
+    ["Content-Type", "application/x-www-form-urlencoded"],
+]
+body = { text = "username=alice&password={{secret:alicia.password}}&csrf_token={{login_csrf}}&next=/app/account" }
+"#;
+
+/// The testbed's logged-out answers: `401` from the API, a redirect to the
+/// sign-in page from a page.
+const RULE: &str = "status:401 or (status:3xx and res.header:location=\"/app/login\")";
+
+/// `POST /app/login` requests the testbed read (its own recorder: other
+/// tests' testbeds do not count).
+fn logins_at(testbed: &Testbed) -> usize {
+    testbed
+        .recorder()
+        .connections()
+        .iter()
+        .flat_map(|c| c.targets.iter())
+        .filter(|t| t.starts_with("POST /app/login"))
+        .count()
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "two candidates over two flows: the expired one logged in again, the dead one paused"
+)]
+fn a_candidate_expired_before_the_compare_is_logged_in_once_and_its_cell_is_its_real_class() {
+    let w = World::new();
+    let at = w.testbed.http_addr();
+    let order = w.record("bob", "/app/api/orders/1003");
+    let invoice = w.record("bob", "/app/api/invoices/1003");
+    // alicia: alice logged in out of band, with a login macro, her password
+    // as a secret and the logged-out rule; then expired at the peer.
+    let tb = format!("{at}");
+    let dir = w.project().join(".teapot/macros");
+    fs::create_dir_all(&dir).expect("macros dir");
+    fs::write(
+        dir.join("login-alicia.toml"),
+        ALICIA_LOGIN.replace("TB", &tb),
+    )
+    .expect("macro");
+    let sid = log_in(at, "alice", "alice-pass-1");
+    let sid_file = w.root().join("alicia-sid.txt");
+    fs::write(&sid_file, format!("{sid}\n")).expect("sid file");
+    fs::set_permissions(&sid_file, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let password_file = w.root().join("alicia-password.txt");
+    fs::write(&password_file, "alice-pass-1").expect("password file");
+    fs::set_permissions(&password_file, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let cookie = format!("sid=@{}", sid_file.display());
+    let secret = format!("password=@{}", password_file.display());
+    let origin = w.origin();
+    let (exit, created) = w.json(&[
+        "sessions",
+        "create",
+        "alicia",
+        "--origin",
+        &origin,
+        "--domain",
+        "127.0.0.1",
+        "--cookie",
+        &cookie,
+        "--secret",
+        &secret,
+        "--login",
+        "login-alicia",
+        "--logged-out",
+        RULE,
+    ]);
+    assert_eq!(exit, 0, "{created:#}");
+    // nemo: a cookie the testbed never issued, the rule, no login macro: in
+    // a job its logged-out answer pauses it.
+    let bogus = w.root().join("nemo-sid.txt");
+    fs::write(&bogus, "sess-never-issued\n").expect("sid file");
+    fs::set_permissions(&bogus, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let cookie = format!("sid=@{}", bogus.display());
+    let (exit, created) = w.json(&[
+        "sessions",
+        "create",
+        "nemo",
+        "--domain",
+        "127.0.0.1",
+        "--cookie",
+        &cookie,
+        "--logged-out",
+        RULE,
+    ]);
+    assert_eq!(exit, 0, "{created:#}");
+    let expired = exchange(
+        at,
+        &format!(
+            "POST /app/_expire HTTP/1.1\r\nHost: {at}\r\nCookie: sid={sid}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(expired.starts_with("HTTP/1.1 200"), "{expired}");
+
+    let logins = logins_at(&w.testbed);
+    let (exit, value) = w.compare(&["path:/app/api/", "--sessions", "alicia,nemo", "--wait"]);
+    assert_eq!(exit, 0, "{value:#}");
+    assert_eq!(
+        logins_at(&w.testbed),
+        logins + 1,
+        "exactly one login at the peer: {value:#}"
+    );
+    let got = rows(&value);
+    // The cell is the class of the answer after the login, not
+    // `denied`/`logged-out`: bob's order read as alice is the IDOR.
+    let idor = cell(&got, order, "alicia");
+    assert_eq!(idor["class"], "same", "{idor:#}");
+    assert!(idor["reason"].is_null(), "{idor:#}");
+    assert_eq!(idor["status"], 200, "{idor:#}");
+    assert!(idor["candidate"].is_u64(), "{idor:#}");
+    // The control stays denied, on its own answer, with no second login.
+    let control = cell(&got, invoice, "alicia");
+    assert_eq!(control["class"], "denied", "{control:#}");
+    assert_ne!(control["reason"], "logged-out", "{control:#}");
+    // nemo is paused by its first logged-out answer: that cell and every
+    // later one is skipped, `session-paused`.
+    for flow in [order, invoice] {
+        let paused = cell(&got, flow, "nemo");
+        assert_eq!(paused["class"], "skipped", "{paused:#}");
+        assert_eq!(paused["reason"], "session-paused", "{paused:#}");
+    }
+    let (exit, nemo) = w.json(&["sessions", "show", "nemo"]);
+    assert_eq!(exit, 0, "{nemo:#}");
+    assert!(nemo.to_string().contains("paused"), "{nemo:#}");
+    w.assert_no_value("the comparison", &value.to_string());
+    assert!(!value.to_string().contains(&sid), "alicia's cookie shown");
+}

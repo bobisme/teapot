@@ -29,7 +29,7 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Shows one crawl: its state, pages fetched, frontier size, shapes found, refused requests by reason, avoided links, blocked hosts, units, start and end, and the `sitemap show` command for what it found. With no job id, the latest crawl. While the crawl runs the numbers are live; after, they are the job's stored result. It reads the job's row and the crawl's counters only, never the flows, so it is cheap to call often. Works with or without a running engine (without one, a crawl left running is shown as interrupted).
+Shows one crawl: its state, pages fetched, frontier size, shapes found, refused requests by reason, avoided links, blocked hosts, units, the GETs sent again and the logins run (retries, shown when there were any), start and end, and the `sitemap show` command for what it found. With no job id, the latest crawl. While the crawl runs the numbers are live; after, they are the job's stored result. It reads the job's row and the crawl's counters only, never the flows, so it is cheap to call often. Works with or without a running engine (without one, a crawl left running is shown as interrupted).
 
 Examples:
   # The latest crawl

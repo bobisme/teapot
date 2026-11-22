@@ -350,6 +350,34 @@ pub struct CrawlReport {
     pub ended: Option<String>,
     /// The command that shows what the crawl found.
     pub sitemap: String,
+    // bn-1lsm: the retry rules.
+    /// What the retry rules sent and ran for the crawl; absent when nothing
+    /// was retried and no login ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retries: Option<CrawlRetries>,
+}
+
+/// bn-1lsm: what the retry rules (bn-k64x) did for a crawl. Every request
+/// counted here was admitted in the crawl's job and spent its unit there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CrawlRetries {
+    /// `GET`s whose outcome was unknown, sent once more as a new flow linked
+    /// to the first (`retry:outcome-unknown`); a second unknown outcome is
+    /// final and the page is counted as failed.
+    pub unknown_retried: u64,
+    /// Logins of the session the crawl's sends ran (after a logged-out
+    /// answer), each counted with its steps in `units`.
+    pub relogins: u64,
+    /// Requests sent again after a login (`retry:relogin`).
+    pub relogin_retried: u64,
+}
+
+impl CrawlRetries {
+    /// True when nothing was retried and no login ran.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.unknown_retried == 0 && self.relogins == 0 && self.relogin_retried == 0
+    }
 }
 
 /// `teapot crawl start`.
@@ -381,9 +409,13 @@ impl Command for CrawlStart {
          with --forms all, which changes state on the target and so needs --yes off a \
          terminal. robots.txt is read for discovery and never obeyed as a rule: its Disallow \
          paths are listed, not fetched, unless --robots follow. A host that answers with \
-         challenges or blocked connections three times in a row is not asked again. When the \
-         session's logged-out rule matches an answer, the crawl stops (session-logged-out) \
-         with the flow as evidence. Budgets: --max-requests, --max-time (seconds), --depth, \
+         challenges or blocked connections three times in a row is not asked again. A GET \
+         whose outcome is unknown is sent once more, as a new flow linked to the first; a \
+         second unknown outcome is final. When the session's logged-out rule matches an \
+         answer, the session's login runs once and the GET is sent once more; the crawl \
+         stops (session-logged-out, with the flows as evidence) only when the login fails or \
+         is stopped or the session ends up paused. The retries and the login's steps spend \
+         units of the crawl's budget, and the result counts them (retries). Budgets: --max-requests, --max-time (seconds), --depth, \
          --max-pages, --rate (requests a second per host). Bodies, links per page, the \
          frontier and nested sitemaps are bounded, and the result says what was cut. \
          --dry-run shows the seeds, the settings and the units, and sends nothing. Needs a \
@@ -412,6 +444,8 @@ impl Command for CrawlStart {
         "units",
         "units_left",
         "logged_out",
+        // bn-1lsm: shown only when the retry rules did something.
+        "retries",
         "started",
         "ended",
         "sitemap",
@@ -480,8 +514,9 @@ impl Command for CrawlStatus {
     )
     .about(
         "Shows one crawl: its state, pages fetched, frontier size, shapes found, \
-                 refused requests by reason, avoided links, blocked hosts, units, start and \
-                 end, and the `sitemap show` command for what it found. With no job id, the \
+                 refused requests by reason, avoided links, blocked hosts, units, the GETs \
+                 sent again and the logins run (retries, shown when there were any), start \
+                 and end, and the `sitemap show` command for what it found. With no job id, the \
                  latest crawl. While the crawl runs the numbers are live; after, they are the \
                  job's stored result. It reads the job's row and the crawl's counters only, \
                  never the flows, so it is cheap to call often. Works with or without a \
@@ -503,6 +538,8 @@ impl Command for CrawlStatus {
         "login_redirects",
         "blocked_hosts",
         "units",
+        // bn-1lsm: shown only when the retry rules did something.
+        "retries",
         "started",
         "ended",
         "sitemap",
