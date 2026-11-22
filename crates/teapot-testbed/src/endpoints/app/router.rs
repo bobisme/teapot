@@ -332,6 +332,7 @@ pub fn groups() -> Vec<&'static [AppRoute]> {
         // bn-1pp7: planted active issues and their controls.
         super::active::ROUTES,
         // bn-22hg: the coupon race, jitter and sleeper.
+        super::race::ROUTES,
     ]
 }
 
@@ -413,6 +414,9 @@ where
     }
 
     // bn-22hg: the coupon race, jitter and sleeper.
+    if let Some(call) = miss.find(req, super::race::ROUTES) {
+        return super::race::serve(conn, req, &call).await;
+    }
 
     if miss.allow.is_empty() {
         return conn.respond(req, 404, &[TEXT], b"not found\n").await;
