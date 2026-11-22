@@ -111,3 +111,13 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 tempfile = "3.27.0"
 proptest = "1.12.0"
 insta = { version = "1.49.0", features = ["json"] }
+
+# bn-qky8 (notes/build-speed.md): line tables only for our crates (file and
+# line in panics and backtraces stay), no debug info for dependencies. Halves
+# a rebuild after a change in teapot-core and shrinks target/. Tests inherit
+# the dev profile. CI sets debug 0 for everything through the environment.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

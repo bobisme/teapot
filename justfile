@@ -2,11 +2,16 @@
 default:
     @just --list
 
-# Everything that must pass before a commit (and in CI).
+# Everything that must pass before a commit (and in CI). The tests run under
+# cargo-nextest (.config/nextest.toml; about 7 times faster here than
+# `cargo test`, notes/build-speed.md); nextest does not run doctests, so they
+# run after it.
 check:
+    @cargo nextest --version >/dev/null 2>&1 || { echo "just check needs cargo-nextest: cargo install cargo-nextest --locked"; exit 1; }
     cargo fmt --all --check
     cargo clippy --workspace --all-targets --locked -- -D warnings
-    cargo test --workspace --locked
+    cargo nextest run --workspace --locked
+    cargo test --workspace --locked --doc
 
 # Hook throughput benchmark (bn-26qc, notes/m3-exit.md): slow, never part of `check`. Needs `oha`.
 # Knobs: LUA_BENCH_SECS, LUA_BENCH_ROUNDS, LUA_BENCH_ONLY, LUA_BENCH_CALLS; run it on a quiet machine.
