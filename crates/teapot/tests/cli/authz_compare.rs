@@ -457,14 +457,14 @@ fn the_planted_idor_is_same_the_controls_denied_and_no_value_is_shown() {
     // The IDOR: bob's order as alice is the reference's answer.
     let idor = cell(&got, order, "alice");
     assert_eq!(idor["class"], "same", "{idor:#}");
-    // bn-32pm: the matrix's word for the cell: `seen-only-as` once the site
-    // map has bob's order (seen only in his traffic), `check` before.
-    let word = idor["surprise"].as_str().expect("surprising");
-    assert!(["seen-only-as", "check"].contains(&word), "{idor:#}");
+    // bn-32pm, bn-1ohf: the matrix's word for the cell is `seen-only-as`
+    // (the order is seen only in bob's traffic): the compare waited for
+    // the site map, so it is never `check` here.
+    assert_eq!(idor["surprise"], "seen-only-as", "{idor:#}");
     assert!(
         idor["note"]
             .as_str()
-            .is_some_and(|n| n.starts_with(&format!("{word}:"))),
+            .is_some_and(|n| n.starts_with("seen-only-as:")),
         "{idor:#}"
     );
     let diff = idor["diff"].as_str().expect("a diff command");
@@ -543,10 +543,9 @@ fn the_planted_idor_is_same_the_controls_denied_and_no_value_is_shown() {
     assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
     let text = stdout(&out);
     assert!(text.contains("same"), "{text}");
-    // bn-32pm: the matrix's word (`seen-only-as` once the site map has it).
+    // bn-32pm, bn-1ohf: the matrix's word, one word.
     assert!(
-        text.contains("seen-only-as: the site map saw it only")
-            || text.contains("check: another session got the same answer"),
+        text.contains("seen-only-as: the site map saw it only"),
         "{text}"
     );
     assert!(text.contains("teapot flows diff "), "{text}");
@@ -568,6 +567,25 @@ fn the_planted_idor_is_same_the_controls_denied_and_no_value_is_shown() {
     w.assert_no_value("audit", &format!("{audit:?}"));
     w.assert_no_value("jobs", &format!("{:?}", w.jobs()));
     w.assert_no_value("results", &format!("{stored:?}"));
+}
+
+/// bn-1ohf: browse as bob and compare at once: the site map folds behind
+/// the writer, and the compare waits for it to reach the newest flow
+/// written when it started, so the IDOR cell is `seen-only-as` every time,
+/// never `check`, and the answer carries no "site map behind" advice.
+#[test]
+fn the_idor_cell_is_seen_only_as_when_the_compare_starts_right_after_browsing() {
+    let _reads = order_reads();
+    let w = World::new();
+    let order = w.record("bob", "/app/api/orders/1003");
+    let (exit, value) = w.compare(&["path:/app/api/orders", "--sessions", "alice", "--wait"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let got = rows(&value);
+    let idor = cell(&got, order, "alice");
+    assert_eq!(idor["class"], "same", "{idor:#}");
+    assert_eq!(idor["surprise"], "seen-only-as", "{idor:#}");
+    let advice = value["advice"].to_string();
+    assert!(!advice.contains("sitemap-behind"), "{advice}");
 }
 
 #[test]

@@ -146,10 +146,12 @@
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::task::{Context, Poll, Waker};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -401,6 +403,18 @@ pub fn watermark(conn: &Connection) -> rusqlite::Result<u64> {
         |r| r.get(0),
     )?;
     Ok(u64_of(w))
+}
+
+/// The newest flow id in the store (0 when there is none): the flow a
+/// command that reads the site map waits for the follower to pass
+/// ([`Progress::reached`], bn-1ohf).
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn newest_flow(conn: &Connection) -> rusqlite::Result<u64> {
+    let id: i64 = conn.query_row("SELECT COALESCE(MAX(id), 0) FROM flows", [], |r| r.get(0))?;
+    Ok(u64_of(id))
 }
 
 /// True when a stored key does not start with `prefix` (normally
@@ -1445,9 +1459,22 @@ struct Shared {
     stop: AtomicBool,
     wake: Condvar,
     sleep: Mutex<()>,
+    /// Tasks waiting in [`Progress::reached`]; woken when the watermark
+    /// moves or the follower ends.
+    waiters: Mutex<Vec<Waker>>,
 }
 
 impl Shared {
+    /// Wakes every task waiting for the watermark (call after the status
+    /// changed, not while holding its lock).
+    fn moved(&self) {
+        let waiters =
+            std::mem::take(&mut *self.waiters.lock().unwrap_or_else(PoisonError::into_inner));
+        for waker in waiters {
+            waker.wake();
+        }
+    }
+
     fn status(&self) -> std::sync::MutexGuard<'_, FollowerStatus> {
         self.status.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1527,6 +1554,13 @@ impl Follower {
         self.shared.status().clone()
     }
 
+    /// A handle to wait for the watermark with (bn-1ohf); it outlives the
+    /// follower and then answers "not reached".
+    #[must_use]
+    pub fn progress(&self) -> Progress {
+        Progress(Arc::clone(&self.shared))
+    }
+
     /// Asks the follower to stop, without waiting. Work with the writer is
     /// still applied (or not) whole.
     pub fn stop(&self) {
@@ -1557,6 +1591,72 @@ impl Follower {
 impl Drop for Follower {
     fn drop(&mut self) {
         self.join();
+    }
+}
+
+/// A way to wait for the site map to catch up (bn-1ohf), from
+/// [`Follower::progress`]: the same condition the follower's own status
+/// shows (the watermark), as a future instead of a poll.
+#[derive(Debug, Clone)]
+pub struct Progress(Arc<Shared>);
+
+impl Progress {
+    /// Every flow at or below this has been folded.
+    #[must_use]
+    pub fn watermark(&self) -> u64 {
+        self.0.status().watermark
+    }
+
+    /// Resolves to true once the watermark is at or above `flow` (every
+    /// flow up to it is folded), or to false when the follower has ended
+    /// first. It has no bound of its own: the caller bounds it (a flow still
+    /// waiting on its upstream holds the watermark, `waiting_on`).
+    pub fn reached(&self, flow: u64) -> impl Future<Output = bool> + Send + use<> {
+        Reached {
+            shared: Arc::clone(&self.0),
+            flow,
+        }
+    }
+}
+
+struct Reached {
+    shared: Arc<Shared>,
+    flow: u64,
+}
+
+impl Reached {
+    fn state(&self) -> Option<bool> {
+        let s = self.shared.status();
+        if s.watermark >= self.flow {
+            Some(true)
+        } else if s.state == FollowerState::Stopped {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
+impl Future for Reached {
+    type Output = bool;
+
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<bool> {
+        if let Some(done) = self.state() {
+            return Poll::Ready(done);
+        }
+        {
+            let mut waiters = self
+                .shared
+                .waiters
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !waiters.iter().any(|w| w.will_wake(cx.waker())) {
+                waiters.push(cx.waker().clone());
+            }
+        }
+        // A move between the first look and the registration found no
+        // waker to wake; it is visible now.
+        self.state().map_or(Poll::Pending, Poll::Ready)
     }
 }
 
@@ -1653,6 +1753,7 @@ impl Run {
         }
         self.checkpoint(true);
         self.shared.status().state = FollowerState::Stopped;
+        self.shared.moved();
     }
 
     fn failed(&self, state: FollowerState, why: &str) {
@@ -1711,6 +1812,7 @@ impl Run {
             s.newest_flow = info.newest;
             s.waiting_on = batch.waiting_on;
         }
+        self.shared.moved();
         if batch.is_empty() {
             self.shared.status().state = if batch.waiting_on.is_some() {
                 FollowerState::Waiting
@@ -1741,6 +1843,7 @@ impl Run {
         s.writer_time += reply.took;
         s.last_error = None;
         drop(s);
+        self.shared.moved();
         Ok(Round::Progress)
     }
 

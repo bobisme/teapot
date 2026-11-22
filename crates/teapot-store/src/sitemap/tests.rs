@@ -1380,6 +1380,75 @@ fn a_busy_job_slot_is_waited_for() {
     );
 }
 
+/// Polls `future` until it is ready, parked between wake-ups (never a
+/// sleep); a hang guard of 30 s.
+fn block_on<F: Future>(future: F) -> F::Output {
+    struct Unpark(std::thread::Thread);
+    impl std::task::Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let mut future = std::pin::pin!(future);
+    let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Poll::Ready(out) = future.as_mut().poll(&mut cx) {
+            return out;
+        }
+        assert!(Instant::now() < deadline, "the wait never ended");
+        std::thread::park_timeout(Duration::from_secs(1));
+    }
+}
+
+/// bn-1ohf: with the writer held in a job, the follower cannot apply its
+/// batch, so the watermark stays behind the newest flow and
+/// [`Progress::reached`] is pending (no timing: the writer is held until the
+/// test lets go). Once the writer goes on, the same future resolves true, and
+/// a follower that ends first resolves it false.
+#[test]
+fn progress_waits_for_the_watermark_and_ends_false_when_the_follower_ends() {
+    let (_tmp, dir, acquired) = project();
+    let writer = start_writer(&dir, &acquired);
+    store(&writer.sender(), &get("/x/1", 200));
+    wait_for("writer commit", Duration::from_secs(30), || {
+        let s = writer.stats();
+        s.queued_records == 0 && s.oldest_uncommitted.is_none()
+    });
+    let (release, wait_release) = std::sync::mpsc::channel::<()>();
+    let job = WriterJob::new(move |_: &mut Connection, _| {
+        let _ = wait_release.recv_timeout(Duration::from_secs(30));
+    });
+    writer.request_job(job).map_err(|(e, _)| e).expect("job");
+    let follower = start_follower(&dir, &acquired, &writer, fast());
+    let progress = follower.progress();
+    let newest = newest_flow(&open_read(&dir).expect("read")).expect("newest");
+    assert!(newest > 0);
+
+    let mut held = std::pin::pin!(progress.reached(newest));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(held.as_mut().poll(&mut cx), Poll::Pending);
+    assert!(progress.watermark() < newest, "the batch cannot be applied");
+    assert_eq!(
+        count(
+            &open_read(&dir).expect("read"),
+            "SELECT count(*) FROM sitemap_nodes"
+        ),
+        0,
+        "the site map is behind the writer"
+    );
+
+    release.send(()).expect("release the writer");
+    assert!(block_on(held), "the watermark reached the newest flow");
+    assert!(progress.watermark() >= newest);
+
+    // A flow that will never be folded: the follower ends first.
+    follower.shutdown();
+    assert!(!block_on(progress.reached(newest + 1_000)));
+    writer.shutdown().expect("writer");
+}
+
 // ---------------------------------------------------------------------------
 // Measurement (acceptance: capture throughput with the follower on, recorded
 // and not asserted on wall time).
