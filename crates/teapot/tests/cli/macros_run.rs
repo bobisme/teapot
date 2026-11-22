@@ -405,6 +405,23 @@ impl World {
         }
     }
 
+    /// The job rows of `kind` (newest first), once there are `at_least` of
+    /// them and none is `running`. A job's start and end rows are both
+    /// queued to the job row thread and written after the command has
+    /// answered, so right after the last call the newest job may have no
+    /// row yet (bn-39nr); `jobs()` alone does not wait for it. Hang guard.
+    pub(crate) fn jobs_of(&self, kind: &str, at_least: usize) -> Vec<teapot_store::jobs::JobRow> {
+        let began = std::time::Instant::now();
+        loop {
+            let rows: Vec<_> = self.jobs().into_iter().filter(|j| j.kind == kind).collect();
+            let settled = rows.len() >= at_least && rows.iter().all(|j| j.state != "running");
+            if settled || began.elapsed() > GUARD {
+                return rows;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// The audit rows, once there are `at_least` of `command` (the writer
     /// is asynchronous; hang guard).
     pub(crate) fn audited(
@@ -585,11 +602,7 @@ fn the_testbed_checkout_runs_twice_with_new_tokens_and_one_order_each() {
 
     // Two jobs of the macro kind, completed; `macros list` and `show` read
     // the last one.
-    let jobs: Vec<_> = world
-        .jobs()
-        .into_iter()
-        .filter(|j| j.kind == "macro-run")
-        .collect();
+    let jobs = world.jobs_of("macro-run", 2);
     assert_eq!(jobs.len(), 2, "{jobs:?}");
     assert!(jobs.iter().all(|j| j.state == "completed"), "{jobs:?}");
     assert!(jobs.iter().all(|j| j.session.as_deref() == Some("alice")));
@@ -648,9 +661,9 @@ url = "http://TB/hello"
     // The server acted once: one try, never a retry.
     assert_eq!(state::counter("act_drop"), before + 1);
     let job = world
-        .jobs()
+        .jobs_of("macro-run", 1)
         .into_iter()
-        .find(|j| j.kind == "macro-run")
+        .next()
         .expect("job");
     assert_eq!(job.state, "failed", "{job:?}");
     assert_eq!(
@@ -1054,10 +1067,12 @@ fn a_redirect_off_origin_is_not_followed_and_a_secret_never_goes_to_another_orig
     );
 
     // The step table of the stored result: step 1 is the 307 itself.
+    // Two jobs ran (the JSON run and the text run); wait for both rows so
+    // the marker loop below reads them.
     let job = world
-        .jobs()
+        .jobs_of("macro-run", 2)
         .into_iter()
-        .find(|j| j.kind == "macro-run")
+        .next()
         .expect("job");
     assert_eq!(job.state, "failed", "{job:?}");
     assert_eq!(job.end_reason.as_deref(), Some("session-origin"));
@@ -1074,7 +1089,7 @@ fn a_redirect_off_origin_is_not_followed_and_a_secret_never_goes_to_another_orig
     let all = format!("{value}{text}");
     for mark in [SECRET_MARK, VAR_MARK] {
         assert!(!all.contains(mark), "{mark} printed: {all}");
-        for job in world.jobs() {
+        for job in world.jobs_of("macro-run", 2) {
             let row = format!(
                 "{:?} {} {:?} {}",
                 job.result, job.settings, job.end_reason, job.scope
