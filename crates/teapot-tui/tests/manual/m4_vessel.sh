@@ -272,19 +272,22 @@ drive() {
     snap "${cols}x${rows}-matrix"
     has "GET /app/api/orders/{id}"
     has "!So"
-    # The columns are the sessions with results (bob, anon). Surprising rows
-    # first, in path order: the public catalogue, then the IDOR order.
+    # Surprising rows first, in path order: the public catalogue, then the
+    # IDOR order. The first column is alice, the reference of every row (bn-2ij6): her
+    # cell on the orders row is `R`. bob is the next column.
     keys down
+    snap "${cols}x${rows}-matrix-reference"
+    has "alice on GET /app/api/orders/{id}"
+    grep -qE '^Endpoint +alice +bob +anon' "$LAST" || fail "columns are not alice, bob, anon ($LAST)"
+    grep -qE '^GET /app/api/orders/\{id\} +R +!So 200' "$LAST" || fail "no R !So on the orders row ($LAST)"
+    keys right
     snap "${cols}x${rows}-matrix-cell"
     has "bob on GET /app/api/orders/{id}"
-    # The two flows the CLI names for this cell (`teapot flows diff A B`). At
-    # 80 columns the cell's own "Enter: diff flows A and B" is cut off the
-    # line; where it is shown it must name the same two.
+    # The two flows the CLI names for this cell (`teapot flows diff A B`),
+    # first on the cell's line at both sizes (bn-2uew).
     A=${IDOR_DIFF[0]}
     B=${IDOR_DIFF[1]}
-    if grep -q 'Enter: diff flows' "$LAST"; then
-        has "Enter: diff flows $A and $B"
-    fi
+    has "Enter: diff #$A and #$B"
     keys enter
     snap "${cols}x${rows}-diff" flow
     has "Diff #$A and #$B"

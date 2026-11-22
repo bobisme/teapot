@@ -1,5 +1,5 @@
  teapot shop  proxy :8080  intercept -  session: alice
- Flows │ Sitemap │ Sessions │ Scripts
+ Flows │ Scripts │ Sitemap │ Sessions
  1 host, 5 endpoints · the map is up to date
 Site map ▸ keys here                                         Method   Flows Blk/Ref Status     │ 4 flows of GET /api/orders/{id}
 ▾ https://shop.test (5)                                                                        │             # Method  Host        Path               St    Size

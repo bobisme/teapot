@@ -1,5 +1,5 @@
  teapot  proxy ?  intercept -
- Flows │ Sitemap │ Sessions │ Scripts
+ Flows │ Scripts │ Sitemap │ Sessions
              # Method  Host              Path                         St    Size Type      Time│ Request   Response   Timing   Notes
              1 GET     api.example.test  /items/1                    200                       │#5 GET ?://api.example.test/items/5 → 200
              2 GET     cdn.example.test  /items/2                    200                       │Not loaded: this fake answers flows.list only

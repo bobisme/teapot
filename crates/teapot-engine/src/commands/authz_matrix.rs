@@ -15,7 +15,9 @@
 //!
 //! 1. The columns: `--sessions`, or the sessions that have a result
 //!    ([`teapot_store::authz::result_sessions`], at most
-//!    [`SESSIONS_READ`] names), `anon` last, at most [`MAX_COLUMNS`].
+//!    [`SESSIONS_READ`] names), `anon` last, at most [`MAX_COLUMNS`]. The
+//!    default columns then get the page's reference sessions first
+//!    ([`with_references`], after step 3 reads them).
 //! 2. One page of shapes in the matrix order, `--limit` + 1 of them
 //!    ([`teapot_store::authz::matrix_shapes`]: the latest result per shape
 //!    and session, the surprising flag and the order are SQL; the filter is
@@ -204,6 +206,52 @@ fn stored_sessions(conn: &Connection) -> Result<(Vec<String>, u64), CommandError
         columns.push(ANON.to_owned());
     }
     Ok((columns, u64::try_from(left).unwrap_or(u64::MAX)))
+}
+
+/// The default columns with the reference sessions of the shown rows first
+/// (bn-2ij6): a reader sees whose answer the cells were compared with. The
+/// references come in byte order, then the sessions with results in theirs,
+/// `anon` last. A reference that has results moves to the front; one
+/// without takes a free column only, so no session with results is
+/// dropped for it and the rows (chosen by the sessions with results) and
+/// the surprising flags stay what they were. A reference with no room is
+/// counted in `sessions_not_shown`.
+fn with_references(
+    columns: Vec<String>,
+    not_shown: u64,
+    references: &[Option<String>],
+) -> (Vec<String>, u64) {
+    let mut refs: Vec<&str> = references
+        .iter()
+        .flatten()
+        .map(String::as_str)
+        .filter(|r| *r != ANON)
+        .collect();
+    refs.sort_unstable();
+    refs.dedup();
+    let mut room = MAX_COLUMNS.saturating_sub(columns.len());
+    let mut left = 0u64;
+    let mut out: Vec<String> = Vec::with_capacity(MAX_COLUMNS);
+    for r in refs {
+        if columns.iter().any(|c| c == r) {
+            out.push(r.to_owned());
+        } else if room > 0 {
+            room -= 1;
+            out.push(r.to_owned());
+        } else {
+            left += 1;
+        }
+    }
+    for c in columns {
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    if let Some(at) = out.iter().position(|c| c == ANON) {
+        let anon = out.remove(at);
+        out.push(anon);
+    }
+    (out, not_shown.saturating_add(left))
 }
 
 /// `--after`: `<0|1>:<shape key>`.
@@ -456,6 +504,7 @@ pub fn build(
     let after = args.after.as_deref().map(cursor).transpose()?;
 
     let empty = !any_result(conn).map_err(|e| store_error(&e))?;
+    let defaulted = given.is_none();
     let (columns, not_shown) = match given {
         Some(columns) => (columns, 0),
         None => stored_sessions(conn)?,
@@ -485,6 +534,16 @@ pub fn build(
     let more = shapes.len() > page;
     shapes.truncate(page);
 
+    let mut references = Vec::with_capacity(shapes.len());
+    for shape in &shapes {
+        references.push(reference_of(conn, &shape.shape_key).map_err(|e| store_error(&e))?);
+    }
+    let (columns, not_shown) = if defaulted {
+        with_references(columns, not_shown, &references)
+    } else {
+        (columns, not_shown)
+    };
+
     let keys: Vec<String> = shapes.iter().map(|s| s.shape_key.clone()).collect();
     let mut wanted = columns.clone();
     if !wanted.iter().any(|s| s == ANON) {
@@ -500,8 +559,7 @@ pub fn build(
     }
     let none = HashMap::new();
     let mut rows = Vec::with_capacity(shapes.len());
-    for shape in &shapes {
-        let reference = reference_of(conn, &shape.shape_key).map_err(|e| store_error(&e))?;
+    for (shape, reference) in shapes.iter().zip(references) {
         let cells = by_shape.get(shape.shape_key.as_str()).unwrap_or(&none);
         rows.push(row_of(shape, &columns, cells, reference));
     }
@@ -939,6 +997,39 @@ mod tests {
             assert_eq!(e.exit().code(), 1, "{bad}");
         }
         assert_eq!(terms(&[]).expect("empty"), Terms::default());
+    }
+
+    #[test]
+    fn the_default_columns_put_the_references_first_and_never_drop_a_result_for_one() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        let r = |v: &[Option<&str>]| v.iter().map(|x| x.map(str::to_owned)).collect::<Vec<_>>();
+        // alice only referenced; carol both; anon never a reference column.
+        assert_eq!(
+            with_references(
+                s(&["bob", "carol", "anon"]),
+                0,
+                &r(&[
+                    Some("carol"),
+                    Some("alice"),
+                    None,
+                    Some("alice"),
+                    Some("anon")
+                ])
+            ),
+            (s(&["alice", "carol", "bob", "anon"]), 0)
+        );
+        // No rows, no references: unchanged.
+        assert_eq!(
+            with_references(s(&["bob", "anon"]), 2, &[]),
+            (s(&["bob", "anon"]), 2)
+        );
+        // Full: a reference without results waits; one with results moves.
+        let full = s(&["a", "b", "c", "d", "e", "f", "g", "anon"]);
+        assert_eq!(full.len(), MAX_COLUMNS);
+        assert_eq!(
+            with_references(full, 1, &r(&[Some("zed"), Some("g")])),
+            (s(&["g", "a", "b", "c", "d", "e", "f", "anon"]), 2)
+        );
     }
 
     #[test]

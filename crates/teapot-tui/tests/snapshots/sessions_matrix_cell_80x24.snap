@@ -1,0 +1,24 @@
+ teapot shop  proxy :8080  intercept -  session: alice
+ Flows │ Scripts │ Sitemap │ Sessions
+  Sessions   Matrix   Macros   Tab: next panel
+ Authorization matrix · row 1 of 3 · 1 surprising · every row (s: surprising on…
+Endpoint                   alice   bob     anon
+GET /api/orders/{id}       R       !So 200 N 401
+GET /api/profile           R       D 200   .
+POST /api/cart             R       K       K
+
+
+
+
+
+
+
+
+
+
+bob on GET /api/orders/{id} https://shop.test: same: got what alice got · SURPR…
+Enter: diff #57 and #59 · status 200 · 131 bytes · at 2026-11-21T10:00:00Z · se…
+Sp public · So seen only as · S! check · D different · N denied · B blocked · K…
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓←→ move  Tab panel  BackTab panel  ? help

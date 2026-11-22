@@ -211,11 +211,36 @@ fn after_the_testbed_compare_the_idor_is_surprising_for_bob_and_the_control_is_n
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    // Without --sessions the columns are the sessions with results: alice
-    // was only the reference, so she has none.
+    // Without --sessions the columns are the shown rows' reference sessions
+    // first (bn-2ij6: alice and carol were only references, they have no
+    // result), then the sessions with results, anon last.
     let (exit, default) = w.checked(&["authz", "matrix"]);
     assert_eq!(exit, 0, "{default:#}");
-    assert_eq!(default["matrix"]["sessions"], json!(["bob", "anon"]));
+    assert_eq!(
+        default["matrix"]["sessions"],
+        json!(["alice", "carol", "bob", "anon"]),
+        "{default:#}"
+    );
+    assert_eq!(default["matrix"]["sessions_not_shown"], 0);
+    // Only the orders row: its reference alice, then bob and anon.
+    let (exit, orders) = w.checked(&["authz", "matrix", "path:/app/api/orders/"]);
+    assert_eq!(exit, 0, "{orders:#}");
+    assert_eq!(
+        orders["matrix"]["sessions"],
+        json!(["alice", "bob", "anon"]),
+        "{orders:#}"
+    );
+    let idor = row(&orders, "/app/api/orders/{id}");
+    assert_eq!(cell(idor, "alice")["mark"], "R", "{idor:#}");
+    assert_eq!(cell(idor, "bob")["mark"], "So", "{idor:#}");
+    // On a row whose reference is another session, alice is untested.
+    let catalog = row(&default, "/app/api/catalog");
+    assert_eq!(cell(catalog, "carol")["mark"], "R", "{catalog:#}");
+    assert_eq!(cell(catalog, "alice")["mark"], ".", "{catalog:#}");
+    // The surprising rule and the row order are those of the named columns.
+    let (exit, named) = w.checked(&["authz", "matrix", "--sessions", "alice,carol,bob,anon"]);
+    assert_eq!(exit, 0, "{named:#}");
+    assert_eq!(default["matrix"]["rows"], named["matrix"]["rows"]);
 
     let (exit, live) = w.checked(&["authz", "matrix", "--sessions", "anon,alice,bob"]);
     assert_eq!(exit, 0, "{live:#}");
@@ -313,6 +338,9 @@ fn after_the_testbed_compare_the_idor_is_surprising_for_bob_and_the_control_is_n
     let (exit, offline) = w.checked(&["authz", "matrix", "--sessions", "anon,alice,bob"]);
     assert_eq!(exit, 0);
     assert_eq!(offline["matrix"], live["matrix"]);
+    let (exit, offline_default) = w.checked(&["authz", "matrix"]);
+    assert_eq!(exit, 0);
+    assert_eq!(offline_default["matrix"], default["matrix"]);
 }
 
 // ---- Offline projects -------------------------------------------------------------

@@ -1,5 +1,5 @@
  teapot shop  proxy :8080  intercept -  session: alice
- Flows │ Sitemap │ Sessions │ Scripts
+ Flows │ Scripts │ Sitemap │ Sessions
   Sessions   Matrix   Macros   Tab: next panel
 Name               Steps Status                 Logs in      Last run
 login-alice        2     verified               alice        2026-11-21T09:30:0…

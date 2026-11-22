@@ -318,6 +318,32 @@ fn the_view_and_tabs_are_there_and_a_click_on_the_tab_keeps_the_footer() {
 }
 
 #[test]
+fn the_tab_bar_reads_in_the_order_of_the_view_keys() {
+    // bn-shc9: the bar was Flows, Sitemap, Sessions, Scripts while the keys
+    // were 1 Flows, 2 Scripts, 3 Sitemap, 4 Sessions.
+    let mut sim =
+        Simulator::new(App::new(LogBuffer::default()).with_keymap(Keymap::defaults(ACTIONS)));
+    for (screen, w) in [(small(&mut sim), SMALL.0), (large(&mut sim), LARGE.0)] {
+        assert_eq!(
+            screen.row(1).trim_end(),
+            " Flows │ Scripts │ Sitemap │ Sessions",
+            "at {w} columns"
+        );
+    }
+    for (i, view) in teapot_tui::views::View::ALL.iter().enumerate() {
+        let key = char::from_digit(u32::try_from(i + 1).expect("few views"), 10).expect("a digit");
+        sim.key(Key::char(key));
+        assert_eq!(sim.model().shell().view(), *view, "key {key}");
+        // The selected tab is the one in the key's place.
+        let screen = large(&mut sim);
+        let (x, _) = screen.find(view.title()).expect("its tab");
+        sim.key(Key::char('1'));
+        sim.click(x, 1);
+        assert_eq!(sim.model().shell().view(), *view, "a click on tab {key}");
+    }
+}
+
+#[test]
 fn msg_is_still_the_apps_message() {
     // The shell adds no message type: ticks and replies are the existing ones.
     let msg = Msg::from(Event::Tick);
