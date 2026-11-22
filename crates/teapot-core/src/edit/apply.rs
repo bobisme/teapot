@@ -128,6 +128,35 @@ impl EditList {
 }
 
 impl Edited {
+    /// A request changed by something other than an [`EditList`]: the point
+    /// writer (`crate::points::write`, bn-3ig5), the single M5 editor. It
+    /// builds the new line, headers and (decoded) body itself and gets the
+    /// same [`Edited`] every edit gets, so [`Edited::to_wire`] corrects
+    /// `Content-Length` and writes the head one way.
+    ///
+    /// `body` is the new decoded body when it changed (or when the request
+    /// was coded and its decoded body goes instead); `None` leaves the
+    /// request's body as it was, `supplied` being the caller's copy of it
+    /// when the request does not hold it inline. A body that changed removes
+    /// `Content-Encoding` and says so in the notes, as every edit does.
+    pub(crate) fn rebuilt(
+        original: &Request,
+        supplied: Option<&[u8]>,
+        line: Option<RequestLine>,
+        headers: Headers,
+        body: Option<Vec<u8>>,
+    ) -> Self {
+        let options = ApplyOptions::default();
+        let mut state = State::new(original, supplied, &options);
+        state.line = line;
+        state.set_headers(headers);
+        if let Some(bytes) = body {
+            state.body = BodyState::Working(bytes);
+            state.remove_content_encoding();
+        }
+        state.finish(true)
+    }
+
     /// The body bytes, when the request has a body section and they are known.
     #[must_use]
     pub fn body(&self) -> Option<&[u8]> {

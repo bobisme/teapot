@@ -1,9 +1,578 @@
-//! Writing a payload at a point.
+//! Writing a payload at an insertion point: the one M5 editor.
 //!
-//! `Point::with(payload) -> EditedRequest`
-//! for every location, through `crate::edit` (new edit locations as
-//! needed: a path segment by index, an XML leaf, a multipart part, a nested
-//! chain), with `Content-Length` corrected. The scanner (`ctx:send`), the
-//! fuzzer and the probe stage all write through this one function.
+//! `scan` (through `ctx:send`), `fuzz`, the probe stage and every active
+//! check turn "this request, this point, this payload" into the edited
+//! request through [`write`] (or [`write_selected`] for several points), and
+//! send nothing themselves: this module is sans-io, opens no socket and
+//! reads no clock. The result is an [`Edited`] (`crate::edit`), the same type
+//! `flows replay --set` makes, so [`Edited::to_wire`] writes it with the
+//! next-hop serializer and `Content-Length` is the body's real length.
+//!
+//! | Module | What |
+//! |---|---|
+//! | `write.rs` | [`write`], [`write_selected`], [`Outcome`], [`Report`] |
+//! | `write/direct.rs` | where each location's bytes are, what is spliced |
+//! | `write/encode.rs` | the escaping each location needs |
+//! | `write/marker.rs` | [`Markers`], [`MarkerTable`]: tokens and lookup |
+//!
+//! # What is written
+//!
+//! A payload is bytes (`&[u8]`) and goes in as given. The only change is the
+//! minimal escaping that keeps the request valid and the point a single
+//! value, counted in [`WriteNote::Escaped`]:
+//!
+//! | Point | Escaped | Why |
+//! |---|---|---|
+//! | query value | bytes `<= 0x20` and `>= 0x7F`, `&`, `#` | the target stays one line, one parameter, no fragment |
+//! | form value | the same bytes but `#` | the same, in a body |
+//! | path segment | the same but `&`; `?`, `#` instead | `/` is **not** escaped: a payload may traverse, and later points then move |
+//! | JSON | a string value: `"`, `\`, controls; a non-string value takes a payload that is a JSON number, `true`, `false` or `null` as is, else a string ([`WriteNote::JsonString`]) | the document stays valid |
+//! | XML | `& < > " '` become entities | the document stays well formed |
+//! | multipart value | nothing; a payload holding the boundary is refused | it would end the part |
+//! | multipart file name | `"` and `\` get a backslash | stays in its quotes |
+//! | cookie | `;` becomes `%3B` | it would start another cookie |
+//! | header | nothing | |
+//!
+//! `%` and `+` are never touched in a query, form or path payload: the
+//! check chooses its own encoding (`%27` is written `%27`, not `%2527`).
+//! A value a nested rewrite computed is decoded text, so it is fully
+//! percent-encoded where it lands in a query, form or path.
+//!
+//! A payload that cannot be written at a point is **skipped, not changed**:
+//! CR, LF or NUL in a header, cookie or file name (a raw send writes those),
+//! bytes that are not UTF-8 in JSON, XML or a nested value, the boundary in
+//! a multipart value, an empty XML element `<a/>` (nothing to replace). The
+//! [`Report`] says which, with a [`SkipReason`] code.
+//!
+//! A payload equal to the point's current value writes the original bytes
+//! (the request comes out exactly as captured), so `write(p, p.value)` is the
+//! identity, escapes such as JSON `\/` or XML `&#65;` included.
+//!
+//! A configured header the request does not carry ([`Point::present`] false)
+//! is added at the end of the head, with its name in `Title-Case`
+//! ([`WriteNote::HeaderAdded`]); an empty payload there is "the original" and
+//! adds nothing.
+//!
+//! # Nested points and encodings
+//!
+//! A nested point ([`Point::location`] `Nested`) is written through
+//! [`nested::rewrite`]: the payload is re-encoded outwards through the
+//! chain's encodings (`base64`, `text`, `jwt`, in the style of the original)
+//! and the result is written at the outermost point of the request like
+//! any point. [`Report::encoding`] names the chain, outermost first. A point
+//! inside a JWT payload is read-only: [`SkipReason::ReadOnly`] unless
+//! [`Options::jwt`], which changes the payload segment only (the signature
+//! then no longer matches: that is the test), with [`WriteNote::JwtSignatureStale`].
+//!
+//! # Independent writes
+//!
+//! Every write starts from the original request: writing one point never
+//! changes another point's id, value or position in the same plan, whatever
+//! the payload ([`write_selected`] makes one request per point, none built
+//! on another). Re-extracting an *edited* request keeps every other point's
+//! id unless the payload changed the structure the id names (a `/` in a
+//! path segment, a rewritten JSON array); the escaping above is what stops
+//! the other payloads doing so. A known edge: a write that removes the
+//! last `%XX` of a URL-encoded value is read as raw text by the next
+//! extraction (`nested.rs` doc): same id, so no point moves.
+//!
+//! # Markers
+//!
+//! With a [`Markers`] set, each write allocates a token ([`marker`]), weaves
+//! it into the payload ([`Weave`]) and records `token -> {point, payload,
+//! encoding}` in the set's [`MarkerTable`] once the write succeeded. A
+//! skipped write records nothing.
+//!
+//! # For the bones that build on this
+//!
+//! * bn-1hcj (`fuzz`): per payload and selected point call
+//!   `write(&src, point, payload, &Options::default(), Some(&mut markers))`;
+//!   send `outcome.edited` through `ctx.sessions`; keep `outcome.report` as
+//!   the row's point columns; scan each response with `markers.table().scan(
+//!   body)` to attribute reflections. A `§marker§` raw template is
+//!   `spec::Template`, written exactly, not through this module.
+//! * bn-2x8g (probe-first): `Weave::Alone` markers over `select(...)` of
+//!   `class:query,body`, then `table().scan(...)` on each response.
+//! * active checks (`ctx:send(point:with(payload))`, bn-2hj1): one `write`
+//!   per payload, `Options { jwt }` only when the check tests the token.
+//! * bn-2b2e (content discovery): path writes: `write` at a path point, or
+//!   `spec::Template` for a whole-path wordlist.
 //!
 //! Owner: bn-3ig5 (M5, notes/m5-layout.md).
+
+mod direct;
+mod encode;
+pub mod marker;
+#[cfg(test)]
+mod tests;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+pub use marker::{MarkerRecord, MarkerTable, Markers, Reflection, TOKEN_LEN, Weave};
+
+use super::nested::{self, WriteError};
+use super::{Address, Location, MAX_POINT_VALUE, Point, PointClass, PointId};
+use crate::edit::{ApplyOptions, EditList, Edited, MAX_VALUE_BYTES};
+use crate::flow::{Request, WireBytes};
+
+/// Longest payload written, in bytes: [`MAX_VALUE_BYTES`], the edit
+/// language's own bound.
+pub const MAX_PAYLOAD: usize = MAX_VALUE_BYTES;
+
+/// Most body bytes [`write_selected`] makes edited requests of in one call;
+/// points past it are skipped with [`SkipReason::ResultTooLarge`], so one
+/// call over a large body cannot hold hundreds of copies.
+pub const MAX_TOTAL_BODY_BYTES: usize = 128 * 1024 * 1024;
+
+/// One request to write into: what extraction read, so the points'
+/// positions are valid.
+#[derive(Debug, Clone, Copy)]
+pub struct Source<'a> {
+    /// The captured request.
+    pub request: &'a Request,
+    /// Its body after content decoding: exactly the `body` the points were
+    /// extracted from ([`super::points`]).
+    pub body: &'a [u8],
+    /// The body as captured (still coded), when the request does not hold
+    /// it inline and it is coded; `None` otherwise (the request holds it, or
+    /// it is not coded and `body` is it).
+    pub raw_body: Option<&'a [u8]>,
+    /// The points of this request ([`super::Extraction::points`]): a nested
+    /// point needs the points that hold it.
+    pub points: &'a [Point],
+}
+
+impl<'a> Source<'a> {
+    /// A request, its content-decoded body and its extracted points.
+    #[must_use]
+    pub const fn new(request: &'a Request, body: &'a [u8], points: &'a [Point]) -> Self {
+        Self {
+            request,
+            body,
+            raw_body: None,
+            points,
+        }
+    }
+
+    /// With the captured, still coded, body bytes (a request whose body is
+    /// stored by hash and is `Content-Encoding` coded).
+    #[must_use]
+    pub const fn with_raw_body(mut self, raw: &'a [u8]) -> Self {
+        self.raw_body = Some(raw);
+        self
+    }
+
+    /// The bytes the unchanged body is supplied as.
+    fn supplied(&self) -> Option<&'a [u8]> {
+        self.raw_body.or_else(|| {
+            let coded = self.request.headers.contains(b"content-encoding");
+            (!coded && !self.body.is_empty()).then_some(self.body)
+        })
+    }
+}
+
+/// What a write may do.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Options {
+    /// Write inside a JWT payload (off by default: [`SkipReason::ReadOnly`]).
+    pub jwt: bool,
+}
+
+/// Why a point was not written. Codes are stable: JSON and help use
+/// [`SkipReason::as_str`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum SkipReason {
+    /// A point inside a JWT payload, and [`Options::jwt`] is off.
+    ReadOnly,
+    /// The payload is not UTF-8 and the point's value is text.
+    PayloadNotUtf8,
+    /// The payload has a CR, LF or NUL a header, cookie or file name cannot
+    /// carry.
+    UnwritableBytes,
+    /// The payload would end its multipart part.
+    BreaksFraming,
+    /// The point is not in this request (its points are of another request,
+    /// or the body changed): nothing was written.
+    StalePoint,
+    /// The point has nothing to replace (an empty XML element).
+    NoPlace,
+    /// A nested chain over [`nested::MAX_NESTED_DEPTH`].
+    TooDeep,
+    /// The chain names an encoding this build does not write.
+    UnknownEncoding,
+    /// The payload is over [`MAX_PAYLOAD`].
+    PayloadTooLarge,
+    /// The edited body would pass the edit language's limit, or the
+    /// call's [`MAX_TOTAL_BODY_BYTES`].
+    ResultTooLarge,
+    /// The request line did not parse: there is no target to edit.
+    NoRequestLine,
+    /// The marker could not be made: the placeholder weave found no
+    /// placeholder, or no token was free.
+    NoMarker,
+}
+
+impl SkipReason {
+    /// The code.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::PayloadNotUtf8 => "payload-not-utf8",
+            Self::UnwritableBytes => "unwritable-bytes",
+            Self::BreaksFraming => "breaks-framing",
+            Self::StalePoint => "stale-point",
+            Self::NoPlace => "no-place",
+            Self::TooDeep => "too-deep",
+            Self::UnknownEncoding => "unknown-encoding",
+            Self::PayloadTooLarge => "payload-too-large",
+            Self::ResultTooLarge => "result-too-large",
+            Self::NoRequestLine => "no-request-line",
+            Self::NoMarker => "no-marker",
+        }
+    }
+}
+
+impl std::fmt::Display for SkipReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Something about how a write went that a person reading the result
+/// should know.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "note", rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum WriteNote {
+    /// This many payload bytes were escaped for the location.
+    Escaped {
+        /// How many.
+        bytes: usize,
+    },
+    /// The point was not a string and the payload is not a JSON number,
+    /// boolean or `null`: it was written as a JSON string.
+    JsonString,
+    /// The payload equals the point's value: the request is as captured.
+    UnchangedOriginal,
+    /// The request had no such header: it was added.
+    HeaderAdded,
+    /// The write changed a JWT payload: the signature no longer matches.
+    JwtSignatureStale,
+    /// The body was coded: it is sent uncompressed with `Content-Encoding`
+    /// removed, as every edit does.
+    ContentEncodingRemoved,
+}
+
+/// Written or not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Status {
+    /// An edited request was made.
+    Written,
+    /// Nothing was written; see [`Report::skip`].
+    Skipped,
+}
+
+/// What happened at one point: JSON-ready, and free of every value (the
+/// payload and the point's value never appear; a marker token is not a
+/// secret and does).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Report {
+    /// The point.
+    pub point: PointId,
+    /// Its location.
+    pub location: Location,
+    /// Its class.
+    pub class: PointClass,
+    /// The nested encodings from the outermost point inwards (`base64`,
+    /// `text`, `jwt`); empty for a point of the request itself.
+    pub encoding: Vec<String>,
+    /// Written or skipped.
+    pub status: Status,
+    /// Why not, for a skipped point.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip: Option<SkipReason>,
+    /// Words for people for a skipped point (never a value).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// The marker token woven in, when a [`Markers`] set was given and the
+    /// point was written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marker: Option<String>,
+    /// How the write went.
+    pub notes: Vec<WriteNote>,
+    /// The payload's length as given (not counting a marker).
+    pub payload_len: usize,
+}
+
+/// One point's result: its [`Report`] and, when written, the edited
+/// request.
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    /// What happened.
+    pub report: Report,
+    /// The request, `Some` exactly when `report.status` is
+    /// [`Status::Written`]. [`Edited::to_wire`] gives the bytes.
+    pub edited: Option<Edited>,
+}
+
+impl Outcome {
+    fn skipped(
+        point: &Point,
+        payload_len: usize,
+        reason: SkipReason,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            report: Report {
+                point: point.id.clone(),
+                location: point.location,
+                class: point.class,
+                encoding: encoding_chain(&point.address),
+                status: Status::Skipped,
+                skip: Some(reason),
+                detail: Some(detail.into()),
+                marker: None,
+                notes: Vec::new(),
+                payload_len,
+            },
+            edited: None,
+        }
+    }
+
+    /// True when a request was made.
+    #[must_use]
+    pub const fn written(&self) -> bool {
+        self.edited.is_some()
+    }
+}
+
+/// The encodings of a nested chain, outermost first.
+fn encoding_chain(address: &Address) -> Vec<String> {
+    let mut chain = Vec::new();
+    let mut at = address;
+    while let Address::Nested {
+        outer, encoding, ..
+    } = at
+    {
+        chain.push(encoding.clone());
+        at = &outer.address;
+    }
+    chain.reverse();
+    chain
+}
+
+/// Writes `payload` at `point` of `src` and returns the edited request, or
+/// why none was made. Never panics, on any bytes; bounded by
+/// [`MAX_PAYLOAD`] and the edit language's body limit.
+///
+/// With `markers`, a token is allocated, woven into the payload by
+/// `markers.weave` and recorded once the write succeeded; the written bytes
+/// are the woven ones.
+#[must_use]
+pub fn write(
+    src: &Source<'_>,
+    point: &Point,
+    payload: &[u8],
+    options: &Options,
+    markers: Option<&mut Markers>,
+) -> Outcome {
+    if payload.len() > MAX_PAYLOAD {
+        return Outcome::skipped(
+            point,
+            payload.len(),
+            SkipReason::PayloadTooLarge,
+            format!(
+                "the payload is {} bytes (limit {MAX_PAYLOAD})",
+                payload.len()
+            ),
+        );
+    }
+    let mut token = None;
+    let woven;
+    let sent: &[u8] = if let Some(markers) = markers {
+        let Some(made) = markers.allocate(&[payload, point.value.as_bytes()]) else {
+            return Outcome::skipped(
+                point,
+                payload.len(),
+                SkipReason::NoMarker,
+                "no marker token was free",
+            );
+        };
+        let Some(bytes) = markers.weave.apply(payload, &made) else {
+            return Outcome::skipped(
+                point,
+                payload.len(),
+                SkipReason::NoMarker,
+                format!(
+                    "the placeholder weave needs {} in the payload",
+                    String::from_utf8_lossy(marker::PLACEHOLDER)
+                ),
+            );
+        };
+        woven = bytes;
+        token = Some((made, markers));
+        &woven
+    } else {
+        payload
+    };
+    let mut outcome = write_bytes(src, point, sent, *options);
+    outcome.report.payload_len = payload.len();
+    if let Some((token, markers)) = token
+        && outcome.written()
+    {
+        markers.record(MarkerRecord {
+            point: point.id.clone(),
+            location: point.location,
+            class: point.class,
+            encoding: outcome.report.encoding.clone(),
+            weave: markers.weave,
+            payload: (payload.len() <= marker::MAX_KEPT_PAYLOAD)
+                .then(|| WireBytes::new(payload.to_vec())),
+            sent: (sent.len() <= marker::MAX_KEPT_PAYLOAD).then(|| WireBytes::new(sent.to_vec())),
+            payload_len: payload.len(),
+            payload_digest: marker::digest(payload),
+            token: token.clone(),
+        });
+        outcome.report.marker = Some(token);
+    }
+    outcome
+}
+
+/// The write of exactly `bytes`, with no marker.
+fn write_bytes(src: &Source<'_>, point: &Point, bytes: &[u8], options: Options) -> Outcome {
+    let skip = |reason, detail: String| Outcome::skipped(point, bytes.len(), reason, detail);
+    let mut notes = Vec::new();
+    // Where it really goes: a nested point is written at its outermost one
+    // with the value the rewrite computed.
+    let nested_value;
+    let (target, value, mode) = if matches!(point.address, Address::Nested { .. }) {
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return skip(
+                SkipReason::PayloadNotUtf8,
+                "a nested value is text: a payload that is not UTF-8 cannot be written there"
+                    .into(),
+            );
+        };
+        let rewrite = match nested::rewrite(
+            src.points,
+            point,
+            text,
+            nested::WriteOptions { jwt: options.jwt },
+        ) {
+            Ok(rewrite) => rewrite,
+            Err(e) => return skip(nested_reason(&e), e.to_string()),
+        };
+        if nested::read_only(point) {
+            notes.push(WriteNote::JwtSignatureStale);
+        }
+        nested_value = rewrite.value;
+        (
+            rewrite.outermost,
+            nested_value.as_bytes(),
+            direct::Mode::Decoded,
+        )
+    } else {
+        (point, bytes, direct::Mode::Payload)
+    };
+
+    let unchanged = target.value.as_bytes() == value && target.value.len() + 4 < MAX_POINT_VALUE;
+    let (line, headers, body, mut direct_notes) = if unchanged {
+        notes.push(WriteNote::UnchangedOriginal);
+        (None, None, None, Vec::new())
+    } else {
+        match direct::write(src, target, value, mode) {
+            Ok(changes) => (changes.line, changes.headers, changes.body, changes.notes),
+            Err(refused) => return skip(refused.reason, refused.detail),
+        }
+    };
+    notes.append(&mut direct_notes);
+
+    let edited = if unchanged {
+        EditList::new().apply(src.request, src.supplied(), &ApplyOptions::default())
+    } else {
+        Ok(Edited::rebuilt(
+            src.request,
+            src.supplied(),
+            line.or_else(|| src.request.line.clone()),
+            headers.unwrap_or_else(|| src.request.headers.clone()),
+            body,
+        ))
+    };
+    let Ok(edited) = edited else {
+        return skip(
+            SkipReason::StalePoint,
+            "the request's body is not available to write".into(),
+        );
+    };
+    if edited
+        .notes
+        .iter()
+        .any(|n| matches!(n, crate::edit::Note::ContentEncodingRemoved))
+    {
+        notes.push(WriteNote::ContentEncodingRemoved);
+    }
+    Outcome {
+        report: Report {
+            point: point.id.clone(),
+            location: point.location,
+            class: point.class,
+            encoding: encoding_chain(&point.address),
+            status: Status::Written,
+            skip: None,
+            detail: None,
+            marker: None,
+            notes,
+            payload_len: bytes.len(),
+        },
+        edited: Some(edited),
+    }
+}
+
+const fn nested_reason(error: &WriteError) -> SkipReason {
+    match error {
+        WriteError::ReadOnly { .. } => SkipReason::ReadOnly,
+        WriteError::UnknownEncoding { .. } => SkipReason::UnknownEncoding,
+        WriteError::TooDeep { .. } => SkipReason::TooDeep,
+        _ => SkipReason::StalePoint,
+    }
+}
+
+/// One request per point, the same payload at each: the outcomes in the
+/// order of `points`.
+///
+/// Each is built from the original request alone, so no outcome depends on
+/// another (module doc, "Independent writes"). The edited bodies of one call
+/// are bounded by [`MAX_TOTAL_BODY_BYTES`].
+#[must_use]
+pub fn write_selected(
+    src: &Source<'_>,
+    points: &[&Point],
+    payload: &[u8],
+    options: &Options,
+    mut markers: Option<&mut Markers>,
+) -> Vec<Outcome> {
+    let mut total = 0usize;
+    let mut out = Vec::with_capacity(points.len());
+    for point in points {
+        let outcome = if total > MAX_TOTAL_BODY_BYTES {
+            Outcome::skipped(
+                point,
+                payload.len(),
+                SkipReason::ResultTooLarge,
+                format!("this call already holds {total} bytes of edited bodies"),
+            )
+        } else {
+            write(src, point, payload, options, markers.as_deref_mut())
+        };
+        if let Some(edited) = &outcome.edited {
+            total = total.saturating_add(edited.body().map_or(0, <[u8]>::len));
+        }
+        out.push(outcome);
+    }
+    out
+}

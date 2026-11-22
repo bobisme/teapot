@@ -20,8 +20,8 @@
 //! |---|---|---|
 //! | `mod.rs` | `Point`, `PointClass`, `PointId`, `points()` | bn-2ovj |
 //! | `nested.rs` | values that decode into inner points, with the chain | bn-1cea |
-//! | `write.rs` | `Point::with(payload) -> EditedRequest` | bn-3ig5 |
-//! | `spec.rs` | `--at` specs and `§markers§` raw templates | bn-3ig5 |
+//! | `write.rs` | [`write::write`]: a payload at a point, as an `Edited` request; markers | bn-3ig5 |
+//! | `spec.rs` | [`spec::select`]: `--at` specs; [`spec::Template`]: `§markers§` raw templates | bn-3ig5 |
 //!
 //! # Which points a request has
 //!
@@ -455,7 +455,7 @@ pub enum Address {
     Nested {
         /// The point whose value holds this one.
         outer: Box<Step>,
-        /// How the outer value is decoded (`base64`, `json-string`, ...;
+        /// How the outer value is decoded (`base64`, `text`, `jwt`;
         /// lower-case ASCII letters, digits and `-`, at most 32 bytes).
         encoding: String,
         /// Where this point is in the decoded value.
