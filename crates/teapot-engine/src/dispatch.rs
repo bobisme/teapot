@@ -197,6 +197,11 @@ pub struct ConnContext<R, D: Dial> {
     /// request there is that job's originated traffic, decided by the job
     /// first. `None` on every other listener.
     pub job: Option<Arc<crate::jobs::listener::JobTraffic>>,
+    /// bn-2umc: the jobs' limiter, told of each relayed request the relay
+    /// lets through, so a held timing lane of its host counts it
+    /// (`jobs::lanes`, [`crate::jobs::Lanes::relayed`]). Relayed traffic is
+    /// never held. `None` (nothing counted) by default.
+    pub lanes: Option<crate::jobs::Lanes>,
 }
 
 impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
@@ -237,6 +242,7 @@ impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
             lua: crate::lua::events::LuaEvents::off(),
             reverse: None,
             job: None,
+            lanes: None,
         }
     }
 
@@ -273,6 +279,8 @@ impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
             // bn-arg6: reverse mode is the main listener's only.
             reverse: None,
             job: None,
+            // bn-2umc: a browser session's traffic is relayed too.
+            lanes: self.lanes.clone(),
         }
     }
 

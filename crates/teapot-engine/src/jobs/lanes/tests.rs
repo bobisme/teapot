@@ -37,16 +37,193 @@ fn wait(state: &mut State, job: u64, lane: JobLane, k: &HostKey) -> u64 {
             lane,
             key: k.clone(),
             queued: false,
+            probe: None,
         },
     );
     id
 }
 
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "every caller hands it the step just taken"
+)]
 fn granted(step: Step) -> Option<Grant> {
     match step {
         Step::Granted(g) => Some(g),
-        Step::Wait(_) => None,
+        Step::Wait(_) | Step::Lapsed(_) => None,
     }
+}
+
+/// bn-2umc: a probe of `hold` waiting on its host.
+fn probe(state: &mut State, job: u64, k: &HostKey, hold: u64) -> u64 {
+    let id = wait(state, job, FULL, k);
+    if let Some(w) = state.waiters.get_mut(&id) {
+        w.probe = Some(hold);
+    }
+    id
+}
+
+/// bn-2umc: a hold of `k` asked for, `span` long.
+fn ask_hold(state: &mut State, k: &HostKey, span: Duration) -> u64 {
+    state.next_waiter += 1;
+    let id = state.next_waiter;
+    state.holds.insert(
+        id,
+        Hold {
+            key: k.clone(),
+            span: span.min(MAX_HOLD),
+            queued: false,
+            until: None,
+            lapsed: None,
+            relayed: 0,
+        },
+    );
+    id
+}
+
+fn hold_granted(step: HoldStep) -> bool {
+    matches!(step, HoldStep::Granted(_))
+}
+
+#[test]
+fn a_hold_drains_the_host_holds_every_other_job_and_takes_one_probe_at_a_time() {
+    let mut s = State::default();
+    let k = key("app.example");
+    let mut now = Duration::ZERO;
+    // Job 2 has a request in flight when job 1 asks for the lane.
+    let before = wait(&mut s, 2, FULL, &k);
+    let g = granted(s.try_take(before, LIMITS, now)).expect("before");
+    let h = ask_hold(&mut s, &k, Duration::from_secs(10));
+    assert!(!hold_granted(s.try_hold(h, now)), "it drains first");
+    // While it drains, nothing new goes: not job 2, not job 1 itself.
+    now += 200 * MS;
+    let other = wait(&mut s, 2, FULL, &k);
+    let own = wait(&mut s, 1, FULL, &k);
+    assert!(granted(s.try_take(other, LIMITS, now)).is_none());
+    assert!(granted(s.try_take(own, LIMITS, now)).is_none());
+    s.release(&k, JobId(2), g, true, now);
+    assert!(hold_granted(s.try_hold(h, now)), "granted once drained");
+    // Held: the others still wait, until the hold's end at the latest.
+    match s.try_take(other, LIMITS, now) {
+        Step::Wait(Some(d)) => assert_eq!(d, Duration::from_secs(10)),
+        step => panic!("held until the end: {step:?}"),
+    }
+    // Probes go one at a time.
+    let p1 = probe(&mut s, 1, &k, h);
+    let p2 = probe(&mut s, 1, &k, h);
+    let g1 = granted(s.try_take(p1, LIMITS, now)).expect("first probe");
+    now += 200 * MS;
+    assert!(
+        granted(s.try_take(p2, LIMITS, now)).is_none(),
+        "one at a time"
+    );
+    s.release(&k, JobId(1), g1, true, now);
+    let g2 = granted(s.try_take(p2, LIMITS, now)).expect("second probe");
+    s.release(&k, JobId(1), g2, true, now);
+    // Let go: the others go, and a probe after it is refused.
+    s.end_hold(h, None);
+    // (the host's rate still spaces it after the last probe)
+    now += 100 * MS;
+    assert!(granted(s.try_take(other, LIMITS, now)).is_some());
+    let late = probe(&mut s, 1, &k, h);
+    assert!(matches!(s.try_take(late, LIMITS, now), Step::Lapsed(l) if l.reason == LANE_STOPPED));
+    assert!(
+        !s.waiters.contains_key(&late),
+        "a lapsed probe leaves the queue"
+    );
+}
+
+#[test]
+fn a_hold_ends_by_its_time_and_never_lasts_past_the_bound() {
+    let mut s = State::default();
+    let k = key("app.example");
+    let mut now = Duration::ZERO;
+    let h = ask_hold(&mut s, &k, Duration::from_secs(3_600));
+    assert_eq!(
+        s.holds[&h].span, MAX_HOLD,
+        "asked for an hour, gets the bound"
+    );
+    assert_eq!(s.try_hold(h, now), HoldStep::Granted(MAX_HOLD));
+    let other = wait(&mut s, 2, FULL, &k);
+    assert!(granted(s.try_take(other, LIMITS, now)).is_none());
+    now = MAX_HOLD;
+    assert!(
+        granted(s.try_take(other, LIMITS, now)).is_some(),
+        "the host opens at the end"
+    );
+    let p = probe(&mut s, 1, &k, h);
+    assert!(matches!(s.try_take(p, LIMITS, now), Step::Lapsed(l) if l.reason == LANE_EXPIRED));
+    assert!(s.holds[&h].lapsed.is_some(), "kept for the holder to read");
+    s.end_hold(h, None);
+    assert!(s.holds.is_empty());
+}
+
+#[test]
+fn a_job_asking_for_the_lane_again_lets_every_waiting_request_go_first() {
+    let mut s = State::default();
+    let k = key("app.example");
+    let mut now = Duration::ZERO;
+    let first = ask_hold(&mut s, &k, Duration::from_secs(5));
+    assert!(hold_granted(s.try_hold(first, now)));
+    // Three requests of job 2 wait through the hold; job 1 asks again, and
+    // job 3 asks for the lane after it.
+    let waiting: Vec<u64> = (0..3).map(|_| wait(&mut s, 2, FULL, &k)).collect();
+    for w in &waiting {
+        assert!(granted(s.try_take(*w, LIMITS, now)).is_none());
+    }
+    let again = ask_hold(&mut s, &k, Duration::from_secs(5));
+    let third = ask_hold(&mut s, &k, Duration::from_secs(5));
+    assert!(!hold_granted(s.try_hold(again, now)));
+    assert!(!hold_granted(s.try_hold(third, now)));
+    now += Duration::from_secs(1);
+    s.end_hold(first, None);
+    // The next hold waits until all three were served (at the host's rate).
+    let mut grants = Vec::new();
+    for w in &waiting {
+        assert!(
+            !hold_granted(s.try_hold(again, now)),
+            "a waiting request goes first"
+        );
+        let g = loop {
+            match s.try_take(*w, LIMITS, now) {
+                Step::Granted(g) => break g,
+                Step::Wait(Some(d)) => now += d,
+                step => panic!("{step:?}"),
+            }
+        };
+        grants.push(g);
+    }
+    // Now it drains them, then job 1's second hold; job 3's comes after.
+    for g in grants {
+        assert!(!hold_granted(s.try_hold(again, now)));
+        s.release(&k, JobId(2), g, true, now);
+    }
+    assert!(hold_granted(s.try_hold(again, now)));
+    assert!(
+        !hold_granted(s.try_hold(third, now)),
+        "first come first served"
+    );
+    s.end_hold(again, None);
+    assert!(hold_granted(s.try_hold(third, now)));
+}
+
+#[test]
+fn relayed_requests_are_counted_only_on_a_held_lane_of_their_host() {
+    let mut s = State::default();
+    let k = key("app.example");
+    let now = Duration::ZERO;
+    let h = ask_hold(&mut s, &k, Duration::from_secs(5));
+    assert!(
+        !s.relayed("app.example", now),
+        "asked for, not held: not counted"
+    );
+    assert!(hold_granted(s.try_hold(h, now)));
+    assert!(s.relayed("app.example", now));
+    assert!(!s.relayed("other.example", now));
+    // Any scheme and port of the host.
+    assert!(s.relayed(&canonical_host("APP.example."), now));
+    assert_eq!(s.holds[&h].relayed, 2);
+    assert!(!s.relayed("app.example", Duration::from_secs(5)), "ended");
 }
 
 #[test]
@@ -212,7 +389,9 @@ fn ten_thousand_hosts_never_grow_the_table_past_its_bound() {
                     waited += 1;
                     now += d;
                 }
-                Step::Wait(None) => panic!("a lone waiter never waits for a slot here"),
+                Step::Wait(None) | Step::Lapsed(_) => {
+                    panic!("a lone waiter never waits for a slot here")
+                }
             }
         };
         s.release(&k, JobId(1), g, true, now);
@@ -367,6 +546,150 @@ proptest! {
         }
         prop_assert_eq!(s.in_flight, 0);
         prop_assert!(s.waiters.is_empty());
+        now += Duration::from_secs(1);
+        s.sweep(now);
+        prop_assert!(s.hosts.is_empty(), "{:?}", s.hosts.keys().collect::<Vec<_>>());
+    }
+}
+
+/// bn-2umc: the holds' operations.
+#[derive(Debug, Clone)]
+enum HoldOp {
+    /// A request of a job starts waiting on a host.
+    Admit {
+        job: u8,
+        host: u8,
+    },
+    /// A hold of a host is asked for.
+    Ask {
+        host: u8,
+        secs: u8,
+    },
+    /// A hold looks for its grant.
+    PollHold(u8),
+    /// A granted hold's holder asks for a probe.
+    Probe(u8),
+    /// A waiter looks for its turn.
+    Poll(u8),
+    /// A granted turn is settled.
+    Sent(u8),
+    /// A hold is let go (drop, cancel, panic) or lapses (a stop).
+    Release(u8),
+    Lapse(u8),
+    /// Virtual time moves on.
+    Advance(u16),
+}
+
+fn hold_op() -> impl Strategy<Value = HoldOp> {
+    prop_oneof![
+        (0..3_u8, 0..2_u8).prop_map(|(job, host)| HoldOp::Admit { job, host }),
+        (0..2_u8, 1..20_u8).prop_map(|(host, secs)| HoldOp::Ask { host, secs }),
+        any::<u8>().prop_map(HoldOp::PollHold),
+        any::<u8>().prop_map(HoldOp::Probe),
+        any::<u8>().prop_map(HoldOp::Poll),
+        any::<u8>().prop_map(HoldOp::Sent),
+        any::<u8>().prop_map(HoldOp::Release),
+        any::<u8>().prop_map(HoldOp::Lapse),
+        (0..2_000_u16).prop_map(HoldOp::Advance),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// While a hold holds its host, the only request in flight there is at
+    /// most one probe of that hold; nothing leaks once everything ends.
+    #[test]
+    fn a_held_host_has_at_most_one_request_in_flight_and_it_is_the_holds_probe(
+        ops in prop::collection::vec(hold_op(), 1..300)
+    ) {
+        let hosts: Vec<HostKey> = (0..2).map(|i| key(&format!("h{i}.example"))).collect();
+        let mut s = State::default();
+        let mut now = Duration::ZERO;
+        // (waiter id, job, probe of)
+        let mut waiting: Vec<(u64, JobId, Option<u64>)> = Vec::new();
+        // (host, job, grant, probe of)
+        let mut held: Vec<(HostKey, JobId, Grant, Option<u64>)> = Vec::new();
+        let mut asked: Vec<u64> = Vec::new();
+        let mut granted_holds: Vec<u64> = Vec::new();
+        for op in ops {
+            match op {
+                HoldOp::Admit { job, host } => {
+                    let id = wait(&mut s, u64::from(job), FULL, &hosts[usize::from(host)]);
+                    waiting.push((id, JobId(u64::from(job)), None));
+                }
+                HoldOp::Ask { host, secs } => {
+                    asked.push(ask_hold(&mut s, &hosts[usize::from(host)], Duration::from_secs(u64::from(secs))));
+                }
+                HoldOp::PollHold(i) if !asked.is_empty() => {
+                    let at = usize::from(i) % asked.len();
+                    if hold_granted(s.try_hold(asked[at], now)) {
+                        granted_holds.push(asked.remove(at));
+                    }
+                }
+                HoldOp::Probe(i) if !granted_holds.is_empty() => {
+                    let h = granted_holds[usize::from(i) % granted_holds.len()];
+                    let k = s.holds[&h].key.clone();
+                    waiting.push((probe(&mut s, 9, &k, h), JobId(9), Some(h)));
+                }
+                HoldOp::Poll(i) if !waiting.is_empty() => {
+                    let at = usize::from(i) % waiting.len();
+                    let (id, job, of) = waiting[at];
+                    let k = s.waiters.get(&id).map(|w| w.key.clone()).expect("waiter");
+                    match s.try_take(id, LIMITS, now) {
+                        Step::Granted(g) => {
+                            waiting.remove(at);
+                            held.push((k, job, g, of));
+                        }
+                        Step::Lapsed(_) => {
+                            prop_assert!(of.is_some(), "only a probe lapses");
+                            waiting.remove(at);
+                        }
+                        Step::Wait(_) => {}
+                    }
+                }
+                HoldOp::Sent(i) if !held.is_empty() => {
+                    let (k, job, g, _) = held.remove(usize::from(i) % held.len());
+                    s.release(&k, job, g, true, now);
+                }
+                HoldOp::Release(i) if !granted_holds.is_empty() || !asked.is_empty() => {
+                    let all = granted_holds.len() + asked.len();
+                    let at = usize::from(i) % all;
+                    let h = if at < granted_holds.len() { granted_holds.remove(at) } else { asked.remove(at - granted_holds.len()) };
+                    s.end_hold(h, None);
+                }
+                HoldOp::Lapse(i) if !granted_holds.is_empty() => {
+                    let h = granted_holds[usize::from(i) % granted_holds.len()];
+                    let k = s.holds[&h].key.clone();
+                    s.end_hold(h, Some(LaneLapsed::stopped(&k, "a stop")));
+                }
+                HoldOp::Advance(ms) => now += MS * u32::from(ms),
+                _ => {}
+            }
+            for (k, host) in &s.hosts {
+                let Some(h) = s.active_hold(host, now) else { continue };
+                if s.probe_lapsed(k, h, now).is_some() {
+                    continue;
+                }
+                let here: Vec<_> = held.iter().filter(|(hk, ..)| hk == k).collect();
+                prop_assert!(here.len() <= 1, "{k}: {} in flight while held", here.len());
+                for (.., of) in here {
+                    prop_assert_eq!(*of, Some(h), "{}: only the hold's probe", k);
+                }
+            }
+        }
+        for (id, ..) in std::mem::take(&mut waiting) {
+            s.cancel(id, now);
+        }
+        for (k, job, g, _) in std::mem::take(&mut held) {
+            s.release(&k, job, g, true, now);
+        }
+        for h in asked.into_iter().chain(granted_holds) {
+            s.end_hold(h, None);
+        }
+        prop_assert_eq!(s.in_flight, 0);
+        prop_assert!(s.waiters.is_empty());
+        prop_assert!(s.holds.is_empty());
         now += Duration::from_secs(1);
         s.sweep(now);
         prop_assert!(s.hosts.is_empty(), "{:?}", s.hosts.keys().collect::<Vec<_>>());

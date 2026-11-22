@@ -406,6 +406,9 @@ fn finished(
     out.job = Some(ended.id);
     ended.state.as_str().clone_into(&mut out.state);
     out.sent = run.sent;
+    // bn-2umc: one rule in every job report: the sends made that count
+    // against a pass ceiling, ceiling or not (the need is the dry run's).
+    out.units = ended.counters.units;
     out.counts = counts;
     out.summary = summary(&counts);
     out.rows = rows;

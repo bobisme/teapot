@@ -8,6 +8,12 @@
 //! challenge answer (`cf-mitigated: challenge`) and a connect the sandbox
 //! refused (`egress-blocked`, under enforcement) each count toward
 //! `[challenge] host-limit`.
+//!
+//! bn-2umc (M5) adds the exclusive timing lane (`JobRef::timing_lane`): the
+//! drain, the hold of every other request, one probe at a time at the peer,
+//! `teapot stop` with 50 requests held, the release on every exit path
+//! (cancel, panic, `jobs stop`, the hold's end, a revoked pass, the window's
+//! end), fairness, and the relayed-requests-seen counter through the relay.
 
 #![allow(
     clippy::many_single_char_names,
@@ -15,12 +21,14 @@
 )]
 
 use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use asupersync::Cx;
 use asupersync::io::{AsyncReadExt, AsyncWriteExt};
+use asupersync::signal::ShutdownController;
 use asupersync::time::sleep;
 use serde_json::json;
 use teapot_api::registry::Failure;
@@ -28,14 +36,17 @@ use teapot_core::flow::{Destination, Scheme};
 use teapot_core::scope::{Scope, ScopeEntry};
 use teapot_engine::capture::bus::{BusConfig, EventBus};
 use teapot_engine::challenge::{Blocked, Challenges, HostVerdict};
-use teapot_engine::dispatch::ConnSettings;
+use teapot_engine::dispatch::{ConnContext, ConnSettings, Dispatcher};
+use teapot_engine::engine::NoResolver;
+use teapot_engine::gate::load::{PassLocation, PassSource};
 use teapot_engine::gate::window::{RequestTime, Window};
-use teapot_engine::gate::{GateSettings, RelayPolicy, load};
-use teapot_engine::jobs::lanes::MAX_HOSTS;
+use teapot_engine::gate::{Gate, GateSettings, RelayPolicy, load};
+use teapot_engine::jobs::lanes::{LANE_EXPIRED, LANE_STOPPED, MAX_HOLD, MAX_HOSTS};
 use teapot_engine::jobs::{
-    AdmitError, JobRecords, JobRef, JobSpec, JobState, Jobs, JobsParts, MemoryRecords,
-    RequestTarget,
+    AdmitError, JobRecords, JobRef, JobSpec, JobState, Jobs, JobsParts, MemoryRecords, ProbeError,
+    RequestTarget, TimingLane,
 };
+use teapot_engine::listener::{self, ListenerStats, RegionMode, ServeConfig};
 use teapot_engine::obs::counters::Counters;
 use teapot_engine::relay::http1::RelayParts;
 use teapot_engine::replay::{Message, ReplayClient, ReplayParts, ReplaySettings, Send as Replay};
@@ -51,7 +62,7 @@ use teapot_store::config::challenge::ChallengeConfig;
 use teapot_store::config::jobs::JobLimits;
 
 use crate::jobs::{
-    HTTP, MAX_STEPS, OK, OPEN, REQUEST, SILENT, addr, pass_text, send, target, world,
+    HTTP, MAX_STEPS, OK, OPEN, REQUEST, SILENT, World, addr, pass_text, send, target, world,
 };
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -1035,4 +1046,845 @@ fn egress_blocked_connects_count_the_same_way_end_to_end() {
         outcome.result
     );
     assert_eq!(bytes, 0, "nothing reached the refused address");
+}
+
+// ---- bn-2umc: the exclusive timing lane ------------------------------------------------
+
+/// Virtual nanoseconds now.
+fn now_ns(cx: &Cx) -> u64 {
+    cx.now().as_nanos()
+}
+
+fn ns(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// What a peer saw: each request's arrival and end (virtual nanoseconds).
+#[derive(Debug, Default)]
+struct Visits(Mutex<Vec<(u64, u64)>>);
+
+impl Visits {
+    fn all(&self) -> Vec<(u64, u64)> {
+        let mut v = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        v.sort_unstable();
+        v
+    }
+}
+
+/// Reads a request head, holds it for `hold`, answers `OK`; logs the visit.
+fn visited(log: Arc<Visits>, hold: Duration) -> Peer {
+    Peer::handler(move |cx: Cx, mut conn: PeerConn| {
+        let log = Arc::clone(&log);
+        async move {
+            let mut head = Vec::new();
+            let mut buf = [0_u8; 256];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match conn.stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => head.extend_from_slice(&buf[..n]),
+                }
+            }
+            let at = now_ns(&cx);
+            if !hold.is_zero() {
+                sleep(cx.now(), hold).await;
+            }
+            log.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((at, now_ns(&cx)));
+            let _ = conn.stream.write_all(OK).await;
+        }
+    })
+}
+
+/// One probe through the lane: admitted, sent, settled; the error when it
+/// was not admitted.
+async fn probe(
+    cx: &Cx,
+    net: &VirtualNet,
+    lane: &TimingLane,
+    label: &str,
+) -> Result<(), ProbeError> {
+    let admission = lane.admit(cx, label).await?;
+    let _ = send(cx, net, admission.ticket(), addr(HTTP)).await;
+    admission.sent();
+    Ok(())
+}
+
+/// The waiting requests of job `id` now.
+fn waiting_of(w: &World, id: u64) -> u64 {
+    w.jobs
+        .status()
+        .active
+        .iter()
+        .find(|j| j.id == id)
+        .map_or(0, |j| j.waiting.waiting)
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one scenario: the other job's senders, the lane, its probes and the own request"
+)]
+fn an_exclusive_lane_drains_the_host_holds_every_other_request_and_takes_one_probe_at_a_time() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().to_owned();
+    let visits = Arc::new(Visits::default());
+    let net = VirtualNet::new();
+    // Each request is held 300 ms: the lane must wait for those in flight.
+    net.peer(
+        addr(HTTP),
+        visited(Arc::clone(&visits), Duration::from_millis(300)),
+    );
+    let run = Lab::new("timing lane")
+        .workers(2)
+        .max_steps(MAX_STEPS * 4)
+        .trace_capacity(TRACE)
+        .run(21, move |cx| async move {
+            let peers = net.start(&cx).expect("peers");
+            let w = world(&path, &pass_text(OPEN, None), JobLimits::default(), false);
+            let other = w
+                .jobs
+                .start(&cx, JobSpec::new("crawl", json!({})))
+                .await
+                .expect("other");
+            let timing = w
+                .jobs
+                .start(&cx, JobSpec::new("scan", json!({})))
+                .await
+                .expect("timing");
+            let mut senders = Vec::new();
+            for _ in 0..4 {
+                let (r, n) = (other.job_ref(), net.clone());
+                senders.push(
+                    other
+                        .spawn(move |tcx| {
+                            sender(tcx, n, r, "app.example".into(), addr(HTTP), 8 * SECOND)
+                        })
+                        .expect("spawn"),
+                );
+            }
+            sleep(cx.now(), SECOND).await;
+            let asked = now_ns(&cx);
+            let lane = Arc::new(
+                timing
+                    .job_ref()
+                    .timing_lane(&cx, "timing", &target(), 10 * SECOND)
+                    .await
+                    .expect("lane"),
+            );
+            let granted = now_ns(&cx);
+            // The holder's own ordinary request waits too.
+            let (r, n) = (timing.job_ref(), net.clone());
+            let mut own = timing
+                .spawn(move |tcx| async move {
+                    let a = r.admit(&tcx, "own", &target()).await.expect("own");
+                    let at = now_ns(&tcx);
+                    let _ = send(&tcx, &n, a.ticket(), addr(HTTP)).await;
+                    a.sent();
+                    at
+                })
+                .expect("spawn");
+            // Five probes asked for at once go one at a time.
+            let mut probes = Vec::new();
+            for i in 0..5 {
+                let (l, n) = (Arc::clone(&lane), net.clone());
+                probes.push(
+                    timing
+                        .spawn(move |tcx| async move {
+                            probe(&tcx, &n, &l, &format!("probe {i}")).await.is_ok()
+                        })
+                        .expect("spawn"),
+                );
+            }
+            let mut admitted = 0;
+            for mut task in probes {
+                admitted += u32::from(task.join(&cx).await.unwrap_or(false));
+            }
+            let held_waiting = waiting_of(&w, other.job_ref().id().0);
+            let released = now_ns(&cx);
+            drop(lane);
+            let own_at = own.join(&cx).await.unwrap_or(0);
+            let mut sent = 0;
+            for mut s in senders {
+                sent += s.join(&cx).await.unwrap_or(0);
+            }
+            let _ = other.finish(json!({}));
+            let _ = timing.finish(json!({}));
+            let lanes = w.jobs.lanes().status();
+            peers.stop(&cx).await;
+            (
+                (asked, granted, released, own_at),
+                admitted,
+                held_waiting,
+                sent,
+                lanes,
+            )
+        });
+    let ((asked, granted, released, own_at), probed, held_waiting, sent, lanes) = run.output;
+    let visits = visits.all();
+    assert_eq!(probed, 5);
+    assert!(
+        granted > asked,
+        "the lane waited for the host's requests in flight"
+    );
+    // Nothing that started before the grant was still open at it (the drain).
+    assert!(
+        visits.iter().all(|(a, l)| *a >= granted || *l <= granted),
+        "{visits:?}"
+    );
+    // During the hold the peer saw exactly the five probes, one at a time.
+    let during: Vec<_> = visits
+        .iter()
+        .filter(|(a, l)| *l > granted && *a < released)
+        .collect();
+    assert_eq!(during.len(), 5, "{during:?}");
+    for pair in during.windows(2) {
+        assert!(pair[1].0 >= pair[0].1, "one probe at a time: {during:?}");
+    }
+    assert!(held_waiting >= 1, "the other job's requests were held");
+    assert!(
+        own_at >= released,
+        "the holder's own other request waited too"
+    );
+    assert!(
+        visits.iter().any(|(a, _)| *a >= released),
+        "the others go on after the release"
+    );
+    assert!(sent > 0);
+    assert_eq!((lanes.in_flight, lanes.waiting), (0, 0));
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one scenario: 50 senders held by a lane, the stop, and what each saw"
+)]
+fn teapot_stop_ends_fifty_requests_held_by_a_lane_within_a_second_with_no_bytes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().to_owned();
+    let net = VirtualNet::new();
+    net.peer(addr(HTTP), Peer::http(HttpPeer::new().respond(OK)));
+    let run = Lab::new("timing lane stop")
+        .workers(2)
+        .max_steps(MAX_STEPS * 2)
+        .trace_capacity(TRACE)
+        .run(22, move |cx| async move {
+            let peers = net.start(&cx).expect("peers");
+            let w = world(&path, &pass_text(OPEN, None), JobLimits::default(), false);
+            let timing = w
+                .jobs
+                .start(&cx, JobSpec::new("scan", json!({})))
+                .await
+                .expect("timing");
+            let other = w
+                .jobs
+                .start(&cx, JobSpec::new("crawl", json!({})))
+                .await
+                .expect("other");
+            let lane = timing
+                .job_ref()
+                .timing_lane(&cx, "timing", &target(), MAX_HOLD)
+                .await
+                .expect("lane");
+            let mut tasks = Vec::new();
+            for _ in 0..50 {
+                let (r, n) = (other.job_ref(), net.clone());
+                tasks.push(
+                    other
+                        .spawn(move |tcx| async move {
+                            match r.admit(&tcx, "held", &target()).await {
+                                Ok(a) => {
+                                    let _ = send(&tcx, &n, a.ticket(), addr(HTTP)).await;
+                                    a.sent();
+                                    (true, None)
+                                }
+                                Err(e) => (false, e.ended().map(|e| e.state)),
+                            }
+                        })
+                        .expect("spawn"),
+                );
+            }
+            sleep(cx.now(), 2 * SECOND).await;
+            let waiting = waiting_of(&w, other.job_ref().id().0);
+            let bytes = net.handle(addr(HTTP)).bytes_received();
+            let stop_at = now_ns(&cx);
+            w.stop.stop(StopReason::Operator, "teapot stop");
+            let mut ends = Vec::new();
+            let mut cancelled = 0;
+            for mut task in tasks {
+                match task.join(&cx).await {
+                    Ok(end) => ends.push(end),
+                    Err(_) => cancelled += 1,
+                }
+            }
+            let all_ended = now_ns(&cx) - stop_at;
+            let lapsed = lane.lapsed();
+            let after = probe(&cx, &net, &lane, "after the stop").await;
+            sleep(cx.now(), SECOND).await;
+            let later = net.handle(addr(HTTP)).bytes_received();
+            drop(lane);
+            let lanes = w.jobs.lanes().status();
+            let a = timing.finish(json!({}));
+            let b = other.finish(json!({}));
+            peers.stop(&cx).await;
+            (
+                (waiting, bytes, later),
+                (ends, cancelled, all_ended),
+                (lapsed, after),
+                lanes,
+                (a.state, b.state),
+            )
+        });
+    let ((waiting, bytes, later), (ends, cancelled, all_ended), (lapsed, after), lanes, states) =
+        run.output;
+    assert_eq!(waiting, 50);
+    assert_eq!(bytes, 0, "nothing reached the held host");
+    assert_eq!(later, 0, "no byte after the stop either");
+    assert_eq!(ends.len() + cancelled, 50);
+    assert!(
+        all_ended <= ns(SECOND),
+        "all ended within 1 virtual second: {all_ended} ns"
+    );
+    for (sent, state) in &ends {
+        assert!(!sent, "a held request was never sent");
+        assert_eq!(*state, Some(JobState::Stopped));
+    }
+    assert_eq!(lapsed.map(|l| l.reason), Some(LANE_STOPPED));
+    assert!(after.is_err(), "a probe after the stop is refused");
+    assert_eq!((lanes.in_flight, lanes.waiting, lanes.hosts), (0, 0, 0));
+    assert_eq!(states, (JobState::Stopped, JobState::Stopped));
+}
+
+/// How the holder lets go in [`exit_path`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Exit {
+    /// Its task is cancelled (aborted) while it holds the lane.
+    Cancelled,
+    /// Its task panics while it holds the lane.
+    Panicked,
+    /// `jobs stop` of the holder's job.
+    JobStopped,
+    /// The hold reaches its end ([`MAX_HOLD`]).
+    Expired,
+    /// The pass is revoked.
+    Revoked,
+    /// The pass window ends.
+    WindowEnd,
+}
+
+/// A pass ending 30 s after the lab's start, and a window that needs 5 s
+/// per request, so the window's end falls inside a hold.
+const SHORT: &str = "2030-01-01T00:00:30Z";
+const QUICK: RequestTime = RequestTime {
+    connect: Duration::from_secs(1),
+    head: Duration::from_secs(2),
+    body_idle: Duration::from_secs(2),
+};
+
+/// `jobs::world` with the [`QUICK`] request time.
+fn quick_world(dir: &std::path::Path, text: &str) -> (World, std::path::PathBuf) {
+    let clock = LabClock::default().shared();
+    let path = dir.join("engagement.pass.toml");
+    std::fs::write(&path, text).expect("write pass");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    let gate = load::open(
+        Some(&PassLocation {
+            path: path.clone(),
+            source: PassSource::Flag,
+        }),
+        GateSettings {
+            relay: RelayPolicy::Block,
+            required: false,
+        },
+        clock.clone(),
+    );
+    let stop = StopController::new(gate.clone(), clock.clone());
+    let window = Window::new(gate.clone(), stop.clone(), clock.clone(), QUICK);
+    let allocator = teapot_engine::allocator::Allocator::off();
+    let records = MemoryRecords::new();
+    let jobs = Jobs::new(JobsParts {
+        stop: stop.clone(),
+        window,
+        allocator: allocator.clone(),
+        clock,
+        gate: gate.clone(),
+        scope: gate.scope().clone(),
+        instance: "lab".to_owned(),
+        limits: JobLimits::default(),
+        records: Arc::clone(&records) as Arc<dyn JobRecords>,
+        challenge_host_limit: 3,
+    });
+    (
+        World {
+            gate,
+            stop,
+            jobs,
+            records,
+            allocator,
+        },
+        path,
+    )
+}
+
+/// What [`exit_path`] saw.
+#[derive(Debug)]
+struct Exited {
+    /// When the holder let go (virtual ns).
+    exit_at: u64,
+    /// The other job's request: when its turn came, or how it ended.
+    other: Result<u64, Option<JobState>>,
+    /// The lane's state after the exit, when the holder still has it.
+    lapsed: Option<&'static str>,
+    /// A probe after the exit, when the holder still has the lane.
+    probe_after: Option<Result<(), ProbeError>>,
+    /// Requests that reached the peer while the lane was held.
+    during: usize,
+}
+
+/// The lane taken at 1 s by one job, a request of another job held by it,
+/// then the holder lets go as `exit` says (at 2 s, or by the clock).
+#[allow(
+    clippy::too_many_lines,
+    reason = "six exit paths share one scenario, each branch short"
+)]
+fn exit_path(seed: u64, exit: Exit) -> Exited {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().to_owned();
+    let visits = Arc::new(Visits::default());
+    let net = VirtualNet::new();
+    net.peer(addr(HTTP), visited(Arc::clone(&visits), Duration::ZERO));
+    let run = Lab::new("timing lane exit")
+        .workers(2)
+        .max_steps(MAX_STEPS * 2)
+        .trace_capacity(TRACE)
+        .run(seed, move |cx| async move {
+            let peers = net.start(&cx).expect("peers");
+            let until = if exit == Exit::WindowEnd { SHORT } else { OPEN };
+            let text = pass_text(until, None);
+            let (w, pass) = quick_world(&path, &text);
+            let timing = w
+                .jobs
+                .start(&cx, JobSpec::new("scan", json!({})))
+                .await
+                .expect("timing");
+            let other = w
+                .jobs
+                .start(&cx, JobSpec::new("crawl", json!({})))
+                .await
+                .expect("other");
+            sleep(cx.now(), SECOND).await;
+            // The holder: a task of its job, or (for the clock and the pass)
+            // the scenario itself, which keeps the lane to look at it.
+            let in_task = matches!(exit, Exit::Cancelled | Exit::Panicked | Exit::JobStopped);
+            let (r, panics) = (timing.job_ref(), exit == Exit::Panicked);
+            let (held_tx, held_rx) = std::sync::mpsc::channel::<u64>();
+            let mut holder = in_task.then(|| {
+                timing
+                    .spawn(move |tcx| async move {
+                        let lane = r
+                            .timing_lane(&tcx, "timing", &target(), MAX_HOLD)
+                            .await
+                            .expect("lane");
+                        let _ = held_tx.send(now_ns(&tcx));
+                        sleep(tcx.now(), SECOND).await;
+                        assert!(!panics, "the holder's task panics holding the lane");
+                        sleep(tcx.now(), 100 * SECOND).await;
+                        drop(lane);
+                    })
+                    .expect("spawn")
+            });
+            let mut kept = if in_task {
+                None
+            } else {
+                // Asked for an hour: held for the bound.
+                let lane = timing
+                    .job_ref()
+                    .timing_lane(&cx, "timing", &target(), Duration::from_secs(3_600))
+                    .await
+                    .expect("lane");
+                Some(lane)
+            };
+            let granted = if in_task {
+                sleep(cx.now(), Duration::from_millis(100)).await;
+                held_rx.try_recv().expect("held")
+            } else {
+                now_ns(&cx)
+            };
+            let (r, n) = (other.job_ref(), net.clone());
+            let mut held = other
+                .spawn(move |tcx| async move {
+                    match r.admit(&tcx, "held", &target()).await {
+                        Ok(a) => {
+                            let at = now_ns(&tcx);
+                            let _ = send(&tcx, &n, a.ticket(), addr(HTTP)).await;
+                            a.sent();
+                            Ok(at)
+                        }
+                        Err(e) => Err(e.ended().map(|e| e.state)),
+                    }
+                })
+                .expect("spawn");
+            sleep(cx.now(), SECOND).await;
+            let exit_at = match exit {
+                Exit::Cancelled => {
+                    let at = now_ns(&cx);
+                    if let Some(h) = &holder {
+                        h.abort();
+                    }
+                    at
+                }
+                // The holder panics 1 s after its grant.
+                Exit::Panicked => granted + ns(SECOND),
+                Exit::JobStopped => {
+                    let at = now_ns(&cx);
+                    w.jobs.stop_job(timing.job_ref().id(), "jobs stop");
+                    at
+                }
+                Exit::Expired => granted + ns(MAX_HOLD),
+                Exit::Revoked => {
+                    let at = now_ns(&cx);
+                    std::fs::write(&pass, text.replace("revoked = false", "revoked = true"))
+                        .expect("revoke");
+                    let _ = w.gate.recheck();
+                    let _ = w.stop.sync();
+                    at
+                }
+                // 30 s after the lab's start.
+                Exit::WindowEnd => ns(30 * SECOND),
+            };
+            let other_end = held.join(&cx).await.unwrap_or(Err(None));
+            if let Some(h) = holder.as_mut() {
+                let _ = h.join(&cx).await;
+            }
+            let (lapsed, probe_after) = match kept.as_ref() {
+                Some(lane) => (
+                    lane.lapsed().map(|l| l.reason),
+                    Some(probe(&cx, &net, lane, "after").await),
+                ),
+                None => (None, None),
+            };
+            drop(kept.take());
+            let _ = timing.finish(json!({}));
+            let _ = other.finish(json!({}));
+            peers.stop(&cx).await;
+            (exit_at, granted, other_end, lapsed, probe_after)
+        });
+    let (exit_at, granted, other, lapsed, probe_after) = run.output;
+    let during = visits
+        .all()
+        .iter()
+        .filter(|(a, _)| *a >= granted && *a < exit_at)
+        .count();
+    Exited {
+        exit_at,
+        other,
+        lapsed,
+        probe_after,
+        during,
+    }
+}
+
+/// The other job's request went within one virtual second of the exit.
+fn assert_released(e: &Exited) {
+    assert_eq!(
+        e.during, 0,
+        "nothing reached the host while it was held: {e:?}"
+    );
+    let Ok(at) = e.other else {
+        panic!("the other job's request went: {e:?}");
+    };
+    assert!(at >= e.exit_at, "held until the exit: {e:?}");
+    assert!(at - e.exit_at <= ns(SECOND), "released at once: {e:?}");
+}
+
+#[test]
+fn a_cancelled_holder_releases_the_lane() {
+    assert_released(&exit_path(31, Exit::Cancelled));
+}
+
+#[test]
+fn a_holder_whose_task_panics_releases_the_lane() {
+    assert_released(&exit_path(32, Exit::Panicked));
+}
+
+#[test]
+fn jobs_stop_of_the_holder_releases_the_lane() {
+    assert_released(&exit_path(33, Exit::JobStopped));
+}
+
+#[test]
+fn a_hold_asked_for_an_hour_ends_at_the_bound_and_its_late_probe_sends_nothing() {
+    let e = exit_path(34, Exit::Expired);
+    assert_released(&e);
+    assert_eq!(e.lapsed, Some(LANE_EXPIRED));
+    assert!(
+        matches!(&e.probe_after, Some(Err(ProbeError::Lapsed(l))) if l.reason == LANE_EXPIRED),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn a_revoked_pass_ends_the_lane_and_every_request() {
+    let e = exit_path(35, Exit::Revoked);
+    assert_eq!(e.during, 0, "{e:?}");
+    assert_eq!(e.lapsed, Some(LANE_STOPPED), "{e:?}");
+    assert!(matches!(e.probe_after, Some(Err(_))), "{e:?}");
+    assert_pass_stopped(&e);
+}
+
+/// The other job's held request never went: it ended `pass-stop`, or its
+/// task was cancelled with the job's region (`Err(None)`).
+fn assert_pass_stopped(e: &Exited) {
+    assert!(
+        matches!(e.other, Err(None | Some(JobState::PassStop))),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn the_end_of_the_window_ends_the_lane_before_its_hold() {
+    let e = exit_path(36, Exit::WindowEnd);
+    assert_eq!(e.during, 0, "{e:?}");
+    assert_eq!(
+        e.lapsed,
+        Some(LANE_STOPPED),
+        "not expired: the window ended first: {e:?}"
+    );
+    assert!(matches!(e.probe_after, Some(Err(_))), "{e:?}");
+    assert_pass_stopped(&e);
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one scenario: a job asking for the lane in a loop, another asking once, and senders"
+)]
+fn a_job_asking_for_the_lane_in_a_loop_starves_neither_requests_nor_other_holds() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().to_owned();
+    let visits = Arc::new(Visits::default());
+    let net = VirtualNet::new();
+    net.peer(addr(HTTP), visited(Arc::clone(&visits), Duration::ZERO));
+    let hold = SECOND;
+    let run = Lab::new("timing lane fairness")
+        .workers(2)
+        .max_steps(MAX_STEPS * 4)
+        .trace_capacity(TRACE)
+        .run(23, move |cx| async move {
+            let peers = net.start(&cx).expect("peers");
+            let w = world(&path, &pass_text(OPEN, None), JobLimits::default(), false);
+            let greedy = w
+                .jobs
+                .start(&cx, JobSpec::new("scan", json!({})))
+                .await
+                .expect("greedy");
+            let once = w
+                .jobs
+                .start(&cx, JobSpec::new("scan", json!({})))
+                .await
+                .expect("once");
+            let plain = w
+                .jobs
+                .start(&cx, JobSpec::new("crawl", json!({})))
+                .await
+                .expect("plain");
+            let mut senders = Vec::new();
+            for _ in 0..2 {
+                let (r, n) = (plain.job_ref(), net.clone());
+                senders.push(
+                    plain
+                        .spawn(move |tcx| {
+                            sender(tcx, n, r, "app.example".into(), addr(HTTP), 12 * SECOND)
+                        })
+                        .expect("spawn"),
+                );
+            }
+            // Holds the lane for its full hold, again and again, for 10 s.
+            let (r, n) = (greedy.job_ref(), net.clone());
+            let mut looping = greedy
+                .spawn(move |tcx| async move {
+                    let mut holds = Vec::new();
+                    while Duration::from_nanos(now_ns(&tcx)) < 10 * SECOND {
+                        let lane = r
+                            .timing_lane(&tcx, "greedy", &target(), hold)
+                            .await
+                            .expect("lane");
+                        let at = now_ns(&tcx);
+                        let _ = probe(&tcx, &n, &lane, "greedy").await;
+                        sleep(tcx.now(), lane.left()).await;
+                        holds.push((at, now_ns(&tcx)));
+                        drop(lane);
+                    }
+                    holds
+                })
+                .expect("spawn");
+            sleep(cx.now(), 3 * SECOND).await;
+            let asked = now_ns(&cx);
+            let lane = once
+                .job_ref()
+                .timing_lane(&cx, "once", &target(), hold)
+                .await
+                .expect("lane");
+            let got = now_ns(&cx);
+            drop(lane);
+            let once_hold = (got, now_ns(&cx));
+            let holds = looping.join(&cx).await.unwrap_or_default();
+            let mut sent = 0;
+            for mut s in senders {
+                sent += s.join(&cx).await.unwrap_or(0);
+            }
+            for job in [greedy, once, plain] {
+                let _ = job.finish(json!({}));
+            }
+            peers.stop(&cx).await;
+            (asked, once_hold, holds, sent)
+        });
+    let (asked, once_hold, holds, sent) = run.output;
+    assert!(
+        holds.len() >= 4,
+        "the greedy job got the lane again and again: {holds:?}"
+    );
+    // The other hold waited for at most the greedy hold ahead of it and the
+    // requests that waited through it.
+    let waited = once_hold.0 - asked;
+    assert!(
+        waited <= ns(hold + SECOND),
+        "the other job's hold waited {waited} ns"
+    );
+    // Between any two holds, the plain job's waiting requests went.
+    let mut all: Vec<(u64, u64)> = holds;
+    all.push(once_hold);
+    all.sort_unstable();
+    let visits = visits.all();
+    for pair in all.windows(2) {
+        assert!(
+            visits
+                .iter()
+                .any(|(a, _)| *a >= pair[0].1 && *a <= pair[1].0),
+            "no plain request between holds {pair:?}: {visits:?}"
+        );
+    }
+    assert!(sent >= all.len() as u64, "{sent}");
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the relay is built as relay.rs builds it, then three relayed requests"
+)]
+fn relayed_requests_are_never_held_and_are_counted_on_the_held_lane() {
+    const PROXY: &str = "127.0.0.1:8080";
+    const RELAYED: &[u8] = b"GET /relayed HTTP/1.1\r\nhost: 192.0.2.30\r\n\r\n";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().to_owned();
+    let net = VirtualNet::new();
+    net.peer(addr(HTTP), Peer::http(HttpPeer::new().respond(OK)));
+    let run = Lab::new("timing lane relayed")
+        .workers(2)
+        .max_steps(MAX_STEPS * 2)
+        .trace_capacity(TRACE)
+        .run(24, move |cx| async move {
+            let peers = net.start(&cx).expect("peers");
+            let w = world(&path, &pass_text(OPEN, None), JobLimits::default(), false);
+            let listener = net.listen(addr(PROXY));
+            let clock = LabClock::default().shared();
+            let gate = Arc::new(Gate::unbound(GateSettings::default(), clock.clone()));
+            let ctx = ConnContext {
+                lanes: Some(w.jobs.lanes().clone()),
+                ..ConnContext::new(
+                    clock,
+                    Arc::new(NoResolver),
+                    Arc::new(net.clone()),
+                    ConnSettings::new(Duration::from_secs(5), Duration::from_secs(7)),
+                )
+            }
+            .with_relay(RelayParts::new(gate, vec![addr(PROXY)]));
+            let shutdown = Arc::new(ShutdownController::new());
+            let mut rx = shutdown.subscribe();
+            let mut serve = cx
+                .spawn(move |scx| async move {
+                    listener::serve(
+                        &scx,
+                        listener,
+                        Arc::new(Dispatcher),
+                        Arc::new(ctx),
+                        ServeConfig {
+                            max_connections: 16,
+                            shutdown_grace: SECOND,
+                            regions: RegionMode::Shared,
+                        },
+                        Arc::new(ListenerStats::default()),
+                        async move { rx.wait().await },
+                    )
+                    .await
+                })
+                .expect("spawn serve");
+            // One relayed request: its answer and how long it took.
+            let relay = |net: VirtualNet, cx: Cx| async move {
+                let started = now_ns(&cx);
+                let mut c = net.client(addr(PROXY)).expect("client");
+                c.write_all(RELAYED).await.expect("write");
+                let mut got = Vec::new();
+                let mut buf = [0_u8; 256];
+                while !got.ends_with(b"ok") {
+                    match c.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => got.extend_from_slice(&buf[..n]),
+                    }
+                }
+                (got.starts_with(b"HTTP/1.1 200"), now_ns(&cx) - started)
+            };
+            let before = relay(net.clone(), cx.clone()).await;
+            let job = w
+                .jobs
+                .start(&cx, JobSpec::new("scan", json!({})))
+                .await
+                .expect("job");
+            let lane = job
+                .job_ref()
+                .timing_lane(
+                    &cx,
+                    "timing",
+                    &RequestTarget::new("http", "192.0.2.30", 80),
+                    MAX_HOLD,
+                )
+                .await
+                .expect("lane");
+            let seen_at_grant = lane.relayed_seen();
+            let during = [
+                relay(net.clone(), cx.clone()).await,
+                relay(net.clone(), cx.clone()).await,
+            ];
+            let seen = lane.relayed_seen();
+            // A job's own request to the host is held meanwhile; relayed ones
+            // are not.
+            let job_waits = {
+                let (r, held) = (job.job_ref(), RequestTarget::new("http", "192.0.2.30", 80));
+                let wait = r.admit(&cx, "own", &held);
+                asupersync::time::timeout(cx.now(), SECOND, wait)
+                    .await
+                    .is_err()
+            };
+            drop(lane);
+            let after = relay(net.clone(), cx.clone()).await;
+            let _ = job.finish(json!({}));
+            shutdown.shutdown();
+            let _ = serve.join(&cx).await;
+            peers.stop(&cx).await;
+            (before, seen_at_grant, during, seen, job_waits, after)
+        });
+    let (before, seen_at_grant, during, seen, job_waits, after) = run.output;
+    assert!(before.0 && after.0, "{before:?} {after:?}");
+    assert_eq!(seen_at_grant, 0, "a request before the hold is not counted");
+    for (ok, took) in during {
+        assert!(ok, "a relayed request during the hold is answered");
+        assert!(took < ns(SECOND), "and not held: {took} ns");
+    }
+    assert_eq!(seen, 2, "the counter rose with each relayed request");
+    assert!(job_waits, "a job's request to the held host waits");
 }

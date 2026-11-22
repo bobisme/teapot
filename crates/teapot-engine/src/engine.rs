@@ -1376,6 +1376,8 @@ pub fn run(
             // M4 (notes/m4-layout.md): connection-context fields.
             // bn-arg6: reverse mode on the main listener (`crate::modes::reverse`).
             reverse: reverse.map(Arc::new),
+            // bn-2umc: relayed requests counted on a held timing lane (`crate::jobs::lanes`).
+            lanes: Some(engine_ctx.jobs.lanes().clone()),
             ..ConnContext::new(
                 clock.clone(),
                 resolver,

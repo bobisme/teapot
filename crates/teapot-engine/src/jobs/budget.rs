@@ -224,7 +224,8 @@ impl Account {
     }
 
     /// An admitted request was written: it counts against the request
-    /// budget, with the pass units it used.
+    /// budget, with the units it counts against a pass ceiling (ceiling or
+    /// not).
     pub const fn sent(&mut self, units: u64) {
         self.in_flight = self.in_flight.saturating_sub(1);
         self.counters.sent = self.counters.sent.saturating_add(1);

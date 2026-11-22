@@ -1002,6 +1002,10 @@ where
             )));
         };
         fl.method.clone_from(&dial.method);
+        // bn-2umc: never held; counted on a held timing lane of its host.
+        if let Some(lanes) = &ctx.lanes {
+            lanes.relayed(&dial.destination.host);
+        }
         let got = self.open(fl, &target, &permit, true).await;
         fl.target = Some(target);
         fl.permit = Some(permit);
