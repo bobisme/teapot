@@ -571,6 +571,18 @@ error.reason.load-only  [check]
   e.reason == "load-only"
   t.check.passive or t.check.active called from a command or a job: a check is registered while its script loads, at the top level.
 
+error.reason.bad-selector  [both]
+  e.reason == "bad-selector"
+  t.html was given a CSS selector it does not accept: too long, malformed, or outside the supported subset (:not, :nth-child, :has, pseudo-elements, escapes). The message names the construct and its byte position.
+
+error.reason.input-too-large  [both]
+  e.reason == "input-too-large"
+  t.html.parse was given more than 2 MiB of text; nothing was parsed. Cut it first.
+
+error.reason.html-budget  [both]
+  e.reason == "html-budget"
+  A t.html document spent its work budget (4,000,000 steps over its queries and reads), or a state already holds 8 live documents. Select narrower, or drop documents you are done with.
+
 t.check.passive  [both]
   t.check.passive{ id = "headers.csp", title = "...", severity = "low", confidence = "firm", description = "...", remediation = "...", profile = "standard", methods = {"GET"}, run = function(flow) ... end }
   Register a passive check at a script's top level (from a hook or a command it raises). run(flow) is called in the check state for in-scope flows and never sends. id is <family>.<name>: lower-case ASCII, digits and -, at most 64 bytes, unique across checks and lead rules; authz.idor is built in. severity is info, low, medium, high or critical; confidence tentative, firm (default) or certain; profile quick, standard (default) or thorough; methods limits the flows by method (default every method). An id used twice in one script, or by two scripts of one place, fails the load naming both lines; a user or project check with a bundled check's id replaces that check alone, and `teapot checks list` shows which one runs and why. An untrusted project script is not loaded, so its checks are not registered.
@@ -578,3 +590,51 @@ t.check.passive  [both]
 t.check.active  [both]
   t.check.active{ id = "xss.reflected", title = "...", severity = "high", points = {"query", "body"}, timing = false, run = function(ctx) ... end }
   Register an active check at a script's top level: the passive keys plus points (the point classes it tests: query, body, path, cookie, header, ambient; default every class) and timing (true when run uses ctx:timing). run(ctx) is called by a scan once per selected endpoint and insertion point; it sends only through ctx:send, within the scan's budget, scope and pass. The same id rules as t.check.passive.
+
+t.html.parse  [both]
+  t.html.parse(text [, url])
+  parse an HTML page and return a document (the one parser the proxy uses; hostile pages are safe). text is at most 2 MiB, else it raises input-too-large; a page nested deeper than 256 or with more than 250,000 nodes is read up to there (doc.cut says why). url (http or https, default http://document.invalid/) is what relative links and form actions resolve against. At most 8 documents are alive at once per state, else html-budget. Pure: it works in hooks and checks and waits for nothing
+
+doc:select  [both]
+  doc:select(css)
+  the elements matching a CSS selector, in document order, as a list of nodes. Supported: type and *, #id, .class, [attr], [attr=v] with = ~= |= ^= $= *= and a trailing i or s flag, :first-child :last-child :only-child, the combinators space > + ~, and comma lists (at most 1,024 bytes, 16 parts joined, 32 selectors). Anything else (:not, :nth-child, :has, pseudo-elements, escapes, namespaces) raises bad-selector naming the construct and its byte position. At most 10,000 nodes: the list has truncated = true (and cut = "results", or "work" when the query's 1,000,000 steps ran out first) when it was cut. A document's work over all its calls is bounded (4,000,000 steps), then html-budget
+
+doc:links  [both]
+  doc:links()
+  the links of the page, resolved against the url and <base href>, http and https only, in document order: a list of {url, source, rel, text}; the list has truncated (more than 10,000), dropped_scheme and invalid counts. Counts against the document's work budget
+
+doc:forms  [both]
+  doc:forms()
+  the forms of the page, in document order: a list of {action, method, enctype, id, name, fields, fields_truncated}; each field is {kind, name, value, hidden, required, disabled, checked, multiple, min, max, max_length, options, options_truncated} (the page's own values: a hidden field's token is there). At most 256 forms of 1,000 fields; the list has truncated. Counts against the document's work budget
+
+doc.cut  [both]
+  doc.cut
+  nil when the whole page was read; else why it was cut (bytes, depth, nodes, attributes or errors)
+
+doc.url  [both]
+  doc.url
+  the url the document was parsed with (the default when none was given)
+
+node:select  [both]
+  node:select(css)
+  doc:select over the descendants of the node (the node itself is not a candidate; its ancestors still count for combinators, as in querySelectorAll)
+
+node:attr  [both]
+  node:attr(name)
+  the value of an attribute (name in any case), or nil
+
+node:attrs  [both]
+  node:attrs()
+  every attribute of the node as a table of name to value (names lower case)
+
+node.tag  [both]
+  node.tag
+  the lower-case tag name
+
+node.text  [both]
+  node.text
+  all text below the node, concatenated as the page has it (whitespace not collapsed), cut at 64 KiB. Each read counts against the document's work budget (html-budget when spent)
+
+node.html  [both]
+  node.html
+  the markup of the node (its tag, attributes and everything below it), re-serialised from the parsed tree, so it is the parser's reading of the page and not the source bytes; cut at 256 KiB. Each read counts against the document's work budget

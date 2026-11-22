@@ -122,6 +122,7 @@ pub fn module(lua: &Lua, role: Role) -> mlua::Result<Table> {
     // bn-3jf5: t.lead (registration) and t.findings.list, get (check state).
 
     // bn-hpz2: t.html.parse (both states).
+    html::install(lua, &t, role)?;
     Ok(t)
 }
 

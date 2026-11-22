@@ -167,6 +167,14 @@ pub enum Reason {
     /// A call that only works while a script loads (`t.check.passive`,
     /// `t.check.active`) made later, from a command or a job (bn-2324).
     LoadOnly,
+    /// `t.html` was given a selector it does not accept
+    /// ([`crate::api::html`], bn-hpz2).
+    BadSelector,
+    /// `t.html.parse` was given more than 2 MiB.
+    InputTooLarge,
+    /// A `t.html` document spent its work, or a state its share of
+    /// documents.
+    HtmlBudget,
 }
 
 impl Reason {
@@ -186,6 +194,9 @@ impl Reason {
         Self::NeedsStdin,
         Self::CallTooDeep,
         Self::LoadOnly,
+        Self::BadSelector,
+        Self::InputTooLarge,
+        Self::HtmlBudget,
     ];
 
     /// The stable kebab-case word a script sees in `e.reason`.
@@ -203,6 +214,9 @@ impl Reason {
             Self::NeedsStdin => crate::api::cmd::STDIN_REASON,
             Self::CallTooDeep => crate::api::cmd::DEPTH_REASON,
             Self::LoadOnly => "load-only",
+            Self::BadSelector => "bad-selector",
+            Self::InputTooLarge => "input-too-large",
+            Self::HtmlBudget => "html-budget",
         }
     }
 
@@ -323,7 +337,7 @@ pub fn raised(error: OpError) -> mlua::Error {
 /// The reference rows of the error shape and of each [`Reason`], in
 /// [`Reason::ALL`] order after the shape's own row (`teapot guide lua-api`).
 /// A test keeps them equal to [`Reason::ALL`].
-pub const REFERENCE: [ApiEntry; 12] = [
+pub const REFERENCE: [ApiEntry; 15] = [
     ApiEntry {
         name: "error",
         availability: Availability::Both,
@@ -395,6 +409,24 @@ pub const REFERENCE: [ApiEntry; 12] = [
         availability: Availability::CheckOnly,
         signature: "e.reason == \"load-only\"",
         summary: "t.check.passive or t.check.active called from a command or a job: a check is registered while its script loads, at the top level.",
+    },
+    ApiEntry {
+        name: "error.reason.bad-selector",
+        availability: Availability::Both,
+        signature: "e.reason == \"bad-selector\"",
+        summary: "t.html was given a CSS selector it does not accept: too long, malformed, or outside the supported subset (:not, :nth-child, :has, pseudo-elements, escapes). The message names the construct and its byte position.",
+    },
+    ApiEntry {
+        name: "error.reason.input-too-large",
+        availability: Availability::Both,
+        signature: "e.reason == \"input-too-large\"",
+        summary: "t.html.parse was given more than 2 MiB of text; nothing was parsed. Cut it first.",
+    },
+    ApiEntry {
+        name: "error.reason.html-budget",
+        availability: Availability::Both,
+        signature: "e.reason == \"html-budget\"",
+        summary: "A t.html document spent its work budget (4,000,000 steps over its queries and reads), or a state already holds 8 live documents. Select narrower, or drop documents you are done with.",
     },
 ];
 
@@ -712,7 +744,7 @@ mod tests {
             assert!(seen.insert(word), "{word} twice");
         }
         // The exhaustive match in `as_str` and this count move together.
-        assert_eq!(Reason::ALL.len(), 11);
+        assert_eq!(Reason::ALL.len(), 14);
     }
 
     #[test]
