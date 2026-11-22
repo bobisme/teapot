@@ -158,7 +158,11 @@ fn each_template_is_written_snapshotted_and_passes_scripts_check() {
         assert_eq!(mode & 0o777, 0o600);
         // No finding at all, and the exit is 0.
         let checked = lab.json(&["scripts", "check", &name], 0);
-        assert_eq!(checked["findings"], serde_json::json!([]), "{checked}");
+        assert_eq!(
+            checked["checked"]["findings"],
+            serde_json::json!([]),
+            "{checked}"
+        );
     }
 }
 
@@ -212,7 +216,11 @@ fn a_project_script_says_it_needs_trust_with_the_exact_command() {
     );
     // Checking needs no approval.
     let checked = lab.json(&["scripts", "check", "orders"], 0);
-    assert_eq!(checked["findings"], serde_json::json!([]), "{checked}");
+    assert_eq!(
+        checked["checked"]["findings"],
+        serde_json::json!([]),
+        "{checked}"
+    );
 }
 
 /// bn-339l: the written line says the file went to the default project.

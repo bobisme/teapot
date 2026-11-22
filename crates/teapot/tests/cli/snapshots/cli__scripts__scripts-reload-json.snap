@@ -35,6 +35,78 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
       {
         "busy": 0,
         "calls": 0,
+        "checks": [
+          {
+            "id": "headers.csp-missing",
+            "kind": "passive",
+            "line": 140,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "headers.csp-weak",
+            "kind": "passive",
+            "line": 156,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "headers.hsts-missing",
+            "kind": "passive",
+            "line": 183,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "headers.hsts-weak",
+            "kind": "passive",
+            "line": 199,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "headers.content-type-options-missing",
+            "kind": "passive",
+            "line": 223,
+            "severity": "info",
+            "state": "enabled"
+          },
+          {
+            "id": "headers.content-type-options-invalid",
+            "kind": "passive",
+            "line": 238,
+            "severity": "info",
+            "state": "enabled"
+          },
+          {
+            "id": "headers.framing-missing",
+            "kind": "passive",
+            "line": 259,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "headers.referrer-policy-missing",
+            "kind": "passive",
+            "line": 289,
+            "severity": "info",
+            "state": "enabled"
+          },
+          {
+            "id": "headers.referrer-policy-weak",
+            "kind": "passive",
+            "line": 304,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "headers.permissions-policy-missing",
+            "kind": "passive",
+            "line": 331,
+            "severity": "info",
+            "state": "enabled"
+          }
+        ],
         "commands": [],
         "consecutive_failures": 0,
         "error": null,
@@ -47,6 +119,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
         "hooks": [],
         "last_failure": null,
         "last_refused_send": null,
+        "leads": [],
         "limit_hits": 0,
         "name": "passive-headers",
         "note": null,
@@ -62,6 +135,50 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
       {
         "busy": 0,
         "calls": 0,
+        "checks": [
+          {
+            "id": "cookies.no-secure",
+            "kind": "passive",
+            "line": 145,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "cookies.no-httponly",
+            "kind": "passive",
+            "line": 166,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "cookies.no-samesite",
+            "kind": "passive",
+            "line": 181,
+            "severity": "info",
+            "state": "enabled"
+          },
+          {
+            "id": "cookies.host-prefix",
+            "kind": "passive",
+            "line": 197,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "cookies.secure-prefix",
+            "kind": "passive",
+            "line": 224,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "cookies.session-in-url",
+            "kind": "passive",
+            "line": 253,
+            "severity": "medium",
+            "state": "enabled"
+          }
+        ],
         "commands": [],
         "consecutive_failures": 0,
         "error": null,
@@ -74,6 +191,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
         "hooks": [],
         "last_failure": null,
         "last_refused_send": null,
+        "leads": [],
         "limit_hits": 0,
         "name": "passive-cookies",
         "note": null,
@@ -89,6 +207,36 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
       {
         "busy": 0,
         "calls": 0,
+        "checks": [
+          {
+            "id": "cors.wildcard-credentials",
+            "kind": "passive",
+            "line": 89,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "cors.null-origin",
+            "kind": "passive",
+            "line": 103,
+            "severity": "high",
+            "state": "enabled"
+          },
+          {
+            "id": "cors.origin-reflection",
+            "kind": "passive",
+            "line": 135,
+            "severity": "high",
+            "state": "enabled"
+          },
+          {
+            "id": "cors.broad-policy",
+            "kind": "passive",
+            "line": 157,
+            "severity": "low",
+            "state": "enabled"
+          }
+        ],
         "commands": [],
         "consecutive_failures": 0,
         "error": null,
@@ -101,6 +249,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
         "hooks": [],
         "last_failure": null,
         "last_refused_send": null,
+        "leads": [],
         "limit_hits": 0,
         "name": "passive-cors",
         "note": null,
@@ -116,6 +265,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
       {
         "busy": 0,
         "calls": 0,
+        "checks": [],
         "commands": [],
         "consecutive_failures": 0,
         "error": "<root>/config/teapot/scripts/broken.lua:2: syntax error near 'is'",
@@ -128,6 +278,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
         "hooks": [],
         "last_failure": null,
         "last_refused_send": null,
+        "leads": [],
         "limit_hits": 0,
         "name": "broken",
         "note": "nothing of this script runs",
@@ -143,6 +294,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
       {
         "busy": 0,
         "calls": 0,
+        "checks": [],
         "commands": [],
         "consecutive_failures": 0,
         "error": null,
@@ -153,10 +305,16 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
         "fix": null,
         "generation": 2,
         "hooks": [
-          "request (line 2)"
+          {
+            "event": "request",
+            "filter": null,
+            "line": 2,
+            "text": "request (line 2)"
+          }
         ],
         "last_failure": null,
         "last_refused_send": null,
+        "leads": [],
         "limit_hits": 0,
         "name": "dup",
         "note": null,
@@ -172,6 +330,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
       {
         "busy": 0,
         "calls": 0,
+        "checks": [],
         "commands": [],
         "consecutive_failures": 0,
         "error": null,
@@ -182,10 +341,16 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
         "fix": null,
         "generation": 2,
         "hooks": [
-          "request (line 2)"
+          {
+            "event": "request",
+            "filter": null,
+            "line": 2,
+            "text": "request (line 2)"
+          }
         ],
         "last_failure": null,
         "last_refused_send": null,
+        "leads": [],
         "limit_hits": 0,
         "name": "tagger",
         "note": null,
@@ -201,6 +366,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
       {
         "busy": 0,
         "calls": 0,
+        "checks": [],
         "commands": [],
         "consecutive_failures": 0,
         "error": null,
@@ -213,6 +379,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
         "hooks": [],
         "last_failure": null,
         "last_refused_send": null,
+        "leads": [],
         "limit_hits": 0,
         "name": "dup",
         "note": "not trusted, so nothing of it runs; it would override user once trusted",
@@ -228,6 +395,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
       {
         "busy": 0,
         "calls": 0,
+        "checks": [],
         "commands": [],
         "consecutive_failures": 0,
         "error": null,
@@ -240,6 +408,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
         "hooks": [],
         "last_failure": null,
         "last_refused_send": null,
+        "leads": [],
         "limit_hits": 0,
         "name": "theirs",
         "note": "not trusted, so nothing of it runs",

@@ -35,6 +35,54 @@ pub mod state {
     pub const NOT_LOADED: &str = "not-loaded";
 }
 
+/// One hook a script registered with `t.on`, as `scripts list` shows it
+/// (bn-2kig: structured, so an agent reads the event and the line without
+/// parsing the display string).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HookRow {
+    /// The event, such as `request` or `response`.
+    pub event: String,
+    /// The filter text, when the hook has one.
+    pub filter: Option<String>,
+    /// The line of the `t.on` call, when Lua gave one.
+    pub line: Option<u32>,
+    /// The display string the text table shows: the event, the filter, and
+    /// `(line N)`.
+    pub text: String,
+}
+
+/// One check a script registered with `t.check.passive` or
+/// `t.check.active` (bn-2kig).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScriptCheckRow {
+    /// `<family>.<name>`.
+    pub id: String,
+    /// `passive` or `active`.
+    pub kind: String,
+    /// `info`, `low`, `medium`, `high` or `critical`.
+    pub severity: String,
+    /// The line of the `t.check` call, when Lua gave one.
+    pub line: Option<u32>,
+    /// The check's state in the check registry (`checks list` says the
+    /// same): `enabled`, `overridden`, `file-replaced`, `conflict`,
+    /// `not-loaded` or `disabled`.
+    pub state: String,
+}
+
+/// One lead rule a script registered with `t.lead` (bn-2kig).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScriptLeadRow {
+    /// `<family>.<name>`.
+    pub id: String,
+    /// 1 to 10.
+    pub weight: u8,
+    /// The line of the `t.lead` call, when Lua gave one.
+    pub line: Option<u32>,
+    /// `enabled` while the script runs, `disabled` when its hooks are
+    /// stopped, `not-loaded` when nothing of it runs.
+    pub state: String,
+}
+
 /// One script, as `scripts list` and `scripts reload` show it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ScriptRow {
@@ -51,9 +99,14 @@ pub struct ScriptRow {
     /// The generation of the loaded set that this row comes from; null when
     /// nothing is loaded (offline).
     pub generation: Option<u64>,
-    /// The hooks it registered, such as `request` or `response (line 12)`
-    /// with the filter when it has one. Empty when nothing of it runs.
-    pub hooks: Vec<String>,
+    /// The hooks it registered, in call order. Empty when nothing of it runs.
+    pub hooks: Vec<HookRow>,
+    /// The checks it registered with `t.check` (bn-2kig), in call order.
+    #[serde(default)]
+    pub checks: Vec<ScriptCheckRow>,
+    /// The lead rules it registered with `t.lead` (bn-2kig), in call order.
+    #[serde(default)]
+    pub leads: Vec<ScriptLeadRow>,
     /// The commands it registered (dotted names).
     pub commands: Vec<String>,
     /// The challenge signature ids it declared with `t.challenge.signature`
@@ -177,7 +230,7 @@ impl Command for ScriptsList {
     ])
     .workflow(&[
         Example::new("See what runs", "teapot scripts list --json").output(
-            r#"{"scripts":[{"name":"add-debug-header","source":"user","state":"running","hooks":["request"],"commands":[],"error":null,...}],"advice":[...]}"#,
+            r#"{"scripts":[{"name":"add-debug-header","source":"user","state":"running","hooks":[{"event":"request","filter":null,"line":3,"text":"request (line 3)"}],"checks":[],"leads":[],"commands":[],"error":null,...}],"advice":[...]}"#,
         ),
         Example::new("Edit the script, then load it", "teapot scripts reload"),
         Example::new("Look again for an error", "teapot scripts list"),

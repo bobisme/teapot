@@ -232,7 +232,10 @@ fn an_added_script_runs_after_reload_and_a_broken_edit_keeps_the_old_revision() 
     let (_, v) = w.json(&["scripts", "list"]);
     let r = row(&v, "tagger");
     assert_eq!(r["state"], "running", "{v:#}");
-    assert_eq!(r["hooks"], serde_json::json!(["request (line 2)"]));
+    assert_eq!(
+        r["hooks"],
+        serde_json::json!([{"event": "request", "filter": null, "line": 2, "text": "request (line 2)"}])
+    );
     assert_eq!(r["generation"], generation);
 
     // Break it: a syntax error on line 3.
@@ -255,7 +258,7 @@ fn an_added_script_runs_after_reload_and_a_broken_edit_keeps_the_old_revision() 
         "{error}"
     );
     // The old revision still runs: its hook is listed.
-    assert_eq!(r["hooks"], serde_json::json!(["request (line 2)"]));
+    assert_eq!(r["hooks"][0]["text"], "request (line 2)");
     let text = stdout(&w.run(&["scripts", "list"]));
     assert!(text.contains("error") && text.contains(":3:"), "{text}");
 
@@ -658,4 +661,46 @@ fn a_running_script_with_a_failed_hook_shows_the_failure_and_plain_hooks() {
         !text.contains("Next:"),
         "all running, no commands: no next step: {text}"
     );
+}
+
+/// bn-2kig: a loaded check and lead rule are listed with the state word
+/// `checks list` gives them (`enabled` while the engine runs them).
+#[test]
+fn a_loaded_check_and_lead_rule_show_the_state_checks_list_shows() {
+    let w = World::new();
+    w.start(&[]);
+    write(
+        &w.user_dir().join("headers.lua"),
+        "local t = require('teapot')\n\
+         t.check.passive{ id = 'headers.csp', title = 'CSP missing', severity = 'low', run = function(flow) end }\n\
+         t.lead{ id = 'headers.hint', title = 'Hint', weight = 3, run = function(flow) end }\n",
+    );
+    let (exit, v) = w.json(&["scripts", "reload"]);
+    assert_eq!(exit, 0, "{v:#}");
+
+    let (exit, v) = w.json(&["scripts", "list"]);
+    assert_eq!(exit, 0, "{v:#}");
+    let r = row(&v, "headers");
+    assert_eq!(r["state"], "running", "{v:#}");
+    let check = &r["checks"][0];
+    assert_eq!(check["id"], "headers.csp", "{v:#}");
+    assert_eq!(check["kind"], "passive", "{v:#}");
+    assert_eq!(check["severity"], "low", "{v:#}");
+    assert_eq!(check["line"], 2, "{v:#}");
+    assert_eq!(check["state"], "enabled", "{v:#}");
+    let lead = &r["leads"][0];
+    assert_eq!(lead["id"], "headers.hint", "{v:#}");
+    assert_eq!(lead["weight"], 3, "{v:#}");
+    assert_eq!(lead["line"], 3, "{v:#}");
+    assert_eq!(lead["state"], "enabled", "{v:#}");
+
+    // The same word as `checks list` for that check.
+    let (_, v) = w.json(&["checks", "list"]);
+    let listed = v["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|c| c["id"] == "headers.csp")
+        .unwrap_or_else(|| panic!("{v:#}"));
+    assert_eq!(listed["state"], check["state"], "{v:#}");
 }

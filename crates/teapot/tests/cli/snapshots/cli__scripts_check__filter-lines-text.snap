@@ -2,6 +2,8 @@
 source: crates/teapot/tests/cli/scripts_check.rs
 expression: text
 ---
+errors    1
+warnings  0
 file                                          line
 <project>/.teapot/scripts/orders.lua  2
   severity  error

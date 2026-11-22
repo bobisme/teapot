@@ -848,7 +848,8 @@ fn draw_detail(surface: &mut Surface<'_, '_>, area: Rect, row: &ScriptRow, proje
             .map_or_else(|| "(bundled)".to_owned(), escape),
     ));
     if !row.hooks.is_empty() {
-        lines.push(plain("hooks", escape(&row.hooks.join(", "))));
+        let hooks: Vec<&str> = row.hooks.iter().map(|h| h.text.as_str()).collect();
+        lines.push(plain("hooks", escape(&hooks.join(", "))));
     }
     if !row.commands.is_empty() {
         lines.push(plain("commands", escape(&row.commands.join(", "))));

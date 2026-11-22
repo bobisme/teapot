@@ -2,6 +2,8 @@
 source: crates/teapot/tests/cli/scripts_check.rs
 expression: "fx.text(&[\"scripts\", \"check\", \"shared\"], 0)"
 ---
+errors    0
+warnings  1
 file                                          line
 <project>/.teapot/scripts/shared.lua  4
   severity  warning

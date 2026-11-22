@@ -240,6 +240,36 @@ expression: pretty(schema)
           "message"
         ],
         "type": "object"
+      },
+      "ScriptsChecked": {
+        "description": "What `scripts check` found, with the counts an agent reaches for first\n(bn-2kig): `errors` and `warnings` are the findings of each severity,\nand `findings` is the list.",
+        "properties": {
+          "errors": {
+            "description": "Findings of severity `error`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "findings": {
+            "description": "Every finding, in script order.",
+            "items": {
+              "$ref": "#/$defs/ScriptFinding"
+            },
+            "type": "array"
+          },
+          "warnings": {
+            "description": "Findings of severity `warning`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "errors",
+          "warnings",
+          "findings"
+        ],
+        "type": "object"
       }
     },
     "additionalProperties": false,
@@ -250,15 +280,12 @@ expression: pretty(schema)
         },
         "type": "array"
       },
-      "findings": {
-        "items": {
-          "$ref": "#/$defs/ScriptFinding"
-        },
-        "type": "array"
+      "checked": {
+        "$ref": "#/$defs/ScriptsChecked"
       }
     },
     "required": [
-      "findings",
+      "checked",
       "advice"
     ],
     "type": "object"

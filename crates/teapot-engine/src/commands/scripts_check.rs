@@ -15,7 +15,9 @@ use std::future::{Future, ready};
 use std::io::Read as _;
 use std::path::Path;
 
-use teapot_api::commands::scripts_check::{ScriptFinding, ScriptsCheck, ScriptsCheckArgs, reasons};
+use teapot_api::commands::scripts_check::{
+    ScriptFinding, ScriptsCheck, ScriptsCheckArgs, ScriptsChecked, reasons,
+};
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply};
 use teapot_core::dirs::{self, Env};
 use teapot_lua::lint::{self, Severity};
@@ -151,7 +153,7 @@ fn finding(script: &Target, f: &lint::Finding) -> ScriptFinding {
 fn check(
     ctx: &impl ProjectCtx,
     args: &ScriptsCheckArgs,
-) -> Result<Reply<Vec<ScriptFinding>>, CommandError> {
+) -> Result<Reply<ScriptsChecked>, CommandError> {
     let list = targets(ctx, args)?;
     let mut rows = Vec::new();
     let (mut errors, mut warnings, mut bad_scripts) = (0usize, 0usize, 0usize);
@@ -188,8 +190,13 @@ fn check(
         plural(errors),
         plural(warnings),
     );
+    let counted = ScriptsChecked {
+        errors: u64::try_from(errors).unwrap_or(u64::MAX),
+        warnings: u64::try_from(warnings).unwrap_or(u64::MAX),
+        findings: rows,
+    };
     let mut reply =
-        Reply::new(rows).advise(Advice::new(AdviceLevel::Info, "static-check", summary));
+        Reply::new(counted).advise(Advice::new(AdviceLevel::Info, "static-check", summary));
     if list.is_empty() {
         reply = reply.advise(Advice::new(
             AdviceLevel::Info,
@@ -236,7 +243,7 @@ impl Handler<Offline> for ScriptsCheck {
     fn run(
         ctx: &Offline,
         args: ScriptsCheckArgs,
-    ) -> impl Future<Output = Result<Reply<Vec<ScriptFinding>>, CommandError>> + Send {
+    ) -> impl Future<Output = Result<Reply<ScriptsChecked>, CommandError>> + Send {
         ready(check(ctx, &args))
     }
 }
@@ -245,7 +252,7 @@ impl Handler<EngineCtx> for ScriptsCheck {
     fn run(
         ctx: &EngineCtx,
         args: ScriptsCheckArgs,
-    ) -> impl Future<Output = Result<Reply<Vec<ScriptFinding>>, CommandError>> + Send {
+    ) -> impl Future<Output = Result<Reply<ScriptsChecked>, CommandError>> + Send {
         ready(check(ctx, &args))
     }
 }

@@ -348,6 +348,16 @@ fn overlay_row(row: &mut CheckRow, health: &CheckHealth) {
     row.health = Some(health_view(&hr));
 }
 
+/// bn-2kig: the state word `checks list` shows for one registration: its
+/// registry state, with an enabled check that is quarantined (bn-gmw9)
+/// shown `disabled`. `scripts list` calls this too, so both read one word.
+pub(crate) fn overlaid_state(id: &str, state: &str, health: &CheckHealth) -> String {
+    if state == api_state::ENABLED && health.row(id).is_some_and(|hr| hr.state == QUARANTINED) {
+        return api_state::DISABLED.to_owned();
+    }
+    state.to_owned()
+}
+
 /// bn-gmw9: overlays health onto every row of a `checks list` answer.
 fn overlay_list(rows: &mut [CheckRow], health: &CheckHealth) {
     for row in rows {

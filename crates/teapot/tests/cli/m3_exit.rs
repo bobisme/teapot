@@ -159,7 +159,7 @@ fn the_plan_8_1_script_unmodified_hooks_tags_and_answers_its_command() {
 
     // `scripts check` (static) finds nothing wrong with it.
     let checked = w.json(&["scripts", "check", "add-debug-header"], 0);
-    assert_eq!(checked["findings"], json!([]), "{checked}");
+    assert_eq!(checked["checked"]["findings"], json!([]), "{checked}");
 
     // A project script: a person trusts it at a terminal.
     let Some(out) = w.at_terminal(&["scripts", "trust", "add-debug-header"], "scripts trust")
@@ -283,11 +283,13 @@ fn the_plan_8_1_script_unmodified_hooks_tags_and_answers_its_command() {
     assert_eq!(row["state"], "running", "{row}");
     assert_eq!(row["errors"], 0, "{row}");
     assert_eq!(
-        row["hooks"],
-        json!([
-            "request in:scope method:post (line 4)",
-            "response type:json (line 8)"
-        ]),
+        row["hooks"][0]["text"], "request in:scope method:post (line 4)",
+        "{row}"
+    );
+    assert_eq!(row["hooks"][0]["event"], "request", "{row}");
+    assert_eq!(row["hooks"][0]["line"], 4, "{row}");
+    assert_eq!(
+        row["hooks"][1]["text"], "response type:json (line 8)",
         "{row}"
     );
     assert_eq!(row["commands"], json!(["orders.dump"]), "{row}");

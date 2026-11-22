@@ -217,6 +217,14 @@ fn cell<'a>(value: &'a Value, style: &Style) -> Cow<'a, str> {
 /// bn-20av: a value inside a list or object cell: as a cell, with a
 /// non-empty list or object in parentheses so its parts stay together.
 fn nested(value: &Value, style: &Style) -> String {
+    // bn-2kig: a structured item that carries its display string as `text`
+    // (a hook of `scripts list`) shows that string, as it did before the
+    // item was structured.
+    if let Value::Object(map) = value
+        && let Some(text @ Value::String(_)) = map.get("text")
+    {
+        return cell(text, style).into_owned();
+    }
     let plain = cell(value, style);
     match value {
         Value::Array(items) if !items.is_empty() => format!("({plain})"),

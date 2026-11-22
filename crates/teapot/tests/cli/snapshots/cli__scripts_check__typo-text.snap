@@ -2,6 +2,8 @@
 source: crates/teapot/tests/cli/scripts_check.rs
 expression: "fx.text(&[\"scripts\", \"check\", \"orders\"], 3)"
 ---
+errors    2
+warnings  0
 file                                          line
 <project>/.teapot/scripts/orders.lua  2
   severity  error

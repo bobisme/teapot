@@ -21,3 +21,9 @@ Write and run your own check
 
 6. Find mistakes without running anything: unknown names, a send in a passive check, ctx:send outside an active check
    teapot scripts check my-passive-check
+
+7. The hooks, checks and lead rules of each script as JSON (each hook has its event, filter and line)
+   teapot scripts list --json
+
+8. The error and warning counts of a script check, as JSON
+   teapot scripts check --json

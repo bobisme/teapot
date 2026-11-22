@@ -1,4 +1,4 @@
-//! `t.command(name, {help, args, mutates, level}, fn)`: Lua-defined commands
+//! `t.command(name, {summary, args, mutates, level}, fn)`: Lua-defined commands
 //! (plan 2, 8.2; bn-6keo).
 //!
 //! Records a [`CommandReg`] for the loader while a script's top level runs;
@@ -16,7 +16,9 @@
 //!   built-in noun and the name is not a built-in command ([`set_reserved`];
 //!   the engine fills the list from its registry). Two scripts registering
 //!   one name: the later one fails (the loader checks, bn-6keo).
-//! - `help` is one line (default: "A command of script <name>").
+//! - `summary` is one line (default: "A command of script <name>"). It was
+//!   `help` until bn-2kig; `help` is still accepted, one word per command
+//!   (both together fail the load). Arguments keep `help`.
 //! - Each argument is `{name = "snake_case", type = "string" | "integer" |
 //!   "number" | "boolean" | "flow", required = false, help = "...",
 //!   positional = false}`; a boolean is a switch, so it can be neither
@@ -49,8 +51,9 @@ use crate::api::reference::{ApiEntry, Availability};
 use crate::ops::OpError;
 use crate::registrations::{ArgKind, ArgSpec, CommandLevel, CommandReg};
 
-/// The keys of the options table.
-pub const OPTIONS: &[&str] = &["help", "args", "mutates", "level"];
+/// The keys of the options table. `summary` is the one-line text of a
+/// command; `help` is its older name, still accepted (bn-2kig).
+pub const OPTIONS: &[&str] = &["summary", "help", "args", "mutates", "level"];
 
 /// The keys of one argument's table.
 pub const ARG_KEYS: &[&str] = &["name", "type", "required", "help", "positional"];
@@ -74,7 +77,7 @@ pub const MAX_ARG_NAME: usize = 32;
 pub const REFERENCE: ApiEntry = ApiEntry {
     name: "t.command",
     availability: Availability::Both,
-    signature: "t.command(name, {help = \"...\", args = {{name = \"id\", type = \"flow\", required = true, help = \"...\", positional = false}}, mutates = true, level = 2}, function(args) ... return value end)",
+    signature: "t.command(name, {summary = \"...\", args = {{name = \"id\", type = \"flow\", required = true, help = \"...\", positional = false}}, mutates = true, level = 2}, function(args) ... return value end)",
     summary: "Register a command at a script's top level: it is then `teapot <name words>` in the CLI, in the socket's `commands list` and in the palette, while an engine that loaded the script runs. Argument types: string, integer, number, boolean (a switch), flow (a flow ID). `mutates` (default true) and `level` (1 or 2, default 2: needs --yes off a terminal) are declared here. The handler runs as a job in the check state with the arguments table; its return value is the JSON result. A name that collides with a built-in fails the load.",
 };
 
@@ -235,7 +238,7 @@ fn command(lua: &Lua, args: MultiValue) -> mlua::Result<()> {
     let (name, second, third) = (args.next(), args.next(), args.next());
     let Some(Value::String(name)) = name else {
         return Err(refuse(
-            "t.command needs a name first: t.command(\"orders.dump\", {help = \"...\"}, function(args) ... end)".to_owned(),
+            "t.command needs a name first: t.command(\"orders.dump\", {summary = \"...\"}, function(args) ... end)".to_owned(),
         ));
     };
     let name = name.to_string_lossy();
@@ -253,7 +256,7 @@ fn command(lua: &Lua, args: MultiValue) -> mlua::Result<()> {
         (Some(Value::Table(o)), Some(Value::Function(f))) => (Some(o), f),
         _ => {
             return Err(refuse(format!(
-                "t.command(\"{name}\") needs a function, after an optional options table: t.command(\"{name}\", {{help = \"...\"}}, function(args) ... end)"
+                "t.command(\"{name}\") needs a function, after an optional options table: t.command(\"{name}\", {{summary = \"...\"}}, function(args) ... end)"
             )));
         }
     };
@@ -326,11 +329,21 @@ fn read_options(
     reg: &mut CommandReg,
 ) -> Result<(), String> {
     let context = format!("t.command(\"{name}\")");
+    // bn-2kig: `summary`, or its older name `help`, never both.
+    let mut summary_key: Option<String> = None;
     for pair in options.pairs::<Value, Value>() {
         let (key, value) = pair.map_err(|e| e.to_string())?;
         let key = key_name(&context, key, OPTIONS)?;
+        if matches!(key.as_str(), "summary" | "help") {
+            if summary_key.as_ref().is_some_and(|first| *first != key) {
+                return Err(format!("{context}: give `summary` or `help`, not both"));
+            }
+            summary_key = Some(key.clone());
+        }
         match (key.as_str(), value) {
-            ("help", Value::String(s)) => reg.help = help_line(&context, &s.to_string_lossy())?,
+            ("summary" | "help", Value::String(s)) => {
+                reg.help = help_line(&context, &key, &s.to_string_lossy())?;
+            }
             ("args", Value::Table(t)) => reg.args = read_args(&context, &t, reserved_args)?,
             ("mutates", Value::Boolean(b)) => reg.mutates = b,
             ("level", Value::Integer(1)) => {
@@ -352,9 +365,9 @@ fn read_options(
                     describe(&other)
                 ));
             }
-            ("help", other) => {
+            ("summary" | "help", other) => {
                 return Err(format!(
-                    "{context}: `help` must be a string, not {}",
+                    "{context}: `{key}` must be a string, not {}",
                     other.type_name()
                 ));
             }
@@ -384,20 +397,24 @@ fn describe(value: &Value) -> String {
     }
 }
 
-fn help_line(context: &str, text: &str) -> Result<String, String> {
+/// The one-line text of a command or an argument; `key` names it in errors
+/// (`summary` or `help` for a command, `help` for an argument).
+fn help_line(context: &str, key: &str, text: &str) -> Result<String, String> {
     let text = text.trim();
     if text.contains(['\n', '\r']) {
         return Err(format!(
-            "{context}: `help` must be one line; it is the summary in command lists"
+            "{context}: `{key}` must be one line; it is the summary in command lists"
         ));
     }
     if text.len() > MAX_HELP {
         return Err(format!(
-            "{context}: `help` is longer than {MAX_HELP} characters"
+            "{context}: `{key}` is longer than {MAX_HELP} characters"
         ));
     }
     if text.chars().any(char::is_control) {
-        return Err(format!("{context}: `help` may not hold control characters"));
+        return Err(format!(
+            "{context}: `{key}` may not hold control characters"
+        ));
     }
     Ok(text.to_owned())
 }
@@ -483,7 +500,9 @@ fn read_arg(context: &str, at: usize, arg: &Table) -> Result<ArgSpec, String> {
             }
             ("required", Value::Boolean(b)) => spec.required = b,
             ("positional", Value::Boolean(b)) => spec.positional = b,
-            ("help", Value::String(s)) => spec.help = help_line(&here, &s.to_string_lossy())?,
+            ("help", Value::String(s)) => {
+                spec.help = help_line(&here, "help", &s.to_string_lossy())?;
+            }
             (key @ ("name" | "type" | "help"), other) => {
                 return Err(format!(
                     "{here}: `{key}` must be a string, not {}",

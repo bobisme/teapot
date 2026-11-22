@@ -38,7 +38,7 @@ Examples:
 Agent workflow:
   # See what runs
   teapot scripts list --json
-  {"scripts":[{"name":"add-debug-header","source":"user","state":"running","hooks":["request"],"commands":[],"error":null,...}],"advice":[...]}
+  {"scripts":[{"name":"add-debug-header","source":"user","state":"running","hooks":[{"event":"request","filter":null,"line":3,"text":"request (line 3)"}],"checks":[],"leads":[],"commands":[],"error":null,...}],"advice":[...]}
 
   # Edit the script, then load it
   teapot scripts reload

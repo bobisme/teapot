@@ -88,8 +88,10 @@ impl Fixture {
     }
 }
 
+/// The findings of a `scripts check --json` result: the `checked` value holds
+/// the counts and the list (`errors`, `warnings`, `findings`).
 fn findings(v: &Value) -> &Vec<Value> {
-    v["findings"].as_array().expect("findings")
+    v["checked"]["findings"].as_array().expect("findings")
 }
 
 fn codes(v: &Value) -> Vec<&str> {

@@ -539,7 +539,7 @@ fn check_command(
             "t.command needs a name first".to_owned(),
         );
         f.fix = Some(
-            r#"t.command("script.name", { help = "..." }, function(args) ... end)"#.to_owned(),
+            r#"t.command("script.name", { summary = "..." }, function(args) ... end)"#.to_owned(),
         );
         out.push(f);
         return;

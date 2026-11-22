@@ -104,6 +104,28 @@ t.command("orders.show", {
 }
 
 #[test]
+fn summary_is_the_option_and_help_is_still_read_but_not_with_it() {
+    let regs = one(r#"local t = require("teapot")
+t.command("orders.dump", { summary = "List order IDs seen" }, function(args) return {} end)
+t.command("orders.old", { help = "Older script" }, function(args) return {} end)
+"#)
+    .expect("loads");
+    assert_eq!(regs[0].help, "List order IDs seen");
+    assert_eq!(regs[1].help, "Older script");
+    let both = one(
+        "local t = require('teapot')\nt.command('orders.both', {summary = 'a', help = 'b'}, function() end)",
+    );
+    assert!(
+        both.is_err_and(|e| e.contains("not both")),
+        "one word per command"
+    );
+    let typo = one(
+        "local t = require('teapot')\nt.command('orders.typo', {sumary = 'a'}, function() end)",
+    );
+    assert!(typo.is_err_and(|e| e.contains("Did you mean `summary`")));
+}
+
+#[test]
 fn a_name_that_collides_with_a_built_in_fails_the_load_naming_the_clash() {
     for (name, clash) in [
         ("flows.dump", "`flows`"),
