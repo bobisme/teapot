@@ -942,7 +942,7 @@ async fn call(
     snapshot: &Arc<FlowSnapshot>,
     commands: &Arc<[String]>,
 ) -> Called {
-    let id = crate::lua::next_job_id();
+    let id = crate::lua::next_call_id();
     let (tx, mut rx) = oneshot::channel::<JobResult>();
     let job = Job {
         id,

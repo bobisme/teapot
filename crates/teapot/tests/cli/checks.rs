@@ -179,11 +179,26 @@ fn advice<'a>(v: &'a Value, kind: &str) -> Vec<&'a str> {
         .collect()
 }
 
+/// The ids of the listed checks that are not bundled in the binary (the
+/// bundled packs, bn-3j26 and the other passive packs, are asserted on
+/// their own: see [`bundled_ids`]).
 fn ids(v: &Value) -> Vec<&str> {
     v["checks"]
         .as_array()
         .expect("rows")
         .iter()
+        .filter(|r| r["source"] != "bundled")
+        .filter_map(|r| r["id"].as_str())
+        .collect()
+}
+
+/// The ids of the listed checks that come from the binary's bundled scripts.
+fn bundled_ids(v: &Value) -> Vec<&str> {
+    v["checks"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .filter(|r| r["source"] == "bundled")
         .filter_map(|r| r["id"].as_str())
         .collect()
 }
@@ -202,8 +217,12 @@ fn offline_lists_the_binary_runs_no_script_and_names_the_untrusted() {
     write(&w.project_dir().join("evil.lua"), EVIL);
     let (exit, v) = w.json(&["checks", "list"]);
     assert_eq!(exit, 0, "{v:#}");
-    // The binary bundles no check yet, and no script ran.
+    // Only the binary's bundled checks are listed, and no script ran.
     assert_eq!(ids(&v), Vec::<&str>::new(), "{v:#}");
+    assert!(
+        bundled_ids(&v).contains(&"headers.csp-missing"),
+        "the bundled pack is listed offline: {v:#}"
+    );
     assert_eq!(advice(&v, "engine-not-running").len(), 1, "{v:#}");
     let not_run = advice(&v, "checks-not-run");
     assert!(
@@ -216,7 +235,12 @@ fn offline_lists_the_binary_runs_no_script_and_names_the_untrusted() {
             && m.contains("none of its checks is registered")),
         "{v:#}"
     );
-    assert_eq!(next(&v), Some("teapot scripts list"));
+    // The Next line shows the first listed check (a bundled one).
+    let first = v["checks"][0]["id"].as_str().expect("a first row");
+    assert_eq!(
+        next(&v),
+        Some(format!("teapot checks show {first}").as_str())
+    );
 
     let (exit, v) = w.json(&["checks", "show", "headers.csp"]);
     assert_eq!(exit, 1, "{v:#}");
@@ -245,7 +269,12 @@ fn with_an_engine_the_user_checks_are_listed_with_a_header_and_untrusted_ones_ar
     let (exit, v) = w.json(&["checks", "list"]);
     assert_eq!(exit, 0, "{v:#}");
     assert_eq!(ids(&v), ["headers.csp", "xss.reflected"], "{v:#}");
-    let csp = &v["checks"][0];
+    let csp = v["checks"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .find(|r| r["id"] == "headers.csp")
+        .expect("the user's headers.csp");
     assert_eq!(
         (
             &csp["kind"],
@@ -288,16 +317,23 @@ fn with_an_engine_the_user_checks_are_listed_with_a_header_and_untrusted_ones_ar
         "{text}"
     );
     assert!(
-        text.contains("headers.csp") && text.contains("Next: teapot checks show headers.csp"),
+        text.contains("headers.csp") && text.contains("Next: teapot checks show "),
         "{text}"
     );
 
-    // The printed Next line runs as printed and names the file.
+    // The printed Next line runs as printed. The first row is a bundled
+    // check (bundled scripts load first), which has no file.
     let (_, listed) = w.json(&["checks", "list"]);
     let line = next(&listed).expect("a next line").to_owned();
-    assert_eq!(line, "teapot checks show headers.csp");
+    let first = listed["checks"][0]["id"].as_str().expect("a first row");
+    assert_eq!(listed["checks"][0]["source"], "bundled", "{listed:#}");
+    assert_eq!(line, format!("teapot checks show {first}"));
     let words: Vec<&str> = line.split(' ').skip(1).collect();
     let (exit, v) = w.json(&words);
+    assert_eq!(exit, 0, "{v:#}");
+    assert_eq!(v["check"]["source"], "bundled", "{v:#}");
+    // The user's check names its file.
+    let (exit, v) = w.json(&["checks", "show", "headers.csp"]);
     assert_eq!(exit, 0, "{v:#}");
     let file = v["check"]["file"].as_str().expect("a file");
     assert!(file.ends_with("config/teapot/scripts/mine.lua"), "{v:#}");
@@ -331,7 +367,13 @@ fn a_duplicate_id_in_one_place_fails_the_later_script_naming_both_lines() {
     );
     let (_, v) = w.json(&["checks", "list"]);
     assert_eq!(ids(&v), ["headers.csp", "xss.reflected"], "{v:#}");
-    assert_eq!(v["checks"][0]["script"], "a-first");
+    let first_user = v["checks"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .find(|r| r["id"] == "headers.csp")
+        .expect("headers.csp");
+    assert_eq!(first_user["script"], "a-first");
     assert!(
         advice(&v, "checks-script-failed")
             .iter()

@@ -196,20 +196,38 @@ fn offline_list_reads_the_files_and_says_nothing_is_loaded() {
     );
 }
 
+/// The health row of the script `name` in `proxy status` (the bundled
+/// scripts are listed too, so the row is found by name).
+fn health_of<'a>(scripts: &'a Value, name: &str) -> &'a Value {
+    let rows = scripts["scripts"].as_array().expect("rows");
+    rows.iter()
+        .find(|s| s["name"] == name)
+        .unwrap_or_else(|| panic!("no health row for {name}: {scripts:#}"))
+}
+
 #[test]
 fn an_added_script_runs_after_reload_and_a_broken_edit_keeps_the_old_revision() {
     let w = World::new();
     w.start(&[]);
     let (exit, v) = w.json(&["scripts", "list"]);
     assert_eq!(exit, 0, "{v:#}");
-    assert!(v["scripts"].as_array().expect("rows").is_empty(), "{v:#}");
+    // Only the binary's bundled scripts (the passive packs) are there.
+    assert!(
+        v["scripts"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .all(|r| r["source"] == "bundled"),
+        "{v:#}"
+    );
+    let bundled = v["scripts"].as_array().expect("rows").len();
 
     let file = w.user_dir().join("tagger.lua");
     write(&file, HOOKED);
     let (exit, v) = w.json(&["scripts", "reload"]);
     assert_eq!(exit, 0, "{v:#}");
     let generation = v["reload"]["generation"].as_u64().expect("generation");
-    assert_eq!(v["reload"]["running"], 1);
+    assert_eq!(v["reload"]["running"], 1 + bundled);
     assert_eq!(v["reload"]["hooks"], 1);
     let (_, v) = w.json(&["scripts", "list"]);
     let r = row(&v, "tagger");
@@ -573,8 +591,7 @@ fn a_script_that_always_errors_is_disabled_and_visible_until_reload() {
         ),
         (Some(3), Some(1))
     );
-    let one = &scripts["scripts"][0];
-    assert_eq!(one["name"], "flaky");
+    let one = health_of(scripts, "flaky");
     assert_eq!(one["state"], "disabled");
     assert_eq!(
         (

@@ -64,7 +64,7 @@ fn every_planted_row_answers_as_catalogued() {
     let addr = tb.http_addr();
     // This group's rows only: the chain holds the other groups' too (bn-1pp7).
     let rows = passive::EXPECTED;
-    assert_eq!(rows.len(), 39);
+    assert_eq!(rows.len(), 41);
     for p in rows {
         let r = call(addr, p.method, p.path, p.request);
         assert_eq!(r.status, p.status, "{}", p.key);

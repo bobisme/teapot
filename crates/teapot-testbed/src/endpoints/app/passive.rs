@@ -45,8 +45,11 @@
 //! | `GET /app/passive/clean/cookies` | Control: correctly flagged cookies, right prefix use |
 //! | `GET /app/passive/cors/wildcard-credentials` | PLANTED: `*` with credentials |
 //! | `GET /app/passive/cors/null-origin` | PLANTED: `null` origin allowed with credentials |
+//! | `GET /app/passive/cors/reflect` | PLANTED: echoes any `Origin` with credentials (the check needs two different origins) |
+//! | `GET /app/passive/cors/broad` | PLANTED: `*` origin with `PUT, DELETE, PATCH` allowed |
 //! | `GET /app/passive/clean/cors-allowlist` | Control: echoes only an allowed origin |
 //! | `GET /app/passive/clean/cors-public` | Control: `*` on public data, no credentials |
+//! | `GET /app/passive/clean/cors-narrow` | Control: `*` on public data, `GET, POST` and `content-type` only |
 //! | `GET /app/passive/disclosure/banner` | PLANTED: `Server`, `X-Powered-By` and `X-AspNet-Version` with versions |
 //! | `GET /app/passive/clean/banner` | Control: `Server: nginx`, no version |
 //! | `GET /app/passive/disclosure/stack-trace` | PLANTED: a `500` with a Java and a Python stack trace |
@@ -165,6 +168,18 @@ pub const ROUTES: &[AppRoute] = &[
     ),
     AppRoute::new(
         "GET",
+        "/app/passive/cors/reflect",
+        "cors_reflect",
+        "any origin echoed",
+    ),
+    AppRoute::new(
+        "GET",
+        "/app/passive/cors/broad",
+        "cors_broad",
+        "write methods allowed",
+    ),
+    AppRoute::new(
+        "GET",
         "/app/passive/clean/cors-allowlist",
         "clean_cors_allowlist",
         "allowed origin only",
@@ -174,6 +189,12 @@ pub const ROUTES: &[AppRoute] = &[
         "/app/passive/clean/cors-public",
         "clean_cors_public",
         "public wildcard",
+    ),
+    AppRoute::new(
+        "GET",
+        "/app/passive/clean/cors-narrow",
+        "clean_cors_narrow",
+        "a narrow public policy",
     ),
     AppRoute::new(
         "GET",
@@ -494,7 +515,8 @@ pub const EXPECTED: &[Planted] = &[
         "session cookie without Secure",
     )
     .present("Set-Cookie: session=")
-    .marker(SESSION_MARKER),
+    .marker(SESSION_MARKER)
+    .host_wide(),
     Planted::new(
         "cookie-no-httponly",
         "cookies.no-httponly",
@@ -503,7 +525,8 @@ pub const EXPECTED: &[Planted] = &[
         "session cookie without HttpOnly",
     )
     .present("Set-Cookie: session=")
-    .marker(SESSION_MARKER),
+    .marker(SESSION_MARKER)
+    .host_wide(),
     Planted::new(
         "cookie-no-samesite",
         "cookies.no-samesite",
@@ -512,7 +535,8 @@ pub const EXPECTED: &[Planted] = &[
         "session cookie without SameSite",
     )
     .present("Set-Cookie: session=")
-    .marker(SESSION_MARKER),
+    .marker(SESSION_MARKER)
+    .host_wide(),
     Planted::new(
         "cookie-host-prefix",
         "cookies.host-prefix",
@@ -521,7 +545,8 @@ pub const EXPECTED: &[Planted] = &[
         "a __Host- cookie with Path=/app/passive instead of Path=/",
     )
     .present("Set-Cookie: __Host-sid=")
-    .marker(SESSION_MARKER),
+    .marker(SESSION_MARKER)
+    .host_wide(),
     Planted::new(
         "cookie-secure-prefix",
         "cookies.secure-prefix",
@@ -530,7 +555,8 @@ pub const EXPECTED: &[Planted] = &[
         "a __Secure- cookie without Secure",
     )
     .present("Set-Cookie: __Secure-tok=")
-    .marker(SESSION_MARKER),
+    .marker(SESSION_MARKER)
+    .host_wide(),
     Planted::new(
         "cookie-prefix-no-secure",
         "cookies.no-secure",
@@ -539,7 +565,8 @@ pub const EXPECTED: &[Planted] = &[
         "the same cookie also lacks Secure (a plain no-secure finding)",
     )
     .present("Set-Cookie: __Secure-tok=")
-    .marker(SESSION_MARKER),
+    .marker(SESSION_MARKER)
+    .host_wide(),
     Planted::new(
         "cookie-session-in-url",
         "cookies.session-in-url",
@@ -566,6 +593,26 @@ pub const EXPECTED: &[Planted] = &[
         "the null origin is allowed, with credentials",
     )
     .present("Access-Control-Allow-Origin: null"),
+    // Reflection is judged only after two different origins were echoed by
+    // one endpoint (one echo looks like an allowlist): a test sends this
+    // row's origin and a second one.
+    Planted::new(
+        "cors-origin-reflection",
+        "cors.origin-reflection",
+        "/app/passive/cors/reflect",
+        "response-header:access-control-allow-origin",
+        "any Origin is echoed with Allow-Credentials true",
+    )
+    .present("Access-Control-Allow-Origin: https://evil-one.teapot.test")
+    .request(&[("Origin", "https://evil-one.teapot.test")]),
+    Planted::new(
+        "cors-broad-policy",
+        "cors.broad-policy",
+        "/app/passive/cors/broad",
+        "response-header:access-control-allow-origin",
+        "PUT, DELETE and PATCH allowed to any origin",
+    )
+    .present("Access-Control-Allow-Methods: GET, PUT, DELETE, PATCH"),
     // --- disclosure (bn-3cr6).
     Planted::new(
         "banner-server",
@@ -738,7 +785,8 @@ pub const EXPECTED: &[Planted] = &[
         "the session cookie of the CSRF page has no SameSite (a plain cookie finding)",
     )
     .present("Set-Cookie: sid=")
-    .marker(SESSION_MARKER),
+    .marker(SESSION_MARKER)
+    .host_wide(),
 ];
 
 /// Every clean control: where a naive check would fire and why it must not.
@@ -764,6 +812,10 @@ pub const CLEAN: &[Clean] = &[
         "Access-Control-Allow-Origin is *",
         "Access-Control-Allow-Origin: *",
         "A wildcard on public data without Allow-Credentials lets no cookie or login travel; only wildcard with credentials is a finding."),
+    Clean::new("clean-cors-narrow", "/app/passive/clean/cors-narrow",
+        "Access-Control-Allow-Methods and -Headers are present",
+        "Access-Control-Allow-Methods: GET, POST",
+        "A public wildcard that lists only GET and POST and one named header: no write method, no wildcard headers, no credentials."),
     Clean::new("clean-banner", "/app/passive/clean/banner",
         "a Server header is present",
         "Server: nginx",
@@ -1072,16 +1124,48 @@ fn security(id: &str, req: &Request) -> Option<Out> {
                 "Set-Cookie",
                 &format!("__Host-id={SESSION_MARKER}; Path=/; Secure; HttpOnly; SameSite=Lax"),
             ),
+        _ => return cors(id, origin.as_deref()),
+    })
+}
+
+/// The CORS pages of [`security`]; `origin` is the request's `Origin`.
+fn cors(id: &str, origin: Option<&str>) -> Option<Out> {
+    Some(match id {
         "cors_wildcard" => Out::page(200, "application/json", "{\"data\":\"account\"}".to_owned())
             .add("Access-Control-Allow-Origin", "*")
             .add("Access-Control-Allow-Credentials", "true"),
         "cors_null" => Out::page(200, "application/json", "{\"data\":\"account\"}".to_owned())
             .add("Access-Control-Allow-Origin", "null")
             .add("Access-Control-Allow-Credentials", "true"),
+        "cors_reflect" => {
+            let mut o = Out::page(200, "application/json", "{\"data\":\"account\"}".to_owned());
+            if let Some(origin) = &origin {
+                o = o
+                    .add("Access-Control-Allow-Origin", origin)
+                    .add("Access-Control-Allow-Credentials", "true");
+            }
+            o
+        }
+        "cors_broad" => Out::page(
+            200,
+            "application/json",
+            "{\"data\":\"catalogue\"}".to_owned(),
+        )
+        .add("Access-Control-Allow-Origin", "*")
+        .add("Access-Control-Allow-Methods", "GET, PUT, DELETE, PATCH")
+        .add("Access-Control-Allow-Headers", "content-type"),
+        "clean_cors_narrow" => Out::page(
+            200,
+            "application/json",
+            "{\"data\":\"catalogue\"}".to_owned(),
+        )
+        .add("Access-Control-Allow-Origin", "*")
+        .add("Access-Control-Allow-Methods", "GET, POST")
+        .add("Access-Control-Allow-Headers", "content-type"),
         "clean_cors_allowlist" => {
             let mut o = Out::page(200, "application/json", "{\"data\":\"account\"}".to_owned())
                 .add("Vary", "Origin");
-            if origin.as_deref() == Some(ALLOWED_ORIGIN) {
+            if origin == Some(ALLOWED_ORIGIN) {
                 o = o
                     .add("Access-Control-Allow-Origin", ALLOWED_ORIGIN)
                     .add("Access-Control-Allow-Credentials", "true");
