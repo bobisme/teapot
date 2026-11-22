@@ -814,6 +814,20 @@ fn the_crawl_of_the_testbed_finds_every_http_endpoint_and_never_logs_out() {
             .any(|a| a["type"] == "already-ended"),
         "{again:#}"
     );
+    // bn-3mwa: with no id and no crawl running, the latest crawl's no-op
+    // (exit 0, how it ended), not `no-crawl`: a crawl that ends just before
+    // the stop is not an error.
+    let latest = w.crawl("stop", &[], 0);
+    assert_eq!(job_of(&latest), running_job);
+    assert_eq!(latest["crawl"]["state"], "stopped", "{latest:#}");
+    assert!(
+        latest["advice"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|a| a["type"] == "already-ended"),
+        "{latest:#}"
+    );
 
     // ---- a hostile Location: escaped in text, intact in JSON
     let hostile = format!("http://{}/", w.hostile);

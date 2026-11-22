@@ -696,12 +696,26 @@ fn the_crawl_guide_walks_from_the_scope_to_the_map_and_the_jobs() {
         ),
         "{message}"
     );
-    // `crawl stop` with no crawl running: its fix runs as printed.
+    // `crawl stop` with no crawl running: the latest crawl's no-op, exit 0
+    // (bn-3mwa: it was `no-crawl`, exit 1, whose fix ran here).
     let (exit, value) = w.json(&["crawl", "stop"]);
-    if exit == 1 {
-        let fix = value["error"]["fix"].as_str().expect("fix");
-        assert_eq!(code(&run_printed(&w, fix)), 0, "{fix}");
-    }
+    assert_eq!(exit, 0, "{value:#}");
+    assert!(
+        value["advice"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|a| a["type"] == "already-ended"),
+        "{value:#}"
+    );
+    // With no crawl in the project at all it is still `no-crawl`, exit 1,
+    // and its fix runs as printed.
+    let empty = World::new(&[]);
+    let (exit, value) = empty.json(&["crawl", "stop"]);
+    assert_eq!(exit, 1, "{value:#}");
+    assert_eq!(value["error"]["reason"], "no-crawl", "{value:#}");
+    let fix = value["error"]["fix"].as_str().expect("fix");
+    assert_eq!(code(&run_printed(&empty, fix)), 0, "{fix}");
     crawl_examples_run(&w);
     overrides_keep_the_call(&w);
 }

@@ -464,6 +464,17 @@ fn a_history_replay_is_bounded_cancellable_and_sends_nothing() {
 
 /// Five checks that burn their budgets (or none, `methods = {"PUT"}` on GET
 /// traffic), so both runs load the same files.
+///
+/// `lab.b-burn` spends its time in `string.rep`, which no instruction hook
+/// interrupts: a cancelled call ends only at the next hook, up to
+/// `INSTRUCTION_STEP` (1000) instructions, about 200 calls, later. At 16 KiB
+/// a call that stretch is a few milliseconds of CPU, so the time budget
+/// ends the check long before its 100 000 instructions and the check state
+/// stops within its bound after the cancel (watchdog `CHECK_BOUND`, 2 s of
+/// real time). bn-3mwa: at 1 MiB that stretch was about 0.3 s of CPU in a
+/// debug build, so a machine seven times slower crossed the 2 s bound: the
+/// state was replaced as stuck, the script disabled, and the follower ran
+/// no lab check on the remaining flows.
 fn burners(method: &str) -> String {
     format!(
         r#"local t = require("teapot")
@@ -474,7 +485,7 @@ t.check.passive{{
 t.check.passive{{
   id = "lab.b-burn", title = "Burns time in native calls", severity = "info", methods = {{ "{method}" }},
   run = function(flow)
-    for _ = 1, 1000000000 do local s = string.rep("a", 1024 * 1024) end
+    for _ = 1, 1000000000 do local s = string.rep("a", 16 * 1024) end
   end,
 }}
 t.check.passive{{
@@ -545,6 +556,11 @@ fn checks_that_burn_their_budgets_fail_alone_and_capture_writes_the_same() {
         );
     });
     let busy = capture_run(N, "GET", |engine| {
+        // The budgets end every call without the watchdog: no state was
+        // replaced and the script still runs (bn-3mwa: if it is disabled its
+        // checks vanish and the counters below stop short).
+        let health = serde_json::to_value(engine.started.engine.health()).expect("json");
+        assert_eq!(health["scripts"]["disabled"], 0, "{:#}", health["scripts"]);
         let spin = engine.counters("lab.a-spin");
         assert_eq!((spin.calls, spin.instruction_limits), (N, N), "{spin:?}");
         let burn = engine.counters("lab.b-burn");
