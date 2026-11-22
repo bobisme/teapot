@@ -619,9 +619,9 @@ ctx:report  [check]
   ctx:report{ confidence = "firm", title = "...", severity = "high", evidence = {base, r}, detail = {payload = "..."} }
   Record a finding for this check, endpoint and point (one finding per check, endpoint shape and point id; a later report merges). confidence (tentative, firm, certain) is required; title and severity replace the registration's; detail is a string or table (at most 64 KiB as JSON; pass names, not credential values); evidence lists response objects (role evidence), baseline objects (role baseline) or {response, role = "control"} tables, at most 64, flows of this run only. Returns {finding = id, new = bool}; a recorder refusal raises its word; more than 16 reports in one run raises report-limit.
 
-ctx:timing  [later M5 (bn-bgg0, the timing lane)]
-  ctx:timing{...}
-  Timing confirmation on the exclusive timing lane; raises not-available until the timing lane lands.
+ctx:timing  [check]
+  local t = ctx:timing{ control = "1", delays = { {"1 AND SLEEP(3)", 3}, {"1 AND SLEEP(6)", 6} } }
+  Confirm a suspected delay alone (the check declares timing = true). Payloads are strings or ctx.point:with edits; the two delays are different numbers of seconds above 0 and at most 10. The engine takes the host's exclusive timing lane (every job's other requests to the host wait), measures the host's latency with the control, sends the control and both delays in a random order, repeats the round, and confirms only when each delay exceeds the controls' median by its delay minus a tolerance scaled to the host's spread (at least a quarter of the shorter delay) and the two order correctly; a round that shared the host with relayed traffic is repeated once. Probes are never retried and count against the run's timing allowance (12 requests, the scan estimate's timing stage). Returns {confirmed, verdict (confirmed, not-confirmed, inconclusive, refused), reason, message, confidence (firm, or tentative when relayed traffic was seen), detail (the numbers: latency median and spread, tolerance, rounds), evidence (for ctx:report)}. Refusals are data (verdict refused: no-point, timing-not-declared, payload-ceiling, out-of-scope and the gate's words, host-blocked, a write the point cannot take); a job that ended raises as ctx:send does.
 
 t.lead  [both]
   t.lead{ id = "lead.reflection", title = "...", weight = 5, follow_up = "teapot fuzz start {flow} --at {point} --payloads xss", run = function(flow) ... end }

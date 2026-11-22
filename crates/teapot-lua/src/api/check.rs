@@ -330,8 +330,9 @@ pub struct CheckReg {
 
 impl CheckReg {
     /// bn-2hj1: what the scan planner (`teapot_core::scan`) knows of this
-    /// check; `None` for a passive check. The timing confirmation count is
-    /// bn-bgg0's (`CheckSpec::timing`, 0 until it lands).
+    /// check; `None` for a passive check. `CheckSpec::timing` is one
+    /// `ctx:timing` measurement (`check_ctx::TIMING_PROBES`) when the check
+    /// declares `timing = true` (bn-bgg0), else 0.
     #[must_use]
     pub fn spec(&self) -> Option<CheckSpec> {
         (self.kind == CheckKind::Active).then(|| CheckSpec {
@@ -343,7 +344,11 @@ impl CheckReg {
             needs_reaction: self.needs_reaction,
             // bn-bgg0: the requests of one ctx:timing confirmation when
             // `self.timing`.
-            timing: 0,
+            timing: if self.timing {
+                crate::api::check_ctx::TIMING_PROBES
+            } else {
+                0
+            },
             foreign_host: self.foreign_host,
         })
     }

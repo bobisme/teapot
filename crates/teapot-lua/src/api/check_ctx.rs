@@ -14,7 +14,7 @@
 //! | `ctx:baseline()` | the point's baseline: the scan's, or the unmodified request sent `baselines` times |
 //! | `ctx:differs(a, b)` | is response `b` different from `a` (a baseline or a response)? Baseline-aware ([`teapot_core::baseline`]), runs here, sends nothing |
 //! | `ctx:report{title?, severity?, confidence, evidence = {...}, detail}` | a finding, through the engine's findings recorder |
-//! | `ctx:timing{...}` | declared here; raises `not-available` until bn-bgg0 |
+//! | `ctx:timing{control = p0, delays = {{p1, s1}, {p2, s2}}}` | confirms a suspected delay alone on the host's exclusive timing lane (below) |
 //!
 //! # `ctx:send` (yields [`CheckOp::Send`])
 //!
@@ -79,6 +79,37 @@
 //! `writer-gone`, `writer-busy`, `store`); more than
 //! [`MAX_REPORTS`] in one run raises `report-limit`.
 //!
+//! # `ctx:timing{...}` (yields [`CheckOp::Timing`]; bn-bgg0)
+//!
+//! `ctx:timing{ control = p0, delays = { {p1, s1}, {p2, s2} } }`: `p0` is a
+//! payload that asks for no delay, `p1` and `p2` ask the target for `s1`
+//! and `s2` seconds (two different numbers above 0 and at most
+//! [`MAX_TIMING_DELAY`]); each payload is a string or a
+//! `ctx.point:with(...)` edit. The registration must say `timing = true`.
+//! The engine (`teapot_engine::scan::timing`) takes the host's exclusive
+//! timing lane, measures the host's latency with the control, sends the
+//! control and the two delays in a seeded random order, repeats that
+//! round, and confirms only when every delay exceeds the controls' median
+//! by its asked delay minus a tolerance scaled to the host's own spread
+//! (at least a quarter of the shorter delay) and the two order correctly. It returns a table:
+//!
+//! | Field | What |
+//! |---|---|
+//! | `confirmed` | true only for verdict `confirmed` |
+//! | `verdict` | `confirmed`, `not-confirmed`, `inconclusive` or `refused` |
+//! | `reason` | why not confirmed (a word), or nil |
+//! | `message` | the verdict in words, with the numbers |
+//! | `confidence` | `firm`, or `tentative` when relayed traffic shared the host; nil unless confirmed |
+//! | `detail` | the numbers the verdict used (latency median and spread, tolerance, every round): a plain table for `ctx:report`'s `detail` |
+//! | `evidence` | the measured responses, controls as `{r, role = "control"}`: for `ctx:report`'s `evidence` |
+//!
+//! Every probe is admitted in the scan job and sent through the session
+//! sender as `ctx:send` is, never retried, and counted against the run's
+//! timing allowance ([`TIMING_PROBES`], the planner's timing stage): a
+//! measurement that does not fit is refused `payload-ceiling` before
+//! anything is sent. Refusals are data (`verdict = "refused"`); a job that
+//! ended raises as `ctx:send` does.
+//!
 //! # Credentials
 //!
 //! Nothing here logs or formats a value: `Debug` of [`PointEdit`],
@@ -105,7 +136,7 @@ use teapot_core::points::Point;
 
 use crate::api::reference::{ApiEntry, Availability};
 use crate::check::yielding;
-use crate::error::{Reason, api_error, raised, thrower};
+use crate::error::raised;
 use crate::handoff::FlowSnapshot;
 use crate::ops::{OpError, OpRequest, OpValue};
 
@@ -133,6 +164,20 @@ const MAX_CHANGES_LISTED: usize = 64;
 
 /// The keys of `ctx:report{...}`.
 pub const REPORT_KEYS: &[&str] = &["title", "severity", "confidence", "detail", "evidence"];
+
+/// bn-bgg0: the longest delay `ctx:timing` may ask a target for (the
+/// testbed's sleepers cut at the same 10 s).
+pub const MAX_TIMING_DELAY: Duration = Duration::from_secs(10);
+
+/// bn-bgg0: the most requests one run's `ctx:timing` calls send together.
+///
+/// One measurement: three latency controls, two rounds of a control and
+/// two delays, and one repeated round. The planner counts it for a check
+/// that declares `timing = true` (`CheckReg::spec`).
+pub const TIMING_PROBES: u32 = 12;
+
+/// bn-bgg0: the keys of `ctx:timing{...}`.
+pub const TIMING_KEYS: &[&str] = &["control", "delays"];
 
 /// The named registry slot of the shared methods table.
 const METHODS: &str = "teapot.check_ctx.methods";
@@ -189,9 +234,9 @@ pub const REFERENCE: [ApiEntry; 9] = [
     },
     ApiEntry {
         name: "ctx:timing",
-        availability: Availability::Later("M5 (bn-bgg0, the timing lane)"),
-        signature: "ctx:timing{...}",
-        summary: "Timing confirmation on the exclusive timing lane; raises not-available until the timing lane lands.",
+        availability: Availability::CheckOnly,
+        signature: "local t = ctx:timing{ control = \"1\", delays = { {\"1 AND SLEEP(3)\", 3}, {\"1 AND SLEEP(6)\", 6} } }",
+        summary: "Confirm a suspected delay alone (the check declares timing = true). Payloads are strings or ctx.point:with edits; the two delays are different numbers of seconds above 0 and at most 10. The engine takes the host's exclusive timing lane (every job's other requests to the host wait), measures the host's latency with the control, sends the control and both delays in a random order, repeats the round, and confirms only when each delay exceeds the controls' median by its delay minus a tolerance scaled to the host's spread (at least a quarter of the shorter delay) and the two order correctly; a round that shared the host with relayed traffic is repeated once. Probes are never retried and count against the run's timing allowance (12 requests, the scan estimate's timing stage). Returns {confirmed, verdict (confirmed, not-confirmed, inconclusive, refused), reason, message, confidence (firm, or tentative when relayed traffic was seen), detail (the numbers: latency median and spread, tolerance, rounds), evidence (for ctx:report)}. Refusals are data (verdict refused: no-point, timing-not-declared, payload-ceiling, out-of-scope and the gate's words, host-blocked, a write the point cannot take); a job that ended raises as ctx:send does.",
     },
 ];
 
@@ -236,6 +281,56 @@ pub enum CheckOp {
     /// `ctx:report{...}`.
     Report(Box<ReportRequest>),
     // bn-bgg0: `Timing(...)`: ctx:timing on the exclusive timing lane.
+    /// `ctx:timing{...}`.
+    Timing(Box<TimingRequest>),
+}
+
+/// bn-bgg0: `ctx:timing{...}` as read (module doc).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimingRequest {
+    /// The payload that asks for no delay.
+    pub control: PointEdit,
+    /// The two payloads that ask for a delay, each with the delay it asks
+    /// for (above 0, at most [`MAX_TIMING_DELAY`], the two different), in
+    /// the order given.
+    pub delays: [(PointEdit, Duration); 2],
+}
+
+/// bn-bgg0: what `ctx:timing` gives back (module doc).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimingResult {
+    /// `confirmed`, `not-confirmed`, `inconclusive` or `refused`.
+    pub verdict: String,
+    /// Why not confirmed (a word), or `None`.
+    pub reason: Option<String>,
+    /// The verdict in words, with the numbers (no payload or value).
+    pub message: String,
+    /// For a confirmation: `firm`, or `tentative` when relayed traffic
+    /// shared the host.
+    pub confidence: Option<Confidence>,
+    /// The numbers the verdict used (JSON, no payload or value).
+    pub detail: serde_json::Value,
+    /// The measured responses with their roles (controls `control`).
+    pub evidence: Vec<(CheckResponse, EvidenceRole)>,
+}
+
+impl TimingResult {
+    /// The verdict word of a confirmation.
+    pub const CONFIRMED: &'static str = "confirmed";
+
+    /// A measurement that was not made: `reason` is the refusal's word.
+    #[must_use]
+    pub fn refused(reason: impl Into<String>, message: impl Into<String>) -> Self {
+        let reason = reason.into();
+        Self {
+            verdict: "refused".to_owned(),
+            detail: serde_json::json!({ "verdict": "refused", "reason": reason }),
+            reason: Some(reason),
+            message: message.into(),
+            confidence: None,
+            evidence: Vec::new(),
+        }
+    }
 }
 
 /// `ctx.point:with(payload, opts)`: what to write at the run's point.
@@ -297,6 +392,8 @@ pub enum CheckValue {
         /// A new finding (not a merge).
         new: bool,
     },
+    /// bn-bgg0: `ctx:timing`.
+    Timing(Box<TimingResult>),
 }
 
 /// The scan's baseline of an endpoint (the probe stage's
@@ -621,7 +718,7 @@ fn methods(lua: &Lua) -> mlua::Result<Table> {
     // bn-bgg0: ctx:timing (a `CheckOp` variant, yielded like ctx:send).
     m.set(
         "timing",
-        thrower(lua, api_error(Reason::NotAvailable, "ctx:timing"))?,
+        yielding(lua, "ctx:timing", timing_request, timing_value)?,
     )?;
     lua.set_named_registry_value(METHODS, &m)?;
     Ok(m)
@@ -690,6 +787,156 @@ fn report_value(lua: &Lua, value: OpValue) -> mlua::Result<Value> {
     let t = lua.create_table()?;
     t.set("finding", finding)?;
     t.set("new", new)?;
+    Ok(Value::Table(t))
+}
+
+// ---- ctx:timing (bn-bgg0) ---------------------------------------------------------
+
+/// A payload of `ctx:timing`: a string, or an edit of `ctx.point:with`.
+fn timing_payload(value: &Value, what: &str) -> mlua::Result<PointEdit> {
+    const API: &str = "ctx:timing";
+    match value {
+        Value::String(s) => {
+            let payload = s.as_bytes().to_vec();
+            if payload.len() > teapot_core::points::write::MAX_PAYLOAD {
+                return Err(bad(
+                    API,
+                    format!(
+                        "{what} is {} bytes; at most {}",
+                        payload.len(),
+                        teapot_core::points::write::MAX_PAYLOAD
+                    ),
+                ));
+            }
+            Ok(PointEdit {
+                payload,
+                jwt: false,
+            })
+        }
+        Value::UserData(ud) => ud.borrow::<EditUd>().map(|e| e.0.clone()).map_err(|_| {
+            bad(
+                API,
+                format!("{what} is a string or an edit (ctx.point:with)"),
+            )
+        }),
+        other => Err(bad(
+            API,
+            format!(
+                "{what} is a string or an edit (ctx.point:with), not {}",
+                other.type_name()
+            ),
+        )),
+    }
+}
+
+/// One `{payload, seconds}` of `delays`.
+fn timing_delay(value: &Value, n: usize) -> mlua::Result<(PointEdit, Duration)> {
+    const API: &str = "ctx:timing";
+    let Value::Table(t) = value else {
+        return Err(bad(
+            API,
+            format!("delay {n} is a table {{payload, seconds}}"),
+        ));
+    };
+    let payload = timing_payload(&t.get::<Value>(1)?, &format!("the payload of delay {n}"))?;
+    let seconds = match t.get::<Value>(2)? {
+        Value::Integer(i) => i32::try_from(i).map_or(f64::INFINITY, f64::from),
+        Value::Number(f) => f,
+        other => {
+            return Err(bad(
+                API,
+                format!(
+                    "the seconds of delay {n} are a number, not {}",
+                    other.type_name()
+                ),
+            ));
+        }
+    };
+    let most = MAX_TIMING_DELAY.as_secs_f64();
+    if !seconds.is_finite() || seconds <= 0.0 || seconds > most {
+        return Err(bad(
+            API,
+            format!("the seconds of delay {n} are above 0 and at most {most}"),
+        ));
+    }
+    Ok((payload, Duration::from_secs_f64(seconds)))
+}
+
+fn timing_request(_: &Lua, args: MultiValue) -> mlua::Result<OpRequest> {
+    const API: &str = "ctx:timing";
+    const USAGE: &str = "takes one table: ctx:timing{ control = \"1\", delays = { {\"1 AND SLEEP(3)\", 3}, {\"1 AND SLEEP(6)\", 6} } }";
+    let Some(Value::Table(opts)) = args.into_iter().nth(1) else {
+        return Err(bad(API, USAGE.to_owned()));
+    };
+    for (n, pair) in opts.pairs::<Value, Value>().enumerate() {
+        let (key, _) = pair?;
+        let known = matches!(&key, Value::String(s) if TIMING_KEYS.iter().any(|k| s.as_bytes().as_ref() == k.as_bytes()));
+        if n >= TIMING_KEYS.len() || !known {
+            return Err(bad(
+                API,
+                format!("the keys are {}; {USAGE}", TIMING_KEYS.join(" and ")),
+            ));
+        }
+    }
+    let control = match opts.get::<Value>("control")? {
+        Value::Nil => return Err(bad(API, format!("needs `control`; {USAGE}"))),
+        v => timing_payload(&v, "`control`")?,
+    };
+    let Value::Table(list) = opts.get::<Value>("delays")? else {
+        return Err(bad(API, format!("needs `delays`, a list of two; {USAGE}")));
+    };
+    if list.raw_len() != 2 || list.pairs::<Value, Value>().count() != 2 {
+        return Err(bad(
+            API,
+            format!("`delays` lists exactly two {{payload, seconds}}; {USAGE}"),
+        ));
+    }
+    let first = timing_delay(&list.get::<Value>(1)?, 1)?;
+    let second = timing_delay(&list.get::<Value>(2)?, 2)?;
+    if first.1 == second.1 {
+        return Err(bad(
+            API,
+            "the two delays ask for different numbers of seconds".to_owned(),
+        ));
+    }
+    Ok(OpRequest::Check(CheckOp::Timing(Box::new(TimingRequest {
+        control,
+        delays: [first, second],
+    }))))
+}
+
+fn timing_value(lua: &Lua, value: OpValue) -> mlua::Result<Value> {
+    let OpValue::Check(CheckValue::Timing(result)) = value else {
+        return Err(unexpected("ctx:timing"));
+    };
+    let TimingResult {
+        verdict,
+        reason,
+        message,
+        confidence,
+        detail,
+        evidence,
+    } = *result;
+    let t = lua.create_table()?;
+    t.set("confirmed", verdict == TimingResult::CONFIRMED)?;
+    t.set("verdict", verdict)?;
+    t.set("reason", reason)?;
+    t.set("message", message)?;
+    t.set("confidence", confidence.map(Confidence::as_str))?;
+    t.set("detail", to_lua(lua, &detail)?)?;
+    let list = lua.create_table()?;
+    for (response, role) in evidence {
+        let ud = lua.create_userdata(ResponseUd(Arc::new(response)))?;
+        if role == EvidenceRole::Evidence {
+            list.push(ud)?;
+        } else {
+            let entry = lua.create_table()?;
+            entry.push(ud)?;
+            entry.set("role", role.as_str())?;
+            list.push(entry)?;
+        }
+    }
+    t.set("evidence", list)?;
     Ok(Value::Table(t))
 }
 
