@@ -809,6 +809,12 @@ impl Document {
         }
     }
 
+    /// The parsed tree, for a crate-internal reader that walks it itself
+    /// (`crawl::shell`, bn-3572). Not public: no scraper type leaves core.
+    pub(crate) const fn tree(&self) -> &Html {
+        &self.html
+    }
+
     /// The URL the page was fetched from.
     #[must_use]
     pub const fn url(&self) -> &Url {
