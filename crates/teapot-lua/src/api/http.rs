@@ -84,7 +84,9 @@ use teapot_core::session::SessionRef;
 
 use crate::api::Role;
 use crate::check::{current_script, error_table, yielding};
-use crate::error::{not_in_hook, outside_coroutine};
+#[cfg(test)]
+use crate::error::outside_coroutine;
+use crate::error::{Reason, api_error, thrower, thrower_at};
 use crate::flow::edit::{Access, View};
 use crate::flow::read::{MessageObject, Side};
 use crate::ops::{HttpSend, HttpSendAll, OpRequest, OpValue};
@@ -134,11 +136,10 @@ pub fn install(lua: &Lua, t: &Table, role: Role) -> mlua::Result<()> {
     t.set("http", http)
 }
 
-/// What a waiting call is in the hook state: it raises [`not_in_hook`].
+/// What a waiting call is in the hook state: it raises the `not-in-hook`
+/// table ([`crate::error::not_in_hook`] is its message).
 fn hook_error(lua: &Lua, api: &'static str) -> mlua::Result<Function> {
-    lua.create_function(move |_, _: MultiValue| -> mlua::Result<()> {
-        Err(mlua::Error::runtime(not_in_hook(api)))
-    })
+    thrower(lua, api_error(Reason::NotInHook, api))
 }
 
 /// The Lua side of the check role: the waiting call returns
@@ -146,7 +147,7 @@ fn hook_error(lua: &Lua, api: &'static str) -> mlua::Result<Function> {
 const WRAPPER: &str = r"
 local inner, isyieldable, message = ...
 return function(...)
-  if not isyieldable() then error(message, 2) end
+  if not isyieldable() then message() end
   local r = inner(...)
   local sent
   if r.session then sent = { session = r.session, withheld = r.withheld } end
@@ -165,9 +166,11 @@ fn check_send(lua: &Lua) -> mlua::Result<Function> {
         .globals()
         .get::<Table>("coroutine")?
         .get("isyieldable")?;
-    lua.load(WRAPPER)
-        .set_name(format!("={API}"))
-        .call((inner, isyieldable, outside_coroutine(API)))
+    lua.load(WRAPPER).set_name(format!("={API}")).call((
+        inner,
+        isyieldable,
+        thrower_at(lua, api_error(Reason::OutsideCoroutine, API), Some(3))?,
+    ))
 }
 
 /// `t.http.send_all`: the outside-coroutine check is `yielding`'s own.

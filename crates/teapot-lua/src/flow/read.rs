@@ -170,10 +170,12 @@ impl MessageObject {
         let m = self.msg();
         if matches!(m.state(), BodyState::NotRead) && self.view.borrow().headers_phase() {
             let api = format!("flow.{}{member}", self.side.as_str());
-            return Err(mlua::Error::runtime(crate::error::body_not_read(
-                &api,
-                self.side == Side::Response,
-            )));
+            return Err(crate::error::raised(
+                crate::error::Reason::BodyNotRead.error(
+                    crate::error::body_not_read(&api, self.side == Side::Response),
+                    None,
+                ),
+            ));
         }
         Ok(m)
     }
@@ -1235,6 +1237,19 @@ mod tests {
                 .expect("eval");
             assert_eq!((state.as_str(), caught), ("not_read", true));
             assert!(n > 0);
+            // bn-kmq3: the caught value is the one error shape.
+            crate::error::install_raised(&lua).expect("install");
+            let (code, reason, message, fix, text): (i64, String, String, Option<String>, String) =
+                lua.load(format!(
+                    "local ok, e = pcall(function() return flow.{side}.body end)
+                     return e.code, e.reason, e.message, e.fix, tostring(e)"
+                ))
+                .eval()
+                .expect("eval");
+            let api = format!("flow.{side}.body");
+            assert_eq!((code, reason.as_str(), fix), (1, "body-not-read", None));
+            assert_eq!(message, crate::error::body_not_read(&api, response));
+            assert_eq!(text, message);
         }
         let text = crate::error::body_not_read("flow.request.body", false);
         assert!(text.contains("request_headers hook"), "{text}");

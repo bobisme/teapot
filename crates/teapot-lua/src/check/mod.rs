@@ -88,11 +88,11 @@ use mlua::thread::ThreadStatus;
 use mlua::{AnyUserData, Function, Lua, LuaSerdeExt, MultiValue, Table, Thread, UserData, Value};
 
 use crate::api::Role;
-use crate::error::{ErrorKind, ScriptError, nested_coroutine, outside_coroutine};
+use crate::error::{ErrorKind, Reason, ScriptError, api_error, thrower_at};
 use crate::handoff::OpId;
 use crate::limits::{Gauge, Limiter, Limits, TopLevel};
 use crate::ops::{
-    Job, JobDoneFn, JobError, JobId, JobKind, OpError, OpRequest, OpResult, OpRunner, OpValue,
+    Job, JobDoneFn, JobError, JobId, JobKind, OpRequest, OpResult, OpRunner, OpValue,
 };
 
 /// How long [`CheckHost::stop`] waits for the thread to end (plan 5.4).
@@ -1082,10 +1082,10 @@ const WRAPPER: &str = r"
 local make, finish, message, nested, on_job = ...
 local isyieldable, yield = coroutine.isyieldable, coroutine.yield
 return function(...)
-  if not isyieldable() then error(message, 2) end
-  if not on_job() then error(nested, 2) end
+  if not isyieldable() then message() end
+  if not on_job() then nested() end
   local ok, value = finish(yield(make(...)))
-  if not ok then error(value, 2) end
+  if not ok then error(value, 0) end
   return value
 end
 ";
@@ -1132,8 +1132,8 @@ where
     lua.load(WRAPPER).set_name(format!("={api}")).call((
         make,
         finish,
-        outside_coroutine(api),
-        nested_coroutine(api),
+        thrower_at(lua, api_error(Reason::OutsideCoroutine, api), Some(3))?,
+        thrower_at(lua, api_error(Reason::NestedCoroutine, api), Some(3))?,
         on_job,
     ))
 }
@@ -1169,26 +1169,9 @@ pub fn set_current_script(lua: &Lua, script: Option<String>) {
     lua.set_app_data(CurrentScript(script));
 }
 
-/// The table an [`OpError`] is raised as: `code`, `reason`, `message`,
-/// `fix` (nil when none), and a `__tostring` that gives the message.
-///
-/// # Errors
-///
-/// A Lua error while making the table (out of memory).
-pub fn error_table(lua: &Lua, error: &OpError) -> mlua::Result<Table> {
-    let table = lua.create_table()?;
-    table.set("code", error.code)?;
-    table.set("reason", error.reason.as_str())?;
-    table.set("message", error.message.as_str())?;
-    table.set("fix", error.fix.as_deref())?;
-    let meta = lua.create_table()?;
-    meta.set(
-        "__tostring",
-        lua.create_function(|_, t: Table| t.get::<String>("message"))?,
-    )?;
-    table.set_metatable(Some(meta))?;
-    Ok(table)
-}
+/// The table an [`OpError`] is raised as (bn-kmq3 moved it to
+/// [`crate::error::error_table`]; the one error shape is described there).
+pub use crate::error::error_table;
 
 #[cfg(test)]
 mod tests;

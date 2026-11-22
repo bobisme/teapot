@@ -44,7 +44,7 @@ use teapot_core::flow::FlowId;
 
 use super::Role;
 use crate::check::yielding;
-use crate::error::not_in_hook;
+use crate::error::{Reason, api_error, thrower};
 use crate::flow::read::flow_object;
 use crate::ops::{OpRequest, OpValue};
 
@@ -108,13 +108,8 @@ pub fn install(lua: &Lua, t: &Table, role: Role) -> mlua::Result<()> {
     let flows = lua.create_table()?;
     if role == Role::Hook {
         for name in ["list", "get"] {
-            let message = not_in_hook(&format!("t.flows.{name}"));
-            flows.set(
-                name,
-                lua.create_function(move |_, _: MultiValue| -> mlua::Result<()> {
-                    Err(mlua::Error::runtime(&message))
-                })?,
-            )?;
+            let error = api_error(Reason::NotInHook, &format!("t.flows.{name}"));
+            flows.set(name, thrower(lua, error)?)?;
         }
     } else {
         let meta: Table = lua.load(LIST).set_name("=teapot.flows.list").eval()?;

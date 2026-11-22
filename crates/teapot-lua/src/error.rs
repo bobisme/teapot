@@ -13,6 +13,11 @@
 
 use std::fmt;
 
+use mlua::{Function, Lua, Table, Value};
+
+use crate::api::reference::{ApiEntry, Availability};
+use crate::ops::OpError;
+
 /// The text `t.http.send`, `t.cmd` and `t.flows` raise in the hook state
 /// (plan 8; spike 3: raise, not return). `$api` is the function's name.
 ///
@@ -89,6 +94,360 @@ pub const NESTED_COROUTINE: &str = "$api cannot be called inside a coroutine the
 #[must_use]
 pub fn nested_coroutine(api: &str) -> String {
     NESTED_COROUTINE.replace("$api", api)
+}
+
+/// The text a passive check or lead rule gets when it calls something that
+/// sends or changes state (`t.http.send`, a mutating `t.cmd`; bn-kmq3,
+/// notes/m5-plan-fixes.md fix 9). `$api` is the function's name.
+pub const NOT_IN_PASSIVE: &str = "$api is not available in a passive check: a passive check reads what teapot already recorded and never sends or changes anything; report what it sees with a finding or a lead, or move the send to an active check (t.check.active)";
+
+/// [`NOT_IN_PASSIVE`] for `api` (`"t.http.send"`).
+#[must_use]
+pub fn not_in_passive(api: &str) -> String {
+    NOT_IN_PASSIVE.replace("$api", api)
+}
+
+/// A reason a script can see from teapot's own API, and the one error shape
+/// (M5, bn-kmq3).
+///
+/// Every error a script can catch from teapot's own API is the same value
+/// in both states: a table `{code, reason, message, fix}` whose `tostring`
+/// is the message (`fix` is nil when there is none). `reason` is one of
+/// [`Reason::ALL`], kebab-case and stable, and for a refusal the CLI also
+/// makes it is the CLI's word (`out-of-scope`, `session-paused`,
+/// `outcome-unknown`, ...). A script tests `e.reason`, never the text.
+///
+/// Two ways to raise it:
+///
+/// - From Lua code or a stub function: [`thrower`] makes a function that
+///   raises a fresh table with `error(table, 0)`; the value is a real
+///   `table`.
+/// - From a Rust callback (a userdata method, a registration): return
+///   `Err(raised(op_error))` ([`raised`]). Rust cannot throw a Lua table, so the
+///   state's `pcall` and `xpcall` ([`install_raised`], which every state's
+///   module installs) turn it into the same table when a script catches it.
+///   (`coroutine.resume` hands back the raw error value: `tostring` is the
+///   message, but it has no fields.)
+///
+/// An uncaught one in a command ends the job as the same refusal (code,
+/// reason, fix kept).
+///
+/// [`Reason::ALL`] is the one table: add a variant here (and a row in the
+/// Lua reference) for a new word; a test keeps the words kebab-case and
+/// unique.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Reason {
+    /// A waiting call (`t.http.send`, `t.cmd`, `t.flows`, `t.sessions.check`)
+    /// in a hook ([`NOT_IN_HOOK`]).
+    NotInHook,
+    /// A send or a mutating command in a passive check or lead rule
+    /// ([`NOT_IN_PASSIVE`]).
+    NotInPassive,
+    /// A waiting call outside a coroutine ([`OUTSIDE_COROUTINE`]).
+    OutsideCoroutine,
+    /// A waiting call inside a coroutine the script made
+    /// ([`NESTED_COROUTINE`]).
+    NestedCoroutine,
+    /// An API of a later version ([`NOT_AVAILABLE`]).
+    NotAvailable,
+    /// A body read or set in a headers hook ([`BODY_NOT_READ`]).
+    BodyNotRead,
+    /// `t.sessions.get` with `values = true` in a hook ([`values_in_hook`]).
+    ValuesInHook,
+    /// `t.cmd` of a command no script may run
+    /// ([`crate::api::cmd::REFUSED_REASON`]).
+    NotFromScript,
+    /// `t.cmd` with a `-` (standard input) argument
+    /// ([`crate::api::cmd::STDIN_REASON`]).
+    NeedsStdin,
+    /// A script command called more than 8 deep
+    /// ([`crate::api::cmd::DEPTH_REASON`]).
+    CallTooDeep,
+}
+
+impl Reason {
+    /// Every reason teapot-lua itself raises, in the order the reference
+    /// lists them. An operation's own refusal (`out-of-scope`,
+    /// `session-paused`, `outcome-unknown`, ...) carries the engine's word
+    /// and is not in this table.
+    pub const ALL: &'static [Self] = &[
+        Self::NotInHook,
+        Self::NotInPassive,
+        Self::OutsideCoroutine,
+        Self::NestedCoroutine,
+        Self::NotAvailable,
+        Self::BodyNotRead,
+        Self::ValuesInHook,
+        Self::NotFromScript,
+        Self::NeedsStdin,
+        Self::CallTooDeep,
+    ];
+
+    /// The stable kebab-case word a script sees in `e.reason`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotInHook => "not-in-hook",
+            Self::NotInPassive => "not-in-passive",
+            Self::OutsideCoroutine => "outside-coroutine",
+            Self::NestedCoroutine => "nested-coroutine",
+            Self::NotAvailable => "not-available",
+            Self::BodyNotRead => "body-not-read",
+            Self::ValuesInHook => "values-in-hook",
+            Self::NotFromScript => crate::api::cmd::REFUSED_REASON,
+            Self::NeedsStdin => crate::api::cmd::STDIN_REASON,
+            Self::CallTooDeep => crate::api::cmd::DEPTH_REASON,
+        }
+    }
+
+    /// The error with this reason: exit code 1 (the call was wrong for
+    /// this state), `message` for people (no credential value, ever), and
+    /// the `fix` command or advice when there is one.
+    ///
+    /// Raise it with [`thrower`] (a stub function) or [`raised`] (from a
+    /// Rust callback). The helper bn-2324 (registration errors) and bn-hga0
+    /// (`not-in-passive`) call:
+    /// `Reason::NotInPassive.error(not_in_passive("t.http.send"), None)`.
+    #[must_use]
+    pub fn error(self, message: impl Into<String>, fix: Option<String>) -> OpError {
+        OpError {
+            code: 1,
+            reason: self.as_str().to_owned(),
+            message: message.into(),
+            fix,
+        }
+    }
+}
+
+/// The error of `reason` for `api` (`"t.http.send"`).
+///
+/// The message is the documented text: [`not_in_hook`], [`not_in_passive`], [`outside_coroutine`],
+/// [`nested_coroutine`] or [`not_available`]. Any other reason gets
+/// `"{api}: {reason}"`; use [`Reason::error`] with a message instead.
+#[must_use]
+pub fn api_error(reason: Reason, api: &str) -> OpError {
+    let message = match reason {
+        Reason::NotInHook => not_in_hook(api),
+        Reason::NotInPassive => not_in_passive(api),
+        Reason::OutsideCoroutine => outside_coroutine(api),
+        Reason::NestedCoroutine => nested_coroutine(api),
+        Reason::NotAvailable => not_available(api),
+        other => format!("{api}: {}", other.as_str()),
+    };
+    reason.error(message, None)
+}
+
+/// The table an [`OpError`] is raised as: `code`, `reason`, `message`,
+/// `fix` (nil when none), and a `__tostring` that gives the message.
+///
+/// # Errors
+///
+/// A Lua error while making the table (out of memory).
+pub fn error_table(lua: &Lua, error: &OpError) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    table.set("code", error.code)?;
+    table.set("reason", error.reason.as_str())?;
+    table.set("message", error.message.as_str())?;
+    table.set("fix", error.fix.as_deref())?;
+    let meta = lua.create_table()?;
+    meta.set(
+        "__tostring",
+        lua.create_function(|_, t: Table| t.get::<String>("message"))?,
+    )?;
+    table.set_metatable(Some(meta))?;
+    Ok(table)
+}
+
+/// A Lua function that raises a fresh [`error_table`] of `error` whatever
+/// it is called with, for a stub (`t.http.send` in a hook, a not-yet API).
+///
+/// # Errors
+///
+/// A Lua error while making the function (out of memory).
+pub fn thrower(lua: &Lua, error: OpError) -> mlua::Result<Function> {
+    thrower_at(lua, error, None)
+}
+
+/// [`thrower`] for a wrapper function a script calls directly.
+///
+/// With `named_level` the script's frame (counted from the builder: 0 the
+/// builder, 1 the thrower, 2 the wrapper, 3 the script), `tostring(e)`
+/// reads `name:line: message` as Lua's own `error(message, 2)` did, so an
+/// uncaught one still names the script's line. `e.message` stays clean.
+///
+/// # Errors
+///
+/// A Lua error while making the function (out of memory).
+pub fn thrower_at(lua: &Lua, error: OpError, named_level: Option<usize>) -> mlua::Result<Function> {
+    let build = lua.create_function(move |lua, ()| {
+        let table = error_table(lua, &error)?;
+        let place = named_level.and_then(|level| {
+            lua.inspect_stack(level, |frame| {
+                let line = frame.current_line()?;
+                let source = frame.source().short_src?.into_owned();
+                Some(format!("{source}:{line}: {}", error.message))
+            })
+            .flatten()
+        });
+        if let Some(text) = place {
+            let meta = lua.create_table()?;
+            meta.set(
+                "__tostring",
+                lua.create_function(move |_, _: Value| Ok(text.clone()))?,
+            )?;
+            table.set_metatable(Some(meta))?;
+        }
+        Ok(table)
+    })?;
+    lua.load("local build = ... return function() error(build(), 0) end")
+        .set_name("=teapot.error")
+        .call(build)
+}
+
+/// `error` as the Rust error a callback returns.
+///
+/// A script's `pcall` sees the value described in [`Reason`] (indexes like the table, `tostring`
+/// is the message); uncaught in a command it ends the job with the same
+/// code, reason and fix.
+#[must_use]
+pub fn raised(error: OpError) -> mlua::Error {
+    mlua::Error::external(crate::api::command::Refusal(error))
+}
+
+/// The reference rows of the error shape and of each [`Reason`], in
+/// [`Reason::ALL`] order after the shape's own row (`teapot guide lua-api`).
+/// A test keeps them equal to [`Reason::ALL`].
+pub const REFERENCE: [ApiEntry; 11] = [
+    ApiEntry {
+        name: "error",
+        availability: Availability::Both,
+        signature: "local ok, e = pcall(f); e.code, e.reason, e.message, e.fix; tostring(e)",
+        summary: "What a script catches from teapot's own API, in a hook and in a command alike: a table {code, reason, message, fix} (fix is nil when there is none) whose tostring is the message. Test e.reason, a stable kebab-case word (the rows error.reason.<word> below, plus the CLI's own word for a refusal the CLI also makes: out-of-scope, session-paused, outcome-unknown, ...), never the text. e.code is the CLI's exit code. A credential value never appears in message or fix. pcall and xpcall give the table; coroutine.resume hands back an error whose tostring is the message.",
+    },
+    ApiEntry {
+        name: "error.reason.not-in-hook",
+        availability: Availability::Both,
+        signature: "e.reason == \"not-in-hook\"",
+        summary: "A call that waits (t.http.send, t.http.send_all, t.cmd, t.flows.list, t.flows.get, t.sessions.check) was made in a hook: a hook may not wait. Call it from a command (t.command), or keep state in t.store.",
+    },
+    ApiEntry {
+        name: "error.reason.not-in-passive",
+        availability: Availability::Both,
+        signature: "e.reason == \"not-in-passive\"",
+        summary: "A passive check or lead rule called something that sends or changes state (t.http.send, a mutating t.cmd): a passive check reads what teapot already recorded. Report with a finding or a lead, or move the send to an active check.",
+    },
+    ApiEntry {
+        name: "error.reason.outside-coroutine",
+        availability: Availability::Both,
+        signature: "e.reason == \"outside-coroutine\"",
+        summary: "A waiting call at a script's top level: it must run inside a command (t.command) or a job.",
+    },
+    ApiEntry {
+        name: "error.reason.nested-coroutine",
+        availability: Availability::Both,
+        signature: "e.reason == \"nested-coroutine\"",
+        summary: "A waiting call inside a coroutine the script made (coroutine.wrap or coroutine.create): its yield would never reach teapot. Call it from the command or job itself.",
+    },
+    ApiEntry {
+        name: "error.reason.not-available",
+        availability: Availability::Both,
+        signature: "e.reason == \"not-available\"",
+        summary: "An API of a later version of teapot, or an operation the engine cannot run here.",
+    },
+    ApiEntry {
+        name: "error.reason.body-not-read",
+        availability: Availability::HookOnly,
+        signature: "e.reason == \"body-not-read\"",
+        summary: "A body was read or set in a request_headers or response_headers hook, which runs before the body arrives. Read it in the request or response hook, or check body_state.",
+    },
+    ApiEntry {
+        name: "error.reason.values-in-hook",
+        availability: Availability::HookOnly,
+        signature: "e.reason == \"values-in-hook\"",
+        summary: "t.sessions.get(name, {values = true}) in a hook: a hook sees session names and states only; read values from a command, where the engine counts and audits the read.",
+    },
+    ApiEntry {
+        name: "error.reason.not-from-script",
+        availability: Availability::CheckOnly,
+        signature: "e.reason == \"not-from-script\"",
+        summary: "t.cmd of a command no script may run (exit code 4); see t.cmd for the list.",
+    },
+    ApiEntry {
+        name: "error.reason.needs-stdin",
+        availability: Availability::CheckOnly,
+        signature: "e.reason == \"needs-stdin\"",
+        summary: "t.cmd with `-` (standard input) as an argument: give the text itself.",
+    },
+    ApiEntry {
+        name: "error.reason.call-too-deep",
+        availability: Availability::CheckOnly,
+        signature: "e.reason == \"call-too-deep\"",
+        summary: "A script command called from a script command more than 8 deep.",
+    },
+];
+
+/// The Lua side of [`install_raised`].
+const CATCH: &str = r"
+local convert = ...
+local pcall0, xpcall0, type = pcall, xpcall, type
+local function caught(ok, e, ...)
+  if not ok and type(e) == 'userdata' then
+    local table_ = convert(e)
+    if table_ ~= nil then e = table_ end
+  end
+  return ok, e, ...
+end
+pcall = function(f, ...) return caught(pcall0(f, ...)) end
+xpcall = function(f, handler, ...)
+  local function wrapped(e)
+    if type(e) == 'userdata' then
+      local table_ = convert(e)
+      if table_ ~= nil then e = table_ end
+    end
+    return handler(e)
+  end
+  return caught(xpcall0(f, wrapped, ...))
+end
+";
+
+/// Makes a script's `pcall` and `xpcall` catch a [`raised`] error as a table.
+///
+/// It is the same table [`thrower`] raises: Rust cannot throw a table, so the
+/// state's `pcall` and `xpcall` turn the error value into
+/// `{code, reason, message, fix}` (the `xpcall` handler gets the table too).
+/// Any other error value passes through untouched. `coroutine.resume` is
+/// not wrapped: its caller sees the value `tostring` can read (the message).
+///
+/// [`crate::api::module`] calls it for every state; calling it twice does
+/// nothing the second time.
+///
+/// # Errors
+///
+/// A Lua error while making the functions (out of memory).
+pub fn install_raised(lua: &Lua) -> mlua::Result<()> {
+    struct Installed;
+    if lua.app_data_ref::<Installed>().is_some() {
+        return Ok(());
+    }
+    let convert = lua.create_function(|lua, e: Value| match e {
+        Value::Error(err) => match crate::api::command::refusal(&err) {
+            Some(refusal) => Ok(Value::Table(error_table(lua, &refusal)?)),
+            None => Ok(Value::Nil),
+        },
+        _ => Ok(Value::Nil),
+    })?;
+    // A state without `pcall` has no script that could catch the error
+    // either: nothing to wrap.
+    if lua
+        .load(CATCH)
+        .set_name("=teapot.error")
+        .call::<()>(convert)
+        .is_ok()
+    {
+        lua.set_app_data(Installed);
+    }
+    Ok(())
 }
 
 /// What kind of failure a [`ScriptError`] is. Stable spellings
@@ -223,6 +582,177 @@ mod tests {
             "t.check is not available in this version of teapot"
         );
         assert!(outside_coroutine("t.http.send").starts_with("t.http.send must be called"));
+    }
+
+    use crate::api::{Role, module};
+
+    /// A state with `t` of `role`, and what `pcall(code)` caught as
+    /// `(type, code, reason, message, fix, tostring)`.
+    #[allow(clippy::type_complexity)] // a test's tuple of the six fields
+    fn caught(role: Role, code: &str) -> (String, i64, String, String, Option<String>, String) {
+        let lua = Lua::new();
+        lua.globals()
+            .set("t", module(&lua, role).expect("module"))
+            .expect("set");
+        lua.load(format!(
+            "local ok, e = pcall(function() {code} end)
+             assert(not ok)
+             return type(e), e.code, e.reason, e.message, e.fix, tostring(e)"
+        ))
+        .eval()
+        .expect("runs")
+    }
+
+    #[test]
+    fn a_hook_gets_the_one_error_shape_for_not_in_hook() {
+        // bn-kmq3: `tostring(e)` is the old text; `reason` is the contract.
+        for api in [
+            "t.http.send",
+            "t.http.send_all",
+            "t.cmd",
+            "t.flows.list",
+            "t.flows.get",
+            "t.sessions.check",
+        ] {
+            let (ty, code, reason, message, fix, text) =
+                caught(Role::Hook, &format!("{api}({{}})"));
+            assert_eq!(ty, "table", "{api}");
+            assert_eq!(
+                (code, reason.as_str(), fix),
+                (1, "not-in-hook", None),
+                "{api}"
+            );
+            assert_eq!(message, not_in_hook(api));
+            assert_eq!(text, message, "tostring is the old text");
+        }
+    }
+
+    #[test]
+    fn a_hook_sees_values_in_hook_as_the_same_table() {
+        let (ty, code, reason, message, _, text) =
+            caught(Role::Hook, "return t.sessions.get('a', {values = true})");
+        assert_eq!(ty, "table");
+        assert_eq!((code, reason.as_str()), (1, "values-in-hook"));
+        assert_eq!(message, values_in_hook());
+        assert_eq!(text, message);
+    }
+
+    #[test]
+    fn later_apis_are_not_available_in_both_states() {
+        for role in [Role::Hook, Role::Check] {
+            let (ty, code, reason, message, _, text) = caught(role, "return t.lead.x");
+            assert_eq!(ty, "table");
+            assert_eq!((code, reason.as_str()), (1, "not-available"));
+            assert_eq!(message, not_available("t.lead"));
+            assert_eq!(text, message);
+        }
+    }
+
+    #[test]
+    fn the_check_state_names_outside_and_nested_coroutines() {
+        let (ty, _, reason, message, _, text) = caught(Role::Check, "t.http.send({})");
+        assert_eq!(
+            (ty.as_str(), reason.as_str()),
+            ("table", "outside-coroutine")
+        );
+        assert_eq!(message, outside_coroutine("t.http.send"));
+        // As Lua's own `error(message, 2)` read: with the script's place.
+        assert!(
+            text.ends_with(&message) && text.len() > message.len(),
+            "{text}"
+        );
+        let (_, _, reason, message, _, _) = caught(Role::Check, "t.cmd('scope.list')");
+        assert_eq!(reason, "outside-coroutine");
+        assert_eq!(message, outside_coroutine("t.cmd"));
+    }
+
+    #[test]
+    fn not_in_passive_is_the_same_shape() {
+        let lua = Lua::new();
+        let stub = thrower(&lua, api_error(Reason::NotInPassive, "t.http.send")).expect("stub");
+        lua.globals().set("send", stub).expect("set");
+        let (ty, code, reason, message, text): (String, i64, String, String, String) = lua
+            .load(
+                "local ok, e = pcall(send, {})
+                 return type(e), e.code, e.reason, e.message, tostring(e)",
+            )
+            .eval()
+            .expect("runs");
+        assert_eq!(
+            (ty.as_str(), code, reason.as_str()),
+            ("table", 1, "not-in-passive")
+        );
+        assert_eq!(message, not_in_passive("t.http.send"));
+        assert_eq!(text, message);
+    }
+
+    #[test]
+    fn every_reason_is_kebab_case_and_listed_once() {
+        let mut seen = std::collections::HashSet::new();
+        for reason in Reason::ALL {
+            let word = reason.as_str();
+            assert!(
+                !word.is_empty()
+                    && !word.starts_with('-')
+                    && !word.ends_with('-')
+                    && word.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'),
+                "{word}"
+            );
+            assert!(seen.insert(word), "{word} twice");
+        }
+        // The exhaustive match in `as_str` and this count move together.
+        assert_eq!(Reason::ALL.len(), 10);
+    }
+
+    #[test]
+    fn the_reference_lists_every_reason_in_order() {
+        assert_eq!(REFERENCE[0].name, "error");
+        let listed: Vec<&str> = REFERENCE[1..]
+            .iter()
+            .map(|e| e.name.strip_prefix("error.reason.").expect("a reason row"))
+            .collect();
+        let table: Vec<&str> = Reason::ALL.iter().map(|r| r.as_str()).collect();
+        assert_eq!(listed, table);
+        for entry in &REFERENCE[1..] {
+            let word = entry.name.strip_prefix("error.reason.").unwrap_or_default();
+            assert_eq!(entry.signature, format!("e.reason == \"{word}\""));
+        }
+    }
+
+    #[test]
+    fn a_reason_raised_by_this_crate_is_in_the_table() {
+        // Every `Reason::X` and every `*_REASON` constant of the crate's
+        // sources is a variant of the table (a new constant needs a variant).
+        let table: Vec<&str> = Reason::ALL.iter().map(|r| r.as_str()).collect();
+        let cmd = include_str!("api/cmd.rs");
+        for line in cmd
+            .lines()
+            .filter(|l| l.starts_with("pub const") && l.contains("_REASON"))
+        {
+            let word = line.split('"').nth(1).expect("a literal");
+            assert!(table.contains(&word), "{word} is not in Reason::ALL");
+        }
+    }
+
+    #[test]
+    fn xpcall_handlers_get_the_table_and_other_errors_pass_through() {
+        let lua = Lua::new();
+        lua.globals()
+            .set("t", module(&lua, Role::Hook).expect("module"))
+            .expect("set");
+        let (reason, plain, rethrown): (String, String, String) = lua
+            .load(
+                "local _, r = xpcall(function() return t.sessions.get('a', {values = true}) end,
+                    function(e) return e.reason end)
+                 local _, p = pcall(error, 'plain', 0)
+                 local _, q = pcall(function() local ok, e = pcall(t.cmd, {}) error(e) end)
+                 return r, p, q.reason",
+            )
+            .eval()
+            .expect("runs");
+        assert_eq!(reason, "values-in-hook");
+        assert_eq!(plain, "plain");
+        assert_eq!(rethrown, "not-in-hook", "a script may rethrow the table");
     }
 
     #[test]

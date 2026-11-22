@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 7fa0104acc2812b823df951d228f7068dc55a94871b1d560996b0c8347179f3b # shrinks to query = [], cookies = [], body = [("a", "")], kind = Xml, other = "�"
+cc e802b30834a95bc9bca682fb8638bf6038d8f5ad9e15d877b04c5cf9be52c723 # shrinks to cookies = 0, leaves = 0, attributes = 0

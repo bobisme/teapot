@@ -39,7 +39,9 @@ use mlua::{Lua, LuaSerdeExt, MultiValue, Table, Value};
 
 use super::Role;
 use crate::check::{current_depth, current_script, yielding};
+#[cfg(test)]
 use crate::error::not_in_hook;
+use crate::error::{Reason, api_error, thrower};
 use crate::ops::{OpRequest, OpValue};
 
 /// The API's name, in errors.
@@ -152,9 +154,7 @@ pub fn stdin_arg(command: &str, args: &serde_json::Value) -> Option<&'static str
 /// A Lua error while making the function (out of memory).
 pub fn install(lua: &Lua, t: &Table, role: Role) -> mlua::Result<()> {
     let cmd = match role {
-        Role::Hook => lua.create_function(|_, _: MultiValue| -> mlua::Result<()> {
-            Err(mlua::Error::runtime(not_in_hook(API)))
-        })?,
+        Role::Hook => thrower(lua, api_error(Reason::NotInHook, API))?,
         Role::Check | Role::Lint => yielding(lua, API, request, |lua, value| match value {
             OpValue::Json(json) => lua.to_value(&json),
             OpValue::Unit => Ok(Value::Nil),
