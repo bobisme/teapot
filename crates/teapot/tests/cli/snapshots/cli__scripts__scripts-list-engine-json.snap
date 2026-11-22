@@ -691,6 +691,50 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
       "calls": 0,
       "checks": [
         {
+          "id": "redirect.open",
+          "kind": "active",
+          "line": 111,
+          "severity": "low",
+          "state": "enabled"
+        },
+        {
+          "id": "crlf.header",
+          "kind": "active",
+          "line": 203,
+          "severity": "medium",
+          "state": "enabled"
+        }
+      ],
+      "commands": [],
+      "consecutive_failures": 0,
+      "error": null,
+      "error_kind": null,
+      "error_line": null,
+      "errors": 0,
+      "file": null,
+      "fix": null,
+      "generation": 1,
+      "hooks": [],
+      "last_failure": null,
+      "last_refused_send": null,
+      "leads": [],
+      "limit_hits": 0,
+      "name": "active-redirect-crlf",
+      "note": null,
+      "overridden_by": null,
+      "p95_us": null,
+      "previous_running": false,
+      "refused_sends": 0,
+      "signatures": [],
+      "source": "bundled",
+      "state": "running",
+      "timeouts": 0
+    },
+    {
+      "busy": 0,
+      "calls": 0,
+      "checks": [
+        {
           "id": "host.header",
           "kind": "active",
           "line": 63,

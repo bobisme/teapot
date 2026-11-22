@@ -86,7 +86,10 @@ pub const ALL: &[Bundled] = &[
     // bn-3bdi: active XXE.
 
     // bn-j2ux: active open redirect, CRLF, header injection.
-
+    Bundled {
+        name: "active-redirect-crlf",
+        text: include_str!("../../bundled/active-redirect-crlf.lua"),
+    },
     // bn-3vn4: active host header injection, CORS origin reflection.
     Bundled {
         name: "active-host-cors",
