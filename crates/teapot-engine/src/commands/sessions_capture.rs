@@ -385,8 +385,10 @@ fn capture_flow(
         .with_fix(format!("teapot sessions set {name} --add-origin {origin}")));
     }
 
-    let cookies_before = session.jar.len();
-    built.learn_into(&mut session.jar, now);
+    // bn-ptz7: the count of cookies the login's responses stored (a cookie
+    // that replaces one the session held counts), not the jar's size: a
+    // replaced `sid` leaves the size unchanged.
+    let cookies_stored = built.learn_into(&mut session.jar, now);
     // bn-k64x: a new login captured makes a paused session active again
     // (the `Fix:` of `session-paused`).
     session.state = teapot_core::session::SessionState::Active;
@@ -576,12 +578,12 @@ fn capture_flow(
             ),
         ));
     }
-    if session.jar.len() == cookies_before && built.bearer.is_none() {
+    if cookies_stored == 0 && built.bearer.is_none() {
         reply = reply.advise(Advice::new(
             AdviceLevel::Warn,
             "no-session-value",
             format!(
-                "flow {flow}'s response set no cookie and returned no token, so the session holds nothing it did not hold before; the login may have failed"
+                "flow {flow}'s response stored no cookie and returned no token, so the session holds nothing from this login; the login may have failed"
             ),
         ));
     }
