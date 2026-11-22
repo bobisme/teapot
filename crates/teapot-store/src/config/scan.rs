@@ -4,7 +4,7 @@
 //! [scan]
 //! profile = "standard"     # quick | standard | thorough, unless --profile says
 //! headers = ["User-Agent", "Referer", "X-Forwarded-For", "X-Forwarded-Host", "Origin"]
-//! repro-max = 32           # findings minimised at scan end (bn-zjj3)
+//! repro-max = 32           # requests one finding's reproduction takes at scan end (bn-zjj3)
 //! ```
 //!
 //! `headers` are the header names whose values are insertion points
@@ -23,7 +23,7 @@
 
 use serde::{Deserialize, Serialize};
 use teapot_core::points::{DEFAULT_HEADERS, MAX_HEADER_NAMES};
-use teapot_core::scan::Profile;
+use teapot_core::scan::{Profile, REPRO_MAX_DEFAULT};
 
 use super::Applies::AtStart;
 use super::{KeyInfo, Section};
@@ -42,7 +42,14 @@ pub struct Scan {
     /// Header names whose values are insertion points.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub headers: Option<Vec<String>>,
+    /// Requests one finding's reproduction may take at scan end.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repro_max: Option<u32>,
 }
+
+/// Most `repro-max` takes (a reproduction is a few dozen requests; this
+/// only stops a typo).
+pub const MAX_REPRO_MAX: u32 = 1_000;
 
 /// `[scan]` holds a value the scanner refuses.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -55,6 +62,9 @@ pub enum ScanConfigError {
         "scan.headers: {0:?} is not a header name (letters, digits and !#$%&'*+-.^_`|~, 1 to {MAX_HEADER_NAME} bytes)"
     )]
     BadHeader(String),
+    /// `repro-max` over [`MAX_REPRO_MAX`].
+    #[error("scan.repro-max is {0}; at most {MAX_REPRO_MAX}")]
+    ReproMax(u32),
 }
 
 impl Scan {
@@ -62,6 +72,14 @@ impl Scan {
     #[must_use]
     pub fn profile(&self) -> Profile {
         self.profile.unwrap_or_default()
+    }
+
+    /// Requests one finding's reproduction may take (default
+    /// [`REPRO_MAX_DEFAULT`]; 0 makes none). The scan's estimate counts this
+    /// many for every work item.
+    #[must_use]
+    pub fn repro_max(&self) -> u32 {
+        self.repro_max.unwrap_or(REPRO_MAX_DEFAULT)
     }
 
     /// The header point names: as written, or [`DEFAULT_HEADERS`].
@@ -111,9 +129,21 @@ impl Section for Scan {
             AtStart,
             "Header names whose values are insertion points, up to 64; one a request does not send is still a point",
         ),
+        KeyInfo::new(
+            "scan.repro-max",
+            "integer",
+            Some("32"),
+            AtStart,
+            "Most requests one finding's minimised reproduction takes at scan end, inside the scan's budget; 0 keeps every finding's full request",
+        ),
     ];
 
     fn check_range(&self) -> Result<(), String> {
+        if let Some(n) = self.repro_max
+            && n > MAX_REPRO_MAX
+        {
+            return Err(ScanConfigError::ReproMax(n).to_string());
+        }
         self.headers().map(drop).map_err(|e| e.to_string())
     }
 }
@@ -181,7 +211,19 @@ mod tests {
             .collect();
         assert!(load(&format!("[scan]\nheaders = [{}]\n", many.join(", "))).is_err());
         assert!(load("[scan]\nrate = 10\n").is_err());
-        // `repro-max` is bn-zjj3's, not yet a key.
-        assert!(load("[scan]\nrepro-max = 32\n").is_err());
+        assert!(load("[scan]\nrepro-max = -1\n").is_err());
+        assert!(load(&format!("[scan]\nrepro-max = {}\n", MAX_REPRO_MAX + 1)).is_err());
+    }
+
+    #[test]
+    fn scan_repro_max_defaults_to_32_and_takes_zero() {
+        assert_eq!(scan("").repro_max(), REPRO_MAX_DEFAULT);
+        assert_eq!(scan("[scan]\nrepro-max = 12\n").repro_max(), 12);
+        assert_eq!(scan("[scan]\nrepro-max = 0\n").repro_max(), 0);
+        let info = Scan::KEYS
+            .iter()
+            .find(|k| k.key == "scan.repro-max")
+            .expect("key");
+        assert_eq!(info.default, Some(REPRO_MAX_DEFAULT.to_string().as_str()));
     }
 }

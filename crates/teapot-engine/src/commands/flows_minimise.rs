@@ -102,7 +102,8 @@ fn decoded(headers: &teapot_core::flow::Headers, wire: &[u8]) -> Vec<u8> {
     }
 }
 
-fn item_options(ctx: &EngineCtx, session: Option<&SessionRef>) -> ItemOptions {
+/// bn-zjj3: the scan's reproductions search the same items.
+pub(crate) fn item_options(ctx: &EngineCtx, session: Option<&SessionRef>) -> ItemOptions {
     match session {
         None => ItemOptions {
             fixed_headers: Vec::new(),

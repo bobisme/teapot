@@ -127,6 +127,8 @@ struct Flags {
     classes: Option<Vec<PointClass>>,
     methods: Methods,
     headers: Vec<String>,
+    // bn-zjj3: `[scan] repro-max`.
+    repro_max: u32,
     fail_on: Option<Severity>,
     active: bool,
     passive: bool,
@@ -210,6 +212,8 @@ fn flags(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Flags, CommandError> {
         classes,
         methods,
         headers,
+        // bn-zjj3:
+        repro_max: config.repro_max(),
         fail_on,
         active: args.active || !args.passive,
         passive: args.passive,
@@ -662,6 +666,8 @@ async fn prepare(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Prepared, Comm
         profile: flags.profile,
         points: flags.classes.clone(),
         methods: flags.methods,
+        // bn-zjj3:
+        repro_max: flags.repro_max,
         ..teapot_core::scan::Options::default()
     };
     let active_specs = if flags.active { specs } else { Vec::new() };
@@ -774,6 +780,8 @@ async fn prepare(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Prepared, Comm
         units_left: left,
         methods,
         findings: ScanFindings::default(),
+        // bn-zjj3:
+        reproductions: teapot_api::commands::scan::ScanRepros::default(),
         passive: None,
         started: None,
         ended: None,
@@ -804,6 +812,8 @@ async fn prepare(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Prepared, Comm
             session: chosen.reference,
             active: flags.active,
             passive: passive_filter,
+            // bn-zjj3:
+            repro_max: flags.repro_max,
             report,
         },
         spec,
@@ -1203,6 +1213,8 @@ fn empty(row: &JobRow) -> ScanReport {
         units_left: None,
         methods: MethodSkips::default(),
         findings: ScanFindings::default(),
+        // bn-zjj3:
+        reproductions: teapot_api::commands::scan::ScanRepros::default(),
         passive: None,
         started: None,
         ended: None,

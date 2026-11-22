@@ -666,6 +666,22 @@ expression: pretty(schema)
             "minimum": 0,
             "type": "integer"
           },
+          "reproductions": {
+            "$ref": "#/$defs/ScanRepros",
+            "default": {
+              "budget": 0,
+              "ended": null,
+              "findings": 0,
+              "full": 0,
+              "full_by_reason": [],
+              "limit": 0,
+              "minimised": 0,
+              "order": [],
+              "partial": 0,
+              "sent": 0
+            },
+            "description": "The reproductions made at scan end (bn-zjj3)."
+          },
           "selection": {
             "$ref": "#/$defs/ScanSelection",
             "description": "What was selected."
@@ -685,7 +701,7 @@ expression: pretty(schema)
             "description": "Budgets and options."
           },
           "stage": {
-            "description": "Where it is: `planned`, `passive`, `probing`, `checking`, `done`.",
+            "description": "Where it is: `planned`, `passive`, `probing`, `checking`,\n`reproducing` (minimised reproductions, bn-zjj3), `done`.",
             "type": "string"
           },
           "started": {
@@ -735,6 +751,87 @@ expression: pretty(schema)
           "units",
           "methods",
           "findings"
+        ],
+        "type": "object"
+      },
+      "ScanRepros": {
+        "description": "The reproductions made at scan end (plan 9.7, bn-zjj3), inside the\nscan's own budget.\n\n`findings = minimised + full`. Findings are taken severity first\n(critical to info), then oldest first; `order` lists them as taken.",
+        "properties": {
+          "budget": {
+            "description": "The most requests the stage may send: `limit` for each work item\nthat ran.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ended": {
+            "description": "Why the stage stopped before every finding was taken (`budget`,\n`stopped`, `pass-stop`, `stage-budget`, ...); null when it did not.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "findings": {
+            "description": "Findings this scan found for the first time and gave a\nreproduction (or the reason it kept the full request).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "full": {
+            "description": "Findings that keep the full request.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "full_by_reason": {
+            "description": "Why the full request was kept, by reason: `method` (not GET or\nHEAD without `--methods all`), `no-condition`, `no-request`,\n`blocked`, `condition-not-met`, `nothing-to-remove`, `unsent`, `budget`,\n`stopped`, `stage-budget`, `repro-max-zero`, `not-run`.",
+            "items": {
+              "$ref": "#/$defs/ReasonCount"
+            },
+            "type": "array"
+          },
+          "limit": {
+            "description": "`[scan] repro-max`: the most requests one finding's reproduction\ntakes (the samples of its original included).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "minimised": {
+            "description": "Findings stored with a minimised request that still satisfies the\nfinding's condition (`detail.verify`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "order": {
+            "description": "Finding ids in the order reproductions were taken (the first\n[`LISTED`]).",
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "partial": {
+            "description": "Minimised results that stopped before the search ended (a budget, a\nstop or a ceiling): the request is smaller, not minimal.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sent": {
+            "description": "Requests the stage sent (counted in the scan's `sent`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "findings",
+          "minimised",
+          "full",
+          "full_by_reason",
+          "partial",
+          "sent",
+          "limit",
+          "budget",
+          "order"
         ],
         "type": "object"
       },

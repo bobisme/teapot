@@ -284,7 +284,11 @@ fn each_context_is_found_with_its_context_and_its_clean_twin_is_silent() {
         // payloads (the proof and its confirmation; the probe's own marker
         // is not sent again).
         assert_eq!(report["sent"], json!(sent), "{path}: {report}");
-        assert_eq!(sent, 3 + 3 + 2, "{path}: {report}");
+        // bn-zjj3: a finding now triggers the reproduction stage, whose sends
+        // are counted separately; the payload stage is still 3 baselines, 3
+        // probes and 2 payloads.
+        let repro = report["reproductions"]["sent"].as_u64().unwrap_or(0);
+        assert_eq!(sent - repro, 3 + 3 + 2, "{path}: {report}");
     }
 
     // The clean twins and the JSON page: nothing, and no payload where the
@@ -368,7 +372,10 @@ fn the_payloads_stay_inside_each_profile_and_the_estimate() {
         let (report, sent) = lab.scan(flow, profile);
         assert_eq!(report["state"], "completed", "{profile}: {report}");
         assert_eq!(report["sent"], json!(sent), "{profile}: {report}");
-        let payloads = sent.checked_sub(3 + 3).expect("the stages ran");
+        // bn-zjj3: subtract the reproduction stage's sends (counted separately
+        // in the report); the payload stage is what this test measures.
+        let repro = report["reproductions"]["sent"].as_u64().unwrap_or(0);
+        let payloads = sent.checked_sub(3 + 3 + repro).expect("the stages ran");
         assert!(
             payloads <= declared,
             "{profile}: {payloads} payloads of {declared}: {report}"

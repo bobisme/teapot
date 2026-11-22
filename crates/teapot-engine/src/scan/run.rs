@@ -27,8 +27,9 @@
 //! counted as not run (`ended`), and the result says how far it got, never
 //! `completed`.
 //!
-//! The reproductions of bn-zjj3 (`super::repro`) are not run yet: their
-//! requests are in the estimate's upper bound only.
+//! The reproductions of bn-zjj3 (`super::repro`) run last, in this job and
+//! inside its budget: their requests are in the estimate's upper bound, and
+//! the report's `reproductions` says what they did.
 //!
 //! [`Live`] holds the report of each running scan for `scan status` (no
 //! flow is read for it).
@@ -101,6 +102,9 @@ pub struct ScanJob {
     pub active: bool,
     /// The passive checks over these flows (`--passive`).
     pub passive: Option<Filter>,
+    // bn-zjj3:
+    /// `[scan] repro-max`: requests one finding's reproduction may take.
+    pub repro_max: u32,
     /// The report the job starts from (the plan's numbers in it).
     pub report: ScanReport,
 }
@@ -407,6 +411,8 @@ pub async fn run_in_job(
         session,
         active,
         passive,
+        // bn-zjj3:
+        repro_max,
         report,
     } = scan;
     let mut p = Progress {
@@ -598,6 +604,18 @@ pub async fn run_in_job(
         findings_of(engine, job.id().0, &mut p.report);
         p.counters(job);
         live.set(&p.report);
+    }
+    // bn-zjj3: reproductions at scan end, inside this job's budget.
+    if active {
+        "reproducing".clone_into(&mut p.report.stage);
+        live.set(&p.report);
+        let stage = super::repro::Stage {
+            repro_max,
+            work_ran: p.report.progress.work_ran,
+            methods: plan.methods,
+            session: session.clone(),
+        };
+        p.report.reproductions = super::repro::run_stage(cx, engine, job, &stage).await;
     }
     "done".clone_into(&mut p.report.stage);
     findings_of(engine, job.id().0, &mut p.report);

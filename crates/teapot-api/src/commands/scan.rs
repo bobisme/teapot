@@ -322,6 +322,45 @@ pub struct ScanFindings {
     pub ids: Vec<i64>,
 }
 
+/// The reproductions made at scan end (plan 9.7, bn-zjj3), inside the
+/// scan's own budget.
+///
+/// `findings = minimised + full`. Findings are taken severity first
+/// (critical to info), then oldest first; `order` lists them as taken.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanRepros {
+    /// Findings this scan found for the first time and gave a
+    /// reproduction (or the reason it kept the full request).
+    pub findings: u64,
+    /// Findings stored with a minimised request that still satisfies the
+    /// finding's condition (`detail.verify`).
+    pub minimised: u64,
+    /// Findings that keep the full request.
+    pub full: u64,
+    /// Why the full request was kept, by reason: `method` (not GET or
+    /// HEAD without `--methods all`), `no-condition`, `no-request`,
+    /// `blocked`, `condition-not-met`, `nothing-to-remove`, `unsent`, `budget`,
+    /// `stopped`, `stage-budget`, `repro-max-zero`, `not-run`.
+    pub full_by_reason: Vec<ReasonCount>,
+    /// Minimised results that stopped before the search ended (a budget, a
+    /// stop or a ceiling): the request is smaller, not minimal.
+    pub partial: u64,
+    /// Requests the stage sent (counted in the scan's `sent`).
+    pub sent: u64,
+    /// `[scan] repro-max`: the most requests one finding's reproduction
+    /// takes (the samples of its original included).
+    pub limit: u64,
+    /// The most requests the stage may send: `limit` for each work item
+    /// that ran.
+    pub budget: u64,
+    /// Why the stage stopped before every finding was taken (`budget`,
+    /// `stopped`, `pass-stop`, `stage-budget`, ...); null when it did not.
+    pub ended: Option<String>,
+    /// Finding ids in the order reproductions were taken (the first
+    /// [`LISTED`]).
+    pub order: Vec<i64>,
+}
+
 /// Points skipped for their method (lead decision: always said, with the
 /// command that includes them).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -357,7 +396,8 @@ pub struct ScanReport {
     /// Why it ended, when it did not complete (`budget-requests`,
     /// `operator`, `ceiling-reached`, ...).
     pub reason: Option<String>,
-    /// Where it is: `planned`, `passive`, `probing`, `checking`, `done`.
+    /// Where it is: `planned`, `passive`, `probing`, `checking`,
+    /// `reproducing` (minimised reproductions, bn-zjj3), `done`.
     pub stage: String,
     /// True when the plan ran to its end: every endpoint taken and no stop,
     /// budget or pass ended it, and at most half the endpoints blocked.
@@ -401,6 +441,9 @@ pub struct ScanReport {
     pub methods: MethodSkips,
     /// The findings it reported.
     pub findings: ScanFindings,
+    /// The reproductions made at scan end (bn-zjj3).
+    #[serde(default)]
+    pub reproductions: ScanRepros,
     /// What `--passive` did; null without it.
     pub passive: Option<ScanPassive>,
     /// When it started (RFC 3339); null with `--dry-run`.
