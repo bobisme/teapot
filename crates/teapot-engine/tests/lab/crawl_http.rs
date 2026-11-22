@@ -5,6 +5,13 @@
 //! names itself, a redirect loop), each ending within its budgets and
 //! saying what was cut.
 //!
+//! bn-1lsm: the retry rules in the crawl. An act-then-drop `GET` sent
+//! exactly twice (peer counter), linked and tagged, then failed; alice
+//! expired at the peer in the middle of a crawl (one more login, the crawl
+//! goes on); a login that does not log in (the crawl ends, the session
+//! paused, the units exact). alice's login macro is the testbed's form,
+//! run by `MacroLogin` (the macro runner, no Lua).
+//!
 //! The crawl runs as the engine runs it: `crawl::http::run_in_job` in a job
 //! of `Jobs`, every request through `SessionSend` over the replay client
 //! (a real pass file, the stop path, the window, a metered allocator, the
@@ -33,7 +40,9 @@ use teapot_core::flow::{
 };
 use teapot_core::html::Url;
 use teapot_core::scope::{Scope, ScopeEntry};
-use teapot_core::session::{LoggedOutRule, OriginPattern, Session, SessionName, SessionRef};
+use teapot_core::session::{
+    LoggedOutRule, MacroName, OriginPattern, Secret, SecretName, Session, SessionName, SessionRef,
+};
 use teapot_engine::allocator::{Allocator, COUNTER, SpendOn, StateDirSpender};
 use teapot_engine::capture::bus::{BusConfig, EventBus};
 use teapot_engine::clock::SharedClock;
@@ -44,10 +53,13 @@ use teapot_engine::gate::scope::ScopeSnapshot;
 use teapot_engine::gate::window::{RequestTime, Window};
 use teapot_engine::gate::{Gate, GateSettings, RelayPolicy};
 use teapot_engine::jobs::{JobOutcome, JobSpec, Jobs, JobsParts, MemoryRecords};
+use teapot_engine::macros::run::SecretSource;
 use teapot_engine::obs::counters::Counters;
 use teapot_engine::relay::http1::RelayParts;
 use teapot_engine::relay::loop_guard::OwnListeners;
 use teapot_engine::replay::{Message, ReplayClient, ReplayParts, ReplaySettings, Send as Replay};
+use teapot_engine::sessions::login::MacroLogin;
+use teapot_engine::sessions::sender::{RELOGIN_RETRY_TAG, RETRY_UNKNOWN_TAG};
 use teapot_engine::sessions::{SessionRequest, SessionSend, SessionSent, Sessions, WriterPersist};
 use teapot_engine::stop::{StopController, StopReason};
 use teapot_lab::clock::LabClock;
@@ -65,6 +77,7 @@ use teapot_store::project::{Acquired, ProjectDir};
 use teapot_store::query::FlowReader;
 use teapot_store::writer::WriterConfig;
 use teapot_testbed::endpoints::app::state;
+use teapot_testbed::server::Recorder;
 use time::OffsetDateTime;
 
 const PROXY: &str = "127.0.0.1:8080";
@@ -383,17 +396,94 @@ struct Ran<T> {
     flows: Vec<Flow>,
     /// Units used by the run.
     units: u64,
+    /// Requests the testbed read (its recorder).
+    peer: u64,
 }
 
 /// Serves the testbed at `ip`:80 on the virtual network.
-fn spawn_testbed(cx: &Cx, net: &VirtualNet, ip: &str) -> asupersync::runtime::TaskHandle<()> {
+fn spawn_testbed(
+    cx: &Cx,
+    net: &VirtualNet,
+    ip: &str,
+    recorder: Recorder,
+) -> asupersync::runtime::TaskHandle<()> {
     let listener = net.listen(sock(ip, 80));
     cx.spawn(move |scx| async move {
         name_task(&scx, "testbed");
-        teapot_testbed::server::serve(scx, listener, None, teapot_testbed::server::Recorder::new())
-            .await;
+        teapot_testbed::server::serve(scx, listener, None, recorder).await;
     })
     .expect("spawn testbed")
+}
+
+// ---- alice's login macro (bn-1lsm) -----------------------------------------------
+
+/// The testbed's password for alice.
+const PASSWORD: &str = "alice-pass-1";
+/// alice's login macro.
+const LOGIN: &str = "login-alice";
+/// alice's logged-out rule once she has a login: `/app/api/me` answers
+/// `401`, a page of the account area redirects to the sign-in page.
+const RULE: &str = "status:401 or (status:3xx and res.header:location=\"/app/login\")";
+
+/// The testbed's login form: the page (its single-use token), then the
+/// `POST`, as `sessions login` records it.
+fn login_macro() -> teapot_core::macros::Macro {
+    let text = format!(
+        r#"format = 1
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://{APP}/app/login"
+
+[[steps.extract]]
+name = "login_csrf"
+from = "css_selector"
+expr = "input[name=csrf_token]"
+
+[[steps]]
+state_changing = true
+
+[steps.request]
+method = "POST"
+url = "http://{APP}/app/login"
+headers = [
+    ["Content-Type", "application/x-www-form-urlencoded"],
+]
+body = {{ text = "username=alice&password={{{{secret:alice.password}}}}&csrf_token={{{{login_csrf}}}}&next=/app/account" }}
+"#
+    );
+    teapot_store::macros::parse(
+        LOGIN,
+        Path::new("lab.toml"),
+        &text,
+        &teapot_store::export::redact::Redactor::standard(),
+    )
+    .expect("macro")
+    .mac
+}
+
+/// alice's one secret, `password`.
+struct Password(&'static str);
+
+impl SecretSource for Password {
+    fn secret(&self, session: &SessionName, name: &SecretName) -> Result<Option<Secret>, String> {
+        Ok((session.as_str() == "alice" && name.as_str() == "password")
+            .then(|| Secret::new(self.0)))
+    }
+}
+
+/// Gives alice her login macro and [`RULE`].
+fn with_login(ctl: &Ctl) {
+    ctl.sender
+        .sessions()
+        .update(&alice_name(), |s| {
+            s.logged_out = Some(LoggedOutRule::new(RULE).expect("rule"));
+            s.login = Some(MacroName::new(LOGIN).expect("macro name"));
+        })
+        .expect("alice");
 }
 
 fn run<T, F, Fut>(seed: u64, scenario: F) -> Ran<T>
@@ -402,6 +492,23 @@ where
     F: FnOnce(Cx, Ctl) -> Fut + std::marker::Send + 'static,
     Fut: Future<Output = T> + std::marker::Send + 'static,
 {
+    run_as(seed, PASSWORD, scenario)
+}
+
+/// [`run`], with `password` as alice's secret for her login macro (used
+/// only when the scenario gives her one, [`with_login`]).
+#[allow(
+    clippy::too_many_lines,
+    reason = "the engine's parts built in order, as in the other lab files"
+)]
+fn run_as<T, F, Fut>(seed: u64, password: &'static str, scenario: F) -> Ran<T>
+where
+    T: std::marker::Send + 'static,
+    F: FnOnce(Cx, Ctl) -> Fut + std::marker::Send + 'static,
+    Fut: Future<Output = T> + std::marker::Send + 'static,
+{
+    let recorder = Recorder::new();
+    let peer = recorder.clone();
     let net = VirtualNet::new();
     let _hostile = net.peer(sock(HOSTILE_IP, 80), Peer::handler(serve_hostile));
     let store = Store::start();
@@ -426,7 +533,7 @@ where
         .trace_capacity(TRACE)
         .run(seed, move |cx| async move {
             let peers = net.start(&cx).expect("peers");
-            let mut origins = vec![spawn_testbed(&cx, &net, APP_IP)];
+            let mut origins = vec![spawn_testbed(&cx, &net, APP_IP, recorder)];
             let stop = StopController::new(gate.clone(), clock.clone());
             let window = Window::new(gate.clone(), stop.clone(), clock.clone(), TIME);
             let allocator = Allocator::with(
@@ -470,11 +577,18 @@ where
                 allocator,
                 capture: Some(capture),
                 bus: EventBus::new(BusConfig::default(), Counters::shared()),
-                clock,
+                clock: clock.clone(),
                 settings: ReplaySettings::new(TIME),
             });
+            let sender = SessionSend::new(client, sessions.clone());
+            sender.attach_login(Arc::new(MacroLogin::new(
+                vec![login_macro()],
+                Password(password),
+                jobs.clone(),
+                clock,
+            )));
             let ctl = Ctl {
-                sender: SessionSend::new(client, sessions.clone()),
+                sender,
                 jobs,
                 scope: gate.scope().clone(),
                 stop,
@@ -494,7 +608,12 @@ where
     let (out, units) = lab.output;
     let flows = store.finish();
     drop(dir);
-    Ran { out, flows, units }
+    Ran {
+        out,
+        flows,
+        units,
+        peer: peer.request_count(),
+    }
 }
 
 // ---- requests ----------------------------------------------------------------------
@@ -922,6 +1041,211 @@ fn the_first_logged_out_answer_ends_the_crawl_with_the_evidence() {
     assert!(seen.url.ends_with("/app/account"));
     // Nothing after the first logged-out answer.
     assert_eq!(ran.out.outcome.counters.sent, 1);
+}
+
+// ---- bn-1lsm: the retry rules in the crawl -----------------------------------------
+
+fn tagged(flow: &Flow, tag: &str) -> bool {
+    flow.annotations.tags.contains(tag)
+}
+
+fn answer_status(flow: &Flow) -> Option<u16> {
+    flow.response
+        .as_ref()
+        .and_then(|r| r.line.as_ref())
+        .map(|l| l.status)
+}
+
+#[test]
+fn an_unknown_outcome_get_is_sent_twice_linked_and_tagged_then_the_page_is_failed() {
+    let _turn = crate::testbed_spa::turn();
+    let before = state::counter("act_drop_get");
+    let ran = run(11, |cx, ctl| async move {
+        crawl(
+            &cx,
+            &ctl,
+            &format!("http://{APP}/app/api/act-drop"),
+            None,
+            50,
+        )
+        .await
+    });
+    // At the peer: the first and its one retry; the second unknown is final.
+    assert_eq!(
+        state::counter("act_drop_get") - before,
+        2,
+        "sent exactly twice"
+    );
+    let drops: Vec<&Flow> = ran
+        .flows
+        .iter()
+        .filter(|f| path_of(f) == "/app/api/act-drop")
+        .collect();
+    assert_eq!(drops.len(), 2, "two flows");
+    let (first, second) = (drops[0], drops[1]);
+    assert!(drops.iter().all(|f| f.origin == Origin::Crawl));
+    assert_eq!(second.parent, Some(first.id), "the retry is linked");
+    assert!(tagged(second, RETRY_UNKNOWN_TAG), "the retry is tagged");
+    assert!(!tagged(first, RETRY_UNKNOWN_TAG));
+    assert_eq!(answer_status(second), None, "no answer the second time");
+    let crawled = &ran.out;
+    assert!(crawled.failure.is_none(), "{:?}", crawled.failure);
+    assert_eq!(crawled.outcome.state.as_str(), "completed");
+    let report = &crawled.report;
+    assert_eq!(report.failed, 1, "the page is failed: {report:#?}");
+    let retries = report.retries.as_ref().expect("retries");
+    assert_eq!(retries.unknown_retried, 1);
+    assert_eq!((retries.relogins, retries.relogin_retried), (0, 0));
+    // The retry spent a unit of the crawl's job: every request the peer
+    // read is one of the job's units.
+    assert_eq!(crawled.outcome.counters.units, ran.peer);
+    assert_eq!(ran.units, ran.peer);
+    assert_eq!(report.units, crawled.outcome.counters.units);
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one crawl with the session expired in it, and what the bone asks of it"
+)]
+fn a_session_expired_mid_crawl_costs_one_login_and_the_crawl_still_reads_the_account_area() {
+    let _turn = crate::testbed_spa::turn();
+    let expired_before = state::counter("session_expired");
+    let ran = run(12, |cx, ctl| async move {
+        with_login(&ctl);
+        login(&cx, &ctl).await;
+        let logins = state::counter("login_ok");
+        let side = ctl.clone();
+        let watch = cx
+            .spawn(move |scx| async move {
+                // Expire alice at the peer once the crawl has sent a few.
+                for _ in 0..100_000 {
+                    let sent = side
+                        .jobs
+                        .status()
+                        .active
+                        .first()
+                        .map_or(0, |a| a.counters.sent);
+                    if sent >= 3 {
+                        let answer = Box::pin(side.sender.send(
+                            &scx,
+                            SessionRequest::new(send("POST", "/app/_expire", None), as_alice()),
+                        ))
+                        .await
+                        .expect("expire");
+                        return status(&answer);
+                    }
+                    asupersync::time::sleep(scx.now(), Duration::from_millis(1)).await;
+                }
+                None
+            })
+            .expect("spawn");
+        let crawled = crawl(
+            &cx,
+            &ctl,
+            &format!("http://{APP}/app/account"),
+            as_alice(),
+            400,
+        )
+        .await;
+        let mut watch = watch;
+        let expire_status = watch.join(&cx).await.unwrap_or(None);
+        (crawled, expire_status, state::counter("login_ok") - logins)
+    });
+    let (crawled, expired, more_logins) = &ran.out;
+    assert_eq!(*expired, Some(200), "alice was expired");
+    assert_eq!(state::counter("session_expired") - expired_before, 1);
+    assert_eq!(*more_logins, 1, "exactly one more login at the peer");
+    assert!(crawled.failure.is_none(), "{:?}", crawled.failure);
+    assert_eq!(
+        crawled.outcome.state.as_str(),
+        "completed",
+        "{:#?}",
+        crawled.report
+    );
+    let report = &crawled.report;
+    let retries = report.retries.as_ref().expect("retries");
+    assert_eq!(retries.relogins, 1, "{retries:?}");
+    assert_eq!(retries.relogin_retried, 1, "{retries:?}");
+    // The one retry after the login: tagged, a crawl flow, answered.
+    let again: Vec<&Flow> = ran
+        .flows
+        .iter()
+        .filter(|f| tagged(f, RELOGIN_RETRY_TAG))
+        .collect();
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].origin, Origin::Crawl);
+    assert_eq!(answer_status(again[0]), Some(200));
+    // The authenticated area was still read as alice.
+    let answered: Vec<String> = ran
+        .flows
+        .iter()
+        .filter(|f| f.origin == Origin::Crawl && answer_status(f) == Some(200))
+        .map(path_of)
+        .collect();
+    for page in [
+        "/app/account",
+        "/app/account/settings",
+        "/app/messages",
+        "/app/profile",
+        "/app/api/me",
+    ] {
+        assert!(
+            answered.iter().any(|p| p == page),
+            "{page} not read: {answered:#?}"
+        );
+    }
+    // The login's steps and the retry are units of the crawl's job: the
+    // peer read the manual login (2), the expire (1) and the job's units.
+    assert_eq!(ran.units, ran.peer);
+    assert_eq!(crawled.outcome.counters.units, ran.peer - 3);
+    assert_eq!(report.units, crawled.outcome.counters.units);
+}
+
+#[test]
+fn a_login_that_does_not_log_in_ends_the_crawl_paused_after_the_page_the_login_and_one_retry() {
+    let _turn = crate::testbed_spa::turn();
+    let failed_before = state::counter("login_failed");
+    let ok_before = state::counter("login_ok");
+    let ran = run_as(13, "not-the-password", |cx, ctl| async move {
+        with_login(&ctl);
+        let crawled = crawl(
+            &cx,
+            &ctl,
+            &format!("http://{APP}/app/account"),
+            as_alice(),
+            100,
+        )
+        .await;
+        let paused = ctl
+            .sender
+            .sessions()
+            .with(&alice_name(), Session::is_paused)
+            .expect("alice");
+        (crawled, paused)
+    });
+    let (crawled, paused) = &ran.out;
+    assert_eq!(state::counter("login_failed") - failed_before, 1);
+    assert_eq!(state::counter("login_ok"), ok_before);
+    assert!(paused, "the session is paused");
+    let failure = crawled.failure.as_ref().expect("the crawl failed");
+    assert_eq!(failure.reason, "session-logged-out");
+    assert!(failure.message.contains("paused"), "{}", failure.message);
+    assert_eq!(crawled.outcome.state.as_str(), "failed");
+    assert_eq!(
+        crawled.outcome.reason.as_deref(),
+        Some("session-logged-out")
+    );
+    let report = &crawled.report;
+    let seen = report.logged_out.as_ref().expect("the evidence");
+    assert!(seen.flow.is_some());
+    assert!(seen.url.ends_with("/app/account"), "{}", seen.url);
+    let retries = report.retries.as_ref().expect("retries");
+    assert_eq!((retries.relogins, retries.relogin_retried), (1, 1));
+    // Exactly: the page, the login's two steps, one retry; then nothing.
+    assert_eq!(crawled.outcome.counters.units, 1 + 2 + 1);
+    assert_eq!(ran.units, 4);
+    assert_eq!(ran.peer, 4);
 }
 
 #[test]

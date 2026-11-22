@@ -391,6 +391,17 @@ expression: pretty(schema)
             "minimum": 0,
             "type": "integer"
           },
+          "retries": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CrawlRetries"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the retry rules sent and ran for the crawl; absent when nothing\nwas retried and no login ran."
+          },
           "seeds": {
             "description": "The URLs it started from (target text: escaped at a terminal).",
             "items": {
@@ -490,6 +501,35 @@ expression: pretty(schema)
           "blocked_hosts",
           "units",
           "sitemap"
+        ],
+        "type": "object"
+      },
+      "CrawlRetries": {
+        "description": "bn-1lsm: what the retry rules (bn-k64x) did for a crawl. Every request\ncounted here was admitted in the crawl's job and spent its unit there.",
+        "properties": {
+          "relogin_retried": {
+            "description": "Requests sent again after a login (`retry:relogin`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "relogins": {
+            "description": "Logins of the session the crawl's sends ran (after a logged-out\nanswer), each counted with its steps in `units`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unknown_retried": {
+            "description": "`GET`s whose outcome was unknown, sent once more as a new flow linked\nto the first (`retry:outcome-unknown`); a second unknown outcome is\nfinal and the page is counted as failed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "unknown_retried",
+          "relogins",
+          "relogin_retried"
         ],
         "type": "object"
       },

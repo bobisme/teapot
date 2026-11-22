@@ -681,6 +681,44 @@ fn the_crawl_of_the_testbed_finds_every_http_endpoint_and_never_logs_out() {
     assert_eq!(row["state"], "budget", "{row:#}");
     assert_eq!(capped["crawl"]["state"], "budget", "{capped:#}");
 
+    // ---- bn-1lsm: an act-then-drop GET is sent once more; the status
+    // counts it (JSON, checked against the schema) and shows it in text
+    // (the anonymous crawl's status above, with no retry, has no line).
+    // Counted by this test's own testbed (the global counter is shared with
+    // the other tests of the binary).
+    let drops = || {
+        testbed
+            .recorder()
+            .connections()
+            .iter()
+            .flat_map(|c| c.targets.iter())
+            .filter(|t| t.as_str() == "GET /app/api/act-drop")
+            .count()
+    };
+    let drop_get = drops();
+    let act_drop = format!("http://{}/app/api/act-drop", w.testbed);
+    let dropped = w.crawl(
+        "start",
+        &[&act_drop, "--mode", "http", "--session", "none", "--wait"],
+        0,
+    );
+    let dropped_job = job_of(&dropped);
+    assert_eq!(drops(), drop_get + 2, "sent exactly twice: {dropped:#}");
+    let counted = w.crawl("status", &[&dropped_job.to_string()], 0);
+    assert_eq!(counted["crawl"]["state"], "completed", "{counted:#}");
+    assert_eq!(counted["crawl"]["failed"], 1, "{counted:#}");
+    assert_eq!(
+        counted["crawl"]["retries"]["unknown_retried"], 1,
+        "{counted:#}"
+    );
+    assert_eq!(counted["crawl"]["retries"]["relogins"], 0, "{counted:#}");
+    let text = w.text("status", &[&dropped_job.to_string()], 0);
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("retries ") && l.contains("unknown_retried=1")),
+        "{text}"
+    );
+
     // ---- crawl stop, with status while it runs
     let slow = [
         account.as_str(),

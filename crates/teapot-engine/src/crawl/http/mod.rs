@@ -4,7 +4,8 @@
 //! job's id and the linking page as parent; responses parsed
 //! (`teapot_core::{html, discover}`) into the frontier; challenge and
 //! `egress-blocked` count as blocked; a logged-out answer of the crawl's
-//! session ends the job with `session-logged-out` and the evidence.
+//! session is logged in again once by the sender, and ends the job with
+//! `session-logged-out` and the evidence only when that does not work.
 //!
 //! # One step
 //!
@@ -47,22 +48,39 @@
 //! max-kept-bytes, max-pages, per-shape, siblings, max-depth) above it.
 //! The page-to-flow map for parents holds at most [`MAX_PARENTS`] pages.
 //!
-//! # Not here yet
+//! # Retries and re-login (bn-1lsm)
 //!
-//! The one retry of an unknown-outcome `GET` and the re-login on a
-//! logged-out answer belong to the retry rules (bn-k64x). Until they land,
-//! an unknown outcome is a failed page, and the first logged-out answer
-//! ends the crawl.
+//! The retry rules of the session sender (`crate::sessions::sender`) run
+//! inside the send, and every request they make is admitted in the crawl's
+//! job (`JobRef::nested`): it spends a unit there and counts against the
+//! crawl's budgets.
 //!
-//! Owner: bn-32p3 (M4, notes/m4-layout.md).
+//! - A `GET` is sent with `SendOptions::retry_unknown_once`: an unknown
+//!   outcome is sent once more, as a new flow whose parent is the first and
+//!   tagged `retry:outcome-unknown`. The page is judged from the final
+//!   answer; a second unknown outcome is final and the page is failed. A
+//!   `POST` form is never sent twice.
+//! - A logged-out answer makes the sender run the session's login once (or
+//!   share one another send ran) and send a `GET` once more with the new
+//!   cookies (`retry:relogin`). When that answer is good the crawl goes on
+//!   from it. A request logged in again but not sent again (a `POST` form,
+//!   one already retried once) is a failed page, and the crawl goes on.
+//! - The crawl ends with `session-logged-out` and the evidence (the flow,
+//!   the rule, the login's line) only when the final answer is still
+//!   logged-out and the session is paused, or its login failed, was stopped
+//!   or could not run.
+//!
+//! [`CrawlReport::retries`] counts the retries and the logins.
+//!
+//! Owner: bn-32p3 (M4, notes/m4-layout.md); the retries: bn-1lsm.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use asupersync::Cx;
 use teapot_api::commands::crawl::{
-    Avoided, CrawlCut, CrawlReport, CrawlSettings, LISTED, LoggedOutSeen, LoginRedirect,
-    ReasonCount,
+    Avoided, CrawlCut, CrawlReport, CrawlRetries, CrawlSettings, LISTED, LoggedOutSeen,
+    LoginRedirect, ReasonCount,
 };
 use teapot_api::commands::sessions::{SessionUsed, WithheldHeaders};
 use teapot_api::registry::CommandError;
@@ -80,6 +98,7 @@ use crate::commands::requests::{base_request, parse_url};
 use crate::gate::scope::ScopeSnapshot;
 use crate::jobs::{AdmitError, JobRef, RequestTarget};
 use crate::replay::{Message, Outcome, Send};
+use crate::sessions::login::{LOGIN_SHARED, RELOGGED_IN};
 use crate::sessions::{SendOptions, SessionRequest, SessionSend, SessionSendError};
 use crate::stop::WorkKind;
 use crate::upstream::dial::Dial;
@@ -231,6 +250,8 @@ pub fn blank(
         started: None,
         ended: None,
         sitemap,
+        // bn-1lsm: the retry rules.
+        retries: None,
     }
 }
 
@@ -264,6 +285,8 @@ struct Tally {
     logged_out: Option<LoggedOutSeen>,
     /// Shown URL of a fetched page to its flow, for the parent link.
     parents: HashMap<String, FlowId>,
+    /// What the retry rules did (bn-1lsm).
+    retries: CrawlRetries,
 }
 
 fn clip(text: &str) -> String {
@@ -457,6 +480,7 @@ fn tally_fields(report: &mut CrawlReport, tally: &Tally, job: &JobRef) {
         names: tally.withheld.clone(),
         reason: teapot_core::session::ORIGIN_REFUSAL.to_owned(),
     });
+    report.retries = (!tally.retries.is_empty()).then(|| tally.retries.clone());
 }
 
 /// Seeds the frontier: each seed, and `robots.txt` and `sitemap.xml` of
@@ -618,7 +642,12 @@ async fn step<R: Resolve + 'static, D: Dial, S: teapot_core::crawl::InScope>(
     request.follow = 0;
     request.keep_answer = true;
     request.job = Some(job.id());
-    let options = SendOptions::default().in_job(job.clone());
+    let mut options = SendOptions::default().in_job(job.clone());
+    if item.method == Method::Get {
+        // An unknown outcome is sent once more, admitted in this job; a
+        // `POST` form never is (the retry rules).
+        options = options.retry_unknown_once();
+    }
     let answer = Box::pin(env.sender.send(
         cx,
         SessionRequest::new(request, session.cloned()).with_options(options),
@@ -682,7 +711,19 @@ async fn step<R: Resolve + 'static, D: Dial, S: teapot_core::crawl::InScope>(
     {
         tally.parents.insert(shown.clone(), flow);
     }
-    // bn-k64x: re-login
+    // What the retry rules did; `hop` and `sent.logged_out` are the final
+    // answer's (the retried send's, when there was one).
+    if sent
+        .unknown_retry
+        .as_ref()
+        .is_some_and(|r| r.second.is_some())
+    {
+        tally.retries.unknown_retried += 1;
+    }
+    if let Some(used) = &sent.relogin {
+        tally.retries.relogins += u64::from(used.ran);
+        tally.retries.relogin_retried += u64::from(used.retried);
+    }
     if let Some(out) = sent.logged_out {
         tally.logged_out = Some(LoggedOutSeen {
             url: clip(&shown),
@@ -690,13 +731,29 @@ async fn step<R: Resolve + 'static, D: Dial, S: teapot_core::crawl::InScope>(
             status: out.status,
             rule: out.rule.clone(),
         });
+        let relogged = sent.relogin.as_ref().is_some_and(|used| {
+            !used.paused && matches!(used.action.as_str(), RELOGGED_IN | LOGIN_SHARED)
+        });
+        if relogged {
+            // The session is logged in again and this request was not sent
+            // again (a `POST` form, or one already retried once): a failed
+            // page, and the crawl goes on with the new cookies.
+            tally.failed += 1;
+            return Step::Next;
+        }
+        // Paused, a login that failed or was stopped, or none to run: the
+        // crawl stops with the evidence.
         let flow = out
             .flow
             .map_or_else(|| "no flow".to_owned(), |f| format!("flow {}", f.0));
+        let relogin = sent
+            .relogin
+            .as_ref()
+            .map_or_else(String::new, |used| format!("; {}", used.line()));
         return Step::Fail(CrawlFailure {
             reason: "session-logged-out".to_owned(),
             message: format!(
-                "session {} answered logged out at {} ({flow}, rule {}); the crawl stopped",
+                "session {} answered logged out at {} ({flow}, rule {}){relogin}; the crawl stopped",
                 sent.session.as_deref().unwrap_or("-"),
                 clip(&shown),
                 out.rule
@@ -706,7 +763,8 @@ async fn step<R: Resolve + 'static, D: Dial, S: teapot_core::crawl::InScope>(
     match &hop.outcome {
         Outcome::Complete => {}
         Outcome::Unknown { .. } => {
-            // bn-k64x: retry once
+            // Unknown after its one retry (or not retried: a `POST`, or the
+            // retry was refused): final, a failed page.
             job.error();
             tally.failed += 1;
             return Step::Next;

@@ -42,9 +42,14 @@
 //! (`session-paused`), and a session whose origins do not cover the flow's
 //! destination is `skipped` (`session-origin`); nothing goes out for
 //! either. A session paused while the run goes is refused by the sender
-//! and is `skipped` the same way. A send the gate refuses is `blocked` with
-//! the refusal's reason and costs no unit (the admission is settled
-//! `refused`). An answer the pipeline classed as a challenge (`Hop::blocked`,
+//! and is `skipped` the same way. bn-1lsm: a logged-out answer is logged in
+//! again once by the sender and a GET sent once more (the retry rules,
+//! `crate::sessions::sender`); the cell is classified from that final
+//! answer. When the sender paused the session instead, that cell and every
+//! later one of the session are `skipped` (`session-paused`).
+//!
+//! A send the gate refuses is `blocked` with the refusal's reason and costs
+//! no unit (the admission is settled `refused`). An answer the pipeline classed as a challenge (`Hop::blocked`,
 //! bn-175c) is `blocked` (`challenge`); it is never read again for that.
 //!
 //! # References
@@ -399,6 +404,10 @@ enum Sent {
     Refused(String),
     /// The session is paused.
     Paused,
+    /// bn-1lsm: written, the answer was logged-out and the sender paused the
+    /// session (logged out again after its login and one retry, or no login
+    /// it can run in a job): the answer is not the session's to judge.
+    PausedBySend,
     /// The job stopped work on the host.
     HostBlocked,
     /// The job is over.
@@ -440,6 +449,8 @@ impl Sent {
             },
             Self::Refused(reason) => missed("blocked", &reason, false),
             Self::Paused => missed("skipped", reasons::SESSION_PAUSED, false),
+            // bn-1lsm: the request (and the login, and the retry) went.
+            Self::PausedBySend => missed("skipped", reasons::SESSION_PAUSED, true),
             Self::HostBlocked => missed("skipped", reasons::HOST_BLOCKED, false),
             Self::Ended(ended) => Missed {
                 ended: Some(ended),
@@ -586,9 +597,15 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
     admission.sent();
     let blocked = answered.blocked().cloned();
     job.record_block(&request_target.host, blocked.as_ref());
-    // bn-k64x: re-login. When the retry rules land, the sender logs a
-    // logged-out session in once and sends again; until then a logged-out
-    // candidate is `denied` (`logged-out`).
+    // bn-1lsm: the retry rules ran in the send. A logged-out answer was
+    // logged in again once and a GET sent once more: `answered` is that
+    // final answer (its hop, its flow, its logged-out verdict), and the cell
+    // is classified from it. When it was still logged-out and the session
+    // is paused now, the cell is `skipped` (`session-paused`), as is every
+    // later cell of the session (`before_send`).
+    if answered.relogin.as_ref().is_some_and(|used| used.paused) {
+        return Sent::PausedBySend;
+    }
     let logged_out = answered.logged_out.as_ref().map(|l| l.rule.clone());
     let Some(hop) = answered.replayed.hops.into_iter().next() else {
         job.error();
