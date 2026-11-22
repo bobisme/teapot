@@ -137,6 +137,12 @@ pub const TABLE: &[Entry] = &[
         observed: "not seen in the bn-2bfz lab; the variations service's endpoint",
     },
     Entry {
+        host: "content-autofill.googleapis.com",
+        paths: &[],
+        feature: "the autofill server's form-filling hints (`AutofillServerCommunication` is disabled)",
+        observed: "bn-11yf: 26 `CONNECT content-autofill.googleapis.com:443` in one headless crawl of the testbed SPA (Playwright's Chromium 1217), before `AutofillServerCommunication` was disabled (bn-1cnz)",
+    },
+    Entry {
         host: "accounts.google.com",
         paths: &["/ListAccounts", "/ListAccountsNoDict"],
         feature: "the Google account cookie manager (sign-in), listing the accounts signed in",
@@ -295,6 +301,8 @@ mod tests {
         assert!(host_entry("clients2.google.com").is_some());
         assert!(host_entry("CLIENTS2.google.com").is_some());
         assert!(host_entry("android.clients.google.com").is_some());
+        assert!(host_entry("content-autofill.googleapis.com").is_some());
+        assert!(request_entry("content-autofill.googleapis.com", b"/v1/pages:get").is_some());
         // Whole names only.
         assert!(host_entry("x.clients2.google.com").is_none());
         assert!(host_entry("google.com").is_none());

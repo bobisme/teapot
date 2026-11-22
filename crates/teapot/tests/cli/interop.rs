@@ -621,7 +621,7 @@ fn under_enforcement_a_headed_browser_is_refused_and_a_headless_one_gets_every_f
         "--proxy-bypass-list=<-loopback>",
         "--disable-background-networking",
         "--disable-component-update",
-        "--disable-features=DnsOverHttps,OptimizationHints,MediaRouter,Translate,WebRtcHideLocalIpsWithMdns,PreconnectToSearch,NetworkTimeServiceQuerying",
+        "--disable-features=DnsOverHttps,OptimizationHints,MediaRouter,Translate,WebRtcHideLocalIpsWithMdns,PreconnectToSearch,NetworkTimeServiceQuerying,AutofillServerCommunication",
     ] {
         assert!(argv.lines().any(|l| l == flag), "{flag} not in {argv}");
     }
