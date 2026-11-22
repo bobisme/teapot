@@ -1,5 +1,5 @@
  teapot  proxy offline  intercept -
- Flows │ Scripts │ Sitemap │ Sessions │ Findings
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads
  name               source   state       hooks  cmds   last error
  orders             user     running     1      1
  probe              project  untrusted   0      0

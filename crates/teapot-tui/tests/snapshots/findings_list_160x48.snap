@@ -1,5 +1,5 @@
  teapot shop  proxy :8080  intercept -
- Flows │ Scripts │ Sitemap │ Sessions │ Findings
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads
  critical 1 · high 2 · medium 1 · low 1 · info 1 · open · grouped
 CRITICAL · 1 finding                                                                    │ Detail (Tab: its flows)
  #1      firm      sqli.error                  POST shop.test/login password            │ #1 sqli.error finding 1

@@ -1,5 +1,5 @@
  teapot  proxy ?  intercept -
- Flows │ Scripts │ Sitemap │ Sessions │ Findings
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads
              # Host       Path               St│ Request   Response   Timing   N
                                                │No flow selected
                 ╭────────────────── Commands ──────────────────╮

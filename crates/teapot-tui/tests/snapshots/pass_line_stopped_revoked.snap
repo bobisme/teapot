@@ -1,6 +1,6 @@
  teapot shop  proxy :8080  intercept -     STOPPED pass-revoked - teapot resume
  pass example-2026-11  STOPPED pass-revoked - run: teapot resume
- Flows │ Scripts │ Sitemap │ Sessions │ Findings
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads
              # Host       Path               St│ Request   Response   Timing   N
                                                │No flow selected
                                                │

@@ -122,7 +122,7 @@ pub struct App {
     // bn-3u30: the Findings view.
     pub(crate) findings: crate::views::findings::FindingsView,
     // bn-26xc: the Leads view (and the flows with a lead, for the marker).
-
+    pub(crate) leads: crate::views::leads::LeadsView,
     // bn-20dy: the Jobs view.
 
     // bn-294t: the findings count for the header and the scan dialog.
@@ -191,7 +191,7 @@ impl App {
             // bn-3u30.
             findings: crate::views::findings::FindingsView::default(),
             // bn-26xc.
-
+            leads: crate::views::leads::LeadsView::default(),
             // bn-20dy.
 
             // bn-294t.
@@ -454,6 +454,9 @@ impl App {
                 }
 
                 // bn-26xc: the Leads view.
+                if self.shell.view() == crate::views::View::Leads {
+                    return crate::views::leads::on_mouse(self, &mouse);
+                }
 
                 // bn-20dy: the Jobs view.
 
@@ -505,7 +508,8 @@ impl App {
                 // bn-3u30: the Findings view.
                 batch.push(crate::views::findings::on_tick(self, dt));
 
-                // bn-26xc: the Leads view.
+                // bn-26xc: the Leads view (and the lead marker's read).
+                batch.push(crate::views::leads::on_tick(self, dt));
 
                 // bn-20dy: the Jobs view.
 
@@ -540,6 +544,7 @@ impl App {
                 batch.push(crate::views::findings::on_dirty(self));
 
                 // bn-26xc: the Leads view and the lead marker.
+                batch.push(crate::views::leads::on_dirty(self));
 
                 // bn-20dy: the Jobs view.
 
@@ -641,7 +646,7 @@ impl Model for App {
             // bn-3u30: the Findings view.
             crate::views::View::Findings => self.draw_findings(surface, areas.body),
             // bn-26xc: the Leads view.
-
+            crate::views::View::Leads => self.draw_leads(surface, areas.body),
             // bn-20dy: the Jobs view.
         }
         self.shell.draw_toasts(surface, areas.body);

@@ -1,5 +1,5 @@
  teapot shop  proxy :8080  intercept -  session: none
- Flows │ Scripts │ Sitemap │ Sessions │ Findings
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads
   Sessions   Matrix   Macros   Tab: next panel
  No sessions yet. Create one with teapot sessions create NAME (or capture a log…
 

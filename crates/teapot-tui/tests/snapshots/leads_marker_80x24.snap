@@ -1,0 +1,24 @@
+ teapot shop  proxy :8080  intercept -
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads
+             # Host       Path               St│ Request   Response   Timing   N
+            39 shop.test  /search           200│#42 GET https://shop.test/search
+            40 shop.test  /search           200│Not loaded: flows.show answered
+  ◆         41 shop.test  /search           200│
+  ◆         42 shop.test  /search           200│
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+
+                                                     0 hidden (noise) · n shows
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

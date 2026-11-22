@@ -1,0 +1,48 @@
+ teapot shop  proxy :8080  intercept -
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads
+ 4 leads · open · tested or not · best first
+ #2       9.0 w9  - lead.idor              GET shop.test/api/orders/{id} id  → teapot f…│ Detail
+ #1       8.0 w8  - lead.reflection        GET shop.test/search q  → teapot flows show …│ #2 lead.idor on /api/orders/{id}
+ #3       4.0 w8  t lead.reflection        GET shop.test/profile name  → teapot flows s…│ lead.idor · open · weight 9 · rank 9.0 · untested
+ #4       3.0 w3  - lead.cors              GET shop.test/api/me                         │ GET shop.test:443/api/orders/{id}
+                                                                                        │ point: id (scalar)
+                                                                                        │ seen 2 times · first 2026-11-21T10:00:00Z · last 2026-11-22T10:00:00Z…
+                                                                                        │
+                                                                                        │ Follow-up (Enter puts it on the : line)
+                                                                                        │   teapot flows show 42
+                                                                                        │
+                                                                                        │ Flows (1 flow)
+                                                                                        │   42 (o shows the first in Flows)
+                                                                                        │
+                                                                                        │ Details
+                                                                                        │   evidence: the value comes back unescaped
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+Enter follow-up to : · d dismiss · o flow · s state · t tested
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  Enter follow up  o flow  d dismiss  s state  t tested  Ctrl+r reread  1 flows  2 scripts  3 sitemap  ? help
