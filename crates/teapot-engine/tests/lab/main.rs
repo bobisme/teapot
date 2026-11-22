@@ -9,6 +9,8 @@ mod active_redirect;
 mod active_xss;
 // bn-3vn4: the bundled host-header and CORS checks through a real scan.
 mod active_host_cors;
+// bn-4xv0: the bundled SSTI arithmetic check through a real scan.
+mod active_ssti;
 mod allocator;
 mod authz_compare;
 mod capture;

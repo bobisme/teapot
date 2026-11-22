@@ -1380,6 +1380,9 @@ mod bundled_passive_tests;
 mod bundled_passive_tokens_tests;
 #[cfg(test)]
 mod bundled_xss_tests;
+// bn-4xv0:
+#[cfg(test)]
+mod bundled_ssti_tests;
 #[cfg(test)]
 mod passive_tests;
 #[cfg(test)]
