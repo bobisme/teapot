@@ -346,7 +346,7 @@ pub static SECTIONS: &[SectionEntry] = &[
     // bn-z0m3: scan::Scan (bn-zjj3 adds `repro-max` inside it).
     entry::<scan::Scan>(),
     // bn-hga0: checks::Checks.
-
+    entry::<checks::Checks>(),
     // bn-2zjr: report::Report.
     // (bn-ouw4: `mode` is a key of proxy::Proxy, below; no new section.)
     entry::<proxy::Proxy>(),        // bn-1kw

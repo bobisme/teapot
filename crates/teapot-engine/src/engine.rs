@@ -486,6 +486,9 @@ pub struct EngineCtx {
     /// is the registry of the running script set, rebuilt per generation.
     pub checks: crate::checks::Checks,
     // bn-hga0: the passive follower's handle and backlog (`crate::checks::passive`).
+    /// The passive check runner (bn-hga0): started after the first script
+    /// load; its backlog is `pending.passive_backlog`.
+    pub passive: Arc<crate::checks::passive::Passive>,
 
     // bn-89xq: the findings recorder (`crate::findings`) and its event sender.
     /// The one writer of findings (bn-89xq): active, passive, lead and
@@ -593,6 +596,7 @@ impl EngineCtx {
         health.macro_recording = self.macro_recorder.status();
         // M5 (notes/m5-layout.md): status fields, one slot per bone.
         // bn-hga0: `pending.passive_backlog`.
+        health.pending.passive_backlog = self.passive.backlog();
 
         // bn-gmw9: the disabled checks and lead rules (`Health::disabled`).
 
@@ -1199,6 +1203,14 @@ pub fn run(
 
     // bn-hga0: start the passive follower behind the writer (after the
     // registry, the recorder and the leads engine; `[checks]`).
+    // Made here, started after the first script load below. `[checks]` was
+    // range-checked when the file was read.
+    let passive = Arc::new(crate::checks::passive::Passive::new(
+        config
+            .section::<teapot_store::config::checks::Checks>()?
+            .resolve()
+            .unwrap_or_default(),
+    ));
 
     let engine_ctx = Arc::new(EngineCtx {
         instance: instance.clone(),
@@ -1274,6 +1286,7 @@ pub fn run(
         // bn-2324: the check registry.
         checks: crate::checks::Checks::new(),
         // bn-hga0: the passive follower.
+        passive,
 
         // bn-89xq: the findings recorder.
         findings,
@@ -1340,6 +1353,9 @@ pub fn run(
             tracing::error!(error = %e, "the scripts did not load");
         }
     }
+    // bn-hga0: the passive follower starts once the first load is in, so
+    // the first flows meet the loaded checks (`crate::checks::passive`).
+    engine_ctx.passive.start(&engine_ctx);
     // bn-2g9: the connector admits through the loop guard and the gate.
     let upstream_tls = match UpstreamTls::new(clock.clone(), &TrustSettings::system()) {
         Ok(tls) => Some(tls),
@@ -1581,6 +1597,7 @@ pub fn run(
                 stop_ctx.discovery.shutdown();
                 // M5 (notes/m5-layout.md): teardown steps, one slot per bone.
                 // bn-hga0: stop the passive follower (it resumes from its watermark).
+                stop_ctx.passive.shutdown();
             },
         )
         .await;

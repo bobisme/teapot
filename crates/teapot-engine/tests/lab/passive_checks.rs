@@ -1,6 +1,738 @@
 //! Lab tests of the passive runner (`teapot_engine::checks::passive`).
 //!
-//! No
-//! byte at any peer from a passive `t.http.send`, out-of-scope and scan
-//! flows get no call, an instruction limit does not stop the next flow, the
-//! watermark survives a kill. Owner: bn-hga0 (M5, notes/m5-layout.md).
+//! No byte at any peer from a passive `t.http.send`, out-of-scope and scan
+//! flows get no call, an untrusted project check never runs, an
+//! instruction or time limit does not stop the next flow, capture's writer
+//! steps are the same with five checks burning their budgets, and the
+//! watermark survives a kill -9 with no flow skipped and none reported
+//! twice. Owner: bn-hga0 (M5, notes/m5-layout.md).
+//!
+//! Each test runs a real engine (`engine::run`) on its own threads with
+//! user scripts from a private XDG config directory (user scripts need no
+//! trust), traffic through the proxy to the testbed on loopback, and
+//! commands over the real control socket. A real-runtime test like
+//! `lua_cmd.rs`: the only waits are hang guards (rule 11).
+
+use std::io::{BufRead as _, Read as _, Write as _};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use std::sync::atomic::AtomicBool;
+use teapot_api::registry::{ClientKind, CollectItems, Confirmation};
+use teapot_api::socket::client::{ClientConfig, Connection};
+use teapot_api::socket::protocol::Hello;
+use teapot_core::dirs::Env;
+use teapot_core::flow::{Destination, Origin, Scheme};
+
+use teapot_engine::checks::passive::{
+    CheckCounters, PassiveStatus, ReplayReport, ReplayRequest, replay,
+};
+use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
+use teapot_engine::replay::{Message, Send};
+use teapot_store::open::open_read;
+use teapot_store::project::ProjectDir;
+use teapot_testbed::server::Testbed;
+
+/// A hang guard for every wait in this file, not a performance bound.
+const GUARD: Duration = Duration::from_secs(90);
+
+struct Running {
+    started: Started,
+    thread: JoinHandle<Result<Stopped, EngineError>>,
+}
+
+/// Writes the project, its config and the user scripts under `root`.
+fn layout(root: &Path, checks: &str, scripts: &[(&str, &str)]) -> PathBuf {
+    let project = root.join("p");
+    std::fs::create_dir_all(project.join(".teapot")).expect("project dir");
+    std::fs::create_dir_all(root.join("run")).expect("run dir");
+    let dir = root.join("config/teapot/scripts");
+    std::fs::create_dir_all(&dir).expect("scripts dir");
+    for (name, text) in scripts {
+        std::fs::write(dir.join(format!("{name}.lua")), text).expect("script");
+    }
+    std::fs::write(
+        project.join(".teapot/config.toml"),
+        format!("[proxy]\nport = 0\nworkers = 2\n\n[checks]\n{checks}"),
+    )
+    .expect("config");
+    project
+}
+
+fn options(root: &Path, project: &Path) -> EngineOptions {
+    let env = Env::new()
+        .with("XDG_RUNTIME_DIR", root.join("run"))
+        .with("XDG_DATA_HOME", root.join("data"))
+        .with("XDG_STATE_HOME", root.join("state"))
+        .with("XDG_CONFIG_HOME", root.join("config"));
+    let mut options = EngineOptions::new(ProjectDir::new(project), env);
+    options.handle_signals = false;
+    options.log = None;
+    options
+}
+
+impl Running {
+    fn start(root: &Path, project: &Path) -> Self {
+        let opts = options(root, project);
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            engine::run(opts, |started| {
+                tx.send(started.clone()).expect("send started");
+            })
+        });
+        let started = rx.recv_timeout(GUARD).expect("the engine started");
+        Self { started, thread }
+    }
+
+    fn ok(&self, command: &str, args: &Value) -> Value {
+        ok(&self.started, command, args)
+    }
+
+    fn passive(&self) -> PassiveStatus {
+        self.started.engine.passive.status()
+    }
+
+    fn counters(&self, check: &str) -> CheckCounters {
+        self.passive()
+            .checks
+            .get(check)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Waits until `n` flows are stored and the runner has decided every
+    /// one of them.
+    fn settle(&self, n: u64) -> PassiveStatus {
+        let deadline = Instant::now() + GUARD;
+        loop {
+            let s = self.passive();
+            if s.newest >= n && s.decided >= s.newest && s.watermark >= s.newest {
+                return s;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the runner never caught up: {s:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn stop(self) {
+        self.started.shutdown.request();
+        self.thread
+            .join()
+            .expect("engine thread")
+            .expect("engine stopped cleanly");
+    }
+}
+
+fn ok(started: &Started, command: &str, args: &Value) -> Value {
+    let mut conn = Connection::connect(
+        &started.control_socket,
+        &Hello::new(ClientKind::Cli, None),
+        &ClientConfig::default(),
+    )
+    .expect("control socket");
+    conn.call(
+        command,
+        args,
+        Confirmation::Yes,
+        &mut CollectItems::default(),
+    )
+    .unwrap_or_else(|e| panic!("{command}: {e:?}"))
+    .value
+}
+
+/// One GET through the proxy to `host` (an authority naming `origin`'s
+/// port); the status code.
+fn get(listener: SocketAddr, host: &str, path: &str) -> u16 {
+    let mut stream = TcpStream::connect(listener).expect("connect");
+    stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+    write!(
+        stream,
+        "GET http://{host}{path} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n\r\n"
+    )
+    .expect("write");
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).expect("read");
+    let head = String::from_utf8_lossy(&reply);
+    head.get(9..12)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("not a response: {head}"))
+}
+
+/// One request sent by teapot itself as origin `scan` (what a scan job's
+/// sends record), through the engine's replay client.
+fn send_as_scan(started: &Started, origin: SocketAddr) {
+    let engine = std::sync::Arc::clone(&started.engine);
+    let (tx, rx) = mpsc::channel();
+    started
+        .engine
+        .tasks
+        .0
+        .try_spawn_with_cx(move |cx| async move {
+            let raw = format!(
+                "GET /hello?from=scan HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"
+            );
+            let mut send = Send::replay(
+                Message::Raw(raw.into_bytes()),
+                Destination {
+                    scheme: Scheme::Http,
+                    host: origin.ip().to_string(),
+                    port: origin.port(),
+                },
+                None,
+            );
+            send.origin = Origin::Scan;
+            let _ = tx.send(engine.replay.send(&cx, &send).await.is_ok());
+        })
+        .expect("spawn");
+    assert!(rx.recv_timeout(GUARD).expect("sent"), "the scan send");
+}
+
+/// Flows in the store, with their origins.
+fn origins(project: &Path) -> Vec<String> {
+    let conn = open_read(&ProjectDir::new(project)).expect("reader");
+    let mut stmt = conn
+        .prepare("SELECT origin FROM flows ORDER BY id")
+        .expect("prepare");
+    stmt.query_map([], |r| r.get::<_, String>(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows")
+}
+
+fn wait_for_flows(project: &Path, n: usize) {
+    let deadline = Instant::now() + GUARD;
+    while origins(project).len() < n {
+        assert!(Instant::now() < deadline, "{n} flows were never stored");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+// ---- (a), (b): no byte at any peer; out of scope, scan and untrusted get nothing ------
+
+/// The checks of the first test: a send that is not caught, a send whose
+/// error is caught and judged, and a counter.
+fn senders(peer: SocketAddr) -> String {
+    format!(
+        r#"local t = require("teapot")
+t.check.passive{{
+  id = "lab.sends", title = "Sends", severity = "info",
+  run = function(flow)
+    t.http.send{{ method = "GET", url = "http://{peer}/from-a-passive-check" }}
+  end,
+}}
+t.check.passive{{
+  id = "lab.shape", title = "Judges the error", severity = "info",
+  run = function(flow)
+    local ok, e = pcall(t.http.send, {{ method = "GET", url = "http://{peer}/again" }})
+    assert(not ok, "a passive send succeeded")
+    assert(type(e) == "table", "the error is a table")
+    assert(e.code == 1 and e.reason == "not-in-passive", "code and reason")
+    assert(type(e.message) == "string" and e.message:find("t.http.send", 1, true), "message")
+    assert(e.fix == nil, "no fix")
+    assert(tostring(e) == e.message, "tostring is the message")
+  end,
+}}
+t.check.passive{{
+  id = "lab.count", title = "Counts", severity = "info",
+  run = function(flow) return nil end,
+}}
+"#
+    )
+}
+
+const UNTRUSTED: &str = r#"local t = require("teapot")
+t.check.passive{
+  id = "lab.untrusted", title = "Never runs", severity = "high",
+  run = function(flow) return { detail = { ran = true } } end,
+}
+"#;
+
+#[test]
+fn two_hundred_passive_sends_reach_no_peer_and_only_in_scope_proxy_flows_are_checked() {
+    const IN_SCOPE: u64 = 200;
+    const OUT_OF_SCOPE: u64 = 5;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let testbed = Testbed::start().expect("testbed");
+    let origin = testbed.http_addr();
+    // A second peer that only the checks name: it must see nothing.
+    let other = Testbed::start().expect("other testbed");
+    let script = senders(other.http_addr());
+    let project = layout(tmp.path(), "", &[("senders", &script)]);
+    // A project check, not trusted: never loaded, never called.
+    let scripts = ProjectDir::new(&project).scripts_dir();
+    std::fs::create_dir_all(&scripts).expect("project scripts");
+    std::fs::write(scripts.join("untrusted.lua"), UNTRUSTED).expect("untrusted");
+    let engine = Running::start(tmp.path(), &project);
+    engine.ok("scope.add", &json!({"target": "127.0.0.1"}));
+
+    let listener = engine.started.listener;
+    for i in 0..IN_SCOPE {
+        assert_eq!(
+            get(listener, &origin.to_string(), &format!("/hello?n={i}")),
+            200
+        );
+    }
+    // `localhost` is not in scope; the same testbed answers.
+    let outside = format!("localhost:{}", origin.port());
+    for i in 0..OUT_OF_SCOPE {
+        assert_eq!(get(listener, &outside, &format!("/hello?out={i}")), 200);
+    }
+    send_as_scan(&engine.started, origin);
+    let total = IN_SCOPE + OUT_OF_SCOPE + 1;
+    wait_for_flows(&project, usize::try_from(total).expect("small"));
+    let status = engine.settle(total);
+
+    // The peers saw exactly the traffic sent above: one request per flow
+    // at the testbed (over pooled connections), nothing at the other peer.
+    let rec = testbed.recorder();
+    assert_eq!(rec.request_count(), total, "{status:?}");
+    assert!(u64::try_from(rec.connection_count()).expect("small") <= total);
+    assert_eq!(other.recorder().connection_count(), 0);
+    assert_eq!(other.recorder().bytes_in(), 0);
+    // No flow for any refused send.
+    let stored = origins(&project);
+    assert_eq!(
+        u64::try_from(stored.len()).expect("small"),
+        total,
+        "{stored:?}"
+    );
+    assert_eq!(stored.iter().filter(|o| *o == "scan").count(), 1);
+
+    // 200 uncaught not-in-passive failures, counted for the check.
+    let sends = engine.counters("lab.sends");
+    assert_eq!(
+        (sends.calls, sends.failures, sends.not_in_passive),
+        (IN_SCOPE, IN_SCOPE, IN_SCOPE),
+        "{sends:?}"
+    );
+    assert_eq!(sends.last_failure.as_deref(), Some("not-in-passive"));
+    // The error is the documented table, every time.
+    let shape = engine.counters("lab.shape");
+    assert_eq!(
+        (shape.calls, shape.ok, shape.failures),
+        (IN_SCOPE, IN_SCOPE, 0),
+        "{shape:?}"
+    );
+    // One call per in-scope proxy flow: none for localhost, none for the
+    // scan flow, none from the untrusted project script.
+    let count = engine.counters("lab.count");
+    assert_eq!((count.calls, count.ok), (IN_SCOPE, IN_SCOPE), "{count:?}");
+    assert_eq!(status.flows_checked, IN_SCOPE, "{status:?}");
+    assert_eq!(status.skipped_out_of_scope, OUT_OF_SCOPE, "{status:?}");
+    assert_eq!(status.skipped_origin, 1, "{status:?}");
+    assert!(!status.checks.contains_key("lab.untrusted"), "{status:?}");
+    let listed = engine.ok("checks.list", &json!({}));
+    assert!(
+        !listed.to_string().contains("\"lab.untrusted\""),
+        "an untrusted project script registers nothing: {listed}"
+    );
+    // `proxy status` shows the backlog.
+    let health = serde_json::to_value(engine.started.engine.health()).expect("json");
+    assert_eq!(health["pending"]["passive_backlog"], 0, "{health}");
+    engine.stop();
+}
+
+#[test]
+fn passive_origins_checks_scan_flows_too() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let testbed = Testbed::start().expect("testbed");
+    let origin = testbed.http_addr();
+    let script = senders(testbed.http_addr());
+    let project = layout(
+        tmp.path(),
+        "passive-origins = true\n",
+        &[("senders", &script)],
+    );
+    let engine = Running::start(tmp.path(), &project);
+    engine.ok("scope.add", &json!({"target": "127.0.0.1"}));
+    assert_eq!(
+        get(engine.started.listener, &origin.to_string(), "/hello"),
+        200
+    );
+    send_as_scan(&engine.started, origin);
+    wait_for_flows(&project, 2);
+    let status = engine.settle(2);
+    assert_eq!(
+        (status.flows_checked, status.skipped_origin),
+        (2, 0),
+        "{status:?}"
+    );
+    assert_eq!(engine.counters("lab.count").calls, 2);
+    assert_eq!(
+        testbed.recorder().request_count(),
+        2,
+        "the checks sent nothing"
+    );
+    engine.stop();
+}
+
+/// Runs [`replay`] on the engine's runtime.
+fn run_replay(started: &Started, filter: &str, limit: u64, cancel: bool) -> ReplayReport {
+    let engine = std::sync::Arc::clone(&started.engine);
+    let filter = teapot_core::filter::parse(filter).expect("filter");
+    let (tx, rx) = mpsc::channel();
+    started
+        .engine
+        .tasks
+        .0
+        .try_spawn_with_cx(move |cx| async move {
+            let stop = AtomicBool::new(cancel);
+            let request = ReplayRequest {
+                filter,
+                limit,
+                job: None,
+            };
+            let mut seen = 0u64;
+            let out = replay(&cx, &engine, request, &stop, |r| seen = r.checked).await;
+            let _ = tx.send(out.inspect(|r| {
+                assert_eq!(seen, r.checked, "progress saw every flow");
+            }));
+        })
+        .expect("spawn");
+    rx.recv_timeout(GUARD)
+        .expect("replayed")
+        .expect("replay ran")
+}
+
+#[test]
+fn a_history_replay_is_bounded_cancellable_and_sends_nothing() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let testbed = Testbed::start().expect("testbed");
+    let origin = testbed.http_addr();
+    let script = senders(testbed.http_addr());
+    let project = layout(tmp.path(), "", &[("senders", &script)]);
+    let engine = Running::start(tmp.path(), &project);
+    engine.ok("scope.add", &json!({"target": "127.0.0.1"}));
+    for i in 0..4 {
+        assert_eq!(
+            get(
+                engine.started.listener,
+                &origin.to_string(),
+                &format!("/hello?n={i}")
+            ),
+            200
+        );
+    }
+    send_as_scan(&engine.started, origin);
+    wait_for_flows(&project, 5);
+    engine.settle(5);
+    let before = engine.counters("lab.count").calls;
+    // Everything: the four proxy flows; the scan flow is skipped.
+    let all = run_replay(&engine.started, "status:200", 100, false);
+    assert_eq!(
+        (all.checked, all.skipped, all.limited, all.cancelled),
+        (4, 1, false, false),
+        "{all:?}"
+    );
+    // Bounded.
+    let two = run_replay(&engine.started, "status:200", 2, false);
+    assert_eq!((two.checked, two.limited), (2, true), "{two:?}");
+    // Cancelled before the first flow.
+    let none = run_replay(&engine.started, "status:200", 100, true);
+    assert_eq!((none.checked, none.cancelled), (0, true), "{none:?}");
+    assert_eq!(engine.counters("lab.count").calls, before + 6);
+    assert_eq!(engine.counters("lab.sends").not_in_passive, before + 6);
+    assert_eq!(
+        testbed.recorder().request_count(),
+        5,
+        "the replay sent nothing"
+    );
+    assert_eq!(
+        engine.passive().watermark,
+        5,
+        "the watermark is the follower's"
+    );
+    engine.stop();
+}
+
+// ---- (c): budgets, and capture unchanged -------------------------------------------
+
+/// Five checks that burn their budgets (or none, `methods = {"PUT"}` on GET
+/// traffic), so both runs load the same files.
+fn burners(method: &str) -> String {
+    format!(
+        r#"local t = require("teapot")
+t.check.passive{{
+  id = "lab.a-spin", title = "Spins", severity = "info", methods = {{ "{method}" }},
+  run = function(flow) local n = 0 while true do n = n + 1 end end,
+}}
+t.check.passive{{
+  id = "lab.b-burn", title = "Burns time in native calls", severity = "info", methods = {{ "{method}" }},
+  run = function(flow)
+    for _ = 1, 1000000000 do local s = string.rep("a", 1024 * 1024) end
+  end,
+}}
+t.check.passive{{
+  id = "lab.c-send", title = "Sends", severity = "info", methods = {{ "{method}" }},
+  run = function(flow) t.http.send{{ method = "GET", url = "http://127.0.0.1:9/x" }} end,
+}}
+t.check.passive{{
+  id = "lab.d-parse", title = "Parses the page again and again", severity = "info", methods = {{ "{method}" }},
+  run = function(flow)
+    local body = flow.response and flow.response.body or "<p>x</p>"
+    while true do local doc = t.html.parse(body); doc:select("p") end
+  end,
+}}
+t.check.passive{{
+  id = "lab.e-count", title = "Counts", severity = "info", methods = {{ "{method}" }},
+  run = function(flow) return nil end,
+}}
+"#
+    )
+}
+
+/// Runs `n` flows through an engine with `scripts`; the writer's numbers.
+fn capture_run(n: u64, method: &str, after: impl FnOnce(&Running)) -> (u64, u64, u64) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let testbed = Testbed::start().expect("testbed");
+    let origin = testbed.http_addr();
+    let script = burners(method);
+    let project = layout(
+        tmp.path(),
+        "passive-instructions = 100000\npassive-time-ms = 50\n",
+        &[("burners", &script)],
+    );
+    let engine = Running::start(tmp.path(), &project);
+    engine.ok("scope.add", &json!({"target": "127.0.0.1"}));
+    for i in 0..n {
+        assert_eq!(
+            get(
+                engine.started.listener,
+                &origin.to_string(),
+                &format!("/hello?n={i}")
+            ),
+            200
+        );
+    }
+    wait_for_flows(&project, usize::try_from(n).expect("small"));
+    engine.settle(n);
+    after(&engine);
+    let health = serde_json::to_value(engine.started.engine.health()).expect("json");
+    let writer = &health["capture"]["writer"];
+    let numbers = (
+        writer["committed_records"].as_u64().expect("records"),
+        writer["rejected_records"].as_u64().expect("rejected"),
+        writer["full_events"].as_u64().expect("full"),
+    );
+    engine.stop();
+    numbers
+}
+
+#[test]
+fn checks_that_burn_their_budgets_fail_alone_and_capture_writes_the_same() {
+    const N: u64 = 30;
+    let quiet = capture_run(N, "PUT", |engine| {
+        assert!(engine.passive().checks.values().all(|c| c.calls == 0));
+    });
+    let busy = capture_run(N, "GET", |engine| {
+        let spin = engine.counters("lab.a-spin");
+        assert_eq!((spin.calls, spin.instruction_limits), (N, N), "{spin:?}");
+        let burn = engine.counters("lab.b-burn");
+        assert_eq!(burn.calls, N, "{burn:?}");
+        assert_eq!(burn.failures, N, "{burn:?}");
+        assert!(
+            burn.timeouts > 0,
+            "native calls are bounded by time: {burn:?}"
+        );
+        let send = engine.counters("lab.c-send");
+        assert_eq!((send.calls, send.not_in_passive), (N, N), "{send:?}");
+        let parse = engine.counters("lab.d-parse");
+        assert_eq!((parse.calls, parse.failures), (N, N), "{parse:?}");
+        // The next check, and the next flow, still ran every time.
+        let count = engine.counters("lab.e-count");
+        assert_eq!((count.calls, count.ok), (N, N), "{count:?}");
+    });
+    // Capture's steps at the writer: the same records, none rejected,
+    // never a full queue.
+    assert_eq!(busy, quiet, "(committed, rejected, full events)");
+    assert_eq!((busy.1, busy.2), (0, 0));
+}
+
+// ---- (d): a kill between a finding and the watermark -----------------------------------
+
+const KILL_CHILD_VAR: &str = "TEAPOT_PASSIVE_KILL_CHILD";
+
+/// Reports on every flow; then, on `/hold`, a second check reads in a loop
+/// (each read a yield, so only the passive budgets end it), so the first
+/// check's finding of that flow is stored while the watermark is still
+/// below it.
+const REPORTER: &str = r#"local t = require("teapot")
+t.check.passive{
+  id = "lab.a-report", title = "Reports every flow", severity = "low",
+  run = function(flow)
+    return { detail = { kind = "seen" }, note = { path = flow.request.path } }
+  end,
+}
+t.check.passive{
+  id = "lab.b-hold", title = "Holds on /hold", severity = "info",
+  run = function(flow)
+    if flow.request.path == "/hold" then
+      while true do t.flows.get(tostring(flow.id)) end
+    end
+  end,
+}
+"#;
+
+const FLOWS_BEFORE_HOLD: u64 = 5;
+
+fn db_numbers(project: &Path) -> (u64, u64, u64, u64) {
+    let conn = open_read(&ProjectDir::new(project)).expect("reader");
+    let one = |sql: &str| -> u64 {
+        conn.query_row(sql, [], |r| r.get::<_, i64>(0))
+            .map_or(0, |v| u64::try_from(v).unwrap_or(0))
+    };
+    (
+        one("SELECT count(*) FROM findings WHERE check_id = 'lab.a-report'"),
+        one("SELECT count(*) FROM finding_evidence"),
+        one("SELECT count(DISTINCT flow) FROM finding_evidence"),
+        one("SELECT watermark FROM passive_state"),
+    )
+}
+
+/// The child: an engine that captures the flows and is killed by the
+/// parent while `lab.b-hold` spins on the last one.
+#[test]
+#[ignore = "run by the kill -9 test in a child process"]
+fn passive_kill_child() {
+    let Some(dir) = std::env::var_os(KILL_CHILD_VAR) else {
+        return;
+    };
+    let root = PathBuf::from(dir);
+    let project = root.join("p");
+    let origin: SocketAddr = std::env::var("TEAPOT_PASSIVE_KILL_ORIGIN")
+        .expect("origin")
+        .parse()
+        .expect("addr");
+    let _ = engine::run(options(&root, &project), move |started| {
+        let started = started.clone();
+        std::thread::spawn(move || {
+            ok(&started, "scope.add", &json!({"target": "127.0.0.1"}));
+            for i in 0..FLOWS_BEFORE_HOLD {
+                get(
+                    started.listener,
+                    &origin.to_string(),
+                    &format!("/hello?n={i}"),
+                );
+            }
+            get(started.listener, &origin.to_string(), "/hold");
+            let hold = FLOWS_BEFORE_HOLD + 1;
+            let deadline = Instant::now() + GUARD;
+            loop {
+                let (_, evidence, _, watermark) = db_numbers(&project);
+                if evidence == hold && watermark < hold {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "the hold never came");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            println!("READY");
+            std::io::stdout().flush().expect("flush");
+        });
+    });
+}
+
+#[test]
+fn a_kill_between_a_finding_and_the_watermark_checks_again_without_a_second_report() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let testbed = Testbed::start().expect("testbed");
+    let project = layout(
+        tmp.path(),
+        "passive-instructions = 1000000000\npassive-time-ms = 60000\n",
+        &[("reporter", REPORTER)],
+    );
+    let mut child = Command::new(std::env::current_exe().expect("exe"))
+        .args([
+            "--exact",
+            "passive_checks::passive_kill_child",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(KILL_CHILD_VAR, tmp.path())
+        .env(
+            "TEAPOT_PASSIVE_KILL_ORIGIN",
+            testbed.http_addr().to_string(),
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn child");
+    let stdout = child.stdout.take().expect("stdout");
+    let (tx, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    loop {
+        let Ok(line) = lines.recv_timeout(GUARD) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the child never held");
+        };
+        if line.contains("READY") {
+            break;
+        }
+    }
+    // kill -9, with every flow's finding stored and the watermark below
+    // the last one.
+    child.kill().expect("kill");
+    let _ = child.wait();
+    let hold = FLOWS_BEFORE_HOLD + 1;
+    let (findings, evidence, flows, watermark) = db_numbers(&project);
+    // Two endpoints (`/hello` and `/hold`): two findings.
+    assert_eq!(
+        (findings, evidence, flows),
+        (2, hold, hold),
+        "what the kill left"
+    );
+    assert!(watermark < hold, "{watermark}");
+
+    // Restart with a short time limit, so `/hold` now fails fast.
+    // The child's `scope.add` is in the file: keep it.
+    let config = project.join(".teapot/config.toml");
+    let text = std::fs::read_to_string(&config).expect("config");
+    let limits = "passive-instructions = 1000000000\npassive-time-ms = 60000\n";
+    assert!(text.contains(limits), "{text}");
+    std::fs::write(&config, text.replace(limits, "passive-time-ms = 200\n")).expect("config");
+    let engine = Running::start(tmp.path(), &project);
+    let status = engine.settle(hold);
+    // The flows above the stored watermark were checked once each: none
+    // skipped (the last one included), none twice.
+    let again = hold - watermark;
+    assert_eq!(status.flows_checked, again, "{status:?}");
+    let report = engine.counters("lab.a-report");
+    assert_eq!((report.calls, report.reports), (again, again), "{report:?}");
+    let holder = engine.counters("lab.b-hold");
+    assert_eq!((holder.calls, holder.timeouts), (again, 1), "{holder:?}");
+    assert_eq!(status.watermark, hold);
+    engine.stop();
+    // The re-run merged: one finding, one evidence row per flow.
+    let (findings, evidence, flows, watermark) = db_numbers(&project);
+    assert_eq!(
+        (findings, evidence, flows, watermark),
+        (2, hold, hold, hold)
+    );
+    let conn = open_read(&ProjectDir::new(&project)).expect("reader");
+    let seen: i64 = conn
+        .query_row("SELECT sum(seen_count) FROM findings", [], |r| r.get(0))
+        .expect("seen");
+    assert_eq!(
+        u64::try_from(seen).expect("positive"),
+        hold + again,
+        "every report of the same finding merged into one row"
+    );
+}

@@ -92,7 +92,8 @@ use crate::error::{ErrorKind, Reason, ScriptError, api_error, thrower_at};
 use crate::handoff::OpId;
 use crate::limits::{Gauge, Limiter, Limits, TopLevel};
 use crate::ops::{
-    Job, JobDoneFn, JobError, JobId, JobKind, OpRequest, OpResult, OpRunner, OpValue,
+    Job, JobDoneFn, JobError, JobId, JobKind, OpError, OpRequest, OpResult, OpRunner, OpValue,
+    PassiveCall, SessionsOp,
 };
 
 /// How long [`CheckHost::stop`] waits for the thread to end (plan 5.4).
@@ -602,6 +603,48 @@ struct Running {
     /// `None` for a job of the check state. Last, so the coroutine is
     /// dropped before its state.
     own: Option<locked::Own>,
+    /// bn-hga0: a passive call's budget and what its `t.cmd` may call;
+    /// `None` for every other job.
+    passive: Option<PassiveRun>,
+}
+
+/// bn-hga0: what the scheduler keeps of a passive call ([`PassiveCall`]).
+struct PassiveRun {
+    /// The check's id, for the limit's message.
+    check: String,
+    /// The call's instruction budget.
+    limit: u64,
+    /// Instructions spent over all its resumes so far.
+    spent: u64,
+    /// The commands its `t.cmd` may call.
+    commands: Arc<[String]>,
+    /// The last `not-in-passive` it was answered with: when the call then
+    /// ends with that error uncaught, the job ends [`JobError::Refused`]
+    /// with it, so the runner counts the reason (a raised table reaches
+    /// the host only as its text).
+    refused: Option<OpError>,
+}
+
+/// bn-hga0: `None` when a passive call may run `request` (it only reads),
+/// else the `not-in-passive` error it is answered with. Unknown operations
+/// are refused: a new operation is passive only once it is listed here.
+fn passive_refusal(request: &OpRequest, commands: &[String]) -> Option<OpError> {
+    let api = match request {
+        OpRequest::FlowsList { .. }
+        | OpRequest::FlowsGet { .. }
+        | OpRequest::Sessions(SessionsOp::List | SessionsOp::Get { values: false, .. }) => {
+            return None;
+        }
+        OpRequest::Cmd { name, .. } if commands.iter().any(|c| c == name) => return None,
+        // bn-3jf5: `OpRequest::Findings` (t.findings.list, get) reads; list it above.
+        OpRequest::HttpSend(_) => "t.http.send",
+        OpRequest::HttpSendAll(_) => "t.http.send_all",
+        OpRequest::Cmd { .. } => "t.cmd",
+        OpRequest::Sessions(SessionsOp::Get { .. }) => "t.sessions.get with values = true",
+        OpRequest::Sessions(_) => "t.sessions.check",
+        _ => "this operation",
+    };
+    Some(api_error(Reason::NotInPassive, api))
 }
 
 struct Scheduler {
@@ -734,7 +777,21 @@ impl Scheduler {
             done(Err(error));
             return;
         }
-        let script = caller.script.unwrap_or_else(|| EVAL_NAME.to_owned());
+        // bn-hga0: a passive call runs as its check's script, on its own budget.
+        let passive = match &kind {
+            JobKind::Passive(call) => Some(PassiveRun {
+                check: call.check.clone(),
+                limit: call.instructions,
+                spent: 0,
+                commands: Arc::clone(&call.read_only_commands),
+                refused: None,
+            }),
+            _ => None,
+        };
+        let script = match &kind {
+            JobKind::Passive(call) => call.script.clone(),
+            _ => caller.script.unwrap_or_else(|| EVAL_NAME.to_owned()),
+        };
         let depth = caller.depth;
         // bn-240q: the compile runs no hook (a long `load` is native work):
         // the watchdog watches it as a run of its own, under the job.
@@ -781,6 +838,7 @@ impl Scheduler {
                 depth,
                 op: None,
                 own,
+                passive,
             },
         );
         self.step(lua, id, &thread, Value::Nil);
@@ -788,6 +846,53 @@ impl Scheduler {
 
     /// Resumes `thread` with `arg` and handles what it does next: wait on an
     /// operation, finish, or fail.
+    /// bn-hga0: before a resume, a passive call gets what is left of the
+    /// call's budget when that is less than the per-resume limit. The
+    /// budget's count before the resume.
+    fn passive_enter(&self, job: JobId) -> u64 {
+        let left = self
+            .jobs
+            .get(&job)
+            .and_then(|r| r.passive.as_ref())
+            .map(|p| p.limit.saturating_sub(p.spent));
+        if let Some(left) = left {
+            self.budget.leave(left);
+        }
+        self.budget.used()
+    }
+
+    /// bn-hga0: after a resume, what it spent counts against the passive
+    /// call; `Some(true)` when the call is now over its budget, `None` for
+    /// a job that is not passive.
+    fn passive_leave(&mut self, job: JobId, used_before: u64) -> Option<bool> {
+        let spent_now = self.budget.used().saturating_sub(used_before);
+        self.jobs
+            .get_mut(&job)
+            .and_then(|r| r.passive.as_mut())
+            .map(|p| {
+                p.spent = p.spent.saturating_add(spent_now);
+                p.spent > p.limit
+            })
+    }
+
+    /// The error of a job past an instruction limit: the passive call's
+    /// own (naming `[checks] passive-instructions`) or the per-resume one.
+    fn limit_error(&self, job: JobId, passive_over: Option<bool>) -> ScriptError {
+        let script = self
+            .jobs
+            .get(&job)
+            .map_or_else(String::new, |r| r.script.clone());
+        match (
+            passive_over,
+            self.jobs.get(&job).and_then(|r| r.passive.as_ref()),
+        ) {
+            (Some(true), Some(p)) => {
+                budget::passive_error(p.limit, &p.check, &script, self.budget.line())
+            }
+            _ => budget::job_error(&self.budget, &script, job),
+        }
+    }
+
     fn step(&mut self, main: &Lua, job: JobId, thread: &Thread, arg: Value) {
         // bn-2mrh: a locked eval resumes in its own state, under its own
         // state's limiter (over the same gauge and budget).
@@ -801,6 +906,7 @@ impl Scheduler {
             Some(limiter) => limiter.fresh(lua),
             None => self.budget.reset(),
         }
+        let used_before = self.passive_enter(job);
         // bn-33ca: the job's script, for the ops it yields (`current_script`).
         let script = self.jobs.get(&job).map(|r| r.script.clone());
         // bn-240q: the watchdog names the job's script if it gets stuck.
@@ -833,10 +939,10 @@ impl Scheduler {
             }
             return;
         }
+        let passive_over = self.passive_leave(job, used_before);
         if self.budget.exceeded() {
             // Also when the script caught the limit error and went on.
-            let script = self.jobs.get(&job).map(|r| r.script.clone());
-            let error = budget::job_error(&self.budget, &script.unwrap_or_default(), job);
+            let error = self.limit_error(job, passive_over);
             self.finish(job, Err(JobError::Script(error)));
             return;
         }
@@ -896,6 +1002,23 @@ impl Scheduler {
             running.op = Some(op);
         }
         self.pending.insert(op, job);
+        // bn-hga0: a passive call's send or change never reaches the runner:
+        // it is answered here, as a completion, with `not-in-passive`.
+        let refusal = self
+            .jobs
+            .get(&job)
+            .and_then(|r| r.passive.as_ref())
+            .and_then(|p| passive_refusal(&request, &p.commands));
+        if let Some(error) = refusal {
+            if let Some(p) = self.jobs.get_mut(&job).and_then(|r| r.passive.as_mut()) {
+                p.refused = Some(error.clone());
+            }
+            let _ = self.self_tx.send(Msg::Completion {
+                op,
+                result: Err(error),
+            });
+            return;
+        }
         self.stats.ops_started += 1;
         let tx = self.self_tx.clone();
         self.runner.start(
@@ -917,6 +1040,17 @@ impl Scheduler {
         }
         let script = self.jobs.get(&job).map(|r| r.script.clone());
         let error = script_error(&script.unwrap_or_default(), error);
+        // bn-hga0: a passive call's `not-in-passive`, not caught.
+        let refused = self
+            .jobs
+            .get(&job)
+            .and_then(|r| r.passive.as_ref())
+            .and_then(|p| p.refused.clone())
+            .filter(|r| error.kind == ErrorKind::Runtime && error.message.ends_with(&r.message));
+        if let Some(refused) = refused {
+            self.finish(job, Err(JobError::Refused(refused)));
+            return;
+        }
         self.finish(job, Err(JobError::Script(error)));
     }
 
@@ -993,6 +1127,8 @@ fn resolve(lua: &Lua, kind: &JobKind) -> Result<Function, Resolve> {
             .into_function()
             .map_err(Resolve::Lua),
         JobKind::RunFile { path, args, source } => run_file(lua, path, args, source),
+        // bn-hga0: the check's `run`, called with the read-only flow.
+        JobKind::Passive(call) => passive_call(lua, call).map_err(Resolve::Lua),
         // bn-6keo: `JobKind::Command`, the function `t.command` registered.
         JobKind::Command { name, args } => {
             let Some((_, handler)) = crate::loader::command_handler(lua, name) else {
@@ -1027,6 +1163,24 @@ fn run_file(lua: &Lua, path: &Path, args: &[String], source: &[u8]) -> Result<Fu
         .set_name("=run")
         .call::<Function>((chunk, table))
         .map_err(Resolve::Lua)
+}
+
+/// bn-hga0: a function that calls check `call.check`'s `run` with the flow
+/// as a read-only object (`crate::flow::flow_object`: an edit raises), in
+/// the coroutine itself, so `run` may wait on a read (`t.flows.get`).
+fn passive_call(lua: &Lua, call: &PassiveCall) -> mlua::Result<Function> {
+    const CALL: &str = "local run, flow = ... return function() return run(flow) end";
+    let run = crate::loader::check_handler(lua, &call.script, &call.check).ok_or_else(|| {
+        mlua::Error::runtime(format!(
+            "check {} is not registered by script {} in the running set",
+            call.check,
+            call.script.escape_debug()
+        ))
+    })?;
+    let flow = crate::flow::flow_object(lua, (*call.flow).clone())?;
+    lua.load(CALL)
+        .set_name("=passive")
+        .call::<Function>((run, flow))
 }
 
 /// A [`ScriptError`] of `script` from a Lua error: the kind from the error,
@@ -1173,5 +1327,7 @@ pub fn set_current_script(lua: &Lua, script: Option<String>) {
 /// [`crate::error::error_table`]; the one error shape is described there).
 pub use crate::error::error_table;
 
+#[cfg(test)]
+mod passive_tests;
 #[cfg(test)]
 mod tests;
