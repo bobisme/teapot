@@ -60,6 +60,7 @@ mod pass_gate;
 mod pass_gate_m2;
 mod pass_watch;
 mod passive_checks;
+mod passive_disclosure;
 mod passive_pack;
 mod passive_tokens;
 mod passthrough;

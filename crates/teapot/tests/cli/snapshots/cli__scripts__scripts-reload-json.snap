@@ -30,7 +30,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
     "failed": 1,
     "generation": 2,
     "hooks": 2,
-    "running": 7,
+    "running": 10,
     "scripts": [
       {
         "busy": 0,
@@ -252,6 +252,201 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
         "leads": [],
         "limit_hits": 0,
         "name": "passive-cors",
+        "note": null,
+        "overridden_by": null,
+        "p95_us": null,
+        "previous_running": false,
+        "refused_sends": 0,
+        "signatures": [],
+        "source": "bundled",
+        "state": "running",
+        "timeouts": 0
+      },
+      {
+        "busy": 0,
+        "calls": 0,
+        "checks": [
+          {
+            "id": "disclosure.server-banner",
+            "kind": "passive",
+            "line": 104,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "disclosure.x-powered-by",
+            "kind": "passive",
+            "line": 116,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "disclosure.aspnet-version",
+            "kind": "passive",
+            "line": 128,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "disclosure.stack-trace",
+            "kind": "passive",
+            "line": 164,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "disclosure.internal-ip",
+            "kind": "passive",
+            "line": 230,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "disclosure.source-map",
+            "kind": "passive",
+            "line": 283,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "disclosure.directory-listing",
+            "kind": "passive",
+            "line": 345,
+            "severity": "low",
+            "state": "enabled"
+          }
+        ],
+        "commands": [],
+        "consecutive_failures": 0,
+        "error": null,
+        "error_kind": null,
+        "error_line": null,
+        "errors": 0,
+        "file": null,
+        "fix": null,
+        "generation": 2,
+        "hooks": [],
+        "last_failure": null,
+        "last_refused_send": null,
+        "leads": [],
+        "limit_hits": 0,
+        "name": "passive-disclosure",
+        "note": null,
+        "overridden_by": null,
+        "p95_us": null,
+        "previous_running": false,
+        "refused_sends": 0,
+        "signatures": [],
+        "source": "bundled",
+        "state": "running",
+        "timeouts": 0
+      },
+      {
+        "busy": 0,
+        "calls": 0,
+        "checks": [
+          {
+            "id": "disclosure.secret-aws-access-key",
+            "kind": "passive",
+            "line": 107,
+            "severity": "medium",
+            "state": "enabled"
+          },
+          {
+            "id": "disclosure.secret-github-token",
+            "kind": "passive",
+            "line": 107,
+            "severity": "high",
+            "state": "enabled"
+          },
+          {
+            "id": "disclosure.secret-slack-token",
+            "kind": "passive",
+            "line": 107,
+            "severity": "high",
+            "state": "enabled"
+          },
+          {
+            "id": "disclosure.secret-stripe-key",
+            "kind": "passive",
+            "line": 107,
+            "severity": "critical",
+            "state": "enabled"
+          },
+          {
+            "id": "disclosure.secret-private-key",
+            "kind": "passive",
+            "line": 185,
+            "severity": "critical",
+            "state": "enabled"
+          }
+        ],
+        "commands": [],
+        "consecutive_failures": 0,
+        "error": null,
+        "error_kind": null,
+        "error_line": null,
+        "errors": 0,
+        "file": null,
+        "fix": null,
+        "generation": 2,
+        "hooks": [],
+        "last_failure": null,
+        "last_refused_send": null,
+        "leads": [],
+        "limit_hits": 0,
+        "name": "passive-secrets",
+        "note": null,
+        "overridden_by": null,
+        "p95_us": null,
+        "previous_running": false,
+        "refused_sends": 0,
+        "signatures": [],
+        "source": "bundled",
+        "state": "running",
+        "timeouts": 0
+      },
+      {
+        "busy": 0,
+        "calls": 0,
+        "checks": [
+          {
+            "id": "transport.mixed-content",
+            "kind": "passive",
+            "line": 96,
+            "severity": "medium",
+            "state": "enabled"
+          },
+          {
+            "id": "transport.form-http",
+            "kind": "passive",
+            "line": 182,
+            "severity": "medium",
+            "state": "enabled"
+          },
+          {
+            "id": "transport.cacheable-auth",
+            "kind": "passive",
+            "line": 280,
+            "severity": "low",
+            "state": "enabled"
+          }
+        ],
+        "commands": [],
+        "consecutive_failures": 0,
+        "error": null,
+        "error_kind": null,
+        "error_line": null,
+        "errors": 0,
+        "file": null,
+        "fix": null,
+        "generation": 2,
+        "hooks": [],
+        "last_failure": null,
+        "last_refused_send": null,
+        "leads": [],
+        "limit_hits": 0,
+        "name": "passive-transport",
         "note": null,
         "overridden_by": null,
         "p95_us": null,
