@@ -221,6 +221,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             keep,
             job,
             session,
+            resend,
         } = *leg;
         let target = target_of(destination)?;
         let started = cx.now();
@@ -469,15 +470,15 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             Read::Malformed(reason) => {
                 let outcome = Outcome::Unknown { reason };
                 rec.tag(cx, OUTCOME_UNKNOWN_TAG).await;
-                rec.end(cx, FlowState::Malformed, end, Some(outcome.to_string()))
-                    .await;
+                let error = outcome.stored_error(resend);
+                rec.end(cx, FlowState::Malformed, end, Some(error)).await;
                 (outcome, FlowState::Malformed)
             }
             Read::Unknown(reason) => {
                 let outcome = Outcome::Unknown { reason };
                 rec.tag(cx, OUTCOME_UNKNOWN_TAG).await;
-                rec.end(cx, FlowState::Interrupted, end, Some(outcome.to_string()))
-                    .await;
+                let error = outcome.stored_error(resend);
+                rec.end(cx, FlowState::Interrupted, end, Some(error)).await;
                 (outcome, FlowState::Interrupted)
             }
             Read::Stopped(interruption) => {

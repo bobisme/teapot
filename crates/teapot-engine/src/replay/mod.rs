@@ -178,6 +178,11 @@ pub struct Send {
     /// `crate::sessions::SessionSend`, never by a caller directly. `None`:
     /// the request goes as given. Not applied to [`Message::Raw`].
     pub session: Option<SessionHook>,
+    /// bn-jo96: the sender may send it once more if its outcome is
+    /// unknown (a job's `GET` or `HEAD`); set by
+    /// `crate::sessions::SessionSend`, never by a caller directly. Only the
+    /// stored error's words depend on it ([`Outcome::stored_error`]).
+    pub resend_if_unknown: bool,
 }
 
 /// What a session does to each request a send writes (bn-wef0,
@@ -294,6 +299,7 @@ impl Send {
             keep_answer: false,
             job: None,
             session: None,
+            resend_if_unknown: false,
         }
     }
 }
@@ -406,6 +412,8 @@ pub(crate) struct Leg<'a> {
     pub(crate) job: Option<JobId>,
     /// [`Send::session`] (bn-wef0).
     pub(crate) session: Option<&'a SessionHook>,
+    /// [`Send::resend_if_unknown`] (bn-jo96).
+    pub(crate) resend: bool,
 }
 
 /// A send ready to go: its bytes, and the request records. `Debug` shows
@@ -567,6 +575,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 keep: send.keep_answer,
                 job: send.job,
                 session: send.session.as_ref(),
+                resend: send.resend_if_unknown,
             };
             self.admit(cx, &send, &leg, &mut units, 1).await?
         };
@@ -607,6 +616,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             keep: send.keep_answer,
             job: send.job,
             session: send.session.as_ref(),
+            resend: send.resend_if_unknown,
         };
         let hop = Box::pin(self.exchange(cx, &leg, &ticket, &mut units, &permit)).await?;
         drop(ticket);
@@ -827,6 +837,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             keep: send.keep_answer,
             job: send.job,
             session: send.session.as_ref(),
+            resend: send.resend_if_unknown,
         };
         let hop = self.leg(cx, send, &first, units, reserve).await?;
         Ok(self.follow(cx, send, prepared, hop).await)
@@ -869,6 +880,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 keep: send.keep_answer,
                 job: send.job,
                 session: send.session.as_ref(),
+                resend: send.resend_if_unknown,
             };
             let hop = self.leg(cx, send, &leg, &mut None, 1).await;
             match hop {

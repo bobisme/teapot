@@ -1105,7 +1105,9 @@ impl Builder<'_> {
             }
             IsFlag::Refused => {
                 let p = self.param(format!("{REFUSED_PREFIX}%"));
-                Cond::exact(Sql::expr(format!("flows.error LIKE {p}")))
+                // Never NULL, so `not is:refused` keeps the flows with
+                // no error (bn-2p5n).
+                Cond::exact(Sql::expr(format!("coalesce(flows.error LIKE {p}, 0)")))
             }
             // The class stored at capture (bn-272e), as `noise:any`.
             IsFlag::Noise => Cond::exact(self.noise(NoiseTerm::Any)),

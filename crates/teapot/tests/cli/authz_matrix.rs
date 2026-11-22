@@ -322,8 +322,11 @@ fn after_the_testbed_compare_the_idor_is_surprising_for_bob_and_the_control_is_n
     assert_fits(&text);
     assert!(text.contains("seen-only-as; seen in: alice"), "{text}");
     assert!(text.contains("Legend:"), "{text}");
+    // The Next diffs the planted IDOR (seen-only-as), not the public
+    // catalogue that sorts before it.
+    let idor_diff = bob["diff"].as_str().expect("a diff");
     assert!(
-        stderr(&out).contains("Next: teapot flows diff "),
+        stderr(&out).contains(&format!("Next: {idor_diff}")),
         "{}",
         stderr(&out)
     );
@@ -341,6 +344,130 @@ fn after_the_testbed_compare_the_idor_is_surprising_for_bob_and_the_control_is_n
     let (exit, offline_default) = w.checked(&["authz", "matrix"]);
     assert_eq!(exit, 0);
     assert_eq!(offline_default["matrix"], default["matrix"]);
+}
+
+/// bn-2p5n: a row compared against two references. Compare 1 sends alice's
+/// order 1001 as admin, bob and anon (reference alice); compare 2 sends
+/// bob's order 1003 as alice and anon (reference bob). The row's reference
+/// is bob's, bob's column is `R` (his compare-1 result is older than his
+/// being the reference), alice is judged against bob, and admin's cell,
+/// from compare 1, names alice as its own reference.
+#[test]
+fn a_row_compared_against_two_references_names_each_cell_s_own() {
+    let w = World::new();
+    w.record("alice", "/app/api/orders/1001");
+    let (exit, first) = w.compare(&["path:/app/api/", "--sessions", "admin,bob,anon", "--wait"]);
+    assert_eq!(exit, 0, "{first:#}");
+    w.record("bob", "/app/api/orders/1003");
+    let (exit, second) = w.compare(&[
+        "path:/app/api/orders/",
+        "--sessions",
+        "alice,anon",
+        "--wait",
+    ]);
+    assert_eq!(exit, 0, "{second:#}");
+
+    let args = ["authz", "matrix", "--sessions", "admin,alice,bob,anon"];
+    let (exit, live) = w.checked(&args);
+    assert_eq!(exit, 0, "{live:#}");
+    let orders = row(&live, "/app/api/orders/{id}");
+    assert_eq!(orders["reference"], "bob", "{orders:#}");
+    let bob = cell(orders, "bob");
+    assert_eq!(bob["mark"], "R", "{bob:#}");
+    assert_eq!(bob["reference"], Value::Null, "{bob:#}");
+    let alice = cell(orders, "alice");
+    assert_eq!(alice["state"], "same", "{alice:#}");
+    assert_eq!(alice["reference"], "bob", "{alice:#}");
+    assert_eq!(alice["surprising"], true, "{alice:#}");
+    let admin = cell(orders, "admin");
+    assert_eq!(admin["reference"], "alice", "{admin:#}");
+    assert_ne!(admin["job"], alice["job"], "{orders:#}");
+    assert_eq!(cell(orders, "anon")["reference"], "bob", "{orders:#}");
+
+    let out = w.run(&args);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let text = stdout(&out);
+    assert_fits(&text);
+    assert!(text.contains("admin compared with alice"), "{text}");
+    assert!(!text.contains("alice compared with"), "{text}");
+    assert!(
+        text.contains("another cell's own is on the note line"),
+        "{text}"
+    );
+
+    let stopped = w.run(&["proxy", "stop", "--timeout", "10"]);
+    assert_eq!(code(&stopped), 0, "{}", stderr(&stopped));
+    let (exit, offline) = w.checked(&args);
+    assert_eq!(exit, 0);
+    assert_eq!(offline["matrix"], live["matrix"]);
+    let again = w.run(&args);
+    assert_eq!(stdout(&again), text);
+}
+
+/// bn-2p5n: a refused flow was never sent: `authz compare` does not select
+/// it and it is no row of the matrix (a stored result from before the fix
+/// is not shown either).
+#[test]
+fn a_refused_flow_is_no_endpoint_to_compare_or_show() {
+    let w = World::new();
+    // Not an order: the orders' `fetched_at` counter is one per process,
+    // and the other tests' comparisons of orders read it.
+    w.record("alice", "/app/api/invoices/1001");
+    // An off-scope request a job's listener refused (written with the
+    // engine stopped, as the engine writes it).
+    let stopped = w.run(&["proxy", "stop", "--timeout", "10"]);
+    assert_eq!(code(&stopped), 0, "{}", stderr(&stopped));
+    crate::flows::add_flows(
+        &w.project(),
+        vec![crate::flows::Spec {
+            error: Some(
+                "refused (out-of-scope): api.example.com is not in scope; nothing was sent",
+            ),
+            ..crate::flows::spec("/app/api/refused/1")
+        }],
+    );
+    w.start();
+    let (exit, listed) = w.checked(&["flows", "list", "is:refused"]);
+    assert_eq!(exit, 0, "{listed:#}");
+    let flows = listed["flows"].as_array().expect("flows");
+    assert_eq!(flows.len(), 1, "{listed:#}");
+    let refused_id = flows[0]["id"].as_u64().expect("id");
+
+    let (exit, plan) = w.compare(&["--sessions", "bob", "--dry-run"]);
+    assert_eq!(exit, 0, "{plan:#}");
+    let text = plan.to_string();
+    assert!(!text.contains("/app/api/refused/"), "{plan:#}");
+
+    let (exit, compared) = w.compare(&["--sessions", "bob", "--wait"]);
+    assert_eq!(exit, 0, "{compared:#}");
+    assert!(
+        !compared.to_string().contains("/app/api/refused/"),
+        "{compared:#}"
+    );
+
+    // A result stored against the refused flow (as before the fix), with
+    // the engine stopped.
+    let stopped = w.run(&["proxy", "stop", "--timeout", "10"]);
+    assert_eq!(code(&stopped), 0, "{}", stderr(&stopped));
+    let shape = "s1-refused-before-the-fix";
+    {
+        let dir = ProjectDir::new(w.project());
+        let acquired = dir.acquire("test").expect("project");
+        let mut conn = teapot_store::open::open_write(&dir, &acquired.lock).expect("open");
+        job(&conn, 900, Some("alice"));
+        let mut r = result(900, shape, "bob", "same", None);
+        r.flow = Some(refused_id);
+        insert(&mut conn, &[r]);
+    }
+    let (exit, matrix) = w.checked(&["authz", "matrix"]);
+    assert_eq!(exit, 0, "{matrix:#}");
+    let rows = matrix["matrix"]["rows"].as_array().expect("rows");
+    assert!(rows.iter().all(|r| r["shape_key"] != shape), "{matrix:#}");
+    assert!(
+        !matrix.to_string().contains("/app/api/refused/"),
+        "{matrix:#}"
+    );
+    assert_eq!(rows.len(), 1, "{matrix:#}");
 }
 
 // ---- Offline projects -------------------------------------------------------------

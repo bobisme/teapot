@@ -412,6 +412,13 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "reference": {
+            "description": "The reference session this cell's own result was compared against\n(its job's; it can differ from the row's `reference`, which is the\nnewest comparison's); null for `reference` and `untested`, or when\nit is not known any more.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "references": {
             "description": "The reference flows sent.",
             "items": {

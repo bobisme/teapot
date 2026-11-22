@@ -104,6 +104,10 @@ pub struct ResultRow {
     pub reference_flows: Vec<u64>,
     /// When it was decided.
     pub at: OffsetDateTime,
+    /// bn-2p5n: the reference session this row was compared against (read
+    /// from its job's `--reference`, else its selected flow's session);
+    /// `None` when neither is known any more.
+    pub reference: Option<String>,
 }
 
 /// What [`insert`] refused.
@@ -211,8 +215,24 @@ pub struct LatestQuery<'a> {
     pub limit: usize,
 }
 
-const COLUMNS: &str = "id, job, shape_key, flow, session, class, status, length, similarity, \
-                       reason, candidate_flow, reference_flows, at";
+/// bn-2p5n: the reference session of the row `r` (its own comparison's):
+/// the job's `--reference` (`settings.reference`), else the session the
+/// selected flow was recorded with; NULL when neither is known.
+macro_rules! reference_sql {
+    () => {
+        "coalesce((SELECT CASE json_type(j.settings, '$.reference') \
+                          WHEN 'text' THEN json_extract(j.settings, '$.reference') END \
+                   FROM jobs AS j WHERE j.id = r.job), \
+                  (SELECT CAST(f.session AS TEXT) FROM flows AS f WHERE f.id = r.flow))"
+    };
+}
+
+/// The columns of a [`ResultRow`], over the table aliased `r`.
+const COLUMNS: &str = concat!(
+    "r.id, r.job, r.shape_key, r.flow, r.session, r.class, r.status, r.length, r.similarity, \
+     r.reason, r.candidate_flow, r.reference_flows, r.at, ",
+    reference_sql!()
+);
 
 fn row(r: &Row<'_>) -> rusqlite::Result<ResultRow> {
     let refs: String = r.get(11)?;
@@ -235,6 +255,7 @@ fn row(r: &Row<'_>) -> rusqlite::Result<ResultRow> {
         reference_flows,
         at: OffsetDateTime::from_unix_timestamp_nanos(i128::from(at))
             .unwrap_or(OffsetDateTime::UNIX_EPOCH),
+        reference: r.get(13)?,
     })
 }
 
@@ -393,13 +414,25 @@ pub fn matrix_shapes(
     // template, method, shape key). The cursor's is computed the same way
     // from its shape key's node.
     let sql = "WITH latest AS ( \
-           SELECT r.shape_key AS shape_key, r.class AS class FROM authz_results AS r \
+           SELECT r.shape_key AS shape_key, r.class AS class, \
+                  coalesce(r.session = (SELECT coalesce(CASE json_type(j3.settings, '$.reference') \
+                                  WHEN 'text' THEN json_extract(j3.settings, '$.reference') END, \
+                                  CAST(f3.session AS TEXT)) \
+                   FROM authz_results AS r3 \
+                   LEFT JOIN jobs AS j3 ON j3.id = r3.job \
+                   LEFT JOIN flows AS f3 ON f3.id = r3.flow \
+                   WHERE r3.shape_key = r.shape_key \
+                   ORDER BY r3.at DESC, r3.id DESC LIMIT 1), 0) AS superseded \
+           FROM authz_results AS r \
            WHERE r.id = (SELECT r2.id FROM authz_results AS r2 \
                          WHERE r2.shape_key = r.shape_key AND r2.session = r.session \
                          ORDER BY r2.at DESC, r2.id DESC LIMIT 1) \
              AND (?1 IS NULL OR r.session IN (SELECT value FROM json_each(?1))) \
+             AND NOT EXISTS (SELECT 1 FROM flows AS fr \
+                             WHERE fr.id = r.flow AND fr.error LIKE ?10) \
          ), shapes AS ( \
-           SELECT shape_key, max(class = 'same') AS surprising FROM latest GROUP BY shape_key \
+           SELECT shape_key, max(class = 'same' AND NOT superseded) AS surprising \
+           FROM latest GROUP BY shape_key \
          ), keyed AS ( \
            SELECT s.shape_key AS shape_key, s.surprising AS surprising, \
                   1 - s.surprising AS k0, n.id IS NULL AS k1, \
@@ -433,7 +466,8 @@ pub fn matrix_shapes(
             i64::from(query.surprising_only),
             after_flag,
             after_key,
-            i64::try_from(limit).unwrap_or(i64::MAX)
+            i64::try_from(limit).unwrap_or(i64::MAX),
+            format!("{}%", teapot_core::filter::fields::REFUSED_PREFIX)
         ],
         |r| {
             let host: Option<String> = r.get(3)?;
@@ -520,7 +554,7 @@ pub fn by_job(conn: &Connection, job: u64, limit: usize) -> rusqlite::Result<Vec
         limit.min(MAX_PAGE)
     };
     let mut stmt = conn.prepare(&format!(
-        "SELECT {COLUMNS} FROM authz_results WHERE job = ?1 ORDER BY id LIMIT ?2"
+        "SELECT {COLUMNS} FROM authz_results AS r WHERE r.job = ?1 ORDER BY r.id LIMIT ?2"
     ))?;
     let rows = stmt.query_map(
         params![

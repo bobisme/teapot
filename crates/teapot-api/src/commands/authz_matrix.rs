@@ -151,6 +151,11 @@ pub struct MatrixCell {
     pub at: Option<String>,
     /// The `authz compare` job.
     pub job: Option<u64>,
+    /// The reference session this cell's own result was compared against
+    /// (its job's; it can differ from the row's `reference`, which is the
+    /// newest comparison's); null for `reference` and `untested`, or when
+    /// it is not known any more.
+    pub reference: Option<String>,
     /// The selected flow the requests were built from.
     pub flow: Option<u64>,
     /// The candidate flow sent.

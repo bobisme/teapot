@@ -1005,6 +1005,23 @@ fn absent_body(flow: &Flow, id: FlowId, kind: MessageKind) -> BodyView {
     }
 }
 
+/// bn-jo96: the job's one resend of `id`'s unknown outcome, by its link.
+fn with_retry_link(
+    reader: &FlowReader,
+    id: FlowId,
+    mut detail: FlowDetail,
+) -> Result<FlowDetail, CommandError> {
+    let tag = crate::sessions::sender::RETRY_UNKNOWN_TAG;
+    detail.retried_as = reader
+        .child_tagged(id, tag)
+        .map_err(query_error)?
+        .map(|f| f.0);
+    detail.sent_again = detail
+        .retried_as
+        .map(|r| format!("sent again as flow {r} ({tag})"));
+    Ok(detail)
+}
+
 /// The summary part of `flows show`, with no heads or bodies yet.
 fn summary_detail(flow: &Flow, id: FlowId, selector: Selector) -> FlowDetail {
     FlowDetail {
@@ -1012,6 +1029,9 @@ fn summary_detail(flow: &Flow, id: FlowId, selector: Selector) -> FlowDetail {
         selector: (!matches!(selector, Selector::Id(_))).then(|| selector.to_string()),
         state: flow.state.as_str().to_owned(),
         origin: flow.origin.as_str().to_owned(),
+        parent: flow.parent.map(|p| p.0),
+        retried_as: None,
+        sent_again: None,
         method: flow
             .request
             .line
@@ -1241,7 +1261,7 @@ fn show(ctx: &impl ProjectCtx, args: &FlowsShowArgs) -> Result<Reply<FlowDetail>
     let want_request = !matches!(args.part, Part::Response);
     let want_response = !matches!(args.part, Part::Request);
 
-    let mut detail = summary_detail(&flow, id, selector);
+    let mut detail = with_retry_link(&reader, id, summary_detail(&flow, id, selector))?;
     let mut advice = super::sessions_capture::login_seen(&reader, &flow, &mut detail); // bn-17hn
     let mut head_cut = false;
     if want_request && heads {

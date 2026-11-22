@@ -556,6 +556,21 @@ fn the_matrix_from_a_fixture_marks_the_surprising_cell_at_both_sizes() {
 }
 
 #[test]
+fn a_cell_from_an_older_compare_names_its_own_reference() {
+    // bn-2p5n: the row's reference is alice (the newest compare), bob's
+    // cell is from a compare against carol.
+    let fake = Fake::default();
+    shop(&fake);
+    fake.with(|e| e.matrix_rows[0]["cells"][1]["reference"] = json!("carol"));
+    let (mut sim, _feed) = opened(&fake);
+    to_matrix(&mut sim);
+    key(&mut sim, KeyCode::Right);
+    let text = flat(&sim.screen(LARGE.0, LARGE.1));
+    assert!(text.contains("same: got what carol got"), "{text}");
+    assert!(!text.contains("got what alice got"), "{text}");
+}
+
+#[test]
 fn at_80_columns_the_cell_line_names_the_two_flows_enter_diffs() {
     // bn-2uew: the full timestamp pushed "Enter: diff flows 57 and 59" off
     // the 80-column line, so the flows were only learnt by pressing Enter.

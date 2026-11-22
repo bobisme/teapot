@@ -366,6 +366,16 @@ expression: pretty(schema)
             "description": "What produced the flow (`proxy`, `replay`, ...).",
             "type": "string"
           },
+          "parent": {
+            "default": null,
+            "description": "The flow this one was derived from: a replay's original, a retry's\nfirst send, a redirect hop's request (bn-jo96); null otherwise (a\nmacro step is built from its macro file, so its flow has none).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "provenance": {
             "description": "`relayed` (from a client, changed by nothing) or `originated` (sent\non teapot's account, or a relayed request teapot edited).",
             "type": [
@@ -516,8 +526,26 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "retried_as": {
+            "default": null,
+            "description": "The flow a job sent again because this one's outcome was unknown\n(tagged `retry:outcome-unknown`, bn-jo96); null otherwise.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "selector": {
             "description": "The selector as given, when it was not the plain ID (`@last`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sent_again": {
+            "default": null,
+            "description": "[`Self::retried_as`] in words for the text (`sent again as flow 224\n(retry:outcome-unknown)`); null when it was not sent again.",
             "type": [
               "string",
               "null"

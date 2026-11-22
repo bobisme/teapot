@@ -721,6 +721,52 @@ fn the_crawl_of_the_testbed_finds_every_http_endpoint_and_never_logs_out() {
             .any(|l| l.starts_with("retries ") && l.contains("unknown_retried=1")),
         "{text}"
     );
+    // bn-jo96: the first flow's error leaves the resend to the link, and
+    // `flows show` prints the link both ways (text and JSON).
+    let (exit, retries) = w.json(&["flows", "list", "tag:retry:outcome-unknown"]);
+    assert_eq!(exit, 0, "{retries:#}");
+    let retry = retries["flows"]
+        .as_array()
+        .and_then(|f| f.last())
+        .expect("the retry's flow");
+    let second = retry["id"].as_u64().expect("id");
+    let first = retry["parent"].as_u64().expect("the retry's parent");
+    let (exit, shown) = w.json(&["flows", "show", &first.to_string()]);
+    assert_eq!(exit, 0, "{shown:#}");
+    assert_eq!(shown["flow"]["retried_as"], second, "{shown:#}");
+    let error = shown["flow"]["error"].as_str().expect("an error");
+    assert!(error.starts_with("the outcome is unknown: "), "{error}");
+    assert!(
+        error.ends_with("the server may have acted on the request"),
+        "{error}"
+    );
+    assert!(!error.contains("not sent again"), "{error}");
+    let out = w.run(&["flows", "show", &first.to_string()]);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        text.contains(&format!(
+            "sent again as flow {second} (retry:outcome-unknown)"
+        )),
+        "{text}"
+    );
+    let (exit, child) = w.json(&["flows", "show", &second.to_string()]);
+    assert_eq!(exit, 0, "{child:#}");
+    assert_eq!(child["flow"]["parent"], first, "{child:#}");
+    assert_eq!(child["flow"]["retried_as"], Value::Null, "{child:#}");
+    // The retry cannot be retried again: today's words.
+    assert!(
+        child["flow"]["error"]
+            .as_str()
+            .is_some_and(|e| e.ends_with("so it was not sent again")),
+        "{child:#}"
+    );
+    let out = w.run(&["flows", "show", &second.to_string()]);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("parent") && l.trim_end().ends_with(&first.to_string())),
+        "{text}"
+    );
 
     // ---- crawl stop, with status while it runs
     let slow = [

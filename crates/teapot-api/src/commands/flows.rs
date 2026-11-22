@@ -479,6 +479,19 @@ pub struct FlowDetail {
     pub state: String,
     /// What produced the flow (`proxy`, `replay`, ...).
     pub origin: String,
+    /// The flow this one was derived from: a replay's original, a retry's
+    /// first send, a redirect hop's request (bn-jo96); null otherwise (a
+    /// macro step is built from its macro file, so its flow has none).
+    #[serde(default)]
+    pub parent: Option<u64>,
+    /// The flow a job sent again because this one's outcome was unknown
+    /// (tagged `retry:outcome-unknown`, bn-jo96); null otherwise.
+    #[serde(default)]
+    pub retried_as: Option<u64>,
+    /// [`Self::retried_as`] in words for the text (`sent again as flow 224
+    /// (retry:outcome-unknown)`); null when it was not sent again.
+    #[serde(default)]
+    pub sent_again: Option<String>,
     /// Request method.
     pub method: Option<String>,
     /// The request URL.
@@ -582,6 +595,7 @@ pub const SHOW_COLUMNS: &[&str] = &[
     "id",
     "selector",
     "state",
+    "parent",
     "method",
     "url",
     "status",
@@ -589,6 +603,7 @@ pub const SHOW_COLUMNS: &[&str] = &[
     "refused",
     "time_ms",
     "error",
+    "sent_again",
     "tags",
     "note",
     "request_head",

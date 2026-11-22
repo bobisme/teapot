@@ -314,7 +314,10 @@ pub fn legend() -> Vec<LegendEntry> {
         ("N", "denied"),
         ("B", "blocked"),
         ("K", "skipped (the reason is on the note line)"),
-        ("R", "reference (the session compared against)"),
+        (
+            "R",
+            "reference (the newest; another cell's own is on the note line)",
+        ),
         (".", "untested"),
         ("?", "a class this build does not know"),
     ]
@@ -354,6 +357,7 @@ fn cell_of(
             similarity: None,
             at: None,
             job: None,
+            reference: None,
             flow: None,
             candidate: None,
             references: Vec::new(),
@@ -388,6 +392,7 @@ fn cell_of(
         similarity: row.similarity,
         at: row.at.format(&Rfc3339).ok(),
         job: row.job,
+        reference: row.reference.clone(),
         flow: row.flow,
         candidate: row.candidate_flow,
         references: row.reference_flows.clone(),
@@ -411,24 +416,22 @@ fn row_of(
     let cells: Vec<MatrixCell> = columns
         .iter()
         .map(|session| {
+            // bn-2p5n: the row's reference is the newest comparison's, so
+            // a result of that session is older than its being the
+            // reference: the column shows `R` (the store's surprising flag
+            // skips it the same way).
+            let is_ref = reference.as_deref() == Some(session.as_str());
+            let stored = latest.get(session.as_str()).copied().filter(|_| !is_ref);
             let facts = CellFacts {
                 session,
-                class: latest
-                    .get(session.as_str())
-                    .map_or("untested", |r| r.class.as_str()),
-                // Each stored row is a candidate of its own comparison,
-                // never its reference.
-                reference: None,
+                class: stored.map_or("untested", |r| r.class.as_str()),
+                // Each cell is judged against its own comparison's
+                // reference.
+                reference: stored.and_then(|r| r.reference.as_deref()),
                 anon_same,
                 seen_in: seen_in.as_deref(),
             };
-            let is_ref = reference.as_deref() == Some(session.as_str());
-            cell_of(
-                session,
-                latest.get(session.as_str()).copied(),
-                &facts,
-                is_ref,
-            )
+            cell_of(session, stored, &facts, is_ref)
         })
         .collect();
     let mut reasons = Vec::new();
@@ -596,12 +599,7 @@ pub fn build(
 fn reply_of(matrix: AuthzMatrix, args: &AuthzMatrixArgs) -> Reply<AuthzMatrix> {
     let not_shown = matrix.sessions_not_shown;
     let empty = matrix.empty;
-    let first_diff = matrix
-        .rows
-        .iter()
-        .flat_map(|r| &r.cells)
-        .find(|c| c.surprising)
-        .and_then(|c| c.diff.clone());
+    let first_diff = first_surprise(&matrix.rows).and_then(|c| c.diff.clone());
     let next = matrix
         .next_cursor
         .as_deref()
@@ -624,6 +622,19 @@ fn reply_of(matrix: AuthzMatrix, args: &AuthzMatrixArgs) -> Reply<AuthzMatrix> {
         reply = reply.next(diff);
     }
     reply
+}
+
+/// The surprising cell the `Next:` line diffs: the first `check` in row
+/// order, else the first `seen-only-as`, else the first `public` (a
+/// catalogue anyone may read is the least likely finding).
+fn first_surprise(rows: &[MatrixRow]) -> Option<&MatrixCell> {
+    [Surprise::Check, Surprise::SeenOnlyAs, Surprise::Public]
+        .into_iter()
+        .find_map(|why| {
+            rows.iter()
+                .flat_map(|r| &r.cells)
+                .find(|c| c.surprise == Some(why))
+        })
 }
 
 /// The command for the page after this one: the same filter, columns and
@@ -788,6 +799,19 @@ fn note_of(row: &MatrixRow) -> String {
         .collect();
     if !skipped.is_empty() {
         parts.push(format!("skipped: {}", skipped.join(", ")));
+    }
+    // bn-2p5n: a cell from an older comparison against another reference.
+    let other: Vec<String> = row
+        .cells
+        .iter()
+        .filter_map(|c| {
+            let theirs = c.reference.as_deref()?;
+            (row.reference.as_deref() != Some(theirs))
+                .then(|| format!("{} compared with {theirs}", c.session))
+        })
+        .collect();
+    if !other.is_empty() {
+        parts.push(other.join(", "));
     }
     parts.join("; ")
 }

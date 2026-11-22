@@ -22,5 +22,5 @@ Legend: * a surprising row. Sp same, surprising: public (anonymous gets it too).
         So same, surprising: seen only as other sessions (seen-only-as).
         S! same, surprising: check (another session got it). D different.
         N denied. B blocked. K skipped (the reason is on the note line).
-        R reference (the session compared against). . untested.
-        ? a class this build does not know.
+        R reference (the newest; another cell's own is on the note line).
+        . untested. ? a class this build does not know.

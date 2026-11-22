@@ -94,6 +94,14 @@ pub(super) struct Again {
     unknown: bool,
 }
 
+impl Again {
+    /// The job's unknown-outcome retry applies (bn-jo96: the first flow's
+    /// stored error leaves the resend to the retry's link).
+    pub(super) const fn resends_unknown(&self) -> bool {
+        self.unknown
+    }
+}
+
 /// `GET` and `HEAD`: the methods sent again.
 fn is_safe(message: &Message) -> bool {
     match message {

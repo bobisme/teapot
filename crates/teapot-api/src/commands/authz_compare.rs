@@ -282,8 +282,8 @@ impl Command for AuthzCompare {
          different, denied (401, 403, 404, a redirect away, a short refusal, logged out), blocked (a challenge, a refused send) or skipped \
          (a paused session, a destination outside the session's origins, a reference that did not answer 2xx). \
          What varies between the two references (a timestamp, a request id) is masked first. \
-         Only GET and HEAD go out unless `--methods all`, which is level 2 (off a terminal it needs --yes; the confirmation says how many \
-         state-changing requests are sent per session). Each flow costs 2 units plus one per session; --dry-run prints that count beside the \
+         By default only GET and HEAD go out and nothing asks for a confirmation: the level-2 line below is about `--methods all` only, \
+         which sends state-changing requests again (off a terminal it needs --yes; the confirmation says how many are sent per session). Each flow costs 2 units plus one per session; --dry-run prints that count beside the \
          units left and sends nothing; --max-requests is the job's budget. \
          Without --wait it answers at once with the job id; with --wait it answers when the job ends, one line per flow and session with the class, \
          status, length and, for same and different, the `teapot flows diff` command. Results are stored for `authz matrix`; \

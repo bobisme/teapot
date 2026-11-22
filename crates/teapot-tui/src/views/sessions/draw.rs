@@ -90,7 +90,15 @@ fn endpoint(row: &MatrixRow) -> String {
 /// The cell's state in words.
 fn state_words(row: &MatrixRow, cell: &MatrixCell) -> String {
     let reason = cell.reason.as_deref().map(reason_words);
-    let reference = row.reference.as_deref().unwrap_or("the reference");
+    // bn-2p5n: the cell's own comparison's reference, which an older cell
+    // can have different from the row's.
+    let reference = words(
+        cell.reference
+            .as_deref()
+            .or(row.reference.as_deref())
+            .unwrap_or("the reference"),
+        40,
+    );
     match cell.state.as_str() {
         "same" => format!("same: got what {reference} got"),
         "different" => format!("different from what {reference} got"),

@@ -866,6 +866,9 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         // bn-k64x: what the retry rules need after it, taken first (the
         // request as given, and the session's login generation now).
         let again = self.again_for(&request);
+        // bn-jo96: its stored error then does not say it was not sent again.
+        let mut request = request;
+        request.send.resend_if_unknown = again.as_ref().is_some_and(sender::Again::resends_unknown);
         // Boxed: clippy large_futures (callers embed this future in theirs).
         let before = Box::pin(csrf::before(self, cx, &request)).await;
         let mut prepared = Box::pin(self.prepare_plain(cx, request)).await?;
