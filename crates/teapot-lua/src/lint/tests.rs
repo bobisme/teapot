@@ -594,3 +594,156 @@ end)
     );
     assert!(report.findings[0].message.contains("refused"));
 }
+
+// ---- bn-dev6: checks, lead rules, t.findings and t.html ------------------------
+
+#[test]
+fn the_check_apis_are_known_names() {
+    let report = run(&script(
+        r#"
+t.check.passive{
+  id = "headers.csp", title = "x", severity = "low",
+  run = function(flow)
+    local doc = t.html.parse(flow.response:text() or "")
+    local forms = doc:forms()
+    local old = t.findings.list("state:open")
+    return nil
+  end,
+}
+t.check.active{
+  id = "xss.reflected", title = "x", severity = "high",
+  run = function(ctx) local r = ctx:send(ctx.point:with("x")) end,
+}
+t.lead{ id = "lead.a", title = "x", weight = 3, run = function(flow) end }
+"#,
+    ));
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn a_misspelt_check_api_gets_the_nearest_name() {
+    let report = run(&script(
+        "t.check.pasive{ id = 'a.b' }\nt.leads{ id = 'a.c' }\n",
+    ));
+    assert_eq!(codes(&report), ["unknown-api", "unknown-api"]);
+    assert!(
+        report.findings[0]
+            .message
+            .contains("Did you mean `t.check.passive`?"),
+        "{}",
+        report.findings[0].message
+    );
+}
+
+#[test]
+fn a_send_in_a_passive_check_or_a_lead_rule_is_a_warning() {
+    let report = run(&script(
+        r#"
+t.check.passive{
+  id = "a.one", title = "x", severity = "low",
+  run = function(flow)
+    local r = t.http.send{ url = "http://127.0.0.1:9/" }
+  end,
+}
+t.lead{
+  id = "lead.two", title = "x", weight = 1,
+  run = function(flow)
+    local function again() return t.http.send_all({}) end
+    return again()
+  end,
+}
+local function named(flow) return t.http.send{ url = "http://127.0.0.1:9/x" } end
+t.check.passive{ id = "a.three", title = "x", severity = "low", run = named }
+"#,
+    ));
+    assert_eq!(
+        codes(&report),
+        [
+            "send-in-passive-check",
+            "send-in-passive-check",
+            "send-in-passive-check"
+        ],
+        "{:?}",
+        report.findings
+    );
+    assert_eq!(
+        report.findings.iter().map(|f| f.line).collect::<Vec<_>>(),
+        [Some(6), Some(12), Some(16)]
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.severity == Severity::Warning && f.fix.is_some())
+    );
+    assert_eq!(report.errors(), 0);
+    assert!(report.findings[0].message.contains("t.http.send"));
+}
+
+#[test]
+fn a_send_in_an_active_check_or_a_helper_is_not_flagged_as_passive() {
+    // Helpers: where they run is not known, so nothing is said inside them.
+    let report = run(&script(
+        r#"
+local function helper() return t.http.send{ url = "http://127.0.0.1:9/" } end
+t.check.active{
+  id = "a.one", title = "x", severity = "low",
+  run = function(ctx) local r = ctx:send(ctx.point:with("x")) end,
+}
+"#,
+    ));
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn ctx_send_outside_an_active_check_is_a_warning() {
+    let report = run(&script(
+        r#"
+t.check.passive{
+  id = "a.one", title = "x", severity = "low",
+  run = function(flow) return ctx:send(flow) end,
+}
+t.on("request", function(ctx) ctx:send(ctx) end)
+t.command("a.b", {}, function(args) return ctx:send(args) end)
+local function helper(ctx) return ctx:send(ctx) end
+t.check.active{
+  id = "a.two", title = "x", severity = "low",
+  run = function(ctx)
+    local function inner() return ctx:send(ctx.point:with("x")) end
+    return inner()
+  end,
+}
+"#,
+    ));
+    assert_eq!(
+        codes(&report),
+        [
+            "send-outside-active-check",
+            "send-outside-active-check",
+            "send-outside-active-check"
+        ],
+        "{:?}",
+        report.findings
+    );
+    assert_eq!(
+        report.findings.iter().map(|f| f.line).collect::<Vec<_>>(),
+        [Some(5), Some(7), Some(8)]
+    );
+    assert_eq!(report.errors(), 0);
+}
+
+#[test]
+fn a_check_api_in_a_hook_is_still_refused_and_a_registration_there_is_not_a_run() {
+    // A passive `run` is not a hook: t.flows.get is a read the check state allows.
+    let report = run(&script(
+        r#"
+t.check.passive{
+  id = "a.one", title = "x", severity = "low",
+  run = function(flow) return t.flows.get(1) end,
+}
+t.on("request", function(flow) return t.flows.get(1) end)
+"#,
+    ));
+    assert_eq!(codes(&report), ["check-api-in-hook"]);
+    assert_eq!(report.findings[0].line, Some(7));
+}

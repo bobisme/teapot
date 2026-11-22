@@ -2,14 +2,16 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-Write a commented script template: a hook or a command
+Write a commented script template: a hook, a command, a check or a lead rule
 
-Usage: teapot scripts new [OPTIONS] <hook|command> [NAME]
+Usage: teapot scripts new [OPTIONS] <hook|command|passive-check|active-check|lead> [NAME]
 
 Arguments:
-  <hook|command>  The template: `hook` or `command`.
-  [NAME]          The script's name, the file stem: 1 to 64 letters, digits, `-` and
-                  `_`. Defaults to `my-hook` or `my-command`.
+  <hook|command|passive-check|active-check|lead>
+          The template: `hook`, `command`, `passive-check`, `active-check` or `lead`.
+  [NAME]
+          The script's name, the file stem: 1 to 64 letters, digits, `-` and
+          `_`. Defaults to `my-` and the kind (`my-hook`, `my-passive-check`).
 
 Options:
       --in-project  Write to this project's `.teapot/scripts/` instead of the user's
@@ -33,7 +35,7 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Writes a template script that passes `scripts check` and explains, in its comments, the two Lua states (hooks run in the path of live traffic and cannot wait; commands run as jobs and can; keep shared data in `t.store`). `hook` is a `t.on` script, `command` a `t.command` script. The file goes to the user's script directory (~/.config/teapot/scripts/), which needs no approval; with `--in-project` it goes to the project's .teapot/scripts/, where it runs only after `scripts trust <name>`, and the output says so. An existing file is never overwritten: pick another name or delete the file. The name is the file stem: 1 to 64 letters, digits, `-` and `_`. The API a script can call is in `teapot guide lua-api`. Check templates (passive and active) arrive with `t.check` in M5. The result lists the next commands: `scripts check`, `scripts reload`. Works with no engine running; --dry-run shows the path and writes nothing.
+Writes a template script that passes `scripts check` and explains, in its comments, how it runs. `hook` is a `t.on` script and `command` a `t.command` script (hooks run in the path of live traffic and cannot wait; commands run as jobs and can; keep shared data in `t.store`). `passive-check` is a `t.check.passive` script: it reads flows that went through the proxy and never sends. `active-check` is a `t.check.active` script: a scan calls it for each insertion point and it sends only with `ctx:send`, within the scan's budget and the engagement rules. `lead` is a `t.lead` rule: it suggests a place to look at, which is never a finding until a person promotes it. The file goes to the user's script directory (~/.config/teapot/scripts/), which needs no approval; with `--in-project` it goes to the project's .teapot/scripts/, where it runs only after `scripts trust <name>`, and the output says so. An existing file is never overwritten: pick another name or delete the file. The name is the file stem: 1 to 64 letters, digits, `-` and `_`. The API a script can call is in `teapot guide lua-api`. `scripts check` also warns about `t.http.send` in a passive check and `ctx:send` outside an active one. The result lists the next commands: `scripts check`, `scripts reload`. Works with no engine running; --dry-run shows the path and writes nothing.
 
 Examples:
   # A hook script for yourself
@@ -41,6 +43,15 @@ Examples:
 
   # A command script
   teapot scripts new command orders
+
+  # A passive check
+  teapot scripts new passive-check missing-headers
+
+  # An active check
+  teapot scripts new active-check reflection
+
+  # A lead rule
+  teapot scripts new lead echoed-values
 
   # A script that travels with the project
   teapot scripts new hook audit --in-project

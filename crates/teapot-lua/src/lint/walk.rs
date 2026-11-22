@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::alias::Aliases;
-use super::calls::{COMMAND, HOOK, Phase};
+use super::calls::{ACTIVE, COMMAND, HOOK, PASSIVE, Phase};
 use super::known::{Known, Resolution};
 use super::lex::{Kind, Token};
 use super::{Finding, Severity, shown};
@@ -33,6 +33,10 @@ enum Ctx {
     Hook,
     /// Inside a function registered with `t.command`.
     Command,
+    /// bn-dev6: inside the `run` of `t.check.passive` or `t.lead`: it never sends.
+    Passive,
+    /// bn-dev6: inside the `run` of `t.check.active`: it sends with `ctx:send`.
+    Active,
     /// Inside some other function (a helper, a lifecycle hook, a function
     /// registered both ways): where it runs is not known.
     Other,
@@ -392,7 +396,15 @@ impl Walker<'_, '_> {
         let ctx = match self.handlers.get(&at).copied() {
             Some(HOOK) => Ctx::Hook,
             Some(COMMAND) => Ctx::Command,
-            None if matches!(parent, Ctx::Hook | Ctx::Command) => parent,
+            Some(PASSIVE) => Ctx::Passive,
+            Some(ACTIVE) => Ctx::Active,
+            None if matches!(
+                parent,
+                Ctx::Hook | Ctx::Command | Ctx::Passive | Ctx::Active
+            ) =>
+            {
+                parent
+            }
             _ => Ctx::Other,
         };
         let mut locals = HashSet::new();
@@ -571,9 +583,54 @@ impl Walker<'_, '_> {
         }
     }
 
+    /// bn-dev6: `t.http.send` or `t.http.send_all` in the `run` of a passive
+    /// check or a lead rule: the check state answers it `not-in-passive`.
+    fn send_in_passive(&mut self, line: u32, api: &str) {
+        self.push_warning(
+            line,
+            "send-in-passive-check",
+            format!(
+                "{api} in a passive check's run function: a passive check and a lead rule never send, and the call fails when it runs"
+            ),
+            "read what the flow holds (flow.request, flow.response), or write an active check (t.check.active) and send with ctx:send".to_owned(),
+        );
+    }
+
+    /// bn-dev6: `ctx:send(` outside the `run` of an active check. Only the
+    /// name `ctx` is known; helpers (where the role is not known) are skipped.
+    fn ctx_send(&mut self, at: usize) {
+        let ctx = self.ctx();
+        if !matches!(ctx, Ctx::Top | Ctx::Hook | Ctx::Command | Ctx::Passive) {
+            return;
+        }
+        let (Some(obj), Some(name)) = (
+            at.checked_sub(1).and_then(|i| self.tok(i)),
+            self.tok(at + 1),
+        ) else {
+            return;
+        };
+        if !(obj.is_name() && obj.text == "ctx" && name.text == "send" && self.is_at(at + 2, "(")) {
+            return;
+        }
+        if at >= 2 && (self.toks[at - 2].is(".") || self.toks[at - 2].is(":")) {
+            return;
+        }
+        if ctx == Ctx::Top && self.top_locals.contains("ctx") {
+            return;
+        }
+        let line = name.line;
+        self.push_warning(
+            line,
+            "send-outside-active-check",
+            "ctx:send works only in the run function of an active check (t.check.active): this is not one, so `ctx` is not a check context".to_owned(),
+            "move the sending code into the run function of t.check.active{...}".to_owned(),
+        );
+    }
+
     /// `:name(` after an expression: a hook-only method in a command.
     fn method(&mut self, at: usize) {
         self.flow_method(at);
+        self.ctx_send(at);
         if self.ctx() != Ctx::Command {
             return;
         }
@@ -763,6 +820,12 @@ impl Walker<'_, '_> {
                             format!("{} works only in hooks", entry.name),
                             None,
                         ));
+                    }
+                    _ if ctx == Ctx::Passive
+                        && called
+                        && matches!(entry.name, "t.http.send" | "t.http.send_all") =>
+                    {
+                        self.send_in_passive(line, entry.name);
                     }
                     _ => {}
                 }

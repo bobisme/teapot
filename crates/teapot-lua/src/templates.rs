@@ -1,17 +1,21 @@
-//! `scripts new hook|command [name]`: the commented templates (plan 8.3).
+//! `scripts new hook|command|passive-check|active-check|lead [name]`: the
+//! commented templates (plan 8.3).
 //!
 //! As `include_str!` of `crates/teapot-lua/templates/*.lua`. Each passes
 //! `scripts check` with no finding and, once loaded, works: tests run the
 //! check over every template (so a template cannot rot when the API
-//! changes) and run the hook template against a flow. Check templates are M5
-//! (lead decision): asking for one says so.
+//! changes), run the hook template against a flow, and load the passive
+//! check and the lead template and run them on a fixture flow (bn-dev6). The
+//! active check template is loaded and its `run` is called with a stand-in
+//! `ctx`: the real one is bn-2hj1's.
 //!
 //! A template holds two placeholders: `@NAME@`, the script's name (the file
 //! stem, which the loader limits to letters, digits, `-` and `_`, so it is
 //! safe in a comment and in a string), and `@CMD@`, the command prefix made
-//! from it ([`command_prefix`]).
+//! from it ([`command_prefix`]), which the check and lead templates use as
+//! the second word of their id (`custom.<prefix>`, `lead.<prefix>`).
 //!
-//! Owner: bn-2wv9.
+//! Owner: bn-2wv9; the check and lead kinds are bn-dev6's.
 
 use crate::loader::discover::check_name;
 
@@ -22,23 +26,32 @@ pub enum Kind {
     Hook,
     /// `t.command` commands.
     Command,
+    /// `t.check.passive`: a check that reads flows and never sends.
+    PassiveCheck,
+    /// `t.check.active`: a check a scan calls once per insertion point.
+    ActiveCheck,
+    /// `t.lead`: a lead rule.
+    Lead,
 }
 
 /// Why a kind is not written.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum KindError {
-    /// A check template: it arrives with `t.check`.
-    #[error(
-        "`{0}` templates arrive with t.check in M5; this version writes `hook` and `command` templates"
-    )]
-    Later(String),
     /// Not a kind.
-    #[error("unknown template kind `{0}`; the kinds are `hook` and `command`")]
+    #[error(
+        "unknown template kind `{0}`; the kinds are `hook`, `command`, `passive-check`, `active-check` and `lead`"
+    )]
     Unknown(String),
 }
 
 /// Every kind this version writes, with its name.
-pub const KINDS: &[(&str, Kind)] = &[("hook", Kind::Hook), ("command", Kind::Command)];
+pub const KINDS: &[(&str, Kind)] = &[
+    ("hook", Kind::Hook),
+    ("command", Kind::Command),
+    ("passive-check", Kind::PassiveCheck),
+    ("active-check", Kind::ActiveCheck),
+    ("lead", Kind::Lead),
+];
 
 impl Kind {
     /// The kind's name, as a person types it.
@@ -47,15 +60,22 @@ impl Kind {
         match self {
             Self::Hook => "hook",
             Self::Command => "command",
+            Self::PassiveCheck => "passive-check",
+            Self::ActiveCheck => "active-check",
+            Self::Lead => "lead",
         }
     }
 
-    /// The name used when none is given: `my-hook` or `my-command`.
+    /// The name used when none is given: `my-hook`, `my-command`,
+    /// `my-passive-check`, `my-active-check` or `my-lead`.
     #[must_use]
     pub const fn default_name(self) -> &'static str {
         match self {
             Self::Hook => "my-hook",
             Self::Command => "my-command",
+            Self::PassiveCheck => "my-passive-check",
+            Self::ActiveCheck => "my-active-check",
+            Self::Lead => "my-lead",
         }
     }
 
@@ -63,28 +83,23 @@ impl Kind {
     ///
     /// # Errors
     ///
-    /// [`KindError::Later`] for the check templates, [`KindError::Unknown`]
-    /// for anything else.
+    /// [`KindError::Unknown`] for anything that is not a kind.
     pub fn parse(text: &str) -> Result<Self, KindError> {
         let lower = text.to_ascii_lowercase();
-        if let Some((_, kind)) = KINDS.iter().find(|(n, _)| *n == lower) {
-            return Ok(*kind);
-        }
-        if matches!(lower.as_str(), "check" | "passive" | "active")
-            || lower.ends_with("-check")
-            || lower.starts_with("check-")
-            || lower.starts_with("passive-")
-            || lower.starts_with("active-")
-        {
-            return Err(KindError::Later(text.escape_default().to_string()));
-        }
-        Err(KindError::Unknown(text.escape_default().to_string()))
+        KINDS
+            .iter()
+            .find(|(n, _)| *n == lower)
+            .map(|(_, kind)| *kind)
+            .ok_or_else(|| KindError::Unknown(text.escape_default().to_string()))
     }
 
     const fn source(self) -> &'static str {
         match self {
             Self::Hook => include_str!("../templates/hook.lua"),
             Self::Command => include_str!("../templates/command.lua"),
+            Self::PassiveCheck => include_str!("../templates/passive-check.lua"),
+            Self::ActiveCheck => include_str!("../templates/active-check.lua"),
+            Self::Lead => include_str!("../templates/lead.lua"),
         }
     }
 }
@@ -141,21 +156,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kinds_parse_and_check_templates_say_when_they_come() {
+    fn every_kind_parses_and_an_unknown_one_lists_the_kinds() {
         assert_eq!(Kind::parse("hook"), Ok(Kind::Hook));
         assert_eq!(Kind::parse("Command"), Ok(Kind::Command));
-        for later in [
-            "check",
-            "passive",
-            "active",
-            "passive-check",
-            "active-check",
-        ] {
-            let err = Kind::parse(later).expect_err(later);
-            assert!(matches!(err, KindError::Later(_)), "{later}");
-            assert!(err.to_string().contains("M5"));
+        assert_eq!(Kind::parse("passive-check"), Ok(Kind::PassiveCheck));
+        assert_eq!(Kind::parse("ACTIVE-CHECK"), Ok(Kind::ActiveCheck));
+        assert_eq!(Kind::parse("lead"), Ok(Kind::Lead));
+        for (name, kind) in KINDS {
+            assert_eq!(kind.as_str(), *name);
+            assert!(kind.default_name().starts_with("my-"));
         }
-        assert!(matches!(Kind::parse("hok"), Err(KindError::Unknown(_))));
+        for bad in ["check", "passive", "active", "hok", "lead\u{1b}[2J"] {
+            let err = Kind::parse(bad).expect_err(bad);
+            let text = err.to_string();
+            assert!(
+                !text.contains('\u{1b}'),
+                "the kind is escaped in the message: {text}"
+            );
+            for (name, _) in KINDS {
+                assert!(text.contains(name), "{text}");
+            }
+        }
     }
 
     #[test]
@@ -204,9 +225,16 @@ mod tests {
                     report.findings
                 );
             }
-            // Both roles are seen: hooks in the hook template, commands in the other.
+            // The roles are seen: hooks in the hook template, commands in the
+            // command template; the check kinds register neither.
             let report = crate::lint::check(render(*kind, "x").expect("render").as_bytes());
-            assert!(report.hooks + report.commands > 0, "{kind:?}");
+            match kind {
+                Kind::Hook => assert!(report.hooks > 0),
+                Kind::Command => assert!(report.commands > 0),
+                Kind::PassiveCheck | Kind::ActiveCheck | Kind::Lead => {
+                    assert_eq!(report.hooks + report.commands, 0, "{kind:?}");
+                }
+            }
         }
     }
 
@@ -282,11 +310,25 @@ mod tests {
     }
 
     fn flow(method: &str, response_body: Option<&str>) -> FlowSnapshot {
+        flow_at(
+            method,
+            "/v1/orders",
+            response_body,
+            &[("Content-Type", "application/json")],
+        )
+    }
+
+    fn flow_at(
+        method: &str,
+        target: &str,
+        response_body: Option<&str>,
+        response_headers: &[(&str, &str)],
+    ) -> FlowSnapshot {
         let headers: Headers = std::iter::once(("Host", "app.example.test")).collect();
         let request = Request {
             line: Some(RequestLine {
                 method: method.into(),
-                target: "/v1/orders".into(),
+                target: target.into(),
                 version: HttpVersion::Http11,
             }),
             headers,
@@ -302,7 +344,7 @@ mod tests {
                 status: 200,
                 reason: "OK".into(),
             }),
-            headers: std::iter::once(("Content-Type", "application/json")).collect(),
+            headers: response_headers.iter().copied().collect(),
             body: None,
             trailers: None,
             raw_head: WireBytes::default(),
@@ -400,5 +442,232 @@ mod tests {
             Some("the server answered with debug set")
         );
         assert_eq!(store.get("demo", "json-responses"), Some(Value::from(1)));
+    }
+
+    // ---- the check and lead templates work: loaded in a check state ---------
+
+    use crate::api::check::{CheckKind, Confidence, Profile, Severity as CheckSeverity};
+    use crate::api::lead::{LeadContext, collect};
+    use crate::loader::{Choice, Planned, ScriptFile, check_setup, commit, prepare};
+    use crate::registrations::Registrations;
+    use crate::script::{ScriptId, Source};
+
+    /// A check state with `kind`'s template loaded as `demo`.
+    fn loaded_template(kind: Kind) -> (mlua::Lua, Registrations) {
+        let lua = mlua::Lua::new();
+        check_setup(&[])(&lua).expect("setup");
+        let text = render(kind, "demo").expect("render");
+        let file = ScriptFile::new(ScriptId::new("demo", Source::User, None), text.into_bytes());
+        let mut answers = prepare(&lua, Generation(1), &[file], &|| {});
+        let regs = answers.remove(0).expect("the template loads");
+        commit(
+            &lua,
+            Generation(1),
+            &[Planned {
+                name: "demo".to_owned(),
+                choice: Choice::New,
+            }],
+        )
+        .expect("commit");
+        (lua, regs)
+    }
+
+    fn call(lua: &mlua::Lua, run: &mlua::Function, snapshot: FlowSnapshot) -> mlua::Value {
+        let flow = crate::flow::flow_object(lua, snapshot).expect("flow");
+        run.call(flow).expect("run returns")
+    }
+
+    #[test]
+    fn the_passive_check_template_registers_and_reports_a_missing_header() {
+        let (lua, regs) = loaded_template(Kind::PassiveCheck);
+        assert!(regs.leads.is_empty() && regs.hooks.is_empty() && regs.commands.is_empty());
+        let [check] = regs.checks.as_slice() else {
+            panic!("one check: {:?}", regs.checks);
+        };
+        assert_eq!(check.id, "custom.demo");
+        assert_eq!(
+            (check.kind, check.severity, check.confidence, check.profile),
+            (
+                CheckKind::Passive,
+                CheckSeverity::Low,
+                Confidence::Firm,
+                Profile::Quick
+            )
+        );
+        let run = crate::loader::check_handler(&lua, "demo", "custom.demo").expect("kept");
+
+        // A 200 with no X-Content-Type-Options: one report, in the shape the
+        // passive runner reads (`detail`, `note`).
+        let page = flow_at(
+            "GET",
+            "/a",
+            Some("<p>x</p>"),
+            &[("Content-Type", "text/html")],
+        );
+        let mlua::Value::Table(report) = call(&lua, &run, page) else {
+            panic!("a report table");
+        };
+        let keys: Vec<String> = report
+            .pairs::<String, mlua::Value>()
+            .map(|p| p.expect("pair").0)
+            .collect();
+        assert!(
+            keys.iter()
+                .all(|k| ["detail", "note"].contains(&k.as_str())),
+            "{keys:?}"
+        );
+        let detail: mlua::Table = report.get("detail").expect("detail");
+        assert_eq!(
+            detail.get::<String>("header").expect("header"),
+            "X-Content-Type-Options"
+        );
+        assert_eq!(
+            report.get::<String>("note").expect("note"),
+            "the response to GET /a has no X-Content-Type-Options header"
+        );
+
+        // With the header, and with no response at all: nothing.
+        let guarded = flow_at(
+            "GET",
+            "/a",
+            Some("x"),
+            &[
+                ("Content-Type", "text/html"),
+                ("x-content-type-options", "nosniff"),
+            ],
+        );
+        assert!(matches!(call(&lua, &run, guarded), mlua::Value::Nil));
+        assert!(matches!(
+            call(&lua, &run, flow_at("GET", "/a", None, &[])),
+            mlua::Value::Nil
+        ));
+    }
+
+    #[test]
+    fn the_lead_template_registers_and_raises_a_lead_for_an_echoed_value() {
+        let (lua, regs) = loaded_template(Kind::Lead);
+        assert_eq!(regs.checks, Vec::new());
+        let [reg] = regs.leads.as_slice() else {
+            panic!("one rule: {:?}", regs.leads);
+        };
+        assert_eq!(reg.id, "lead.demo");
+        let run = crate::loader::lead_handler(&lua, "demo", "lead.demo").expect("kept");
+        let context = LeadContext {
+            flow: teapot_core::flow::FlowId(1),
+            host: "app.example.test".to_owned(),
+        };
+
+        let echoed = flow_at(
+            "GET",
+            "/search?q=needle42&page=2",
+            Some("you searched for needle42"),
+            &[("Content-Type", "text/html")],
+        );
+        let returned = call(&lua, &run, echoed);
+        // The returned value is accepted by the lead collector, follow-up included.
+        let leads = collect(reg, &context, &returned).expect("valid leads");
+        assert_eq!(leads.len(), 1, "{leads:?}");
+        assert_eq!(
+            leads[0].point.as_ref().map(ToString::to_string).as_deref(),
+            Some("query:q")
+        );
+        assert_eq!(
+            leads[0].follow_up.as_deref(),
+            Some("teapot fuzz start 1 --at query:q --payloads xss")
+        );
+
+        // A value that is not in the body, and a flow with no query: no lead.
+        let quiet = flow_at("GET", "/search?q=needle42", Some("nothing"), &[]);
+        let quiet = collect(reg, &context, &call(&lua, &run, quiet)).expect("valid");
+        assert_eq!(quiet, Vec::new());
+        let none = flow_at("GET", "/search", Some("needle42"), &[]);
+        let none = collect(reg, &context, &call(&lua, &run, none)).expect("valid");
+        assert_eq!(none, Vec::new());
+    }
+
+    #[test]
+    fn the_active_check_template_registers_and_reports_a_reflected_marker() {
+        let (lua, regs) = loaded_template(Kind::ActiveCheck);
+        let [check] = regs.checks.as_slice() else {
+            panic!("one check: {:?}", regs.checks);
+        };
+        assert_eq!(
+            (check.id.as_str(), check.kind),
+            ("custom.demo", CheckKind::Active)
+        );
+        assert_eq!(
+            check.points,
+            [
+                teapot_core::points::PointClass::Query,
+                teapot_core::points::PointClass::Body
+            ]
+        );
+        let run = crate::loader::check_handler(&lua, "demo", "custom.demo").expect("kept");
+
+        // The real ctx is bn-2hj1's: this one follows its contract (ctx.point,
+        // ctx:send, ctx:report). The server "echoes" its input unless blocked.
+        let stand_in = lua
+            .load(
+                r#"
+                local sent, reported = {}, {}
+                local function ctx(echo, blocked)
+                  return {
+                    point = { name = "q", location = "query",
+                              with = function(_, value) return { value = value } end },
+                    send = function(_, edited)
+                      sent[#sent + 1] = edited.value
+                      return { status = 200, blocked = blocked, body = echo and ("hi " .. edited.value) or "hi" }
+                    end,
+                    report = function(_, r) reported[#reported + 1] = r end,
+                  }
+                end
+                return ctx, sent, reported
+                "#,
+            )
+            .eval::<(mlua::Function, mlua::Table, mlua::Table)>()
+            .expect("stand-in");
+        let (make, sent, reported) = stand_in;
+        let call_with = |echo: bool, blocked: bool| {
+            let ctx: mlua::Table = make.call((echo, blocked)).expect("ctx");
+            run.call::<()>(ctx).expect("run");
+        };
+
+        call_with(false, false);
+        call_with(true, true);
+        assert_eq!(
+            reported.len().expect("len"),
+            0,
+            "nothing reflected or blocked"
+        );
+        call_with(true, false);
+        assert_eq!(reported.len().expect("len"), 1);
+        let report: mlua::Table = reported.get(1).expect("report");
+        assert_eq!(
+            report.get::<String>("confidence").expect("confidence"),
+            "tentative"
+        );
+        let detail: mlua::Table = report.get("detail").expect("detail");
+        assert_eq!(detail.get::<String>("point").expect("point"), "q");
+        // One harmless marker per call, letters and digits only.
+        assert_eq!(sent.len().expect("len"), 3);
+        let marker: String = sent.get(1).expect("marker");
+        assert!(
+            marker.bytes().all(|b| b.is_ascii_alphanumeric()),
+            "{marker}"
+        );
+    }
+
+    #[test]
+    fn a_check_template_is_not_flagged_for_sending_but_a_sending_one_is() {
+        // The same text with a send added to the passive run function warns.
+        let text = render(Kind::PassiveCheck, "demo")
+            .expect("render")
+            .replace(
+                "local response = flow.response",
+                "t.http.send{ method = \"GET\", url = \"http://127.0.0.1:9/\" }\n    local response = flow.response",
+            );
+        let report = crate::lint::check(text.as_bytes());
+        let codes: Vec<_> = report.findings.iter().map(|f| f.code).collect();
+        assert_eq!(codes, ["send-in-passive-check"], "{:?}", report.findings);
     }
 }

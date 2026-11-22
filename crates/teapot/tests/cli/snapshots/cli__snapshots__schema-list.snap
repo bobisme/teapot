@@ -635,7 +635,7 @@ expression: pretty(&listing)
       "effect": "mutating",
       "name": "scripts.new",
       "streaming": false,
-      "summary": "Write a commented script template: a hook or a command"
+      "summary": "Write a commented script template: a hook, a command, a check or a lead rule"
     },
     {
       "command": "scripts trust",

@@ -1,0 +1,14 @@
+---
+source: crates/teapot/tests/cli/scripts_new.rs
+expression: text
+---
+bytes        3323
+dry_run      false
+file         <tmp>/config/teapot/scripts/demo-passive-check.lua
+kind         passive-check
+name         demo-passive-check
+needs_trust  false
+source       user
+Note: wrote <tmp>/config/teapot/scripts/demo-passive-check.lua; edit it, then check it
+Next: teapot scripts check demo-passive-check --project <project>
+Next: teapot scripts reload --project <project>

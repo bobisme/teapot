@@ -15,3 +15,9 @@ Write and run your own check
 
 4. One check in full: what it reports, its file and line, what it replaced
    teapot checks show xss.reflected
+
+5. Start a passive check from a commented template (it reads flows and never sends; `active-check` and `lead` make the other two kinds)
+   teapot scripts new passive-check my-passive-check
+
+6. Find mistakes without running anything: unknown names, a send in a passive check, ctx:send outside an active check
+   teapot scripts check my-passive-check
