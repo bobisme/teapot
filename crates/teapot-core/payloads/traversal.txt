@@ -1,0 +1,37 @@
+# traversal: path traversal probes for a parameter that names a file or path.
+# Written for teapot from generic, well-known forms (dot-dot sequences and
+# their usual encodings). Each probe asks for a harmless, world-readable
+# file name; none writes, deletes or runs anything.
+../
+..\
+../../
+..\..\
+../../../
+../../../../
+../../../../../../
+../../../etc/hostname
+../../../../etc/hostname
+../../../../../../etc/hostname
+..\..\..\windows\win.ini
+/etc/hostname
+\windows\win.ini
+C:\windows\win.ini
+%2e%2e%2f
+%2e%2e/
+..%2f
+%2e%2e%2f%2e%2e%2f
+..%5c
+%2e%2e%5c
+%252e%252e%252f
+..%252f
+..%c0%af
+%c0%ae%c0%ae/
+....//
+....\\
+..;/
+..%00/
+../%00
+/../
+./../
+.../
+file:///etc/hostname
