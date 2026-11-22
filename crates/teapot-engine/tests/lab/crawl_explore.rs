@@ -1096,18 +1096,15 @@ fn an_element_error_is_recorded_and_a_browser_failure_ends_the_page() {
 // ------------------------------------------------- real Chromium (ignored)
 
 mod real {
-    use std::path::Path;
     use std::time::Duration;
 
     use teapot_core::discover::Url;
-    use teapot_engine::browser::{cdp, sandbox};
     use teapot_engine::clock::SystemClock;
-    use teapot_engine::crawl::browser::driver::{Driver, DriverConfig, Pace};
     use teapot_engine::crawl::browser::explore::{
         ActionKind, AvoidList, Budget, ExploreConfig, Explorer, SkipReason, StateStatus,
     };
 
-    use crate::crawl_driver::real::{Spa, Started, launch};
+    use crate::crawl_driver::real::{Spa, disk_tempdir, driver_for, end, launch};
 
     /// The testbed's SPA (bn-1lww) is not on main yet: this runs on
     /// bn-2x2x's small SPA (links, a hash route, a button that pushes a
@@ -1116,30 +1113,10 @@ mod real {
     #[ignore = "needs Playwright's Chromium; run with --ignored"]
     fn real_chromium_explores_a_small_spa() {
         let spa = Spa::start();
-        let cache = tempfile::tempdir().expect("cache");
-        let (child, mut cdp, profile) = launch(cache.path(), spa.addr);
-        let started = Started(child, profile);
-        let timeout = Duration::from_secs(30);
+        let cache = disk_tempdir();
+        let mut browser = launch(cache.path(), spa.addr);
         {
-            let session = cdp::open_page(&mut cdp, timeout).expect("open the blank tab");
-            let clock = SystemClock::new();
-            let settled = sandbox::settle(
-                Path::new("/proc"),
-                started.0.id(),
-                true,
-                sandbox::SETTLE,
-                &clock,
-                &mut std::thread::sleep,
-            );
-            assert!(settled.passed, "{settled:?}");
-            let mut driver = Driver::new(
-                cdp,
-                session,
-                SystemClock::shared(),
-                Pace::real(),
-                DriverConfig::default(),
-            );
-            driver.attach().expect("attach");
+            let mut driver = driver_for(&mut browser);
             let mut explorer = Explorer::new(
                 ExploreConfig {
                     quiet_idle: Duration::from_millis(300),
@@ -1156,7 +1133,7 @@ mod real {
                 &mut Budget::unlimited(),
             );
             eprintln!("{report:#?}");
-            driver.end();
+            end(driver, browser);
             assert!(!report.browser_lost, "{:?}", report.failure);
             assert_eq!(report.states[0].status, StateStatus::Explored);
             let go = report
@@ -1190,8 +1167,5 @@ mod real {
                     .any(|s| s.url.ends_with("/reports") && s.status != StateStatus::OverCap)
             );
         }
-        let root = started.1.root().to_owned();
-        drop(started);
-        assert!(std::fs::symlink_metadata(&root).is_err(), "profile left");
     }
 }

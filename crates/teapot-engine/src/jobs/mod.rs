@@ -1075,6 +1075,21 @@ impl JobRef {
         self.shared.account().counters()
     }
 
+    /// Its refusals so far: counted by reason, and the first ones listed
+    /// (bn-11yf: the browser crawl's result).
+    #[must_use]
+    pub fn refusals(&self) -> (Vec<(String, u64)>, Vec<RefusedRequest>) {
+        let account = self.shared.account();
+        (
+            account
+                .refused_by_reason()
+                .iter()
+                .map(|(r, n)| (r.clone(), *n))
+                .collect(),
+            account.refused_listed().to_vec(),
+        )
+    }
+
     /// The end state, once something ended it (it still has to
     /// [`finish`](Self::finish)).
     #[must_use]

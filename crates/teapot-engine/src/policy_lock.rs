@@ -458,10 +458,11 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "macros.verify",
         "originated traffic: the macro runs twice through the session sender, scope and the pass decide and a unit is spent per step in each run; it writes the macro's own verified marker, and changes no pass, scope or policy",
     ),
-    // bn-32p3: crawl start|stop.
+    // bn-32p3: crawl start|stop. bn-11yf: --mode browser sends through the
+    // job's own proxy listener, so the same gate holds.
     (
         "crawl.start",
-        "originated traffic in a job: every request goes through the session sender, scope and the pass decide and a unit is spent per request; it changes no pass, scope or policy",
+        "originated traffic in a job: every request goes through the session sender, scope and the pass decide and a unit is spent per request; in browser mode every browser request goes through the job's proxy listener, under the same scope, pass and budget; it changes no pass, scope or policy",
     ),
     (
         "crawl.stop",

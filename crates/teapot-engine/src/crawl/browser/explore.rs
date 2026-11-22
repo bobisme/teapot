@@ -55,17 +55,17 @@
 //! - `destructive-label`: a word or phrase of the [`AvoidList`] in the
 //!   label, the href (its path, query and fragment, percent-decoded) or a
 //!   form's action. For a form, the labels of all its fields and buttons
-//!   count as well. The built-in list: logout, log out, logoff, log off,
-//!   signout, sign out, sign off, delete, remove, destroy, erase, purge,
-//!   wipe, deactivate, terminate, close account, cancel, cancel account,
-//!   unsubscribe, revoke, reset, pay, buy, purchase, checkout, check out,
-//!   confirm order, place order, submit order, transfer; words from
-//!   `[crawl] avoid` are added to it, never replace it. Matching is on word
-//!   boundaries and case-insensitive: the text is split into words at every
-//!   character that is not a letter or digit and at a lower-to-upper case
-//!   change (`deleteAccount`, `sign-out`), and a phrase matches a run of
-//!   whole words, so "Orders" does not match "order" and "Undelete" does
-//!   not match "delete".
+//!   count as well. The list and the matcher are the crawl's one
+//!   [`teapot_core::crawl::Avoid`] (the frontier's, bn-3n26):
+//!   [`teapot_core::crawl::DEFAULT_AVOID`] (logout, sign-out, delete,
+//!   remove, cancel, close account, pay, checkout, place order, transfer,
+//!   ...); words from `[crawl] avoid` are added to it, never replace it.
+//!   Matching is on whole words, case-insensitive: the text is split into
+//!   words at every character that is not a letter or digit and at a
+//!   lower-to-upper case change (`deleteAccount`, `sign-out`), and an avoid
+//!   word matches consecutive words that spell it, so "Orders" does not
+//!   match "order" and "Undelete" does not match "delete". The word that
+//!   matched is the skip's [`Skipped::rule`].
 //! - `post-form`: a form whose method is not GET, unless
 //!   [`ExploreConfig::forms`] is [`Forms::All`]; also a field or button
 //!   whose form is not in the element list (its method is unknown).
@@ -137,6 +137,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use teapot_core::crawl::Avoid;
 use teapot_core::discover::Url;
 use teapot_core::html::{Enctype, Field, FieldKind, Form as HtmlForm, FormMethod};
 use teapot_core::shape::{Input, Shape};
@@ -171,48 +172,11 @@ pub const MAX_FIELDS_PER_FORM: usize = 32;
 pub const MAX_REPORT_LABEL: usize = 80;
 /// Characters of a selector or URL kept in the report.
 pub const MAX_REPORT_TEXT: usize = 512;
-/// Characters of one text read by the avoid check.
+/// Bytes of one text read by the avoid check (cut on a character
+/// boundary).
 pub const MAX_AVOID_TEXT: usize = 4096;
 /// Words a caller may add to the avoid list.
 pub const MAX_EXTRA_AVOID: usize = 64;
-
-/// The built-in avoid list: words and phrases that mark an element as
-/// destructive. Matched on word boundaries, case-insensitive (module doc,
-/// "What is never tried").
-// one destructive-words matcher with the crawl frontier (bn-3n26): this
-// list, `words` and `destructive_match` move to bn-3n26's one matcher.
-const DESTRUCTIVE_WORDS: &[&str] = &[
-    "logout",
-    "log out",
-    "logoff",
-    "log off",
-    "signout",
-    "sign out",
-    "sign off",
-    "delete",
-    "remove",
-    "destroy",
-    "erase",
-    "purge",
-    "wipe",
-    "deactivate",
-    "terminate",
-    "close account",
-    "cancel",
-    "cancel account",
-    "unsubscribe",
-    "revoke",
-    "reset",
-    "pay",
-    "buy",
-    "purchase",
-    "checkout",
-    "check out",
-    "confirm order",
-    "place order",
-    "submit order",
-    "transfer",
-];
 
 /// Which forms are submitted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,121 +256,85 @@ impl<F: Fn(&Url) -> bool> Scope for F {
 }
 
 /// The words and phrases that mark an element as destructive.
+///
+/// It is the crawl's one matcher, [`teapot_core::crawl::Avoid`]: the same
+/// list and word rules as the HTTP crawl's frontier (`logout` matches
+/// `Log out`, `signOut` and `/user/logout.php`; `delete` does not match
+/// `Undelete`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AvoidList {
-    /// Each phrase as its words.
-    phrases: Vec<Vec<String>>,
+    avoid: Avoid,
 }
 
 impl Default for AvoidList {
     fn default() -> Self {
-        Self::new(&[])
+        Self::from_avoid(Avoid::default())
     }
 }
 
 impl AvoidList {
-    /// The built-in list (module doc) plus `extra` (for example `[crawl] avoid`; at
-    /// most [`MAX_EXTRA_AVOID`] are read, empty ones are ignored).
+    /// The built-in list ([`teapot_core::crawl::DEFAULT_AVOID`]) plus
+    /// `extra` (for example `[crawl] avoid`; at most [`MAX_EXTRA_AVOID`]
+    /// are read, and a word the matcher cannot use, an empty one, is left
+    /// out).
     #[must_use]
     pub fn new(extra: &[String]) -> Self {
-        let mut phrases: Vec<Vec<String>> = Vec::new();
-        let builtin = DESTRUCTIVE_WORDS.iter().copied();
-        let extra = extra.iter().take(MAX_EXTRA_AVOID).map(String::as_str);
-        for phrase in builtin.chain(extra) {
-            let phrase = words(phrase);
-            if !phrase.is_empty() && !phrases.contains(&phrase) {
-                phrases.push(phrase);
-            }
-        }
-        Self { phrases }
+        let usable: Vec<&str> = extra
+            .iter()
+            .map(String::as_str)
+            .filter(|w| Avoid::new(&[*w]).is_ok())
+            .take(MAX_EXTRA_AVOID)
+            .collect();
+        Self::from_avoid(Avoid::with_defaults(&usable).unwrap_or_default())
     }
 
-    /// True when `text` contains one of the phrases as whole words.
+    /// The list the frontier uses (`[crawl] avoid` already added), so both
+    /// crawls avoid exactly the same words.
+    #[must_use]
+    pub const fn from_avoid(avoid: Avoid) -> Self {
+        Self { avoid }
+    }
+
+    /// The avoid word `text` holds (a label), if any.
+    #[must_use]
+    pub fn rule(&self, text: &str) -> Option<&str> {
+        let text = &text[..text.floor_char_boundary(MAX_AVOID_TEXT)];
+        self.avoid.match_text(text)
+    }
+
+    /// True when `text` holds an avoid word.
     #[must_use]
     pub fn matches(&self, text: &str) -> bool {
-        // one destructive-words matcher with the crawl frontier (bn-3n26)
-        destructive_match(&self.phrases, text)
+        self.rule(text).is_some()
     }
 
-    /// True when the address part of `href` after its authority (path,
-    /// query and fragment, percent-decoded) matches. An address that does
-    /// not parse is read whole.
+    /// The avoid word in the address part of `href` after its authority
+    /// (path segments, query names and values, fragment, each
+    /// percent-decoded); an address that does not parse is read as text.
     #[must_use]
-    pub fn matches_href(&self, href: &str) -> bool {
-        let href: String = href.chars().take(MAX_AVOID_TEXT).collect();
-        Url::parse(&href).map_or_else(
-            |_| self.matches(&percent_decode(&href)),
-            |url| {
-                let mut text = percent_decode(url.path());
-                for part in [url.query(), url.fragment()].into_iter().flatten() {
-                    text.push(' ');
-                    text.push_str(&percent_decode(part));
-                }
-                self.matches(&text)
-            },
+    pub fn rule_href(&self, href: &str) -> Option<&str> {
+        let href = &href[..href.floor_char_boundary(MAX_AVOID_TEXT)];
+        Url::parse(href).map_or_else(
+            |_| self.avoid.match_text(href),
+            |url| self.avoid.match_url(&url),
         )
     }
-}
 
-/// True when `text` contains one of `phrases` (each as its words) as a run
-/// of whole words.
-fn destructive_match(phrases: &[Vec<String>], text: &str) -> bool {
-    let found = words(text);
-    phrases.iter().any(|phrase| {
-        found
-            .windows(phrase.len())
-            .any(|window| window == phrase.as_slice())
-    })
-}
+    /// True when `href` holds an avoid word ([`AvoidList::rule_href`]).
+    #[must_use]
+    pub fn matches_href(&self, href: &str) -> bool {
+        self.rule_href(href).is_some()
+    }
 
-/// `text` as lower-case words: split at every character that is not a
-/// letter or digit and at a lower-to-upper case change.
-fn words(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut word = String::new();
-    let mut after_lower = false;
-    for c in text.chars().take(MAX_AVOID_TEXT) {
-        if c.is_alphanumeric() {
-            if c.is_uppercase() && after_lower && !word.is_empty() {
-                out.push(std::mem::take(&mut word));
-            }
-            after_lower = c.is_lowercase() || c.is_numeric();
-            word.extend(c.to_lowercase());
-        } else {
-            after_lower = false;
-            if !word.is_empty() {
-                out.push(std::mem::take(&mut word));
-            }
-        }
+    /// The avoid word that marks `element` as destructive: its label, its
+    /// href, or (a form) its action.
+    #[must_use]
+    pub fn element_rule(&self, element: &Element) -> Option<String> {
+        self.rule(&element.label)
+            .or_else(|| element.href.as_deref().and_then(|h| self.rule_href(h)))
+            .or_else(|| element.action.as_deref().and_then(|a| self.rule_href(a)))
+            .map(str::to_owned)
     }
-    if !word.is_empty() {
-        out.push(word);
-    }
-    out
-}
-
-/// `%XX` decoded (lossy UTF-8); a bad escape is kept as it is.
-fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let hex = bytes
-            .get(i + 1..i + 3)
-            .and_then(|h| std::str::from_utf8(h).ok())
-            .and_then(|h| u8::from_str_radix(h, 16).ok());
-        match (bytes[i], hex) {
-            (b'%', Some(byte)) => {
-                out.push(byte);
-                i += 3;
-            }
-            (byte, _) => {
-                out.push(byte);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The first `max` characters of `s`.
@@ -564,6 +492,9 @@ pub struct Skipped {
     pub label: String,
     /// Why.
     pub reason: SkipReason,
+    /// For `destructive-label`: the avoid word that matched (`logout`,
+    /// `delete`, ...).
+    pub rule: Option<String>,
 }
 
 /// What an action did to the element.
@@ -720,15 +651,19 @@ impl PageReport {
         }
     }
 
-    fn skip(&mut self, state: usize, element: &Element, reason: SkipReason) {
+    fn skip(&mut self, state: usize, element: &Element, reason: SkipReason, avoid: &AvoidList) {
         self.skipped_counts.add(reason);
         if self.skipped.len() < MAX_SKIPPED {
+            let rule = (reason == SkipReason::DestructiveLabel)
+                .then(|| avoid.element_rule(element))
+                .flatten();
             self.skipped.push(Skipped {
                 state,
                 selector: clip(&element.selector, MAX_REPORT_TEXT),
                 kind: element.kind,
                 label: clip(&element.label, MAX_REPORT_LABEL),
                 reason,
+                rule,
             });
         }
     }
@@ -1366,7 +1301,7 @@ impl Explorer {
         };
         let plan = planner.plan(&loaded.elements);
         for (element, reason) in &plan.skipped {
-            run.report.skip(index, element, *reason);
+            run.report.skip(index, element, *reason, &self.avoid);
         }
         self.actions(driver, run, index, url, &key, plan.actions)
     }
@@ -1408,7 +1343,7 @@ impl Explorer {
                 match self.reload(driver, run, url, key, &action)? {
                     Reload::Ready(None) => {}
                     Reload::Ready(Some(reason)) => {
-                        run.report.skip(index, &action.element, reason);
+                        run.report.skip(index, &action.element, reason, &self.avoid);
                         fresh = true;
                         continue;
                     }

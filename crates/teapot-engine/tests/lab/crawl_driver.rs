@@ -947,23 +947,19 @@ fn the_script_file_and_the_rust_limits_agree() {
 // bn-1gy3: `pub` so the exploration's real-Chromium test (crawl_explore)
 // reuses this SPA and launcher.
 pub mod real {
-    use std::fs::File;
     use std::io::{Read as _, Write as _};
     use std::net::{SocketAddr, TcpListener, TcpStream};
-    use std::os::unix::process::CommandExt as _;
     use std::path::{Path, PathBuf};
-    use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use teapot_core::dirs::Env;
-    use teapot_engine::browser::cdp::{self, Cdp, Pipes};
-    use teapot_engine::browser::flags::{self, FlagInput};
-    use teapot_engine::browser::launch::{SHELL, TRAMPOLINE};
+    use teapot_engine::browser::cdp;
+    use teapot_engine::browser::discover;
+    use teapot_engine::browser::launch::{LaunchSpec, LiveBrowser, Purpose};
     use teapot_engine::browser::profile::Profile;
-    use teapot_engine::browser::{discover, sandbox};
-    use teapot_engine::clock::{Clock as _, SystemClock};
+    use teapot_engine::clock::SystemClock;
     use teapot_engine::crawl::browser::driver::{
         CookieParam, Driver, DriverConfig, ElementKind, Pace, PageDriver as _, RouteChangeKind,
     };
@@ -1105,81 +1101,81 @@ window.addEventListener('popstate', () => { view.textContent = 'back at ' + loca
         discover::playwright(&env).expect("Playwright's Chromium (~/.cache/ms-playwright)")
     }
 
-    /// Ends the browser we started: its process group, by its own pid.
-    fn end_group(child: &mut Child) {
-        let deadline = SystemClock::new();
-        while deadline.monotonic() < Duration::from_secs(10) {
-            if child.try_wait().ok().flatten().is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        if let Some(pid) = i32::try_from(child.id())
-            .ok()
-            .and_then(rustix::process::Pid::from_raw)
-        {
-            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-        }
-        let _ = child.kill();
-        let _ = child.wait();
+    /// A tempdir on disk (the workspace's `target/`), never /tmp: the
+    /// profiles of real browsers go there.
+    pub fn disk_tempdir() -> tempfile::TempDir {
+        tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir")
     }
 
-    pub fn launch(cache: &Path, proxy: SocketAddr) -> (Child, Cdp, Profile) {
+    /// Starts Playwright's Chromium headless through the product's one
+    /// launch path (bn-11yf: `LiveBrowser::launch`, the crawl's flags), with
+    /// a fresh profile under `cache`. The browser ends and its profile goes
+    /// when the `LiveBrowser` is finished or dropped (also while a failed
+    /// test unwinds).
+    pub fn launch(cache: &Path, proxy: SocketAddr) -> LiveBrowser {
         let profile = Profile::create(cache).expect("profile");
-        let args = flags::chromium_args(&FlagInput {
-            profile: &profile.user_data_dir(),
+        let browser = LiveBrowser::launch(LaunchSpec {
+            executable: chromium(),
+            found_by: discover::FoundBy::Playwright,
+            profile,
             proxy,
-            spki_pin: "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+            spki_pin: "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=".to_owned(),
             headless: true,
-            extra: &[],
-            url: None,
+            config_args: Vec::new(),
+            start_url: None,
+            purpose: Purpose::Crawl,
+            extra_env: Vec::new(),
+            clock: SystemClock::shared(),
         })
-        .expect("flags");
+        .map_err(|(e, _)| e)
+        .expect("launch");
         assert!(
-            !args.iter().any(|a| a.contains("no-sandbox")),
+            !browser.args().iter().any(|a| a.contains("no-sandbox")),
             "never without the sandbox"
         );
-        let Pipes {
-            child_commands,
-            child_messages,
-            commands,
-            messages,
-        } = cdp::pipes().expect("pipes");
-        let stderr = File::create(cache.join("chrome.stderr")).expect("stderr");
-        let mut command = Command::new(SHELL);
-        command
-            .arg("-c")
-            .arg(TRAMPOLINE)
-            .arg(chromium())
-            .args(&args)
-            .stdin(Stdio::from(child_commands))
-            .stdout(Stdio::from(child_messages))
-            .stderr(Stdio::from(stderr))
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
-            .process_group(0);
-        for (name, value) in profile.env() {
-            command.env(name, value);
-        }
-        let child = command.spawn().expect("spawn");
-        drop(command);
-        (
-            child,
-            Cdp::new(commands, messages, SystemClock::shared()),
-            profile,
-        )
+        assert!(browser.args().iter().any(|a| a == "--headless=new"));
+        browser
     }
 
-    /// Ends the browser and removes its profile even when an assertion
-    /// fails.
-    pub struct Started(pub Child, pub Profile);
+    /// The blank tab, then the sandbox check with `need_one` (bn-1nz3),
+    /// then a driver over the tab, attached.
+    pub fn driver_for(browser: &mut LiveBrowser) -> Driver {
+        let timeout = Duration::from_secs(30);
+        let session =
+            cdp::open_page(browser.cdp().expect("cdp"), timeout).expect("open the blank tab");
+        let report = browser.sandbox_must_hold(true).expect("the sandbox holds");
+        assert!(report.verified, "{report:?}");
+        assert!(
+            report.renderers.iter().all(|r| r.seccomp == 2),
+            "{report:?}"
+        );
+        let cdp = browser.take_cdp().expect("cdp");
+        let killer = browser.killer();
+        let mut driver = Driver::new(
+            cdp,
+            session,
+            SystemClock::shared(),
+            Pace::real(),
+            DriverConfig::default(),
+        )
+        .on_end(Box::new(move || {
+            killer.kill();
+        }));
+        driver.attach().expect("attach");
+        driver
+    }
 
-    impl Drop for Started {
-        fn drop(&mut self) {
-            end_group(&mut self.0);
-            // No assert here: this also runs while a failed test unwinds.
-            self.1.remove();
-        }
+    /// Ends the driver and the browser; the profile is gone after.
+    pub fn end(mut driver: Driver, mut browser: LiveBrowser) {
+        driver.end();
+        drop(driver);
+        let root = browser.profile_root().expect("profile").to_owned();
+        let pid = browser.pid();
+        let ended = browser.finish();
+        drop(browser);
+        assert!(ended.profile_removed);
+        assert!(std::fs::symlink_metadata(&root).is_err(), "profile left");
+        assert!(!Path::new(&format!("/proc/{pid}")).exists(), "browser left");
     }
 
     /// The testbed's SPA (bn-1lww) is not merged yet: this page stands in
@@ -1189,37 +1185,11 @@ window.addEventListener('popstate', () => { view.textContent = 'back at ' + loca
     #[ignore = "needs Playwright's Chromium; run with --ignored"]
     fn real_chromium_crawls_a_small_spa() {
         let spa = Spa::start();
-        let cache = tempfile::tempdir().expect("cache");
-        let (child, mut cdp, profile) = launch(cache.path(), spa.addr);
-        let started = Started(child, profile);
-        let timeout = Duration::from_secs(30);
-        {
-            let session = cdp::open_page(&mut cdp, timeout).expect("open the blank tab");
-            // The sandbox check runs between the blank tab and the page.
-            let clock = SystemClock::new();
-            let settled = sandbox::settle(
-                Path::new("/proc"),
-                started.0.id(),
-                true,
-                sandbox::SETTLE,
-                &clock,
-                &mut std::thread::sleep,
-            );
-            assert!(settled.passed, "{settled:?}");
-            let mut driver = Driver::new(
-                cdp,
-                session,
-                SystemClock::shared(),
-                Pace::real(),
-                DriverConfig::default(),
-            );
-            driver.attach().expect("attach");
-            explore(&mut driver, &spa);
-            driver.end();
-        }
-        let root = started.1.root().to_owned();
-        drop(started);
-        assert!(std::fs::symlink_metadata(&root).is_err(), "profile left");
+        let cache = disk_tempdir();
+        let mut browser = launch(cache.path(), spa.addr);
+        let mut driver = driver_for(&mut browser);
+        explore(&mut driver, &spa);
+        end(driver, browser);
     }
 
     /// Cookies, the page, its elements and routes, a click, a fill, a

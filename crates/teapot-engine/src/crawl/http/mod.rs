@@ -202,7 +202,9 @@ impl Live {
         locked(&self.0).clone()
     }
 
-    fn set(&self, report: &CrawlReport) {
+    /// Replaces the report (the crawl, after each step; bn-11yf's browser
+    /// crawl too).
+    pub(crate) fn set(&self, report: &CrawlReport) {
         locked(&self.0).clone_from(report);
     }
 
@@ -252,6 +254,7 @@ pub fn blank(
         sitemap,
         // bn-1lsm: the retry rules.
         retries: None,
+        browser: None,
     }
 }
 
@@ -418,7 +421,8 @@ fn form_body(item: &Item) -> Option<(Vec<u8>, String)> {
 }
 
 /// The report's frontier fields from its summary.
-fn summary_fields(report: &mut CrawlReport, summary: &Summary) {
+/// The frontier's numbers in the report (bn-11yf's browser crawl too).
+pub(crate) fn summary_fields(report: &mut CrawlReport, summary: &Summary) {
     report.frontier = summary.pending;
     report.queued = summary.queued;
     report.avoided.clear();

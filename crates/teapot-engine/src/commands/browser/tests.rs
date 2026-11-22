@@ -88,27 +88,22 @@ impl Fixture {
         let profile = Profile::create(&self.cache()).expect("profile");
         let proxy = std::net::SocketAddr::from(([127, 0, 0, 1], 18080));
         let url = headless.then(|| "https://fake.test/".to_owned());
-        let args = flags::chromium_args(&FlagInput {
-            profile: &profile.user_data_dir(),
-            proxy,
-            spki_pin: "PIN",
-            headless,
-            extra: &[],
-            url: url.as_deref(),
-        })
-        .expect("args");
         SessionSpec {
-            executable: exe,
-            found_by: FoundBy::Path,
-            args,
-            profile,
-            headless,
+            launch: LaunchSpec {
+                executable: exe,
+                found_by: FoundBy::Path,
+                profile,
+                proxy,
+                spki_pin: "PIN".to_owned(),
+                headless,
+                config_args: Vec::new(),
+                start_url: None,
+                purpose: Purpose::Browse,
+                extra_env: Vec::new(),
+                clock: SystemClock::shared(),
+            },
             url,
             timeout: Duration::from_secs(30),
-            proxy: flags::proxy_url(proxy),
-            spki_pin: "PIN".to_owned(),
-            extra_env: Vec::new(),
-            clock: SystemClock::shared(),
         }
     }
 }
@@ -132,7 +127,7 @@ fn done(
 /// The fake inherits this process's environment plus what the session
 /// sets; the log directory comes through `FAKE_BROWSER_LOG`.
 fn with_log(fixture: &Fixture, mut spec: SessionSpec) -> SessionSpec {
-    spec.extra_env.push((
+    spec.launch.extra_env.push((
         "FAKE_BROWSER_LOG".to_owned(),
         fixture.tmp.path().join("log"),
     ));
@@ -144,7 +139,7 @@ fn headless_loads_over_the_pipe_and_removes_the_profile() {
     let fx = Fixture::new();
     let exe = fx.exe("chromium", FAKE_BROWSER);
     let spec = with_log(&fx, fx.spec(exe.clone(), true));
-    let profile_root = spec.profile.root().to_owned();
+    let profile_root = spec.launch.profile.root().to_owned();
     let (launched, result) = done(Session::start(spec).wait());
     let closed = result.map_err(|(e, _)| e).expect("session");
     let launched = launched.expect("launched");
@@ -221,7 +216,7 @@ fn headed_waits_for_the_browser_and_removes_the_profile() {
     let fx = Fixture::new();
     let exe = fx.exe("chromium", FAKE_BROWSER);
     let spec = with_log(&fx, fx.spec(exe, false));
-    let root = spec.profile.root().to_owned();
+    let root = spec.launch.profile.root().to_owned();
     let (_, result) = done(Session::start(spec).wait());
     let closed = result.map_err(|(e, _)| e).expect("session");
     assert_eq!(closed.ended_by, "browser");
@@ -236,7 +231,7 @@ fn a_browser_without_its_sandbox_is_refused_and_cleaned_up() {
     let fx = Fixture::new();
     let exe = fx.exe("chromium", NO_SANDBOX_BROWSER);
     let spec = fx.spec(exe, true);
-    let root = spec.profile.root().to_owned();
+    let root = spec.launch.profile.root().to_owned();
     let (_, result) = done(Session::start(spec).wait());
     let (error, removed) = result.expect_err("refused");
     assert!(
@@ -260,7 +255,7 @@ fn a_cancelled_session_ends_a_headed_browser() {
     // Headed and never exits by itself.
     let exe = fx.exe("chromium", "#!/bin/sh\nexec sleep 60\n");
     let spec = fx.spec(exe, false);
-    let root = spec.profile.root().to_owned();
+    let root = spec.launch.profile.root().to_owned();
     let mut session = Session::start(spec);
     let mut pid = None;
     for _ in 0..600 {

@@ -6,7 +6,8 @@
 //! loopback port and a hostile origin's, and the testbed in this process
 //! (its counters are read directly). alice's cookie is a real testbed login.
 //!
-//! - `--mode browser` is refused as not available in this build; a seed out
+//! - `--mode browser` with no browser found is refused (exit 2, bn-11yf:
+//!   the advice says HTTP mode works); a seed out
 //!   of scope is refused (exit 4) and sends nothing; `--dry-run` sends
 //!   nothing.
 //! - With no session the crawl stays on public pages and lists the login
@@ -470,9 +471,11 @@ fn the_crawl_of_the_testbed_finds_every_http_endpoint_and_never_logs_out() {
     assert_eq!(made.0, 0, "{:#}", made.1);
     let account = w.url("/app/account");
 
-    // Browser mode is not in this build; --headed needs it.
-    let browser = w.text("start", &[&account, "--mode", "browser"], 1);
-    assert!(browser.contains("not available in this build"), "{browser}");
+    // bn-11yf: no browser on this PATH or HOME: exit 2 with the advice that
+    // HTTP mode works; --headed needs browser mode.
+    let browser = w.text("start", &[&account, "--mode", "browser"], 2);
+    assert!(browser.contains("browser-not-found"), "{browser}");
+    assert!(browser.contains("HTTP mode works"), "{browser}");
     assert!(!browser.contains("bn-"), "{browser}");
     insta::assert_snapshot!("crawl_browser_mode_text", w.steady(&browser));
     // Out of scope (it is empty): exit 4, nothing sent.

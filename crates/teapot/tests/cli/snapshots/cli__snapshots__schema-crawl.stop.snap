@@ -217,6 +217,216 @@ expression: pretty(schema)
         ],
         "type": "object"
       },
+      "AvoidedAction": {
+        "description": "An action the explorer did not try because the avoid rule matched it.",
+        "properties": {
+          "label": {
+            "description": "Its label (target text).",
+            "type": "string"
+          },
+          "page": {
+            "description": "The page (target text: escaped at a terminal).",
+            "type": "string"
+          },
+          "rule": {
+            "description": "The avoid word that matched.",
+            "type": "string"
+          },
+          "selector": {
+            "description": "The element's selector (target text).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "page",
+          "selector",
+          "label",
+          "rule"
+        ],
+        "type": "object"
+      },
+      "BrowserCrawl": {
+        "description": "What only a browser crawl has (module docs, \"Browser mode\").",
+        "properties": {
+          "actions": {
+            "description": "Actions taken (clicks, fills, submits).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "args": {
+            "description": "The flags it is started with (profile and listener as with the last\nlaunch; with `--dry-run`, placeholders). Never a credential.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "avoided_actions": {
+            "description": "Actions not tried because the avoid rule matched (the first\n[`LISTED`]).",
+            "items": {
+              "$ref": "#/$defs/AvoidedAction"
+            },
+            "type": "array"
+          },
+          "avoided_actions_count": {
+            "description": "Actions avoided in all.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "caps": {
+            "description": "Explorer caps hit, by cap (`states`, `actions`, `time`,\n`crawl-actions`, ...), counted in pages.",
+            "items": {
+              "$ref": "#/$defs/ReasonCount"
+            },
+            "type": "array"
+          },
+          "cleaned_up": {
+            "description": "Every browser process group was ended and every profile removed.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "dialogs": {
+            "description": "JavaScript dialogs dismissed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "executable": {
+            "description": "The browser executable.",
+            "type": "string"
+          },
+          "found_by": {
+            "description": "How it was found: `config`, `path` or `playwright`.",
+            "type": "string"
+          },
+          "headless": {
+            "description": "Headless (false only with `--headed`).",
+            "type": "boolean"
+          },
+          "max_actions": {
+            "description": "`--max-actions`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "never_quiet": {
+            "description": "Pages that never went quiet within `[crawl] quiet-max` (the first\n[`LISTED`]).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "never_quiet_count": {
+            "description": "Never-quiet pages in all.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "own_traffic": {
+            "description": "Chromium's own background requests refused (never a unit).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pages_explored": {
+            "description": "Pages (URLs) explored.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pid": {
+            "description": "The running browser's process id; null when none runs.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "refused": {
+            "description": "Requests the job refused (the first [`LISTED`]); counts by reason are\nthe report's `refused_by_reason`.",
+            "items": {
+              "$ref": "#/$defs/RefusedSeen"
+            },
+            "type": "array"
+          },
+          "relaunches": {
+            "description": "Times the browser was started again after it was lost (at most 3).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "requests": {
+            "description": "Requests the browser made that the job sent (each spent a unit).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "routes_dropped": {
+            "description": "Routes found past what one page keeps.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sandbox": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SandboxReport"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The last sandbox reading (renderers and their seccomp modes)."
+          },
+          "skipped_actions": {
+            "description": "Actions not tried for another reason, by reason (`hidden`,\n`off-scope-link`, ...).",
+            "items": {
+              "$ref": "#/$defs/ReasonCount"
+            },
+            "type": "array"
+          },
+          "states": {
+            "description": "States (routes and DOM states) recorded.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "windows_closed": {
+            "description": "New windows the pages opened, closed at once.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "executable",
+          "found_by",
+          "headless",
+          "args",
+          "max_actions",
+          "pages_explored",
+          "states",
+          "actions",
+          "avoided_actions",
+          "avoided_actions_count",
+          "skipped_actions",
+          "requests",
+          "refused",
+          "own_traffic",
+          "never_quiet",
+          "never_quiet_count",
+          "caps",
+          "routes_dropped",
+          "dialogs",
+          "windows_closed",
+          "relaunches"
+        ],
+        "type": "object"
+      },
       "CrawlCut": {
         "description": "What was cut because the target sent more than the crawl reads.",
         "properties": {
@@ -302,6 +512,18 @@ expression: pretty(schema)
               "type": "string"
             },
             "type": "array"
+          },
+          "browser": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/BrowserCrawl"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Browser mode only (module docs, \"Browser mode\"); null for an HTTP\ncrawl."
           },
           "cut": {
             "$ref": "#/$defs/CrawlCut",
@@ -682,6 +904,73 @@ expression: pretty(schema)
         "required": [
           "reason",
           "count"
+        ],
+        "type": "object"
+      },
+      "RefusedSeen": {
+        "description": "A request the job refused, as listed.",
+        "properties": {
+          "reason": {
+            "description": "The refusal's code (`out-of-scope`, `job-budget`, ...).",
+            "type": "string"
+          },
+          "what": {
+            "description": "What was refused (a URL or `host:port`; target text).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "what"
+        ],
+        "type": "object"
+      },
+      "Renderer": {
+        "description": "One renderer process and its seccomp mode.",
+        "properties": {
+          "pid": {
+            "description": "Its process ID (as this engine sees it).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "seccomp": {
+            "description": "`Seccomp:` of `/proc/<pid>/status`: 2 is a filter (the sandbox).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "pid",
+          "seccomp"
+        ],
+        "type": "object"
+      },
+      "SandboxReport": {
+        "description": "What `/proc` showed of the browser's sandbox.",
+        "properties": {
+          "detail": {
+            "description": "In words.",
+            "type": "string"
+          },
+          "renderers": {
+            "description": "The renderers seen.",
+            "items": {
+              "$ref": "#/$defs/Renderer"
+            },
+            "type": "array"
+          },
+          "verified": {
+            "description": "A renderer was seen and every one ran seccomp mode 2.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "verified",
+          "renderers",
+          "detail"
         ],
         "type": "object"
       },

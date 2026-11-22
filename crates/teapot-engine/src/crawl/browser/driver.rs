@@ -585,6 +585,7 @@ pub struct Driver {
     last_network: Duration,
     activity: Activity,
     bad_messages: u64,
+    windows_closed: u64,
 }
 
 impl fmt::Debug for Driver {
@@ -753,6 +754,7 @@ impl Driver {
             last_network: now,
             activity: Activity::default(),
             bad_messages: 0,
+            windows_closed: 0,
         }
     }
 
@@ -951,6 +953,31 @@ impl Driver {
         }
     }
 
+    /// A new page target opened by a page (`window.open`, `target=_blank`):
+    /// closed at once, never driven (bn-11yf). Only seen when the owner
+    /// turned target discovery on (`Target.setDiscoverTargets`).
+    fn close_new_window(&mut self, params: &Value) {
+        let info = params.get("targetInfo").unwrap_or(&Value::Null);
+        if info.get("type").and_then(Value::as_str) != Some("page")
+            || info.get("openerId").is_none()
+        {
+            return;
+        }
+        if let Some(target) = short_str(info, "/targetId", MAX_ID) {
+            self.windows_closed = self.windows_closed.saturating_add(1);
+            // Not waited for: the reply is ignored when it comes.
+            let _ = self
+                .cdp
+                .send("Target.closeTarget", &json!({"targetId": target}), None);
+        }
+    }
+
+    /// New windows the pages opened, closed at once.
+    #[must_use]
+    pub const fn windows_closed(&self) -> u64 {
+        self.windows_closed
+    }
+
     fn note_route(&mut self, url: String, kind: RouteChangeKind) {
         if self.activity.route_changes.len() >= MAX_ROUTE_CHANGES {
             self.activity.route_changes_dropped += 1;
@@ -971,6 +998,9 @@ impl Driver {
                 && params.get("sessionId").and_then(Value::as_str) == Some(self.session.as_str())
             {
                 self.state = State::Gone("the tab was detached".to_owned());
+            }
+            if method == "Target.targetCreated" && message.get("sessionId").is_none() {
+                self.close_new_window(params);
             }
             return;
         }

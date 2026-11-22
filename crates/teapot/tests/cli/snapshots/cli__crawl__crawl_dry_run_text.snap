@@ -23,5 +23,6 @@ units_left         -
 logged_out         -
 started            -
 ended              -
+browser            -
 sitemap            teapot sitemap show 127.0.0.1
 Note: nothing was sent; the crawl sends at most 10000 request(s) and spends a unit for each; POST forms are not sent (--forms get)

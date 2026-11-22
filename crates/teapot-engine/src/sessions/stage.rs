@@ -128,7 +128,56 @@ impl Stage for SessionStage {
                 &[],
                 &destination,
             );
+            // bn-11yf: a document answer (a page the browser loads) is judged
+            // with the session's logged-out rule; a challenged one never is.
+            let challenged = edit
+                .tags
+                .iter()
+                .any(|t| t == teapot_core::challenge::CHALLENGE_TAG);
+            if is_document(edit.request())
+                && !challenged
+                && let Some(listener) = edit.facts().listener_addr
+                && let Some(rule) = super::logged_out::judge_document(
+                    sessions,
+                    name,
+                    edit.request(),
+                    edit.response(),
+                    edit.body_prefix(),
+                    &destination,
+                )
+            {
+                let url = shown_url(&destination, &target);
+                sessions.listener_saw_logged_out(listener, &url, edit.response().status(), &rule);
+            }
         }
         StageOutcome::Continue
+    }
+}
+
+/// A request for a page (a navigation): `Sec-Fetch-Dest: document`, or,
+/// without the `Sec-Fetch-*` headers, a `GET` that accepts HTML.
+fn is_document(request: &teapot_core::flow::Request) -> bool {
+    if let Some(dest) = request.headers.get(b"sec-fetch-dest") {
+        return dest.eq_ignore_ascii_case(b"document");
+    }
+    request.method() == Some(b"GET")
+        && request
+            .headers
+            .get(b"accept")
+            .is_some_and(|a| a.windows(9).any(|w| w.eq_ignore_ascii_case(b"text/html")))
+}
+
+/// `scheme://host:port/target` of an answer, for the evidence.
+fn shown_url(destination: &teapot_core::flow::Destination, target: &[u8]) -> String {
+    let target = String::from_utf8_lossy(target);
+    if target.starts_with('/') {
+        format!(
+            "{}://{}:{}{target}",
+            destination.scheme.as_str(),
+            destination.host,
+            destination.port
+        )
+    } else {
+        target.into_owned()
     }
 }

@@ -292,6 +292,21 @@ pub enum ListenerUse {
     LearnOnly,
 }
 
+/// The logged-out answers of a job listener's session seen on that
+/// listener (bn-11yf: the browser crawl ends on the first): the first
+/// one's evidence and the count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListenerLoggedOut {
+    /// The page's URL, cut at 512 bytes.
+    pub url: String,
+    /// Its status.
+    pub status: Option<u16>,
+    /// The rule that matched, as written.
+    pub rule: String,
+    /// How many document answers matched.
+    pub count: u64,
+}
+
 /// A job listener's session.
 #[derive(Debug, Clone)]
 pub struct Binding {
@@ -404,6 +419,8 @@ struct State {
     default: Option<SessionRef>,
     /// Job listeners and the session each carries.
     listeners: BTreeMap<SocketAddr, Binding>,
+    /// bn-11yf: the logged-out answers seen on each bound job listener.
+    listener_logged_out: BTreeMap<SocketAddr, ListenerLoggedOut>,
     persist: Option<Arc<dyn Persist>>,
     /// A write failed: wait for the next change before trying again.
     held: bool,
@@ -731,6 +748,7 @@ impl Sessions {
     pub fn bind_listener(&self, listener: SocketAddr, session: SessionRef, use_: ListenerUse) {
         let mut state = self.lock();
         state.listeners.insert(listener, Binding { session, use_ });
+        state.listener_logged_out.remove(&listener);
         self.inner
             .bound
             .store(state.listeners.len(), Ordering::Release);
@@ -740,9 +758,43 @@ impl Sessions {
     pub fn unbind_listener(&self, listener: SocketAddr) {
         let mut state = self.lock();
         state.listeners.remove(&listener);
+        state.listener_logged_out.remove(&listener);
         self.inner
             .bound
             .store(state.listeners.len(), Ordering::Release);
+    }
+
+    /// Records a logged-out document answer on the bound `listener`
+    /// (bn-11yf; the session stage calls it): the first one's evidence is
+    /// kept, later ones are counted. Nothing for a listener not bound.
+    pub(crate) fn listener_saw_logged_out(
+        &self,
+        listener: SocketAddr,
+        url: &str,
+        status: Option<u16>,
+        rule: &str,
+    ) {
+        let mut state = self.lock();
+        if !state.listeners.contains_key(&listener) {
+            return;
+        }
+        state
+            .listener_logged_out
+            .entry(listener)
+            .and_modify(|seen| seen.count = seen.count.saturating_add(1))
+            .or_insert_with(|| ListenerLoggedOut {
+                url: url[..url.floor_char_boundary(512)].to_owned(),
+                status,
+                rule: rule.to_owned(),
+                count: 1,
+            });
+    }
+
+    /// The logged-out answers seen on the job listener `listener` while it
+    /// was bound (bn-11yf).
+    #[must_use]
+    pub fn listener_logged_out(&self, listener: SocketAddr) -> Option<ListenerLoggedOut> {
+        self.lock().listener_logged_out.get(&listener).cloned()
     }
 
     /// The binding of `listener`, if any. Takes no lock while no listener

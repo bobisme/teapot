@@ -18,5 +18,6 @@ blocked_hosts      -
 units              0
 started            <time>
 ended              <time>
+browser            -
 sitemap            teapot sitemap show 127.0.0.1
 Next: teapot sitemap show 127.0.0.1 --project <root>/p
