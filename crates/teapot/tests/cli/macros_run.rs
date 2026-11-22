@@ -168,6 +168,12 @@ impl World {
     /// (secret `password`), the user script, and an engine under a pass
     /// that lists the testbed and both listeners, everything in scope.
     pub(crate) fn new(alice_origins: &[&str]) -> Self {
+        Self::with_log(alice_origins, None)
+    }
+
+    /// [`World::new`] with `[log] level` set before the engine starts
+    /// (bn-pr9j: the leakage suite reads the log at `trace`).
+    pub(crate) fn with_log(alice_origins: &[&str], level: Option<&str>) -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         for dir in ["bin", "run", "config/teapot/scripts"] {
             fs::create_dir_all(tmp.path().join(dir)).expect("dir");
@@ -180,6 +186,10 @@ impl World {
         let world = Self { tmp, testbed, a, b };
         let out = world.run(&["projects", "init"]);
         assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+        if let Some(level) = level {
+            let out = world.run(&["config", "set", "log.level", level]);
+            assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+        }
         fs::write(
             world.root().join("config/teapot/scripts/macro.lua"),
             SCRIPT.replace("ORIGIN_A", &world.authority_a()),
@@ -233,7 +243,7 @@ impl World {
         world
     }
 
-    fn root(&self) -> &Path {
+    pub(crate) fn root(&self) -> &Path {
         self.tmp.path()
     }
 
@@ -241,7 +251,7 @@ impl World {
         self.root().join("p")
     }
 
-    fn secret_file(&self, name: &str, value: &str) {
+    pub(crate) fn secret_file(&self, name: &str, value: &str) {
         let path = self.root().join(name);
         fs::write(&path, value).expect("secret file");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
@@ -255,18 +265,18 @@ impl World {
         format!("127.0.0.1:{}", self.a.local_addr().expect("a").port())
     }
 
-    fn authority_b(&self) -> String {
+    pub(crate) fn authority_b(&self) -> String {
         format!("127.0.0.1:{}", self.b.local_addr().expect("b").port())
     }
 
     /// `TB`, `ORIGIN_A` and `ORIGIN_B` replaced by the authorities.
-    fn expand(&self, text: &str) -> String {
+    pub(crate) fn expand(&self, text: &str) -> String {
         text.replace("ORIGIN_A", &self.authority_a())
             .replace("ORIGIN_B", &self.authority_b())
             .replace("http://TB", &self.tb_origin())
     }
 
-    fn pass_path(&self) -> PathBuf {
+    pub(crate) fn pass_path(&self) -> PathBuf {
         self.root().join("engagement.pass.toml")
     }
 
@@ -301,7 +311,7 @@ impl World {
         fs::write(dir.join(format!("{name}.toml")), self.expand(text)).expect("macro");
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    pub(crate) fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_teapot"));
         cmd.args(args)
             .arg("--project")

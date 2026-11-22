@@ -535,6 +535,73 @@ fn the_result_names_the_session_its_source_and_what_was_withheld() {
     assert!(!text.contains("kept off"), "{text}");
 }
 
+/// bn-pr9j (credential leakage): an engine that sent a credential in a
+/// session row or in a replay result (the real `sessions.list` and
+/// `flows.replay` never do; the rows here carry the marker in every
+/// field a value could come in) never gets it onto a frame: the header, the
+/// selector and the result show only the fields they are built from. This is
+/// the render half; what the engine's own commands print is searched in
+/// `crates/teapot/tests/cli/leakage_m4.rs`.
+#[test]
+fn a_credential_in_a_session_row_or_a_result_never_reaches_a_frame() {
+    const MARKS: [&str; 4] = [
+        "LKm4cookie-5e6f1a2b3c4d7e8f",
+        "LKm4bearer-9a8b7c6d5e4f3a2b",
+        "LKm4csrf-1d2c3b4a5f6e7d8c",
+        "LKm4pw&7f3a/9c2e1b5d",
+    ];
+    let mut leaky = row("alice", true, false);
+    // The known fields keep their types; the values come in extra fields.
+    leaky["cookie_values"] = json!([MARKS[0]]);
+    leaky["header_values"] = json!({"Authorization": format!("Bearer {}", MARKS[1])});
+    leaky["secret_values"] = json!({"password": MARKS[3]});
+    leaky["csrf"] = json!(MARKS[2]);
+    let mut reply = replied(Some("alice"), "default", Some(&["Authorization"]));
+    reply["session"]["cookie"] = json!(MARKS[0]);
+    reply["session"]["headers"] = json!({"Authorization": format!("Bearer {}", MARKS[1])});
+    reply["withheld"]["values"] = json!([MARKS[1], MARKS[2]]);
+    let fake = Fake::default();
+    fake.set_sessions(vec![leaky, row("bob", false, true)]);
+    fake.with(|e| e.replies = vec![reply]);
+    let (mut sim, _feed) = app(&fake);
+    first_tick(&mut sim);
+    let mut frames = Vec::new();
+    for (w, h) in [SMALL, LARGE] {
+        frames.push(sim.screen(w, h).text());
+    }
+    open_editor(&mut sim);
+    sim.key(Key::ctrl('s'));
+    for (w, h) in [SMALL, LARGE] {
+        frames.push(sim.screen(w, h).text());
+    }
+    // Not vacuous: the frames show the session this row names.
+    assert!(
+        frames.iter().all(|f| f.contains("alice")),
+        "a frame does not name the session: {frames:?}"
+    );
+    for frame in &frames {
+        for mark in MARKS {
+            assert!(!frame.contains(mark), "{mark} on a frame:\n{frame}");
+        }
+        let squashed: String = frame
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        for mark in MARKS {
+            let core: String = mark
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .collect::<String>()
+                .to_ascii_lowercase();
+            assert!(
+                !squashed.contains(&core),
+                "{mark} on a frame, split:\n{frame}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_hostile_session_name_is_escaped_in_the_selector() {
     let fake = Fake::default();
