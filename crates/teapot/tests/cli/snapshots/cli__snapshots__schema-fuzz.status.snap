@@ -359,7 +359,7 @@ expression: pretty(schema)
             "type": "integer"
           },
           "source": {
-            "description": "`points` (`--at`) or `raw` (a template).",
+            "description": "`points` (`--at`), `raw` (a template) or `content` (`--preset content`).",
             "type": "string"
           },
           "started": {

@@ -15,6 +15,7 @@
 //! The testbed's state is one per process: these tests take the same turn as
 //! `testbed_spa.rs`.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
@@ -38,6 +39,7 @@ use teapot_engine::capture::bus::{BusConfig, EventBus};
 use teapot_engine::clock::SharedClock;
 use teapot_engine::dispatch::ConnSettings;
 use teapot_engine::fuzz::build::{PointSet, Positions, point_options};
+use teapot_engine::fuzz::content::{self, Inputs};
 use teapot_engine::fuzz::{Env, Plan, RunOutcome, Stop, StoreSink, Target, run};
 use teapot_engine::gate::load::{self, PassLocation, PassSource};
 use teapot_engine::gate::scope::ScopeSnapshot;
@@ -231,6 +233,10 @@ impl Store {
 /// What the hostile origin answers for `target`: the payload is the value of
 /// `x`.
 fn hostile(target: &str) -> Vec<u8> {
+    // bn-2b2e: the content discovery sites live under /c/.
+    if let Some(rest) = target.strip_prefix("/c/") {
+        return content_site(rest);
+    }
     let value = target.split("x=").nth(1).unwrap_or("");
     match value {
         // Fifty MiB.
@@ -260,8 +266,110 @@ fn hostile(target: &str) -> Vec<u8> {
     }
 }
 
+/// A whole answer: status line, the given fields, a length and the body.
+fn answer(status: &str, fields: &str, body: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 {status}\r\nConnection: close\r\n{fields}Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// One page of a content discovery site: `rest` is `<site>/<name>`. Every
+/// site is a hostile or awkward answer to a path nobody linked.
+///
+/// - `plain`: a real 404 for what is not there.
+/// - `soft`: 200 and the same page for every path (it echoes the path), but
+///   `admin` and `backup.zip` are real.
+/// - `allsoft`: as `soft` with nothing real.
+/// - `login`: a redirect to the login page for every path (the path in the
+///   address), but `admin` and `backup.zip` are real.
+/// - `chal`: a challenge for every path.
+/// - `late`: a 404 for the made-up names and a challenge for every other.
+/// - `dirs`: every path is a directory listing with links to more.
+fn content_site(rest: &str) -> Vec<u8> {
+    let (site, name) = rest.split_once('/').unwrap_or((rest, ""));
+    let real = |name: &str| -> Option<Vec<u8>> {
+        let page = |title: &str| {
+            Some(answer(
+                "200 OK",
+                "Content-Type: text/html\r\n",
+                &format!("<html><title>{title}</title><h1>{title}</h1><p>secret {name}</p></html>"),
+            ))
+        };
+        match name {
+            "admin" => page("Admin console"),
+            "backup.zip" => page("Backup"),
+            _ => None,
+        }
+    };
+    let challenge = || {
+        answer(
+            "403 Forbidden",
+            "cf-mitigated: challenge\r\nContent-Type: text/html\r\n",
+            "challenge",
+        )
+    };
+    let missing = || {
+        answer(
+            "404 Not Found",
+            "Content-Type: text/html\r\n",
+            &format!("<html><h1>Not found</h1><p>No page at /c/{site}/{name}</p></html>"),
+        )
+    };
+    match site {
+        "plain" => match name {
+            "admin" | "backup.zip" | "api/v1" | ".git/HEAD" => real(name).unwrap_or_else(|| {
+                answer(
+                    "200 OK",
+                    "Content-Type: text/plain\r\n",
+                    &format!("found {name}"),
+                )
+            }),
+            "private" => answer("403 Forbidden", "Content-Type: text/html\r\n", "<p>no</p>"),
+            "old" => answer("301 Moved Permanently", "Location: /c/plain/old/\r\n", ""),
+            "status" => answer("500 Internal Server Error", "", "oops"),
+            "ping" => answer("429 Too Many Requests", "Retry-After: 1\r\n", "slow down"),
+            _ => missing(),
+        },
+        "soft" | "allsoft" => {
+            let own = if site == "soft" { real(name) } else { None };
+            own.unwrap_or_else(|| {
+                answer(
+                    "200 OK",
+                    "Content-Type: text/html\r\n",
+                    &format!(
+                        "<html><h1>Sorry</h1><p>We could not find /c/{site}/{name}, try the home page.</p></html>"
+                    ),
+                )
+            })
+        }
+        "login" => real(name).unwrap_or_else(|| {
+            // The redirect names the path: it varies like a soft 404's page.
+            answer(
+                "302 Found",
+                &format!("Location: /login?next=/c/login/{name}\r\n"),
+                "",
+            )
+        }),
+        "late" if name.starts_with("tp") => missing(),
+        "chal" | "late" => challenge(),
+        "dirs" => answer(
+            "200 OK",
+            "Content-Type: text/html\r\n",
+            &format!(
+                "<html><title>Index of /c/dirs/{name}/</title><a href=\"a/\">a/</a><a href=\"b/\">b/</a></html>"
+            ),
+        ),
+        _ => answer("404 Not Found", "", "no such site"),
+    }
+}
+
+/// Targets the hostile origin read, in order (the peer's own count).
+type Seen = Arc<std::sync::Mutex<Vec<String>>>;
+
 /// Reads one request head (at most 64 KiB) and answers it, then closes.
-async fn serve_hostile(_cx: Cx, conn: PeerConn) {
+async fn serve_hostile(_cx: Cx, conn: PeerConn, seen: Seen) {
     let mut stream = conn.stream;
     let mut head = Vec::new();
     let mut chunk = [0_u8; 4096];
@@ -281,6 +389,7 @@ async fn serve_hostile(_cx: Cx, conn: PeerConn) {
         .and_then(|l| l.split(' ').nth(1))
         .unwrap_or("/")
         .to_owned();
+    seen.lock().expect("the list").push(target.clone());
     for part in hostile(&target).chunks(64 * 1024) {
         if stream.write_all(part).await.is_err() {
             return;
@@ -309,6 +418,8 @@ struct Ran<T> {
     /// Requests the testbed read (its recorder).
     testbed: u64,
     job: u64,
+    /// The targets the hostile origin read, in order.
+    hostile: Vec<String>,
 }
 
 fn spawn_testbed(
@@ -339,7 +450,14 @@ where
     let recorder = Recorder::new();
     let peer = recorder.clone();
     let net = VirtualNet::new();
-    let _hostile = net.peer(sock(HOSTILE_IP, 80), Peer::handler(serve_hostile));
+    let reads: Seen = Seen::default();
+    let _hostile = net.peer(
+        sock(HOSTILE_IP, 80),
+        Peer::handler({
+            let reads = Arc::clone(&reads);
+            move |cx, conn| serve_hostile(cx, conn, Arc::clone(&reads))
+        }),
+    );
     let store = Store::start();
     let capture = store.handle();
     let dir = scratch();
@@ -428,6 +546,7 @@ where
         units,
         testbed: peer.request_count(),
         job,
+        hostile: reads.lock().expect("the list").clone(),
     }
 }
 
@@ -485,6 +604,7 @@ fn plan(host: &str, target: &str, at: &str, payloads: &[&str], baseline: u64) ->
         baseline,
         matching: None,
         extract: Vec::new(),
+        content: None,
     }
 }
 
@@ -517,7 +637,8 @@ async fn fuzz(cx: &Cx, ctl: &Ctl, plan: &Plan, max_requests: u64) -> (u64, RunOu
     let sink = StoreSink::new(ctl.capture.clone());
     let env = Env {
         sender: &ctl.sender,
-        matcher: Arc::new(Matcher::default()),
+        // The engine's own signatures (a challenge is a challenge).
+        matcher: Arc::new(Matcher::bundled().clone()),
         session: None,
         sink: Some(&sink),
         clock: &ctl.clock,
@@ -646,4 +767,272 @@ fn a_hostile_origin_makes_rows_and_never_an_unbounded_run() {
         "the baseline and five payloads, each sent once"
     );
     assert_eq!(ran.units, 6);
+}
+
+// ---- --preset content (bn-2b2e) ------------------------------------------------------
+
+/// The preset's plan over `/c/<site>/` of the hostile origin: `baseline`
+/// made-up names, then `words`.
+fn content_plan(dir: &str, words: &[String], baseline: u64) -> Plan {
+    let built = content::build(Inputs {
+        flow: None,
+        destination: Destination {
+            scheme: Scheme::Http,
+            host: HOSTILE.to_owned(),
+            port: 80,
+        },
+        dir,
+        list: words.iter().map(|w| w.as_bytes().to_vec()).collect(),
+        known: &BTreeSet::new(),
+        seed: 99,
+        baseline,
+        now: fixed_time(),
+    })
+    .expect("the preset");
+    Plan {
+        target: built.target,
+        positions: built.positions,
+        shape: built.shape,
+        lists: built.lists,
+        baseline,
+        matching: None,
+        extract: Vec::new(),
+        content: Some(built.content),
+    }
+}
+
+/// A content run over `dir` of the hostile origin with a budget of `max`.
+fn content_run(
+    seed: u64,
+    dir: &'static str,
+    words: Vec<String>,
+    max: u64,
+) -> Ran<(RunOutcome, String)> {
+    run_world(seed, move |cx, ctl| async move {
+        let plan = content_plan(dir, &words, 2);
+        let (id, done, state) = fuzz(&cx, &ctl, &plan, max).await;
+        (id, (done, state))
+    })
+}
+
+fn words(list: &[&str]) -> Vec<String> {
+    list.iter().map(|w| (*w).to_owned()).collect()
+}
+
+/// The names of the rows marked found, sorted.
+fn found<T>(ran: &Ran<T>) -> Vec<String> {
+    let mut names: Vec<String> = ran
+        .rows
+        .iter()
+        .filter(|r| r.matched)
+        .map(|r| r.payloads[0].clone())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The rows' own words match what the peer read after the baseline.
+fn assert_peer_read(ran: &Ran<(RunOutcome, String)>, site: &str, words: &[String], sent: usize) {
+    assert_eq!(ran.hostile.len(), sent, "{:?}", ran.hostile);
+    assert_eq!(
+        ran.units, sent as u64,
+        "a unit for each request the peer read"
+    );
+    let prefix = format!("/c/{site}/");
+    for made_up in &ran.hostile[..2] {
+        assert!(
+            made_up.starts_with(&format!("{prefix}tp")),
+            "the baseline is made-up names: {made_up}"
+        );
+    }
+    for (target, word) in ran.hostile[2..].iter().zip(words) {
+        assert_eq!(
+            target,
+            &format!("{prefix}{word}"),
+            "in the order of the list"
+        );
+    }
+}
+
+/// A site with a real 404 and real pages: found is what is there (a page, a
+/// forbidden page, a redirect) and not what only answers (a 404, a 500, a 429),
+/// and the peer read exactly the two made-up names and the list.
+#[test]
+fn content_discovery_marks_what_is_there_and_not_what_only_answers() {
+    let _turn = crate::testbed_spa::turn();
+    let list = words(&[
+        "admin",
+        "login",
+        "backup.zip",
+        "api/v1",
+        "private",
+        "old",
+        "status",
+        "ping",
+        ".git/HEAD",
+        "zzz",
+    ]);
+    let ran = content_run(11, "/c/plain/", list.clone(), 100);
+    let (done, state) = &ran.out;
+    assert_eq!(state, "completed", "{done:?}");
+    assert!(done.refusal.is_none() && done.stop.is_none(), "{done:?}");
+    assert_eq!((done.sent, done.rows, done.stored), (12, 10, 10));
+    assert_peer_read(&ran, "plain", &list, 12);
+    assert_eq!(
+        found(&ran),
+        [
+            ".git/HEAD",
+            "admin",
+            "api/v1",
+            "backup.zip",
+            "old",
+            "private"
+        ]
+    );
+    let row = |p: &str| ran.rows.iter().find(|r| r.payloads[0] == p).expect("a row");
+    assert_eq!(row("status").status, Some(500));
+    assert_eq!(row("ping").status, Some(429));
+    assert_eq!(
+        (row("zzz").status, row("zzz").diff_class.as_deref()),
+        (Some(404), Some("same")),
+        "a missing name looks like the made-up ones"
+    );
+    for odd in ["status", "ping", "zzz", "login"] {
+        assert!(!row(odd).matched, "{odd}");
+    }
+    assert!(ran.rows.iter().all(|r| r.outcome == "sent"));
+}
+
+/// A site that answers every path with 200 and a page that names the path (a
+/// soft 404): only the pages that are really there are found, and none of
+/// the other rows is, whatever the length of the name.
+#[test]
+fn a_soft_404_site_gives_no_found_row_for_a_missing_path() {
+    let _turn = crate::testbed_spa::turn();
+    let list = words(&[
+        "admin",
+        "login",
+        "backup.zip",
+        "api/v1",
+        "zzz",
+        ".git/HEAD",
+        "a/b/c/d/e",
+        "wp-admin",
+    ]);
+    let ran = content_run(12, "/c/soft/", list.clone(), 100);
+    let (done, state) = &ran.out;
+    assert_eq!(state, "completed", "{done:?}");
+    assert_eq!((done.sent, done.rows), (10, 8));
+    assert_peer_read(&ran, "soft", &list, 10);
+    assert_eq!(found(&ran), ["admin", "backup.zip"]);
+    for r in ran.rows.iter().filter(|r| !r.matched) {
+        assert_eq!(
+            (r.status, r.diff_class.as_deref()),
+            (Some(200), Some("same")),
+            "{r:?}"
+        );
+    }
+
+    // And a site with nothing real in it marks nothing at all.
+    let none = content_run(13, "/c/allsoft/", list.clone(), 100);
+    assert_eq!((none.out.0.sent, none.rows.len()), (10, 8));
+    assert_eq!(found(&none), Vec::<String>::new());
+    assert_peer_read(&none, "allsoft", &list, 10);
+    assert!(
+        none.rows
+            .iter()
+            .all(|r| r.diff_class.as_deref() == Some("same"))
+    );
+}
+
+/// A site that redirects every path to its login page, the path in the
+/// address: the redirects are not found, the real page is.
+#[test]
+fn a_site_that_redirects_every_path_to_login_gives_no_found_row() {
+    let _turn = crate::testbed_spa::turn();
+    let list = words(&["admin", "login", "backup.zip", "api/v1", "zzz", ".git/HEAD"]);
+    let ran = content_run(14, "/c/login/", list.clone(), 100);
+    let (done, state) = &ran.out;
+    assert_eq!(state, "completed", "{done:?}");
+    assert_eq!((done.sent, done.rows), (8, 6));
+    assert_peer_read(&ran, "login", &list, 8);
+    assert_eq!(found(&ran), ["admin", "backup.zip"]);
+    for r in ran.rows.iter().filter(|r| !r.matched) {
+        assert_eq!(
+            (r.status, r.diff_class.as_deref()),
+            (Some(302), Some("same")),
+            "{r:?}"
+        );
+    }
+}
+
+/// A site that challenges every request: the baseline is a challenge, so the
+/// run ends `original-blocked` after the two made-up names and no payload is
+/// sent.
+#[test]
+fn a_site_that_challenges_every_path_ends_the_run_before_any_name() {
+    let _turn = crate::testbed_spa::turn();
+    let list = words(&["admin", "login", "backup.zip"]);
+    let ran = content_run(15, "/c/chal/", list, 100);
+    let (done, _) = &ran.out;
+    let refusal = done.refusal.as_ref().expect("a refusal");
+    assert_eq!(refusal.reason, "original-blocked");
+    assert_eq!((done.sent, done.rows), (2, 0));
+    assert_eq!(ran.hostile.len(), 2, "{:?}", ran.hostile);
+    assert_eq!(ran.units, 2);
+    assert_eq!(ran.rows.len(), 0);
+    assert_eq!(found(&ran), Vec::<String>::new());
+}
+
+/// A site that answers the made-up names with a 404 and challenges every
+/// name of the list: the rows are `blocked`, none is found, and the host is
+/// not asked again after three.
+#[test]
+fn a_challenge_in_the_middle_is_blocked_never_found_and_stops_the_host() {
+    let _turn = crate::testbed_spa::turn();
+    let list: Vec<String> = (0..20).map(|n| format!("name{n}")).collect();
+    let ran = content_run(16, "/c/late/", list, 100);
+    let (done, _) = &ran.out;
+    assert!(done.refusal.is_none(), "{done:?}");
+    assert!(
+        matches!(done.stop, Some(Stop::HostBlocked)),
+        "{:?}",
+        done.stop
+    );
+    assert_eq!(found(&ran), Vec::<String>::new());
+    assert_ne!(ran.rows.len(), 0);
+    assert!(
+        ran.rows
+            .iter()
+            .all(|r| r.diff_class.as_deref() == Some("blocked") && !r.matched),
+        "{:?}",
+        ran.rows
+    );
+    assert!(done.sent < 22, "the host was stopped: {}", done.sent);
+    assert_eq!(ran.hostile.len() as u64, done.sent);
+    assert_eq!(ran.units, done.sent);
+}
+
+/// A site where every path is a directory with links to more: nothing is
+/// followed, so the run is exactly the two made-up names and the list, and
+/// the job's budget still ends it where it says.
+#[test]
+fn a_site_that_makes_every_path_a_directory_cannot_make_the_run_longer() {
+    let _turn = crate::testbed_spa::turn();
+    let list: Vec<String> = (0..300).map(|n| format!("n{n}")).collect();
+    let ran = content_run(17, "/c/dirs/", list.clone(), 1000);
+    let (done, state) = &ran.out;
+    assert_eq!(state, "completed", "{done:?}");
+    assert_eq!((done.sent, done.rows), (302, 300));
+    assert_peer_read(&ran, "dirs", &list, 302);
+    assert_eq!(found(&ran), Vec::<String>::new());
+
+    // The budget ends the preset like any run: 50 requests, 50 at the peer.
+    let capped = content_run(18, "/c/dirs/", list, 50);
+    let (done, state) = &capped.out;
+    assert_eq!(state, "budget", "{done:?}");
+    assert_eq!(done.sent, 50);
+    assert_eq!(capped.hostile.len(), 50);
+    assert_eq!(capped.units, 50);
+    assert_eq!(capped.rows.len(), 48);
 }

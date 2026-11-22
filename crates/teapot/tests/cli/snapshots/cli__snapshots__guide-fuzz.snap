@@ -22,6 +22,15 @@ Fuzz a parameter
 6. Stop a run that goes on too long
    teapot fuzz stop
 
+7. Look for paths the site does not link: count the names under a directory first
+   teapot fuzz start http://app.example.test/app/ --preset content --dry-run
+
+8. Run it: a row is found only if it differs from what a made-up name gets
+   teapot fuzz start http://app.example.test/app/ --preset content --wait
+
+9. Read the paths found
+   teapot fuzz results --matched
+
 Payload sources (--payloads): a file path (one payload per line), range:A-B[:step], list:<name> or cmd:<name> (a Lua command that returns a list). At most 100000 payloads are used from any source; the plan says when that cut something.
 
 Bundled lists (--payloads list:<name>):

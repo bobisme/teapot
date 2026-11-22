@@ -183,6 +183,12 @@ pub struct FuzzStartArgs {
     /// `Content-Length` correction.
     #[serde(default)]
     pub raw_file: Option<String>,
+    /// A ready-made run. `content`: content discovery. The target is a flow or an
+    /// `http(s)` URL; the position is a path segment after its directory, the
+    /// payloads are `list:common-paths` unless `--payloads` names another, and the
+    /// rows marked found are the answers that do not look like a missing path.
+    #[serde(default)]
+    pub preset: Option<String>,
     /// Where the payloads come from: a file (one per line), `range:A-B[:STEP]`,
     /// `list:NAME` (a bundled list) or `cmd:NAME` (a Lua command). One for
     /// sniper; for pitchfork and cluster one per position, or one for all.
@@ -350,7 +356,7 @@ pub struct FuzzReport {
     pub path: String,
     /// `sniper`, `pitchfork` or `cluster`.
     pub mode: String,
-    /// `points` (`--at`) or `raw` (a template).
+    /// `points` (`--at`), `raw` (a template) or `content` (`--preset content`).
     pub source: String,
     /// The positions.
     pub positions: Vec<FuzzPosition>,
@@ -494,7 +500,14 @@ impl Command for FuzzStart {
          `budget` when it is spent; --dry-run prints the request count beside the units left and sends nothing. An answer \
          that did not come whole is a row (outcome `unknown`) and is never sent again; a challenge three times in a row stops \
          the host. A request that is not GET or HEAD repeats its action once per payload, so it needs --methods all, which is \
-         level 2 (off a terminal it needs --yes). Results go to `teapot fuzz results JOB` while the run goes on. Needs a running engine.",
+         level 2 (off a terminal it needs --yes). Results go to `teapot fuzz results JOB` while the run goes on. \
+         --preset content looks for paths a site does not link: the target is a flow or an http(s) URL, its directory (a \
+         URL path is read as a directory; a flow's path up to its last slash) gets one name from --payloads (default \
+         list:common-paths, minus the names the site map already shows exist) as its last segment, with GET only. The \
+         baseline is 2 requests to made-up names (--baseline N, 2 to 8), so the run learns what a missing path looks like \
+         there. A row is marked found (--matched) only when its answer is not a challenge, differs from those answers \
+         and has status 2xx, 3xx, 401, 403 or 405: a site that answers every path with 200 or a redirect to its login \
+         page gives no found row. One directory a run, no recursion: it makes baseline + names requests. Needs a running engine.",
     )
     .mutating()
     .sends()
@@ -534,6 +547,7 @@ impl Command for FuzzStart {
         ArgHint::positional("target").value_name("FLOW"),
         ArgHint::flag("at").value_name("SPEC"),
         ArgHint::flag("raw_file").value_name("FILE"),
+        ArgHint::flag("preset").value_name("content"),
         ArgHint::flag("payloads").value_name("SOURCE"),
         ArgHint::flag("mode").value_name("sniper|pitchfork|cluster"),
         ArgHint::flag("match").value_name("FILTER"),
@@ -560,6 +574,14 @@ impl Command for FuzzStart {
         Example::new(
             "A request template with its own marks, keeping what the answer says",
             "teapot fuzz start 412 --raw-file login.req --payloads list:passwords --extract token=json:token",
+        ),
+        Example::new(
+            "Content discovery: count the names to try under a directory",
+            "teapot fuzz start http://app.example.test/app/ --preset content --dry-run",
+        ),
+        Example::new(
+            "Content discovery: run it and read the paths found",
+            "teapot fuzz start http://app.example.test/app/ --preset content --wait",
         ),
     ])
     .workflow(&[

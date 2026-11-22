@@ -24,6 +24,7 @@ use serde_json::Value;
 use teapot_api::commands::all;
 use teapot_api::commands::guide::command_of;
 use teapot_api::registry::error_schema;
+use teapot_core::fuzz::payloads::bundled;
 use teapot_testbed::server::Testbed;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -83,6 +84,15 @@ pub const SURFACE: Surface = Surface {
         ),
         (
             "teapot fuzz start 412 --at query:id --payloads range:1-1000",
+            2,
+        ),
+        // bn-2b2e: the preset.
+        (
+            "teapot fuzz start http://app.example.test/app/ --preset content --dry-run",
+            2,
+        ),
+        (
+            "teapot fuzz start http://app.example.test/app/ --preset content --wait",
             2,
         ),
         ("teapot fuzz status", 1),
@@ -1310,5 +1320,371 @@ fn status_and_results_read_the_store_with_no_engine() {
     assert_eq!(
         w.fuzz(&["results", "99999"]).1["error"]["reason"],
         "no-such-job"
+    );
+}
+
+// ---- --preset content (bn-2b2e) ------------------------------------------------------
+//
+// The testbed's `/app/vuln/` holds four planted paths nobody links (`.env`,
+// `.git/HEAD`, `administrator`, `backup.zip`, all in `common-paths`);
+// `/app/vuln/soft/` answers 200 and the same page to any path. The peer is
+// the testbed's own recorder.
+
+/// Names in the bundled `common-paths` list.
+fn common_paths() -> u64 {
+    bundled("common-paths").expect("the bundled list").len() as u64
+}
+
+/// The planted paths of `/app/vuln/` that are in `common-paths`.
+const PLANTED: [&str; 4] = [".env", ".git/HEAD", "administrator", "backup.zip"];
+
+/// The payloads of the rows `--matched` shows, sorted.
+fn found_names(w: &World, job: u64) -> Vec<String> {
+    let mut names: Vec<String> = rows(w, job, &["--matched"])
+        .iter()
+        .map(|r| r["payloads"][0].as_str().expect("a payload").to_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Acceptance: the preset finds the planted hidden paths and reports none of
+/// the other answers (a 404 like the two made-up names' is `same`, not found);
+/// the dry run shows the list size as the estimate and sends nothing; the
+/// peer reads exactly the two made-up names and the list; the flows are the
+/// job's, so found paths are in history.
+#[test]
+fn content_discovery_finds_the_planted_paths_and_marks_nothing_else() {
+    let w = World::new();
+    let n = common_paths();
+    let dir = w.url("/app/vuln/");
+    let before = w.seen("GET /app/vuln/").len();
+
+    let (exit, dry) = w.fuzz(&["start", &dir, "--preset", "content", "--dry-run"]);
+    assert_eq!(exit, 0, "{dry:#}");
+    let d = &dry["fuzz"];
+    assert_eq!(d["state"], "planned");
+    assert_eq!(d["planned"], n, "the list size is the estimate");
+    assert_eq!(d["units"], n + 2, "two made-up names and the list");
+    assert_eq!(d["baseline_samples"], 2);
+    assert_eq!(d["source"], "content");
+    assert_eq!(
+        (d["method"].as_str(), d["state_changing"].as_u64()),
+        (Some("GET"), Some(0))
+    );
+    assert_eq!(d["flow"], Value::Null);
+    assert_eq!(d["payloads"][0], "list:common-paths");
+    assert_eq!(d["path"], "/app/vuln/");
+    let message = advice(&dry, "dry-run").expect("a dry-run line")["message"]
+        .as_str()
+        .expect("text")
+        .to_owned();
+    assert!(message.contains("made-up names"), "{message}");
+    assert_eq!(
+        w.seen("GET /app/vuln/").len(),
+        before,
+        "a dry run sends nothing"
+    );
+
+    let (exit, run) = w.fuzz(&["start", &dir, "--preset", "content", "--wait"]);
+    assert_eq!(exit, 0, "{run:#}");
+    let r = &run["fuzz"];
+    assert_eq!(r["state"], "completed", "{run:#}");
+    assert_eq!(
+        (r["rows"].as_u64(), r["sent"].as_u64()),
+        (Some(n), Some(n + 2))
+    );
+    assert_eq!(r["matched"], 4, "{run:#}");
+    let job = r["job"].as_u64().expect("a job");
+
+    let peer = w.seen("GET /app/vuln/");
+    assert_eq!(
+        peer.len() as u64,
+        before as u64 + n + 2,
+        "the peer read the units spent"
+    );
+    assert!(
+        peer[before..before + 2]
+            .iter()
+            .all(|t| t.starts_with("GET /app/vuln/tp")),
+        "the baseline is two made-up names: {peer:?}"
+    );
+
+    assert_eq!(found_names(&w, job), PLANTED);
+    let all = rows(&w, job, &[]);
+    assert_eq!(all.len() as u64, n);
+    for row in &all {
+        let name = row["payloads"][0].as_str().expect("a payload");
+        if PLANTED.contains(&name) {
+            assert_eq!(
+                (row["status"].as_u64(), row["diff"].as_str()),
+                (Some(200), Some("different")),
+                "{row}"
+            );
+        } else {
+            assert_eq!(row["matched"], false, "{row}");
+            assert_eq!(
+                (row["status"].as_u64(), row["diff"].as_str()),
+                (Some(404), Some("same")),
+                "{row}"
+            );
+        }
+        assert!(row["flow"].is_u64(), "{row}");
+    }
+
+    // A found path is a flow of the run, in history (and so the site map).
+    let admin = all
+        .iter()
+        .find(|r| r["payloads"][0] == "administrator")
+        .expect("a row");
+    let flow = admin["flow"].as_u64().expect("a flow").to_string();
+    let (exit, shown) = w.json(&["flows", "show", &flow]);
+    assert_eq!(exit, 0, "{shown:#}");
+    assert_eq!(shown["flow"]["origin"], "fuzz", "{shown:#}");
+    assert!(
+        shown.to_string().contains("/app/vuln/administrator"),
+        "{shown:#}"
+    );
+
+    // The status says what the run was and how a row is found.
+    let (exit, status) = w.fuzz(&["status", &job.to_string()]);
+    assert_eq!(exit, 0, "{status:#}");
+    assert_eq!(status["fuzz"]["source"], "content");
+    assert!(
+        status["fuzz"]["match"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("content: ")),
+        "{status:#}"
+    );
+}
+
+/// A site that answers 200 and one page to every path: nothing is found, and
+/// the run is the made-up names and the list, no more.
+#[test]
+fn content_discovery_marks_no_row_on_a_site_that_answers_every_path_with_200() {
+    let w = World::new();
+    let n = common_paths();
+    let dir = w.url("/app/vuln/soft/");
+    let (exit, run) = w.fuzz(&["start", &dir, "--preset", "content", "--wait"]);
+    assert_eq!(exit, 0, "{run:#}");
+    let r = &run["fuzz"];
+    assert_eq!(r["state"], "completed", "{run:#}");
+    assert_eq!(
+        (
+            r["matched"].as_u64(),
+            r["rows"].as_u64(),
+            r["sent"].as_u64()
+        ),
+        (Some(0), Some(n), Some(n + 2))
+    );
+    assert_eq!(w.seen("GET /app/vuln/soft/").len() as u64, n + 2);
+    let job = r["job"].as_u64().expect("a job");
+    let mut same = 0;
+    for row in rows(&w, job, &[]) {
+        assert_eq!(row["matched"], false, "{row}");
+        if row["status"] == 200 {
+            assert_eq!(row["diff"], "same", "{row}");
+            same += 1;
+        } else {
+            // The testbed's soft route has no form with a trailing slash: such
+            // a name is a plain 404, which is different from the baseline's
+            // 200 and still not found (a 404 never is).
+            let name = row["payloads"][0].as_str().expect("a payload");
+            assert!(name.ends_with('/') && row["status"] == 404, "{row}");
+        }
+    }
+    assert!(same > 80, "the soft page answered most of the list: {same}");
+    assert_eq!(found_names(&w, job), Vec::<String>::new());
+}
+
+/// What the site map shows exists is not asked for again, a flow is a target
+/// too, and the run says how many names it left out.
+#[test]
+fn content_discovery_leaves_out_what_the_site_map_shows_exists() {
+    let w = World::new();
+    let n = common_paths();
+    let dir = w.url("/app/vuln/");
+    let (exit, first) = w.fuzz(&["start", &dir, "--preset", "content", "--wait"]);
+    assert_eq!(exit, 0, "{first:#}");
+    assert_eq!(first["fuzz"]["matched"], 4, "{first:#}");
+    // The site map follows the flows a moment after the run; the dry run
+    // costs nothing and shows when it has them.
+    let known = PLANTED.len() as u64;
+    let mut planned = n;
+    for _ in 0..(GUARD.as_millis() / 50) {
+        let (exit, dry) = w.fuzz(&["start", &dir, "--preset", "content", "--dry-run"]);
+        assert_eq!(exit, 0, "{dry:#}");
+        planned = dry["fuzz"]["planned"].as_u64().expect("a count");
+        if planned == n - known {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(planned, n - known, "the site map shows the four paths");
+    let before = w.seen("GET /app/vuln/").len();
+    let (exit, second) = w.fuzz(&["start", &dir, "--preset", "content", "--wait"]);
+    assert_eq!(exit, 0, "{second:#}");
+    let r = &second["fuzz"];
+    assert_eq!(
+        (
+            r["rows"].as_u64(),
+            r["sent"].as_u64(),
+            r["matched"].as_u64()
+        ),
+        (Some(n - known), Some(n - known + 2), Some(0))
+    );
+    assert_eq!(
+        w.seen("GET /app/vuln/").len() - before,
+        usize::try_from(n - known + 2).expect("a small count")
+    );
+    let job = r["job"].as_u64().expect("a job");
+    assert!(
+        rows(&w, job, &[])
+            .iter()
+            .all(|row| !PLANTED.contains(&row["payloads"][0].as_str().unwrap_or(""))),
+        "a known path was asked for again"
+    );
+    let note = second["advice"]
+        .as_array()
+        .expect("advice")
+        .iter()
+        .filter_map(|a| a["message"].as_str())
+        .find(|m| m.contains("already known"))
+        .expect("a note that says what was left out");
+    assert!(note.contains("4 already known"), "{note}");
+
+    // A recorded flow names the directory too: its path up to the last slash.
+    let flow = w.record("GET", "/app/vuln/index", &[]);
+    let (exit, dry) = w.fuzz(&[
+        "start",
+        &flow.to_string(),
+        "--preset",
+        "content",
+        "--dry-run",
+    ]);
+    assert_eq!(exit, 0, "{dry:#}");
+    assert_eq!(dry["fuzz"]["flow"], flow);
+    assert_eq!(dry["fuzz"]["path"], "/app/vuln/");
+    assert_eq!(dry["fuzz"]["planned"], n - known);
+}
+
+/// The options that make no run are refused before anything is sent; a list
+/// of the person's own replaces the bundled one, and hostile text in it, in
+/// a path or in an answer never reaches a terminal as a control byte.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one engine for every refusal, the person's own list and the escaped text"
+)]
+fn content_discovery_refuses_what_makes_no_run_and_escapes_what_it_prints() {
+    let w = World::new();
+    let dir = w.url("/app/vuln/");
+    let reason = |args: &[&str]| -> (i32, String) {
+        let mut all = vec!["start", dir.as_str()];
+        all.extend_from_slice(args);
+        let (exit, value) = w.fuzz(&all);
+        (
+            exit,
+            value["error"]["reason"].as_str().unwrap_or("").to_owned(),
+        )
+    };
+    for args in [
+        &["--preset", "nope"][..],
+        &["--preset", "content", "--at", "query:id"],
+        &["--preset", "content", "--raw-file", "x.req"],
+        &["--preset", "content", "--mode", "pitchfork"],
+        &["--preset", "content", "--baseline", "1"],
+        &["--preset", "content", "--baseline", "0"],
+        &[
+            "--preset",
+            "content",
+            "--payloads",
+            "range:1-3",
+            "--payloads",
+            "range:1-3",
+        ],
+    ] {
+        assert_eq!(reason(args), (1, "bad-option".to_owned()), "{args:?}");
+    }
+    assert_eq!(
+        reason(&["--preset", "content", "--payloads", "list:nonesuch"]),
+        (1, "bad-payloads".to_owned())
+    );
+    let (exit, bad) = w.fuzz(&["start", "ftp://x/", "--preset", "content"]);
+    assert_eq!(
+        (exit, bad["error"]["reason"].as_str()),
+        (1, Some("bad-target")),
+        "{bad:#}"
+    );
+    // A budget with no room for a name: the fix is a line that runs.
+    let (exit, small) = w.fuzz(&["start", &dir, "--preset", "content", "--max-requests", "2"]);
+    assert_eq!(
+        (exit, small["error"]["reason"].as_str()),
+        (1, Some("budget-too-small")),
+        "{small:#}"
+    );
+    let fix = bare(&small["error"]["fix"]);
+    assert!(
+        fix.contains("--preset content") && fix.contains("--max-requests 3"),
+        "{fix}"
+    );
+    assert!(
+        !fix.contains("--baseline 0") && fix.matches("--max-requests").count() == 1,
+        "{fix}"
+    );
+    assert!(w.seen("").is_empty(), "nothing was sent: {:?}", w.seen(""));
+
+    // The person's own list, with a control sequence in a name, and a path
+    // with one in the URL: the text output holds none.
+    w.file("names.txt", b"administrator\nev\x1b[2Jil\n");
+    let evil = w.url("/app/vuln/a%1bb/../");
+    let out = w.run(&[
+        "fuzz",
+        "start",
+        &evil,
+        "--preset",
+        "content",
+        "--payloads",
+        "names.txt",
+        "--dry-run",
+    ]);
+    let text = stdout(&out) + &stderr(&out);
+    assert!(
+        !text.chars().any(|c| c.is_control() && c != '\n'),
+        "{text:?}"
+    );
+    let (exit, run) = w.fuzz(&[
+        "start",
+        &dir,
+        "--preset",
+        "content",
+        "--payloads",
+        "names.txt",
+        "--wait",
+    ]);
+    assert_eq!(exit, 0, "{run:#}");
+    let r = &run["fuzz"];
+    assert_eq!(
+        (
+            r["planned"].as_u64(),
+            r["sent"].as_u64(),
+            r["matched"].as_u64()
+        ),
+        (Some(2), Some(4), Some(1))
+    );
+    assert!(
+        r["payloads"][0]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("names.txt"),
+        "the person's list replaced the bundled one: {run:#}"
+    );
+    let job = r["job"].as_u64().expect("a job");
+    assert_eq!(found_names(&w, job), ["administrator"]);
+    let text = stdout(&w.run(&["fuzz", "results", &job.to_string()]));
+    assert!(text.contains("administrator"), "{text}");
+    assert!(
+        !text.chars().any(|c| c.is_control() && c != '\n'),
+        "{text:?}"
     );
 }

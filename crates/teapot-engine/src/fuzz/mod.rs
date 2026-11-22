@@ -117,6 +117,9 @@ pub struct Plan {
     pub matching: Option<MatchRule>,
     /// The extract rules.
     pub extract: Vec<ExtractRule>,
+    /// `--preset content` (bn-2b2e): the baseline's own requests and the
+    /// found rule ([`content::is_found`]); `None` for every other run.
+    pub content: Option<content::Content>,
 }
 
 /// What [`run`] needs besides the job.
@@ -437,10 +440,21 @@ fn judged(
             row.similarity = Some(verdict.similarity.clamp(0.0, 1.0));
         }
     }
-    if !answer.blocked
-        && let (Some(rule), Some(response)) = (&plan.matching, &answer.response)
-    {
-        row.matched = rule.matches(response, &answer.body, answer.has_body);
+    if !answer.blocked {
+        let held = match (&plan.matching, &answer.response) {
+            (Some(rule), Some(response)) => {
+                Some(rule.matches(response, &answer.body, answer.has_body))
+            }
+            (Some(_), None) => Some(false),
+            (None, _) => None,
+        };
+        row.matched = if plan.content.is_some() {
+            // bn-2b2e: found = not like a missing name, and the user's rule
+            // too when one was given.
+            content::is_found(row.diff_class.as_deref(), answer.status) && held.unwrap_or(true)
+        } else {
+            held.unwrap_or(false)
+        };
     }
     for rule in &plan.extract {
         if let Some(value) = rule.apply(&answer.body) {
@@ -534,7 +548,17 @@ pub async fn run<R: Resolve + 'static, D: Dial>(
         let mut answers = Vec::new();
         for n in 1..=plan.baseline {
             let label = format!("fuzz {flow_label}: original {n}");
-            match send_one(cx, env, job, target, original.clone(), label, &mut out.sent).await {
+            // bn-2b2e: the content preset's baseline is a made-up name each.
+            let message = plan
+                .content
+                .as_ref()
+                .and_then(|c| {
+                    c.originals
+                        .get(usize::try_from(n - 1).unwrap_or(usize::MAX))
+                })
+                .unwrap_or(&original)
+                .clone();
+            match send_one(cx, env, job, target, message, label, &mut out.sent).await {
                 Ok(Got::Answer(a)) => answers.push(*a),
                 Ok(Got::Unknown(flow)) => {
                     out.stop = Some(Stop::Unknown { flow });
