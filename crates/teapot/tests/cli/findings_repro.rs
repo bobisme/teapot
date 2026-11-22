@@ -901,6 +901,21 @@ fn a_planted_finding_reproduces_and_with_the_fix_switch_on_it_is_fixed() {
         Some(format!("teapot flows diff {flow} {new_flow}").as_str()),
         "{value:#}"
     );
+    // bn-1nu2: the `fix` line beside the diff line (its own test, in
+    // findings_state.rs, runs it); here it is only checked to be printed.
+    let fix = advice(&value, "fix").expect("fix advice");
+    assert_eq!(
+        fix["command"]
+            .as_str()
+            .map(|c| c.split(" --project ").next().unwrap_or(c)),
+        Some(
+            format!(
+                "teapot findings fix {baseline} --reason 'judged fixed after reading the diff'"
+            )
+            .as_str()
+        ),
+        "{value:#}"
+    );
     let (_, shown) = w.json(&["findings", "show", &baseline.to_string()]);
     assert_eq!(shown["finding"]["state"], "open", "{shown:#}");
     assert_eq!(

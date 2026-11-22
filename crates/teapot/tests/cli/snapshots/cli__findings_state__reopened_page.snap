@@ -1,0 +1,29 @@
+---
+source: crates/teapot/tests/cli/findings_state.rs
+expression: "{\n    let page = w.run(&[\"findings\", \"show\", \"4\", \"--format\", \"text\"]);\n    stdout(&page)\n}"
+---
+Finding 4
+  info.banner on /banner
+
+  severity     info (firm)
+  check        info.banner
+  state        open
+  endpoint     GET https://shop.example:443/banner
+  seen         1 time(s), last 2026-11-22T10:04:00Z
+  jobs         2
+  fingerprint  f1-eb9ac30ff9c3bd78f5dd0bba1eaa3d7f
+
+Description
+  The parameter is reflected without escaping.
+
+Remediation
+  Escape output for its context.
+
+Note
+  reopened: it is real (was dismissed: test account)
+
+Detail
+  authorization=[REDACTED], context=html
+
+Reproduction
+  none

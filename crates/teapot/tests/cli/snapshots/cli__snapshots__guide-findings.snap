@@ -25,8 +25,14 @@ Read, verify and report findings
 7. After a fix, send it once: reproduces, fixed, changed or blocked
    teapot findings repro 1 --verify
 
-8. Export a redacted report for the people who approved the test
+8. Judged fixed by reading the change: close it as fixed, with a reason
+   teapot findings fix 1 --reason "escaped in release 1.8"
+
+9. Closed wrongly or the fix did not hold: open it again, with a reason
+   teapot findings reopen 1 --reason "the fix did not hold"
+
+10. Export a redacted report for the people who approved the test
    teapot findings export --as markdown --output report.md
 
-9. The same findings as SARIF, for a code-scanning upload
+11. The same findings as SARIF, for a code-scanning upload
    teapot findings export --as sarif --output findings.sarif

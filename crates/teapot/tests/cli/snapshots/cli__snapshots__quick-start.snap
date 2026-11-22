@@ -44,7 +44,9 @@ Commands:
   teapot encode                  Encode text as base64, URL, hex or HTML
   teapot findings dismiss        Dismiss a finding with a reason; it stays dismissed when found again
   teapot findings export         Export findings as JSON, SARIF or Markdown, with the approval header
+  teapot findings fix            Mark a finding fixed, with a reason: it was a problem and is not any more
   teapot findings list           List findings, duplicates grouped, with counts by severity
+  teapot findings reopen         Open a fixed or dismissed finding again, with a reason
   teapot findings repro          Print a finding's reproduction as teapot and curl commands; --verify resends it once
   teapot findings show           Show one finding: where, how sure, its evidence flows and what to do next
   teapot flows delete            Delete flows and the bodies only they hold

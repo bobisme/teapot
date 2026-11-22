@@ -819,19 +819,29 @@ fn verified_reply(
         ));
     }
     if done.verdict == verdicts::CHANGED {
-        // Nothing marks a finding fixed by hand; `findings dismiss` closes
-        // it with a reason, and the diff shows what changed.
+        // The diff shows what changed; `findings fix` closes the finding
+        // by hand with a reason (bn-1nu2), and the line runs as printed.
         let mut look = Advice::new(
             AdviceLevel::Warn,
             "inconclusive",
             format!(
-                "finding {id} was not marked fixed. Look at what changed with the command here; if you judge it fixed, `teapot findings dismiss {id} --reason TEXT` closes it (no command marks a finding fixed by hand)"
+                "finding {id} was not marked fixed. Look at what changed with the command here; if you judge it fixed, close it with the `fix` line (change its reason to yours)"
             ),
         );
         if let Some(new) = done.flow {
             look = look.with_command(format!("teapot flows diff {} {new}", reply.value.flow));
         }
         reply = reply.advise(look);
+        reply = reply.advise(
+            Advice::new(
+                AdviceLevel::Info,
+                "fix",
+                format!("mark finding {id} fixed by hand, with your reason"),
+            )
+            .with_command(format!(
+                "teapot findings fix {id} --reason 'judged fixed after reading the diff'"
+            )),
+        );
     }
     reply.value.verify = Some(done);
     reply

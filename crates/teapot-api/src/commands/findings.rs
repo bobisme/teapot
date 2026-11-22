@@ -545,3 +545,143 @@ impl Command for FindingsDismiss {
         Example::new("See what is left", "teapot findings list"),
     ]);
 }
+
+// ---- fix and reopen (bn-1nu2) -----------------------------------------------------
+
+/// Longest `--reason` of `findings fix` and `findings reopen`, in bytes. Below
+/// [`MAX_REASON`] so that the line kept in the finding's note (the reason and
+/// its label) always fits the store's bound for a note.
+pub const MAX_STATE_REASON: usize = 4_000;
+
+/// Arguments of `teapot findings fix` and `teapot findings reopen`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct FindingsStateArgs {
+    /// The finding's id or fingerprint.
+    pub target: String,
+    /// Why (at most 4000 bytes): what was fixed, or why it is open again.
+    pub reason: String,
+}
+
+/// What `findings fix` or `findings reopen` did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FindingStateChanged {
+    /// The finding.
+    pub id: i64,
+    /// Its fingerprint.
+    pub fingerprint: String,
+    /// The check's id.
+    pub check: String,
+    /// The state before this call: `open`, `dismissed` or `fixed`.
+    pub previous: String,
+    /// The state now: `fixed` after `fix`, `open` after `reopen`.
+    pub state: String,
+    /// The reason kept: the one given when this call changed the finding;
+    /// otherwise the one an earlier call kept, or null when none was.
+    pub reason: Option<String>,
+    /// True when this call changed the state; false for `already fixed`
+    /// and `already open`.
+    pub changed: bool,
+    /// What happened, in words.
+    pub result: String,
+}
+
+/// `teapot findings fix`.
+#[derive(Debug)]
+pub struct FindingsFix;
+
+impl Command for FindingsFix {
+    type Args = FindingsStateArgs;
+    type Output = FindingStateChanged;
+    const SPEC: CommandSpec = CommandSpec::new(
+        "findings.fix",
+        "Mark a finding fixed, with a reason: it was a problem and is not any more",
+        "finding",
+    )
+    .about(
+        "Marks the open finding (id or fingerprint) fixed, with your reason: you read the \
+         change, or a retest (`findings repro --verify`) was not conclusive and you judge it \
+         fixed. A fixed finding leaves the default `findings list` and shows under \
+         `--state fixed`; the report keeps the difference between a finding that was \
+         dismissed as no problem and one that was a problem and is fixed. The reason is kept \
+         in the finding's note, which `findings show` prints, and in the audit log. Fixing a \
+         fixed finding changes nothing and says `already fixed`. A dismissed finding is not \
+         fixed by this command: open it again first with `findings reopen`. A scan that finds \
+         a fixed finding again opens it again. It never asks for a confirmation and sends \
+         nothing. With no engine running the command takes the project lock; with one it \
+         writes through the engine's store writer, and the findings count in the header \
+         follows.",
+    )
+    .mutating()
+    .offline()
+    .args(&[
+        ArgHint::positional("target").value_name("ID|FINGERPRINT"),
+        ArgHint::flag("reason").value_name("TEXT"),
+    ])
+    .examples(&[
+        Example::new(
+            "Close a finding as fixed",
+            "teapot findings fix 4 --reason \"escaped in release 1.8\"",
+        ),
+        Example::new(
+            "As JSON for an agent",
+            "teapot findings fix 4 --reason \"escaped in release 1.8\" --json",
+        ),
+    ])
+    .workflow(&[
+        Example::new("Retest it", "teapot findings repro 4 --verify"),
+        Example::new("Close it as fixed", "teapot findings fix 4 --reason \"escaped in release 1.8\" --json")
+            .output(
+                r#"{"finding":{"id":4,"previous":"open","state":"fixed","reason":"escaped in release 1.8","changed":true,"result":"fixed",...},"advice":[...]}"#,
+            ),
+        Example::new("Read it", "teapot findings show 4"),
+    ]);
+}
+
+/// `teapot findings reopen`.
+#[derive(Debug)]
+pub struct FindingsReopen;
+
+impl Command for FindingsReopen {
+    type Args = FindingsStateArgs;
+    type Output = FindingStateChanged;
+    const SPEC: CommandSpec = CommandSpec::new(
+        "findings.reopen",
+        "Open a fixed or dismissed finding again, with a reason",
+        "finding",
+    )
+    .about(
+        "Opens the fixed or dismissed finding (id or fingerprint) again, with your reason: a \
+         retest closed it wrongly, the fix did not hold, or the dismissal was a mistake. A \
+         dismissal belongs to the one finding (there is no wider scope for findings: `leads \
+         dismiss` has scopes, findings do not), so this clears it and its reason; the earlier \
+         reason stays in the finding's note. The reason is kept in the note, which `findings \
+         show` prints, and in the audit log. Reopening an open finding changes nothing and \
+         says `already open`. It never asks for a confirmation and sends nothing. With no \
+         engine running the command takes the project lock; with one it writes through the \
+         engine's store writer, and the findings count in the header follows.",
+    )
+    .mutating()
+    .offline()
+    .args(&[
+        ArgHint::positional("target").value_name("ID|FINGERPRINT"),
+        ArgHint::flag("reason").value_name("TEXT"),
+    ])
+    .examples(&[
+        Example::new(
+            "Open a finding again",
+            "teapot findings reopen 4 --reason \"the fix did not hold\"",
+        ),
+        Example::new(
+            "As JSON for an agent",
+            "teapot findings reopen 4 --reason \"the fix did not hold\" --json",
+        ),
+    ])
+    .workflow(&[
+        Example::new("See what was closed", "teapot findings list --state fixed"),
+        Example::new("Open it again", "teapot findings reopen 4 --reason \"the fix did not hold\" --json")
+            .output(
+                r#"{"finding":{"id":4,"previous":"fixed","state":"open","reason":"the fix did not hold","changed":true,"result":"reopened",...},"advice":[...]}"#,
+            ),
+        Example::new("Retest it", "teapot findings repro 4 --verify"),
+    ]);
+}
