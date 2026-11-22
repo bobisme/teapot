@@ -310,10 +310,31 @@ fn tui_starts_and_stops(w: &World, project: &Path, loaded: &Path) -> bool {
     // footer, then type `q` once: it quits the TUI and its engine.
     let began = Instant::now();
     while !screen.lock().expect("lock").contains("quit") {
-        assert!(
-            began.elapsed() < GUARD,
-            "the TUI never drew its first frame"
-        );
+        if began.elapsed() >= GUARD {
+            // What the pty gave, and whether the TUI is still there, so a
+            // failure says which of "never drew", "drew something else" and
+            // "exited" it was (bn-3mwa).
+            let exited = child.try_wait().expect("wait");
+            let seen = screen.lock().expect("lock").clone();
+            let tail: String = seen
+                .chars()
+                .rev()
+                .take(4000)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let _ = w
+                .command_in(project, &["proxy", "stop", "--timeout", "10"])
+                .output();
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "the TUI never drew its first frame: exited {exited:?}, {} bytes from the pty, \
+                 the last of them: {tail:?}",
+                seen.len()
+            );
+        }
         std::thread::sleep(Duration::from_millis(25));
     }
     let mut stdin = child.stdin.take().expect("stdin");

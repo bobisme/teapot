@@ -1110,7 +1110,14 @@ fn status(ctx: &impl JobsCtx, args: &CrawlStatusArgs) -> Result<Reply<CrawlRepor
 // ---- stop -------------------------------------------------------------------------
 
 async fn stop(ctx: &EngineCtx, args: CrawlStopArgs) -> Result<Reply<CrawlReport>, CommandError> {
-    let row = row_of(ctx, args.job, args.job.is_none())?;
+    // bn-3mwa: with no id, the running crawl; with none running, the latest
+    // one, so a crawl that ended just before the stop is the documented
+    // no-op that says how it ended (it was `no-crawl`, exit 1). `no-crawl`
+    // is left for a project where no crawl ever ran.
+    let row = match args.job {
+        Some(_) => row_of(ctx, args.job, false)?,
+        None => row_of(ctx, None, true).or_else(|_| row_of(ctx, None, false))?,
+    };
     let id = row.id;
     if row.state != JobState::Running.as_str() {
         let report = shown(&row, true);
