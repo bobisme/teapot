@@ -225,6 +225,56 @@ fn a_user_name_is_a_secret_when_its_name_is_credential_like_or_named() {
     assert!(!text.contains("username=alice"), "{text}");
 }
 
+/// bn-y9m6: the identity is the first field named `username`, `user`,
+/// `login` or `email` (any case), form or top-level JSON; never another
+/// field, and none when it is stored as a secret.
+#[test]
+fn the_login_identity_is_the_first_user_name_field_and_nothing_else() {
+    let identity = |c: &Capture| c.identity.clone().map(|i| (i.field, i.value));
+    let (earlier, login) = testbed();
+    let c = build(&login, &earlier, options(&[])).expect("built");
+    assert_eq!(
+        identity(&c),
+        Some(("username".to_owned(), "alice".to_owned()))
+    );
+
+    // Named a secret: not shown.
+    let named = ["username".to_owned()];
+    let c = build(&login, &earlier, options(&named)).expect("built");
+    assert_eq!(identity(&c), None);
+
+    let json = |body: &str| {
+        loaded(
+            9,
+            "POST",
+            "/api/login",
+            &[("Content-Type", "application/json")],
+            body,
+            200,
+            &[("Set-Cookie", "sid=sess-0009-1a2b3c4d; Path=/; HttpOnly")],
+            "",
+        )
+    };
+    let c = build(
+        &json(r#"{"Email":"bob@example.test","User":"b","password":"pw-123456"}"#),
+        &[],
+        options(&[]),
+    )
+    .expect("built");
+    assert_eq!(
+        identity(&c),
+        Some(("Email".to_owned(), "bob@example.test".to_owned()))
+    );
+    // A nested field is not the identity; neither is any other field.
+    let c = build(
+        &json(r#"{"profile":{"username":"x"},"password":"pw-123456","tenant":"t"}"#),
+        &[],
+        options(&[]),
+    )
+    .expect("built");
+    assert_eq!(identity(&c), None);
+}
+
 #[test]
 fn a_bearer_token_becomes_the_header_value_and_a_rule_never_a_literal() {
     let login = loaded(

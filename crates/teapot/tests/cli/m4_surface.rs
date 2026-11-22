@@ -1082,6 +1082,9 @@ const PRINTED_AS_IS: &[(&str, i32)] = &[
     ("teapot crawl start --help", 0),
     ("teapot doctor", 0),
     ("teapot flows list", 0),
+    // bn-y9m6: `sessions capture` of a flow that is not a login, with no
+    // login among the newest flows.
+    ("teapot flows list method:POST --limit 20", 0),
     ("teapot flows list noise:none", 0),
     ("teapot flows replay --help", 0),
     ("teapot jobs list", 0),

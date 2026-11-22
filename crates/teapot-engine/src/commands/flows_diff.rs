@@ -16,7 +16,7 @@
 
 mod render;
 
-use std::future::{Future, ready};
+use std::future::Future;
 
 use teapot_api::commands::flows::Part;
 use teapot_api::commands::flows_diff::{
@@ -29,10 +29,10 @@ use teapot_core::diff::{
 use teapot_core::flow::{BodyHash, BodyRef, Flow, FlowId};
 use teapot_store::query::{BodyRead, FlowReader, MAX_BODY_READ};
 use teapot_store::record::MessageKind;
-use teapot_store::selector::{self, Selector, SelectorError};
+use teapot_store::selector::{Selector, SelectorError};
 
 use super::Offline;
-use super::flows::{open_reader, query_error, selector_error};
+use super::flows::{Written, open_reader, query_error, selector_error, written};
 use super::projects::ProjectCtx;
 use crate::engine::EngineCtx;
 use render::Context;
@@ -126,6 +126,7 @@ impl BodyResolver for StoreBodies<'_> {
 
 fn resolve_flow(
     reader: &FlowReader,
+    written: &Written,
     given: &str,
 ) -> Result<(FlowId, Flow, Selector), CommandError> {
     let invalid = |e: &SelectorError| {
@@ -137,7 +138,7 @@ fn resolve_flow(
         }
     };
     let selector: Selector = given.parse().map_err(|e| invalid(&e))?;
-    let id = selector::resolve(reader.connection(), selector).map_err(|e| invalid(&e))?;
+    let id = written.resolve(reader, selector).map_err(|e| invalid(&e))?;
     let flow = reader
         .get(id)
         .map_err(query_error)?
@@ -243,7 +244,11 @@ fn request_note(args: &FlowsDiffArgs, flows: [(FlowId, bool); 2]) -> Option<Stri
     })
 }
 
-fn diff(ctx: &impl ProjectCtx, args: &FlowsDiffArgs) -> Result<Reply<FlowsDiffed>, CommandError> {
+fn diff(
+    ctx: &impl ProjectCtx,
+    written: &Written,
+    args: &FlowsDiffArgs,
+) -> Result<Reply<FlowsDiffed>, CommandError> {
     if args.context > MAX_CONTEXT {
         return Err(CommandError::usage(
             reason::INVALID_ARGUMENTS,
@@ -256,8 +261,8 @@ fn diff(ctx: &impl ProjectCtx, args: &FlowsDiffArgs) -> Result<Reply<FlowsDiffed
         )));
     }
     let reader = open_reader(ctx)?;
-    let (a_id, a, a_sel) = resolve_flow(&reader, &args.a)?;
-    let (b_id, b, b_sel) = resolve_flow(&reader, &args.b)?;
+    let (a_id, a, a_sel) = resolve_flow(&reader, written, &args.a)?;
+    let (b_id, b, b_sel) = resolve_flow(&reader, written, &args.b)?;
     let (a_edited, b_edited) = (is_edited(&a), is_edited(&b));
     let (a_cmp, a_sent) = compared(&a, args.original);
     let (b_cmp, b_sent) = compared(&b, args.original);
@@ -327,7 +332,10 @@ macro_rules! diff_handler {
                 ctx: &$ctx,
                 args: FlowsDiffArgs,
             ) -> impl Future<Output = Result<Reply<FlowsDiffed>, CommandError>> + Send {
-                ready(diff(ctx, &args))
+                async move {
+                    let written = written(ctx).await?;
+                    diff(ctx, &written, &args)
+                }
             }
         }
     };

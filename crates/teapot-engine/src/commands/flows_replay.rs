@@ -55,9 +55,9 @@ use teapot_core::flow::connection::HostEdit;
 use teapot_core::flow::{BodyRef, Completeness, ConnectionFacts, Destination, Flow, FlowId};
 use teapot_store::query::{BodyRead, FlowReader, MAX_BODY_READ};
 use teapot_store::record::MessageKind;
-use teapot_store::selector::{self, Selector, SelectorError};
+use teapot_store::selector::{Selector, SelectorError};
 
-use super::flows::{open_reader, query_error, selector_error, shell_word};
+use super::flows::{Written, open_reader, query_error, selector_error, shell_word, written};
 use super::flows_diff::StoreBodies;
 use super::session_flag::{Chosen, choose, csrf_used, withheld_advice, withheld_headers};
 use crate::engine::EngineCtx;
@@ -121,10 +121,14 @@ fn check_args(args: &FlowsReplayArgs) -> Result<(), CommandError> {
 }
 
 /// The flow `given` names, read whole.
-fn resolve(reader: &FlowReader, given: &str) -> Result<(FlowId, Flow, Selector), CommandError> {
+fn resolve(
+    reader: &FlowReader,
+    written: &Written,
+    given: &str,
+) -> Result<(FlowId, Flow, Selector), CommandError> {
     let invalid = |e: &SelectorError| selector_error(e, "replay");
     let selector: Selector = given.parse().map_err(|e| invalid(&e))?;
-    let id = selector::resolve(reader.connection(), selector).map_err(|e| invalid(&e))?;
+    let id = written.resolve(reader, selector).map_err(|e| invalid(&e))?;
     let flow = reader
         .get(id)
         .map_err(query_error)?
@@ -840,8 +844,9 @@ async fn replay(
     args: FlowsReplayArgs,
 ) -> Result<Reply<FlowReplayed>, CommandError> {
     check_args(&args)?;
+    let written = written(ctx).await?;
     let reader = open_reader(ctx)?;
-    let (id, flow, sel) = resolve(&reader, args.flow.as_deref().unwrap_or_default())?;
+    let (id, flow, sel) = resolve(&reader, &written, args.flow.as_deref().unwrap_or_default())?;
     let built = build(&reader, id, &flow, &args)?;
     drop(reader);
     // bn-2ife: `--session`, else the project default, else none; raw bytes

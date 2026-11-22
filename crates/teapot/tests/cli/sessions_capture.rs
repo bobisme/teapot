@@ -834,7 +834,11 @@ fn refusals_name_the_fix_and_never_widen_an_origin() {
     assert_eq!(both["error"]["reason"], "invalid-arguments", "{both}");
     let (page, _) = world.json(&["sessions", "capture", "a", "--from", "1"], 1);
     assert_eq!(page["error"]["reason"], "not-a-login", "{page}");
-    assert_eq!(bare(&page["error"]["fix"]), "teapot flows show 1");
+    // bn-y9m6: the fix captures the login among the newest flows.
+    assert_eq!(
+        bare(&page["error"]["fix"]),
+        "teapot sessions capture a --from 3"
+    );
 
     // A session whose origins do not cover the login is not widened.
     world.text(
@@ -881,4 +885,173 @@ fn refusals_name_the_fix_and_never_widen_an_origin() {
         bare(&held["error"]["fix"]),
         "teapot sessions capture held --from 2 --replace"
     );
+}
+
+/// The `type`s of an envelope's advice.
+fn advice_types(value: &Value) -> Vec<String> {
+    value["advice"].as_array().map_or_default(|a| {
+        a.iter()
+            .filter_map(|x| x["type"].as_str().map(str::to_owned))
+            .collect()
+    })
+}
+
+/// bn-y9m6: a login through the proxy, then `capture --from @last` at once,
+/// 20 times, alice and bob in turn: every capture takes the login just made
+/// (its flow, its user name, its cookie), never the one before.
+#[test]
+fn capture_from_at_last_right_after_a_login_takes_that_login_every_time() {
+    let world = World::new();
+    let root = world.project();
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let origin = testbed.http_addr();
+    let engine = world.start();
+    let listener = engine["listener"].as_str().expect("listener").to_owned();
+    let mut wrong = Vec::new();
+    for round in 0..20_u64 {
+        let (user, password) = if round % 2 == 0 {
+            ("alice", PASSWORD)
+        } else {
+            ("bob", "bob-pass-1")
+        };
+        let (_, sid) = log_in(&listener, origin, user, password);
+        let mut args = vec!["sessions", "capture", user, "--from", "@last"];
+        if round >= 2 {
+            args.push("--replace");
+        }
+        let all = {
+            let mut a = args.clone();
+            a.push("--json");
+            world.run(&a)
+        };
+        let text = format!("{}{}", stdout(&all), stderr(&all));
+        let value: Value = text
+            .lines()
+            .rev()
+            .find(|l| l.starts_with('{'))
+            .and_then(|l| serde_json::from_str(l).ok())
+            .unwrap_or(Value::Null);
+        let c = &value["capture"];
+        // The login of this round is its second flow: the page, then the POST.
+        let want = 2 * round + 2;
+        let jar = (code(&all) == 0)
+            .then(|| jar_cookie(&root, user, origin, "/app/account"))
+            .flatten();
+        if code(&all) != 0
+            || c["flow"] != want
+            || c["login_identity"]["value"] != user
+            || jar.as_deref().is_none_or(|j| !j.contains(&sid))
+        {
+            wrong.push(format!(
+                "round {round} ({user}): exit {}, flow {} (want {want}), identity {}",
+                code(&all),
+                c["flow"],
+                c["login_identity"]
+            ));
+            continue;
+        }
+        check_schema(0, &value);
+        assert_eq!(c["login_identity"]["field"], "username", "{value}");
+        let types = advice_types(&value);
+        assert!(types.iter().any(|t| t == "login-identity"), "{value}");
+        assert!(!types.iter().any(|t| t == "identity-differs"), "{value}");
+        assert_none_in(&format!("round {round}"), &text, &[PASSWORD, "bob-pass-1"]);
+    }
+    assert!(
+        wrong.is_empty(),
+        "captures that took another login:\n{}",
+        wrong.join("\n")
+    );
+    world.stop(&engine);
+    testbed.shutdown();
+}
+
+/// bn-y9m6: the user name a login sent is in the result and the text, and a
+/// session named for someone else gets an `identity-differs` note (not an
+/// error). A flow that is not a login names the login among the newest
+/// flows and the capture of it; with none, a `flows list` of the POSTs.
+#[test]
+fn capture_names_the_login_identity_and_points_a_wrong_flow_at_the_login() {
+    let world = World::new();
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let origin = testbed.http_addr();
+    let engine = world.start();
+    let listener = engine["listener"].as_str().expect("listener").to_owned();
+
+    // No login yet: the fix lists the POST requests.
+    let other = send(Some(&listener), origin, "GET", "/hello", &[], "");
+    assert!(other.starts_with("HTTP/1.1 200"), "{other}");
+    let (none, _) = world.json(
+        &[
+            "sessions",
+            "capture",
+            "carol",
+            "--from",
+            "@last",
+            "--dry-run",
+        ],
+        1,
+    );
+    assert_eq!(none["error"]["reason"], "not-a-login", "{none}");
+    let fix = bare(&none["error"]["fix"]);
+    assert_eq!(fix, "teapot flows list method:POST --limit 20");
+    let listed = world.run(&fix.split(' ').skip(1).collect::<Vec<_>>());
+    assert_eq!(code(&listed), 0, "{}", stderr(&listed));
+
+    // alice logs in (flows 2 and 3), then an unrelated page (flow 4).
+    log_in(&listener, origin, "alice", PASSWORD);
+    let other = send(Some(&listener), origin, "GET", "/hello", &[], "");
+    assert!(other.starts_with("HTTP/1.1 200"), "{other}");
+    let (refused, all) = world.json(
+        &[
+            "sessions",
+            "capture",
+            "carol",
+            "--from",
+            "@last",
+            "--dry-run",
+        ],
+        1,
+    );
+    assert_eq!(refused["error"]["reason"], "not-a-login", "{refused}");
+    let message = refused["error"]["message"].as_str().expect("message");
+    assert!(
+        message.contains("flow 4 is not a login")
+            && message.contains("flow 3 looks like the login: POST /app/login"),
+        "{message}"
+    );
+    let fix = bare(&refused["error"]["fix"]);
+    assert_eq!(fix, "teapot sessions capture carol --from 3");
+    assert_none_in("the refusal", &all, &[PASSWORD]);
+
+    // The fix runs as printed: the login logged in alice, not carol.
+    let (made, all) = world.json(&fix.split(' ').skip(1).collect::<Vec<_>>(), 0);
+    assert_eq!(made["capture"]["flow"], 3, "{made}");
+    assert_eq!(
+        made["capture"]["login_identity"],
+        serde_json::json!({"field": "username", "value": "alice"})
+    );
+    let differs = made["advice"]
+        .as_array()
+        .expect("advice")
+        .iter()
+        .find(|a| a["type"] == "identity-differs")
+        .unwrap_or_else(|| panic!("identity-differs: {made}"));
+    assert_eq!(differs["level"], "info", "{differs}");
+    assert_eq!(
+        differs["message"],
+        "the login logged in as alice; this session is named carol"
+    );
+    assert_none_in("the capture", &all, &[PASSWORD]);
+
+    // The text line, and no note for a name that matches.
+    let text = world.text(
+        &["sessions", "capture", "alice", "--from", "3", "--dry-run"],
+        0,
+    );
+    assert!(text.contains("login sent username: alice"), "{text}");
+    assert!(!text.contains("this session is named"), "{text}");
+    assert_none_in("the text", &text, &[PASSWORD]);
+    world.stop(&engine);
+    testbed.shutdown();
 }

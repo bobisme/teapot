@@ -55,7 +55,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use base64::Engine as _;
-use teapot_api::commands::sessions_capture::{CapturedSecret, CapturedStep, ReplayGap};
+use teapot_api::commands::sessions_capture::{
+    CapturedSecret, CapturedStep, LoginIdentity, ReplayGap,
+};
 use teapot_core::cookie::{CookieRequest, Jar, parse_set_cookie};
 use teapot_core::correlate::value::{Strength, is_credential_name, strength};
 use teapot_core::correlate::{Exchange, Why, correlate};
@@ -115,6 +117,18 @@ impl Loaded {
     #[must_use]
     pub const fn id(&self) -> FlowId {
         self.flow.id
+    }
+
+    /// bn-y9m6: its method and path as a capture step shows them
+    /// (`POST /app/login`); `None` with no parsed request.
+    #[must_use]
+    pub fn method_path(&self) -> Option<String> {
+        let input = self.input()?;
+        Some(format!(
+            "{} {}",
+            String::from_utf8_lossy(input.method),
+            shape::analyze(&input).shape.template()
+        ))
     }
 
     fn input(&self) -> Option<Input<'_>> {
@@ -249,6 +263,8 @@ pub struct Capture {
     pub steps: Vec<CapturedStep>,
     /// Things to say (no values).
     pub notes: Vec<String>,
+    /// bn-y9m6: who the login logs in as, when a field says so plainly.
+    pub identity: Option<LoginIdentity>,
     learn: Vec<(Headers, CookieRequest)>,
     forbidden: Vec<Secret>,
 }
@@ -483,6 +499,7 @@ pub fn build(
     let is_typed = |step: usize, location: Location, name: &str| {
         step == last && typed.contains(&(location, name.to_owned()))
     };
+    let identity = identity_of(&params[last], |p| is_typed(last, p.location, &p.name));
 
     // The steps kept: the login, and back through what explains its values.
     let mut kept: BTreeSet<usize> = BTreeSet::from([last]);
@@ -777,8 +794,46 @@ pub fn build(
         gaps,
         steps: shown,
         notes,
+        identity,
         learn,
         forbidden,
+    })
+}
+
+/// The field names that name who logs in (bn-y9m6), compared ignoring case.
+pub const IDENTITY_FIELDS: [&str; 4] = ["username", "user", "login", "email"];
+
+/// The longest identity value shown; a longer one is not shown.
+pub const MAX_IDENTITY: usize = 256;
+
+/// bn-y9m6: the first form or JSON field of the login request named one of
+/// [`IDENTITY_FIELDS`], with its value, unless it is stored as a secret
+/// (`secret`: a credential-like name or `--hide-field`). No other field,
+/// and never the password, is ever looked at for its value.
+fn identity_of(params: &[Param], secret: impl Fn(&Param) -> bool) -> Option<LoginIdentity> {
+    let named = |p: &&Param| {
+        let leaf = match p.location {
+            Location::Form => p.name.as_str(),
+            // `$.username`: a top-level field only.
+            Location::Json => match p.name.strip_prefix("$.") {
+                Some(leaf) if !leaf.contains(['.', '[']) => leaf,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        IDENTITY_FIELDS.iter().any(|f| f.eq_ignore_ascii_case(leaf))
+    };
+    let found = params.iter().find(named)?;
+    if secret(found) || found.value.is_empty() || found.value.len() > MAX_IDENTITY {
+        return None;
+    }
+    let field = match found.location {
+        Location::Json => found.name.trim_start_matches("$.").to_owned(),
+        _ => found.name.clone(),
+    };
+    Some(LoginIdentity {
+        field,
+        value: found.value.clone(),
     })
 }
 
