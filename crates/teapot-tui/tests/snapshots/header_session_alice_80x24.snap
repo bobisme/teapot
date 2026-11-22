@@ -1,5 +1,5 @@
  teapot shop  proxy :8080  intercept -  session: alice
- Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
              # Host       Path               St│ Request   Response   Timing   N
              1 shop.examp /v1/orders        200│#1 POST http://shop.example.test
                                                │POST /v1/orders HTTP/1.1

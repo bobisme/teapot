@@ -1,5 +1,5 @@
  teapot  proxy ?  intercept -
- Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
              # Host       Path               St│ Request   Response   Timing   N
              1 api.exampl /items/1          200│#5 GET ?://api.example.test/item
              5 api.exampl /items/5          200│Not loaded: this fake answers fl

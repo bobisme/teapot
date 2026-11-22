@@ -124,7 +124,7 @@ pub struct App {
     // bn-26xc: the Leads view (and the flows with a lead, for the marker).
     pub(crate) leads: crate::views::leads::LeadsView,
     // bn-20dy: the Jobs view.
-
+    pub(crate) jobs: crate::views::jobs::JobsView,
     // bn-294t: the findings count for the header and the scan dialog.
 }
 
@@ -193,7 +193,7 @@ impl App {
             // bn-26xc.
             leads: crate::views::leads::LeadsView::default(),
             // bn-20dy.
-
+            jobs: crate::views::jobs::JobsView::default(),
             // bn-294t.
         }
     }
@@ -431,7 +431,8 @@ impl App {
                     && let Some(hit) = mouse.hit
                     && hit.target == crate::shell::header::JOBS
                 {
-                    return crate::shell::session_state::open_jobs(self);
+                    // bn-20dy: it shows the Jobs view now, not the overlay.
+                    return crate::views::jobs::show(self);
                 }
 
                 // bn-3gx: the Flows view (divider drag, header, rows, wheel);
@@ -459,6 +460,9 @@ impl App {
                 }
 
                 // bn-20dy: the Jobs view.
+                if self.shell.view() == crate::views::View::Jobs {
+                    return crate::views::jobs::on_mouse(self, &mouse);
+                }
 
                 return crate::views::flows::on_mouse(self, &mouse);
             }
@@ -511,7 +515,10 @@ impl App {
                 // bn-26xc: the Leads view (and the lead marker's read).
                 batch.push(crate::views::leads::on_tick(self, dt));
 
-                // bn-20dy: the Jobs view.
+                // bn-20dy: the Jobs view (a `flows race` reply of this session
+                // is kept for its grouped table; the read waits for the view).
+                self.jobs.note_command(self.last_command.as_ref());
+                batch.push(crate::views::jobs::on_tick(self, dt));
 
                 // bn-294t: the findings count (from engine events).
 
@@ -546,7 +553,8 @@ impl App {
                 // bn-26xc: the Leads view and the lead marker.
                 batch.push(crate::views::leads::on_dirty(self));
 
-                // bn-20dy: the Jobs view.
+                // bn-20dy: the Jobs view (a flow Enter or `o` asked for).
+                batch.push(crate::views::jobs::on_dirty(self));
 
                 return Cmd::Batch(batch);
             }
@@ -648,6 +656,7 @@ impl Model for App {
             // bn-26xc: the Leads view.
             crate::views::View::Leads => self.draw_leads(surface, areas.body),
             // bn-20dy: the Jobs view.
+            crate::views::View::Jobs => self.draw_jobs(surface, areas.body),
         }
         self.shell.draw_toasts(surface, areas.body);
 

@@ -114,6 +114,8 @@ pub const FINDINGS: &str = "findings";
 pub const LEADS: &str = "leads";
 
 // bn-20dy: the Jobs view (`JOBS`).
+/// The Jobs view (bn-20dy).
+pub const JOBS: &str = "jobs";
 
 /// What an action does.
 #[derive(Debug, Clone, Copy)]
@@ -907,15 +909,15 @@ pub const ACTIONS: &[ActionDef] = &[
     )
     .hint("run")
     .help("Ask what running the macro as the chosen session sends"),
-    // bn-31vi: the jobs count opens the jobs in the result overlay; the editor's
-    // session selector.
+    // bn-31vi: the jobs count (and `B`); bn-20dy: it now shows the Jobs view
+    // instead of the result overlay. The editor's session selector follows.
     ActionDef::ui(
         crate::shell::session_state::JOBS_OPEN,
-        crate::shell::session_state::open_jobs,
+        crate::views::jobs::show,
     )
     .keys(&[(GLOBAL, "B")])
     .hint("jobs")
-    .help("Show the running jobs (the header's jobs: N)"),
+    .help("Show the Jobs view (the header's jobs: N)"),
     ActionDef::ui(
         crate::shell::session_state::REFRESHED,
         crate::shell::session_state::refreshed,
@@ -1157,7 +1159,126 @@ pub const ACTIONS: &[ActionDef] = &[
     .help("Dismiss with the scope and reason the prompt took"),
     // bn-20dy: Jobs view (show it, move, stop; the header's `jobs: N` opens
     // it, replacing bn-31vi's overlay action above).
-
+    ActionDef::ui(crate::views::jobs::SHOW, crate::views::jobs::show)
+        .keys(&[
+            (FLOWS, "7"),
+            (SCRIPTS, "7"),
+            (SITEMAP, "7"),
+            (SESSIONS, "7"),
+            (FINDINGS, "7"),
+            (LEADS, "7"),
+        ])
+        .hint("jobs")
+        .help("Show the Jobs view (crawls, scans, fuzz runs and races: progress, results, stop)"),
+    ActionDef::ui("jobs-view.to-flows", crate::views::jobs::show_flows)
+        .keys(&[(JOBS, "1")])
+        .hint("flows")
+        .help("Show the Flows view"),
+    ActionDef::ui("jobs-view.to-scripts", crate::views::jobs::show_scripts)
+        .keys(&[(JOBS, "2")])
+        .hint("scripts")
+        .help("Show the Scripts view"),
+    ActionDef::ui("jobs-view.to-sitemap", crate::views::jobs::show_sitemap)
+        .keys(&[(JOBS, "3")])
+        .hint("sitemap")
+        .help("Show the Sitemap view"),
+    ActionDef::ui("jobs-view.to-sessions", crate::views::jobs::show_sessions)
+        .keys(&[(JOBS, "4")])
+        .hint("sessions")
+        .help("Show the Sessions view"),
+    ActionDef::ui("jobs-view.to-findings", crate::views::jobs::show_findings)
+        .keys(&[(JOBS, "5")])
+        .hint("findings")
+        .help("Show the Findings view"),
+    ActionDef::ui("jobs-view.to-leads", crate::views::jobs::show_leads)
+        .keys(&[(JOBS, "6")])
+        .hint("leads")
+        .help("Show the Leads view"),
+    ActionDef::ui("jobs-view.down", crate::views::jobs::down)
+        .keys(&[(JOBS, "j"), (JOBS, "Down")])
+        .hint("down")
+        .help("Select the next job (in the detail: the next result row)")
+        .group(crate::views::jobs::MOVE),
+    ActionDef::ui("jobs-view.up", crate::views::jobs::up)
+        .keys(&[(JOBS, "k"), (JOBS, "Up")])
+        .hint("up")
+        .help("Select the previous job (in the detail: the previous result row)")
+        .group(crate::views::jobs::MOVE),
+    ActionDef::ui("jobs-view.page-down", crate::views::jobs::page_down)
+        .keys(&[(JOBS, "PageDown")])
+        .hint("page")
+        .help("Move a page down")
+        .group(crate::views::jobs::MOVE),
+    ActionDef::ui("jobs-view.page-up", crate::views::jobs::page_up)
+        .keys(&[(JOBS, "PageUp")])
+        .hint("page")
+        .help("Move a page up")
+        .group(crate::views::jobs::MOVE),
+    ActionDef::ui("jobs-view.first", crate::views::jobs::first)
+        .keys(&[(JOBS, "Home"), (JOBS, "g g")])
+        .hint("first")
+        .help("Select the first (newest) job, or the first result row")
+        .group(crate::views::jobs::MOVE),
+    ActionDef::ui("jobs-view.last", crate::views::jobs::last)
+        .keys(&[(JOBS, "End"), (JOBS, "G")])
+        .hint("last")
+        .help("Select the last job held (more are read as you move down), or the last result row")
+        .group(crate::views::jobs::MOVE),
+    ActionDef::ui("jobs-view.left", crate::views::jobs::left)
+        .keys(&[(JOBS, "h"), (JOBS, "Left")])
+        .hint("column")
+        .help("Select the previous column of the result grid"),
+    ActionDef::ui("jobs-view.right", crate::views::jobs::right)
+        .keys(&[(JOBS, "l"), (JOBS, "Right")])
+        .hint("column")
+        .help("Select the next column of the result grid"),
+    ActionDef::ui("jobs-view.focus", crate::views::jobs::switch_focus)
+        .keys(&[(JOBS, "Tab"), (JOBS, "BackTab")])
+        .hint("pane")
+        .help("Move the keys between the list of jobs and the detail (the result grid)"),
+    ActionDef::ui("jobs-view.enter", crate::views::jobs::enter)
+        .keys(&[(JOBS, "Enter")])
+        .hint("open")
+        .help("In the list: go to the detail. On a result row: show its flow in Flows"),
+    ActionDef::ui("jobs-view.open-flow", crate::views::jobs::open_flow)
+        .keys(&[(JOBS, "o")])
+        .hint("flow")
+        .help("Show the selected result row's flow in Flows"),
+    ActionDef::ui("jobs-view.sort", crate::views::jobs::sort)
+        .keys(&[(JOBS, "s")])
+        .hint("sort")
+        .help(
+            "Order a fuzz job's rows by the selected column (the engine sorts: status, length, \
+             time, similarity; the payload column is the order sent); again flips it",
+        ),
+    ActionDef::ui("jobs-view.matched", crate::views::jobs::toggle_matched)
+        .keys(&[(JOBS, "m")])
+        .hint("matched")
+        .help("Show only the fuzz rows the match rule held on, or every row"),
+    ActionDef::ui("jobs-view.running", crate::views::jobs::toggle_running)
+        .keys(&[(JOBS, "f")])
+        .hint("running")
+        .help("Show every job, or only the running ones"),
+    ActionDef::ui("jobs-view.stop", crate::views::jobs::stop)
+        .keys(&[(JOBS, "x")])
+        .hint("stop job")
+        .help(
+            "Stop the selected running job (asks first: its requests in flight are cut and \
+             nothing more is sent; jobs stop)",
+        ),
+    ActionDef::ui("jobs-view.reread", crate::views::jobs::reread)
+        .keys(&[(JOBS, "Ctrl+r")])
+        .hint("reread")
+        .help("Read the jobs again"),
+    ActionDef::ui(crate::views::jobs::ARRIVED, crate::views::jobs::arrived)
+        .hint("jobs")
+        .help("Take in what a Jobs view worker read or ran"),
+    ActionDef::ui(
+        crate::views::jobs::STOP_CONFIRMED,
+        crate::views::jobs::stop_confirmed,
+    )
+    .hint("stop")
+    .help("Stop the job the dialog asked about"),
     // bn-294t: `s` on a flow opens the scan dialog.
 
     // bn-1cq: quit behaviour.

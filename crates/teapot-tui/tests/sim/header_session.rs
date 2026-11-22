@@ -330,7 +330,8 @@ fn the_header_reads_the_sessions_once_per_period_and_never_asks_for_the_jobs() {
 }
 
 #[test]
-fn a_click_on_jobs_and_the_key_open_jobs_list_in_the_result_overlay() {
+fn a_click_on_jobs_and_the_key_show_the_jobs_view() {
+    // bn-20dy: the count opens the Jobs view, no longer the result overlay.
     let fake = Fake::default();
     fake.set_jobs(2);
     let (mut sim, _feed) = app(&fake);
@@ -340,23 +341,30 @@ fn a_click_on_jobs_and_the_key_open_jobs_list_in_the_result_overlay() {
     assert_eq!(y, 0);
     // The hit target is the item's own cells, not its neighbours.
     sim.click(x, y);
-    assert_eq!(sim.model().overlays().top(), Some("result"));
+    assert_eq!(sim.model().shell().view(), teapot_tui::views::View::Jobs);
+    assert_eq!(sim.model().overlays().top(), None, "no result overlay");
     let calls = fake.calls("jobs.list");
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].args["state"], "running");
-    sim.key(Key::new(teapot_tui::render_backend::KeyCode::Esc));
-    assert_eq!(sim.model().overlays().top(), None);
+    assert!(
+        calls[0].args["state"].is_null(),
+        "every job, not only the running"
+    );
+    sim.key(Key::char('1'));
+    assert_eq!(sim.model().shell().view(), teapot_tui::views::View::Flows);
     sim.click(x + 6, y);
-    assert_eq!(fake.calls("jobs.list").len(), 2, "the last cell hits too");
-    sim.key(Key::new(teapot_tui::render_backend::KeyCode::Esc));
+    assert_eq!(
+        sim.model().shell().view(),
+        teapot_tui::views::View::Jobs,
+        "the last cell hits too"
+    );
+    sim.key(Key::char('1'));
     // A click beside it opens nothing.
     sim.click(x.saturating_sub(3), y);
-    assert_eq!(fake.calls("jobs.list").len(), 2);
-    assert_eq!(sim.model().overlays().top(), None);
+    assert_eq!(sim.model().shell().view(), teapot_tui::views::View::Flows);
     // The key.
     sim.key(Key::char('B'));
-    assert_eq!(fake.calls("jobs.list").len(), 3);
-    assert_eq!(sim.model().overlays().top(), Some("result"));
+    assert_eq!(sim.model().shell().view(), teapot_tui::views::View::Jobs);
+    assert_eq!(sim.model().overlays().top(), None);
 }
 
 #[test]

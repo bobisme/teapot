@@ -1228,13 +1228,15 @@ fn the_mouse_picks_panels_lines_cells_the_header_jobs_and_the_compare_choices() 
         "alice,anon"
     );
     r.press('y');
-    // The header's jobs count is a hit target: it opens `jobs list`.
+    // The header's jobs count is a hit target: it shows the Jobs view (bn-20dy;
+    // it opened the result overlay before) and reads `jobs list`.
     r.poll();
     let screen = r.sim.screen(SMALL.0, SMALL.1);
     let (x, y) = screen.find("jobs: 1").expect("the jobs item");
     let before = r.engine.calls("jobs.list").len();
     r.sim.click(x, y);
-    assert_eq!(r.top(), Some("result"));
+    assert_eq!(r.top(), None);
+    assert_eq!(r.sim.model().shell().view(), View::Jobs);
     assert_eq!(r.engine.calls("jobs.list").len(), before + 1);
 }
 

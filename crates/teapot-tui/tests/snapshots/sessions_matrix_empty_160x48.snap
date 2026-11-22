@@ -1,5 +1,5 @@
  teapot shop  proxy :8080  intercept -  session: none
- Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
   Sessions   Matrix   Macros   Tab: next panel
  No authorization results yet: compare sessions first.
  Next: teapot authz compare 'host:app.example.test' --sessions bob,anon --wait

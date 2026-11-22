@@ -1,5 +1,5 @@
  teapot  proxy ?  intercept -
- Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
              # Host       Path               St│ Request   Response   Timing   N
              7 api.exampl /v1/orders/7      200│#7 GET https://api.example.com/v
                                                │tags       checkout
