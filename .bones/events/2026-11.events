@@ -3143,3 +3143,16 @@
 1795328619734594	teapot-gyf0rt	itc:AQ		item.move	bn-ubh3	{"state":"doing"}	blake3:Ti6znYQIHTN6hAR1XrLumEibpx3U0BolrWudtSQCwYg
 1795328619756465	teapot-gyf0rt	itc:AQ		item.assign	bn-ubh3	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:XynZjcM_xtwIBmdUv6AlCN4ssN_UUGXg9OiNnqKYg7E
 1795328634477748	teapot-gyf0rt	itc:AQ		item.move	bn-z0m3	{"reason":"Merged 5422653e; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:6-gmaQ4Q52ywTBTVSV62IUDKJiV68dO_XsLJA1dJ8p0
+1795328798648960	teapot-gyf0rt	itc:AQ		item.move	bn-wg0a	{"reason":"Merged 701744a6; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:GgdDBcJbrbnIptrjb2Rqqbe-mA-s8y0GdGJ3OuQ-AQg
+1795328962412772	teapot-gyf0rt	itc:AQ		item.move	bn-22hg	{"reason":"Merged b2e00a37; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:Vvpf856yiuGtzsgT1eQ2bmynt-O1J6o1Y3zmDPe3hvw
+1795328962427042	teapot-gyf0rt	itc:AQ		item.move	bn-29s2	{"reason":"auto-completed: all children of bn-29s2 are done","state":"done"}	blake3:XrrRJMMIkLUaRneEYmTFJzBrYIpUhyQgcO1RJWY349w
+1795328973419820	teapot-gyf0rt	itc:AQ		item.move	bn-3ihl	{"state":"doing"}	blake3:TenwtByE3UE7D5T5KrrgNBPbipI8vbcV-8Qw04KCeRE
+1795328973434019	teapot-gyf0rt	itc:AQ		item.assign	bn-3ihl	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:qrDIOZ_gRv4QWSSbUdRpOJt_q4k4h5puKR6BQbH20_U
+1795328973881660	teapot-gyf0rt	itc:AQ		item.move	bn-36pg	{"state":"doing"}	blake3:p_8X4ND1gQOsyC13cYvN8MkbAxF4SW5FUHviU4FmlMk
+1795328973895495	teapot-gyf0rt	itc:AQ		item.assign	bn-36pg	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:DWmagJY8lPHh79gfNOuFpnJA8iDZkLFu05Yu3a_xuBM
+1795328974318242	teapot-gyf0rt	itc:AQ		item.move	bn-3dh0	{"state":"doing"}	blake3:pC0I4NdmRIASl9pqcWRQ_PtnhgHwfmr6pZfJ1N2LQoI
+1795328974337384	teapot-gyf0rt	itc:AQ		item.assign	bn-3dh0	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:J-yYx3Lhdn9g2bwBesZmURvGOdYCB_RN1DLHYGb3ikY
+1795329051352765	teapot-gyf0rt	itc:AQ		item.comment	bn-ubh3	{"body":"Lead note (2026-11-22): the worker on this bone was stopped by the model provider's safety safeguards shortly after it started (no code written; workspace bn-ubh3 holds nothing beyond main). Paused: not reassigned and not worked around. Waiting for the owner's decision on how this bone gets done. Bones that need it wait with it."}	blake3:68wbKz7AlVM4LVnLAKxP1vmuKZm1RC4AFWPwQOhPAiI
+1795329134652931	teapot-gyf0rt	itc:AQ		item.move	bn-89xq	{"reason":"Merged 058b5ee4; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:SmIl6dd8Tx-c4PUHvayKePY5h0OVmpuxO-TeX9agjJU
+1795329297470341	teapot-gyf0rt	itc:AQ		item.move	bn-1cea	{"reason":"Merged ffab563c; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:-tZyCYOirmcesLuq2rhez0SPi0qa9XfkQjlFPVbeCoU
+1795329486322562	teapot-gyf0rt	itc:AQ		item.move	bn-hpz2	{"reason":"Merged 0a724bea; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:bk3eKPM2-zetBmChvi5S852EGr2LgWrbCi850DF94zE
