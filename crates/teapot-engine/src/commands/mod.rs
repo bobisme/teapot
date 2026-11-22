@@ -237,6 +237,7 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // bn-3v8u: macros run (needs an engine: no line).
     // bn-1ocx: macros verify (needs an engine: no line).
     // bn-32p3: crawl status (from the store, if offline).
+    Registry::register::<teapot_api::commands::crawl::CrawlStatus>,
 ];
 
 /// The handlers of a running engine, with [`EngineCtx`] as context. Add one
@@ -394,6 +395,9 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-1ocx: macros verify.
     Registry::register::<teapot_api::commands::macros_verify::MacrosVerify>,
     // bn-32p3: crawl start|status|stop.
+    Registry::register::<teapot_api::commands::crawl::CrawlStart>,
+    Registry::register::<teapot_api::commands::crawl::CrawlStatus>,
+    Registry::register::<teapot_api::commands::crawl::CrawlStop>,
 ];
 
 /// The registry a running engine serves on its control socket. Its audit rows

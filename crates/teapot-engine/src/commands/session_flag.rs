@@ -268,7 +268,7 @@ mod registry_tests {
         // The senders on main today. A later bone adds its own name here as
         // it sets `.sends()` (bn-3v8u macros run, bn-2pcb sessions check,
         // bn-32p3 crawl start, bn-yur1 authz compare).
-        for known in ["flows.replay", "requests.send"] {
+        for known in ["flows.replay", "requests.send", "crawl.start"] {
             assert!(sending.contains(&known), "{known} must declare .sends()");
         }
         let missing: Vec<&str> = public

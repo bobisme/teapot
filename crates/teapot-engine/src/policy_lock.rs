@@ -450,6 +450,14 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "originated traffic: the macro runs twice through the session sender, scope and the pass decide and a unit is spent per step in each run; it writes the macro's own verified marker, and changes no pass, scope or policy",
     ),
     // bn-32p3: crawl start|stop.
+    (
+        "crawl.start",
+        "originated traffic in a job: every request goes through the session sender, scope and the pass decide and a unit is spent per request; it changes no pass, scope or policy",
+    ),
+    (
+        "crawl.stop",
+        "only narrows: it stops one crawl job and sends nothing; it changes no pass, scope or policy",
+    ),
 ];
 
 /// The [`LOCKED`] entry for `command`.

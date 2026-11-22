@@ -1,9 +1,910 @@
 //! HTTP-mode crawl.
 //!
-//! Plan 9.1: each request through `SessionSend` with
-//! origin `crawl`, the job's id and the linking page as parent; responses
-//! parsed (`teapot_core::{html, discover}`) into the frontier; challenge and
-//! `egress-blocked` count as blocked; a logged-out event after the one
-//! retry ends the job with `session-logged-out` and the evidence.
+//! Plan 9.1: each request through `SessionSend` with origin `crawl`, the
+//! job's id and the linking page as parent; responses parsed
+//! (`teapot_core::{html, discover}`) into the frontier; challenge and
+//! `egress-blocked` count as blocked; a logged-out answer of the crawl's
+//! session ends the job with `session-logged-out` and the evidence.
+//!
+//! # One step
+//!
+//! [`run_in_job`] takes the next item of the frontier (`teapot_core::crawl::
+//! Frontier`: scope first, the avoid list, forms, depth, deduplication and
+//! every bound live there) and:
+//!
+//! 1. admits it in the job (`JobRef::admit`: budgets, stop, window, the
+//!    host's turn; a host the job stopped is skipped, an ended job ends the
+//!    loop);
+//! 2. sends it through the session sender (`SessionSend`) with origin
+//!    `crawl`, the job's id (so every flow has `flows.job`) and the flow of
+//!    the page that linked it as parent. The gate judges every request
+//!    there: the frontier's own scope test is only a coarse host filter
+//!    over the same scope (`Scope::covers_host`), to save work on off-site
+//!    links. A refusal costs nothing and is counted by reason;
+//! 3. reports the answer to the job's blocked-host count
+//!    (`JobRef::record_block`, which alone counts: three in a row stop work
+//!    on the host);
+//! 4. reads the body by the item's hint and the content type, each kind
+//!    under its own cap ([`MAX_HTML_BYTES`] ...), and pushes what it found
+//!    into the frontier. A redirect is not followed by the sender: its
+//!    `Location` goes to `Frontier::redirected`, so the target is admitted,
+//!    judged and budgeted like any request, and a loop ends in the
+//!    frontier's deduplication. A redirect off the scope is a refusal row
+//!    (`job.refuse("out-of-scope", ..)`).
+//!
+//! The crawl is sequential: one request at a time, in the frontier's
+//! breadth-first order. The per-host rate is the limiter's.
+//!
+//! # What is bounded
+//!
+//! Every byte read comes from the target. The sender captures at most 20
+//! MiB of a body (the rest is read, counted and recorded as truncated); of
+//! that, the crawl decodes and reads at most the cap of the kind, and
+//! counts the body as cut ([`CrawlCut::bodies_cut`]). The HTML reader's
+//! caps (nodes, depth, 10,000 links and 256 forms a page) and discovery's
+//! (5,000 URLs a document, 50,000 a sitemap, three levels of sitemap index)
+//! hold below that, and the frontier's (`[crawl]` max-queue, max-seen,
+//! max-kept-bytes, max-pages, per-shape, siblings, max-depth) above it.
+//! The page-to-flow map for parents holds at most [`MAX_PARENTS`] pages.
+//!
+//! # Not here yet
+//!
+//! The one retry of an unknown-outcome `GET` and the re-login on a
+//! logged-out answer belong to the retry rules (bn-k64x). Until they land,
+//! an unknown outcome is a failed page, and the first logged-out answer
+//! ends the crawl.
 //!
 //! Owner: bn-32p3 (M4, notes/m4-layout.md).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use asupersync::Cx;
+use teapot_api::commands::crawl::{
+    Avoided, CrawlCut, CrawlReport, CrawlSettings, LISTED, LoggedOutSeen, LoginRedirect,
+    ReasonCount,
+};
+use teapot_api::commands::sessions::{SessionUsed, WithheldHeaders};
+use teapot_api::registry::CommandError;
+use teapot_core::crawl::{Expect, Frontier, Item, Method, Options, Reason, Summary, Verdict};
+use teapot_core::decode::{Limits as DecodeLimits, decode_body};
+use teapot_core::discover::{self, Discovery};
+use teapot_core::flow::{Completeness, FlowId, Origin};
+use teapot_core::html::Url;
+use teapot_core::html::{self, Enctype, Limits as HtmlLimits};
+use teapot_core::names::canonical::{WireHost, canonicalize_authority};
+use teapot_core::session::SessionRef;
+
+use crate::challenge::HostVerdict;
+use crate::commands::requests::{base_request, parse_url};
+use crate::gate::scope::ScopeSnapshot;
+use crate::jobs::{AdmitError, JobRef, RequestTarget};
+use crate::replay::{Message, Outcome, Send};
+use crate::sessions::{SendOptions, SessionRequest, SessionSend, SessionSendError};
+use crate::stop::WorkKind;
+use crate::upstream::dial::Dial;
+use crate::upstream::resolve::Resolve;
+
+/// Most bytes of an HTML page read (the HTML reader's own default).
+pub const MAX_HTML_BYTES: usize = html::DEFAULT_MAX_BYTES;
+/// Most bytes of a script read.
+pub const MAX_SCRIPT_BYTES: usize = discover::MAX_TEXT_BYTES;
+/// Most bytes of a JSON body read.
+pub const MAX_JSON_BYTES: usize = discover::MAX_TEXT_BYTES;
+/// A source map larger than this is not read at all (a cut one would not
+/// parse).
+pub const MAX_SOURCE_MAP_BYTES: usize = discover::MAX_MAP_BYTES;
+/// Most bytes of `robots.txt` read.
+pub const MAX_ROBOTS_BYTES: usize = discover::MAX_ROBOTS_BYTES;
+/// Most bytes of a sitemap read.
+pub const MAX_SITEMAP_BYTES: usize = discover::MAX_SITEMAP_BYTES;
+/// Links read from one page (the HTML reader's `max_links`).
+pub const MAX_LINKS_PER_PAGE: usize = html::DEFAULT_MAX_LINKS;
+/// Pages whose flow is remembered as the parent of what they link to.
+pub const MAX_PARENTS: usize = 100_000;
+/// Bytes of a URL kept in a list of the result.
+const SHOWN_URL: usize = 512;
+/// The multipart boundary of a `POST` form sent with `multipart/form-data`.
+const BOUNDARY: &str = "teapot-crawl-form-boundary";
+
+/// Path words of a sign-in page, for the login redirects the result lists.
+const LOGIN_WORDS: &[&str] = &[
+    "login",
+    "log-in",
+    "logon",
+    "signin",
+    "sign-in",
+    "sso",
+    "auth",
+    "authenticate",
+];
+
+/// Where a crawl runs: the session sender and the scope in force.
+pub struct CrawlEnv<'a, R, D: Dial> {
+    /// The one sender (`ctx.sessions`).
+    pub sender: &'a SessionSend<R, D>,
+    /// The scope in force, for the frontier's coarse host filter.
+    pub scope: &'a ScopeSnapshot,
+}
+
+/// What to crawl.
+#[derive(Debug, Clone)]
+pub struct CrawlPlan {
+    /// The URLs to start from, with the captured flow each came from
+    /// (`--from`).
+    pub seeds: Vec<(Url, Option<u64>)>,
+    /// The frontier's options (`[crawl]` and the command's flags).
+    pub options: Options,
+    /// The session the crawl sends as.
+    pub session: Option<SessionRef>,
+}
+
+/// How a crawl ended, besides the job's own end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrawlFailure {
+    /// The stable reason (`session-logged-out`, `session-paused`, ...).
+    pub reason: String,
+    /// In words.
+    pub message: String,
+}
+
+/// The live report of a running crawl: what `crawl status` reads while the
+/// job runs (no flow scan). Shared between the crawl and the status.
+#[derive(Debug, Clone)]
+pub struct Live(Arc<Mutex<CrawlReport>>);
+
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The running crawls, by job id. Job ids are unique in the process
+/// (`lua::next_job_id`), so one table serves every engine of a test
+/// process.
+static LIVE: Mutex<BTreeMap<u64, Live>> = Mutex::new(BTreeMap::new());
+
+impl Live {
+    /// A live report starting as `report`, listed under `job`.
+    #[must_use]
+    pub fn register(job: u64, report: CrawlReport) -> Self {
+        let live = Self(Arc::new(Mutex::new(report)));
+        locked(&LIVE).insert(job, live.clone());
+        live
+    }
+
+    /// The running crawl of `job`, if it is listed.
+    #[must_use]
+    pub fn of(job: u64) -> Option<CrawlReport> {
+        locked(&LIVE).get(&job).map(Self::snapshot)
+    }
+
+    /// The report now.
+    #[must_use]
+    pub fn snapshot(&self) -> CrawlReport {
+        locked(&self.0).clone()
+    }
+
+    fn set(&self, report: &CrawlReport) {
+        locked(&self.0).clone_from(report);
+    }
+
+    /// Takes the crawl off the table (its end row is written).
+    pub fn unregister(job: u64) {
+        locked(&LIVE).remove(&job);
+    }
+}
+
+/// The report of a crawl that has not started (`planned`).
+#[must_use]
+pub fn blank(
+    session: SessionUsed,
+    seeds: Vec<String>,
+    settings: CrawlSettings,
+    sitemap: String,
+) -> CrawlReport {
+    CrawlReport {
+        job: None,
+        state: "planned".to_owned(),
+        reason: None,
+        session,
+        seeds,
+        settings,
+        pages: 0,
+        failed: 0,
+        blocked: 0,
+        frontier: 0,
+        queued: 0,
+        shapes: 0,
+        state_changing: 0,
+        refused_by_reason: Vec::new(),
+        refused_total: 0,
+        avoided: Vec::new(),
+        avoided_count: 0,
+        skipped: Vec::new(),
+        cut: CrawlCut::default(),
+        redirects: 0,
+        login_redirects: Vec::new(),
+        blocked_hosts: Vec::new(),
+        units: 0,
+        units_left: None,
+        logged_out: None,
+        withheld: None,
+        started: None,
+        ended: None,
+        sitemap,
+    }
+}
+
+/// The frontier's scope test: the host is covered by the scope in force
+/// (the gate's own scope, asked about the host alone). The gate still
+/// judges the whole request when it is sent.
+#[must_use]
+pub fn host_in_scope(scope: &ScopeSnapshot, url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    canonicalize_authority(host.as_bytes()).is_ok_and(|h: WireHost| scope.current().covers_host(&h))
+}
+
+/// What the crawl counts as it goes, beside the frontier.
+#[derive(Debug, Default)]
+struct Tally {
+    pages: u64,
+    failed: u64,
+    blocked: u64,
+    state_changing: u64,
+    shapes: HashSet<String>,
+    refused: BTreeMap<String, u64>,
+    redirects: u64,
+    login_redirects: Vec<LoginRedirect>,
+    login_redirects_count: u64,
+    blocked_hosts: Vec<String>,
+    bodies_cut: u64,
+    source_maps_skipped: u64,
+    withheld: Vec<String>,
+    logged_out: Option<LoggedOutSeen>,
+    /// Shown URL of a fetched page to its flow, for the parent link.
+    parents: HashMap<String, FlowId>,
+}
+
+fn clip(text: &str) -> String {
+    text[..text.floor_char_boundary(SHOWN_URL)].to_owned()
+}
+
+/// True when `location` (a `Location` value) names a sign-in page.
+#[must_use]
+pub fn is_login_location(location: &str) -> bool {
+    let path = location
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .rsplit("://")
+        .next()
+        .unwrap_or_default();
+    path.split('/').any(|segment| {
+        let word = segment
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        LOGIN_WORDS.contains(&word.as_str())
+    })
+}
+
+/// How a response body is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Html,
+    Script,
+    Json,
+    SourceMap,
+    Robots,
+    Sitemap { index_depth: u8 },
+    Nothing,
+}
+
+impl Kind {
+    const fn cap(self) -> usize {
+        match self {
+            Self::Html => MAX_HTML_BYTES,
+            Self::Script => MAX_SCRIPT_BYTES,
+            Self::Json => MAX_JSON_BYTES,
+            Self::SourceMap => MAX_SOURCE_MAP_BYTES,
+            Self::Robots => MAX_ROBOTS_BYTES,
+            Self::Sitemap { .. } => MAX_SITEMAP_BYTES,
+            Self::Nothing => 0,
+        }
+    }
+}
+
+/// The kind of a body from the item's hint and the content type (and a
+/// look at the first byte when there is none).
+fn kind_of(expect: Expect, content_type: Option<&[u8]>, first: Option<u8>) -> Kind {
+    let ct = content_type.map_or_else(String::new, |c| {
+        String::from_utf8_lossy(c).to_ascii_lowercase()
+    });
+    let ct = ct.split(';').next().unwrap_or_default().trim();
+    let html = ct == "text/html" || ct == "application/xhtml+xml";
+    let json = ct == "application/json" || ct.ends_with("+json");
+    let script = ct.contains("javascript") || ct == "text/ecmascript";
+    match expect {
+        Expect::Robots => Kind::Robots,
+        Expect::Sitemap { index_depth } => Kind::Sitemap { index_depth },
+        Expect::SourceMap => Kind::SourceMap,
+        Expect::Script if !html => Kind::Script,
+        _ if html => Kind::Html,
+        _ if json => Kind::Json,
+        _ if script => Kind::Script,
+        _ if ct.is_empty() => match first {
+            Some(b'<') => Kind::Html,
+            Some(b'{' | b'[') => Kind::Json,
+            _ => Kind::Nothing,
+        },
+        _ => Kind::Nothing,
+    }
+}
+
+/// The body of a `POST` form item, and its content type.
+fn form_body(item: &Item) -> Option<(Vec<u8>, String)> {
+    let form = item.form.as_ref()?;
+    Some(match form.enctype {
+        Enctype::UrlEncoded => (
+            html::urlencode(&form.fields).into_bytes(),
+            "application/x-www-form-urlencoded".to_owned(),
+        ),
+        Enctype::TextPlain => {
+            let mut out = String::new();
+            for f in &form.fields {
+                out.push_str(&f.name);
+                out.push('=');
+                out.push_str(&f.value);
+                out.push_str("\r\n");
+            }
+            (out.into_bytes(), "text/plain".to_owned())
+        }
+        Enctype::Multipart => {
+            let mut out = String::new();
+            for f in &form.fields {
+                let name: String = f
+                    .name
+                    .chars()
+                    .map(|c| {
+                        if matches!(c, '"' | '\r' | '\n') {
+                            '_'
+                        } else {
+                            c
+                        }
+                    })
+                    .collect();
+                out.push_str("--");
+                out.push_str(BOUNDARY);
+                out.push_str("\r\nContent-Disposition: form-data; name=\"");
+                out.push_str(&name);
+                out.push_str("\"\r\n\r\n");
+                out.push_str(&f.value);
+                out.push_str("\r\n");
+            }
+            out.push_str("--");
+            out.push_str(BOUNDARY);
+            out.push_str("--\r\n");
+            (
+                out.into_bytes(),
+                format!("multipart/form-data; boundary={BOUNDARY}"),
+            )
+        }
+    })
+}
+
+/// The report's frontier fields from its summary.
+fn summary_fields(report: &mut CrawlReport, summary: &Summary) {
+    report.frontier = summary.pending;
+    report.queued = summary.queued;
+    report.avoided.clear();
+    report.avoided_count = 0;
+    report.skipped.clear();
+    for skips in &summary.skips {
+        if skips.reason == Reason::Destructive {
+            report.avoided_count = skips.count;
+            report.avoided = skips
+                .examples
+                .iter()
+                .take(LISTED)
+                .map(|e| Avoided {
+                    method: e.method.as_str().to_owned(),
+                    url: clip(&e.url),
+                    rule: e.word.clone().unwrap_or_default(),
+                    found_on: e.why.parent.as_deref().map(clip),
+                })
+                .collect();
+        } else {
+            report.skipped.push(ReasonCount {
+                reason: skips.reason.as_str().to_owned(),
+                count: skips.count,
+            });
+        }
+    }
+    report.cut.pages_cut = summary.pages_cut;
+    report.cut.links_truncated = summary.links_truncated;
+    report.cut.forms_truncated = summary.forms_truncated;
+    report.cut.discovery_truncated = summary.discovery_truncated;
+    report.cut.routes_dropped = summary.routes_dropped;
+}
+
+fn tally_fields(report: &mut CrawlReport, tally: &Tally, job: &JobRef) {
+    let counters = job.counters();
+    report.pages = tally.pages;
+    report.failed = tally.failed;
+    report.blocked = counters.blocked.max(tally.blocked);
+    report.shapes = tally.shapes.len() as u64;
+    report.state_changing = tally.state_changing;
+    report.refused_total = counters.refused;
+    report.refused_by_reason = tally
+        .refused
+        .iter()
+        .take(LISTED)
+        .map(|(reason, count)| ReasonCount {
+            reason: reason.clone(),
+            count: *count,
+        })
+        .collect();
+    report.redirects = tally.redirects;
+    report.login_redirects.clone_from(&tally.login_redirects);
+    report.blocked_hosts.clone_from(&tally.blocked_hosts);
+    report.units = counters.units;
+    report.cut.bodies_cut = tally.bodies_cut;
+    report.cut.source_maps_skipped = tally.source_maps_skipped;
+    report.logged_out.clone_from(&tally.logged_out);
+    report.withheld = (!tally.withheld.is_empty()).then(|| WithheldHeaders {
+        names: tally.withheld.clone(),
+        reason: teapot_core::session::ORIGIN_REFUSAL.to_owned(),
+    });
+}
+
+/// Seeds the frontier: each seed, and `robots.txt` and `sitemap.xml` of
+/// each seed's origin. Returns how many seeds were queued.
+fn seed<S: teapot_core::crawl::InScope>(
+    frontier: &mut Frontier<S>,
+    seeds: &[(Url, Option<u64>)],
+) -> usize {
+    let mut queued = 0;
+    let mut origins: Vec<String> = Vec::new();
+    for (url, flow) in seeds {
+        let verdict = match flow {
+            Some(id) => frontier.seed_history(url, *id),
+            None => frontier.seed(url),
+        };
+        queued += usize::from(verdict.queued());
+        let origin = url.origin().ascii_serialization();
+        if verdict.queued() && !origins.contains(&origin) {
+            origins.push(origin);
+            let _ = frontier.seed_site_files(url);
+        }
+    }
+    queued
+}
+
+/// Runs the crawl inside `job` (module docs) and keeps `live` up to date.
+///
+/// Nothing is started or ended here: the caller finishes the job with the
+/// report, or fails it with the [`CrawlFailure`], after waiting for the
+/// flows to be committed (`SessionSend::committed`) if it wants them
+/// readable at once.
+pub async fn run_in_job<R: Resolve + 'static, D: Dial>(
+    cx: &Cx,
+    env: &CrawlEnv<'_, R, D>,
+    job: &JobRef,
+    plan: CrawlPlan,
+    live: &Live,
+) -> (CrawlReport, Option<CrawlFailure>) {
+    let mut report = live.snapshot();
+    let scope = env.scope.clone();
+    let in_scope = move |url: &Url| host_in_scope(&scope, url);
+    let mut frontier = match Frontier::new(plan.options, in_scope) {
+        Ok(f) => f,
+        Err(e) => {
+            return (
+                report,
+                Some(CrawlFailure {
+                    reason: "bad-option".to_owned(),
+                    message: e.to_string(),
+                }),
+            );
+        }
+    };
+    seed(&mut frontier, &plan.seeds);
+    let mut tally = Tally::default();
+    let mut failure = None;
+    while job.ending().is_none() {
+        let Some(item) = frontier.next() else {
+            break;
+        };
+        match step(
+            cx,
+            env,
+            job,
+            plan.session.as_ref(),
+            &mut frontier,
+            &item,
+            &mut tally,
+        )
+        .await
+        {
+            Step::Next => {}
+            Step::End => break,
+            Step::Fail(f) => {
+                failure = Some(f);
+                break;
+            }
+        }
+        summary_fields(&mut report, &frontier.summary());
+        tally_fields(&mut report, &tally, job);
+        live.set(&report);
+    }
+    summary_fields(&mut report, &frontier.summary());
+    tally_fields(&mut report, &tally, job);
+    live.set(&report);
+    (report, failure)
+}
+
+enum Step {
+    Next,
+    End,
+    Fail(CrawlFailure),
+}
+
+/// One item: admit, send, report, read (module docs).
+#[allow(
+    clippy::too_many_lines,
+    reason = "the four parts of one step in their order (module docs)"
+)]
+async fn step<R: Resolve + 'static, D: Dial, S: teapot_core::crawl::InScope>(
+    cx: &Cx,
+    env: &CrawlEnv<'_, R, D>,
+    job: &JobRef,
+    session: Option<&SessionRef>,
+    frontier: &mut Frontier<S>,
+    item: &Item,
+    tally: &mut Tally,
+) -> Step {
+    let shown = item.shown_url();
+    let Ok(target_url) = parse_url(item.url.as_str()) else {
+        tally.failed += 1;
+        return Step::Next;
+    };
+    let destination = target_url.destination.clone();
+    let target = RequestTarget::new(
+        destination.scheme.as_str(),
+        destination.host.clone(),
+        destination.port,
+    );
+    let label = format!("crawl {}", clip(&shown));
+    // 1. One admission.
+    let admission = match job.admit(cx, label.clone(), &target).await {
+        Ok(admission) => admission,
+        Err(AdmitError::Skipped(_)) => return Step::Next,
+        Err(AdmitError::Ended(_)) => return Step::End,
+    };
+    // 2. One send.
+    let mut request = base_request(
+        item.method.as_str(),
+        &target_url,
+        env.sender.sessions().now(),
+    );
+    request.headers.push("Accept", "*/*");
+    let body = if item.method == Method::Post {
+        form_body(item).map(|(bytes, content_type)| {
+            request.headers.push("Content-Type", content_type);
+            bytes
+        })
+    } else {
+        None
+    };
+    let parent = item
+        .why
+        .parent
+        .as_ref()
+        .and_then(|p| tally.parents.get(p))
+        .copied();
+    let mut request = Send::replay(
+        Message::Request {
+            request: Box::new(request),
+            body,
+        },
+        destination,
+        parent,
+    );
+    request.origin = Origin::Crawl;
+    request.kind = WorkKind::Job;
+    request.label = label;
+    request.follow = 0;
+    request.keep_answer = true;
+    request.job = Some(job.id());
+    let options = SendOptions::default().in_job(job.clone());
+    let answer = Box::pin(env.sender.send(
+        cx,
+        SessionRequest::new(request, session.cloned()).with_options(options),
+    ))
+    .await;
+    let sent = match answer {
+        Ok(done) => done,
+        Err(error) => {
+            let e = CommandError::from(&error);
+            if let Some(blocked) = error.blocked() {
+                admission.refused(e.reason(), &clip(&shown));
+                *tally.refused.entry(e.reason().to_owned()).or_insert(0) += 1;
+                note_block(job, tally, &target.host, Some(&blocked));
+                return Step::Next;
+            }
+            return match &error {
+                SessionSendError::Send(_)
+                    if e.class() == teapot_api::registry::ErrorClass::Refused =>
+                {
+                    admission.refused(e.reason(), &clip(&shown));
+                    *tally.refused.entry(e.reason().to_owned()).or_insert(0) += 1;
+                    Step::Next
+                }
+                SessionSendError::Send(_) => {
+                    // No connection: a sent request that failed
+                    // (`JobRef::error`), a failed page.
+                    admission.sent();
+                    job.error();
+                    tally.failed += 1;
+                    Step::Next
+                }
+                SessionSendError::Paused { .. }
+                | SessionSendError::Unknown(_)
+                | SessionSendError::Raw => {
+                    drop(admission);
+                    Step::Fail(CrawlFailure {
+                        reason: e.reason().to_owned(),
+                        message: e.message().to_owned(),
+                    })
+                }
+            };
+        }
+    };
+    admission.sent();
+    // 3. The answer's verdict, for the job's blocked-host count.
+    let blocked = sent.blocked().cloned();
+    note_block(job, tally, &target.host, blocked.as_ref());
+    if let Some(w) = &sent.withheld {
+        for name in &w.names {
+            if !tally.withheld.contains(name) && tally.withheld.len() < LISTED {
+                tally.withheld.push(name.clone());
+            }
+        }
+    }
+    let Some(hop) = sent.replayed.hops.into_iter().next() else {
+        tally.failed += 1;
+        return Step::Next;
+    };
+    if let Some(flow) = hop.flow
+        && tally.parents.len() < MAX_PARENTS
+    {
+        tally.parents.insert(shown.clone(), flow);
+    }
+    // bn-k64x: re-login
+    if let Some(out) = sent.logged_out {
+        tally.logged_out = Some(LoggedOutSeen {
+            url: clip(&shown),
+            flow: out.flow.map(|f| f.0),
+            status: out.status,
+            rule: out.rule.clone(),
+        });
+        let flow = out
+            .flow
+            .map_or_else(|| "no flow".to_owned(), |f| format!("flow {}", f.0));
+        return Step::Fail(CrawlFailure {
+            reason: "session-logged-out".to_owned(),
+            message: format!(
+                "session {} answered logged out at {} ({flow}, rule {}); the crawl stopped",
+                sent.session.as_deref().unwrap_or("-"),
+                clip(&shown),
+                out.rule
+            ),
+        });
+    }
+    match &hop.outcome {
+        Outcome::Complete => {}
+        Outcome::Unknown { .. } => {
+            // bn-k64x: retry once
+            job.error();
+            tally.failed += 1;
+            return Step::Next;
+        }
+        Outcome::Stopped { .. } => return Step::End,
+    }
+    if blocked.is_some() {
+        tally.blocked += 1;
+        return Step::Next;
+    }
+    tally.pages += 1;
+    if tally.shapes.len() < MAX_PARENTS {
+        tally.shapes.insert(item.shape.as_str().to_owned());
+    }
+    if item.state_changing() {
+        tally.state_changing += 1;
+    }
+    // 4. Read it.
+    if let (Some(status), Some(location)) = (hop.status, hop.location.as_deref())
+        && (300..400).contains(&status)
+    {
+        tally.redirects += 1;
+        if is_login_location(location) {
+            tally.login_redirects_count += 1;
+            if tally.login_redirects.len() < LISTED {
+                tally.login_redirects.push(LoginRedirect {
+                    from: clip(&shown),
+                    status,
+                    location: clip(location),
+                    flow: hop.flow.map(|f| f.0),
+                });
+            }
+        }
+        if frontier.redirected(item, location) == Verdict::Skipped(Reason::OutOfScope) {
+            // A redirect off the scope is a refusal: listed, nothing spent.
+            if job.refuse("out-of-scope", &clip(location)).is_err() {
+                return Step::End;
+            }
+            *tally.refused.entry("out-of-scope".to_owned()).or_insert(0) += 1;
+        }
+        return Step::Next;
+    }
+    let Some(answer) = hop.answer.as_deref() else {
+        return Step::Next;
+    };
+    let Some(response) = answer.response.as_ref() else {
+        return Step::Next;
+    };
+    let wire = answer.response_body.as_deref().unwrap_or_default();
+    let kind = kind_of(
+        item.expect,
+        response.headers.get(b"content-type"),
+        wire.first().copied(),
+    );
+    if kind == Kind::Nothing || wire.is_empty() {
+        return Step::Next;
+    }
+    let cap = kind.cap();
+    let decoded = decode_body(
+        &response.headers,
+        wire,
+        &DecodeLimits {
+            max_output: cap,
+            ..DecodeLimits::default()
+        },
+    );
+    let (bytes, complete) = match &decoded {
+        Ok(d) if !d.codings.is_empty() => (d.data.as_slice(), d.is_complete()),
+        _ => (wire, true),
+    };
+    let whole =
+        complete && answer.response_complete == Completeness::Complete && bytes.len() <= cap;
+    if !whole {
+        tally.bodies_cut += 1;
+    }
+    if kind == Kind::SourceMap && (!whole || !same_origin_or_in_scope(env.scope, item)) {
+        tally.source_maps_skipped += 1;
+        return Step::Next;
+    }
+    let bytes = &bytes[..bytes.len().min(cap)];
+    read_body(frontier, item, kind, bytes);
+    Step::Next
+}
+
+/// A source map is read only from its page's origin or a host in scope.
+fn same_origin_or_in_scope(scope: &ScopeSnapshot, item: &Item) -> bool {
+    let parent_origin = item
+        .why
+        .parent
+        .as_deref()
+        .and_then(|p| Url::parse(p).ok())
+        .map(|p| p.origin());
+    parent_origin.is_some_and(|o| o == item.url.origin()) || host_in_scope(scope, &item.url)
+}
+
+/// Reports one answer's verdict to the job (which alone counts blocked
+/// answers per host) and lists a host the job stopped.
+fn note_block(
+    job: &JobRef,
+    tally: &mut Tally,
+    host: &str,
+    blocked: Option<&crate::challenge::Blocked>,
+) {
+    if let HostVerdict::Stopped(stop) = job.record_block(host, blocked)
+        && tally.blocked_hosts.len() < LISTED
+    {
+        tally.blocked_hosts.push(stop.host);
+    }
+}
+
+/// Parses a body of `kind` (already cut to its cap) and pushes what it
+/// names into the frontier.
+fn read_body<S: teapot_core::crawl::InScope>(
+    frontier: &mut Frontier<S>,
+    item: &Item,
+    kind: Kind,
+    bytes: &[u8],
+) {
+    let text = || String::from_utf8_lossy(bytes);
+    let found: Option<Discovery> = match kind {
+        Kind::Html => {
+            let limits = HtmlLimits {
+                max_bytes: MAX_HTML_BYTES,
+                max_links: MAX_LINKS_PER_PAGE,
+                ..HtmlLimits::DEFAULT
+            };
+            let extract = html::extract(bytes, &item.url, &limits);
+            frontier.push_extract(item, &extract);
+            None
+        }
+        Kind::Script => Some(discover::from_script(&item.url, &text())),
+        Kind::Json => discover::from_json_str(&item.url, &text()).ok(),
+        Kind::SourceMap => discover::from_source_map(&item.url, &text()).ok(),
+        Kind::Robots => Some(discover::robots(&item.url, &text())),
+        Kind::Sitemap { .. } => Some(discover::sitemap_xml(&item.url, &text())),
+        Kind::Nothing => None,
+    };
+    if let Some(found) = found {
+        frontier.push_discovery(item, &found);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_login_location_is_one_whose_path_names_a_sign_in_page() {
+        assert!(is_login_location("/app/login?next=%2Fapp%2Faccount"));
+        assert!(is_login_location("https://sso.example/auth/start"));
+        assert!(is_login_location("/users/sign-in"));
+        assert!(is_login_location("/Login.aspx"));
+        assert!(!is_login_location("/app/account"));
+        assert!(!is_login_location("/blog/logins-are-hard"));
+        assert!(!is_login_location("/search?q=login"));
+    }
+
+    #[test]
+    fn the_kind_follows_the_hint_then_the_content_type() {
+        let html = Some(&b"text/html; charset=utf-8"[..]);
+        let json = Some(&b"application/problem+json"[..]);
+        assert_eq!(kind_of(Expect::Page, html, None), Kind::Html);
+        assert_eq!(kind_of(Expect::Page, json, None), Kind::Json);
+        assert_eq!(
+            kind_of(Expect::Page, Some(b"text/javascript"), None),
+            Kind::Script
+        );
+        assert_eq!(kind_of(Expect::Script, None, Some(b'v')), Kind::Script);
+        assert_eq!(kind_of(Expect::Script, html, None), Kind::Html);
+        assert_eq!(kind_of(Expect::Robots, html, None), Kind::Robots);
+        assert_eq!(
+            kind_of(Expect::Sitemap { index_depth: 1 }, None, None),
+            Kind::Sitemap { index_depth: 1 }
+        );
+        assert_eq!(kind_of(Expect::Page, None, Some(b'<')), Kind::Html);
+        assert_eq!(kind_of(Expect::Page, None, Some(b'[')), Kind::Json);
+        assert_eq!(
+            kind_of(Expect::Page, Some(b"image/png"), None),
+            Kind::Nothing
+        );
+        assert_eq!(kind_of(Expect::Page, None, Some(0x89)), Kind::Nothing);
+    }
+
+    #[test]
+    fn every_kind_has_a_named_cap() {
+        assert_eq!(Kind::Html.cap(), 4 * 1024 * 1024);
+        assert_eq!(Kind::Script.cap(), 8 * 1024 * 1024);
+        assert_eq!(Kind::Json.cap(), 8 * 1024 * 1024);
+        assert_eq!(Kind::SourceMap.cap(), 16 * 1024 * 1024);
+        assert_eq!(Kind::Robots.cap(), 1024 * 1024);
+        assert_eq!(Kind::Sitemap { index_depth: 0 }.cap(), 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn a_clipped_url_stays_on_a_character_boundary() {
+        let long = "é".repeat(SHOWN_URL);
+        let c = clip(&long);
+        assert!(c.len() <= SHOWN_URL);
+        assert!(c.chars().all(|ch| ch == 'é'));
+    }
+}

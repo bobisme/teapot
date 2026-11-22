@@ -1,0 +1,78 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Crawl a site in scope as a session, within a budget
+
+Usage: teapot crawl start [OPTIONS] [URL]
+
+Arguments:
+  [URL]  The URL to start from (`http` or `https`, in scope).
+
+Options:
+      --depth <N>                 Links followed from a seed (default `[crawl] max-depth`).
+      --forms <get|all>           `get` (default `[crawl] forms`): GET forms with dummy values; `all`:
+                                  POST forms too, which change state. [possible values: get, all]
+      --from <FILTER>             Start from the URLs of the captured flows this filter matches (the
+                                  filter language of `flows list`), instead of one URL.
+      --headed                    Browser mode: show the browser window.
+      --max-pages <N>             Most requests the crawl queues in all (default `[crawl] max-pages`).
+      --max-requests <N>          Most requests the crawl sends (default `[jobs] max-requests`).
+      --max-time <SECS>           Most seconds the crawl runs (default `[jobs] max-time-secs`).
+      --mode <http|browser>       `http` (the default in this build) or `browser`. [possible values: http, browser]
+      --rate <PER_SEC>            Requests a second to one host, at most `[jobs] rate`.
+      --robots <list|follow>      `list` (default `[crawl] robots`): `robots.txt` Disallow paths are
+                                  listed, not fetched; `follow`: fetched. Never obeyed as a rule. [possible values: list, follow]
+      --session <NAME|anon|none>  `NAME`: crawl as that session. `anon`: no credentials. `none`: no
+                                  session. Default: the project's default session (`sessions use`),
+                                  else none.
+      --wait                      Wait for the crawl to end and print its result (Ctrl-C stops the
+                                  waiting, not the crawl: `teapot crawl stop` stops it).
+  -h, --help                      Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Starts a crawl job from a URL (or from the URLs of the captured flows a filter matches, --from) and returns its job id at once; the crawl runs in the engine. --wait follows it to the end and prints its result; Ctrl-C stops the waiting, not the crawl (`teapot crawl stop` stops it). --mode http (the default in this build) sends plain requests and reads pages, scripts, JSON, source maps, robots.txt and sitemap.xml as text; --mode browser is not available in this build. Every request goes through the session sender: --session NAME crawls as that session, `--session anon` with no credentials, `--session none` with no session; without it the project default (`teapot sessions use`) applies. Each request is judged by the scope and the pass when it is sent, and spends a unit; a refused one costs nothing and is listed by reason. Links and forms whose URL, text or name says logout, delete and the like ([crawl] avoid adds words) are never requested: they are listed as avoided with the word that matched. GET forms are submitted with typed dummy values; POST forms only with --forms all, which changes state on the target and so needs --yes off a terminal. robots.txt is read for discovery and never obeyed as a rule: its Disallow paths are listed, not fetched, unless --robots follow. A host that answers with challenges or blocked connections three times in a row is not asked again. When the session's logged-out rule matches an answer, the crawl stops (session-logged-out) with the flow as evidence. Budgets: --max-requests, --max-time (seconds), --depth, --max-pages, --rate (requests a second per host). Bodies, links per page, the frontier and nested sitemaps are bounded, and the result says what was cut. --dry-run shows the seeds, the settings and the units, and sends nothing. Needs a running engine.
+
+Examples:
+  # What a crawl would do and cost
+  teapot crawl start https://app.example.test/ --mode http --dry-run
+
+  # Crawl as alice and wait for the result
+  teapot crawl start https://app.example.test/ --mode http --session alice --max-requests 200 --wait
+
+  # Start from the captured pages of a host
+  teapot crawl start --from 'host:app.example.test' --mode http
+
+Agent workflow:
+  # Put the site in scope
+  teapot scope add app.example.test
+
+  # Start the crawl
+  teapot crawl start https://app.example.test/ --mode http --session alice --json
+  {"crawl":{"job":7,"state":"running","session":{"name":"alice","source":"flag"},"pages":0,...,"sitemap":"teapot sitemap show app.example.test"},"advice":[...]}
+
+  # Watch it
+  teapot crawl status --json
+
+  # See what it found
+  teapot sitemap show app.example.test
+
+Changes state; needs a running engine.
+Destructive (level 2): confirm with --yes when not at a terminal.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

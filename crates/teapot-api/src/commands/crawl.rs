@@ -3,12 +3,572 @@
 //!
 //! `start` takes `--mode http|browser` (default: the guess, bn-3572),
 //! `--headed` (browser mode), `--session`, `--forms get|all` (POST forms
-//! only with `all`; lead decision), `--max-requests`, `--max-time`,
-//! `--depth`, `--max-pages`, `--rate`, `--wait`, `--dry-run`. The result:
-//! pages, shapes, refused by reason, avoided, blocked hosts, units, and the
-//! `sitemap show` command; browser mode adds states, actions, the
-//! own-traffic count, never-quiet pages and the sandbox report.
+//! only with `all`; lead decision), `--robots list|follow`,
+//! `--max-requests`, `--max-time`, `--depth`, `--max-pages`, `--rate`,
+//! `--wait`, `--dry-run`. The result: pages, shapes, refused by reason,
+//! avoided, blocked hosts, units, and the `sitemap show` command; browser
+//! mode adds states, actions, the own-traffic count, never-quiet pages and
+//! the sandbox report.
+//!
+//! One result type, [`CrawlReport`], answers all three commands: `start`
+//! (at once with the job id, or at the end with `--wait`), `status` (live
+//! while the job runs, from the job's row after) and `stop` (after the
+//! stop). The same object is the job's stored result (`jobs.result`).
+//!
+//! # Exit codes of `start`
+//!
+//! | Reason | Exit | When |
+//! |---|---|---|
+//! | `no-seed`, `seed-and-from`, `bad-seed`, `bad-option`, `headed-without-browser` | 1 | the command line names no crawl that can run |
+//! | `mode-unavailable` | 1 | `--mode browser` in a build without browser crawling |
+//! | `out-of-scope` | 4 | no seed is in scope; nothing was sent |
+//! | the job's own (`window-closed`, `pass-stopped`, ...) | 4 | the job could not start |
+//!
+//! With `--wait`, a crawl that ends because its session logged out
+//! (`session-logged-out`) answers exit 2 with the evidence; a crawl that
+//! ends on a budget or a stop answers 0 with the state in the result.
+//!
+//! # Confirmation
+//!
+//! Level 1, or level 2 with `--forms all` (off a terminal it needs
+//! `--yes`): a `POST` form is an action on the target. `--dry-run` is
+//! level 1 and sends nothing.
 //!
 //! Owner: bn-32p3, who writes every argument above, including `--mode` and
 //! `--headed`; bn-11yf (browser mode) and bn-3572 (the guess) change only
 //! the handler (`teapot-engine::commands::crawl`). M4, notes/m4-layout.md.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::commands::sessions::{SessionUsed, WithheldHeaders};
+use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example};
+
+/// The kind of a crawl's job (`jobs.kind`).
+pub const JOB_KIND: &str = "crawl";
+
+/// Most entries each list of a [`CrawlReport`] holds (avoided links, login
+/// redirects, blocked hosts, refusal reasons); the counts beside them are
+/// exact.
+pub const LISTED: usize = 50;
+
+/// How a crawl fetches pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum CrawlMode {
+    /// Plain HTTP requests through the session sender; pages, scripts, JSON,
+    /// source maps, `robots.txt` and `sitemap.xml` are read as text.
+    Http,
+    /// A headless browser on a job listener (not available in every build).
+    Browser,
+}
+
+impl CrawlMode {
+    /// The word on the command line and in the result.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Browser => "browser",
+        }
+    }
+}
+
+/// Which forms the crawl submits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum FormsChoice {
+    /// `GET` forms only, with typed dummy values (the default).
+    Get,
+    /// `GET` and `POST` forms: a `POST` changes state (level 2).
+    All,
+}
+
+impl FormsChoice {
+    /// The word on the command line and in the result.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "get",
+            Self::All => "all",
+        }
+    }
+}
+
+/// What the crawl does with the `Disallow:` paths of `robots.txt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum RobotsChoice {
+    /// Listed as found (`robots-disallowed`), not fetched (the default).
+    List,
+    /// Fetched like any other path.
+    Follow,
+}
+
+impl RobotsChoice {
+    /// The word on the command line and in the result.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Follow => "follow",
+        }
+    }
+}
+
+/// Arguments of `teapot crawl start`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct CrawlStartArgs {
+    /// The URL to start from (`http` or `https`, in scope).
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Start from the URLs of the captured flows this filter matches (the
+    /// filter language of `flows list`), instead of one URL.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// `http` (the default in this build) or `browser`.
+    #[serde(default)]
+    pub mode: Option<CrawlMode>,
+    /// Browser mode: show the browser window.
+    #[serde(default)]
+    pub headed: bool,
+    /// `NAME`: crawl as that session. `anon`: no credentials. `none`: no
+    /// session. Default: the project's default session (`sessions use`),
+    /// else none.
+    #[serde(default)]
+    pub session: Option<String>,
+    /// Most requests the crawl sends (default `[jobs] max-requests`).
+    #[serde(default)]
+    pub max_requests: Option<u64>,
+    /// Most seconds the crawl runs (default `[jobs] max-time-secs`).
+    #[serde(default)]
+    pub max_time: Option<u64>,
+    /// Links followed from a seed (default `[crawl] max-depth`).
+    #[serde(default)]
+    pub depth: Option<u64>,
+    /// Most requests the crawl queues in all (default `[crawl] max-pages`).
+    #[serde(default)]
+    pub max_pages: Option<u64>,
+    /// Requests a second to one host, at most `[jobs] rate`.
+    #[serde(default)]
+    pub rate: Option<u32>,
+    /// `get` (default `[crawl] forms`): GET forms with dummy values; `all`:
+    /// POST forms too, which change state.
+    #[serde(default)]
+    pub forms: Option<FormsChoice>,
+    /// `list` (default `[crawl] robots`): `robots.txt` Disallow paths are
+    /// listed, not fetched; `follow`: fetched. Never obeyed as a rule.
+    #[serde(default)]
+    pub robots: Option<RobotsChoice>,
+    /// Wait for the crawl to end and print its result (Ctrl-C stops the
+    /// waiting, not the crawl: `teapot crawl stop` stops it).
+    #[serde(default)]
+    pub wait: bool,
+    /// Show the seeds, the settings, the units and the state-changing sends
+    /// the crawl may make; send nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Arguments of `teapot crawl status`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct CrawlStatusArgs {
+    /// The crawl's job id; default: the latest crawl.
+    #[serde(default)]
+    pub job: Option<u64>,
+}
+
+/// Arguments of `teapot crawl stop`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct CrawlStopArgs {
+    /// The crawl's job id; default: the latest running crawl.
+    #[serde(default)]
+    pub job: Option<u64>,
+}
+
+/// A count under a stable reason word.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReasonCount {
+    /// The reason (`out-of-scope`, `depth`, `shape-seen`, ...).
+    pub reason: String,
+    /// How many, exactly.
+    pub count: u64,
+}
+
+/// A link or form the avoid rule matched: never requested.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Avoided {
+    /// `GET` or `POST`.
+    pub method: String,
+    /// The URL as found (a form's action; hidden values masked). Text from
+    /// the target: escaped before it reaches a terminal.
+    pub url: String,
+    /// The avoid word that matched (`logout`, `delete`, ...).
+    pub rule: String,
+    /// The page it was found on, if any.
+    pub found_on: Option<String>,
+}
+
+/// A redirect to a sign-in page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LoginRedirect {
+    /// The URL asked for.
+    pub from: String,
+    /// The status (`302`, ...).
+    pub status: u16,
+    /// The `Location` as sent (target text: escaped at a terminal).
+    pub location: String,
+    /// The flow of the redirect.
+    pub flow: Option<u64>,
+}
+
+/// What was cut because the target sent more than the crawl reads.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CrawlCut {
+    /// Bodies read only up to the cap of their kind (HTML 4 MiB, scripts
+    /// and JSON 8 MiB, source maps and sitemaps 16 MiB, `robots.txt` 1
+    /// MiB).
+    pub bodies_cut: u64,
+    /// Pages the HTML reader stopped at a cap (depth, nodes, parse errors).
+    pub pages_cut: u64,
+    /// Pages with more links than are read (10,000 a page).
+    pub links_truncated: u64,
+    /// Pages with more forms than are read.
+    pub forms_truncated: u64,
+    /// Scripts, JSON, source maps, `robots.txt` or sitemaps with more URLs
+    /// than are read.
+    pub discovery_truncated: u64,
+    /// Route patterns found past the 1,000 kept.
+    pub routes_dropped: u64,
+    /// Source maps not read: not same-origin and not in scope, or over the
+    /// cap.
+    pub source_maps_skipped: u64,
+}
+
+/// The first answer that said the session was logged out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LoggedOutSeen {
+    /// The URL asked for.
+    pub url: String,
+    /// The flow that showed it.
+    pub flow: Option<u64>,
+    /// Its status.
+    pub status: Option<u16>,
+    /// The session's logged-out rule that matched.
+    pub rule: String,
+}
+
+/// The budgets and options a crawl runs with, after defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CrawlSettings {
+    /// `http` or `browser`.
+    pub mode: String,
+    /// The request budget.
+    pub max_requests: u64,
+    /// The time budget, in seconds.
+    pub max_time_secs: u64,
+    /// Links followed from a seed.
+    pub depth: u64,
+    /// Requests queued in all.
+    pub max_pages: u64,
+    /// Requests a second per host asked for; null: `[jobs] rate`.
+    pub rate: Option<u32>,
+    /// `get` or `all`.
+    pub forms: String,
+    /// `list` or `follow`.
+    pub robots: String,
+}
+
+/// A crawl: what `crawl start`, `crawl status` and `crawl stop` answer, and
+/// the job's stored result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CrawlReport {
+    /// The crawl's job; null with `--dry-run`.
+    pub job: Option<u64>,
+    /// `running`, `ending` (sent its last request, its end is being
+    /// written), `planned` (`--dry-run`), or the job's end state:
+    /// `completed`, `stopped`, `budget`, `refused-limit`, `pass-stop`,
+    /// `failed`, `interrupted`.
+    pub state: String,
+    /// Why it ended, when it did not complete (`budget-requests`,
+    /// `operator`, `session-logged-out`, ...).
+    pub reason: Option<String>,
+    /// The session the crawl sends as, and where the choice came from.
+    pub session: SessionUsed,
+    /// The URLs it started from (target text: escaped at a terminal).
+    pub seeds: Vec<String>,
+    /// Budgets and options.
+    pub settings: CrawlSettings,
+    /// Responses read (pages, scripts, JSON, files).
+    pub pages: u64,
+    /// Requests written with no complete answer (unknown outcome), or that
+    /// failed.
+    pub failed: u64,
+    /// Answers that were challenges or egress blocks.
+    pub blocked: u64,
+    /// Requests waiting in the frontier.
+    pub frontier: u64,
+    /// Requests the frontier queued in all.
+    pub queued: u64,
+    /// Endpoint shapes requested.
+    pub shapes: u64,
+    /// `POST` forms sent (only with `--forms all`).
+    pub state_changing: u64,
+    /// Requests refused by the scope or the pass (no unit spent), by
+    /// reason.
+    pub refused_by_reason: Vec<ReasonCount>,
+    /// Refused requests in all.
+    pub refused_total: u64,
+    /// Links and forms the avoid rule matched, never requested (the first
+    /// [`LISTED`]).
+    pub avoided: Vec<Avoided>,
+    /// Links and forms avoided in all.
+    pub avoided_count: u64,
+    /// Candidates the frontier did not queue, by reason (destructive ones
+    /// are `avoided`).
+    pub skipped: Vec<ReasonCount>,
+    /// What was cut.
+    pub cut: CrawlCut,
+    /// Redirects answered.
+    pub redirects: u64,
+    /// Redirects to a sign-in page (the first [`LISTED`]).
+    pub login_redirects: Vec<LoginRedirect>,
+    /// Hosts the job stopped work on after blocked answers in a row.
+    pub blocked_hosts: Vec<String>,
+    /// Pass units spent (with `--dry-run`: the most the crawl may spend).
+    pub units: u64,
+    /// Units of the pass's `requests` ceiling left; null when requests are
+    /// not metered.
+    pub units_left: Option<u64>,
+    /// The answer that showed the session logged out, if one did.
+    pub logged_out: Option<LoggedOutSeen>,
+    /// Header names the session's origin rule kept off requests.
+    pub withheld: Option<WithheldHeaders>,
+    /// When it started (RFC 3339); null with `--dry-run`.
+    pub started: Option<String>,
+    /// When it ended; null while it runs.
+    pub ended: Option<String>,
+    /// The command that shows what the crawl found.
+    pub sitemap: String,
+}
+
+/// `teapot crawl start`.
+#[derive(Debug)]
+pub struct CrawlStart;
+
+impl Command for CrawlStart {
+    type Args = CrawlStartArgs;
+    type Output = CrawlReport;
+    const SPEC: CommandSpec = CommandSpec::new(
+        "crawl.start",
+        "Crawl a site in scope as a session, within a budget",
+        "crawl",
+    )
+    .about(
+        "Starts a crawl job from a URL (or from the URLs of the captured flows a filter \
+         matches, --from) and returns its job id at once; the crawl runs in the engine. \
+         --wait follows it to the end and prints its result; Ctrl-C stops the waiting, not \
+         the crawl (`teapot crawl stop` stops it). --mode http (the default in this build) \
+         sends plain requests and reads pages, scripts, JSON, source maps, robots.txt and \
+         sitemap.xml as text; --mode browser is not available in this build. Every request \
+         goes through the session sender: --session NAME crawls as that session, `--session \
+         anon` with no credentials, `--session none` with no session; without it the project \
+         default (`teapot sessions use`) applies. Each request is judged by the scope and the \
+         pass when it is sent, and spends a unit; a refused one costs nothing and is listed \
+         by reason. Links and forms whose URL, text or name says logout, delete and the like \
+         ([crawl] avoid adds words) are never requested: they are listed as avoided with the \
+         word that matched. GET forms are submitted with typed dummy values; POST forms only \
+         with --forms all, which changes state on the target and so needs --yes off a \
+         terminal. robots.txt is read for discovery and never obeyed as a rule: its Disallow \
+         paths are listed, not fetched, unless --robots follow. A host that answers with \
+         challenges or blocked connections three times in a row is not asked again. When the \
+         session's logged-out rule matches an answer, the crawl stops (session-logged-out) \
+         with the flow as evidence. Budgets: --max-requests, --max-time (seconds), --depth, \
+         --max-pages, --rate (requests a second per host). Bodies, links per page, the \
+         frontier and nested sitemaps are bounded, and the result says what was cut. \
+         --dry-run shows the seeds, the settings and the units, and sends nothing. Needs a \
+         running engine.",
+    )
+    .mutating()
+    .sends()
+    .destructive(Destructive::Confirm)
+    .columns(&[
+        "job",
+        "state",
+        "reason",
+        "session",
+        "seeds",
+        "pages",
+        "failed",
+        "blocked",
+        "frontier",
+        "shapes",
+        "state_changing",
+        "refused_by_reason",
+        "avoided",
+        "avoided_count",
+        "login_redirects",
+        "blocked_hosts",
+        "units",
+        "units_left",
+        "logged_out",
+        "started",
+        "ended",
+        "sitemap",
+    ])
+    .ascii_text()
+    .args(&[
+        ArgHint::positional("url").value_name("URL"),
+        ArgHint::flag("from").value_name("FILTER"),
+        ArgHint::flag("mode").value_name("http|browser"),
+        ArgHint::flag("session").value_name("NAME|anon|none"),
+        ArgHint::flag("max_requests").value_name("N"),
+        ArgHint::flag("max_time").value_name("SECS"),
+        ArgHint::flag("depth").value_name("N"),
+        ArgHint::flag("max_pages").value_name("N"),
+        ArgHint::flag("rate").value_name("PER_SEC"),
+        ArgHint::flag("forms").value_name("get|all"),
+        ArgHint::flag("robots").value_name("list|follow"),
+    ])
+    .examples(&[
+        Example::new(
+            "What a crawl would do and cost",
+            "teapot crawl start https://app.example.test/ --mode http --dry-run",
+        ),
+        Example::new(
+            "Crawl as alice and wait for the result",
+            "teapot crawl start https://app.example.test/ --mode http --session alice --max-requests 200 --wait",
+        ),
+        Example::new(
+            "Start from the captured pages of a host",
+            "teapot crawl start --from 'host:app.example.test' --mode http",
+        ),
+    ])
+    .workflow(&[
+        Example::new("Put the site in scope", "teapot scope add app.example.test"),
+        Example::new(
+            "Start the crawl",
+            "teapot crawl start https://app.example.test/ --mode http --session alice --json",
+        )
+        .output(
+            r#"{"crawl":{"job":7,"state":"running","session":{"name":"alice","source":"flag"},"pages":0,...,"sitemap":"teapot sitemap show app.example.test"},"advice":[...]}"#,
+        ),
+        Example::new("Watch it", "teapot crawl status --json"),
+        Example::new("See what it found", "teapot sitemap show app.example.test"),
+    ]);
+
+    fn destructive(args: &CrawlStartArgs) -> Destructive {
+        if !args.dry_run && args.forms == Some(FormsChoice::All) {
+            Destructive::Confirm
+        } else {
+            Destructive::Reversible
+        }
+    }
+}
+
+/// `teapot crawl status`.
+#[derive(Debug)]
+pub struct CrawlStatus;
+
+impl Command for CrawlStatus {
+    type Args = CrawlStatusArgs;
+    type Output = CrawlReport;
+    const SPEC: CommandSpec = CommandSpec::new(
+        "crawl.status",
+        "Show a crawl's progress or result",
+        "crawl",
+    )
+    .about(
+        "Shows one crawl: its state, pages fetched, frontier size, shapes found, \
+                 refused requests by reason, avoided links, blocked hosts, units, start and \
+                 end, and the `sitemap show` command for what it found. With no job id, the \
+                 latest crawl. While the crawl runs the numbers are live; after, they are the \
+                 job's stored result. It reads the job's row and the crawl's counters only, \
+                 never the flows, so it is cheap to call often. Works with or without a \
+                 running engine (without one, a crawl left running is shown as \
+                 interrupted).",
+    )
+    .columns(&[
+        "job",
+        "state",
+        "reason",
+        "session",
+        "pages",
+        "failed",
+        "blocked",
+        "frontier",
+        "shapes",
+        "refused_by_reason",
+        "avoided_count",
+        "login_redirects",
+        "blocked_hosts",
+        "units",
+        "started",
+        "ended",
+        "sitemap",
+    ])
+    .ascii_text()
+    .args(&[ArgHint::positional("job").value_name("JOB")])
+    .examples(&[
+        Example::new("The latest crawl", "teapot crawl status"),
+        Example::new("One crawl, as JSON", "teapot crawl status 7 --json"),
+    ])
+    .workflow(&[
+        Example::new(
+            "Start a crawl",
+            "teapot crawl start https://app.example.test/ --mode http",
+        ),
+        Example::new("Watch it", "teapot crawl status --json").output(
+            r#"{"crawl":{"job":7,"state":"running","pages":41,"frontier":12,"shapes":19,...}}"#,
+        ),
+        Example::new("Stop it", "teapot crawl stop"),
+    ]);
+}
+
+/// `teapot crawl stop`.
+#[derive(Debug)]
+pub struct CrawlStop;
+
+impl Command for CrawlStop {
+    type Args = CrawlStopArgs;
+    type Output = CrawlReport;
+    const SPEC: CommandSpec = CommandSpec::new(
+        "crawl.stop",
+        "Stop a running crawl and show how it ended",
+        "crawl",
+    )
+    .about(
+        "Stops a running crawl (the latest one when no job id is given): its request in \
+         flight is cut, nothing more is sent, and the job ends `stopped`. Waits up to 10 \
+         seconds for the end, then prints the crawl as `crawl status` does. Only that \
+         crawl stops; `teapot stop` stops everything. It only narrows, so it asks for no \
+         confirmation. A crawl that already ended is a no-op that says how it ended. Needs \
+         a running engine.",
+    )
+    .mutating()
+    .columns(&[
+        "job",
+        "state",
+        "reason",
+        "pages",
+        "frontier",
+        "shapes",
+        "refused_by_reason",
+        "avoided_count",
+        "units",
+        "ended",
+        "sitemap",
+    ])
+    .ascii_text()
+    .args(&[ArgHint::positional("job").value_name("JOB")])
+    .examples(&[
+        Example::new("Stop the running crawl", "teapot crawl stop"),
+        Example::new("Stop crawl 7, as JSON", "teapot crawl stop 7 --json"),
+    ])
+    .workflow(&[
+        Example::new("Find it", "teapot crawl status"),
+        Example::new("Stop it", "teapot crawl stop --json")
+            .output(r#"{"crawl":{"job":7,"state":"stopped","reason":"operator","pages":88,...}}"#),
+        Example::new("See what it found", "teapot sitemap show"),
+    ]);
+}

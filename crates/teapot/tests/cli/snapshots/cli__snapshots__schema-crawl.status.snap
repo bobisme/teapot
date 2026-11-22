@@ -1,0 +1,730 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "CrawlStatusArgs": {
+        "description": "Arguments of `teapot crawl status`.",
+        "properties": {
+          "job": {
+            "default": null,
+            "description": "The crawl's job id; default: the latest crawl.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/CrawlStatusArgs"
+  },
+  "command": "crawl status",
+  "destructive": 1,
+  "effect": "read-only",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "crawl.status",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "Avoided": {
+        "description": "A link or form the avoid rule matched: never requested.",
+        "properties": {
+          "found_on": {
+            "description": "The page it was found on, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "method": {
+            "description": "`GET` or `POST`.",
+            "type": "string"
+          },
+          "rule": {
+            "description": "The avoid word that matched (`logout`, `delete`, ...).",
+            "type": "string"
+          },
+          "url": {
+            "description": "The URL as found (a form's action; hidden values masked). Text from\nthe target: escaped before it reaches a terminal.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "method",
+          "url",
+          "rule"
+        ],
+        "type": "object"
+      },
+      "CrawlCut": {
+        "description": "What was cut because the target sent more than the crawl reads.",
+        "properties": {
+          "bodies_cut": {
+            "description": "Bodies read only up to the cap of their kind (HTML 4 MiB, scripts\nand JSON 8 MiB, source maps and sitemaps 16 MiB, `robots.txt` 1\nMiB).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "discovery_truncated": {
+            "description": "Scripts, JSON, source maps, `robots.txt` or sitemaps with more URLs\nthan are read.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "forms_truncated": {
+            "description": "Pages with more forms than are read.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "links_truncated": {
+            "description": "Pages with more links than are read (10,000 a page).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pages_cut": {
+            "description": "Pages the HTML reader stopped at a cap (depth, nodes, parse errors).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "routes_dropped": {
+            "description": "Route patterns found past the 1,000 kept.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source_maps_skipped": {
+            "description": "Source maps not read: not same-origin and not in scope, or over the\ncap.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "bodies_cut",
+          "pages_cut",
+          "links_truncated",
+          "forms_truncated",
+          "discovery_truncated",
+          "routes_dropped",
+          "source_maps_skipped"
+        ],
+        "type": "object"
+      },
+      "CrawlReport": {
+        "description": "A crawl: what `crawl start`, `crawl status` and `crawl stop` answer, and\nthe job's stored result.",
+        "properties": {
+          "avoided": {
+            "description": "Links and forms the avoid rule matched, never requested (the first\n[`LISTED`]).",
+            "items": {
+              "$ref": "#/$defs/Avoided"
+            },
+            "type": "array"
+          },
+          "avoided_count": {
+            "description": "Links and forms avoided in all.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "blocked": {
+            "description": "Answers that were challenges or egress blocks.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "blocked_hosts": {
+            "description": "Hosts the job stopped work on after blocked answers in a row.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cut": {
+            "$ref": "#/$defs/CrawlCut",
+            "description": "What was cut."
+          },
+          "ended": {
+            "description": "When it ended; null while it runs.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "failed": {
+            "description": "Requests written with no complete answer (unknown outcome), or that\nfailed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "frontier": {
+            "description": "Requests waiting in the frontier.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "job": {
+            "description": "The crawl's job; null with `--dry-run`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "logged_out": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/LoggedOutSeen"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The answer that showed the session logged out, if one did."
+          },
+          "login_redirects": {
+            "description": "Redirects to a sign-in page (the first [`LISTED`]).",
+            "items": {
+              "$ref": "#/$defs/LoginRedirect"
+            },
+            "type": "array"
+          },
+          "pages": {
+            "description": "Responses read (pages, scripts, JSON, files).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "queued": {
+            "description": "Requests the frontier queued in all.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "description": "Why it ended, when it did not complete (`budget-requests`,\n`operator`, `session-logged-out`, ...).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "redirects": {
+            "description": "Redirects answered.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "refused_by_reason": {
+            "description": "Requests refused by the scope or the pass (no unit spent), by\nreason.",
+            "items": {
+              "$ref": "#/$defs/ReasonCount"
+            },
+            "type": "array"
+          },
+          "refused_total": {
+            "description": "Refused requests in all.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "seeds": {
+            "description": "The URLs it started from (target text: escaped at a terminal).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "session": {
+            "$ref": "#/$defs/SessionUsed",
+            "description": "The session the crawl sends as, and where the choice came from."
+          },
+          "settings": {
+            "$ref": "#/$defs/CrawlSettings",
+            "description": "Budgets and options."
+          },
+          "shapes": {
+            "description": "Endpoint shapes requested.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sitemap": {
+            "description": "The command that shows what the crawl found.",
+            "type": "string"
+          },
+          "skipped": {
+            "description": "Candidates the frontier did not queue, by reason (destructive ones\nare `avoided`).",
+            "items": {
+              "$ref": "#/$defs/ReasonCount"
+            },
+            "type": "array"
+          },
+          "started": {
+            "description": "When it started (RFC 3339); null with `--dry-run`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "`running`, `ending` (sent its last request, its end is being\nwritten), `planned` (`--dry-run`), or the job's end state:\n`completed`, `stopped`, `budget`, `refused-limit`, `pass-stop`,\n`failed`, `interrupted`.",
+            "type": "string"
+          },
+          "state_changing": {
+            "description": "`POST` forms sent (only with `--forms all`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "units": {
+            "description": "Pass units spent (with `--dry-run`: the most the crawl may spend).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "units_left": {
+            "description": "Units of the pass's `requests` ceiling left; null when requests are\nnot metered.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "withheld": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WithheldHeaders"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Header names the session's origin rule kept off requests."
+          }
+        },
+        "required": [
+          "state",
+          "session",
+          "seeds",
+          "settings",
+          "pages",
+          "failed",
+          "blocked",
+          "frontier",
+          "queued",
+          "shapes",
+          "state_changing",
+          "refused_by_reason",
+          "refused_total",
+          "avoided",
+          "avoided_count",
+          "skipped",
+          "cut",
+          "redirects",
+          "login_redirects",
+          "blocked_hosts",
+          "units",
+          "sitemap"
+        ],
+        "type": "object"
+      },
+      "CrawlSettings": {
+        "description": "The budgets and options a crawl runs with, after defaults.",
+        "properties": {
+          "depth": {
+            "description": "Links followed from a seed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "forms": {
+            "description": "`get` or `all`.",
+            "type": "string"
+          },
+          "max_pages": {
+            "description": "Requests queued in all.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_requests": {
+            "description": "The request budget.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_time_secs": {
+            "description": "The time budget, in seconds.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mode": {
+            "description": "`http` or `browser`.",
+            "type": "string"
+          },
+          "rate": {
+            "description": "Requests a second per host asked for; null: `[jobs] rate`.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "robots": {
+            "description": "`list` or `follow`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "mode",
+          "max_requests",
+          "max_time_secs",
+          "depth",
+          "max_pages",
+          "forms",
+          "robots"
+        ],
+        "type": "object"
+      },
+      "LoggedOutSeen": {
+        "description": "The first answer that said the session was logged out.",
+        "properties": {
+          "flow": {
+            "description": "The flow that showed it.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "rule": {
+            "description": "The session's logged-out rule that matched.",
+            "type": "string"
+          },
+          "status": {
+            "description": "Its status.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "url": {
+            "description": "The URL asked for.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "rule"
+        ],
+        "type": "object"
+      },
+      "LoginRedirect": {
+        "description": "A redirect to a sign-in page.",
+        "properties": {
+          "flow": {
+            "description": "The flow of the redirect.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "from": {
+            "description": "The URL asked for.",
+            "type": "string"
+          },
+          "location": {
+            "description": "The `Location` as sent (target text: escaped at a terminal).",
+            "type": "string"
+          },
+          "status": {
+            "description": "The status (`302`, ...).",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "from",
+          "status",
+          "location"
+        ],
+        "type": "object"
+      },
+      "ReasonCount": {
+        "description": "A count under a stable reason word.",
+        "properties": {
+          "count": {
+            "description": "How many, exactly.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "description": "The reason (`out-of-scope`, `depth`, `shape-seen`, ...).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "count"
+        ],
+        "type": "object"
+      },
+      "SessionSource": {
+        "description": "Where a sending command's session came from.",
+        "oneOf": [
+          {
+            "const": "flag",
+            "description": "`--session` on this command (`anon` included).",
+            "type": "string"
+          },
+          {
+            "const": "default",
+            "description": "The project default (`sessions use`, `[sessions] default`).",
+            "type": "string"
+          },
+          {
+            "const": "none",
+            "description": "Neither: the request went without a session.",
+            "type": "string"
+          }
+        ]
+      },
+      "SessionUsed": {
+        "description": "The session a send used and why: in every result of a command that\nsends (`session: { name, source }`). Never a value.",
+        "properties": {
+          "name": {
+            "description": "The session's name, `anon` for `--session anon`; null when the\nrequest went with no session.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "$ref": "#/$defs/SessionSource",
+            "description": "Where the choice came from."
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "type": "object"
+      },
+      "WithheldHeaders": {
+        "description": "What the session's origin rule kept off the request: names, never values.",
+        "properties": {
+          "names": {
+            "description": "The header names (and `{{secret}}` carriers) that were left off at\nleast one request of the send.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Always `session-origin`: the destination is not one of the session's\norigins.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "names",
+          "reason"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "crawl": {
+        "$ref": "#/$defs/CrawlReport"
+      }
+    },
+    "required": [
+      "crawl",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Show a crawl's progress or result"
+}

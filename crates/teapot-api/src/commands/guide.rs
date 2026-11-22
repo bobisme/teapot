@@ -706,7 +706,20 @@ pub const TOPICS: &[Topic] = &[
                 "teapot scope add app.example.test",
             ),
             // bn-32p3: crawl start|status|stop (HTTP mode).
-
+            step(
+                "What a crawl would send and cost (logout and delete links are never requested; robots.txt is read, never obeyed)",
+                "teapot crawl start https://app.example.test/ --mode http --session alice --dry-run",
+            ),
+            step(
+                "Crawl as a session; the job id comes back at once",
+                "teapot crawl start https://app.example.test/ --mode http --session alice --max-requests 500",
+            ),
+            step(
+                "Its progress: pages, frontier, shapes, refused, avoided, units",
+                "teapot crawl status --json",
+            ),
+            step("Stop it", "teapot crawl stop"),
+            step("What it found", "teapot sitemap show app.example.test"),
             // bn-11yf: crawl start --mode browser.
 
             // bn-3572: the mode guess.

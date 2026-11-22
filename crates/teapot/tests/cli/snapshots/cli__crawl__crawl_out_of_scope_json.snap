@@ -1,0 +1,13 @@
+---
+source: crates/teapot/tests/cli/crawl.rs
+expression: w.pretty(&refused)
+---
+{
+  "advice": [],
+  "error": {
+    "code": 4,
+    "fix": "teapot scope add 127.0.0.1 --project <root>/p",
+    "message": "127.0.0.1 is not in scope, so the crawl would send nothing; nothing was sent",
+    "reason": "out-of-scope"
+  }
+}

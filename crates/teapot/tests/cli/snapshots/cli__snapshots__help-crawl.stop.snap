@@ -1,0 +1,53 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Stop a running crawl and show how it ended
+
+Usage: teapot crawl stop [OPTIONS] [JOB]
+
+Arguments:
+  [JOB]  The crawl's job id; default: the latest running crawl.
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Stops a running crawl (the latest one when no job id is given): its request in flight is cut, nothing more is sent, and the job ends `stopped`. Waits up to 10 seconds for the end, then prints the crawl as `crawl status` does. Only that crawl stops; `teapot stop` stops everything. It only narrows, so it asks for no confirmation. A crawl that already ended is a no-op that says how it ended. Needs a running engine.
+
+Examples:
+  # Stop the running crawl
+  teapot crawl stop
+
+  # Stop crawl 7, as JSON
+  teapot crawl stop 7 --json
+
+Agent workflow:
+  # Find it
+  teapot crawl status
+
+  # Stop it
+  teapot crawl stop --json
+  {"crawl":{"job":7,"state":"stopped","reason":"operator","pages":88,...}}
+
+  # See what it found
+  teapot sitemap show
+
+Changes state; needs a running engine.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.
