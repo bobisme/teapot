@@ -436,12 +436,27 @@ fn child_start_up_failure() {
     // capture supervisor: all of them ran when it fails.
     let err = engine::run(scratch.options(log), |_| panic!("must not start")).expect_err("refused");
     assert!(matches!(err, EngineError::Listen(_)), "{err}");
-    let names = thread_names();
-    for prefix in ["teapot-writer", "teapot-budget", "teapot-checkpoint"] {
+    // `engine::run` joined these threads before it returned (`Writer::join`
+    // joins the writer thread, which joins the checkpoint thread;
+    // `CaptureSupervisor::stop` joins the monitor), but a joined thread can
+    // stay listed in /proc for a moment after its joiner woke. Wait until the
+    // names are gone; the bound is a hang guard, not a speed bound, and a
+    // thread really left running still fails the wait.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let names = thread_names();
+        let left: Vec<_> = ["teapot-writer", "teapot-budget", "teapot-checkpoint"]
+            .into_iter()
+            .filter(|p| names.iter().any(|n| n.starts_with(p)))
+            .collect();
+        if left.is_empty() {
+            break;
+        }
         assert!(
-            !names.iter().any(|n| n.starts_with(prefix)),
-            "{prefix} left running: {names:?}"
+            Instant::now() < deadline,
+            "{left:?} left running: {names:?}"
         );
+        std::thread::sleep(Duration::from_millis(5));
     }
     assert!(scratch.lock_is_free(), "lock left held");
     let sockets: Vec<_> = walk(&dir.join("run"));
