@@ -55,8 +55,9 @@ use teapot_store::authz::{
 use time::format_description::well_known::Rfc3339;
 
 use super::Offline;
-use super::flows::{filter_error, open_reader, shell_word};
+use super::flows::{filter_error, open_reader, shell_word, written};
 use super::projects::ProjectCtx;
+use crate::discovery::{SITEMAP_WAIT, behind_notice};
 use crate::engine::EngineCtx;
 
 /// Distinct session names read to choose the columns (and count the rest).
@@ -1046,7 +1047,29 @@ macro_rules! matrix_handler {
 }
 
 matrix_handler!(Offline);
-matrix_handler!(EngineCtx);
+
+/// bn-1ohf: in a running engine the matrix waits, as `authz compare` does,
+/// for the site map to reach the newest flow written when it started before
+/// it reads `seen in`; past the bound it answers with the map as it is and
+/// one advice line saying the map was behind.
+impl Handler<EngineCtx> for AuthzMatrixCommand {
+    async fn run(
+        ctx: &EngineCtx,
+        args: AuthzMatrixArgs,
+    ) -> Result<Reply<AuthzMatrix>, CommandError> {
+        let _written = written(ctx).await?;
+        let newest = open_reader(ctx)
+            .ok()
+            .and_then(|r| teapot_store::sitemap::newest_flow(r.connection()).ok())
+            .unwrap_or(0);
+        let notice = behind_notice(ctx.discovery.progress(), newest, SITEMAP_WAIT).await;
+        let mut reply = matrix(ctx, &args)?;
+        if let Some(advice) = notice {
+            reply = reply.advise(advice);
+        }
+        Ok(reply)
+    }
+}
 
 #[cfg(test)]
 mod tests {

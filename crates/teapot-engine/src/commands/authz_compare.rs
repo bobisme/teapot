@@ -42,12 +42,13 @@ use teapot_core::session::SessionRef;
 use teapot_store::config::Config;
 use teapot_store::config::authz::Authz;
 
-use super::flows::{filter_error, open_reader};
+use super::flows::{filter_error, open_reader, written};
 use super::session_flag::choose;
 use crate::authz::{
     CompareEnv, FlowOutcome, RunOutcome, SelectOptions, Selection, StoreSink, Target, notes, run,
     select,
 };
+use crate::discovery::{SITEMAP_WAIT, behind_notice};
 use crate::engine::EngineCtx;
 use crate::jobs::{JobHandle, JobOutcome, JobSpec, StartError};
 
@@ -263,6 +264,14 @@ fn seen_in(ctx: &EngineCtx, targets: &[Target]) -> Seen {
     out
 }
 
+/// The newest flow in the store (bn-1ohf), 0 when unreadable.
+fn newest_flow(ctx: &EngineCtx) -> u64 {
+    open_reader(ctx)
+        .ok()
+        .and_then(|r| teapot_store::sitemap::newest_flow(r.connection()).ok())
+        .unwrap_or(0)
+}
+
 /// The rows of a finished run, the counts and the first `check` diff.
 fn rows(
     targets: &[Target],
@@ -392,15 +401,16 @@ fn run_error(done: &str, run: &RunOutcome, ended: &JobOutcome) -> Option<Command
     }
 }
 
-/// What a finished run says, as the reply or the exit-2 error; `late`
-/// is the warning when the job's end row is not readable yet.
+/// What a finished run says, as the reply or the exit-2 error; `notices`
+/// are the warning when the job's end row is not readable yet and (bn-1ohf)
+/// the one when the site map was behind the words read from it.
 fn finished(
     mut out: AuthzCompared,
     targets: &[Target],
     seen: &Seen,
     run: &RunOutcome,
     ended: &JobOutcome,
-    late: Option<Advice>,
+    notices: [Option<Advice>; 2],
 ) -> Result<Reply<AuthzCompared>, CommandError> {
     let (rows, counts, first_check) = rows(targets, seen, run);
     out.job = Some(ended.id);
@@ -421,15 +431,15 @@ fn finished(
         run.stored
     );
     if let Some(mut error) = run_error(&done, run, ended) {
-        if let Some(late) = late {
-            error = error.with_advice(late);
+        for notice in notices.into_iter().flatten() {
+            error = error.with_advice(notice);
         }
         return Err(error.with_advice(Advice::next("teapot jobs list")));
     }
     let mut reply =
         Reply::new(out.clone()).advise(Advice::new(AdviceLevel::Info, "compared", done));
-    if let Some(late) = late {
-        reply = reply.advise(late);
+    for notice in notices.into_iter().flatten() {
+        reply = reply.advise(notice);
     }
     if ended.state.as_str() != "completed" {
         reply = reply.advise(Advice::new(
@@ -487,6 +497,12 @@ async fn compare(
     ctx: &EngineCtx,
     args: AuthzCompareArgs,
 ) -> Result<Reply<AuthzCompared>, CommandError> {
+    // bn-1ohf: the flows the engine had captured when the command arrived
+    // are in the store (the barrier a flow reference waits on), and the
+    // newest of them is what the site map is waited up to before a word is
+    // read from it.
+    let _written = written(ctx).await?;
+    let newest = newest_flow(ctx);
     let planned = plan(ctx, &args)?;
     let threshold = same_similarity(ctx)?;
     let mut out = base(&args, &planned, ctx);
@@ -529,8 +545,13 @@ async fn compare(
         let ended = end_job(job, &targets, &done);
         // bn-2tqj: `jobs list` shows the end once this answers.
         let late = ctx.jobs.end_written(&cx, ended.id).await.advice(ended.id);
+        // bn-1ohf: the site map folds behind the writer: wait for it to
+        // reach the newest flow written when the command started, then
+        // read; past the bound the words are the map's as it is, and the
+        // answer says so.
+        let notice = behind_notice(ctx.discovery.progress(), newest, SITEMAP_WAIT).await;
         let seen = seen_in(ctx, &targets);
-        return finished(out, &targets, &seen, &done, &ended, late);
+        return finished(out, &targets, &seen, &done, &ended, [late, notice]);
     }
     let id = in_background(ctx, &cx, job_spec, targets, candidates, threshold).await?;
     out.job = Some(id);
@@ -681,5 +702,92 @@ mod tests {
         let stopped = run_error("done", &stored, &ended(JobState::Stopped, Some("operator")))
             .expect("an error");
         assert_eq!(stopped.reason(), "job-stopped");
+    }
+
+    fn compared() -> AuthzCompared {
+        AuthzCompared {
+            job: None,
+            state: "planned".to_owned(),
+            dry_run: false,
+            sessions: vec!["alice".to_owned()],
+            reference: None,
+            methods: Methods::Get,
+            matched: 0,
+            flows: 0,
+            not_taken: 0,
+            skipped_state_changing: 0,
+            skipped_no_reference: 0,
+            state_changing_per_session: 0,
+            units: 0,
+            units_left: None,
+            max_requests: 0,
+            within_ceiling: None,
+            sent: 0,
+            counts: ClassCounts::default(),
+            summary: String::new(),
+            rows: Vec::new(),
+        }
+    }
+
+    fn kinds(advice: &[Advice]) -> Vec<String> {
+        advice.iter().map(|a| a.kind.to_string()).collect()
+    }
+
+    /// bn-1ohf: the `sitemap-behind` notice reaches the person when the
+    /// compare succeeds (in the reply) and when it fails (in the exit-2
+    /// error), whichever slot of `notices` it is in, and with the other
+    /// notice beside it.
+    #[test]
+    fn the_site_map_notice_is_in_the_reply_and_in_the_error_in_either_slot() {
+        let behind = || {
+            crate::discovery::behind_advice(&crate::discovery::Caught::Behind {
+                watermark: 3,
+                target: 9,
+            })
+        };
+        let late = || Some(Advice::new(AdviceLevel::Warn, "job-row-late", "late"));
+        let slots: [[Option<Advice>; 2]; 3] =
+            [[late(), behind()], [behind(), late()], [behind(), None]];
+        for notices in slots {
+            let both = notices.iter().flatten().count() == 2;
+            // Success: a completed job.
+            let reply = finished(
+                compared(),
+                &[],
+                &Seen::new(),
+                &RunOutcome::default(),
+                &ended(JobState::Completed, None),
+                notices.clone(),
+            )
+            .expect("a reply");
+            let got = kinds(&reply.advice);
+            assert!(got.contains(&"sitemap-behind".to_owned()), "{got:?}");
+            assert_eq!(got.contains(&"job-row-late".to_owned()), both, "{got:?}");
+            // Failure: a job that did not finish.
+            let error = finished(
+                compared(),
+                &[],
+                &Seen::new(),
+                &RunOutcome::default(),
+                &ended(JobState::Stopped, Some("operator")),
+                notices,
+            )
+            .expect_err("an error");
+            assert_eq!(error.reason(), "job-stopped");
+            let got = kinds(error.advice());
+            assert!(got.contains(&"sitemap-behind".to_owned()), "{got:?}");
+            assert_eq!(got.contains(&"job-row-late".to_owned()), both, "{got:?}");
+        }
+        // No notice, none in the answer.
+        let reply = finished(
+            compared(),
+            &[],
+            &Seen::new(),
+            &RunOutcome::default(),
+            &ended(JobState::Completed, None),
+            [None, None],
+        )
+        .expect("a reply");
+        assert!(!kinds(&reply.advice).contains(&"sitemap-behind".to_owned()));
     }
 }
