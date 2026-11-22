@@ -357,6 +357,7 @@ fn crawl(mode: Mode, renderers: Renderers, end: End, spec: JobSpec, plan: Browse
             scope: Arc::new(|url: &Url| url.host_str() == Some("app.test")),
             clock: SystemClock::shared(),
             logged_out: Box::new(|| None),
+            headers: Box::new(|| None),
         };
         let jobs = w.jobs.clone();
         let stopper = watched;

@@ -16,6 +16,14 @@
 //! extra headers only where the session's origins allow, tag
 //! `session-origin` when something was left off) and learns `Set-Cookie`s
 //! in the response headers phase; [`ListenerUse::LearnOnly`] only learns.
+//! [`ListenerUse::Headers`] (bn-3pp4, the crawl browser of a session with
+//! headers) learns and puts only the extra headers on requests to the
+//! session's origins, asked per request: the browser's cookies are its own,
+//! another origin's request is left as the page made it (tagged
+//! `session-origin`), a header the page set under one of the names is
+//! replaced and the flow tagged `session-header-replaced`, and after a
+//! `401` to a request that carried them every later request to the
+//! origins is refused (`session-header-rejected`).
 //! A paused or removed session refuses the request (`session-paused`,
 //! `session-unknown`). The flow's `session` and `job` columns of
 //! job-listener flows are set by the job listener's capture path
@@ -23,9 +31,11 @@
 //!
 //! Owner: bn-wef0 (M4, notes/m4-layout.md).
 
-use teapot_core::session::{ORIGIN_REFUSAL, SessionRef};
+use teapot_core::session::{ORIGIN_REFUSAL, SessionName, SessionRef};
 
-use super::registry::{self, Binding, ListenerUse, Refusal, Sessions};
+use super::registry::{
+    self, Binding, HEADER_REPLACED_TAG, HeaderEdit, ListenerUse, Refusal, Sessions,
+};
 use crate::pipeline::stage::{LocalReply, RequestEdit, ResponseEdit, Stage, StageOutcome};
 
 /// The session stage (module docs). `off()` where no session applies.
@@ -66,6 +76,40 @@ fn refused(code: &'static str, text: &str) -> StageOutcome {
     StageOutcome::Refuse(LocalReply::text(403, "Forbidden", text), code.to_owned())
 }
 
+/// bn-3pp4: the refusal code of a request to the session's origins after
+/// the origin rejected the session's headers.
+pub const HEADER_REJECTED: &str = "session-header-rejected";
+
+/// bn-3pp4: [`ListenerUse::Headers`]: the session's extra headers on a
+/// request to its origins, nothing else of the session (the client keeps
+/// its cookies). Module docs of `registry` for the rules.
+fn headers_only(
+    sessions: &Sessions,
+    name: &SessionName,
+    edit: &mut RequestEdit<'_>,
+) -> StageOutcome {
+    let Some(listener) = edit.facts().listener_addr else {
+        return StageOutcome::Continue;
+    };
+    let destination = edit.destination().clone();
+    match sessions.apply_listener_headers(listener, name, edit.headers_mut(), &destination) {
+        HeaderEdit::Applied { replaced } => {
+            if replaced {
+                edit.tag(HEADER_REPLACED_TAG);
+            }
+        }
+        HeaderEdit::Withheld => edit.tag(ORIGIN_REFUSAL),
+        HeaderEdit::Rejected => {
+            return refused(
+                HEADER_REJECTED,
+                "the origin rejected this crawl's session header; nothing more is sent to it",
+            );
+        }
+        HeaderEdit::Gone => {}
+    }
+    StageOutcome::Continue
+}
+
 impl Stage for SessionStage {
     fn name(&self) -> &'static str {
         "sessions"
@@ -79,6 +123,10 @@ impl Stage for SessionStage {
             return StageOutcome::Continue;
         }
         let name = match sessions.check(&binding.session) {
+            // bn-3pp4: the crawl browser's listener adds only the headers.
+            Ok(Some(name)) if binding.use_ == ListenerUse::Headers => {
+                return headers_only(sessions, &name, edit);
+            }
             Ok(Some(name)) => name,
             Ok(None) => {
                 for name in sessions.anon_strips() {
@@ -134,6 +182,17 @@ impl Stage for SessionStage {
                 .tags
                 .iter()
                 .any(|t| t == teapot_core::challenge::CHALLENGE_TAG);
+            // bn-3pp4: a `401` to a request that carried the session's
+            // headers: the origin rejected them; the listener sends nothing
+            // more to the origins and the crawl ends.
+            if binding.use_ == ListenerUse::Headers
+                && edit.response().status() == Some(401)
+                && let Some(listener) = edit.facts().listener_addr
+                && sessions.listener_sends_headers_to(listener, name, &destination)
+            {
+                let url = shown_url(&destination, &target);
+                sessions.listener_header_rejected(listener, &url, 401);
+            }
             if is_document(edit.request())
                 && !challenged
                 && let Some(listener) = edit.facts().listener_addr

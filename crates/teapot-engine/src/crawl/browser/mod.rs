@@ -27,7 +27,9 @@
 //! 4. `Driver::new(..).on_end(kill the process group by PID)`, `attach`,
 //!    then the session's cookies (`set_cookies`, CDP `Network.setCookie`):
 //!    only the cookies the session's jar would send to a seed origin
-//!    ([`cookies_for`]), never its headers.
+//!    ([`cookies_for`]), never its headers. A session's extra headers (a
+//!    bearer token) are added by the job's listener to the requests for the
+//!    session's origins (bn-3pp4, [`auth`]); the browser never holds them.
 //! 5. Explore each page ([`explore::Explorer`]); its routes go back to the
 //!    frontier (`Frontier::push_rendered`), which applies scope, depth, the
 //!    avoid list and `--max-pages`. After each page the sandbox is read
@@ -53,6 +55,10 @@
 //!   listener (`Sessions::listener_logged_out`): the crawl fails
 //!   `session-logged-out` with the evidence. The browser crawl has no
 //!   re-login (M4);
+//! - the origin answered `401` to the session's headers on the job
+//!   listener (`Sessions::listener_headers`, bn-3pp4): the crawl fails
+//!   `session-header-rejected` with the URL; the listener already refuses
+//!   every later request to the session's origins;
 //! - the thread showed no sign of life for [`WATCHDOG`] (counted in polls):
 //!   the crawl fails `browser-hung`, naming the PID killed.
 //!
@@ -80,6 +86,7 @@
 //! Owner: bn-11yf. `driver.rs` is bn-2x2x's, `explore.rs` bn-1gy3's. M4,
 //! notes/m4-layout.md.
 
+pub mod auth;
 pub mod driver;
 pub mod explore;
 
@@ -115,7 +122,8 @@ use crate::browser::sandbox::{SANDBOX_FIX, sandbox_off_fix};
 use crate::clock::SharedClock;
 use crate::crawl::http::{CrawlFailure, Live, summary_fields};
 use crate::jobs::JobRef;
-use crate::sessions::{ListenerLoggedOut, Sessions};
+use crate::sessions::stage::HEADER_REJECTED;
+use crate::sessions::{ListenerHeaders, ListenerLoggedOut, Sessions};
 
 /// How often the job's task looks at the crawl thread.
 pub const POLL: Duration = Duration::from_millis(50);
@@ -266,6 +274,10 @@ pub struct BrowserEnv {
     /// The logged-out answers seen on the job listener (production:
     /// `Sessions::listener_logged_out(proxy)`).
     pub logged_out: Box<dyn Fn() -> Option<ListenerLoggedOut> + Send + Sync>,
+    /// bn-3pp4: what the job listener did with the session's headers
+    /// (production: `Sessions::listener_headers(proxy)`; `None` for a
+    /// session without headers).
+    pub headers: Box<dyn Fn() -> Option<ListenerHeaders> + Send + Sync>,
 }
 
 /// The session's cookies a browser crawl from `seeds` starts with.
@@ -877,8 +889,9 @@ fn polls(of: Duration) -> u64 {
         .max(1)
 }
 
-/// The report from the thread's progress and the job's numbers.
-fn fill(report: &mut CrawlReport, shared: &Shared, job: &JobRef) {
+/// The report from the thread's progress, the job's numbers and (bn-3pp4)
+/// what the listener did with the session's headers.
+fn fill(report: &mut CrawlReport, shared: &Shared, job: &JobRef, env: &BrowserEnv) {
     let counters = job.counters();
     let (by_reason, listed) = job.refusals();
     let progress = locked(&shared.progress);
@@ -914,6 +927,7 @@ fn fill(report: &mut CrawlReport, shared: &Shared, job: &JobRef) {
         })
         .collect();
     browser.never_quiet.clone_from(&progress.never_quiet);
+    browser.session_headers = (env.headers)().as_ref().map(auth::headers_used);
     report.pages = browser
         .pages_explored
         .saturating_add(progress.carried_pages);
@@ -958,6 +972,20 @@ fn watch(
                 "the session answered logged out at {} (rule {}); the browser crawl has no \
                  re-login",
                 seen.url, seen.rule
+            ),
+        });
+        return true;
+    }
+    // bn-3pp4: the origin rejected the session's headers.
+    if let Some(rejected) = (env.headers)().and_then(|h| h.rejected) {
+        let killed = shared.stop();
+        tracing::warn!(job = job.id().0, ?killed, url = %rejected.url, "the origin rejected the crawl's session header; the browser was ended");
+        shared.fail(CrawlFailure {
+            reason: HEADER_REJECTED.to_owned(),
+            message: format!(
+                "the origin answered {} at {} to the session's header; the crawl stopped and \
+                 sent nothing more to the session's origins",
+                rejected.status, rejected.url
             ),
         });
         return true;
@@ -1062,7 +1090,7 @@ pub async fn run_in_job(
             // Kill again: a browser the thread had just launched.
             shared.stop();
         }
-        fill(&mut report, &shared, job);
+        fill(&mut report, &shared, job, &env);
         live.set(&report);
         sleep(cx.now(), POLL).await;
     }
@@ -1071,7 +1099,7 @@ pub async fn run_in_job(
     }
     let done = guard.thread.is_none();
     drop(guard);
-    fill(&mut report, &shared, job);
+    fill(&mut report, &shared, job, &env);
     if let Some(browser) = report.browser.as_mut() {
         browser.cleaned_up = Some(done && shared.clean.load(Ordering::Acquire));
         browser.pid = None;

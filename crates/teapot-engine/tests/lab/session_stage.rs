@@ -1496,3 +1496,237 @@ fn relayed_traffic_is_byte_identical_with_sessions_defined_and_a_default_set() {
     assert_eq!(header(&with[1], "cookie"), vec!["sid=jar1".to_owned()]);
     assert_eq!(header(&with[1], "authorization"), vec![TOKEN.to_owned()]);
 }
+
+// ---- bn-3pp4: the crawl browser's listener adds only the header ---------------------
+
+/// The planted value of the header session's `Authorization`.
+const BEARER: &str = "Bearer MARKER-3pp4-lab-bearer";
+
+/// A session with only an `Authorization` header: its origins are the app
+/// and the redirector over http, and `other.example.net` over https only.
+fn bearer(clock: &SharedClock) -> Session {
+    let mut s = Session::new(name("bearer"), clock.now_utc());
+    s.set_header(ExtraHeader::new("Authorization", Secret::new(BEARER)).expect("header"))
+        .expect("set");
+    s.set_origins(vec![
+        OriginPattern::parse("http://app.example.test").expect("origin"),
+        OriginPattern::parse("http://redir.example.test").expect("origin"),
+        OriginPattern::parse("https://other.example.net").expect("origin"),
+    ])
+    .expect("origins");
+    s
+}
+
+/// One request through `listener` for `http://HOST/PATH` with `extra`
+/// header lines, as a browser would send it; the reply's status.
+async fn browser_request(net: &VirtualNet, listener: &str, host: &str, extra: &str) -> u16 {
+    let mut stream = net.client(addr(listener)).expect("client");
+    let request = format!(
+        "GET http://{host}/page HTTP/1.1\r\nHost: {host}\r\nCookie: browser=1\r\n{extra}Connection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.expect("write");
+    let mut got = Vec::new();
+    let mut buf = [0_u8; 1024];
+    loop {
+        match stream.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    }
+    String::from_utf8_lossy(&got)
+        .split(' ')
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
+/// What the bearer listener's run saw.
+struct BearerRun {
+    statuses: Vec<u16>,
+    seen: teapot_engine::sessions::ListenerHeaders,
+    net: VirtualNet,
+    bearer_row: Session,
+}
+
+/// A job listener bound `ListenerUse::Headers` to the bearer session, as
+/// the crawl binds it: the app, the app with the page's own
+/// `Authorization`, `other.example.net` over http (another origin, and a
+/// scheme the session does not cover there), the redirector answering
+/// `401`, then the app and the other host again.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one world, one listener and the requests in their order"
+)]
+fn bearer_listener(seed: u64) -> BearerRun {
+    let net = VirtualNet::new();
+    net.peer(sock(APP_IP, 80), Peer::http(HttpPeer::new().respond(OK)));
+    net.peer(sock(OTHER_IP, 80), Peer::http(HttpPeer::new().respond(OK)));
+    net.peer(
+        sock(REDIR_IP, 80),
+        Peer::http(HttpPeer::new().respond(
+            b"HTTP/1.1 401 Unauthorized\r\nwww-authenticate: Bearer\r\ncontent-length: 0\r\n\r\n",
+        )),
+    );
+    let ip = |s: &str| [s.parse::<IpAddr>().expect("ip")];
+    let resolver = ScriptedResolver::new()
+        .script(APP, [Step::answer(ip(APP_IP))])
+        .script(REDIR, [Step::answer(ip(REDIR_IP))])
+        .script(OTHER, [Step::answer(ip(OTHER_IP))]);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clock = LabClock::default().shared();
+    // Scope and pass are the job listener's own steps (`job_listener.rs`,
+    // and the real-browser CLI test's out-of-scope host); this listener
+    // shows the session stage alone.
+    let (gate, _pass) = gate(dir.path(), &clock, scope(&[APP, REDIR, OTHER]));
+    let gate = Arc::new(gate);
+    let intercept = Intercept::new(
+        InterceptSet::default(),
+        gate.scope().clone(),
+        clock.clone(),
+        None,
+    );
+    let (sessions, saved) = registry(&clock, vec![bearer(&clock)]);
+    let bound = as_("bearer").expect("bearer");
+    assert_eq!(
+        teapot_engine::jobs::listener::listener_use(&sessions, &bound),
+        ListenerUse::Headers,
+        "a session with a header and origins is bound for its headers"
+    );
+    sessions.bind_listener(addr(JOB_LISTENER), bound, ListenerUse::Headers);
+    let installed = Installed {
+        session: SessionStage::new(sessions.clone()),
+        ..Installed::new(
+            RulesStage::new(Rules::default(), gate.scope().clone()),
+            intercept.stage(),
+        )
+    };
+    let stages = installed::stages(&installed);
+    let lab_net = net.clone();
+    let lab = Lab::new("sessions-bearer-listener")
+        .workers(2)
+        .max_steps(MAX_STEPS)
+        .run(seed, move |cx| async move {
+            let net = lab_net;
+            let peers = net.start(&cx).expect("peers");
+            let mut ctx = ConnContext::new(
+                clock.clone(),
+                Arc::new(resolver),
+                Arc::new(net.clone()),
+                ConnSettings::new(Duration::from_secs(5), Duration::from_secs(60)),
+            )
+            .with_relay(RelayParts::new(Arc::clone(&gate), vec![addr(JOB_LISTENER)]));
+            ctx.streaming.stages = stages;
+            let ctx = Arc::new(ctx);
+            let shutdown = Arc::new(ShutdownController::new());
+            let listener = net.listen(addr(JOB_LISTENER));
+            let mut rx = shutdown.subscribe();
+            let serve_ctx = Arc::clone(&ctx);
+            let mut serve = cx
+                .spawn(move |scx| async move {
+                    name_task(&scx, "serve");
+                    listener::serve(
+                        &scx,
+                        listener,
+                        Arc::new(Dispatcher),
+                        serve_ctx,
+                        ServeConfig {
+                            max_connections: 8,
+                            shutdown_grace: Duration::from_secs(1),
+                            regions: RegionMode::Shared,
+                        },
+                        Arc::new(ListenerStats::default()),
+                        async move { rx.wait().await },
+                    )
+                    .await
+                })
+                .expect("spawn serve");
+            let page_own = "Authorization: Bearer page-own-token\r\nX-Page-Own: 1\r\n";
+            let mut statuses = Vec::new();
+            for (host, extra) in [
+                (APP, ""),
+                (APP, page_own),
+                (OTHER, ""),
+                (REDIR, ""),
+                (APP, ""),
+                (OTHER, ""),
+            ] {
+                statuses.push(browser_request(&net, JOB_LISTENER, host, extra).await);
+            }
+            shutdown.shutdown();
+            let report = serve.join(&cx).await.expect("serve task").expect("serve");
+            assert!(report.quiescent, "{report:?}");
+            drop(ctx);
+            peers.stop(&cx).await;
+            statuses
+        });
+    let counts = sessions
+        .listener_headers(addr(JOB_LISTENER))
+        .expect("the listener's counts");
+    sessions.unbind_listener(addr(JOB_LISTENER));
+    assert!(sessions.listener_headers(addr(JOB_LISTENER)).is_none());
+    sessions.flush();
+    let bearer_row = saved.row("bearer").expect("bearer");
+    drop(dir);
+    BearerRun {
+        statuses: lab.output,
+        seen: counts,
+        net,
+        bearer_row,
+    }
+}
+
+#[test]
+fn a_crawl_listener_adds_the_bearer_header_only_for_the_sessions_origins_and_stops_after_a_401() {
+    let run = bearer_listener(31);
+    // The app twice (the second had the page's own header), the other host
+    // twice, the 401, then the app refused by the listener: the origin
+    // rejected the header.
+    assert_eq!(run.statuses, vec![200, 200, 200, 401, 403, 200]);
+    let app = run.net.handle(sock(APP_IP, 80)).requests();
+    assert_eq!(app.len(), 2, "nothing reached the app after the 401");
+    for (i, request) in app.iter().enumerate() {
+        assert_eq!(
+            header(request, "authorization"),
+            vec![BEARER.to_owned()],
+            "{i}"
+        );
+        // The browser's own cookie, untouched: the listener adds headers only.
+        assert_eq!(
+            header(request, "cookie"),
+            vec!["browser=1".to_owned()],
+            "{i}"
+        );
+    }
+    // The page's own value was replaced, not added beside the session's.
+    assert_eq!(header(&app[1], "x-page-own"), vec!["1".to_owned()]);
+    let redir = run.net.handle(sock(REDIR_IP, 80)).requests();
+    assert_eq!(redir.len(), 1);
+    assert_eq!(header(&redir[0], "authorization"), vec![BEARER.to_owned()]);
+    // The third party (and the same host over a scheme the session does not
+    // cover there): never the credential.
+    let other = run.net.handle(sock(OTHER_IP, 80)).requests();
+    assert_eq!(other.len(), 2);
+    for request in &other {
+        assert!(header(request, "authorization").is_empty(), "{request:?}");
+        assert!(
+            !String::from_utf8_lossy(&request.head).contains("MARKER"),
+            "the credential reached the third party"
+        );
+    }
+    let seen = &run.seen;
+    assert_eq!(seen.names, vec!["Authorization".to_owned()]);
+    assert_eq!(seen.applied, 3, "{seen:?}");
+    assert_eq!(seen.replaced, 1, "{seen:?}");
+    assert_eq!(seen.withheld, 2, "{seen:?}");
+    assert_eq!(seen.refused, 1, "{seen:?}");
+    let rejected = seen.rejected.as_ref().expect("rejected");
+    assert_eq!(rejected.status, 401);
+    assert!(rejected.url.contains("redir.example.test"), "{rejected:?}");
+    assert!(!format!("{seen:?}").contains("MARKER"));
+    // The session itself is unchanged: its header is still its own.
+    assert_eq!(run.bearer_row.headers().len(), 1);
+    assert!(
+        run.bearer_row.jar.iter().next().is_none(),
+        "no cookie learned"
+    );
+}

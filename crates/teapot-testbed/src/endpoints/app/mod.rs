@@ -14,6 +14,7 @@
 //! | `passive.rs` | planted passive issues and clean pages (M5) | bn-1pxa |
 //! | `active.rs` | planted active issues, their controls and fix switches (M5) | bn-1pp7 |
 //! | `race.rs` | the coupon race, the jittery and sleeping endpoints (M5) | bn-22hg |
+//! | `bearer.rs` | the bearer area: pages and an API that accept only `Authorization: Bearer` (M5) | bn-3pp4 |
 //!
 //! bn-11nm owns this file and the hook into `crate::routes`. M4,
 //! notes/m4-layout.md (bn-1d7b wrote this list); M5 rows bn-2qw2,
@@ -21,6 +22,7 @@
 
 pub mod active;
 pub mod auth;
+pub mod bearer;
 pub mod passive;
 pub mod planted;
 pub mod race;

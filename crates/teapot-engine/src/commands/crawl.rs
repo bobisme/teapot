@@ -40,9 +40,9 @@ use hallpass::stamp;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use teapot_api::commands::crawl::{
-    BrowserCrawl, CrawlMode, CrawlReport, CrawlSettings, CrawlStart, CrawlStartArgs, CrawlStatus,
-    CrawlStatusArgs, CrawlStop, CrawlStopArgs, DEFAULT_MAX_ACTIONS, FormsChoice, JOB_KIND,
-    MAX_MAX_ACTIONS, ModeGuess, RobotsChoice,
+    BrowserCrawl, CrawlAuth, CrawlMode, CrawlReport, CrawlSettings, CrawlStart, CrawlStartArgs,
+    CrawlStatus, CrawlStatusArgs, CrawlStop, CrawlStopArgs, DEFAULT_MAX_ACTIONS, FormsChoice,
+    JOB_KIND, MAX_MAX_ACTIONS, ModeGuess, RobotsChoice,
 };
 use teapot_api::commands::sessions::SessionUsed;
 use teapot_api::registry::{
@@ -67,6 +67,7 @@ use super::projects::existing;
 use crate::browser::launch::{self, Purpose};
 use crate::browser::listener::BrowserListeners;
 use crate::clock::{Clock as _, SharedClock};
+use crate::crawl::browser::auth::{self, AuthMode, auth_of};
 use crate::crawl::browser::driver::DriverConfig;
 use crate::crawl::browser::explore::{ExploreConfig, Forms};
 use crate::crawl::browser::{
@@ -108,6 +109,9 @@ struct Stored {
     /// bn-2jcp: the guess before the seed is read (no `--mode`).
     #[serde(default)]
     mode_guess: Option<ModeGuess>,
+    /// bn-3pp4: how the session authenticates (names, never values).
+    #[serde(default)]
+    auth: Option<CrawlAuth>,
 }
 
 fn clip(text: &str) -> String {
@@ -152,6 +156,7 @@ fn base(stored: &Stored) -> CrawlReport {
         sitemap_command(&stored.seeds),
     );
     report.mode_guess.clone_from(&stored.mode_guess);
+    report.auth.clone_from(&stored.auth);
     report
 }
 
@@ -472,11 +477,14 @@ fn prepare(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Prepared, CommandEr
         }
         .to_owned(),
     };
+    // bn-3pp4: how the session authenticates in this mode.
+    let authenticates = session_auth(ctx.sessions.sessions(), &chosen, &inside, args, &mut advice)?;
     let stored = Stored {
         seeds: inside.iter().map(|(u, _)| u.as_str().to_owned()).collect(),
         session: chosen.used.clone(),
         settings,
         mode_guess: auto.as_ref().map(|a| a.pending.clone()),
+        auth: Some(authenticates),
     };
     let mut spec = JobSpec::new(
         JOB_KIND,
@@ -502,6 +510,51 @@ fn prepare(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Prepared, CommandEr
         browser,
         auto,
     })
+}
+
+/// bn-3pp4: how the chosen session authenticates the crawl from `seeds` in
+/// its mode (`crate::crawl::browser::auth`). A browser crawl (`--mode
+/// browser`) as a session with no cookie and no header for any seed is
+/// refused (`session-no-credential`) before anything is sent: it would
+/// crawl unauthenticated while its flows are recorded as the session's. A
+/// header session some seeds are outside the origins of is told so.
+fn session_auth(
+    sessions: &Sessions,
+    chosen: &super::session_flag::Chosen,
+    seeds: &Seeds,
+    args: &CrawlStartArgs,
+    advice: &mut Vec<Advice>,
+) -> Result<CrawlAuth, CommandError> {
+    let urls: Vec<Url> = seeds.iter().map(|(u, _)| u.clone()).collect();
+    let mode = match args.mode {
+        Some(CrawlMode::Browser) => AuthMode::Browser,
+        Some(CrawlMode::Http) => AuthMode::Http,
+        None => AuthMode::Auto,
+    };
+    let auth = auth_of(sessions, chosen.reference.as_ref(), &urls, mode);
+    let name = chosen.used.name.as_deref().unwrap_or_default();
+    if mode == AuthMode::Browser && auth.using == auth::NOTHING {
+        return Err(CommandError::usage(
+            "session-no-credential",
+            format!("{}; nothing was sent", auth.how),
+        )
+        .with_fix(format!("teapot sessions show {}", shell_word(name))));
+    }
+    let seeds_n = u64::try_from(urls.len()).unwrap_or(u64::MAX);
+    if !auth.headers.is_empty() && auth.header_seeds < seeds_n && mode != AuthMode::Http {
+        advice.push(Advice::new(
+            AdviceLevel::Warn,
+            "seeds-outside-origins",
+            format!(
+                "{} of {seeds_n} seed(s) are not at session {name}'s origins ({}): a browser \
+                 crawl sends {} to none of their requests",
+                seeds_n - auth.header_seeds,
+                auth.origins.join(", "),
+                auth.headers.join(", ")
+            ),
+        ));
+    }
+    Ok(auth)
 }
 
 /// What a browser crawl adds to [`Prepared`] (bn-11yf).
@@ -614,6 +667,14 @@ fn dry_run(ctx: &EngineCtx, prepared: Prepared) -> Reply<CrawlReport> {
             AdviceLevel::Info,
             "mode-guess",
             guess::describe(&auto.pending),
+        ));
+    }
+    // bn-3pp4: how the session will authenticate in this mode.
+    if let Some(auth) = &prepared.stored.auth {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "session-auth",
+            auth.how.clone(),
         ));
     }
     for note in prepared.advice {
@@ -852,11 +913,14 @@ async fn run_browser(
     });
     let scope = env.scope.clone();
     let sessions = env.sessions.clone();
+    let header_sessions = env.sessions.clone();
     let browser_env = BrowserEnv {
         proxy,
         scope: Arc::new(move |url: &Url| host_in_scope(&scope, url)),
         clock: env.clock.clone(),
         logged_out: Box::new(move || sessions.listener_logged_out(proxy)),
+        // bn-3pp4: the listener's use of the session's headers.
+        headers: Box::new(move || header_sessions.listener_headers(proxy)),
     };
     let ran = browser::run_in_job(cx, browser_env, job, browser_plan, launcher, live).await;
     // The listener lives as long as the job's region; it closes when the
@@ -885,6 +949,34 @@ async fn wait_end(cx: &Cx, dir: &ProjectDir, id: u64, secs: u64) -> bool {
         sleep(cx.now(), POLL).await;
     }
     ended(dir, id)
+}
+
+/// bn-3pp4: the `--wait` error of crawl `id` when it ended because the
+/// origin answered `401` to the session's header (exit 2, as a logged-out
+/// end). Names the URL, never a value.
+fn header_rejected(id: u64, report: &CrawlReport) -> Option<CommandError> {
+    if report.reason.as_deref() != Some(crate::sessions::stage::HEADER_REJECTED) {
+        return None;
+    }
+    let at = report
+        .browser
+        .as_ref()
+        .and_then(|b| b.session_headers.as_ref())
+        .and_then(|h| h.rejected_at.as_deref())
+        .map_or_else(String::new, |u| format!(" at {}", clip(u)));
+    let session = report.session.name.as_deref().unwrap_or("the session");
+    Some(
+        CommandError::system(
+            crate::sessions::stage::HEADER_REJECTED,
+            format!(
+                "crawl {id} stopped: the origin answered 401{at} to session {session}'s header, \
+                 so it does not accept it; nothing more was sent to the session's origins; {} \
+                 page(s) were read",
+                report.pages
+            ),
+        )
+        .with_fix(format!("teapot sessions show {}", shell_word(session))),
+    )
 }
 
 async fn start(ctx: &EngineCtx, args: CrawlStartArgs) -> Result<Reply<CrawlReport>, CommandError> {
@@ -929,6 +1021,11 @@ async fn start(ctx: &EngineCtx, args: CrawlStartArgs) -> Result<Reply<CrawlRepor
             ),
         )
         .with_fix(format!("teapot crawl status {id}")));
+    }
+    if args.wait
+        && let Some(error) = header_rejected(id, &report)
+    {
+        return Err(error);
     }
     if args.wait
         && let Some(reason) = report
@@ -1019,6 +1116,7 @@ fn shown(row: &JobRow, engine: bool) -> CrawlReport {
                 robots: "list".to_owned(),
             },
             mode_guess: None,
+            auth: None,
         });
         let mut r = base(&stored);
         r.pages = row.counters.sent;

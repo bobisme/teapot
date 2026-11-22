@@ -395,6 +395,11 @@ pub struct CrawlReport {
     pub logged_out: Option<LoggedOutSeen>,
     /// Header names the session's origin rule kept off requests.
     pub withheld: Option<WithheldHeaders>,
+    // bn-3pp4: how the session authenticates.
+    /// How the crawl's session authenticates in its mode (names, never
+    /// values); absent on a crawl recorded before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<CrawlAuth>,
     /// When it started (RFC 3339); null with `--dry-run`.
     pub started: Option<String>,
     /// When it ended; null while it runs.
@@ -539,6 +544,55 @@ pub struct BrowserCrawl {
     pub sandbox: Option<crate::commands::browser::SandboxReport>,
     /// Every browser process group was ended and every profile removed.
     pub cleaned_up: Option<bool>,
+    // bn-3pp4: the session's headers, added by the job's listener.
+    /// What the job's listener did with the session's extra headers; absent
+    /// for a session without headers (or none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_headers: Option<SessionHeadersUsed>,
+}
+
+/// What a browser crawl's job listener did with the session's extra
+/// headers (bn-3pp4). Names and counts, never a value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionHeadersUsed {
+    /// The header names added.
+    pub names: Vec<String>,
+    /// Requests that got them (each to one of the session's origins).
+    pub applied: u64,
+    /// Of those, requests where the page had set one of the names itself:
+    /// its value was replaced by the session's (flow tag
+    /// `session-header-replaced`).
+    pub replaced: u64,
+    /// Requests to another origin, sent without them (flow tag
+    /// `session-origin`).
+    pub withheld: u64,
+    /// Requests to the session's origins refused after a `401`
+    /// (`session-header-rejected`).
+    pub refused: u64,
+    /// The URL that answered `401` to the headers, if one did (the crawl
+    /// then ended `session-header-rejected`).
+    pub rejected_at: Option<String>,
+}
+
+/// How the crawl's session authenticates in the crawl's mode (bn-3pp4).
+/// Names and counts, never a value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CrawlAuth {
+    /// `none` (no session), `anon`, `cookies`, `header`,
+    /// `cookies-and-header`, or `nothing` (a session with no cookie and no
+    /// header for the seeds).
+    pub using: String,
+    /// The session's cookies for the seeds' origins (browser mode: set in
+    /// the browser before the first page).
+    pub cookies: u64,
+    /// The session's extra header names.
+    pub headers: Vec<String>,
+    /// The origins the headers may go to.
+    pub origins: Vec<String>,
+    /// Seeds whose origin is one of those.
+    pub header_seeds: u64,
+    /// Where the credential is put on requests, in a sentence.
+    pub how: String,
 }
 
 /// bn-1lsm: what the retry rules (bn-k64x) did for a crawl. Every request
@@ -600,7 +654,13 @@ impl Command for CrawlStart {
          workers bypassed, and a page that never goes quiet is left at [crawl] quiet-max. \
          Browser mode is slow by design: one page costs about 25 loads. It has no re-login: \
          the first logged-out page ends it. The session's cookies for the seeds' origins go \
-         into the browser, never its headers. --headed shows the window. Every request \
+         into the browser before the first page; its extra headers (a bearer token) never \
+         do: the job's proxy listener adds them to each request for one of the session's \
+         origins (scheme, host and port), and to no other, and replaces (and counts) one \
+         the page set itself. A 401 to them ends the crawl (session-header-rejected) and \
+         nothing more goes to those origins; a session with no cookie and no header for \
+         the seeds is refused in browser mode (session-no-credential). The result's auth \
+         says how the session authenticates. --headed shows the window. Every request \
          goes through the session sender: --session NAME crawls as that session, `--session \
          anon` with no credentials, `--session none` with no session; without it the project \
          default (`teapot sessions use`) applies. Each request is judged by the scope and the \
@@ -623,8 +683,9 @@ impl Command for CrawlStart {
          links per page, the frontier and nested sitemaps are bounded, and the result says \
          what was cut. Units are the requests sent that count against a pass `requests` \
          ceiling, whether or not the pass has one; without one units_left is null. \
-         --dry-run shows the seeds, the settings and the units (and the \
-         browser's flags), and sends and launches nothing. Needs a running engine.",
+         --dry-run shows the seeds, the settings, how the session will authenticate \
+         and the units (and the browser's flags), and sends and launches nothing. Needs a \
+         running engine.",
     )
     .mutating()
     .sends()

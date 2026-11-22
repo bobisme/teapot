@@ -19,7 +19,10 @@
 //! job listener bound with [`Sessions::bind_listener`]; the main listener
 //! is never bound. Session cookies reach the crawl browser through CDP
 //! `Network.setCookie` (bn-11yf), not by editing its requests: its job
-//! listener is bound [`ListenerUse::LearnOnly`].
+//! listener is bound [`ListenerUse::LearnOnly`], or, for a session with
+//! extra headers, [`ListenerUse::Headers`] (bn-3pp4): the listener puts the
+//! headers on each request to the session's origins, so the value never
+//! reaches the browser.
 //!
 //! # What a send gets
 //!
@@ -197,8 +200,8 @@ use teapot_core::session::{ANON, ORIGIN_REFUSAL, SessionName, SessionRef};
 
 pub use csrf::{CsrfEdit, CsrfReport};
 pub use registry::{
-    JarChange, ListenerLoggedOut, ListenerUse, Persist, Sessions, SessionsStatus, WriterPersist,
-    merge_jar,
+    HEADER_REPLACED_TAG, HeaderEdit, HeaderRejected, JarChange, ListenerHeaders, ListenerLoggedOut,
+    ListenerUse, Persist, Sessions, SessionsStatus, WriterPersist, merge_jar,
 };
 
 use crate::replay::{
