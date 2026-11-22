@@ -72,6 +72,8 @@ pub(super) struct Inbox {
     pub done: Vec<Done>,
     /// The sessions the compare dialog chose.
     pub chosen: Option<Vec<String>>,
+    /// bn-29ty: the session the macro dialog chose (`anon`, `none` or a name).
+    pub macro_as: Option<String>,
     /// The ids of the running `authz compare` jobs.
     pub jobs: Option<Result<Vec<u64>, String>>,
 }

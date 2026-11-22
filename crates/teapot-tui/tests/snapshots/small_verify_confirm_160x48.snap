@@ -1,0 +1,48 @@
+ teapot  proxy ?  intercept -
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads
+             # Method  Host              Path                         St    Size Type      Time│ Request   Response   Timing   Notes
+                                                                                               │No flow selected
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+  ┌Confirm───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+  │                                                                                                                                                          │
+  │ Run `macros verify` (Run a macro twice and confirm it still works the second time)? It is destructive. What it sends: macro `checkout` will run 2 times  │
+  │ in one job (3 requests each run, 6 requests in all); steps 2, 3 change state on the target and are sent 2 times (4 state-changing sends). Sent as        │
+  │ session alice.                                                                                                                                           │
+  │                                                                                                                                                          │
+  │ [ Run ]  [ Cancel ]                                                                                                                                      │
+  │ y: Run   n, Esc or Enter: Cancel                                                                                                                         │
+  └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort

@@ -1,0 +1,24 @@
+ teapot  proxy ?  intercept -
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads
+             # Host       Path               St│ Request   Response   Timing   N
+                                               │No flow selected
+                                               │
+                                               │
+                                               │
+                                               │
+    ┌Waiting for a login───────────────────────────────────────────────────┐
+    │ waiting for a login as alice                                         │
+    │ Log in through the proxy now: the first login seen is captured. The  │
+    │ wait ends after 90 s.                                                │
+    │ Esc: stop waiting here (the engine's wait runs to its end).          │
+    │                                                                      │
+    │                                                                      │
+    └──────────────────────────────────────────────────────────────────────┘
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

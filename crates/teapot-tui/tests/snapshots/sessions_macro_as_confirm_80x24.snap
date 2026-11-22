@@ -1,0 +1,24 @@
+ teapot shop  proxy :8080  intercept -  session: alice
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads
+  Sessions   Matrix   Macros   Tab: next panel
+Name               Steps Status                 Logs in      Last run
+login-alice        2     verified               alice        2026-11-21T09:30:0…
+checkout           3     unverified (changed s… -            never
+
+
+  ┌Run macro─────────────────────────────────────────────────────────────────┐
+  │                                                                          │
+  │ Run macro checkout as carol? It runs steps 1-3 of checkout (3 sends);    │
+  │ steps 2, 3 change state. Its steps are real requests to the target.      │
+  │                                                                          │
+  │ [ Run ]  [ Cancel ]                                                      │
+  │ y: Run   n, Esc or Enter: Cancel                                         │
+  └──────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+Enter steps · r run (asks first)
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓←→ move  Tab panel  BackTab panel  ? help

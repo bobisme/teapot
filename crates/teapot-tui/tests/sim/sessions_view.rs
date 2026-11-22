@@ -899,13 +899,17 @@ fn the_macros_show_their_steps_and_a_run_confirm_names_the_state_changing_ones()
     assert_snapshot("sessions_macros_80x24", &small);
     assert_snapshot("sessions_macros_160x48", &sim.screen(LARGE.0, LARGE.1));
     sim.key(Key::char('r'));
+    // bn-29ty: the session is asked first (nothing is sent by it).
+    assert_eq!(sim.model().overlays().top(), Some("sessions.macro-as"));
+    assert_eq!(fake.calls("macros.run").len(), 0);
+    key(&mut sim, KeyCode::Enter);
     // The unconfirmed call's own words are the question.
     assert_eq!(sim.model().overlays().top(), Some("confirm"));
     let question = flat(&sim.screen(LARGE.0, LARGE.1));
     assert!(question.contains("Run macro checkout"), "{question}");
     assert!(question.contains("steps 2, 3 change state"), "{question}");
     assert!(
-        question.contains("as the default session, alice"),
+        question.contains("as alice (the default session)"),
         "{question}"
     );
     let runs = fake.calls("macros.run");
@@ -929,6 +933,8 @@ fn a_login_macro_runs_as_the_session_it_logs_in() {
     let (mut sim, _feed) = opened(&fake);
     key(&mut sim, KeyCode::BackTab);
     sim.key(Key::char('r'));
+    // bn-29ty: the dialog starts on the session the macro logs in.
+    key(&mut sim, KeyCode::Enter);
     assert_eq!(fake.calls("macros.run")[0].args["session"], "alice");
     sim.key(Key::char('n'));
     assert_eq!(
@@ -936,6 +942,121 @@ fn a_login_macro_runs_as_the_session_it_logs_in() {
         1,
         "no means nothing is sent"
     );
+}
+
+/// bn-29ty (S-A1): the macro run asks which session it is sent as: the dialog
+/// at both sizes, another stored session, `anon`, and no; the confirm names
+/// the session chosen, and only its yes sends.
+#[test]
+fn the_macro_run_lets_the_person_pick_the_session_before_the_confirm() {
+    let fake = Fake::default();
+    shop(&fake);
+    let (mut sim, _feed) = opened(&fake);
+    key(&mut sim, KeyCode::BackTab);
+    sim.key(Key::char('j'));
+    sim.key(Key::char('r'));
+    assert_eq!(sim.model().overlays().top(), Some("sessions.macro-as"));
+    assert_eq!(
+        fake.calls("macros.run").len(),
+        0,
+        "the dialog sends nothing"
+    );
+    let small = sim.screen(SMALL.0, SMALL.1);
+    assert_snapshot("sessions_macro_as_80x24", &small);
+    assert_snapshot("sessions_macro_as_160x48", &sim.screen(LARGE.0, LARGE.1));
+    let text = small.text();
+    assert!(text.contains("(*) alice (the default session)"), "{text}");
+    assert!(text.contains("anon"), "{text}");
+    assert!(text.contains("none"), "{text}");
+    // carol: two lines down from alice (bob is between).
+    sim.key(Key::char('j'));
+    sim.key(Key::char('j'));
+    key(&mut sim, KeyCode::Enter);
+    let runs = fake.calls("macros.run");
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].args["session"], "carol");
+    assert_eq!(runs[0].confirmation, Confirmation::None);
+    assert_eq!(sim.model().overlays().top(), Some("confirm"));
+    for (w, h) in [SMALL, LARGE] {
+        let question = flat(&sim.screen(w, h));
+        assert!(
+            question.contains("Run macro checkout as carol?"),
+            "{question}"
+        );
+        assert!(question.contains("steps 2, 3 change state"), "{question}");
+    }
+    assert_snapshot(
+        "sessions_macro_as_confirm_80x24",
+        &sim.screen(SMALL.0, SMALL.1),
+    );
+    // No: nothing is sent.
+    sim.key(Key::char('n'));
+    assert_eq!(fake.calls("macros.run").len(), 1);
+
+    // anon is a choice, and the yes sends as anon.
+    sim.key(Key::char('r'));
+    sim.key(Key::char('j'));
+    sim.key(Key::char('j'));
+    sim.key(Key::char('j'));
+    key(&mut sim, KeyCode::Enter);
+    let question = flat(&sim.screen(LARGE.0, LARGE.1));
+    assert!(
+        question.contains("Run macro checkout as anon (no credentials)?"),
+        "{question}"
+    );
+    sim.key(Key::char('y'));
+    let runs = fake.calls("macros.run");
+    assert_eq!(runs.len(), 3);
+    assert_eq!(runs[2].args["session"], "anon");
+    assert_eq!(runs[2].confirmation, Confirmation::Yes);
+
+    // Esc in the dialog sends nothing at all.
+    sim.key(Key::char('r'));
+    key(&mut sim, KeyCode::Esc);
+    assert_eq!(fake.calls("macros.run").len(), 3);
+    assert_eq!(sim.model().overlays().top(), None);
+}
+
+/// bn-29ty: a session or macro name in the macro dialog and its confirm is
+/// the person's text but still drawn escaped and cut.
+#[test]
+fn hostile_names_in_the_macro_dialog_and_its_confirm_are_escaped() {
+    let fake = Fake::default();
+    let long = "x".repeat(300);
+    fake.with(|e| {
+        e.sessions = vec![
+            session("a\u{1b}]0;pwn\u{7}b\u{202e}c", true, false, &[], None),
+            session(&long, false, false, &[], None),
+        ];
+        e.macros = vec![
+            json!({"name": "m\u{1b}[2Jx\u{200f}", "status": "unverified",
+            "steps": 1, "state_changing": 0, "last_run": null, "last_run_state": null,
+            "verified_cleared": false, "reason": null, "line": null, "column": null,
+            "error": null}),
+        ];
+    });
+    let (mut sim, _feed) = opened(&fake);
+    key(&mut sim, KeyCode::BackTab);
+    sim.key(Key::char('r'));
+    for _ in 0..2 {
+        for (w, h) in [SMALL, LARGE] {
+            let text = sim.screen(w, h).text();
+            for c in ['\u{1b}', '\u{7}', '\u{202e}', '\u{200f}'] {
+                assert!(!text.contains(c), "{c:?} in {text}");
+            }
+            assert!(!text.contains(&"x".repeat(150)), "an unbounded name");
+        }
+        // The long name, then the confirm.
+        sim.key(Key::char('j'));
+    }
+    key(&mut sim, KeyCode::Enter);
+    for (w, h) in [SMALL, LARGE] {
+        let text = sim.screen(w, h).text();
+        for c in ['\u{1b}', '\u{7}', '\u{202e}', '\u{200f}'] {
+            assert!(!text.contains(c), "{c:?} in {text}");
+        }
+        assert!(!text.contains(&"x".repeat(150)), "an unbounded name");
+    }
 }
 
 // ---- refusals ----------------------------------------------------------------------
@@ -987,6 +1108,8 @@ fn a_refusal_from_each_command_is_shown_with_its_reason_and_fix() {
     key(&mut sim, KeyCode::BackTab);
     fake.refuse("macros.run", refusal("ceiling-reached", "teapot pass show"));
     sim.key(Key::char('r'));
+    // bn-29ty: the session is chosen first.
+    key(&mut sim, KeyCode::Enter);
     expect(&sim, "ceiling-reached", "teapot pass show");
     // The reads: each panel says what failed.
     for command in ["sessions.list", "authz.matrix", "macros.list"] {

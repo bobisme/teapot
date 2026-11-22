@@ -193,7 +193,13 @@ pub fn open_with(app: &mut App, text: &str) -> Cmd<Msg> {
 /// asked.
 pub fn on_request(app: &mut App, request: Request) -> Cmd<Msg> {
     match request {
-        Request::Run(call) => actions::run_call(app, RUN, call),
+        Request::Run(call) => {
+            // bn-29ty: a capture that waits for a login says so until it answers.
+            if let Some(note) = super::result::waiting::for_call(&call) {
+                app.open(note);
+            }
+            actions::run_call(app, RUN, call)
+        }
         Request::Filter(text) => {
             crate::overlays::filter_bar::apply(app, &text).unwrap_or_else(|e| {
                 tracing::warn!("filter does not parse: {e}");

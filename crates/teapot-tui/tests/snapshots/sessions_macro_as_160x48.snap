@@ -1,0 +1,48 @@
+ teapot shop  proxy :8080  intercept -  session: alice
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads
+  Sessions   Matrix   Macros   Tab: next panel
+Name                           Steps  Status                         Logs in                  Last run
+login-alice                    2      verified                       alice                    2026-11-21T09:30:00Z (completed)
+checkout                       3      unverified (changed since)     -                        never
+
+
+
+
+
+
+
+
+
+
+
+
+                                          ┌Run the macro as which session?───────────────────────────────────────────┐
+                                          │ Macro: checkout                                                          │
+                                          │ Nothing is sent yet: the next dialog says what a run sends.              │
+                                          │ (*) alice (the default session)                                          │
+                                          │ ( ) bob (paused)                                                         │
+                                          │ ( ) carol                                                                │
+                                          │ ( ) anon (no credentials)                                                │
+                                          │ ( ) none (no session)                                                    │
+                                          │                                                                          │
+                                          │ Up/Down: choose   Enter: go on   Esc: cancel                             │
+                                          │                                                                          │
+                                          └──────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Enter steps · r run (asks first)
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓←→ move  Tab panel  BackTab panel  Enter open  c check  u use  R resume  a compare  s surprising  r run  ? help
