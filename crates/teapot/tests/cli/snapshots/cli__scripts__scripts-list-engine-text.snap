@@ -6,6 +6,8 @@ name             source   state      hooks             calls  errors  p95_us  no
 passive-headers  bundled  running    -                 0      0       -       -
 passive-cookies  bundled  running    -                 0      0       -       -
 passive-cors     bundled  running    -                 0      0       -       -
+passive-jwt      bundled  running    -                 0      0       -       -
+passive-csrf     bundled  running    -                 0      0       -       -
 broken           user     error      -                 0      0       -       nothing of this script runs
 dup              user     running    request (line 2)  0      0       -       -
 tagger           user     running    request (line 2)  0      0       -       -

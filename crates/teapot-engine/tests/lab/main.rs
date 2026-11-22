@@ -61,6 +61,7 @@ mod pass_gate_m2;
 mod pass_watch;
 mod passive_checks;
 mod passive_pack;
+mod passive_tokens;
 mod passthrough;
 mod pipeline;
 mod proxy_behaviour;

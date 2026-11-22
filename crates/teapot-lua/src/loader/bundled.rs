@@ -46,7 +46,14 @@ pub const ALL: &[Bundled] = &[
     // bn-3cr6: passive information disclosure and transport.
 
     // bn-zuh1: passive JWT and CSRF.
-
+    Bundled {
+        name: "passive-jwt",
+        text: include_str!("../../bundled/passive-jwt.lua"),
+    },
+    Bundled {
+        name: "passive-csrf",
+        text: include_str!("../../bundled/passive-csrf.lua"),
+    },
     // bn-1fcx: lead rules (per flow).
 
     // bn-1yet: active reflected XSS.
