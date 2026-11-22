@@ -75,14 +75,25 @@ jobs:
 
       - run: just deny
 
+  # bn-1sxt: the tests ran as one job and took 27 minutes (6 of them the build,
+  # 21 the tests on 4 slow cores). Now four jobs, side by side, each building
+  # the workspace and running one slice of the tests: `--partition hash:N/4`
+  # gives every test to exactly one slice, so every test still runs, once.
+  # The doctests run in slice 1. Dependencies and our two hot crates are
+  # optimised (Cargo.toml, notes/build-speed.md), which halves the CPU the
+  # tests need.
   test:
-    name: tests
+    name: tests ${{ matrix.slice }}
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     # A hang guard (bn-3g23): a stuck test once ran this job for 20 minutes.
     # nextest also kills a test at 5 minutes (.config/nextest.toml).
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        slice: ["1/4", "2/4", "3/4", "4/4"]
     steps:
       - uses: actions/checkout@v4
 
@@ -100,15 +111,19 @@ jobs:
           cache-on-failure: true
 
       # The `ci` profile of .config/nextest.toml: 8 test threads, a JUnit file.
-      - run: just test
+      - run: just test-slice ${{ matrix.slice }}
         env:
           NEXTEST_PROFILE: ci
+
+      # The doctests (nextest does not run them), once, in slice 1.
+      - run: just doctests
+        if: matrix.slice == '1/4'
 
       # Every test's time, to see what to cut next (and why a run failed).
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: junit
+          name: junit-${{ strategy.job-index }}
           path: target/nextest/ci/junit.xml
           if-no-files-found: ignore
 
