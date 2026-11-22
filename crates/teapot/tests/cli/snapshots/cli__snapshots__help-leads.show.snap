@@ -1,0 +1,61 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Show one lead: where, why it ranks, its flows and the command that follows it up
+
+Usage: teapot leads show [OPTIONS] <ID>
+
+Arguments:
+  <ID>  The lead's id (from `leads list`).
+
+Options:
+      --values  Print what the store holds without the print-time mask (level 2).
+  -h, --help    Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Shows the lead with this id: rule, state, rank and weight, the endpoint, the insertion point (its id and name, never a value), how many times it was raised, the rule's detail, the flows it was raised on as ids (`teapot flows show <id>` reads one), its follow-up command and, for a dismissed lead, the dismissals that cover it. Text is a page of at most 80 columns; --json has every field. The store holds text the engine redacted when the lead was raised; free text and JSON are masked again at print time. `--values` prints the stored text without that second mask: it is destructive level 2 (off a terminal it needs `--yes`) and recorded in the audit log without any value. An unknown id is an error with `teapot leads list` as the fix. Read-only; works with or without a running engine.
+
+Examples:
+  # Read a lead
+  teapot leads show 3
+
+  # As JSON for an agent
+  teapot leads show 3 --json
+
+  # Without the print-time mask (level 2, audited)
+  teapot leads show 3 --values --yes
+
+Agent workflow:
+  # Find the lead
+  teapot leads list
+
+  # Read it
+  teapot leads show 3 --json
+  {"lead":{"id":3,"rule":"lead.reflection","state":"open","rank":8.0,"endpoint":{"host":"app.example.test","method":"GET","path":"/search",...},"point":{"id":"query:q","name":"q"},"flows":[12],"follow_up":"teapot flows show 12",...},"advice":[{"level":"info","type":"next","message":"teapot flows show 12","command":"teapot flows show 12"}]}
+
+  # Follow it up
+  teapot flows show 12
+
+  # Keep it as a finding
+  teapot leads promote 3 --note "reflects in an attribute"
+
+Read-only; runs without an engine when none is running.
+Destructive (level 2): confirm with --yes when not at a terminal.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

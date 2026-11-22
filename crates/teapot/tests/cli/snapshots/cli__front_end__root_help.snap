@@ -24,6 +24,7 @@ Commands:
   hosts      add, list, remove, suggest
   intercept  off, on, queue, rules, status
   jobs       list, stop
+  leads      dismiss, list, promote, show
   lua        eval
   macros     check, create, list, record, remove, run, show, stop, verify
   params     list

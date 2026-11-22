@@ -266,8 +266,11 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::findings_export::FindingsExport>,
     // bn-29js: findings repro (without --verify).
     Registry::register::<teapot_api::commands::findings_repro::FindingsRepro>,
-    // bn-1ae3: leads list|show|dismiss|promote.
-
+    // bn-1ae3: leads list|show|dismiss (dismiss is `.offline()`); promote needs
+    // an engine: no line.
+    Registry::register::<teapot_api::commands::leads::LeadsList>,
+    Registry::register::<teapot_api::commands::leads::LeadsShow>,
+    Registry::register::<teapot_api::commands::leads::LeadsDismiss>,
     // bn-8gw9: scan status (from the store).
 
     // bn-1hcj: fuzz status|results (from the store).
@@ -451,7 +454,10 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-29js: findings repro.
     Registry::register::<teapot_api::commands::findings_repro::FindingsRepro>,
     // bn-1ae3: leads list|show|dismiss|promote.
-
+    Registry::register::<teapot_api::commands::leads::LeadsList>,
+    Registry::register::<teapot_api::commands::leads::LeadsShow>,
+    Registry::register::<teapot_api::commands::leads::LeadsDismiss>,
+    Registry::register::<teapot_api::commands::leads::LeadsPromote>,
     // bn-8gw9: scan start|status|stop.
 
     // bn-1hcj: fuzz start|status|results|stop.

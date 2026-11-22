@@ -68,7 +68,7 @@ pub const MAX_SCANNED: usize = 100_000;
 const GROUP_IDS: usize = 20;
 
 /// The width of a text page.
-const WIDTH: usize = 80;
+pub(crate) const WIDTH: usize = 80;
 
 /// The deepest JSON the print-time mask walks; below it a value is masked.
 const MASK_DEPTH: usize = 16;
@@ -155,11 +155,11 @@ fn lock_error(error: &LockError) -> CommandError {
     }
 }
 
-fn open_error(error: &OpenError) -> CommandError {
+pub(crate) fn open_error(error: &OpenError) -> CommandError {
     CommandError::system("project-unreadable", error.to_string()).with_fix("teapot projects verify")
 }
 
-fn sql_error(error: &impl std::fmt::Display) -> CommandError {
+pub(crate) fn sql_error(error: &impl std::fmt::Display) -> CommandError {
     CommandError::system("store-error", error.to_string()).with_fix("teapot projects verify")
 }
 
@@ -171,7 +171,7 @@ fn finding_error(error: &FindingError) -> CommandError {
     }
 }
 
-pub(super) fn reader(ctx: &impl ProjectCtx) -> Result<Connection, CommandError> {
+pub(crate) fn reader(ctx: &impl ProjectCtx) -> Result<Connection, CommandError> {
     let dir = existing(ctx)?;
     open::open_read(&dir).map_err(|e| open_error(&e))
 }
@@ -326,20 +326,20 @@ pub(super) fn find(conn: &Connection, target: &Target) -> Result<Option<FindingR
 // ---- Masking and text -------------------------------------------------------------
 
 /// The print-time mask: the export redaction rules over free text and JSON.
-struct Mask {
+pub(crate) struct Mask {
     on: bool,
     redactor: Redactor,
 }
 
 impl Mask {
-    fn new(on: bool) -> Self {
+    pub(crate) fn new(on: bool) -> Self {
         Self {
             on,
             redactor: Redactor::standard(),
         }
     }
 
-    fn text(&self, text: &str) -> String {
+    pub(crate) fn text(&self, text: &str) -> String {
         if self.on {
             self.redactor.text(text)
         } else {
@@ -347,7 +347,7 @@ impl Mask {
         }
     }
 
-    fn json(&self, value: &Value) -> Value {
+    pub(crate) fn json(&self, value: &Value) -> Value {
         if self.on {
             self.walk(value, 0)
         } else {
@@ -387,7 +387,7 @@ impl Mask {
 
 /// `text` as printable ASCII on one line: whitespace runs are one space,
 /// everything else that is not printable ASCII is `\u{..}`.
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut space = false;
     for c in text.chars() {
@@ -413,7 +413,7 @@ fn plain(text: &str) -> String {
 
 /// `text` (plain) broken at spaces into lines of at most `width`; a word
 /// longer than that is cut.
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
     for mut word in text.split(' ').filter(|w| !w.is_empty()) {
@@ -446,7 +446,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 
 /// A JSON value on one line: scalars as they are, containers as
 /// `key=value, ...` and `(a; b)`.
-fn compact(value: &Value) -> String {
+pub(crate) fn compact(value: &Value) -> String {
     match value {
         Value::Null => "-".to_owned(),
         Value::String(s) => plain(s),
@@ -475,7 +475,7 @@ fn compact(value: &Value) -> String {
 
 // ---- Rows -----------------------------------------------------------------------
 
-fn time_text(at: OffsetDateTime) -> String {
+pub(crate) fn time_text(at: OffsetDateTime) -> String {
     at.format(&Rfc3339).unwrap_or_default()
 }
 
@@ -828,7 +828,7 @@ fn evidence_flow(row: &EvidenceRow, mask: &Mask) -> EvidenceFlow {
     }
 }
 
-fn section(page: &mut String, title: &str, body: &str) {
+pub(crate) fn section(page: &mut String, title: &str, body: &str) {
     if body.is_empty() {
         return;
     }
@@ -840,7 +840,7 @@ fn section(page: &mut String, title: &str, body: &str) {
 
 /// One `label  value` line of the page's header, the value wrapped under
 /// itself.
-fn fact(page: &mut String, label: &str, value: &str) {
+pub(crate) fn fact(page: &mut String, label: &str, value: &str) {
     const LABEL: usize = 13;
     let mut lines = wrap(&plain(value), WIDTH - 2 - LABEL).into_iter();
     let _ = writeln!(

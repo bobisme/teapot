@@ -958,6 +958,38 @@ expression: pretty(&listing)
       "summary": "Print a finding's reproduction as teapot and curl commands; --verify resends it once"
     },
     {
+      "command": "leads list",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "leads.list",
+      "streaming": false,
+      "summary": "List leads, ranked: what to look at next, with the command that follows it up"
+    },
+    {
+      "command": "leads show",
+      "destructive": 2,
+      "effect": "read-only",
+      "name": "leads.show",
+      "streaming": false,
+      "summary": "Show one lead: where, why it ranks, its flows and the command that follows it up"
+    },
+    {
+      "command": "leads dismiss",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "leads.dismiss",
+      "streaming": false,
+      "summary": "Dismiss a lead, or a rule on one endpoint, or a rule everywhere"
+    },
+    {
+      "command": "leads promote",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "leads.promote",
+      "streaming": false,
+      "summary": "Promote a lead to a finding, with your note"
+    },
+    {
       "command": "flows race",
       "destructive": 2,
       "effect": "mutating",

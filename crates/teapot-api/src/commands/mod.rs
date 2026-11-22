@@ -252,7 +252,10 @@ pub const ALL: &[Describe] = &[
     // bn-29js: findings repro.
     CommandInfo::of::<findings_repro::FindingsRepro>,
     // bn-1ae3: leads list|show|dismiss|promote.
-
+    CommandInfo::of::<leads::LeadsList>,
+    CommandInfo::of::<leads::LeadsShow>,
+    CommandInfo::of::<leads::LeadsDismiss>,
+    CommandInfo::of::<leads::LeadsPromote>,
     // bn-8gw9: scan start|status|stop.
 
     // bn-1hcj: fuzz start|status|results|stop.

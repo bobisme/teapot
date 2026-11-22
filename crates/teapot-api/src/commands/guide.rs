@@ -893,6 +893,22 @@ pub const TOPICS: &[Topic] = &[
                 "teapot sitemap show app.example.test",
             ),
             // bn-1ae3: leads list|show|dismiss|promote.
+            step(
+                "The leads, best first: the top one's follow-up command is the Next line",
+                "teapot leads list",
+            ),
+            step(
+                "Read one: where, why it ranks, the flows it was raised on",
+                "teapot leads show 1",
+            ),
+            step(
+                "Not worth a look: hide it, or its rule on this endpoint, or its rule everywhere",
+                "teapot leads dismiss 1 --scope endpoint --reason \"static page\"",
+            ),
+            step(
+                "Worth keeping: promote it to a finding with your note",
+                "teapot leads promote 1 --note \"reflects in an attribute\"",
+            ),
         ],
     },
     Topic {
