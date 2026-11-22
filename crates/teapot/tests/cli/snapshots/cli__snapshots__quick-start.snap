@@ -62,6 +62,10 @@ Commands:
   teapot flows tag               Add or remove tags on flows
   teapot flows tail              Stream flows as they finish
   teapot flows values            List the distinct tags, sessions or hosts
+  teapot fuzz results            Show the rows of a fuzz run, sorted by any column
+  teapot fuzz start              Send variations of one recorded request and tabulate the answers
+  teapot fuzz status             Show a fuzz run's progress or result
+  teapot fuzz stop               Stop a running fuzz run and show how it ended
   teapot guide                   Walk through a task, command by command
   teapot hosts add               Pin a name to addresses
   teapot hosts list              List pinned names

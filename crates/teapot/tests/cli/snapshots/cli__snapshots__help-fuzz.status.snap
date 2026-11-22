@@ -1,0 +1,53 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Show a fuzz run's progress or result
+
+Usage: teapot fuzz status [OPTIONS] [JOB]
+
+Arguments:
+  [JOB]  The fuzz job's id; default: the latest fuzz job.
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Shows one fuzz run: its state, the positions and payload sources, the requests planned, sent and refused, the rows stored, how many matched and how many differed from the baseline, the commonest statuses, the units and the pass's units left, start and end, and the command that shows the rows. With no job id, the latest fuzz job. It reads the job's row and the result rows' counts only, never the flows, so it is cheap to call often. Works with or without a running engine (without one, a run left running is shown as interrupted).
+
+Examples:
+  # The latest fuzz run
+  teapot fuzz status
+
+  # One run, as JSON
+  teapot fuzz status 9 --json
+
+Agent workflow:
+  # Start a run
+  teapot fuzz start 412 --at query:id --payloads range:1-1000
+
+  # Watch it
+  teapot fuzz status --json
+  {"fuzz":{"job":9,"state":"running","planned":1000,"sent":212,"rows":209,"matched":1,...}}
+
+  # Read the rows
+  teapot fuzz results --matched
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

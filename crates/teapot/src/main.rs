@@ -136,6 +136,14 @@ fn read_inputs(command: &str, args: &mut serde_json::Value) -> Result<(), Comman
         })?;
         teapot_api::commands::sessions::resolve_input(args, &mut std::io::stdin().lock(), &cwd)?;
     }
+    // bn-1hcj: `fuzz start --raw FILE` and a relative `--payloads` file are
+    // the caller's, not the engine's.
+    if command == teapot_api::commands::fuzz::START {
+        let cwd = std::env::current_dir().map_err(|e| {
+            CommandError::system("cwd-unreadable", format!("working directory: {e}"))
+        })?;
+        teapot_api::commands::fuzz::resolve_input(args, &cwd);
+    }
     Ok(())
 }
 

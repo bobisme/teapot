@@ -7,3 +7,1319 @@
 //!
 //! Owner: bn-1hcj (M5, notes/m5-layout.md). Types:
 //! `teapot_api::commands::fuzz`.
+//!
+//! # `start`
+//!
+//! Everything that can be checked is checked before a job exists, in this
+//! order, each refusal a usage error naming the fix: the options; the
+//! `--payloads` sources, `--match` and `--extract` (parsed, not yet run); the
+//! positions (`--at` against the flow's points, or the `--raw-file` template); the
+//! method (`state-changing`: not GET or HEAD needs `--methods all`, which is
+//! level 2); the session; the payload lists (opened, counted exactly, bounded
+//! in bytes); the budget. Then the job starts from a task on the engine's
+//! runtime, so the command answers with the job id at once and a client that
+//! goes away leaves the run going; `--wait` polls (counted in polls, never the
+//! wall clock) until the job's end row is written.
+//!
+//! # `status` and `results` are cheap
+//!
+//! They read the job's row, the result rows' counts and one page of rows from
+//! the store; never a flow. A finished run reads the same way with or without
+//! an engine.
+
+use std::fmt::Write as _;
+use std::fs::File;
+use std::future::Future;
+use std::io::{self, Read as _};
+use std::path::Path;
+use std::time::Duration;
+
+use asupersync::Cx;
+use asupersync::channel::oneshot;
+use asupersync::time::sleep;
+use hallpass::stamp;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use teapot_api::commands::fuzz::{
+    BASELINE_SAMPLES, DEFAULT_LIMIT, FuzzPosition, FuzzReport, FuzzResults, FuzzResultsArgs,
+    FuzzResultsCommand, FuzzRow, FuzzSort, FuzzStart, FuzzStartArgs, FuzzStatus, FuzzStatusArgs,
+    FuzzStop, FuzzStopArgs, JOB_KIND, MAX_BASELINE, Methods, StatusCount, reasons,
+};
+use teapot_api::commands::sessions::SessionUsed;
+use teapot_api::registry::{
+    Advice, AdviceLevel, CommandError, ErrorClass, Failure as _, Handler, Reply, reason,
+};
+use teapot_core::flow::{
+    BodyRef, Completeness, Destination, Flow, FlowId, Headers, Request, Scheme, Timing, WireBytes,
+};
+use teapot_core::fuzz::payloads::{
+    FileInput, FileOpener, MAX_PAYLOADS, Payload, PayloadError, PayloadSpec, is_project_secret_path,
+};
+use teapot_core::fuzz::rules::{ExtractRule, MatchRule, Mode, Shape};
+use teapot_core::html::Url;
+use teapot_core::points::spec::{Spec, Template};
+use teapot_core::session::SessionRef;
+use teapot_store::fuzz::{self as results, Query, Sort, Totals};
+use teapot_store::jobs::{self as store, ENGINE_CRASHED, JobFilter, JobRow, JobState};
+use teapot_store::open;
+use teapot_store::project::ProjectDir;
+use teapot_store::record::MessageKind;
+use time::OffsetDateTime;
+
+use super::Offline;
+use super::flows::{open_reader, shell_word, written};
+use super::flows_replay::{destination, incomplete, resolve, stored_body};
+use super::jobs::JobsCtx;
+use super::projects::existing;
+use super::session_flag::choose;
+use crate::authz::is_safe_method;
+use crate::clock::Clock as _;
+use crate::engine::EngineCtx;
+use crate::fuzz::build::{PointSet, Positions, point_options};
+use crate::fuzz::{Env, MAX_LIST_BYTES, Plan, Refusal, RunOutcome, Stop, StoreSink, Target, run};
+use crate::jobs::{JobSpec, StartError};
+use crate::stop::JobId;
+
+/// How often `--wait` and `fuzz stop` look whether the job ended.
+pub const POLL: Duration = Duration::from_millis(25);
+
+/// How long `fuzz stop` waits for the end row.
+pub const STOP_WAIT_SECS: u64 = 10;
+
+/// `--wait` gives up this long after the run's time budget.
+const WAIT_GRACE_SECS: u64 = 60;
+
+/// Bytes of target text quoted in a message or shown as a path.
+const CLIP: usize = 200;
+
+/// Largest `--limit`.
+const MAX_LIMIT: u64 = results_max_page();
+
+const fn results_max_page() -> u64 {
+    teapot_store::fuzz::MAX_PAGE as u64
+}
+
+fn clip(text: &str) -> String {
+    let mut out: String = text
+        .chars()
+        .take(CLIP)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    if text.chars().count() > CLIP {
+        out.push_str("...");
+    }
+    out
+}
+
+fn at(ns: i64) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ns))
+        .unwrap_or_else(|_| OffsetDateTime::new_utc(time::Date::MIN, time::Time::MIDNIGHT))
+}
+
+fn usage(reason: &'static str, message: impl Into<String>) -> CommandError {
+    CommandError::usage(reason, message).with_fix("teapot fuzz start --help")
+}
+
+/// What the job row's `settings` hold: everything about a run that does not
+/// change while it goes on.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Stored {
+    session: SessionUsed,
+    flow: Option<u64>,
+    method: String,
+    path: String,
+    mode: String,
+    source: String,
+    positions: Vec<FuzzPosition>,
+    payloads: Vec<String>,
+    planned: u64,
+    baseline_samples: u64,
+    max_requests: u64,
+    state_changing: u64,
+    #[serde(rename = "match")]
+    matching: Option<String>,
+    extract: Vec<String>,
+    notes: Vec<String>,
+}
+
+/// A run's report with nothing happened yet.
+fn base(stored: &Stored) -> FuzzReport {
+    FuzzReport {
+        job: None,
+        state: "planned".to_owned(),
+        reason: None,
+        session: stored.session.clone(),
+        flow: stored.flow,
+        method: stored.method.clone(),
+        path: stored.path.clone(),
+        mode: stored.mode.clone(),
+        source: stored.source.clone(),
+        positions: stored.positions.clone(),
+        payloads: stored.payloads.clone(),
+        planned: stored.planned,
+        baseline_samples: stored.baseline_samples,
+        max_requests: stored.max_requests,
+        units: 0,
+        units_left: None,
+        within_ceiling: None,
+        state_changing: stored.state_changing,
+        sent: 0,
+        rows: 0,
+        matched: 0,
+        different: 0,
+        refused: 0,
+        unknown: 0,
+        skipped: 0,
+        statuses: Vec::new(),
+        matching: stored.matching.clone(),
+        extract: stored.extract.clone(),
+        started: None,
+        ended: None,
+        results: String::new(),
+        notes: stored.notes.clone(),
+    }
+}
+
+// ---- start: the checks before the job -------------------------------------------------
+
+/// Everything decided before a send.
+struct Prepared {
+    stored: Stored,
+    plan: Plan,
+    spec: JobSpec,
+    session: Option<SessionRef>,
+    max_time_secs: u64,
+    would_send: u64,
+    ceiling_left: Option<u64>,
+    advice: Vec<Advice>,
+}
+
+/// The command a person would run to start the same run with `extra`
+/// words, every value quoted for a shell.
+fn rerun(args: &FuzzStartArgs, extra: &str) -> String {
+    let mut line = format!("teapot fuzz start {}", shell_word(&args.target));
+    for spec in &args.at {
+        let _ = write!(line, " --at {}", shell_word(spec));
+    }
+    if let Some(raw) = &args.raw_file {
+        let _ = write!(line, " --raw-file {}", shell_word(raw));
+    }
+    for source in &args.payloads {
+        let _ = write!(line, " --payloads {}", shell_word(source));
+    }
+    if args.mode != Mode::Sniper {
+        let _ = write!(line, " --mode {}", args.mode);
+    }
+    if let Some(rule) = &args.matching {
+        let _ = write!(line, " --match {}", shell_word(rule));
+    }
+    for rule in &args.extract {
+        let _ = write!(line, " --extract {}", shell_word(rule));
+    }
+    if let Some(n) = args.max_requests {
+        let _ = write!(line, " --max-requests {n}");
+    }
+    if let Some(name) = &args.session {
+        let _ = write!(line, " --session {}", shell_word(name));
+    }
+    if !extra.is_empty() {
+        line.push(' ');
+        line.push_str(extra);
+    }
+    line
+}
+
+/// Opens payload files with `std::fs` (the contract of
+/// [`teapot_core::fuzz::payloads::FileOpener`]): symlinks resolved and the
+/// result refused inside a `.teapot/` directory, regular files only.
+struct FsOpener;
+
+impl FileOpener for FsOpener {
+    fn open<'a>(&'a self, path: &Path) -> io::Result<FileInput<'a>> {
+        let resolved = std::fs::canonicalize(path)?;
+        if is_project_secret_path(&resolved) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let meta = std::fs::metadata(&resolved)?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        Ok(FileInput {
+            reader: Box::new(File::open(&resolved)?),
+            len: Some(meta.len()),
+        })
+    }
+}
+
+/// The `--raw-file`, at most [`teapot_core::points::spec::template::MAX_TEMPLATE`]
+/// bytes.
+fn read_template(path: &str) -> Result<Vec<u8>, CommandError> {
+    let bad = |why: String| {
+        CommandError::usage(reasons::BAD_RAW, why).with_fix("teapot fuzz start --help")
+    };
+    let path = Path::new(path);
+    if is_project_secret_path(path) {
+        return Err(bad(format!(
+            "{}: a template may not be inside .teapot/ (it holds the project's secrets)",
+            clip(&path.display().to_string())
+        )));
+    }
+    let resolved = std::fs::canonicalize(path).map_err(|e| {
+        bad(format!(
+            "cannot read {}: {}",
+            clip(&path.display().to_string()),
+            e.kind()
+        ))
+    })?;
+    if is_project_secret_path(&resolved) {
+        return Err(bad(format!(
+            "{}: a template may not be inside .teapot/ (it holds the project's secrets)",
+            clip(&path.display().to_string())
+        )));
+    }
+    let mut bytes = Vec::new();
+    File::open(&resolved)
+        .map_err(|e| bad(format!("cannot open the template: {}", e.kind())))?
+        .take(teapot_core::points::spec::template::MAX_TEMPLATE as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| bad(format!("cannot read the template: {}", e.kind())))?;
+    Ok(bytes)
+}
+
+/// A list returned by a Lua command, as payloads.
+fn payloads_of(name: &str, value: &Value) -> Result<Vec<Payload>, String> {
+    let Value::Array(items) = value else {
+        return Err(format!(
+            "cmd:{name} returned something that is not a list of strings or numbers"
+        ));
+    };
+    items
+        .iter()
+        .take(MAX_PAYLOADS)
+        .map(|item| match item {
+            Value::String(s) => Ok(s.clone().into_bytes()),
+            Value::Number(n) => Ok(n.to_string().into_bytes()),
+            _ => Err(format!(
+                "cmd:{name} returned a list with an item that is not a string or a number"
+            )),
+        })
+        .collect()
+}
+
+fn payload_error(e: &PayloadError) -> CommandError {
+    usage(reasons::BAD_PAYLOADS, e.to_string())
+}
+
+/// Parses the sources, runs the `cmd:` ones, opens the rest and collects
+/// every list, exactly and within [`MAX_LIST_BYTES`] in all.
+async fn collect_lists(
+    ctx: &EngineCtx,
+    sources: &[String],
+    notes: &mut Vec<String>,
+) -> Result<Vec<Vec<Payload>>, CommandError> {
+    let specs: Vec<PayloadSpec> = sources
+        .iter()
+        .map(|s| PayloadSpec::parse(s).map_err(|e| payload_error(&e)))
+        .collect::<Result<_, _>>()?;
+    // A `cmd:` source is a script command: it runs here, once, before the
+    // run (the engine's Lua call is async and the source's generator seam is
+    // not).
+    let mut generated: Vec<(String, Vec<Payload>)> = Vec::new();
+    for spec in &specs {
+        if let PayloadSpec::Cmd(name) = spec
+            && !generated.iter().any(|(n, _)| n == name)
+        {
+            let envelope = ctx.lua.run_command(name, json!({})).await.map_err(|e| {
+                usage(
+                    reasons::BAD_PAYLOADS,
+                    format!("cmd:{name}: {}", e.message()),
+                )
+            })?;
+            let list = payloads_of(name, &envelope.value)
+                .map_err(|why| usage(reasons::BAD_PAYLOADS, why))?;
+            generated.push((name.clone(), list));
+        }
+    }
+    let generator = |name: &str| -> Result<Vec<Payload>, String> {
+        generated
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, list)| list.clone())
+            .ok_or_else(|| format!("cmd:{name} was not run"))
+    };
+    let mut lists = Vec::new();
+    let mut bytes = 0usize;
+    for (spec, source) in specs.iter().zip(sources) {
+        let mut opened = spec
+            .open(&FsOpener, Some(&generator))
+            .map_err(|e| payload_error(&e))?;
+        let mut list = Vec::new();
+        for payload in opened.by_ref() {
+            bytes = bytes.saturating_add(payload.len());
+            if bytes > MAX_LIST_BYTES {
+                return Err(usage(
+                    reasons::PAYLOADS_TOO_LARGE,
+                    format!(
+                        "the payload lists hold more than {MAX_LIST_BYTES} bytes in all (at {}): use shorter lists",
+                        clip(source)
+                    ),
+                ));
+            }
+            list.push(payload);
+        }
+        for note in opened.notes() {
+            notes.push(format!("{}: {note}", clip(source)));
+        }
+        lists.push(list);
+    }
+    Ok(lists)
+}
+
+/// The stored body of `flow`'s request, whole, or why it is not.
+fn request_body(
+    reader: &teapot_store::query::FlowReader,
+    id: FlowId,
+    flow: &Flow,
+) -> Result<Option<Vec<u8>>, CommandError> {
+    let Some(body) = &flow.request.body else {
+        return Ok(None);
+    };
+    if body.completeness != Completeness::Complete {
+        return Err(incomplete(body.completeness).with_fix(format!("teapot flows show {id}")));
+    }
+    match &body.content {
+        BodyRef::Bytes(held) => Ok(Some(held.as_bytes().to_vec())),
+        _ => stored_body(reader, id, MessageKind::Request),
+    }
+}
+
+/// A request with nothing in it, for a template that names no flow.
+fn empty_request(now: OffsetDateTime) -> Request {
+    Request {
+        line: None,
+        headers: Headers::new(),
+        body: None,
+        trailers: None,
+        raw_head: WireBytes::default(),
+        anomalies: Vec::new(),
+        timing: Timing::starting(now),
+    }
+}
+
+/// `scheme://host:port` of an `http(s)` URL as a destination.
+fn url_destination(text: &str) -> Result<Destination, CommandError> {
+    let bad = || {
+        usage(
+            reasons::BAD_TARGET,
+            format!(
+                "`{}` is not an http:// or https:// URL, and not a flow",
+                clip(text)
+            ),
+        )
+    };
+    let url = Url::parse(text).map_err(|_| bad())?;
+    let scheme = match url.scheme() {
+        "http" => Scheme::Http,
+        "https" => Scheme::Https,
+        _ => return Err(bad()),
+    };
+    let host = url.host_str().ok_or_else(bad)?;
+    let port = url.port_or_known_default().ok_or_else(bad)?;
+    Destination::of_authority(format!("{host}:{port}").as_bytes(), scheme).ok_or_else(bad)
+}
+
+/// The method word of a raw request text.
+fn method_of(bytes: &[u8]) -> String {
+    let end = bytes
+        .iter()
+        .position(u8::is_ascii_whitespace)
+        .unwrap_or(bytes.len())
+        .min(16);
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+fn check_options(args: &FuzzStartArgs) -> Result<(), CommandError> {
+    let bad = |why: String| usage(reasons::BAD_OPTION, why);
+    if args.baseline.is_some_and(|n| n > MAX_BASELINE) {
+        return Err(bad(format!("--baseline takes 0 to {MAX_BASELINE}")));
+    }
+    if args.max_requests == Some(0) {
+        return Err(bad("--max-requests must be at least 1".to_owned()));
+    }
+    if args.max_time == Some(0) {
+        return Err(bad("--max-time must be at least 1 second".to_owned()));
+    }
+    if args.rate == Some(0) {
+        return Err(bad("--rate must be at least 1".to_owned()));
+    }
+    if args.raw_file.is_some() && !args.at.is_empty() {
+        return Err(bad(
+            "--at and --raw-file are two ways to name positions: give one".to_owned(),
+        ));
+    }
+    if args.raw_file.is_none() && args.at.is_empty() {
+        return Err(usage(
+            reasons::NO_POSITION,
+            "no position to fuzz: give --at (`query:id`, `json:user.role`, `header:X-Api`, ...) or a --raw-file template with § markers",
+        ));
+    }
+    if args.payloads.is_empty() {
+        return Err(usage(
+            reasons::BAD_PAYLOADS,
+            "no payloads: give --payloads (a file, range:1-100, list:NAME or cmd:NAME)",
+        ));
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one ordered sequence of refusals; each step needs the one before"
+)]
+async fn prepare(ctx: &EngineCtx, args: &FuzzStartArgs) -> Result<Prepared, CommandError> {
+    check_options(args)?;
+    // Parsed first: a typo costs no store read.
+    let matching = args
+        .matching
+        .as_deref()
+        .map(|text| {
+            MatchRule::parse(text).map_err(|e| {
+                usage(reasons::BAD_MATCH, format!("--match: {e}"))
+                    .with_fix("teapot fuzz start --help")
+            })
+        })
+        .transpose()?;
+    let extract = ExtractRule::parse_all(&args.extract)
+        .map_err(|e| usage(reasons::BAD_EXTRACT, e.to_string()))?;
+    let specs =
+        Spec::parse_all(&args.at).map_err(|e| usage(reasons::BAD_AT, format!("--at: {e}")))?;
+    let template = args
+        .raw_file
+        .as_deref()
+        .map(|path| {
+            let bytes = read_template(path)?;
+            Template::parse(&bytes).map_err(|e| {
+                CommandError::usage(reasons::BAD_RAW, format!("--raw-file: {e}"))
+                    .with_fix("teapot fuzz start --help")
+            })
+        })
+        .transpose()?;
+    if let Some(t) = &template
+        && t.is_empty()
+    {
+        return Err(usage(
+            reasons::NO_POSITION,
+            "the --raw-file template has no § marker: mark each position with a pair, `§default§`",
+        ));
+    }
+    let mut notes = Vec::new();
+    let lists = collect_lists(ctx, &args.payloads, &mut notes).await?;
+
+    // The request and where it goes.
+    let now = ctx.clock.now_utc();
+    let by_url = template.is_some() && args.target.contains("://");
+    let (target, positions, method) = if by_url {
+        let template = template
+            .ok_or_else(|| CommandError::system(reason::INTERNAL, "a template went missing"))?;
+        let destination = url_destination(&args.target)?;
+        let defaults = template.render_defaults();
+        let method = method_of(&defaults);
+        let listed = format!("{} {}", clip(&method), destination.host);
+        (
+            Target {
+                flow: None,
+                request: empty_request(now),
+                body: None,
+                destination,
+                listed,
+            },
+            Positions::Template(template),
+            method,
+        )
+    } else {
+        let written = written(ctx).await?;
+        let reader = open_reader(ctx)?;
+        let (id, flow, _) = resolve(&reader, &written, &args.target)
+            .map_err(|e| usage(reasons::BAD_TARGET, e.message().to_owned()))?;
+        let body = request_body(&reader, id, &flow)?;
+        drop(reader);
+        let (flow_method, flow_target) = flow.request.line.as_ref().map_or_else(
+            || (String::new(), String::new()),
+            |l| {
+                (
+                    String::from_utf8_lossy(l.method.as_bytes()).into_owned(),
+                    String::from_utf8_lossy(l.target.as_bytes()).into_owned(),
+                )
+            },
+        );
+        let destination = destination(id, &flow)?;
+        let positions = if let Some(template) = template {
+            Positions::Template(template)
+        } else {
+            let mut set = PointSet::of(&flow.request, body.as_deref(), point_options(&args.at));
+            set.choose(&specs).map_err(|e| {
+                usage(reasons::BAD_AT, format!("--at: {e}"))
+                    .with_fix(format!("teapot params list --host {}", destination.host))
+            })?;
+            Positions::Points(set)
+        };
+        // A template's method is the template's own, not the flow's.
+        let method = match &positions {
+            Positions::Template(t) => method_of(&t.render_defaults()),
+            Positions::Points(_) => flow_method.clone(),
+        };
+        let listed = format!("{} {}", clip(&flow_method), clip(&flow_target));
+        (
+            Target {
+                flow: Some(id),
+                request: flow.request,
+                body,
+                destination,
+                listed,
+            },
+            positions,
+            method,
+        )
+    };
+    let path = target
+        .listed
+        .split_once(' ')
+        .map_or_else(|| target.listed.clone(), |(_, rest)| rest.to_owned());
+
+    // The method: every payload repeats the action.
+    if args.methods == Methods::Get && !is_safe_method(&method) {
+        return Err(CommandError::usage(
+            reasons::STATE_CHANGING,
+            format!(
+                "the request is a {} request: every payload would repeat it, and a method other than GET or HEAD may change state on the target each time",
+                clip(&method)
+            ),
+        )
+        .with_fix(rerun(args, "--methods all --yes")));
+    }
+
+    // The session (a raw template takes none from the default).
+    let raw = matches!(positions, Positions::Template(_));
+    let chosen = choose(ctx.sessions.sessions(), args.session.as_deref(), raw)?;
+
+    // The shape and the budget.
+    let lens: Vec<usize> = lists.iter().map(Vec::len).collect();
+    let shape = Shape::new(args.mode, positions.len(), lens)
+        .map_err(|e| usage(reasons::BAD_MODE, e.to_string()))?;
+    let baseline = args.baseline.unwrap_or(BASELINE_SAMPLES);
+    let planned = shape.total();
+    let estimate = baseline.saturating_add(planned);
+    let job_plan = ctx.jobs.plan(estimate, args.max_requests);
+    let max_requests = job_plan.max_requests;
+    if max_requests <= baseline {
+        return Err(usage(
+            reasons::BUDGET_TOO_SMALL,
+            format!(
+                "--max-requests {max_requests} leaves no payload after the {baseline} answers to the original: give more than {baseline}, or --baseline 0"
+            ),
+        )
+        .with_fix(rerun(args, "--baseline 0")));
+    }
+    let would_send = job_plan
+        .would_send
+        .min(crate::fuzz::MAX_ROWS.saturating_add(baseline));
+    let state_changing = if is_safe_method(&method) {
+        0
+    } else {
+        would_send
+    };
+    if planned > max_requests - baseline {
+        notes.push(format!(
+            "the lists make {planned} request(s) and the budget has room for {}: the run ends `budget` after that",
+            max_requests - baseline
+        ));
+    }
+    let max_time_secs = ctx
+        .jobs
+        .budget(args.max_requests, args.max_time.map(Duration::from_secs))
+        .max_time
+        .as_secs();
+
+    let stored = Stored {
+        session: chosen.used.clone(),
+        flow: target.flow.map(|f| f.0),
+        method: clip(&method),
+        path,
+        mode: args.mode.as_str().to_owned(),
+        source: positions.source().to_owned(),
+        positions: positions.describe(),
+        payloads: args.payloads.iter().map(|p| clip(p)).collect(),
+        planned,
+        baseline_samples: baseline,
+        max_requests,
+        state_changing,
+        matching: matching.as_ref().map(|m| m.text().to_owned()),
+        extract: extract.iter().map(|e| e.name().to_owned()).collect(),
+        notes,
+    };
+    let mut spec = JobSpec::new(JOB_KIND, json!(stored)).max_requests(max_requests);
+    if let Some(SessionRef::Named(name)) = &chosen.reference {
+        spec = spec.session(name.as_str());
+    }
+    if let Some(rate) = args.rate {
+        spec = spec.rate(rate);
+    }
+    if let Some(secs) = args.max_time {
+        spec = spec.max_time(Duration::from_secs(secs));
+    }
+    // bn-2b2e: `--preset content` builds `positions` and `lists` here.
+    // bn-2ouu: `--macro NAME --step N` runs the earlier steps before the job.
+    Ok(Prepared {
+        stored,
+        plan: Plan {
+            target,
+            positions,
+            shape,
+            lists,
+            baseline,
+            matching,
+            extract,
+        },
+        spec,
+        session: if raw { None } else { chosen.reference },
+        max_time_secs,
+        would_send,
+        ceiling_left: job_plan.ceiling_left,
+        advice: Vec::new(),
+    })
+}
+
+fn dry_run(prepared: &Prepared) -> Reply<FuzzReport> {
+    let mut report = base(&prepared.stored);
+    report.units = prepared.would_send;
+    report.units_left = prepared.ceiling_left;
+    report.within_ceiling = prepared
+        .ceiling_left
+        .map(|left| prepared.would_send <= left);
+    let mut reply = Reply::new(report.clone());
+    for note in &prepared.advice {
+        reply = reply.advise(note.clone());
+    }
+    let state = if report.state_changing > 0 {
+        format!(
+            "; every one repeats a state-changing {} request: {} of them",
+            report.method, report.state_changing
+        )
+    } else {
+        String::new()
+    };
+    reply = reply.advise(Advice::new(
+        AdviceLevel::Info,
+        "dry-run",
+        format!(
+            "nothing was sent; the run sends at most {} request(s) ({} answers to the original, then {} payload request(s)) and spends a unit for each{state}; {} unit(s) left of the pass ceiling",
+            report.units,
+            report.baseline_samples,
+            report.units.saturating_sub(report.baseline_samples),
+            report
+                .units_left
+                .map_or_else(|| "unmetered:".to_owned() + " no", |n| n.to_string()),
+        ),
+    ));
+    if let Some(left) = report.units_left.filter(|left| report.units > *left) {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            "budget-over-pass",
+            format!(
+                "the run may send {} request(s) and the pass has {left} unit(s) left: it ends at the ceiling (ceiling-reached) after that; lower --max-requests to stay within it",
+                report.units
+            ),
+        ));
+    }
+    for note in &report.notes {
+        reply = reply.advise(Advice::new(AdviceLevel::Info, "payload-note", clip(note)));
+    }
+    reply
+}
+
+fn start_error(e: &StartError) -> CommandError {
+    let mut error = CommandError::new(e.class(), e.reason(), e.to_string());
+    if let Some(fix) = e.fix() {
+        error = error.with_fix(fix);
+    }
+    error
+}
+
+/// The job's stored result: counts, never a value.
+fn result_of(done: &RunOutcome) -> Value {
+    json!({
+        "sent": done.sent,
+        "rows": done.rows,
+        "stored": done.stored,
+        "unstored": done.unstored,
+        "baseline": done.baseline,
+        "baseline_notes": done.notes,
+        "stopped": done.stop.as_ref().map(stop_word),
+    })
+}
+
+const fn stop_word(stop: &Stop) -> &'static str {
+    match stop {
+        Stop::Refused(_) => reasons::SEND_REFUSED,
+        Stop::HostBlocked => reasons::HOST_BLOCKED,
+        Stop::Unknown { .. } => reasons::OUTCOME_UNKNOWN,
+        Stop::Paused => "session-paused",
+        Stop::Ended(_) => "job-ended",
+        Stop::RowLimit => "row-limit",
+    }
+}
+
+/// How the job ends for a run's outcome.
+fn end_job(job: crate::jobs::JobHandle, done: &RunOutcome) -> crate::jobs::JobOutcome {
+    let result = result_of(done);
+    match (&done.refusal, &done.stop) {
+        (Some(Refusal { reason, message }), _) => job.fail(reason, message, result),
+        (None, Some(Stop::Refused(e))) => job.fail(e.reason(), e.message(), result),
+        (None, Some(Stop::HostBlocked)) => job.fail(
+            reasons::HOST_BLOCKED,
+            "the job stopped work on the host after challenges",
+            result,
+        ),
+        (None, Some(Stop::Unknown { .. })) => job.fail(
+            reasons::OUTCOME_UNKNOWN,
+            "the original request got no whole answer",
+            result,
+        ),
+        (None, Some(Stop::Paused)) => job.fail("session-paused", "the session is paused", result),
+        (None, Some(Stop::RowLimit)) => job.fail(
+            "row-limit",
+            "the run made the most rows one run keeps",
+            result,
+        ),
+        _ => job.finish(result),
+    }
+}
+
+/// Starts the job from a task of the engine's runtime and answers its id
+/// (module docs).
+async fn spawn(ctx: &EngineCtx, prepared: Prepared, cx: &Cx) -> Result<u64, CommandError> {
+    let (tx, mut rx) = oneshot::channel::<Result<u64, CommandError>>();
+    let jobs = ctx.jobs.clone();
+    let sender = ctx.sessions.clone();
+    let clock = ctx.clock.clone();
+    let sink = StoreSink::new(ctx.capture.clone());
+    let matcher = ctx.challenges.matcher();
+    let Prepared {
+        plan,
+        spec,
+        session,
+        ..
+    } = prepared;
+    ctx.tasks
+        .0
+        .try_spawn_with_cx(move |cx| async move {
+            let job = match jobs.start(&cx, spec).await {
+                Ok(job) => job,
+                Err(e) => {
+                    let _ = tx.send_blocking(Err(start_error(&e)));
+                    return;
+                }
+            };
+            let id = job.id().0;
+            let _ = tx.send_blocking(Ok(id));
+            let env = Env {
+                sender: &sender,
+                matcher,
+                session,
+                sink: Some(&sink),
+                clock: &clock,
+                settle: true,
+            };
+            let jr = job.job_ref();
+            let done = Box::pin(run(&cx, &env, &jr, &plan)).await;
+            // The flows the rows name can be read once the job has ended.
+            sender.committed().await;
+            let _ = end_job(job, &done);
+        })
+        .map_err(|e| {
+            CommandError::system(
+                reason::INTERNAL,
+                format!("the fuzz run could not be started on the engine's runtime: {e}"),
+            )
+        })?;
+    rx.recv(cx).await.unwrap_or_else(|_| {
+        Err(CommandError::system(
+            reason::INTERNAL,
+            "the fuzz run's task ended before its job started",
+        ))
+    })
+}
+
+/// True once the run `id`'s end row is written.
+fn ended(dir: &ProjectDir, id: u64) -> bool {
+    open::open_read(dir)
+        .ok()
+        .and_then(|conn| store::get(&conn, id).ok().flatten())
+        .is_some_and(|row| row.state != JobState::Running.as_str())
+}
+
+/// Waits (counted in polls) at most `secs` for the run `id` to end.
+async fn wait_end(cx: &Cx, dir: &ProjectDir, id: u64, secs: u64) -> bool {
+    let polls = Duration::from_secs(secs).as_millis() / POLL.as_millis();
+    for _ in 0..polls {
+        if ended(dir, id) {
+            return true;
+        }
+        sleep(cx.now(), POLL).await;
+    }
+    ended(dir, id)
+}
+
+async fn start(ctx: &EngineCtx, args: FuzzStartArgs) -> Result<Reply<FuzzReport>, CommandError> {
+    let prepared = prepare(ctx, &args).await?;
+    if args.dry_run {
+        return Ok(dry_run(&prepared));
+    }
+    let cx = Cx::current().ok_or_else(|| {
+        CommandError::system(reason::INTERNAL, "fuzz start has no runtime context")
+    })?;
+    let max_time = prepared.max_time_secs;
+    let mut notes = prepared.advice.clone();
+    for note in &prepared.stored.notes {
+        notes.push(Advice::new(AdviceLevel::Info, "payload-note", clip(note)));
+    }
+    let id = spawn(ctx, prepared, &cx).await?;
+    if args.wait {
+        let dir: ProjectDir = existing(ctx)?;
+        if !wait_end(&cx, &dir, id, max_time.saturating_add(WAIT_GRACE_SECS)).await {
+            notes.push(Advice::new(
+                AdviceLevel::Warn,
+                "still-running",
+                format!("fuzz run {id} has not ended after its time budget; it is still shown as running"),
+            ));
+        }
+    }
+    let _ = ctx.jobs.end_written(&cx, id).await;
+    let report = report_of(ctx, id)?;
+    if args.wait
+        && let Some(error) = failure(&report)
+    {
+        return Err(error);
+    }
+    let mut reply = Reply::new(report.clone());
+    if !args.wait {
+        notes.push(Advice::new(
+            AdviceLevel::Info,
+            "fuzz-started",
+            format!(
+                "fuzz run {id} runs in the engine; `teapot fuzz status {id}` shows its progress, `teapot fuzz results {id}` its rows and `teapot fuzz stop {id}` stops it"
+            ),
+        ));
+    }
+    for note in notes {
+        reply = reply.advise(note);
+    }
+    Ok(if args.wait {
+        reply.next(report.results)
+    } else {
+        reply.next(format!("teapot fuzz status {id}"))
+    })
+}
+
+/// The error a `--wait` run that did not finish well makes (module docs of
+/// the types: exit 3 for a baseline that cannot be judged, 4 for a refusal,
+/// 2 for a stop or any other failure). The rows stored so far are kept.
+fn failure(report: &FuzzReport) -> Option<CommandError> {
+    let id = report.job?;
+    let why = report.reason.clone().unwrap_or_default();
+    let (class, name): (ErrorClass, &'static str) = match (report.state.as_str(), why.as_str()) {
+        ("completed" | "budget", _) => return None,
+        (_, "original-blocked") => (ErrorClass::GateFailed, reasons::ORIGINAL_BLOCKED),
+        (_, "host-blocked") => (ErrorClass::Refused, reasons::HOST_BLOCKED),
+        ("pass-stop" | "refused-limit", _) => (ErrorClass::Refused, reasons::SEND_REFUSED),
+        ("failed", w) if is_refusal(w) => (ErrorClass::Refused, reasons::SEND_REFUSED),
+        ("stopped", _) => (ErrorClass::System, "job-stopped"),
+        _ => (ErrorClass::System, "job-failed"),
+    };
+    Some(
+        CommandError::new(
+            class,
+            name,
+            format!(
+                "fuzz run {id} ended {} ({}): {} request(s) sent, {} row(s) stored",
+                report.state,
+                clip(if why.is_empty() { "no reason" } else { &why }),
+                report.sent,
+                report.rows
+            ),
+        )
+        .with_fix(format!("teapot fuzz results {id}")),
+    )
+}
+
+fn is_refusal(why: &str) -> bool {
+    matches!(
+        why,
+        "out-of-scope" | "ceiling-reached" | "window-closed" | "pass-stopped" | "send-refused"
+    ) || why.starts_with("out-of-")
+}
+
+// ---- status ----------------------------------------------------------------------------
+
+/// A store that could not be read: the fix is the integrity check.
+fn unreadable(error: &impl std::fmt::Display) -> CommandError {
+    CommandError::system("store-unreadable", error.to_string()).with_fix("teapot projects verify")
+}
+
+fn store_error(error: &store::JobsError) -> CommandError {
+    CommandError::system("store-unreadable", error.to_string()).with_fix("teapot projects verify")
+}
+
+/// The fuzz job `id`, or the latest one; `running` only the running ones.
+fn row_of(ctx: &impl JobsCtx, id: Option<u64>, running: bool) -> Result<JobRow, CommandError> {
+    let dir: ProjectDir = existing(ctx)?;
+    let conn = open::open_read(&dir).map_err(|e| {
+        CommandError::system("store-unreadable", e.to_string()).with_fix("teapot projects verify")
+    })?;
+    if let Some(id) = id {
+        return match store::get(&conn, id).map_err(|e| store_error(&e))? {
+            Some(row) if row.kind == JOB_KIND => Ok(row),
+            Some(row) => Err(CommandError::usage(
+                reasons::NOT_A_FUZZ,
+                format!("job {id} is a {} job, not a fuzz run", clip(&row.kind)),
+            )
+            .with_fix("teapot jobs list --kind fuzz")),
+            None => Err(
+                CommandError::usage(reasons::NO_SUCH_JOB, format!("no job {id}"))
+                    .with_fix("teapot jobs list --kind fuzz"),
+            ),
+        };
+    }
+    let rows = store::list(
+        &conn,
+        &JobFilter {
+            state: running.then_some(JobState::Running),
+            kind: Some(JOB_KIND.to_owned()),
+            before: None,
+            limit: 1,
+        },
+    )
+    .map_err(|e| store_error(&e))?;
+    rows.into_iter().next().ok_or_else(|| {
+        let what = if running {
+            "no fuzz run is running"
+        } else {
+            "no fuzz run has run in this project yet"
+        };
+        CommandError::usage(reasons::NO_FUZZ, what).with_fix("teapot fuzz start --help")
+    })
+}
+
+fn totals_of(ctx: &impl JobsCtx, id: u64) -> Result<Totals, CommandError> {
+    let dir: ProjectDir = existing(ctx)?;
+    let conn = open::open_read(&dir).map_err(|e| {
+        CommandError::system("store-unreadable", e.to_string()).with_fix("teapot projects verify")
+    })?;
+    results::totals(&conn, id).map_err(|e| unreadable(&e))
+}
+
+/// The run as its row and its result rows say.
+fn shown(row: &JobRow, totals: &Totals, engine: bool, units_left: Option<u64>) -> FuzzReport {
+    let stored: Option<Stored> = serde_json::from_value(row.settings.clone()).ok();
+    let mut report = stored.as_ref().map_or_else(
+        || {
+            // A row from another version: what the row itself knows.
+            base(&Stored {
+                session: SessionUsed {
+                    name: row.session.clone(),
+                    source: teapot_api::commands::sessions::SessionSource::None,
+                },
+                flow: None,
+                method: String::new(),
+                path: String::new(),
+                mode: Mode::Sniper.as_str().to_owned(),
+                source: "points".to_owned(),
+                positions: Vec::new(),
+                payloads: Vec::new(),
+                planned: 0,
+                baseline_samples: 0,
+                max_requests: row.max_requests.unwrap_or(0),
+                state_changing: 0,
+                matching: None,
+                extract: Vec::new(),
+                notes: Vec::new(),
+            })
+        },
+        base,
+    );
+    report.job = Some(row.id);
+    report.results = format!("teapot fuzz results {}", row.id);
+    report.started = Some(stamp(at(row.started_at_ns)));
+    report.units = row.counters.units;
+    report.units_left = units_left;
+    report.within_ceiling = None;
+    report.sent = row.counters.sent;
+    report.rows = totals.rows;
+    report.matched = totals.matched;
+    report.different = totals.different;
+    report.refused = row.counters.refused.max(totals.refused);
+    report.unknown = totals.unknown;
+    report.skipped = totals.skipped;
+    report.statuses = totals
+        .statuses
+        .iter()
+        .map(|&(status, count)| StatusCount { status, count })
+        .collect();
+    if row.state == JobState::Running.as_str() {
+        if engine {
+            "running".clone_into(&mut report.state);
+        } else {
+            "interrupted".clone_into(&mut report.state);
+            report.reason = Some(ENGINE_CRASHED.to_owned());
+        }
+        report.ended = None;
+    } else {
+        report.state.clone_from(&row.state);
+        report.reason.clone_from(&row.end_reason);
+        report.ended = row.ended_at_ns.map(|ns| stamp(at(ns)));
+    }
+    report
+}
+
+fn left_of(ctx: &impl JobsCtx) -> Option<u64> {
+    ctx.live().and_then(|l| l.jobs.plan(0, None).ceiling_left)
+}
+
+fn report_of(ctx: &impl JobsCtx, id: u64) -> Result<FuzzReport, CommandError> {
+    let row = row_of(ctx, Some(id), false)?;
+    let totals = totals_of(ctx, id)?;
+    Ok(shown(&row, &totals, ctx.live().is_some(), left_of(ctx)))
+}
+
+fn status(ctx: &impl JobsCtx, args: &FuzzStatusArgs) -> Result<Reply<FuzzReport>, CommandError> {
+    let row = row_of(ctx, args.job, false)?;
+    let totals = totals_of(ctx, row.id)?;
+    let report = shown(&row, &totals, ctx.live().is_some(), left_of(ctx));
+    let mut reply = Reply::new(report.clone());
+    if report.state == "interrupted" {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            ENGINE_CRASHED,
+            "the engine that ran this fuzz run is gone; the numbers are those of its last write",
+        ));
+    }
+    Ok(reply.next(report.results))
+}
+
+// ---- results ---------------------------------------------------------------------------
+
+const fn sort_of(sort: FuzzSort) -> Sort {
+    match sort {
+        FuzzSort::Seq => Sort::Seq,
+        FuzzSort::Status => Sort::Status,
+        FuzzSort::Length => Sort::Length,
+        FuzzSort::Time => Sort::Time,
+        FuzzSort::Similarity => Sort::Similarity,
+    }
+}
+
+/// Milliseconds with three decimals.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "a time to the last byte is far below 2^52 nanoseconds"
+)]
+fn millis(ns: u64) -> f64 {
+    (ns as f64 / 1_000.0).round() / 1_000.0
+}
+
+fn results_of(
+    ctx: &impl JobsCtx,
+    args: &FuzzResultsArgs,
+) -> Result<Reply<FuzzResults>, CommandError> {
+    let row = row_of(ctx, args.job, false)?;
+    let limit = args.limit.unwrap_or(DEFAULT_LIMIT);
+    if limit == 0 || limit > MAX_LIMIT {
+        return Err(usage(
+            reasons::BAD_OPTION,
+            format!("--limit takes 1 to {MAX_LIMIT}"),
+        )
+        .with_fix(format!("teapot fuzz results {} --limit 100", row.id)));
+    }
+    let offset = args.offset.unwrap_or(0);
+    let dir: ProjectDir = existing(ctx)?;
+    let conn = open::open_read(&dir).map_err(|e| {
+        CommandError::system("store-unreadable", e.to_string()).with_fix("teapot projects verify")
+    })?;
+    let query = Query {
+        job: row.id,
+        sort: sort_of(args.sort),
+        descending: args.desc,
+        matched_only: args.matched,
+        offset,
+        limit: usize::try_from(limit).unwrap_or(1),
+    };
+    let rows = results::rows(&conn, &query).map_err(|e| unreadable(&e))?;
+    let total = results::count(&conn, row.id, args.matched).map_err(|e| unreadable(&e))?;
+    let stored: Option<Stored> = serde_json::from_value(row.settings.clone()).ok();
+    let state = if row.state == JobState::Running.as_str() && ctx.live().is_none() {
+        "interrupted".to_owned()
+    } else {
+        row.state.clone()
+    };
+    let shown_rows: Vec<FuzzRow> = rows
+        .into_iter()
+        .map(|r| FuzzRow {
+            seq: r.seq,
+            payloads: r.payloads,
+            status: r.status,
+            length: r.length,
+            time_ms: r.time_ns.map(millis),
+            similarity: r.similarity,
+            diff: r.diff_class,
+            matched: r.matched,
+            extracted: r.extracted,
+            outcome: r.outcome,
+            reason: r.reason,
+            flow: r.flow,
+        })
+        .collect();
+    let more = offset.saturating_add(shown_rows.len() as u64) < total;
+    let first_flow = shown_rows.iter().find_map(|r| r.flow);
+    let out = FuzzResults {
+        job: row.id,
+        state,
+        sort: args.sort.as_str().to_owned(),
+        desc: args.desc,
+        matched_only: args.matched,
+        total,
+        offset,
+        rows: shown_rows,
+        more,
+        positions: stored.map_or_default(|s| s.positions),
+    };
+    let mut reply = Reply::new(out);
+    if more {
+        let mut line = format!("teapot fuzz results {} --offset {}", row.id, offset + limit);
+        if args.sort != FuzzSort::Seq {
+            let _ = write!(line, " --sort {}", args.sort.as_str());
+        }
+        if args.desc {
+            line.push_str(" --desc");
+        }
+        if args.matched {
+            line.push_str(" --matched");
+        }
+        if limit != DEFAULT_LIMIT {
+            let _ = write!(line, " --limit {limit}");
+        }
+        reply = reply.next(line);
+    } else if let Some(flow) = first_flow {
+        reply = reply.next(format!("teapot flows show {flow}"));
+    }
+    Ok(reply)
+}
+
+// ---- stop ------------------------------------------------------------------------------
+
+async fn stop(ctx: &EngineCtx, args: FuzzStopArgs) -> Result<Reply<FuzzReport>, CommandError> {
+    let row = row_of(ctx, args.job, args.job.is_none())?;
+    let id = row.id;
+    if row.state != JobState::Running.as_str() {
+        let totals = totals_of(ctx, id)?;
+        let report = shown(&row, &totals, true, left_of(ctx));
+        let reply = Reply::new(report.clone()).advise(Advice::new(
+            AdviceLevel::Info,
+            "already-ended",
+            format!(
+                "fuzz run {id} already ended: {}; nothing to stop",
+                report.state
+            ),
+        ));
+        return Ok(reply.next(report.results));
+    }
+    let stopped = ctx.jobs.stop_job(JobId(id), "fuzz stop").is_some();
+    let dir: ProjectDir = existing(ctx)?;
+    let gone = match Cx::current() {
+        Some(cx) if stopped => wait_end(&cx, &dir, id, STOP_WAIT_SECS).await,
+        _ => ended(&dir, id),
+    };
+    let report = report_of(ctx, id)?;
+    let mut reply = Reply::new(report.clone());
+    if !gone {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            "still-ending",
+            format!(
+                "fuzz run {id} was cut and has not ended after {STOP_WAIT_SECS} s; it ends after its request in flight"
+            ),
+        ));
+    }
+    Ok(reply.next(report.results))
+}
+
+impl Handler<EngineCtx> for FuzzStart {
+    fn run(
+        ctx: &EngineCtx,
+        args: FuzzStartArgs,
+    ) -> impl Future<Output = Result<Reply<FuzzReport>, CommandError>> + Send {
+        start(ctx, args)
+    }
+
+    /// `--methods all` is level 2: its confirmation says what it repeats and
+    /// how often at most.
+    fn confirm_detail(ctx: &EngineCtx, args: &FuzzStartArgs) -> Option<String> {
+        (args.methods == Methods::All && !args.dry_run).then(|| {
+            let budget = ctx.jobs.budget(args.max_requests, None);
+            format!(
+                "fuzz start --methods all sends the base request again for every payload, up to the request budget of {}: a method other than GET or HEAD repeats its action on the target each time",
+                budget.max_requests
+            )
+        })
+    }
+}
+
+impl Handler<EngineCtx> for FuzzStop {
+    fn run(
+        ctx: &EngineCtx,
+        args: FuzzStopArgs,
+    ) -> impl Future<Output = Result<Reply<FuzzReport>, CommandError>> + Send {
+        stop(ctx, args)
+    }
+}
+
+impl Handler<EngineCtx> for FuzzStatus {
+    fn run(
+        ctx: &EngineCtx,
+        args: FuzzStatusArgs,
+    ) -> impl Future<Output = Result<Reply<FuzzReport>, CommandError>> + Send {
+        std::future::ready(status(ctx, &args))
+    }
+}
+
+impl Handler<Offline> for FuzzStatus {
+    fn run(
+        ctx: &Offline,
+        args: FuzzStatusArgs,
+    ) -> impl Future<Output = Result<Reply<FuzzReport>, CommandError>> + Send {
+        std::future::ready(status(ctx, &args))
+    }
+}
+
+impl Handler<EngineCtx> for FuzzResultsCommand {
+    fn run(
+        ctx: &EngineCtx,
+        args: FuzzResultsArgs,
+    ) -> impl Future<Output = Result<Reply<FuzzResults>, CommandError>> + Send {
+        std::future::ready(results_of(ctx, &args))
+    }
+}
+
+impl Handler<Offline> for FuzzResultsCommand {
+    fn run(
+        ctx: &Offline,
+        args: FuzzResultsArgs,
+    ) -> impl Future<Output = Result<Reply<FuzzResults>, CommandError>> + Send {
+        std::future::ready(results_of(ctx, &args))
+    }
+}
+
+#[cfg(test)]
+mod tests;

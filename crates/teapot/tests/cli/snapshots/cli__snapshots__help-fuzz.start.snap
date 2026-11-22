@@ -1,0 +1,110 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Send variations of one recorded request and tabulate the answers
+
+Usage: teapot fuzz start [OPTIONS] <FLOW>
+
+Arguments:
+  <FLOW>  The flow whose request is varied: an id, `@last` or `@-n`. With
+          `--raw-file`, a flow (its destination) or an `http(s)` URL (the
+          destination; the request is the template).
+
+Options:
+      --at <SPEC>
+          Where a payload goes: `query:id`, `json:user.role`, `header:X-Api`,
+          `cookie:sid`, `path:2`, `class:query,body`, `p1:query:id`, `all`. Repeat
+          for several positions (see `teapot fuzz start --help`).
+      --baseline <N>
+          Answers to the original sent first, so what varies on its own is
+          known: 3 by default, 0 to 8. 0 gives no similarity.
+      --extract <NAME=regex:PATTERN|NAME=json:PATH>
+          A value to keep from each answer, `NAME=regex:PATTERN` (the first
+          group) or `NAME=json:PATH`. Repeat for more (at most 8). Redacted.
+      --match <FILTER>
+          A filter over the response marking the rows that matter: `status:200`,
+          `res.body:"admin"`, `res.header:location=/home`, `type:json`, joined
+          with `and`, `or`, `not`.
+      --max-requests <N>
+          The job's request budget, baseline included (default `[jobs]
+          max-requests`).
+      --max-time <SECS>
+          Most seconds the run takes (default `[jobs] max-time-secs`).
+      --methods <METHODS>
+          `get` (default): the base request must be GET or HEAD. `all`: any
+          method; every payload repeats the action (level 2). [default: get] [possible values: get, all]
+      --mode <sniper|pitchfork|cluster>
+          `sniper` (default): one position at a time. `pitchfork`: one list per
+          position, walked together. `cluster`: every combination. [default: sniper] [possible values: sniper, pitchfork, cluster]
+      --payloads <SOURCE>
+          Where the payloads come from: a file (one per line), `range:A-B[:STEP]`,
+          `list:NAME` (a bundled list) or `cmd:NAME` (a Lua command). One for
+          sniper; for pitchfork and cluster one per position, or one for all.
+      --rate <PER_SEC>
+          Requests a second to the host, at most `[jobs] rate`.
+      --raw-file <FILE>
+          A raw request template file: each `§...§` pair is a position (the text
+          between is its default). Written exactly: no escaping and no
+          `Content-Length` correction.
+      --session <NAME|anon|none>
+          `NAME`: send as that session. `anon`: no credentials. `none`: the flow
+          as recorded. Default: the project default session, else none.
+      --wait
+          Wait for the run to end and print its result (Ctrl-C stops the
+          waiting, not the run: `teapot fuzz stop` stops it).
+  -h, --help
+          Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Starts a job (`jobs list`; kind `fuzz`) that sends the request of a captured flow again and again with a payload written at each position you choose, and returns its job id at once; it runs in the engine. --wait follows it to the end; Ctrl-C stops the waiting, not the run (`teapot fuzz stop`). Positions: --at (repeat it for more: `query:id`, `json:user.role`, `header:X-Api`, `cookie:sid`, `path:2`, `class:query,body`, `all`) writes the payload through the point writer, which escapes only what the location cannot carry (a space in a query, a quote in JSON) and never touches `%` or `+`; or --raw-file FILE, a request template whose `§...§` pairs are the positions, written exactly as the file has it (no escaping, no Content-Length correction: it is for requests the writer would not make; a position's default is the text between the marks). Payloads: --payloads takes a file (one per line, at most 4096 bytes a line), range:A-B[:STEP], list:NAME (bundled) or cmd:NAME (a Lua command); at most 100,000 a source. --mode sniper (default) takes one list and tries every payload at each position in turn; pitchfork takes one list per position (or one for all) and walks them together; cluster tries every combination. Before the first payload the original request is sent 3 times (--baseline N; 0 skips it) so what varies on its own is known; each answer then has a status, a body length, the time to the last byte and a similarity to the baseline (1.0 = nothing changed outside what varies), and --match FILTER (`status:200 res.body:"admin"`: response terms only) marks the rows that matter. --extract NAME=regex:PATTERN or NAME=json:PATH keeps a value from each answer, redacted (at most 8). Every request, baseline included, is one unit admitted by the job like any job send (scope, the pass, the window, the per-host rate; --rate lowers it): a refused send costs none and ends the run; --max-requests is the job's budget and the run ends `budget` when it is spent; --dry-run prints the request count beside the units left and sends nothing. An answer that did not come whole is a row (outcome `unknown`) and is never sent again; a challenge three times in a row stops the host. A request that is not GET or HEAD repeats its action once per payload, so it needs --methods all, which is level 2 (off a terminal it needs --yes). Results go to `teapot fuzz results JOB` while the run goes on. Needs a running engine.
+
+Examples:
+  # How many requests 1,000 ids would send, and what the pass has left
+  teapot fuzz start 412 --at query:id --payloads range:1-1000 --dry-run
+
+  # Try ids 1 to 1000 and mark the answers that are 200
+  teapot fuzz start 412 --at query:id --payloads range:1-1000 --match status:200 --wait
+
+  # A user name and a password together, from two lists
+  teapot fuzz start 77 --at json:user --at json:pass --payloads users.txt --payloads passwords.txt --mode pitchfork
+
+  # A request template with its own marks, keeping what the answer says
+  teapot fuzz start 412 --raw-file login.req --payloads list:passwords --extract token=json:token
+
+Agent workflow:
+  # Count the requests
+  teapot fuzz start 412 --at query:id --payloads range:1-1000 --dry-run --json
+
+  # Start the run
+  teapot fuzz start 412 --at query:id --payloads range:1-1000 --match status:200 --json
+  {"fuzz":{"job":9,"state":"running","flow":412,"mode":"sniper","positions":[{"index":0,"at":"p1:query:id","location":"query"}],"planned":1000,"baseline_samples":3,"sent":0,"rows":0,...,"results":"teapot fuzz results 9"},"advice":[...]}
+
+  # Watch it
+  teapot fuzz status --json
+
+  # The answers that differ most from the baseline first
+  teapot fuzz results 9 --sort similarity --json
+
+  # Only the marked rows
+  teapot fuzz results 9 --matched
+
+Changes state; needs a running engine.
+Destructive (level 2): confirm with --yes when not at a terminal.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

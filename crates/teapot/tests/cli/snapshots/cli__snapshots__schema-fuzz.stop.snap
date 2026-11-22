@@ -1,0 +1,530 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "FuzzStopArgs": {
+        "description": "Arguments of `teapot fuzz stop`.",
+        "properties": {
+          "job": {
+            "default": null,
+            "description": "The fuzz job's id; default: the latest running fuzz job.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/FuzzStopArgs"
+  },
+  "command": "fuzz stop",
+  "destructive": 1,
+  "effect": "mutating",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "fuzz.stop",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "FuzzPosition": {
+        "description": "A position of the run.",
+        "properties": {
+          "at": {
+            "description": "The point id (`p1:query:id`), or `§N` for the Nth marker of a\ntemplate. Never a value.",
+            "type": "string"
+          },
+          "index": {
+            "description": "Its place, from 0: the index a `payloads` entry of a row has.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "location": {
+            "description": "The location of a point (`query`, `json`, ...); null for a marker.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "index",
+          "at"
+        ],
+        "type": "object"
+      },
+      "FuzzReport": {
+        "description": "A fuzz run: what `fuzz start`, `fuzz status` and `fuzz stop` answer, and\nthe job's stored result.",
+        "properties": {
+          "baseline_samples": {
+            "description": "Answers to the original sent first.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "different": {
+            "description": "Rows whose answer differed from the baseline.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ended": {
+            "description": "When it ended; null while it runs.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "extract": {
+            "description": "The names of the extract rules.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "flow": {
+            "description": "The flow whose request is varied; null for a `--raw-file` template given a\nURL.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "job": {
+            "description": "The job; null with `--dry-run`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "match": {
+            "description": "The `--match` filter; null without one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "matched": {
+            "description": "Rows the match rule held on.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_requests": {
+            "description": "The job's request budget.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "method": {
+            "description": "The base request's method.",
+            "type": "string"
+          },
+          "mode": {
+            "description": "`sniper`, `pitchfork` or `cluster`.",
+            "type": "string"
+          },
+          "notes": {
+            "description": "What was cut or skipped on the way (payload sources, positions).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "path": {
+            "description": "Its path and query as captured (at most 200 characters; target text:\nescaped at a terminal).",
+            "type": "string"
+          },
+          "payloads": {
+            "description": "The payload sources as given (`range:1-100`, a file path, ...).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "planned": {
+            "description": "The requests the payload lists make, exactly (`u64::MAX` when more).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "positions": {
+            "description": "The positions.",
+            "items": {
+              "$ref": "#/$defs/FuzzPosition"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Why it ended, when it did not complete (`budget-requests`,\n`operator`, `original-blocked`, ...).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "refused": {
+            "description": "Requests refused before a byte was written (no unit).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "results": {
+            "description": "The command that shows the rows; empty with `--dry-run`.",
+            "type": "string"
+          },
+          "rows": {
+            "description": "Rows stored.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sent": {
+            "description": "Requests written, baseline included.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session": {
+            "$ref": "#/$defs/SessionUsed",
+            "description": "The session the run sends as, and where the choice came from."
+          },
+          "skipped": {
+            "description": "Payloads that could not be written at their position.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source": {
+            "description": "`points` (`--at`) or `raw` (a template).",
+            "type": "string"
+          },
+          "started": {
+            "description": "When it started (RFC 3339); null with `--dry-run`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "`planned` (`--dry-run`), `running`, `ending`, or the job's end state:\n`completed`, `stopped`, `budget`, `refused-limit`, `pass-stop`,\n`failed`, `interrupted`.",
+            "type": "string"
+          },
+          "state_changing": {
+            "description": "Requests that would repeat a state-changing action (`--methods all`\non a base request that is not GET or HEAD): the payload requests.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "statuses": {
+            "description": "The commonest statuses (at most 10).",
+            "items": {
+              "$ref": "#/$defs/StatusCount"
+            },
+            "type": "array"
+          },
+          "units": {
+            "description": "The most requests the run sends that count against a pass `requests`\nceiling: the baseline plus the payloads, or the budget when less. With\na run under way, the requests sent.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "units_left": {
+            "description": "Units of the pass's `requests` ceiling left; null when requests are\nnot metered.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "unknown": {
+            "description": "Requests written with no whole answer (never sent again).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "within_ceiling": {
+            "description": "Whether `units` fits the ceiling left; null when not metered.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "state",
+          "session",
+          "method",
+          "path",
+          "mode",
+          "source",
+          "positions",
+          "payloads",
+          "planned",
+          "baseline_samples",
+          "max_requests",
+          "units",
+          "state_changing",
+          "sent",
+          "rows",
+          "matched",
+          "different",
+          "refused",
+          "unknown",
+          "skipped",
+          "statuses",
+          "extract",
+          "results",
+          "notes"
+        ],
+        "type": "object"
+      },
+      "SessionSource": {
+        "description": "Where a sending command's session came from.",
+        "oneOf": [
+          {
+            "const": "flag",
+            "description": "`--session` on this command (`anon` included).",
+            "type": "string"
+          },
+          {
+            "const": "default",
+            "description": "The project default (`sessions use`, `[sessions] default`).",
+            "type": "string"
+          },
+          {
+            "const": "none",
+            "description": "Neither: the request went without a session.",
+            "type": "string"
+          }
+        ]
+      },
+      "SessionUsed": {
+        "description": "The session a send used and why: in every result of a command that\nsends (`session: { name, source }`). Never a value.",
+        "properties": {
+          "name": {
+            "description": "The session's name, `anon` for `--session anon`; null when the\nrequest went with no session.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "$ref": "#/$defs/SessionSource",
+            "description": "Where the choice came from."
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "type": "object"
+      },
+      "StatusCount": {
+        "description": "A status and how often it came.",
+        "properties": {
+          "count": {
+            "description": "How many answers.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "description": "The status.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "status",
+          "count"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "fuzz": {
+        "$ref": "#/$defs/FuzzReport"
+      }
+    },
+    "required": [
+      "fuzz",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Stop a running fuzz run and show how it ended"
+}

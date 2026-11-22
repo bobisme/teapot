@@ -66,10 +66,7 @@ const NONE_TOKEN: &str = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiIxIn0.";
 
 /// The commands the CLI does not have yet and the grammar their bones
 /// document (the module doc): `(command words, flags that must be there)`.
-const PENDING: &[(&str, &[&str])] = &[
-    ("fuzz start", &["--at", "--payloads"]),
-    ("scan start", &["--checks"]),
-];
+const PENDING: &[(&str, &[&str])] = &[("scan start", &["--checks"])];
 
 struct Running {
     started: Started,

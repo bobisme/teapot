@@ -477,7 +477,14 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
     // bn-8gw9: scan start|stop (originated traffic in a job, like crawl.start).
 
     // bn-1hcj: fuzz start|stop.
-
+    (
+        "fuzz.start",
+        "originated traffic in a job: sends variations of one captured request through the session sender, scope and the pass decide and a unit is spent per request, under the job's budget; stores the flows and result rows it makes; changes no pass, scope or policy",
+    ),
+    (
+        "fuzz.stop",
+        "only narrows: it stops one fuzz job and sends nothing; it changes no pass, scope or policy",
+    ),
     // bn-31fz: flows race.
     (
         "flows.race",

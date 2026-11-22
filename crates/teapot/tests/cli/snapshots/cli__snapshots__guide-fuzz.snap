@@ -7,6 +7,21 @@ Fuzz a parameter
 1. Pick the parameter: every one seen, where it appears
    teapot params list --host app.example.test
 
+2. Count the requests before sending any (the pass's units left beside it)
+   teapot fuzz start 412 --at query:id --payloads range:1-1000 --dry-run
+
+3. Run it and mark the answers that matter
+   teapot fuzz start 412 --at query:id --payloads range:1-1000 --match status:200 --wait
+
+4. Watch a run that is still going: requests sent, rows, matches
+   teapot fuzz status
+
+5. Read the answers that differ most from the baseline first
+   teapot fuzz results --sort similarity
+
+6. Stop a run that goes on too long
+   teapot fuzz stop
+
 Payload sources (--payloads): a file path (one payload per line), range:A-B[:step], list:<name> or cmd:<name> (a Lua command that returns a list). At most 100000 payloads are used from any source; the plan says when that cut something.
 
 Bundled lists (--payloads list:<name>):

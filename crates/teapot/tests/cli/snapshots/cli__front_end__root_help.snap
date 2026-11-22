@@ -20,6 +20,7 @@ Commands:
   encode     Encode text as base64, URL, hex or HTML
   findings   dismiss, export, fix, list, reopen, repro, show
   flows      delete, diff, export, import, list, minimise, note, race, replay, show, tag, tail, values
+  fuzz       results, start, status, stop
   guide      Walk through a task, command by command
   hosts      add, list, remove, suggest
   intercept  off, on, queue, rules, status

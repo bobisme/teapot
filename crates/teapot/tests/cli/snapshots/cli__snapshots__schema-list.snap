@@ -1006,6 +1006,38 @@ expression: pretty(&listing)
       "summary": "Promote a lead to a finding, with your note"
     },
     {
+      "command": "fuzz start",
+      "destructive": 2,
+      "effect": "mutating",
+      "name": "fuzz.start",
+      "streaming": false,
+      "summary": "Send variations of one recorded request and tabulate the answers"
+    },
+    {
+      "command": "fuzz status",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "fuzz.status",
+      "streaming": false,
+      "summary": "Show a fuzz run's progress or result"
+    },
+    {
+      "command": "fuzz results",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "fuzz.results",
+      "streaming": false,
+      "summary": "Show the rows of a fuzz run, sorted by any column"
+    },
+    {
+      "command": "fuzz stop",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "fuzz.stop",
+      "streaming": false,
+      "summary": "Stop a running fuzz run and show how it ended"
+    },
+    {
       "command": "flows race",
       "destructive": 2,
       "effect": "mutating",

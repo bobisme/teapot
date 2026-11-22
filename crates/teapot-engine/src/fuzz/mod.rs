@@ -10,8 +10,639 @@
 //! | Module | What | Bone |
 //! |---|---|---|
 //! | `mod.rs` | the job | bn-1hcj |
+//! | `build.rs` | positions, and the request a payload makes | bn-1hcj |
 //! | `content.rs` | `--preset content`: a path segment after a directory, `common-paths`, a soft-404 baseline | bn-2b2e |
+//!
+//! # The run ([`run`])
+//!
+//! 1. **The baseline**: the original request [`Plan::baseline`] times, each
+//!    one admission and one send. A challenge answer ends the run before any
+//!    payload ([`Refusal`]); answers that disagree do not (the verdict then
+//!    says so through the notes and the similarity still ranks).
+//! 2. **The payloads**: [`Shape::combos`] in order. A payload the writer
+//!    refuses is a `skipped` row and costs nothing. Every other request is one
+//!    admission (scope, the pass, the window, the per-host rate, the job's
+//!    budget) and one send through the session sender with origin `fuzz`,
+//!    the tag `fuzz` and the job's id on the flow. Nothing here sends any
+//!    other way, and an answer that did not come whole is a row (`unknown`),
+//!    never sent again.
+//! 3. **A stop** ([`Stop`]): a refused send (scope, the pass, the ceiling), a
+//!    host stopped after challenges, a paused session, or the job ending (a
+//!    stop, its budget, the pass). The run ends there and keeps its rows.
+//!
+//! Rows go to `fuzz_results` in batches of [`FLUSH_ROWS`] after the flows
+//! they name are readable, so a reader following the run sees them within a
+//! batch, and the last batch is written before the run returns. At most
+//! [`MAX_ROWS`] rows are made, whatever the lists hold.
+//!
+//! Hostile input: every answer is bounded by the capture cap; a body is
+//! decoded to at most [`MAX_COMPARE_BODY`] bytes; the match and extract rules
+//! read bounded prefixes; extracted values are redacted before they are kept.
 //!
 //! Owner: bn-1hcj. M5, notes/m5-layout.md (bn-2qw2 wrote this list).
 
+pub mod build;
 pub mod content;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use asupersync::Cx;
+use teapot_api::commands::fuzz::{TAG, reasons};
+use teapot_api::registry::CommandError;
+use teapot_core::authz::MAX_COMPARE_BODY;
+use teapot_core::baseline::{Baseline, Class, Note, Options as BaselineOptions, Sample, Summary};
+use teapot_core::challenge::Matcher;
+use teapot_core::decode::{Limits as DecodeLimits, decode_body};
+use teapot_core::flow::{Destination, FlowId, Headers, Origin, Request, Response};
+use teapot_core::fuzz::payloads::Payload;
+use teapot_core::fuzz::rules::{ExtractRule, MatchRule, Shape};
+use teapot_core::session::SessionRef;
+use teapot_store::budget::CaptureHandle;
+use teapot_store::export::redact::{MASK, Redactor};
+use teapot_store::fuzz::{InsertError, NewRow};
+
+use crate::clock::SharedClock;
+use crate::jobs::{AdmitError, JobEnded, JobRef, RequestTarget};
+use crate::replay::{Message, Outcome, Send};
+use crate::sessions::{SendOptions, SessionRequest, SessionSend, SessionSendError};
+use crate::stop::WorkKind;
+use crate::upstream::dial::Dial;
+use crate::upstream::resolve::Resolve;
+use build::Positions;
+
+/// Rows one run makes at most, skipped payloads included.
+pub const MAX_ROWS: u64 = 200_000;
+
+/// Rows written to the store at once.
+pub const FLUSH_ROWS: usize = 32;
+
+/// Payload bytes all lists of one run may hold in memory.
+pub const MAX_LIST_BYTES: usize = 64 * 1024 * 1024;
+
+/// How long a write waits for the job's own row.
+const ROW_GUARD_WAIT: Duration = Duration::from_millis(500);
+
+/// The request a run varies.
+#[derive(Debug, Clone)]
+pub struct Target {
+    /// The flow it comes from (each send's parent); `None` for a raw
+    /// template given a URL.
+    pub flow: Option<FlowId>,
+    /// Its request as stored.
+    pub request: Request,
+    /// Its stored body bytes (content coding kept); `None` for no body.
+    pub body: Option<Vec<u8>>,
+    /// Where it goes.
+    pub destination: Destination,
+    /// `GET /path`, for labels (never a value).
+    pub listed: String,
+}
+
+/// Everything a run is decided by.
+#[derive(Debug)]
+pub struct Plan {
+    /// The request.
+    pub target: Target,
+    /// Where payloads go.
+    pub positions: Positions,
+    /// Modes and counts.
+    pub shape: Shape,
+    /// The payload lists.
+    pub lists: Vec<Vec<Payload>>,
+    /// Answers to the original sent first.
+    pub baseline: u64,
+    /// The match rule, if any.
+    pub matching: Option<MatchRule>,
+    /// The extract rules.
+    pub extract: Vec<ExtractRule>,
+}
+
+/// What [`run`] needs besides the job.
+pub struct Env<'a, R, D: Dial> {
+    /// The session sender (`ctx.sessions`).
+    pub sender: &'a SessionSend<R, D>,
+    /// The challenge signatures in force.
+    pub matcher: Arc<Matcher>,
+    /// The session every send goes as; `None` sends the request as stored.
+    pub session: Option<SessionRef>,
+    /// Where rows go; `None` keeps none (tests of the loop alone).
+    pub sink: Option<&'a StoreSink>,
+    /// The engine's clock, for each row's time.
+    pub clock: &'a SharedClock,
+    /// Wait for the flows a batch of rows names to be committed before the
+    /// rows are written (the engine: true, so every row's `flow` is set). A
+    /// virtual-time lab scenario sets false: the store's writer commits on a
+    /// real thread and waiting for it would deadlock the lab.
+    pub settle: bool,
+}
+
+/// Why the original could not be judged: no payload was sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// [`reasons::ORIGINAL_BLOCKED`].
+    pub reason: &'static str,
+    /// In words (names and codes only).
+    pub message: String,
+}
+
+/// What ended a run before its payloads did. Never a judgement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stop {
+    /// The send was refused before a byte was written (no unit): the send
+    /// error's reason (`out-of-scope`, `ceiling-reached`, ...).
+    Refused(CommandError),
+    /// The job stopped work on the host after challenges
+    /// (`host-blocked`).
+    HostBlocked,
+    /// The original got no whole answer.
+    Unknown {
+        /// Its flow.
+        flow: Option<FlowId>,
+    },
+    /// The session is paused.
+    Paused,
+    /// The job is over (a stop, a pass stop, its budget).
+    Ended(JobEnded),
+    /// [`MAX_ROWS`] rows were made.
+    RowLimit,
+}
+
+/// What [`run`] did.
+#[derive(Debug, Clone, Default)]
+pub struct RunOutcome {
+    /// Requests written (each one unit), baseline included.
+    pub sent: u64,
+    /// Rows made.
+    pub rows: u64,
+    /// Rows written to the store.
+    pub stored: u64,
+    /// Rows that could not be written (the log says why).
+    pub unstored: u64,
+    /// What the baseline saw.
+    pub baseline: Option<Summary>,
+    /// The baseline's notes, as codes.
+    pub notes: Vec<&'static str>,
+    /// The original could not be judged.
+    pub refusal: Option<Refusal>,
+    /// The run stopped early.
+    pub stop: Option<Stop>,
+}
+
+/// Writes rows to `fuzz_results` through the store writer.
+#[derive(Debug, Clone)]
+pub struct StoreSink {
+    capture: CaptureHandle,
+}
+
+impl StoreSink {
+    /// A sink over the engine's capture (`ctx.capture`).
+    #[must_use]
+    pub const fn new(capture: CaptureHandle) -> Self {
+        Self { capture }
+    }
+
+    /// Writes `rows`. The job's own row is written already (`Jobs::start`);
+    /// should it be missing, the write is tried once more.
+    ///
+    /// # Errors
+    ///
+    /// The writer's error, as text.
+    pub async fn write(&self, cx: &Cx, rows: Vec<NewRow>) -> Result<usize, String> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let rows = Arc::new(rows);
+        for last in [false, true] {
+            let batch = Arc::clone(&rows);
+            let done = self
+                .capture
+                .run_on_writer(move |conn, _, _, _| teapot_store::fuzz::insert(conn, &batch))
+                .map_err(|e| e.to_string())?;
+            match done {
+                Ok(n) => return Ok(n),
+                Err(InsertError::JobNotRecorded(_)) if !last => {
+                    tracing::warn!("fuzz: the job's row is missing; trying once more");
+                    asupersync::time::sleep(cx.now(), ROW_GUARD_WAIT).await;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err("the job's row was not written".to_owned())
+    }
+}
+
+/// One answer, as far as a row needs it.
+struct Answer {
+    flow: Option<FlowId>,
+    status: Option<u16>,
+    length: Option<u64>,
+    elapsed: Duration,
+    headers: Headers,
+    response: Option<Response>,
+    /// The decoded body, at most [`MAX_COMPARE_BODY`] bytes.
+    body: Vec<u8>,
+    has_body: bool,
+    blocked: bool,
+}
+
+/// The outcome of one admitted send.
+enum Got {
+    Answer(Box<Answer>),
+    /// Written, and no whole answer.
+    Unknown(Option<FlowId>),
+}
+
+fn decoded(headers: &Headers, wire: &[u8]) -> Vec<u8> {
+    let limits = DecodeLimits {
+        max_output: MAX_COMPARE_BODY,
+        ..DecodeLimits::default()
+    };
+    match decode_body(headers, wire, &limits) {
+        Ok(d) if !d.codings.is_empty() => d.data,
+        _ => wire.get(..MAX_COMPARE_BODY).unwrap_or(wire).to_vec(),
+    }
+}
+
+/// One admission and one send. `Err` is a [`Stop`].
+async fn send_one<R: Resolve + 'static, D: Dial>(
+    cx: &Cx,
+    env: &Env<'_, R, D>,
+    job: &JobRef,
+    target: &Target,
+    message: Message,
+    label: String,
+    written: &mut u64,
+) -> Result<Got, Stop> {
+    let destination = &target.destination;
+    let request_target = RequestTarget::new(
+        destination.scheme.as_str(),
+        destination.host.clone(),
+        destination.port,
+    );
+    let admission = match job.admit(cx, label.clone(), &request_target).await {
+        Ok(a) => a,
+        Err(AdmitError::Ended(ended)) => return Err(Stop::Ended(ended)),
+        Err(AdmitError::Skipped(_)) => return Err(Stop::HostBlocked),
+    };
+    let mut send = Send::replay(message, destination.clone(), target.flow);
+    send.origin = Origin::Fuzz;
+    send.kind = WorkKind::Job;
+    send.label = label;
+    send.follow = 0;
+    send.keep_answer = true;
+    send.tags = vec![TAG.to_owned()];
+    send.job = Some(job.id());
+    let options = SendOptions::default().in_job(job.clone());
+    let request = SessionRequest::new(send, env.session.clone()).with_options(options);
+    // Boxed: a send's future is large (clippy large_futures).
+    let answered = match Box::pin(env.sender.send(cx, request)).await {
+        Ok(answered) => answered,
+        Err(error) => {
+            let e = CommandError::from(&error);
+            admission.refused(e.reason(), &target.listed);
+            if let Some(blocked) = error.blocked() {
+                job.record_block(&request_target.host, Some(&blocked));
+            }
+            return Err(match error {
+                SessionSendError::Paused { .. } => Stop::Paused,
+                _ => Stop::Refused(e),
+            });
+        }
+    };
+    admission.sent();
+    *written += 1;
+    let blocked = answered.blocked().cloned();
+    // A host that answers with challenges three times in a row is stopped:
+    // the next admission says so.
+    let _ = job.record_block(&request_target.host, blocked.as_ref());
+    if answered.relogin.as_ref().is_some_and(|used| used.paused) {
+        return Err(Stop::Paused);
+    }
+    let Some(hop) = answered.replayed.hops.into_iter().next() else {
+        job.error();
+        return Ok(Got::Unknown(None));
+    };
+    match &hop.outcome {
+        Outcome::Complete => {}
+        Outcome::Unknown { .. } => {
+            job.error();
+            return Ok(Got::Unknown(hop.flow));
+        }
+        Outcome::Stopped { .. } => {
+            return Err(job
+                .ending()
+                .map_or(Stop::Unknown { flow: hop.flow }, |state| {
+                    Stop::Ended(JobEnded {
+                        id: job.id().0,
+                        state,
+                        reason: "stopped".to_owned(),
+                        message: "a stop cut the send in flight".to_owned(),
+                    })
+                }));
+        }
+    }
+    let (status, length, elapsed, flow) = (hop.status, hop.length, hop.elapsed, hop.flow);
+    let answer = hop.answer.map(|a| *a);
+    let response = answer.as_ref().and_then(|a| a.response.clone());
+    let headers = response
+        .as_ref()
+        .map_or_else(Headers::default, |r| r.headers.clone());
+    let wire = answer.and_then(|a| a.response_body);
+    let has_body = wire.is_some();
+    let body = wire.map_or_else(Vec::new, |w| decoded(&headers, &w));
+    Ok(Got::Answer(Box::new(Answer {
+        flow,
+        status,
+        length,
+        elapsed,
+        headers,
+        response,
+        body,
+        has_body,
+        blocked: blocked.is_some(),
+    })))
+}
+
+fn sample(a: &Answer) -> Sample<'_> {
+    Sample::new(a.status, &a.headers, &a.body).with_elapsed(a.elapsed)
+}
+
+/// `bytes` as text for a row (invalid UTF-8 replaced).
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// An extracted value fit to store: the redactor's mask over secret formats,
+/// and the whole value masked when its rule's name says it is one.
+fn redacted(redactor: &Redactor, name: &str, value: &str) -> String {
+    if redactor.is_sensitive_name(name.as_bytes()) {
+        return String::from_utf8_lossy(MASK).into_owned();
+    }
+    redactor.text(value)
+}
+
+/// The row of one request, before its judgement is added.
+fn blank(job: &JobRef, seq: u64, payloads: Vec<String>, at: time::OffsetDateTime) -> NewRow {
+    NewRow {
+        job: job.id().0,
+        seq,
+        flow: None,
+        payloads,
+        status: None,
+        length: None,
+        time_ns: None,
+        similarity: None,
+        diff_class: None,
+        matched: false,
+        extracted: BTreeMap::new(),
+        outcome: "sent".to_owned(),
+        reason: None,
+        at,
+    }
+}
+
+/// The judged row of an answer.
+fn judged(
+    mut row: NewRow,
+    answer: &Answer,
+    baseline: Option<&Baseline>,
+    plan: &Plan,
+    matcher: &Matcher,
+    redactor: &Redactor,
+) -> NewRow {
+    row.flow = answer.flow.map(|f| f.0);
+    row.status = answer.status;
+    row.length = answer.length;
+    row.time_ns = u64::try_from(answer.elapsed.as_nanos()).ok();
+    if answer.blocked {
+        row.diff_class = Some("blocked".to_owned());
+    } else if let Some(baseline) = baseline {
+        let verdict = baseline.differs_with(
+            &sample(answer),
+            &BaselineOptions {
+                challenge: Some(matcher),
+            },
+        );
+        row.diff_class = Some(
+            match verdict.class {
+                Class::Same => "same",
+                Class::Different { .. } => "different",
+                Class::Blocked { .. } => "blocked",
+            }
+            .to_owned(),
+        );
+        if !verdict.is_blocked() {
+            row.similarity = Some(verdict.similarity.clamp(0.0, 1.0));
+        }
+    }
+    if !answer.blocked
+        && let (Some(rule), Some(response)) = (&plan.matching, &answer.response)
+    {
+        row.matched = rule.matches(response, &answer.body, answer.has_body);
+    }
+    for rule in &plan.extract {
+        if let Some(value) = rule.apply(&answer.body) {
+            row.extracted.insert(
+                rule.name().to_owned(),
+                redacted(redactor, rule.name(), &value),
+            );
+        }
+    }
+    row
+}
+
+/// The baseline of `answers`, or why the original cannot be judged.
+fn ready(answers: &[Answer], matcher: &Matcher) -> Result<(Baseline, Vec<&'static str>), Refusal> {
+    let options = BaselineOptions {
+        challenge: Some(matcher),
+    };
+    let refuse = || {
+        Refusal {
+        reason: reasons::ORIGINAL_BLOCKED,
+        message: "an answer to the original request was a challenge, so no payload can be judged against it".to_owned(),
+    }
+    };
+    if answers.iter().any(|a| a.blocked) {
+        return Err(refuse());
+    }
+    let samples: Vec<Sample<'_>> = answers.iter().map(sample).collect();
+    let baseline = Baseline::of_with(&samples, &options).map_err(|_| refuse())?;
+    if baseline.blocked().is_some() {
+        return Err(refuse());
+    }
+    let notes = baseline
+        .notes()
+        .iter()
+        .filter(|n| matches!(n, Note::StatusVaries | Note::Unstable))
+        .map(|n| n.as_str())
+        .collect();
+    Ok((baseline, notes))
+}
+
+/// Flushes `pending` to the sink once the flows the rows name are readable.
+async fn flush<R: Resolve + 'static, D: Dial>(
+    cx: &Cx,
+    env: &Env<'_, R, D>,
+    pending: &mut Vec<NewRow>,
+    out: &mut RunOutcome,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let rows = std::mem::take(pending);
+    let n = rows.len() as u64;
+    let Some(sink) = env.sink else {
+        out.stored += n;
+        return;
+    };
+    if env.settle {
+        env.sender.committed().await;
+    }
+    match sink.write(cx, rows).await {
+        Ok(written) => out.stored += written as u64,
+        Err(why) => {
+            out.unstored += n;
+            tracing::warn!("fuzz: {n} result rows were not stored: {why}");
+        }
+    }
+}
+
+/// Runs `plan` (module docs). Never fails: a refusal or a stop is in the
+/// outcome.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one loop: the baseline, then every combination, then the last batch"
+)]
+pub async fn run<R: Resolve + 'static, D: Dial>(
+    cx: &Cx,
+    env: &Env<'_, R, D>,
+    job: &JobRef,
+    plan: &Plan,
+) -> RunOutcome {
+    let mut out = RunOutcome::default();
+    let target = &plan.target;
+    let flow_label = target
+        .flow
+        .map_or_else(|| "template".to_owned(), |f| format!("flow {}", f.0));
+    let mut baseline = None;
+    if plan.baseline > 0 {
+        let original = plan
+            .positions
+            .original(&target.request, target.body.as_deref());
+        let mut answers = Vec::new();
+        for n in 1..=plan.baseline {
+            let label = format!("fuzz {flow_label}: original {n}");
+            match send_one(cx, env, job, target, original.clone(), label, &mut out.sent).await {
+                Ok(Got::Answer(a)) => answers.push(*a),
+                Ok(Got::Unknown(flow)) => {
+                    out.stop = Some(Stop::Unknown { flow });
+                    return out;
+                }
+                Err(stop) => {
+                    out.stop = Some(stop);
+                    return out;
+                }
+            }
+        }
+        match ready(&answers, &env.matcher) {
+            Ok((b, notes)) => {
+                out.baseline = Some(b.summary());
+                out.notes = notes;
+                baseline = Some(b);
+            }
+            Err(refusal) => {
+                out.refusal = Some(refusal);
+                return out;
+            }
+        }
+    }
+    let redactor = Redactor::standard();
+    let mut pending: Vec<NewRow> = Vec::new();
+    for (seq, combo) in plan.shape.combos().enumerate() {
+        let seq = seq as u64;
+        if seq >= MAX_ROWS {
+            out.stop = Some(Stop::RowLimit);
+            break;
+        }
+        if let Some(state) = job.ending() {
+            out.stop = Some(Stop::Ended(JobEnded {
+                id: job.id().0,
+                state,
+                reason: "stopped".to_owned(),
+                message: "the job ended".to_owned(),
+            }));
+            break;
+        }
+        let mut shown = vec![String::new(); plan.positions.len()];
+        let mut assigns: Vec<(usize, &[u8])> = Vec::with_capacity(combo.len());
+        for a in &combo {
+            let Some(payload) = plan.lists.get(a.list).and_then(|l| l.get(a.item)) else {
+                continue;
+            };
+            if let Some(slot) = shown.get_mut(a.position) {
+                *slot = text(payload);
+            }
+            assigns.push((a.position, payload));
+        }
+        let now = env.clock.now_utc();
+        let mut row = blank(job, seq, shown, now);
+        let built = plan
+            .positions
+            .build(&target.request, target.body.as_deref(), &assigns);
+        let message = match built {
+            Ok(m) => m,
+            Err(skip) => {
+                "skipped".clone_into(&mut row.outcome);
+                row.reason = Some(skip.reason.to_owned());
+                out.rows += 1;
+                pending.push(row);
+                if pending.len() >= FLUSH_ROWS {
+                    flush(cx, env, &mut pending, &mut out).await;
+                }
+                continue;
+            }
+        };
+        let label = format!("fuzz {flow_label}: payload {}", seq + 1);
+        match send_one(cx, env, job, target, message, label, &mut out.sent).await {
+            Ok(Got::Answer(answer)) => {
+                row = judged(
+                    row,
+                    &answer,
+                    baseline.as_ref(),
+                    plan,
+                    &env.matcher,
+                    &redactor,
+                );
+            }
+            Ok(Got::Unknown(flow)) => {
+                "unknown".clone_into(&mut row.outcome);
+                row.reason = Some(reasons::OUTCOME_UNKNOWN.to_owned());
+                row.flow = flow.map(|f| f.0);
+            }
+            Err(Stop::Refused(e)) => {
+                "refused".clone_into(&mut row.outcome);
+                row.reason = Some(e.reason().to_owned());
+                out.rows += 1;
+                pending.push(row);
+                out.stop = Some(Stop::Refused(e));
+                break;
+            }
+            Err(stop) => {
+                out.stop = Some(stop);
+                break;
+            }
+        }
+        out.rows += 1;
+        pending.push(row);
+        if pending.len() >= FLUSH_ROWS {
+            flush(cx, env, &mut pending, &mut out).await;
+        }
+    }
+    flush(cx, env, &mut pending, &mut out).await;
+    out
+}
+
+#[cfg(test)]
+mod tests;
