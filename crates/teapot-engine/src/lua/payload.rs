@@ -11,12 +11,15 @@
 //! `t.sessions.check`, `t.cmd` of anything but a built-in read-only command
 //! that sends nothing (so never another script command, whose job would
 //! not be marked). The rule is the passive check's
-//! (`teapot_lua::check::not_a_read`) and so is the word, `not-in-passive`;
-//! the message and fix are this context's. A refusal sends nothing and
-//! costs no unit. Reads (`t.flows`, `t.sessions.list`) work.
+//! (`teapot_lua::check::not_a_read`); the word is this context's own,
+//! `not-in-payload` (bn-34w5, the lead's decision: each data or check
+//! context has its word), and so are the message and fix. A refusal sends
+//! nothing and costs no unit. Reads (`t.flows`, `t.sessions.list`) work.
 //!
 //! A macro step's compute command is the other data-only command context
-//! (`crate::macros::run::is_compute_job`, `compute-cannot-send`).
+//! (`crate::macros::run::is_compute_job`, `compute-cannot-send`); an active
+//! check's run is refused the same way outside its `ctx` operations
+//! (`super::ops::check::refusal`, `not-in-check`).
 //!
 //! Owner: bn-200o.
 
@@ -52,7 +55,7 @@ impl Drop for Marked {
 /// # Errors
 ///
 /// As `run_command`; a send or a change the command did not catch ends it
-/// with `not-in-passive` ([`refusal`]).
+/// with `not-in-payload` ([`refusal`]).
 pub async fn run(ctx: &EngineCtx, name: &str) -> Result<Envelope, CommandError> {
     let job = super::next_job_id();
     PAYLOAD_JOBS
@@ -80,12 +83,12 @@ pub fn refusal(job: JobId, request: &OpRequest) -> Option<OpError> {
     Some(refused(&api))
 }
 
-/// The `not-in-passive` error of `api` in a payload command.
+/// The `not-in-payload` error of `api` in a payload command.
 #[must_use]
 pub fn refused(api: &str) -> OpError {
-    Reason::NotInPassive.error(
+    Reason::NotInPayload.error(
         format!(
-            "{api} is refused in a fuzz payload command (cmd:NAME): a payload command only computes and returns the payload values and, as a passive check, never sends or changes anything; the fuzz job sends every request itself and counts it against --max-requests and the pass"
+            "{api} is refused in a fuzz payload command (cmd:NAME): a payload command only computes and returns the payload values and never sends or changes anything; the fuzz job sends every request itself and counts it against --max-requests and the pass"
         ),
         Some(
             "return the values from the command and let the fuzz job send them; to send from a script, write an active check (t.check.active) and run it with teapot scan"

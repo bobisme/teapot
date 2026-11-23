@@ -696,6 +696,8 @@ pub const REFERENCE: &[ApiEntry] = &[
     crate::error::REFERENCE[12],
     crate::error::REFERENCE[13],
     crate::error::REFERENCE[14],
+    crate::error::REFERENCE[15],
+    crate::error::REFERENCE[16],
     // bn-2324: t.check.passive, t.check.active.
     crate::api::check::REFERENCE[0],
     crate::api::check::REFERENCE[1],

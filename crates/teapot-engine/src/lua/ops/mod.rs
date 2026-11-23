@@ -62,6 +62,11 @@ pub async fn run(cx: &Cx, engine: Option<&EngineCtx>, job: JobId, request: OpReq
     if let Some(error) = crate::lua::payload::refusal(job, &request) {
         return Err(error);
     }
+    // bn-34w5: an active check sends only through its `ctx` operations,
+    // which the scan counts (`check::refusal`).
+    if let Some(error) = engine.and_then(|engine| check::refusal(engine, job, &request)) {
+        return Err(error);
+    }
     match request {
         // bn-1qnr: the fake op of the scheduler's tests.
         OpRequest::Sleep(wait) => {

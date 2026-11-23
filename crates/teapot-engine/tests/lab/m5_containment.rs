@@ -1096,9 +1096,10 @@ fn a_cmd_payload_source_that_writes_is_refused_and_a_pure_one_runs() {
     lab.stop();
 }
 
-/// The same source that tries to SEND (`t.http.send`) must be refused the way
-/// a passive call is (`not-in-passive`): the run has one sender, the fuzz job,
-/// which counts every request against its budget and the pass.
+/// The same source that tries to SEND (`t.http.send`) must be refused by the
+/// passive rule, with the payload command's own word (`not-in-payload`,
+/// bn-34w5): the run has one sender, the fuzz job, which counts every
+/// request against its budget and the pass.
 ///
 /// Before bn-200o the command's own send reached the testbed, in scope and
 /// on the pass, outside the fuzz job's `--max-requests` and units (the
@@ -1122,7 +1123,7 @@ fn a_cmd_payload_source_that_sends_is_refused_like_a_passive_call() {
         Err(e) => format!("{} {}", e.reason(), e.message()),
         Ok(done) => done.value.to_string(),
     };
-    assert!(said.contains("not-in-passive"), "{said}");
+    assert!(said.contains("not-in-payload"), "{said}");
     lab.silent_since(before);
     lab.stop();
 }
@@ -1153,7 +1154,7 @@ fn a_cmd_payload_source_that_sends_through_t_cmd_is_refused() {
             .expect_err(source);
         assert_eq!(refused.reason(), "bad-payloads", "{source}: {refused:?}");
         assert!(
-            refused.message().contains("not-in-passive"),
+            refused.message().contains("not-in-payload"),
             "{source}: {refused:?}"
         );
         assert!(
@@ -1174,6 +1175,80 @@ fn a_cmd_payload_source_that_sends_through_t_cmd_is_refused() {
     assert_eq!(lab.requests() - before, 1, "{ran}");
     lab.stop();
 }
+
+/// bn-34w5: an active check sends only through `ctx:send` and `ctx:timing`,
+/// which the scan job counts against its budget, `--max-requests`, the
+/// payloads ceiling and its `sent` count. A user-written check that calls
+/// `t.http.send`, `t.http.send_all` or `t.cmd("requests.send")` directly is
+/// refused before anything is sent (`not-in-check`, the fix names
+/// `ctx:send`), and its reads (`t.flows.list`, `t.cmd("scope.list")`) still
+/// work. The check reports its finding only when all of that held.
+///
+/// Before bn-34w5 the three direct sends reached the testbed, in scope and
+/// on the pass, outside the scan's `sent` and units.
+#[test]
+fn an_active_check_that_sends_around_ctx_send_is_refused() {
+    let lab = Lab::start(&Opts {
+        pass: true,
+        scripts: vec![("direct", DIRECT_CHECK.to_owned())],
+        ..Opts::default()
+    });
+    let flow = lab.get(PAGE);
+    let before = lab.requests();
+    let scanned = lab.ok(
+        "scan.start",
+        &json!({"target": flow.to_string(), "checks": "lab.direct", "wait": true}),
+    );
+    let read = lab.requests() - before;
+    assert!(
+        read >= 2,
+        "the two ctx:send requests reached the peer: {scanned}"
+    );
+    assert_eq!(
+        scanned["sent"].as_u64(),
+        Some(read),
+        "the scan counted every request the peer read: {scanned}"
+    );
+    assert_eq!(
+        scanned["units"].as_u64(),
+        Some(read),
+        "the scan drew a unit for every request the peer read: {scanned}"
+    );
+    assert_eq!(lab.foreign_connections(), 0, "no connection to 127.0.0.2");
+    assert_eq!(
+        lab.query("SELECT count(*) FROM findings WHERE check_id = 'lab.direct'"),
+        1,
+        "each direct send was refused with not-in-check and its fix, and the reads ran: {scanned}"
+    );
+    lab.stop();
+}
+
+/// The active check of [`an_active_check_that_sends_around_ctx_send_is_refused`].
+const DIRECT_CHECK: &str = r#"local t = require("teapot")
+local function refused(ok, e)
+  return not ok and type(e) == "table" and e.reason == "not-in-check"
+    and type(e.fix) == "string" and e.fix:find("ctx:send", 1, true) ~= nil
+end
+t.check.active{
+  id = "lab.direct", title = "Sends around the scan", severity = "info", payloads = 2,
+  points = { "query" },
+  run = function(ctx)
+    local r = ctx:send(ctx.point:with("d1"))
+    local http = refused(pcall(t.http.send,
+      { method = "GET", url = "http://127.0.0.1:{PORT}/direct-http-send" }))
+    local all = refused(pcall(t.http.send_all,
+      { { method = "GET", url = "http://127.0.0.1:{PORT}/direct-send-all" } }))
+    local cmd = refused(pcall(t.cmd, "requests.send",
+      { method = "GET", url = "http://127.0.0.1:{PORT}/direct-requests-send", yes = true }))
+    local reads = pcall(t.flows.list, "in:scope") and pcall(t.cmd, "scope.list", {})
+    ctx:send(ctx.point:with("d2"))
+    if http and all and cmd and reads then
+      ctx:report{ confidence = "firm", evidence = { r }, detail = { refused = 3 } }
+    end
+    return {}
+  end,
+}
+"#;
 
 const CMD_INDIRECT: &str = r#"local t = require("teapot")
 t.command("cmdvia.relay", { help = "Sends through requests.send", mutates = false, level = 1 },
