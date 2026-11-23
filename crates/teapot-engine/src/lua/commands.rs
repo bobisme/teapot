@@ -214,6 +214,25 @@ impl super::Lua {
         run(self, &info, args).await
     }
 
+    /// [`Self::run_command`] as the job `job` (bn-200o: the caller marks
+    /// the id before the job starts, `super::payload`).
+    pub(crate) async fn run_command_as(
+        &self,
+        job: JobId,
+        name: &str,
+        args: Value,
+    ) -> Result<Envelope, CommandError> {
+        let info = self
+            .script_commands()
+            .iter()
+            .find(|e| e.command.name == name)
+            .map(|e| e.info.clone())
+            .ok_or_else(|| {
+                CommandError::usage(reason::UNKNOWN_COMMAND, format!("no command named {name}"))
+            })?;
+        run_as(self, job, &info, args).await
+    }
+
     /// The check state's counters (jobs running, cancelled, ...); `None`
     /// when it is not running.
     #[must_use]
@@ -272,6 +291,16 @@ impl Dynamic<EngineCtx> for Layer {
 
 /// Runs the script command `info` with `args` as a job and waits for it.
 async fn run(lua: &super::Lua, info: &CommandInfo, args: Value) -> Result<Envelope, CommandError> {
+    run_as(lua, super::next_job_id(), info, args).await
+}
+
+/// [`run`] as the job `job`.
+async fn run_as(
+    lua: &super::Lua,
+    job: JobId,
+    info: &CommandInfo,
+    args: Value,
+) -> Result<Envelope, CommandError> {
     let name = info.name();
     let script = lua
         .script_commands()
@@ -283,9 +312,10 @@ async fn run(lua: &super::Lua, info: &CommandInfo, args: Value) -> Result<Envelo
     })?;
     // bn-125r: one deeper than the job whose `t.cmd` called it, bounded.
     let depth = super::ops::cmd::job_depth(name)?;
-    let result = run_job(
+    let result = run_job_as(
         lua,
         &cx,
+        job,
         JobKind::Command {
             name: name.to_owned(),
             args,
@@ -323,8 +353,18 @@ pub async fn run_job(
     kind: JobKind,
     caller: Caller,
 ) -> Result<Value, JobError> {
+    run_job_as(lua, cx, super::next_job_id(), kind, caller).await
+}
+
+/// [`run_job`] as the job `job` (an id from `super::next_job_id`).
+async fn run_job_as(
+    lua: &super::Lua,
+    cx: &Cx,
+    job: JobId,
+    kind: JobKind,
+    caller: Caller,
+) -> Result<Value, JobError> {
     let (tx, mut rx) = oneshot::channel::<JobResult>();
-    let job = super::next_job_id();
     let mut guard = CancelOnDrop {
         lua,
         job,

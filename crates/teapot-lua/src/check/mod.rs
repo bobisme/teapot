@@ -629,6 +629,19 @@ struct PassiveRun {
 /// else the `not-in-passive` error it is answered with. Unknown operations
 /// are refused: a new operation is passive only once it is listed here.
 fn passive_refusal(request: &OpRequest, commands: &[String]) -> Option<OpError> {
+    not_a_read(request, commands).map(|api| api_error(Reason::NotInPassive, api))
+}
+
+/// The one rule of a context that only reads.
+///
+/// Used by bn-hga0's passive call and bn-200o's fuzz payload command in
+/// the engine: `None` when `request` reads only, else the name of the API
+/// that sends or changes something (`"t.http.send"`), for the context's
+/// own `not-in-passive` message. `commands` are the commands its `t.cmd`
+/// may call. Unknown operations
+/// are refused: a new operation reads only once it is listed here.
+#[must_use]
+pub fn not_a_read(request: &OpRequest, commands: &[String]) -> Option<&'static str> {
     let api = match request {
         OpRequest::FlowsList { .. }
         | OpRequest::FlowsGet { .. }
@@ -644,7 +657,7 @@ fn passive_refusal(request: &OpRequest, commands: &[String]) -> Option<OpError> 
         OpRequest::Sessions(_) => "t.sessions.check",
         _ => "this operation",
     };
-    Some(api_error(Reason::NotInPassive, api))
+    Some(api)
 }
 
 struct Scheduler {
