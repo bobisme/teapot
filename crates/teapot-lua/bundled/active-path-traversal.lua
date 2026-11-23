@@ -1,0 +1,119 @@
+-- Active check: path traversal and local file inclusion (bn-3s39, plan 3.3).
+--
+-- The check asks only for two conventional, read-only operating-system files
+-- through plain, URL-encoded, double-encoded and absolute path forms. It does
+-- not use a remote URL and it never writes. A status change is not evidence:
+-- a response must have the shape of /etc/passwd's root row or win.ini's
+-- [fonts]/[extensions] sections.
+--
+-- One shape is not enough. A reserved missing-file name is sent first as a
+-- control and must not have either signature; a matching traversal response
+-- is then repeated and must have the same signature again. The baseline, the
+-- first response, the confirmation and the control are the evidence. Nothing
+-- from a returned file is copied into the finding.
+
+local t = require("teapot")
+local re = t.util.re
+
+local CONTROL = "tpt-file-control-4d7a.txt"
+local SEARCH_MAX = 16384
+
+local KINDS = {
+  {
+    name = "etc-passwd",
+    match = function(body)
+      return re.find([[(?m)^root:[^:\r\n]{0,128}:0:0:[^\r\n]{0,512}$]], body) ~= nil
+    end,
+    verify = [[res.body~/(?m)^root:[^:\r\n]{0,128}:0:0:/]],
+  },
+  {
+    name = "win-ini",
+    match = function(body)
+      return re.find([[(?im)^\[fonts\]\s*$]], body) ~= nil
+        and re.find([[(?im)^\[extensions\]\s*$]], body) ~= nil
+    end,
+    verify = [[res.body~/\[fonts\]/ res.body~/\[extensions\]/]],
+  },
+}
+
+-- Ordered so quick deployments find the common Unix form first. Every target
+-- has the four required forms; the labels, not the payloads, enter findings.
+local PAYLOADS = {
+  { kind = 1, variant = "plain", value = "../../etc/passwd" },
+  { kind = 1, variant = "url-encoded", value = "..%2F..%2Fetc%2Fpasswd" },
+  { kind = 1, variant = "double-encoded", value = "..%252F..%252Fetc%252Fpasswd" },
+  { kind = 1, variant = "absolute", value = "/etc/passwd" },
+  { kind = 2, variant = "plain", value = "..\\..\\windows\\win.ini" },
+  { kind = 2, variant = "url-encoded", value = "..%5C..%5Cwindows%5Cwin.ini" },
+  { kind = 2, variant = "double-encoded", value = "..%255C..%255Cwindows%255Cwin.ini" },
+  { kind = 2, variant = "absolute", value = "C:\\Windows\\win.ini" },
+}
+
+local function usable(r)
+  return not r.refused and not r.blocked and r.class == "answered"
+    and not r.truncated and type(r.body) == "string"
+end
+
+local function body(r)
+  if not usable(r) then return "" end
+  return r.body:sub(1, SEARCH_MAX)
+end
+
+local function signature(r)
+  local text = body(r)
+  for i, kind in ipairs(KINDS) do
+    if kind.match(text) then return i end
+  end
+  return nil
+end
+
+t.check.active{
+  id = "traversal.file",
+  title = "Path traversal or local file inclusion",
+  severity = "high",
+  confidence = "firm",
+  description = "A file path accepted traversal or an absolute path and returned the characteristic structure of a local operating-system file. The same read-only request returned the signature twice, while a missing-file control did not.",
+  remediation = "Resolve paths beneath a fixed document root, reject absolute paths and parent segments after every decoding step, and select files by server-side identifiers rather than client-supplied paths.",
+  profile = "standard",
+  points = { "query", "body", "path", "cookie" },
+  -- Worst case: one control, all eight probes, then one confirmation.
+  payloads = { quick = 10, standard = 10, thorough = 10 },
+  baselines = 2,
+
+  run = function(ctx)
+    local base = ctx:baseline()
+    if base.blocked then return end
+
+    -- A generic page that already has a file-looking row is not evidence.
+    local control = ctx:send(ctx.point:with(CONTROL))
+    if control.refused or control.blocked then return end
+    if not usable(control) or signature(control) ~= nil then return end
+
+    for _, probe in ipairs(PAYLOADS) do
+      local first = ctx:send(ctx.point:with(probe.value))
+      if first.refused or first.blocked then return end
+      local found = signature(first)
+      if found == probe.kind then
+        -- Confirmation is a second independent observation. A one-off body,
+        -- or a different file shape, is silent.
+        local second = ctx:send(ctx.point:with(probe.value))
+        if second.refused or second.blocked then return end
+        if signature(second) ~= found then return end
+        local kind = KINDS[found]
+        ctx:report{
+          confidence = "firm",
+          evidence = { base, first, second, { control, role = "control" } },
+          detail = {
+            point = ctx.point.id,
+            technique = "path traversal / local file inclusion",
+            kind = kind.name,
+            variant = probe.variant,
+            confirmed = true,
+            verify = kind.verify,
+          },
+        }
+        return
+      end
+    end
+  end,
+}

@@ -1392,6 +1392,9 @@ mod bundled_passive_tests;
 // bn-1yet: the bundled reflected-XSS check on built answers.
 #[cfg(test)]
 mod bundled_passive_tokens_tests;
+// bn-3s39: the bundled path-traversal check on built answers.
+#[cfg(test)]
+mod bundled_path_traversal_tests;
 #[cfg(test)]
 mod bundled_xss_tests;
 // bn-4xv0:
