@@ -2144,3 +2144,138 @@ fn the_writer_runs_a_fixed_number_of_statements_per_record_kind() {
     assert_eq!(counts, [1, 4, 3, 4, 3, 1, 1, 2, 1, 1]);
     writer.shutdown().expect("shutdown");
 }
+
+/// bn-2ybe: a caller that waits for its own records (a scan's `ctx:send`, a
+/// command returning a flow id) hurries its mark, and the writer commits as
+/// soon as the mark is applied. With a 300 s window, 20 waited sends finish
+/// only because of that: without it, each would wait out the window (the
+/// 60 s of `wait_until` is a hang guard, not a performance bound, and one
+/// window is five times longer). A record nobody waits for still waits for
+/// the window (proxy capture is unchanged), and a clean stop commits it.
+#[test]
+fn a_hurried_mark_commits_at_once_and_unhurried_capture_keeps_the_window() {
+    let (_tmp, dir, acquired) = project();
+    let writer = Writer::start(
+        &dir,
+        &acquired.lock,
+        WriterConfig {
+            batch_window: Duration::from_secs(300),
+            ..config()
+        },
+        BlobConfig::default(),
+    )
+    .expect("start");
+    let tx = writer.sender();
+    let sends = 20;
+    for _ in 0..sends {
+        send_flow(&tx);
+        let mark = tx.mark();
+        mark.hurry();
+        wait_until("a hurried commit", || {
+            mark.state() == crate::queue::MarkState::Committed
+        });
+    }
+    assert!(
+        writer.stats().committed_batches >= sends,
+        "one commit per waited send at least"
+    );
+    // Nobody waits: the record stays in the open batch (its window is 300 s).
+    let id = send_flow(&tx);
+    let unhurried = tx.mark();
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(unhurried.state(), crate::queue::MarkState::Pending);
+    // A clean stop loses nothing.
+    let report = writer.shutdown().expect("shutdown");
+    assert_eq!(report.committed_records, (sends + 1) * 5);
+    let reader = open_read(&dir).expect("reader");
+    assert_eq!(
+        count(
+            &reader,
+            "SELECT count(*) FROM flows WHERE state = 'complete'"
+        ),
+        i64::try_from(sends + 1).expect("small")
+    );
+    assert_eq!(
+        count(
+            &reader,
+            &format!("SELECT count(*) FROM flows WHERE id = {}", id.0)
+        ),
+        1
+    );
+}
+
+const HURRY_CRASH_CHILD: &str = "TEAPOT_WRITER_HURRY_CRASH_CHILD";
+
+/// Not a test on its own: the child process of
+/// `a_kill_keeps_every_waited_send_and_loses_only_the_open_batch`. Does
+/// nothing unless [`HURRY_CRASH_CHILD`] is set.
+#[test]
+fn hurry_crash_child() {
+    let Some(path) = std::env::var_os(HURRY_CRASH_CHILD) else {
+        return;
+    };
+    let dir = ProjectDir::new(path);
+    let acquired = dir.acquire("child").expect("acquire");
+    let writer = Writer::start(
+        &dir,
+        &acquired.lock,
+        WriterConfig {
+            batch_window: Duration::from_secs(300),
+            ..config()
+        },
+        BlobConfig::default(),
+    )
+    .expect("start");
+    let tx = writer.sender();
+    for _ in 0..10 {
+        send_flow(&tx);
+        let mark = tx.mark();
+        mark.hurry();
+        wait_until("a hurried commit", || {
+            mark.state() == crate::queue::MarkState::Committed
+        });
+    }
+    for _ in 0..3 {
+        send_flow(&tx);
+    }
+    wait_until("the open batch to take them", || {
+        writer.stats().queued_records == 0
+    });
+    std::process::abort();
+}
+
+/// bn-2ybe: what a kill loses. A send whose wait returned (hurried and
+/// committed) is in the store; records nobody waited for are lost with the
+/// open batch, as proxy capture loses them (at most `batch-ms` or
+/// `batch-records` of records, plus what is still queued).
+#[test]
+fn a_kill_keeps_every_waited_send_and_loses_only_the_open_batch() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let exe = std::env::current_exe().expect("test binary");
+    let status = Command::new(exe)
+        .args([
+            "writer::tests::hurry_crash_child",
+            "--exact",
+            "--test-threads=1",
+        ])
+        .env(HURRY_CRASH_CHILD, tmp.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("child");
+    assert!(!status.success(), "the child should have aborted");
+    let dir = ProjectDir::new(tmp.path());
+    let reader = open_read(&dir).expect("reader");
+    let ok: String = reader
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .expect("check");
+    assert_eq!(ok, "ok");
+    assert_eq!(count(&reader, "SELECT count(*) FROM flows"), 10);
+    assert_eq!(
+        count(
+            &reader,
+            "SELECT count(*) FROM flows WHERE state = 'complete'"
+        ),
+        10
+    );
+}

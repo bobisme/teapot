@@ -320,6 +320,8 @@ fn end_message(
 /// Waits until everything sent is committed.
 fn wait_committed(sender: &Sender, written: u64, total: u64) -> Result<(), ImportError> {
     let mark = sender.mark();
+    // bn-2ybe: commit what is applied now, not at the window's end.
+    mark.hurry();
     let started = Instant::now();
     loop {
         match mark.state() {
