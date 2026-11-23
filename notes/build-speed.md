@@ -183,6 +183,10 @@ bn-qky8 rejected nothing; bn-31ks's trials are under "Build options" and
 
 ## CI
 
+Every `uses:` in `ci.yml` and `browser-tests.yml` is pinned to a 40-hex commit SHA with its tag in a
+trailing comment (bn-3lki). "Bumping a pin" in `notes/browser-tests.md` has the two `gh api`
+commands and the `dtolnay/rust-toolchain` case.
+
 Where the time went (`gh run view <id> --log`), the `just check` job:
 
 | Step | 44985674183 (`cargo test`, last green before nextest) | 44989524007 (first nextest run) |

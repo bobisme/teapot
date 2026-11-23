@@ -18,7 +18,9 @@
 # crates/teapot/tests/cli/browser_tests_verdict.rs on committed JUnit fixtures).
 #
 # Env: PLAYWRIGHT_BROWSERS_PATH (default ~/.cache/ms-playwright), TEAPOT_PLAYPEN
-# (default: `playpen` in PATH), BROWSER_TESTS_ALLOW_UNSUPPORTED=1.
+# (default: `playpen` in PATH), BROWSER_TESTS_ALLOW_UNSUPPORTED=1,
+# BROWSER_TESTS_CHROMIUM=/abs/path/to/chrome (bn-3lki): the browser to test, which
+# wins over every browser on PATH (the nightly names Playwright's build with it).
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 2
 
@@ -33,13 +35,26 @@ die() {
 pw="${PLAYWRIGHT_BROWSERS_PATH:-${HOME:-}/.cache/ms-playwright}"
 chromium_found=
 shopt -s nullglob
-# The newest Playwright revision (as teapot's discovery picks it), unless one is on PATH.
-for c in $(printf '%s\n' "$pw"/chromium-*/chrome-linux64/chrome "$pw"/chromium-*/chrome-linux/chrome | sort -V); do
-    [ -x "$c" ] && chromium_found=$c
-done
-for n in chromium chromium-browser google-chrome google-chrome-stable chrome brave-browser microsoft-edge; do
-    command -v "$n" >/dev/null 2>&1 && chromium_found=$(command -v "$n")
-done
+if [ -n "${BROWSER_TESTS_CHROMIUM:-}" ]; then
+    # Named explicitly (bn-3lki). Teapot's discovery takes the first of its names
+    # (chromium first) from an absolute PATH directory before Playwright's cache,
+    # and the tests inherit PATH, so a `chromium` link in a directory at the front
+    # of PATH makes the named browser the one they find, whatever else is installed.
+    case $BROWSER_TESTS_CHROMIUM in /*) ;; *) die "BROWSER_TESTS_CHROMIUM must be an absolute path, got: $BROWSER_TESTS_CHROMIUM" ;; esac
+    [ -f "$BROWSER_TESTS_CHROMIUM" ] && [ -x "$BROWSER_TESTS_CHROMIUM" ] || die "BROWSER_TESTS_CHROMIUM is not an executable file: $BROWSER_TESTS_CHROMIUM. Nothing was run."
+    chromium_found=$BROWSER_TESTS_CHROMIUM
+    mkdir -p "$PWD/target/browser-tests/bin"
+    ln -sfn "$BROWSER_TESTS_CHROMIUM" "$PWD/target/browser-tests/bin/chromium"
+    export PATH="$PWD/target/browser-tests/bin:$PATH"
+else
+    # The newest Playwright revision (as teapot's discovery picks it), unless one is on PATH.
+    for c in $(printf '%s\n' "$pw"/chromium-*/chrome-linux64/chrome "$pw"/chromium-*/chrome-linux/chrome | sort -V); do
+        [ -x "$c" ] && chromium_found=$c
+    done
+    for n in chromium chromium-browser google-chrome google-chrome-stable chrome brave-browser microsoft-edge; do
+        command -v "$n" >/dev/null 2>&1 && chromium_found=$(command -v "$n")
+    done
+fi
 [ -n "$chromium_found" ] || die "no Chromium found. Install one: \`npx playwright install chromium chromium-headless-shell\` (into $pw), or put chromium on PATH. Nothing was run."
 echo "browser-tests: Chromium: $chromium_found"
 command -v cargo-nextest >/dev/null 2>&1 || die "needs cargo-nextest: cargo install cargo-nextest --locked"

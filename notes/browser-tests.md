@@ -52,6 +52,17 @@ Playwright's install when present).
   printing `SKIP` and passing.
 - It needs: Chromium (Playwright's `~/.cache/ms-playwright`, or on `PATH`), cargo-nextest,
   `unshare` and `ip` (util-linux, iproute2), `curl`.
+- **Which Chromium (bn-3lki).** Teapot's discovery (`crates/teapot-engine/src/browser/discover.rs`)
+  takes a browser on `PATH` (the first of `chromium`, `chromium-browser`, `google-chrome`, ...,
+  `microsoft-edge`) before Playwright's cache, and most tests inherit the script's `PATH`. So on
+  a machine with Edge or Chrome installed the tests drive that, not Playwright's build (the
+  first nightly, run 45175973444, tested the runner image's `/usr/bin/microsoft-edge`).
+  `BROWSER_TESTS_CHROMIUM=/abs/path/to/chrome scripts/browser-tests.sh` names the browser: the
+  script checks it is an executable file, links it as `target/browser-tests/bin/chromium`, puts
+  that directory first on `PATH` (so discovery finds it first), and prints
+  `browser-tests: Chromium: <path>`. Without the variable the script keeps the old order. No
+  product code is involved; the tests that set their own `PATH` use `PLAYWRIGHT_BROWSERS_PATH`,
+  which is the same cache the nightly installs into.
 
 ## How long
 
@@ -68,6 +79,50 @@ About 5 to 6 minutes with a warm build, one test at a time (bn-2xy6 measured: 96
   ephemeral VM only if needed, and fails with a clear message if user namespaces still do not
   work. A red nightly run is a real signal: a test failed, or the runner changed.
 - By hand: `just browser-tests` on a workstation.
+
+### The nightly's pins (bn-3lki)
+
+- **It tests Playwright's Chromium, and the log says which.** After the install, the step "Name the
+  Chromium to test" globs `~/.cache/ms-playwright/chromium-*/chrome-linux64/chrome` (and
+  `chrome-linux/chrome`), fails unless there is exactly one, prints the path and `--version`, and
+  sets `BROWSER_TESTS_CHROMIUM` for the later steps. The image's own browsers are not touched.
+  Read the log's `Playwright X Chromium:` line and `browser-tests: Chromium:` line: they must be the
+  same path.
+- **The Playwright version is pinned** (`PLAYWRIGHT_VERSION` in the job's `env:`), so a red
+  nightly points at teapot and a new npm release does not run unreviewed. 1.65.1 is the release
+  whose Chromium (Chrome for Testing 159.0.8154.6, revision 1255) the first nightly downloaded
+  (checked in the package's `browsers.json`).
+- **Every action is pinned to a commit SHA** in both workflows, with the tag in a trailing comment.
+  `dtolnay/rust-toolchain` is pinned to the commit of its `1.100.0` branch, which hard-codes
+  that toolchain (it has no `toolchain` input), so there is no `with: toolchain`.
+- **No Dependabot or Renovate:** this repository has no pull-request flow (workspaces, the lead
+  merges), so a pin changes only when someone changes it on purpose.
+
+### Bumping a pin
+
+A bump is a deliberate change: do it in a workspace, run the nightly by hand
+(Actions, "Browser tests", Run workflow) and read the two `Chromium:` lines before merging.
+
+- **Playwright:** set `PLAYWRIGHT_VERSION` in `browser-tests.yml` (the only place). Pick the
+  version with `npm view playwright version`; its Chromium revision is in
+  `browsers.json` of the `playwright-core` tarball. The step that names the Chromium needs
+  exactly one `chromium-*` directory, which a fresh runner has.
+- **An action:** find the commit of a tag, and check it is a commit:
+
+  ```sh
+  gh api repos/<owner>/<repo>/git/ref/tags/<tag> -q '.object.type+" "+.object.sha'
+  # when that says "tag" (an annotated tag), dereference it:
+  gh api repos/<owner>/<repo>/git/tags/<sha> -q .object.sha
+  gh api repos/<owner>/<repo>/commits/<sha> -q .sha   # must print the same 40 hex
+  ```
+
+  Then write `uses: <owner>/<repo>@<sha> # <tag>` in every place (`grep -n 'uses:' .github/workflows/*.yml`).
+  A moving tag such as `v4` needs the exact release in the comment: list the repository's tags
+  (`gh api --paginate 'repos/<owner>/<repo>/tags?per_page=100' -q '.[]|select(.commit.sha=="<sha>")|.name'`).
+  Run `actionlint .github/workflows/*.yml` when it is installed.
+- **`dtolnay/rust-toolchain`:** its `1.100.0` is a branch, not a tag. For a new Rust version, take the
+  commit of the new version's branch (`gh api repos/dtolnay/rust-toolchain/git/ref/heads/<version>
+  -q .object.sha`) and change `rust-toolchain.toml` to match.
 
 ## When one fails
 
