@@ -686,11 +686,14 @@ while IFS= read -r -d '' msg <&3; do
         c connect_host -p "http://clients2.google.com:$port/hello"
         c plain_host "http://clients2.google.com:$port/hello"
         c plain_path "http://accounts.google.com:$port/ListAccounts?gpsia=1"
-        c plain_other "http://accounts.google.com:$port/hello"
+        c plain_other -H 'Upgrade-Insecure-Requests: 1' "http://accounts.google.com:$port/hello"
         c tunnel_path -p "http://accounts.google.com:$port/ListAccounts"
       fi
       if [ -n "$FAKE_OWN_TLS_PORT" ]; then
         u="https://accounts.google.com:$FAKE_OWN_TLS_PORT"
+        curl -sS --max-time 20 -k -x "$proxy" -w '%{http_code}' -o /dev/null \
+          -H 'Sec-Fetch-Site: none' -H 'Sec-Fetch-Mode: navigate' -H 'Sec-Fetch-Dest: document' \
+          -H 'Upgrade-Insecure-Requests: 1' "$u/ListAccounts?gpsia=1" > "$log/tls_nav" 2>"$log/tls_nav.err"
         curl -sS --max-time 20 -k -x "$proxy" -w '%{http_code} %{num_connects};' \
           -o /dev/null "$u/favicon.ico" -o /dev/null "$u/ListAccounts?gpsia=1" -o /dev/null "$u/favicon.ico" \
           > "$log/tls_seq" 2>"$log/tls_seq.err"
@@ -768,8 +771,10 @@ fn read(run: &Path, name: &str) -> String {
 /// The browser gets a loopback listener of its own; on it (only), the
 /// browser's own service calls are refused, recorded `browser-own` and never
 /// dialled: a `CONNECT` to a table host, a plain request to one, a table path
-/// on a user-facing host (plain and inside a tunnel); a non-table path on
-/// that host is forwarded. The same `CONNECT` on the main listener reaches
+/// on a user-facing host (plain and inside a tunnel); a navigation to a
+/// non-table path on that host (bn-1hox: with the header a real Chromium
+/// sends on one, `Upgrade-Insecure-Requests: 1`) is forwarded. The same
+/// `CONNECT` on the main listener reaches
 /// the origin. Status lists the listener and the count while the session
 /// runs; afterwards the listener is gone. The origin is the testbed, which
 /// stands in for the Google hosts through `[hosts]` pins: nothing leaves the
@@ -916,13 +921,16 @@ fn the_browser_listener_refuses_its_own_calls_and_only_there() {
 }
 
 /// bn-2xy6: what a real browser does on a table host it was sent to, inside
-/// interception (HTTPS) on one kept-alive connection: the tab's
-/// `/favicon.ico`, the browser's own `/ListAccounts`, the favicon again. The
-/// origin receives the two favicon requests and never the own path, judged
-/// by the request lines the origin parsed (not by a count, which cannot
-/// tell the tab's requests from the browser's own); teapot records the
-/// favicons as relayed page flows and the own path as a refused,
-/// undialled `browser-own` flow.
+/// interception (HTTPS): the person opens `/ListAccounts` (a navigation,
+/// refused by the table: the tab shows the refusal), then on one kept-alive
+/// connection the tab's `/favicon.ico`, the browser's own `/ListAccounts`,
+/// the favicon again. The origin receives the two favicon requests and never
+/// the own path, judged by the request lines the origin parsed (not by a
+/// count, which cannot tell the tab's requests from the browser's own);
+/// teapot records the favicons as relayed page flows and the own path, both
+/// times, as a refused, undialled `browser-own` flow. bn-1hox: the
+/// navigation is what makes the host a page host, so its favicon is page
+/// traffic.
 #[test]
 fn an_own_path_between_page_requests_inside_interception_never_reaches_the_origin() {
     if curl_missing() {
@@ -945,6 +953,12 @@ fn an_own_path_between_page_requests_inside_interception_never_reaches_the_origi
         .spawn()
         .expect("browser");
     let run = world.ready_run();
+    assert_eq!(
+        read(&run, "tls_nav"),
+        "403",
+        "{}",
+        read(&run, "tls_nav.err")
+    );
     // The testbed's 404 for the favicon, teapot's 403 on the same
     // connection (curl did not connect again), the testbed's 404. teapot
     // closes a connection after a refusal, so whether the last one reuses
@@ -978,11 +992,13 @@ fn an_own_path_between_page_requests_inside_interception_never_reaches_the_origi
          json_extract(f.connection, '$.server_addr')) FROM flows f \
          WHERE f.host = 'accounts.google.com' ORDER BY f.id",
     );
-    assert_eq!(flows.len(), 3, "{flows:?}");
-    for (row, path) in flows
-        .iter()
-        .zip(["/favicon.ico", "/ListAccounts", "/favicon.ico"])
-    {
+    assert_eq!(flows.len(), 4, "{flows:?}");
+    for (row, path) in flows.iter().zip([
+        "/ListAccounts",
+        "/favicon.ico",
+        "/ListAccounts",
+        "/favicon.ico",
+    ]) {
         assert_eq!(row[1], path, "{flows:?}");
         let own = row[3].as_str().is_some_and(|t| t.contains("browser-own"));
         if path == "/ListAccounts" {
@@ -1088,6 +1104,256 @@ fn a_table_host_the_pass_lists_is_relayed_and_the_table_can_be_turned_off() {
     );
     fs::write(run.join("go"), "").expect("go");
     assert!(client.wait().expect("wait").success());
+    world.run(&["proxy", "stop"]);
+    testbed.shutdown();
+    world.engine_gone();
+    world.assert_no_leftovers();
+}
+
+// ------------------------------- bn-1hox: default deny for unknown own calls
+
+/// A fake headless browser that, when told to navigate, makes through its
+/// `--proxy-server` (with curl, to the testbed on `$FAKE_PAGE_PORT` and
+/// `$FAKE_PAGE_TLS_PORT`, by names pinned to it) the browser-own calls and
+/// the page traffic of the bn-1hox measurement (`browser::own_traffic`
+/// module docs), each with the headers Chrome for Testing 147 sent for it.
+/// Each result goes to its log; then `ready`, and the navigation is
+/// answered once `go` exists.
+const FAKE_PAGE_BROWSER: &str = r#"#!/bin/bash
+log="$FAKE_BROWSER_LOG/$$"
+mkdir -p "$log"
+proxy=""
+for a in "$@"; do case "$a" in --proxy-server=*) proxy="${a#--proxy-server=}";; esac; done
+h="http://vendor.test:$FAKE_PAGE_PORT"
+t="$FAKE_PAGE_TLS_PORT"
+p="https://page.test:$t"
+c() { name=$1; shift; curl -sS -k --max-time 20 -o "$log/$name.body" -w '%{http_connect} %{http_code}' -x "$proxy" "$@" > "$log/$name" 2>"$log/$name.err"; }
+bg=(-H 'Sec-Fetch-Site: none' -H 'Sec-Fetch-Mode: no-cors' -H 'Sec-Fetch-Dest: empty')
+while IFS= read -r -d '' msg <&3; do
+  id=$(printf '%s' "$msg" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  method=$(printf '%s' "$msg" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  case "$method" in
+    Browser.close) exit 0;;
+    Page.navigate)
+      # The browser's own calls to a host in no table, before any page.
+      c own_plain "$h/vendor/plain"
+      c own_tunnel -p "$h/vendor/tunnel"
+      c own_tls "${bg[@]}" "https://vendor.test:$t/vendor/tls"
+      # The page: a navigation, its favicon, its XHR, an asset on an
+      # in-scope host, one on an out-of-scope host, a font the stylesheet
+      # on that host asks for, and a bare request to the in-scope host.
+      c nav -H 'Sec-Fetch-Site: none' -H 'Sec-Fetch-Mode: navigate' -H 'Sec-Fetch-Dest: document' \
+        -H 'Sec-Fetch-User: ?1' -H 'Upgrade-Insecure-Requests: 1' "$p/page"
+      c favicon -H 'Sec-Fetch-Site: same-origin' -H 'Sec-Fetch-Mode: no-cors' -H 'Sec-Fetch-Dest: image' \
+        -H "Referer: $p/page" "$p/favicon.ico"
+      c xhr -H 'Sec-Fetch-Site: same-origin' -H 'Sec-Fetch-Mode: cors' -H 'Sec-Fetch-Dest: empty' \
+        -H "Referer: $p/page" "$p/api/data"
+      c asset_in_scope -H 'Sec-Fetch-Site: cross-site' -H 'Sec-Fetch-Mode: no-cors' -H 'Sec-Fetch-Dest: image' \
+        -H "Referer: $p/" "https://cdn.test:$t/asset/in-scope.png"
+      c asset_out_of_scope -H 'Sec-Fetch-Site: cross-site' -H 'Sec-Fetch-Mode: no-cors' -H 'Sec-Fetch-Dest: style' \
+        -H "Referer: $p/" "https://other.test:$t/asset/out-of-scope.css"
+      c font -H 'Sec-Fetch-Site: cross-site' -H 'Sec-Fetch-Mode: no-cors' -H 'Sec-Fetch-Dest: font' \
+        -H "Referer: https://other.test:$t/" "https://font.test:$t/font.woff2"
+      c in_scope_bare "https://cdn.test:$t/bare-in-scope"
+      # After browsing: an own call again, one that names an extension as
+      # its origin, and a pass-through tunnel (ignore-hosts) to a host no
+      # page used.
+      c own_after "${bg[@]}" "https://vendor.test:$t/vendor/after"
+      c own_extension -H 'Origin: chrome-extension://abcdefgh' "https://vendor.test:$t/vendor/extension"
+      c own_blind "https://vendor2.test:$t/vendor/blind"
+      printf '%s\n' "$proxy" > "$log/proxy"
+      touch "$log/ready"
+      i=0; while [ ! -e "$log/go" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done
+      printf '{"id":%s,"result":{"frameId":"F"}}\0{"method":"Page.loadEventFired","sessionId":"S1","params":{}}\0' "$id" >&4;;
+    Runtime.evaluate) printf '{"id":%s,"result":{"result":{"type":"string","value":"{\\"href\\":\\"https://page.test/\\",\\"title\\":\\"fake page\\"}"}}}\0' "$id" >&4;;
+    *) printf '{"id":%s,"result":{"targetId":"T1","sessionId":"S1"}}\0' "$id" >&4;;
+  esac
+done
+exit 0
+"#;
+
+/// bn-1hox: on the session's listener, with no pass, a call of the
+/// browser's own to a host that is in no table and that no page led to is
+/// refused (plain, inside a tunnel, inside interception with the headers
+/// Chromium's background calls carry, after browsing, with an extension's
+/// `Origin`, and as a pass-through tunnel), recorded `browser-own` and
+/// `browser-own-unknown`, never dialled, and listed in the result with the
+/// fix; nothing of it reaches the peer (counted by request line at the
+/// testbed, which stands in for every host). The page's traffic is relayed:
+/// the navigation, its favicon and XHR, an asset on an in-scope host, an
+/// asset on an out-of-scope host (ordinary policy: relayed traffic is not
+/// scope-bound, and no pass is attached), a font that stylesheet asks for,
+/// and a bare request to the in-scope host (a declared target).
+#[test]
+#[allow(clippy::too_many_lines, reason = "one session, checked step by step")]
+fn an_unknown_own_call_is_refused_and_page_traffic_is_relayed() {
+    if curl_missing() {
+        eprintln!("curl is not installed; skipped");
+        return;
+    }
+    let world = World::new();
+    let path = world.root().join("bin/chromium");
+    fs::write(&path, FAKE_PAGE_BROWSER).expect("write");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    // Every name is the testbed; cdn.test is in scope; vendor2.test is a
+    // pass-through host.
+    world.config(
+        "ignore-hosts = [\"vendor2.test\"]\n[proxy]\nport = 0\n[hosts]\n\
+         \"page.test\" = \"127.0.0.1\"\n\"cdn.test\" = \"127.0.0.1\"\n\"other.test\" = \"127.0.0.1\"\n\
+         \"font.test\" = \"127.0.0.1\"\n\"vendor.test\" = \"127.0.0.1\"\n\"vendor2.test\" = \"127.0.0.1\"\n\
+         \n[[scope]]\nhost = \"cdn.test\"\n",
+    );
+    // `--insecure`: the testbed's certificate names localhost only.
+    let env = [
+        ("FAKE_PAGE_PORT", testbed.http_addr().port().to_string()),
+        (
+            "FAKE_PAGE_TLS_PORT",
+            testbed.https_addr().port().to_string(),
+        ),
+    ];
+    let _ = world.start_engine(&env, &["--insecure"]);
+    let mut client = world
+        .command(&["browser", "--headless", "https://page.test/", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("browser");
+    let run = world.ready_run();
+    let answer = |name: &str| {
+        format!(
+            "{} ({})",
+            read(&run, name),
+            read(&run, &format!("{name}.err"))
+        )
+    };
+
+    // Refused: teapot's 403 (inside the tunnel for the CONNECTs).
+    assert!(
+        read(&run, "own_plain") == "000 403",
+        "{}",
+        answer("own_plain")
+    );
+    for name in ["own_tunnel", "own_tls", "own_after", "own_extension"] {
+        assert!(read(&run, name) == "200 403", "{name}: {}", answer(name));
+    }
+    let body = read(&run, "own_plain.body");
+    assert!(
+        body.contains("code: browser-own-traffic")
+            && body.contains("unknown browser call to vendor.test refused")
+            && body.contains("teapot scope add vendor.test"),
+        "{body}"
+    );
+    // The pass-through tunnel: the 200, then closed before any byte.
+    assert!(
+        read(&run, "own_blind").starts_with("200 000"),
+        "{}",
+        answer("own_blind")
+    );
+    // Relayed: the testbed's answers.
+    for name in [
+        "nav",
+        "favicon",
+        "xhr",
+        "asset_in_scope",
+        "asset_out_of_scope",
+        "font",
+        "in_scope_bare",
+    ] {
+        let got = read(&run, name);
+        assert!(
+            got.starts_with("200 ") && got != "200 403" && got != "200 000",
+            "{name}: {}",
+            answer(name)
+        );
+    }
+
+    // At the peer: exactly the page's requests, none of the own calls, and
+    // no connection that carried no request.
+    let connections = testbed.recorder().connections();
+    let mut lines: Vec<String> = connections.iter().flat_map(|c| c.targets.clone()).collect();
+    lines.sort();
+    assert_eq!(
+        lines,
+        [
+            "GET /api/data",
+            "GET /asset/in-scope.png",
+            "GET /asset/out-of-scope.css",
+            "GET /bare-in-scope",
+            "GET /favicon.ico",
+            "GET /font.woff2",
+            "GET /page",
+        ],
+        "an own call reached the origin, or a page request was lost"
+    );
+    assert!(
+        connections.iter().all(|c| c.requests > 0),
+        "a connection was dialled for no request: {connections:?}"
+    );
+
+    // Status, while the session runs: six calls refused.
+    let health = world.health();
+    assert_eq!(
+        health["browser"]["listeners"][0]["refused_own_traffic"], 6,
+        "{health:#}"
+    );
+
+    fs::write(run.join("go"), "").expect("go");
+    let mut out = String::new();
+    client
+        .stdout
+        .take()
+        .expect("stdout")
+        .read_to_string(&mut out)
+        .expect("read");
+    assert!(client.wait().expect("wait").success(), "{out}");
+    let envelope = json_lines(&out).pop().expect("envelope");
+    let result = &envelope["browser"];
+    assert_eq!(result["refused_own_traffic"], 6, "{result:#}");
+    assert_eq!(
+        result["refused_unknown_hosts"],
+        serde_json::json!(["vendor.test", "vendor2.test"]),
+        "{result:#}"
+    );
+    let advice = envelope["advice"].to_string();
+    assert!(
+        advice.contains("browser-unknown-call-refused")
+            && advice.contains("vendor.test, vendor2.test")
+            && advice.contains("teapot scope add vendor.test"),
+        "{advice}"
+    );
+
+    // The flows: every refused one tagged both ways, in state error, never
+    // dialled; every page one complete and dialled.
+    let refused = world.rows(
+        "SELECT json_array(f.state, f.host, coalesce(f.path,''), json_extract(f.connection, '$.server_addr'), \
+         (SELECT group_concat(tag) FROM flow_tags t WHERE t.flow_id = f.id)) FROM flows f \
+         WHERE EXISTS (SELECT 1 FROM flow_tags t WHERE t.flow_id = f.id AND t.tag = 'browser-own') ORDER BY f.id",
+    );
+    assert_eq!(refused.len(), 6, "{refused:?}");
+    for row in &refused {
+        assert_eq!(row[0], "error", "{row}");
+        assert!(
+            row[1].as_str().is_some_and(|h| h.starts_with("vendor")),
+            "{row}"
+        );
+        assert_eq!(row[3], Value::Null, "dialled: {row}");
+        assert!(
+            row[4]
+                .as_str()
+                .is_some_and(|t| t.contains("browser-own-unknown")),
+            "{row}"
+        );
+    }
+    let page = world.rows(
+        "SELECT json_array(f.state, f.host, json_extract(f.connection, '$.server_addr')) FROM flows f \
+         WHERE f.host NOT LIKE 'vendor%' AND f.path IS NOT NULL ORDER BY f.id",
+    );
+    assert_eq!(page.len(), 7, "{page:?}");
+    for row in &page {
+        assert_eq!(row[0], "complete", "{row}");
+        assert_ne!(row[2], Value::Null, "not dialled: {row}");
+    }
     world.run(&["proxy", "stop"]);
     testbed.shutdown();
     world.engine_gone();

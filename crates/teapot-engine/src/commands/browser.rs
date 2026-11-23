@@ -447,6 +447,23 @@ fn finish(
             ),
         ));
     }
+    // bn-1hox: a refused call no page led to is loud: it may be browsing
+    // the person wants, and the fix is one command.
+    if let Some(first) = reply.value.refused_unknown_hosts.first() {
+        let hosts = reply.value.refused_unknown_hosts.join(", ");
+        let add = teapot_core::names::canonical::canonicalize_server_name(first.as_bytes())
+            .map_or_else(
+                |_| format!("teapot scope add {first}"),
+                |host| teapot_core::scope::ScopeEntry::exact(&host).add_command(),
+            );
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            "browser-unknown-call-refused",
+            format!(
+                "unknown browser calls refused and not sent, to {hosts}: no page you browsed led to them (teapot flows list tag:browser-own-unknown); if one is your browsing, add it to scope: {add}"
+            ),
+        ));
+    }
     Ok(reply.next("teapot proxy status"))
 }
 
@@ -494,10 +511,12 @@ impl StreamHandler<EngineCtx> for Browser {
             // The browser is gone: close its listener before answering, so
             // status no longer lists it once the command has returned.
             let refused = listener.refused();
+            let unknown = listener.unknown_hosts();
             listener.close().await;
             finish(
                 result.map(|mut closed| {
                     closed.refused_own_traffic = refused;
+                    closed.refused_unknown_hosts = unknown;
                     closed
                 }),
                 advice,

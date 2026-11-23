@@ -19,16 +19,19 @@
 //! - `refuse-own-traffic` (default `true`, bn-2bfz): on a `teapot browser`
 //!   session's own listener, the browser's own service calls (time checks,
 //!   account checks, updates: the engine's `browser::own_traffic` table) are
-//!   answered by teapot with a `403` and recorded, never sent. A host the
-//!   pass lists is never refused by it. `false` relays them like any other
-//!   request.
+//!   answered by teapot with a `403` and recorded, never sent; and
+//!   (bn-1hox) so is any request that shows no evidence of coming from a
+//!   page the person browsed (not a navigation, no `Referer` or `Origin`
+//!   naming a page host) to a host neither in scope nor on the pass. A host
+//!   the pass lists is never refused by it. `false` turns both off and
+//!   relays them like any other request.
 //!
 //! `path` and `args` are things a copied project could use to run a program, so the
 //! engine honours them only once the user approved their exact value
 //! (`teapot browser --approve-config`, a typed confirmation); the approval
 //! is kept in the user's state directory, never in the project (plan 13).
 //!
-//! Owner: bn-1a5; `refuse-own-traffic` bn-2bfz.
+//! Owner: bn-1a5; `refuse-own-traffic` bn-2bfz, its default deny bn-1hox.
 
 use serde::{Deserialize, Serialize};
 

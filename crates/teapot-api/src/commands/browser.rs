@@ -151,10 +151,16 @@ pub struct BrowserClosed {
     #[serde(default)]
     pub engine_started: bool,
     /// Requests the browser made on its own (time checks, account checks,
-    /// updates) that its listener refused and recorded, tagged
-    /// `browser-own` (`[browser] refuse-own-traffic`).
+    /// updates, and any request no page you browsed led to) that its
+    /// listener refused and recorded, tagged `browser-own`
+    /// (`[browser] refuse-own-traffic`).
     #[serde(default)]
     pub refused_own_traffic: u64,
+    /// The hosts of the refused requests that no known own call matched and
+    /// no page you browsed led to (tagged `browser-own-unknown`), at most 64.
+    /// If one is your browsing, add it to scope: `teapot scope add HOST`.
+    #[serde(default)]
+    pub refused_unknown_hosts: Vec<String>,
 }
 
 /// `teapot browser`: launch a pre-configured browser.
@@ -179,6 +185,10 @@ impl Command for Browser {
          off; what the browser still sends on its own (time checks, account checks, \
          updates) is refused by its listener, recorded with the tag browser-own, and never \
          sent, unless the pass lists the host (browser.refuse-own-traffic, on by default). \
+         Its listener relays a request as browsing only when it is a navigation, comes \
+         from a page you loaded in this browser (its host, Referer or Origin), or goes to \
+         a host in scope or on the pass; any other request is refused the same way, \
+         tagged browser-own-unknown, and its host listed with the fix (teapot scope add). \
          The browser's own sandbox always stays on; if it cannot start, nothing is \
          launched. The engine starts the browser, so under enforcement it runs inside the \
          sandbox. Returns when the browser exits; the profile is then removed. With no \
