@@ -264,6 +264,45 @@ fn a_job_outside_the_window_does_not_start() {
     }
 }
 
+// ---- A running job's shown counters are its live account (bn-2i7m) -----------------------
+
+#[test]
+fn counters_of_a_running_job_is_its_live_account_and_ends_as_its_row() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().to_owned();
+    let net = net();
+    let run = Lab::new("jobs counters shown")
+        .workers(2)
+        .max_steps(MAX_STEPS)
+        .run(0, move |cx| async move {
+            let peers = net.start(&cx).expect("peers");
+            let w = world(&path, &pass_text(OPEN, None), JobLimits::default(), false);
+            let job = w
+                .jobs
+                .start(&cx, JobSpec::new("crawl", json!({})))
+                .await
+                .expect("start");
+            let id = job.id().0;
+            // Far fewer sends than COUNTERS_EVERY: the row has no write yet.
+            let mut seen = Vec::new();
+            for _ in 0..7 {
+                run_job(&cx, &net, &job, 1, |_| addr(HTTP), Duration::ZERO, None).await;
+                seen.push(w.jobs.counters_of(id).map(|c| c.sent));
+            }
+            let outcome = job.finish(json!({}));
+            let after = w.jobs.counters_of(id);
+            let row = w.records.get(id).expect("row");
+            peers.stop(&cx).await;
+            (seen, outcome, after, row)
+        });
+    let (seen, outcome, after, row) = run.output;
+    let want: Vec<Option<u64>> = (1..=7).map(Some).collect();
+    assert_eq!(seen, want, "every send shows at once, none waits for 100");
+    assert_eq!(outcome.counters.sent, 7);
+    assert_eq!(after, Some(outcome.counters), "the end shows the end row");
+    assert_eq!(row.end.as_ref().expect("ended").counters, outcome.counters);
+}
+
 // ---- The request budget stops the job at exactly N sends ------------------------------
 
 #[test]

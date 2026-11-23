@@ -630,7 +630,7 @@ struct Inner {
     lanes: Lanes,
     active: Mutex<BTreeMap<u64, Arc<Shared>>>,
     /// The end rows not known written yet, by job ([`Jobs::end_written`]).
-    end_rows: Mutex<BTreeMap<u64, RowAck>>,
+    end_rows: Mutex<BTreeMap<u64, (RowAck, JobCounters)>>,
     started: AtomicU64,
     ended: AtomicU64,
 }
@@ -832,7 +832,7 @@ impl Jobs {
     /// [`EndRow::advice`] to its answer (bn-2tqj). A job not ended here
     /// (or whose row is long written) is [`EndRow::Written`].
     pub async fn end_written(&self, cx: &Cx, id: u64) -> EndRow {
-        let Some(ack) = locked(&self.inner.end_rows).get(&id).cloned() else {
+        let Some((ack, _)) = locked(&self.inner.end_rows).get(&id).cloned() else {
             return EndRow::Written;
         };
         match asupersync::time::timeout(cx.now(), END_ROW_WAIT, ack.wait()).await {
@@ -842,14 +842,15 @@ impl Jobs {
         }
     }
 
-    /// Keeps `ack` for [`Self::end_written`], dropping the ones written.
-    fn keep_end_row(&self, id: u64, ack: RowAck) {
+    /// Keeps `ack` for [`Self::end_written`] and the counters its row holds
+    /// ([`Self::counters_of`]), dropping the oldest written ones past
+    /// [`END_ROWS_KEPT`].
+    fn keep_end_row(&self, id: u64, ack: RowAck, counters: JobCounters) {
         let mut rows = locked(&self.inner.end_rows);
-        rows.retain(|_, a| a.result() != Some(Ok(())));
         while rows.len() >= END_ROWS_KEPT {
             let Some(oldest) = rows
                 .iter()
-                .find(|(_, a)| a.result().is_some())
+                .find(|(_, (a, _))| a.result().is_some())
                 .map(|(k, _)| *k)
                 .or_else(|| rows.keys().next().copied())
             else {
@@ -857,9 +858,24 @@ impl Jobs {
             };
             rows.remove(&oldest);
         }
-        if ack.result() != Some(Ok(())) {
-            rows.insert(id, ack);
+        rows.insert(id, (ack, counters));
+    }
+
+    /// The counters to show for job `id` while its row may be behind
+    /// (bn-2i7m): a running job's live account, not the last periodic
+    /// write ([`COUNTERS_EVERY`]); a job that ended here, the counters of
+    /// its end row (which may not be written yet, or not read yet by the
+    /// caller). `None` for a job this engine did not run lately: its
+    /// stored row is the source.
+    #[must_use]
+    pub fn counters_of(&self, id: u64) -> Option<JobCounters> {
+        let shared = locked(&self.inner.active).get(&id).cloned();
+        if let Some(shared) = shared {
+            return Some(shared.account().counters());
         }
+        locked(&self.inner.end_rows)
+            .get(&id)
+            .map(|(_, counters)| *counters)
     }
 
     /// The time budget's timer, in the job's region: at the deadline it
@@ -1056,7 +1072,7 @@ impl Jobs {
                 counters,
             }),
         });
-        self.keep_end_row(shared.id.0, ack);
+        self.keep_end_row(shared.id.0, ack, counters);
         locked(&self.inner.active).remove(&shared.id.0);
         self.inner.ended.fetch_add(1, Ordering::Relaxed);
         shared.region.cancel("the job ended");

@@ -80,7 +80,7 @@ use time::OffsetDateTime;
 use super::Offline;
 use super::flows::{filter_error, open_reader, query_error, shell_word, written};
 use super::flows_replay::resolve;
-use super::jobs::JobsCtx;
+use super::jobs::{JobsCtx, Live as LiveJobs, counters_shown};
 use super::projects::existing;
 use crate::checks::passive::skipped_origin;
 use crate::clock::Clock as _;
@@ -1399,7 +1399,9 @@ async fn start(ctx: &EngineCtx, args: ScanStartArgs) -> Result<Reply<ScanReport>
 // ---- status -----------------------------------------------------------------------
 
 /// The scan as its row and (if it runs here) its live report say.
-fn shown(row: &JobRow, engine: bool) -> ScanReport {
+fn shown(row: &JobRow, live_jobs: Option<&LiveJobs<'_>>) -> ScanReport {
+    let engine = live_jobs.is_some();
+    let counters = counters_shown(row, live_jobs);
     let live = (row.state == JobState::Running.as_str() && engine)
         .then(|| Live::of(row.id))
         .flatten();
@@ -1413,9 +1415,13 @@ fn shown(row: &JobRow, engine: bool) -> ScanReport {
         .unwrap_or_else(|| empty(row));
     report.job = Some(row.id);
     report.started = Some(stamp(at(row.started_at_ns)));
-    report.sent = report.sent.max(row.counters.sent);
-    report.refused_total = report.refused_total.max(row.counters.refused);
-    report.units = report.units.max(row.counters.units);
+    // bn-2i7m: the job's live account, not the row's last periodic write,
+    // and not the live report (it is set between tests).
+    report.sent = report.sent.max(counters.sent);
+    report.errors = report.errors.max(counters.errors);
+    report.blocked = report.blocked.max(counters.blocked);
+    report.refused_total = report.refused_total.max(counters.refused);
+    report.units = report.units.max(counters.units);
     if row.state == JobState::Running.as_str() {
         if !engine {
             conclude(&mut report, "interrupted");
@@ -1522,12 +1528,12 @@ fn row_of(ctx: &impl JobsCtx, id: Option<u64>, running: bool) -> Result<JobRow, 
 
 fn report_of(ctx: &impl JobsCtx, id: u64) -> Result<ScanReport, CommandError> {
     let row = row_of(ctx, Some(id), false)?;
-    Ok(shown(&row, ctx.live().is_some()))
+    Ok(shown(&row, ctx.live().as_ref()))
 }
 
 fn status(ctx: &impl JobsCtx, args: &ScanStatusArgs) -> Result<Reply<ScanReport>, CommandError> {
     let row = row_of(ctx, args.job, false)?;
-    let report = shown(&row, ctx.live().is_some());
+    let report = shown(&row, ctx.live().as_ref());
     let id = row.id;
     let mut reply = Reply::new(report.clone());
     if report.state == "interrupted" {
@@ -1556,7 +1562,7 @@ async fn stop(ctx: &EngineCtx, args: ScanStopArgs) -> Result<Reply<ScanReport>, 
     };
     let id = row.id;
     if row.state != JobState::Running.as_str() {
-        let report = shown(&row, true);
+        let report = shown(&row, ctx.live().as_ref());
         let reply = Reply::new(report.clone()).advise(Advice::new(
             AdviceLevel::Info,
             "already-ended",

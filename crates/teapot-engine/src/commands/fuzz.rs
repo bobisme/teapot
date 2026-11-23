@@ -69,7 +69,7 @@ use time::OffsetDateTime;
 use super::Offline;
 use super::flows::{open_reader, shell_word, written};
 use super::flows_replay::{destination, incomplete, resolve, stored_body};
-use super::jobs::JobsCtx;
+use super::jobs::{JobsCtx, counters_shown};
 use super::projects::existing;
 use super::session_flag::choose;
 use crate::authz::is_safe_method;
@@ -81,6 +81,7 @@ use crate::fuzz::{
     Env, MAX_LIST_BYTES, MacroEach, MacroPlan, Plan, Refusal, RunOutcome, Stop, StoreSink, Target,
     run, run_macro,
 };
+use crate::jobs::JobCounters;
 use crate::jobs::{JobSpec, StartError};
 use crate::macros::run::StoreSecrets;
 use crate::stop::JobId;
@@ -1510,7 +1511,16 @@ fn totals_of(ctx: &impl JobsCtx, id: u64) -> Result<Totals, CommandError> {
 }
 
 /// The run as its row and its result rows say.
-fn shown(row: &JobRow, totals: &Totals, engine: bool, units_left: Option<u64>) -> FuzzReport {
+///
+/// `counters` are [`counters_shown`] read after `totals` were (bn-2i7m), so
+/// a row never outruns the send it came from.
+fn shown(
+    row: &JobRow,
+    totals: &Totals,
+    engine: bool,
+    counters: JobCounters,
+    units_left: Option<u64>,
+) -> FuzzReport {
     let stored: Option<Stored> = serde_json::from_value(row.settings.clone()).ok();
     let mut report = stored.as_ref().map_or_else(
         || {
@@ -1545,14 +1555,14 @@ fn shown(row: &JobRow, totals: &Totals, engine: bool, units_left: Option<u64>) -
     report.job = Some(row.id);
     report.results = format!("teapot fuzz results {}", row.id);
     report.started = Some(stamp(at(row.started_at_ns)));
-    report.units = row.counters.units;
+    report.units = counters.units;
     report.units_left = units_left;
     report.within_ceiling = None;
-    report.sent = row.counters.sent;
+    report.sent = counters.sent;
     report.rows = totals.rows;
     report.matched = totals.matched;
     report.different = totals.different;
-    report.refused = row.counters.refused.max(totals.refused);
+    report.refused = counters.refused.max(totals.refused);
     report.unknown = totals.unknown;
     report.skipped = totals.skipped;
     report.statuses = totals
@@ -1576,6 +1586,13 @@ fn shown(row: &JobRow, totals: &Totals, engine: bool, units_left: Option<u64>) -
     report
 }
 
+/// [`shown`] with the counters the context's engine shows for the job.
+fn shown_by(ctx: &impl JobsCtx, row: &JobRow, totals: &Totals) -> FuzzReport {
+    let live = ctx.live();
+    let counters = counters_shown(row, live.as_ref());
+    shown(row, totals, live.is_some(), counters, left_of(ctx))
+}
+
 fn left_of(ctx: &impl JobsCtx) -> Option<u64> {
     ctx.live().and_then(|l| l.jobs.plan(0, None).ceiling_left)
 }
@@ -1583,13 +1600,13 @@ fn left_of(ctx: &impl JobsCtx) -> Option<u64> {
 fn report_of(ctx: &impl JobsCtx, id: u64) -> Result<FuzzReport, CommandError> {
     let row = row_of(ctx, Some(id), false)?;
     let totals = totals_of(ctx, id)?;
-    Ok(shown(&row, &totals, ctx.live().is_some(), left_of(ctx)))
+    Ok(shown_by(ctx, &row, &totals))
 }
 
 fn status(ctx: &impl JobsCtx, args: &FuzzStatusArgs) -> Result<Reply<FuzzReport>, CommandError> {
     let row = row_of(ctx, args.job, false)?;
     let totals = totals_of(ctx, row.id)?;
-    let report = shown(&row, &totals, ctx.live().is_some(), left_of(ctx));
+    let report = shown_by(ctx, &row, &totals);
     let mut reply = Reply::new(report.clone());
     if report.state == "interrupted" {
         reply = reply.advise(Advice::new(
@@ -1723,7 +1740,7 @@ async fn stop(ctx: &EngineCtx, args: FuzzStopArgs) -> Result<Reply<FuzzReport>, 
     let id = row.id;
     if row.state != JobState::Running.as_str() {
         let totals = totals_of(ctx, id)?;
-        let report = shown(&row, &totals, true, left_of(ctx));
+        let report = shown_by(ctx, &row, &totals);
         let reply = Reply::new(report.clone()).advise(Advice::new(
             AdviceLevel::Info,
             "already-ended",

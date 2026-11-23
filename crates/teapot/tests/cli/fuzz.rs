@@ -767,6 +767,73 @@ fn teapot_stop_in_the_middle_of_a_run_leaves_the_peer_with_no_more_bytes() {
     let _ = w.json(&["resume"]);
 }
 
+/// bn-2i7m: a running run's `sent`, `units` and `rows` come from the job's
+/// live account, not from the last periodic write of its row (every 100
+/// sends, so about 10 s here): well before 100 sends `sent` is above zero
+/// and never below the rows beside it, and it never goes back.
+#[test]
+fn fuzz_status_of_a_running_run_counts_sends_as_they_happen() {
+    let w = World::new();
+    let id = w
+        .record("GET", "/slow?chunk=64&delay_ms=100&x=0", &[])
+        .to_string();
+    let (exit, started) = w.fuzz(&[
+        "start",
+        &id,
+        "--at",
+        "query:x",
+        "--payloads",
+        "range:1-10000",
+        "--baseline",
+        "0",
+    ]);
+    assert_eq!(exit, 0, "{started:#}");
+    let job = started["fuzz"]["job"].as_u64().expect("a job");
+    // The peer has read the recording and five payloads (counted, not timed).
+    for _ in 0..(GUARD.as_millis() / 50) {
+        if w.seen("GET /slow").len() >= 6 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(w.seen("GET /slow").len() >= 6, "the run never got going");
+    let mut last = 0;
+    for _ in 0..3 {
+        let (exit, status) = w.fuzz(&["status", &job.to_string()]);
+        assert_eq!(exit, 0, "{status:#}");
+        let report = &status["fuzz"];
+        assert_eq!(report["state"], "running", "{status:#}");
+        let (sent, units, rows) = (
+            report["sent"].as_u64().unwrap_or(0),
+            report["units"].as_u64().unwrap_or(0),
+            report["rows"].as_u64().unwrap_or(0),
+        );
+        assert!(
+            (1..100).contains(&sent),
+            "sent {sent} of a run the peer read 5 payloads of: {status:#}"
+        );
+        assert_eq!(units, sent, "{status:#}");
+        assert!(rows <= sent, "{rows} rows of {sent} sends: {status:#}");
+        assert!(sent >= last, "sent went back from {last} to {sent}");
+        last = sent;
+    }
+    let (exit, stopped) = w.fuzz(&["stop", &job.to_string()]);
+    assert_eq!(exit, 0, "{stopped:#}");
+    // The ended run shows exactly the counters of its end row.
+    let ended = w.until_ended(job);
+    let (_, listed) = w.json(&["jobs", "list", "--kind", "fuzz"]);
+    let row = listed["jobs"]
+        .as_array()
+        .and_then(|jobs| jobs.iter().find(|j| j["id"] == job))
+        .expect("the job listed");
+    assert_eq!(row["sent"], ended["sent"], "{listed:#}\n{ended:#}");
+    assert!(
+        ended["sent"].as_u64().unwrap_or(0) >= last,
+        "the end went back: {ended:#}"
+    );
+    let _ = w.json(&["resume"]);
+}
+
 /// `fuzz stop` stops one run and says how it ended; the rows stay.
 #[test]
 fn fuzz_stop_ends_one_run_and_keeps_its_rows() {
