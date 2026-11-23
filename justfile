@@ -58,6 +58,24 @@ soak runs="5" archive="":
     fi
     exec just _from-archive '{{archive}}' --stress-count '{{runs}}' -E "$filter"
 
+# bn-1vd4: the milestone exit demonstration (notes/m5-exit.md): one real
+# `scan start --wait` of the whole testbed against the catalogue, its budget
+# and ledger, every finding's `--verify`, the coupon race and the exports.
+# About 150 s, most of it the real delays of the timing checks taken one at a
+# time, so it is not in `check` (.config/nextest.toml leaves it out of an
+# ordinary run). CI runs it on every code change, from the archive
+# (`just exit-tests <archive>`); run it before a milestone sign-off and after
+# a change to the scan runner, the catalogue or a bundled check's identity.
+exit-tests archive="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    filter='test(/^m5_exit::/)'
+    if [ -z '{{archive}}' ]; then
+        just _nextest
+        exec cargo nextest run -p teapot --test cli --locked --ignore-default-filter -E "$filter"
+    fi
+    exec just _from-archive '{{archive}}' --ignore-default-filter -E "$filter"
+
 # bn-1r7e (notes/build-speed.md, "Test archive"): run tests from ARCHIVE in
 # this checkout, which must be the commit the archive was built from AND sit at
 # the same absolute path: the binaries hold paths taken at compile time

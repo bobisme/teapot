@@ -210,6 +210,33 @@ jobs:
         env:
           NEXTEST_PROFILE: ci
 
+  # The milestone exit demonstration (bn-1vd4, notes/m5-exit.md): one real scan
+  # of the whole testbed against the catalogue. It is left out of the slices
+  # (.config/nextest.toml) because it is one test of about 150 s on the
+  # workstation; here it runs beside them, from the same archive.
+  exit:
+    name: exit tests
+    needs: [changes, build]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    # Not measured on the runner yet: 150 s on the workstation, killed by
+    # nextest at 10 minutes, plus 1.5 min of download and extract.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-nextest
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: tests-archive
+
+      - run: just exit-tests tests.tar.zst
+        env:
+          NEXTEST_PROFILE: ci
+
   # The fuzz targets of teapot-core (their own Cargo workspace, so `just check`
   # never builds them). Build all, replay the seed corpus and fuzz each target
   # for a few seconds on the stable toolchain without a sanitizer. Long runs
@@ -245,14 +272,14 @@ jobs:
   ok:
     name: CI ok
     if: always()
-    needs: [changes, lint, build, test, fuzz, soak]
+    needs: [changes, lint, build, test, exit, fuzz, soak]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - env:
           CHANGES: ${{ needs.changes.result }}
           CODE: ${{ needs.changes.outputs.code }}
-          RESULTS: ${{ needs.lint.result }} ${{ needs.build.result }} ${{ needs.test.result }} ${{ needs.fuzz.result }}
+          RESULTS: ${{ needs.lint.result }} ${{ needs.build.result }} ${{ needs.test.result }} ${{ needs.exit.result }} ${{ needs.fuzz.result }}
           # The soak runs on pushes to main only: there it must pass like the
           # others; elsewhere it must be skipped.
           SOAK: ${{ needs.soak.result }}
