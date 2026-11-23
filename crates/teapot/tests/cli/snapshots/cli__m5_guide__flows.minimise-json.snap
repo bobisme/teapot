@@ -6,13 +6,13 @@ expression: body
   "advice": [
     {
       "level": "info",
-      "message": "job 96 ended completed: 6 requests sent, 3 candidates judged",
+      "message": "job <job-1> ended completed: 6 requests sent, 3 candidates judged",
       "type": "minimised"
     },
     {
-      "command": "teapot flows show 504 --project <root>/p",
+      "command": "teapot flows show <flow-1> --project <root>/p",
       "level": "info",
-      "message": "teapot flows show 504 --project <root>/p",
+      "message": "teapot flows show <flow-1> --project <root>/p",
       "type": "next"
     }
   ],
@@ -33,16 +33,16 @@ expression: body
     "candidate_ceiling": 61,
     "dry_run": false,
     "end": "minimal",
-    "flow": 1,
+    "flow": "<flow-2>",
     "items": 2,
-    "job": 96,
+    "job": "<job-1>",
     "judge": "baseline",
     "judgements": 3,
     "keep": null,
     "max_requests": 64,
     "method": "GET",
     "minimal": true,
-    "minimised": 504,
+    "minimised": "<flow-1>",
     "needed": [
       {
         "kind": "query",

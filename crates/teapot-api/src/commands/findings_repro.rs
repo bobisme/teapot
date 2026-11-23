@@ -52,7 +52,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example, Redaction, ValueHint};
+use crate::registry::{
+    ArgHint, Command, CommandSpec, Destructive, Example, PathForm, Redaction, ValueHint,
+};
 
 /// The verdicts of `--verify`.
 pub mod verdicts {
@@ -94,7 +96,7 @@ pub struct FindingsReproArgs {
     /// and 32 hex digits).
     pub target: String,
     /// Write the reproduction to this file, mode 0600, instead of printing
-    /// it. A running engine takes absolute paths only.
+    /// it. A relative path is relative to where you run teapot.
     #[serde(default)]
     pub output: Option<String>,
     /// Send the request once and say whether the finding still reproduces
@@ -199,8 +201,7 @@ impl Command for FindingsRepro {
          scan's end-of-run minimisation) found, as a `teapot requests send` line and a `curl` \
          command, complete: cookies, tokens and every other credential the request carried \
          are in it, because the lines exist to be run again. It says so on standard error, \
-         and `-o FILE` writes the file mode 0600 (a running engine takes absolute paths \
-         only). A finding that was not minimised reproduces from its first evidence flow, \
+         and `-o FILE` writes the file mode 0600 (a relative path is relative to where you run teapot). A finding that was not minimised reproduces from its first evidence flow, \
          whole, and says `not minimised`. The teapot line names the finding's session \
          (`--session`), or `none`: the project default session is never used. `--verify` \
          sends the request ONCE through the finding's session (not a job: scope and pass \
@@ -230,7 +231,8 @@ impl Command for FindingsRepro {
         ArgHint::flag("output")
             .short('o')
             .value_name("FILE")
-            .hint(ValueHint::FilePath),
+            .hint(ValueHint::FilePath)
+            .path(PathForm::File),
         ArgHint::flag("session").value_name("NAME|anon|none"),
     ])
     .examples(&[

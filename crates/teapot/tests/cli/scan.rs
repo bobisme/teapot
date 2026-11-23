@@ -308,6 +308,42 @@ fn a_silent_endpoint_scan_reports_skipped_silent_in_json_and_status_reads_it() {
     let (exit, stopped) = w.scan(&["stop", &id.to_string()]);
     assert_eq!(exit, 0, "{stopped:#}");
     assert_eq!(stopped["scan"]["state"], "completed");
+    assert!(
+        advice_types(&stopped).contains(&"already-ended".to_owned()),
+        "{stopped:#}"
+    );
+    // bn-3mhv: with no id and no scan running, the latest scan's no-op (exit
+    // 0, how it ended): a stop that races the scan's end has one exit.
+    let (exit, latest) = w.scan(&["stop"]);
+    assert_eq!(exit, 0, "{latest:#}");
+    assert_eq!(latest["scan"]["job"], id);
+    assert_eq!(latest["scan"]["state"], "completed");
+    assert!(
+        advice_types(&latest).contains(&"already-ended".to_owned()),
+        "{latest:#}"
+    );
+    // An id that is no job is the usage error crawl and fuzz give.
+    let (exit, none) = w.scan(&["stop", "9999"]);
+    assert_eq!(exit, 1, "{none:#}");
+    assert_eq!(none["error"]["reason"], "no-such-job");
+}
+
+/// bn-3mhv: a project that never ran a scan has nothing to stop: `no-scan`.
+#[test]
+fn stop_with_no_scan_ever_run_is_the_usage_error() {
+    let w = World::new(1_000);
+    let (exit, none) = w.scan(&["stop"]);
+    assert_eq!(exit, 1, "{none:#}");
+    assert_eq!(none["error"]["reason"], "no-scan");
+}
+
+fn advice_types(value: &Value) -> Vec<String> {
+    value["advice"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a["type"].as_str().map(str::to_owned))
+        .collect()
 }
 
 #[test]

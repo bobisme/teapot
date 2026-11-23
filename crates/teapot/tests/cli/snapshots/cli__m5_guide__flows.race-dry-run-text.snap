@@ -5,7 +5,7 @@ expression: body
 dry_run            true
 earlier_steps      0
 finding            -
-flow               1
+flow               <flow-1>
 host               http://TESTBED
 job                -
 macro              -

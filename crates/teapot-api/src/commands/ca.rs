@@ -19,7 +19,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example, NoArgs, ValueHint};
+use crate::registry::{
+    ArgHint, Command, CommandSpec, Destructive, Example, NoArgs, PathForm, ValueHint,
+};
 
 // ---- ca show -------------------------------------------------------------
 
@@ -199,10 +201,12 @@ impl Command for CaExport {
     .args(&[
         ArgHint::positional("out")
             .value_name("PATH")
-            .hint(ValueHint::FilePath),
+            .hint(ValueHint::FilePath)
+            .path(PathForm::File),
         ArgHint::flag("key_out")
             .value_name("PATH")
-            .hint(ValueHint::FilePath),
+            .hint(ValueHint::FilePath)
+            .path(PathForm::File),
     ])
     .examples(&[
         Example::new("Print the certificate", "teapot ca export"),

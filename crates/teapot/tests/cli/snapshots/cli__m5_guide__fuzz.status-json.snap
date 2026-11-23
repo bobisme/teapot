@@ -5,9 +5,9 @@ expression: body
 {
   "advice": [
     {
-      "command": "teapot fuzz results 1 --project <root>/p",
+      "command": "teapot fuzz results <job-1> --project <root>/p",
       "level": "info",
-      "message": "teapot fuzz results 1 --project <root>/p",
+      "message": "teapot fuzz results <job-1> --project <root>/p",
       "type": "next"
     }
   ],
@@ -17,8 +17,8 @@ expression: body
     "earlier_steps": 0,
     "ended": "<time>",
     "extract": [],
-    "flow": 1,
-    "job": 1,
+    "flow": "<flow-1>",
+    "job": "<job-1>",
     "macro_each": null,
     "macro_name": null,
     "match": "status:200",
@@ -41,7 +41,7 @@ expression: body
     ],
     "reason": null,
     "refused": 0,
-    "results": "teapot fuzz results 1",
+    "results": "teapot fuzz results <job-1>",
     "rows": 100,
     "sent": 103,
     "session": {

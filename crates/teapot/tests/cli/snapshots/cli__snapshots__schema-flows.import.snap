@@ -14,7 +14,7 @@ expression: pretty(schema)
             "type": "boolean"
           },
           "file": {
-            "description": "The HAR file. An engine takes an absolute path only.",
+            "description": "The HAR file. A relative path is relative to where you run teapot.",
             "type": "string"
           },
           "tag": {

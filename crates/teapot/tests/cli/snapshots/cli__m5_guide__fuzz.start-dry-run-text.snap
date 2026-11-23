@@ -6,7 +6,7 @@ job               -
 state             planned
 reason            -
 session           name=-, source=none
-flow              1
+flow              <flow-1>
 method            GET
 path              http://TESTBED/app/vuln/sqli/error?id=1
 mode              sniper

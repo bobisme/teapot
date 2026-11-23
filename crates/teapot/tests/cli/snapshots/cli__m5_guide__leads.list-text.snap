@@ -9,4 +9,4 @@ id  rank  weight  rule             host       path                point  seen  t
 2   6.0   6       lead.object-id   127.0.0.1  /app/vuln/xss/html  id     1     -       open
 4   6.0   6       lead.url-param   127.0.0.1  /app/vuln/xss/html  next   1     -       open
 3   4.0   4       lead.reflection  127.0.0.1  /app/vuln/xss/html  q      1     -       open
-Next: teapot fuzz start 1 --at query:name --payloads list:traversal --project <root>/p
+Next: teapot fuzz start <flow-1> --at query:name --payloads list:traversal --project <root>/p

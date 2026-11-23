@@ -22,7 +22,7 @@ expression: body
     "ended": null,
     "endpoints": [
       {
-        "flow": 2,
+        "flow": "<flow-1>",
         "method": "GET",
         "origin": "http://TESTBED",
         "points": 8,
@@ -32,7 +32,7 @@ expression: body
         "work": 47
       },
       {
-        "flow": 1,
+        "flow": "<flow-2>",
         "method": "GET",
         "origin": "http://TESTBED",
         "points": 8,
@@ -64,7 +64,7 @@ expression: body
     "passive": null,
     "plan": {
       "endpoints": 2,
-      "flows": 2,
+      "flows": "<flow-1>",
       "methods_all_adds": {
         "at_most": 0,
         "exact_if_silent": 0
@@ -149,7 +149,7 @@ expression: body
     "selection": {
       "asked": "http://TESTBED/",
       "cut": false,
-      "flows": 2,
+      "flows": "<flow-1>",
       "kind": "url"
     },
     "sent": 0,

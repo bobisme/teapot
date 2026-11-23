@@ -13,7 +13,9 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example, NoArgs, ValueHint};
+use crate::registry::{
+    ArgHint, Command, CommandSpec, Destructive, Example, NoArgs, PathForm, ValueHint,
+};
 
 /// Arguments of `teapot projects init`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -66,7 +68,8 @@ impl Command for ProjectsInit {
     .offline()
     .args(&[ArgHint::positional("dir")
         .value_name("DIR")
-        .hint(ValueHint::DirPath)])
+        .hint(ValueHint::DirPath)
+        .path(PathForm::File)])
     .examples(&[
         Example::new("A project in this directory", "teapot projects init"),
         Example::new(
@@ -289,7 +292,8 @@ impl Command for ProjectsBackup {
     .offline()
     .args(&[ArgHint::positional("dest")
         .value_name("DEST")
-        .hint(ValueHint::DirPath)])
+        .hint(ValueHint::DirPath)
+        .path(PathForm::File)])
     .examples(&[Example::new(
         "Back up",
         "teapot projects backup ~/backups/acme",

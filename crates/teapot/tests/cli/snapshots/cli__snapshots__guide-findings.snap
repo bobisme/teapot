@@ -31,8 +31,8 @@ Export a report
 9. Gate a run on what is left: exit 3 when an open high or worse remains
    teapot findings list --fail-on high
 
-10. Export a redacted report for the people who approved the test (give a full path: the engine writes the file)
-   teapot findings export --as markdown --output /tmp/report.md
+10. Export a redacted report for the people who approved the test (a relative path is relative to the directory you run it in)
+   teapot findings export --as markdown --output report.md
 
 11. The same findings as SARIF, for a code-scanning upload
-   teapot findings export --as sarif --output /tmp/findings.sarif
+   teapot findings export --as sarif --output findings.sarif

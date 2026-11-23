@@ -1712,7 +1712,14 @@ fn results_of(
 // ---- stop ------------------------------------------------------------------------------
 
 async fn stop(ctx: &EngineCtx, args: FuzzStopArgs) -> Result<Reply<FuzzReport>, CommandError> {
-    let row = row_of(ctx, args.job, args.job.is_none())?;
+    // bn-3mhv: with no id, the running fuzz; with none running, the latest
+    // one, so a stop that races the job's natural end is the documented
+    // no-op that says how it ended (it was `no-fuzz`, exit 1). `no-fuzz` is
+    // left for a project where none ever ran. Same shape as `crawl stop`.
+    let row = match args.job {
+        Some(_) => row_of(ctx, args.job, false)?,
+        None => row_of(ctx, None, true).or_else(|_| row_of(ctx, None, false))?,
+    };
     let id = row.id;
     if row.state != JobState::Running.as_str() {
         let totals = totals_of(ctx, id)?;

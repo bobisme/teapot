@@ -33,15 +33,15 @@ Detail
   verify=res.body:": <tpxssa>"
 
 Reproduction
-  minimised, flow 170
+  minimised, flow <flow-1>
     complete=true, condition=res.body:": <tpxssa>", end=minimal, judgements=3,
     kept=(query q), removed=(header connection), sent=4
 
 Evidence
-  flow 163  evidence  job 2
-  flow 164  evidence  job 2
-  flow 100  baseline  job 2
-  flow 101  baseline  job 2
-  flow 102  baseline  job 2
+  flow <flow-2>  evidence  job <job-1>
+  flow <flow-3>  evidence  job <job-1>
+  flow <flow-4>  baseline  job <job-1>
+  flow <flow-5>  baseline  job <job-1>
+  flow <flow-6>  baseline  job <job-1>
 --- standard error ---
-Next: teapot flows show 163 --project <root>/p
+Next: teapot flows show <flow-2> --project <root>/p

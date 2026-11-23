@@ -5,9 +5,9 @@ expression: body
 {
   "advice": [
     {
-      "command": "teapot fuzz start 1 --at query:name --payloads list:traversal --project <root>/p",
+      "command": "teapot fuzz start <flow-1> --at query:name --payloads list:traversal --project <root>/p",
       "level": "info",
-      "message": "teapot fuzz start 1 --at query:name --payloads list:traversal --project <root>/p",
+      "message": "teapot fuzz start <flow-1> --at query:name --payloads list:traversal --project <root>/p",
       "type": "next"
     }
   ],
@@ -17,7 +17,7 @@ expression: body
     "rows": [
       {
         "finding": null,
-        "follow_up": "teapot fuzz start 1 --at query:name --payloads list:traversal",
+        "follow_up": "teapot fuzz start <flow-1> --at query:name --payloads list:traversal",
         "host": "127.0.0.1",
         "id": 1,
         "last_seen": "<time>",
@@ -53,7 +53,7 @@ expression: body
       },
       {
         "finding": null,
-        "follow_up": "teapot flows replay 1 --set query:next=https://example.invalid/",
+        "follow_up": "teapot flows replay <flow-1> --set query:next=https://example.invalid/",
         "host": "127.0.0.1",
         "id": 4,
         "last_seen": "<time>",
@@ -71,7 +71,7 @@ expression: body
       },
       {
         "finding": null,
-        "follow_up": "teapot scan start 1 --checks xss.reflected",
+        "follow_up": "teapot scan start <flow-1> --checks xss.reflected",
         "host": "127.0.0.1",
         "id": 3,
         "last_seen": "<time>",

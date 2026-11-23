@@ -15,7 +15,7 @@ expression: body
     "candidate_ceiling": 61,
     "dry_run": true,
     "end": null,
-    "flow": 1,
+    "flow": "<flow-1>",
     "items": 2,
     "job": null,
     "judge": "baseline",

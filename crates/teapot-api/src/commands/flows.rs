@@ -23,7 +23,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::registry::{ArgHint, Command, CommandSpec, Example, Streaming, ValueHint};
+use crate::registry::{ArgHint, Command, CommandSpec, Example, PathForm, Streaming, ValueHint};
 
 /// Rows `flows list` returns when `--limit` is not given.
 pub const DEFAULT_LIST_LIMIT: u32 = 50;
@@ -899,9 +899,7 @@ pub struct FlowsExportArgs {
     pub format: ExportFormat,
     /// Write to this file (created or replaced, mode 0600) instead of
     /// standard output. A relative path is relative to where you run teapot
-    /// when no engine is running; a running engine (the background
-    /// `teapot proxy` process) works in another directory, so give it an
-    /// absolute path.
+    /// (with an engine running, the CLI makes it absolute first).
     #[serde(default)]
     pub output: Option<String>,
     /// Do not redact: the export keeps cookies, tokens and other credentials.
@@ -970,15 +968,16 @@ impl Command for FlowsExport {
          longer than 20 MB are cut, and the notes say so. Read-only; works with no \
          engine running. Name the flows by ID or selector, by a filter (see `teapot flows \
          list --help` for the grammar), or `--all`. The engine is the background process \
-         `teapot proxy start` runs; when one is running it writes --output files itself \
-         from its own working directory, so give it an absolute path.",
+         `teapot proxy start` runs; a relative --output is relative to where you run \
+         teapot, also when the engine writes it.",
     )
     .args(&[
         ArgHint::positional("flows").value_name("FLOW|FILTER"),
         ArgHint::flag("output")
             .short('o')
             .value_name("FILE")
-            .hint(ValueHint::FilePath),
+            .hint(ValueHint::FilePath)
+            .path(PathForm::File),
     ])
     .document("content")
     .examples(&[

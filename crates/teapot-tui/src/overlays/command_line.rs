@@ -252,7 +252,14 @@ pub fn outgoing(parsed: &Parsed<'_>, line_len: usize) -> Result<Request, LineErr
             help: None,
         });
     }
-    Ok(Request::Run(Call::new(name, parsed.args.clone())))
+    // bn-3mhv: the engine has another working directory than this process,
+    // so a file argument is made absolute against this one, by the rule the
+    // CLI uses (the registry's `ArgHint::path`).
+    let mut args = parsed.args.clone();
+    if let Ok(cwd) = std::env::current_dir() {
+        teapot_api::registry::resolve_paths(parsed.info.spec(), &mut args, &cwd);
+    }
+    Ok(Request::Run(Call::new(name, args)))
 }
 
 /// The open line, on the overlay stack.

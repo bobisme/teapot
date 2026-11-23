@@ -65,52 +65,21 @@
 //! Owner: bn-1hcj, who writes every argument above; bn-2b2e and bn-2ouu
 //! change only the handler, in that order. M5, notes/m5-layout.md.
 
-use std::path::Path;
-
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use teapot_core::fuzz::payloads::PayloadSpec;
 use teapot_core::fuzz::rules::Mode;
 
 pub use super::authz_compare::Methods;
 use super::sessions::SessionUsed;
-use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example, Redaction};
+use crate::registry::{
+    ArgHint, Command, CommandSpec, Destructive, Example, PathForm, Redaction, ValueHint,
+};
 
 /// The dotted name of `fuzz start`.
 pub const START: &str = "fuzz.start";
 
 /// The kind of a fuzz job (`jobs.kind`).
 pub const JOB_KIND: &str = "fuzz";
-
-/// Makes the files of `fuzz start` absolute, for an engine.
-///
-/// The CLI calls it before it sends `fuzz start` to an engine, which has not
-/// the caller's working directory: a relative `--raw-file` and a relative
-/// `--payloads` file are made absolute against `cwd`. Nothing is read here;
-/// the engine opens the files (refusing any inside `.teapot/`).
-pub fn resolve_input(args: &mut Value, cwd: &Path) {
-    let Some(map) = args.as_object_mut() else {
-        return;
-    };
-    let absolute = |text: &str| -> String { cwd.join(text).to_string_lossy().into_owned() };
-    if let Some(Value::String(raw)) = map.get("raw_file")
-        && !Path::new(raw).is_absolute()
-    {
-        let path = absolute(raw);
-        map.insert("raw_file".to_owned(), Value::String(path));
-    }
-    if let Some(Value::Array(sources)) = map.get_mut("payloads") {
-        for source in sources {
-            if let Value::String(text) = source
-                && let Ok(PayloadSpec::File(path)) = PayloadSpec::parse(text)
-                && !path.is_absolute()
-            {
-                *text = absolute(text);
-            }
-        }
-    }
-}
 
 /// The tag on every flow a fuzz job sends (the origin is `fuzz`).
 pub const TAG: &str = "fuzz";
@@ -601,10 +570,14 @@ impl Command for FuzzStart {
         ArgHint::positional("target")
                 .redact(Redaction::Url).value_name("FLOW"),
         ArgHint::flag("at").value_name("SPEC"),
-        ArgHint::flag("raw_file").value_name("FILE"),
+        ArgHint::flag("raw_file")
+            .value_name("FILE")
+            .hint(ValueHint::FilePath)
+            .path(PathForm::File),
         ArgHint::flag("preset").value_name("content"),
         ArgHint::flag("payloads")
-                .redact(Redaction::Kept).value_name("SOURCE"),
+                .redact(Redaction::Kept).value_name("SOURCE")
+                .path(PathForm::PayloadSource),
         ArgHint::flag("mode").value_name("sniper|pitchfork|cluster"),
         ArgHint::flag("match").value_name("FILTER"),
         ArgHint::flag("extract").value_name("NAME=regex:PATTERN|NAME=json:PATH"),
@@ -807,7 +780,7 @@ impl Command for FuzzStop {
         "Stops a running fuzz run (the latest one when no job id is given): its request in flight is cut, nothing more is \
          sent, and the job ends `stopped`. Waits up to 10 seconds for the end, then prints the run as `fuzz status` does. \
          The rows stored so far stay. Only that run stops; `teapot stop` stops everything. It only narrows, so it asks for \
-         no confirmation. A run that already ended is a no-op that says how it ended. Needs a running engine.",
+         no confirmation. A run that already ended (with no job id: the latest one, none running) is a no-op, exit 0, advice `already-ended`, that says how it ended; `no-fuzz` (exit 1) is for a project that never ran one. Needs a running engine.",
     )
     .mutating()
     .columns(&[

@@ -824,20 +824,20 @@ pub const TOPICS: &[Topic] = &[
             ),
             step(
                 "Run the active checks within a budget and wait; exit 3 on a high finding or an incomplete scan",
-                "teapot scan start https://app.example.test/ --max-requests 500 --wait --fail-on high --yes",
+                "teapot scan start https://app.example.test/ --max-requests 1500 --wait --fail-on high --yes",
             ),
             step(
                 "How far the latest scan got: endpoints done, requests sent, findings",
                 "teapot scan status",
             ),
             step(
-                "Stop a scan that is still running: nothing more is sent, and the result says what ran and what did not (when none is running it says so and exits 1)",
+                "Stop a scan that is still running: nothing more is sent, and the result says what ran and what did not (one that has already ended says how it ended and exits 0; exit 1 only when no scan ever ran)",
                 "teapot scan stop",
             ),
             // bn-3w0b: scan start --macro.
             step(
-                "Scan one step of a recorded macro: the steps before it run first, every request carries fresh tokens",
-                "teapot scan start --macro checkout --step 4 --macro-each request --methods all --dry-run",
+                "Scan one step of a recorded macro: the steps before it run first, every request carries fresh tokens (a macro that uses a session's secrets runs only as that session)",
+                "teapot scan start --macro checkout --step 4 --macro-each request --methods all --session alice --dry-run",
             ),
             step(
                 "What a standard scan runs: the active and passive checks of that profile",
@@ -922,12 +922,12 @@ pub const TOPICS: &[Topic] = &[
                 "teapot findings list --fail-on high",
             ),
             step(
-                "Export a redacted report for the people who approved the test (give a full path: the engine writes the file)",
-                "teapot findings export --as markdown --output /tmp/report.md",
+                "Export a redacted report for the people who approved the test (a relative path is relative to the directory you run it in)",
+                "teapot findings export --as markdown --output report.md",
             ),
             step(
                 "The same findings as SARIF, for a code-scanning upload",
-                "teapot findings export --as sarif --output /tmp/findings.sarif",
+                "teapot findings export --as sarif --output findings.sarif",
             ),
         ],
     },
@@ -985,7 +985,7 @@ pub const TOPICS: &[Topic] = &[
                 "teapot fuzz results --sort similarity",
             ),
             step(
-                "Stop a run that goes on too long (when none is running it says so and exits 1)",
+                "Stop a run that goes on too long (one that has already ended says how it ended and exits 0; exit 1 only when no run ever ran)",
                 "teapot fuzz stop",
             ),
             step(

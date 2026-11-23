@@ -6,12 +6,12 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::registry::{ArgHint, Command, CommandSpec, Example, ValueHint};
+use crate::registry::{ArgHint, Command, CommandSpec, Example, PathForm, ValueHint};
 
 /// Arguments of `teapot flows import`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct FlowsImportArgs {
-    /// The HAR file. An engine takes an absolute path only.
+    /// The HAR file. A relative path is relative to where you run teapot.
     pub file: String,
     /// Tag every imported flow (repeat for several). Printable ASCII, no
     /// spaces, up to 64 characters.
@@ -108,7 +108,8 @@ impl Command for FlowsImport {
             .args(&[
                 ArgHint::positional("file")
                     .value_name("FILE")
-                    .hint(ValueHint::FilePath),
+                    .hint(ValueHint::FilePath)
+                    .path(PathForm::File),
                 ArgHint::flag("tag").value_name("TAG"),
             ])
             .examples(&[

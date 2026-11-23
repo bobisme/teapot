@@ -2,6 +2,15 @@
 source: crates/teapot/tests/cli/m5_guide.rs
 expression: body
 ---
---- standard error ---
-Error: no fuzz run is running (no-fuzz)
-Fix: teapot fuzz start --help --project <root>/p
+job      <job-1>
+state    completed
+reason   -
+planned  100
+units    103
+sent     103
+rows     100
+matched  100
+ended    <time>
+results  teapot fuzz results <job-1>
+Note: fuzz run <job-1> already ended: completed; nothing to stop
+Next: teapot fuzz results <job-1> --project <root>/p

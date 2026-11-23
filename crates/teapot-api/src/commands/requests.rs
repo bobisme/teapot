@@ -24,7 +24,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::registry::{ArgHint, Command, CommandSpec, Example, Redaction, ValueHint};
+use crate::registry::{ArgHint, Command, CommandSpec, Example, PathForm, Redaction, ValueHint};
 
 /// The `User-Agent` sent unless `--header` sets one: `teapot/<version>`.
 pub const USER_AGENT_PREFIX: &str = "teapot/";
@@ -223,12 +223,15 @@ impl Command for RequestsSend {
             ArgHint::flag("header")
                 .redact(Redaction::Header).short('H').value_name("NAME: VALUE"),
             ArgHint::flag("body")
-                .redact(Redaction::Body).value_name("TEXT|@FILE|-"),
+                .redact(Redaction::Body).value_name("TEXT|@FILE|-")
+                .path(PathForm::AtFile),
             ArgHint::flag("set")
-                .redact(Redaction::Set).value_name("LOCATION:PATH=VALUE"),
+                .redact(Redaction::Set).value_name("LOCATION:PATH=VALUE")
+                .path(PathForm::SetAtFile),
             ArgHint::flag("raw_file")
                 .value_name("FILE")
-                .hint(ValueHint::FilePath),
+                .hint(ValueHint::FilePath)
+                .path(PathForm::File),
             ArgHint::flag("follow").value_name("N"),
             ArgHint::flag("timeout").value_name("SECS"),
         ])

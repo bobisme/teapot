@@ -79,6 +79,12 @@ pub trait Backend {
     fn prints_result(&self) -> bool {
         true
     }
+
+    /// bn-3mhv: whether a call goes to an engine process, which has another
+    /// working directory: the file arguments are then made absolute first.
+    fn reaches_engine(&self) -> bool {
+        false
+    }
 }
 
 /// Finds the engine running for a project.
@@ -213,6 +219,10 @@ impl Backend for SocketBackend {
     ) -> Result<Envelope, CommandError> {
         call_engine(&self.dir, &mut self.found, call, items)
     }
+
+    fn reaches_engine(&self) -> bool {
+        true
+    }
 }
 
 /// bn-1a5: `browser` and `run` start an engine when none runs.
@@ -248,28 +258,6 @@ fn call_engine(
             && let Ok(cwd) = std::env::current_dir()
         {
             *pass = cwd.join(pass.as_str()).to_string_lossy().into_owned();
-        }
-        // bn-30v: likewise `flows export --output FILE`; the engine refuses a
-        // relative path, since it cannot know which directory was meant.
-        if call.command
-            == <teapot_api::commands::flows::FlowsExport as teapot_api::registry::Command>::SPEC
-                .name
-            && let Some(Value::String(output)) = args.get_mut("output")
-            && Path::new(output.as_str()).is_relative()
-            && let Ok(cwd) = std::env::current_dir()
-        {
-            *output = cwd.join(output.as_str()).to_string_lossy().into_owned();
-        }
-        // bn-3j1u: likewise `scripts run FILE`: the engine takes the file
-        // as the caller's directory names it.
-        if call.command
-            == <teapot_api::commands::scripts::ScriptsRun as teapot_api::registry::Command>::SPEC
-                .name
-            && let Some(Value::String(file)) = args.get_mut("file")
-            && Path::new(file.as_str()).is_relative()
-            && let Ok(cwd) = std::env::current_dir()
-        {
-            *file = cwd.join(file.as_str()).to_string_lossy().into_owned();
         }
         // bn-2tc: `requests send` reads files and standard input here, in the
         // caller's directory, not in the engine's.

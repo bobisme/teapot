@@ -57,7 +57,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::registry::{
-    ArgHint, Command, CommandError, CommandSpec, Destructive, Example, Redaction, ValueHint,
+    ArgHint, Command, CommandError, CommandSpec, Destructive, Example, PathForm, Redaction,
+    ValueHint,
 };
 
 /// The dotted name of `flows replay`.
@@ -407,10 +408,12 @@ impl Command for FlowsReplay {
             ArgHint::flag("request")
                 .redact(Redaction::Body)
                 .value_name("FILE|-")
-                .hint(ValueHint::FilePath),
+                .hint(ValueHint::FilePath)
+                .path(PathForm::FileOrStdin),
             ArgHint::flag("raw_file")
                 .value_name("FILE")
-                .hint(ValueHint::FilePath),
+                .hint(ValueHint::FilePath)
+                .path(PathForm::File),
             ArgHint::flag("times").value_name("N"),
             ArgHint::flag("follow").value_name("N"),
         ])

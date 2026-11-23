@@ -180,16 +180,28 @@ impl World {
     /// [`World::new`] with `[log] level` set before the engine starts
     /// (bn-pr9j: the leakage suite reads the log at `trace`).
     pub(crate) fn with_log(alice_origins: &[&str], level: Option<&str>) -> Self {
-        Self::build(alice_origins, level, &[])
+        Self::build(alice_origins, level, &[], &[])
     }
 
     /// [`World::new`] with more user scripts (`name.lua`, text) written
     /// before the engine starts (bn-3w0b: the scan's lab checks).
     pub(crate) fn with_scripts(alice_origins: &[&str], scripts: &[(&str, &str)]) -> Self {
-        Self::build(alice_origins, None, scripts)
+        Self::build(alice_origins, None, scripts, &[])
     }
 
-    fn build(alice_origins: &[&str], level: Option<&str>, scripts: &[(&str, &str)]) -> Self {
+    /// [`World::new`] with `config` keys set before the engine starts: a
+    /// `[jobs]` limit applies at start, so `config set` after it is not seen
+    /// (bn-3mhv: the guide worlds lift `jobs.rate` this way).
+    pub(crate) fn with_config(alice_origins: &[&str], config: &[(&str, &str)]) -> Self {
+        Self::build(alice_origins, None, &[], config)
+    }
+
+    fn build(
+        alice_origins: &[&str],
+        level: Option<&str>,
+        scripts: &[(&str, &str)],
+        config: &[(&str, &str)],
+    ) -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         for dir in ["bin", "run", "config/teapot/scripts"] {
             fs::create_dir_all(tmp.path().join(dir)).expect("dir");
@@ -204,6 +216,10 @@ impl World {
         assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
         if let Some(level) = level {
             let out = world.run(&["config", "set", "log.level", level]);
+            assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+        }
+        for (key, value) in config {
+            let out = world.run(&["config", "set", key, value]);
             assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
         }
         fs::write(

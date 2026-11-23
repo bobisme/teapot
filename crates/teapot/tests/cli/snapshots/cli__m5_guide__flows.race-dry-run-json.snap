@@ -14,7 +14,7 @@ expression: body
     "dry_run": true,
     "earlier_steps": 0,
     "finding": null,
-    "flow": 1,
+    "flow": "<flow-1>",
     "groups": [],
     "host": "http://TESTBED",
     "job": null,
