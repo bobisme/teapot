@@ -1,0 +1,35 @@
+[package]
+name = "teapot-impersonate-spike"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "bn-z698: loopback-only wreq impersonation backend spike"
+
+# This spike is deliberately outside teapot's production workspace.
+[workspace]
+
+[dependencies]
+futures-util = { version = "=0.3.34", default-features = false, features = ["async-await", "std"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["rt", "net", "time", "macros"] }
+url = "=2.5.9"
+wreq = { version = "=6.0.0-rc.31", default-features = true, features = ["stream"] }
+wreq-util = { version = "=3.0.0-rc.14", default-features = true }
+
+[dev-dependencies]
+flate2 = "=1.1.11"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = true
+
+[[bin]]
+name = "baseline"
+path = "src/bin/baseline.rs"
+
+[[bin]]
+name = "impersonate"
+path = "src/bin/impersonate.rs"
+
