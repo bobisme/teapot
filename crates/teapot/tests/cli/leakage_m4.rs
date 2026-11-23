@@ -134,7 +134,7 @@ fn base64_cores(marker: &str, url: bool) -> Vec<String> {
 
 /// Letters and digits only, lower case: a marker split by an escape
 /// sequence, a separator or a line break is one run again.
-fn squash(text: &str) -> String {
+pub fn squash(text: &str) -> String {
     strip_escapes(text)
         .chars()
         .filter(char::is_ascii_alphanumeric)
@@ -205,7 +205,7 @@ fn hex(text: &str) -> String {
 }
 
 /// The forms of a marker to look for: a name and the text.
-fn forms(marker: &str) -> Vec<(String, String)> {
+pub fn forms(marker: &str) -> Vec<(String, String)> {
     let mut forms = vec![
         ("raw".to_owned(), marker.to_owned()),
         ("percent".to_owned(), percent(marker, false)),
