@@ -17,9 +17,9 @@
 //!
 //! Owner: bn-g4f.
 
-use regex::bytes::{Regex, RegexBuilder};
+use regex::bytes::Regex;
 use teapot_core::flow::Headers;
-use teapot_store::config::rules::{REGEX_SIZE_LIMIT, Rule, compile_regex};
+use teapot_store::config::rules::{Rule, compile_regex};
 
 /// The longest text a replacement may produce.
 pub const MAX_OUTPUT: usize = 16 * 1024 * 1024;
@@ -57,11 +57,7 @@ impl Replace {
         let finder = if rule.regex {
             compile_regex(pattern)?
         } else {
-            RegexBuilder::new(&regex::escape(pattern))
-                .size_limit(REGEX_SIZE_LIMIT)
-                .dfa_size_limit(REGEX_SIZE_LIMIT)
-                .build()
-                .map_err(|e| format!("`pattern`: {e}"))?
+            compile_regex(&regex::escape(pattern))?
         };
         Ok(Self {
             finder,

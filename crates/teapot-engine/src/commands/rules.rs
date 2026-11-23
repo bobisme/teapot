@@ -767,7 +767,8 @@ fn restore_command(rule: &Rule) -> String {
 // ---- list ---------------------------------------------------------------------
 
 fn list(ctx: &impl RulesCtx) -> Result<Reply<Vec<RuleRow>>, CommandError> {
-    let (_, section) = load(ctx)?;
+    let path = existing(ctx)?.config_path();
+    let section = Config::read_rules_for_inspection(&path).map_err(|e| config_error(&e))?;
     let set = compile(ctx, &section)?;
     let reader = open_reader(ctx).ok();
     let rows: Vec<RuleRow> = numbered(&section)

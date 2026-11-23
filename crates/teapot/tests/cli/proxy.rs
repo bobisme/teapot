@@ -780,6 +780,52 @@ fn foreground_run(world: &World, extra: &[&str]) -> (Value, String) {
     (engine, err)
 }
 
+#[test]
+fn an_invalid_replace_pattern_refuses_start_without_echoing_the_pattern() {
+    let world = World::new();
+    let init = world.run(&["projects", "init"]);
+    assert_eq!(code(&init), 0, "{}", stderr(&init));
+    let name = "invalid-replace";
+    let marker = "TEST-SECRET-INVALID-REPLACE";
+    world.config(&format!(
+        r#"
+[log]
+level = "trace"
+
+[[rules]]
+name = "{name}"
+kind = "replace"
+pattern = "({marker}"
+replacement = ""
+regex = true
+"#
+    ));
+
+    let start = world.run(&[
+        "proxy",
+        "start",
+        "--detach",
+        "--listen",
+        "127.0.0.1:0",
+        "--json",
+    ]);
+    assert_ne!(code(&start), 0, "{}", stdout(&start));
+    let err = stderr(&start);
+    assert!(
+        err.contains(name) && err.contains("invalid regex syntax"),
+        "{err}"
+    );
+    assert!(!err.contains(marker), "{err}");
+
+    let listed = world.run(&["rules", "list"]);
+    assert_eq!(code(&listed), 0, "{}", stderr(&listed));
+    let listing = stdout(&listed);
+    assert!(
+        listing.contains(name) && listing.contains(marker),
+        "{listing}"
+    );
+}
+
 /// bn-3huj: a person with `CLICOLOR_FORCE=1` in the shell has a playpen that
 /// colours its help into a pipe; teapot must still find the flags and run
 /// enforced, not report playpen-too-old.

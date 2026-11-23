@@ -218,22 +218,29 @@ impl Section for Rules {
     );
 
     fn check_range(&self) -> Result<(), String> {
+        self.check_rules(Rule::check)
+    }
+}
+
+impl Rules {
+    pub(super) fn check_fields(&self) -> Result<(), String> {
+        self.check_rules(Rule::check_fields)
+    }
+
+    fn check_rules(&self, check: fn(&Rule) -> Result<(), String>) -> Result<(), String> {
         if self.0.len() > MAX_RULES {
             return Err(format!("at most {MAX_RULES} rules are allowed"));
         }
         let mut names = std::collections::HashSet::with_capacity(self.0.len());
         for rule in &self.0 {
-            rule.check()
-                .map_err(|e| format!("rule `{}`: {e}", printable(&rule.name)))?;
+            check(rule).map_err(|e| format!("rule `{}`: {e}", printable(&rule.name)))?;
             if !names.insert(rule.name.as_str()) {
                 return Err(format!("rule `{}` is listed twice", rule.name));
             }
         }
         Ok(())
     }
-}
 
-impl Rules {
     /// The rules in the order they run: by `order`, then by place in the file.
     #[must_use]
     pub fn in_order(&self) -> Vec<&Rule> {
@@ -461,6 +468,14 @@ impl Rule {
     ///
     /// What is wrong, naming the key.
     pub fn check(&self) -> Result<(), String> {
+        self.check_fields()?;
+        if let Some(pattern) = self.pattern.as_deref().filter(|_| self.regex) {
+            compile_regex(pattern)?;
+        }
+        Ok(())
+    }
+
+    fn check_fields(&self) -> Result<(), String> {
         check_name(&self.name)?;
         if let Some(filter) = &self.filter {
             bounded("filter", filter, TEXT_MAX)?;
@@ -516,9 +531,6 @@ impl Rule {
                         "`replacement` of a headers rule must hold no CR, LF or NUL".to_owned()
                     );
                 }
-                if self.regex {
-                    compile_regex(pattern)?;
-                }
                 Ok(())
             }
         }
@@ -560,13 +572,22 @@ impl Rule {
 ///
 /// # Errors
 ///
-/// The regex error, in words.
+/// A diagnostic that identifies the error kind without copying the pattern.
 pub fn compile_regex(pattern: &str) -> Result<regex::bytes::Regex, String> {
     regex::bytes::RegexBuilder::new(pattern)
         .size_limit(REGEX_SIZE_LIMIT)
         .dfa_size_limit(REGEX_SIZE_LIMIT)
         .build()
-        .map_err(|e| format!("`pattern` is not a usable regex: {e}"))
+        .map_err(|error| {
+            let reason = match error {
+                regex::Error::Syntax(_) => "invalid regex syntax".to_owned(),
+                regex::Error::CompiledTooBig(limit) => {
+                    format!("compiled regex exceeds the {limit}-byte size limit")
+                }
+                _ => "regex compilation failed".to_owned(),
+            };
+            format!("`pattern` is not a usable regex: {reason}")
+        })
 }
 
 /// Reads `http[s]://host[:port]` (a trailing `/` is allowed; no path).
@@ -835,14 +856,6 @@ regex = true
                 "must not be empty",
             ),
             (
-                "name = \"a\"\nkind = \"replace\"\npattern = \"(\"\nregex = true",
-                "not a usable regex",
-            ),
-            (
-                "name = \"a\"\nkind = \"replace\"\npattern = \"a{100000}{100000}\"\nregex = true",
-                "not a usable regex",
-            ),
-            (
                 "name = \"a\"\nkind = \"block\"\nregex = true",
                 "`regex` is for replace",
             ),
@@ -858,6 +871,21 @@ regex = true
                 .to_string()
                 .contains("listed twice")
         );
+    }
+
+    #[test]
+    fn regex_errors_hide_the_pattern_during_config_validation() {
+        for (pattern, reason) in [
+            ("(test-private-pattern", "invalid regex syntax"),
+            ("a{100000}{100000}", "size limit"),
+        ] {
+            let text = format!(
+                "[[rules]]\nname = \"a\"\nkind = \"replace\"\npattern = \"{pattern}\"\nregex = true\n"
+            );
+            let error = load(&text).expect_err("invalid regex").to_string();
+            assert!(error.contains(reason), "{error}");
+            assert!(!error.contains(pattern), "{error}");
+        }
     }
 
     #[test]
