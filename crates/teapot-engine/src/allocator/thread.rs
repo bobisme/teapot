@@ -9,6 +9,11 @@
 //! When the requester stopped waiting (cancelled), units granted to it go
 //! back to the allocator.
 //!
+//! bn-6e58: the thread also makes the dedicated debit of a referenced
+//! send's request ([`Debit`]), one at a time with the block spends. A debit
+//! whose requester stopped waiting stays recorded (hallpass spends are
+//! final): its unit is charged to the reference and not used.
+//!
 //! The thread ends when the allocator is dropped; dropping joins it.
 //!
 //! Owner: bn-ppz.
@@ -19,7 +24,7 @@ use std::thread::JoinHandle;
 
 use asupersync::channel::oneshot;
 
-use super::{AllocError, Meter};
+use super::{AllocError, Debited, Meter};
 use crate::stop::JobId;
 
 /// Reservations that may wait for the thread at once.
@@ -36,10 +41,30 @@ pub(crate) struct Request {
     pub(crate) reply: oneshot::Sender<Result<(), AllocError>>,
 }
 
+/// bn-6e58: one dedicated debit for the thread.
+#[derive(Debug)]
+pub(crate) struct Debit {
+    /// The hallpass caller reference.
+    pub(crate) caller_ref: String,
+    /// The target to record, if known.
+    pub(crate) target: Option<hallpass::Target>,
+    /// Where the answer goes.
+    pub(crate) reply: oneshot::Sender<Result<Debited, AllocError>>,
+}
+
+/// One job for the thread.
+#[derive(Debug)]
+pub(crate) enum Job {
+    /// A reservation from the shared block.
+    Fill(Request),
+    /// A dedicated debit.
+    Debit(Debit),
+}
+
 /// The running spend thread.
 #[derive(Debug)]
 pub struct SpendThread {
-    tx: Option<SyncSender<Request>>,
+    tx: Option<SyncSender<Job>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -57,7 +82,7 @@ impl SpendThread {
     }
 
     /// Queues `job` without blocking.
-    pub(crate) fn submit(&self, job: Request) -> Result<(), AllocError> {
+    pub(crate) fn submit(&self, job: Job) -> Result<(), AllocError> {
         let Some(tx) = &self.tx else {
             return Err(AllocError::Closed);
         };
@@ -79,12 +104,24 @@ impl Drop for SpendThread {
     }
 }
 
-fn serve(meter: &Meter, rx: &Receiver<Request>) {
+fn serve(meter: &Meter, rx: &Receiver<Job>) {
     for job in rx {
-        let result = meter.fill(job.wanted, job.job);
-        let granted = result.is_ok();
-        if job.reply.send_blocking(result).is_err() && granted {
-            meter.book().give_back(job.wanted);
+        match job {
+            Job::Fill(job) => {
+                let result = meter.fill(job.wanted, job.job);
+                let granted = result.is_ok();
+                if job.reply.send_blocking(result).is_err() && granted {
+                    meter.book().give_back(job.wanted);
+                }
+            }
+            Job::Debit(job) => {
+                let result = meter.debit(&job.caller_ref, job.target);
+                if job.reply.send_blocking(result).is_err() {
+                    tracing::warn!(
+                        "a referenced send stopped waiting for its debit; a debit made is charged to it and not used"
+                    );
+                }
+            }
         }
     }
 }

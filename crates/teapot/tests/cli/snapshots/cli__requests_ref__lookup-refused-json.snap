@@ -3,6 +3,22 @@ source: crates/teapot/tests/cli/requests_ref.rs
 expression: steady
 ---
 {
+  "accounting": {
+    "charges": [],
+    "established": true,
+    "message": "nothing was charged: the send was refused before any unit was debited, and the ledger holds no debit of it",
+    "pass": {
+      "digest": null,
+      "id": "teapot-requests-ref-cli",
+      "path": "<root>/engagement.pass.toml"
+    },
+    "units": {
+      "charged": 0,
+      "unused": 0,
+      "used": 0
+    },
+    "why": null
+  },
   "evidence": {
     "dial": "not-started",
     "dispatching_at": null,

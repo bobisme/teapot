@@ -2,19 +2,29 @@
 source: crates/teapot/tests/cli/requests_ref.rs
 expression: text
 ---
-evidence.dial            started
-evidence.dispatching_at  <time>
-evidence.ended_at        <time>
-evidence.engine          <engine>
-evidence.engine_running  true
-evidence.last_recorded   completed
-evidence.recorded_at     <time>
-evidence.units_admitted  1
-evidence.units_used      1
-message                  completed at <time>: 1 request (flow 1)
-reason                   -
-ref                      probe-a
-state                    completed
+accounting.charges        (amount=1, digest=<digest>, hop=0, matches=(1), receipt=found, receipt_amount=1, recorded=true, reference=teapot/<project>/probe-a, sequence=1, target=127.0.0.1:PORT/tcp)
+accounting.established    true
+accounting.message        every debit of the send is in the ledger once, as recorded: 1 unit charged
+accounting.pass.digest    <digest>
+accounting.pass.id        teapot-requests-ref-cli
+accounting.pass.path      <root>/engagement.pass.toml
+accounting.units.charged  1
+accounting.units.unused   0
+accounting.units.used     1
+accounting.why            -
+evidence.dial             started
+evidence.dispatching_at   <time>
+evidence.ended_at         <time>
+evidence.engine           <engine>
+evidence.engine_running   true
+evidence.last_recorded    completed
+evidence.recorded_at      <time>
+evidence.units_admitted   1
+evidence.units_used       1
+message                   completed at <time>: 1 request (flow 1)
+reason                    -
+ref                       probe-a
+state                     completed
 flow  hop  outcome   source  present  state     status
 1     0    complete  record  true     complete  200
 Next: teapot flows show 1 --project <root>/p

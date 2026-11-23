@@ -26,7 +26,14 @@ Options:
                                    anything is admitted; a second send with it is refused
                                    (`ref-in-use`) and sends nothing. Recover a lost reply with
                                    `teapot requests lookup REF`. Not a secret: the audit log keeps it
-                                   as typed. `--dry-run` records nothing and does not use it.
+                                   as typed. `--dry-run` records nothing and does not use it. Under a
+                                   pass with a `requests` ceiling, each request of the send (the
+                                   first, each redirect hop, a retry after a login) is charged as its
+                                   own ledger debit under a reference derived from REF instead of
+                                   coming from the shared block, so the lookup can show what the send
+                                   was charged; it counts against the same ceiling. A CSRF source fetch
+                                   or a login's steps the session makes are charged to the shared
+                                   block, not to REF.
       --session <NAME|anon|none>   `NAME`: send as that session. `anon`: send with no credentials
                                    (Cookie, Authorization and every session's extra header names are
                                    removed). `none`: no session, overriding the project default.

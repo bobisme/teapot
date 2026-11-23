@@ -3,6 +3,37 @@ source: crates/teapot/tests/cli/requests_ref.rs
 expression: steady
 ---
 {
+  "accounting": {
+    "charges": [
+      {
+        "amount": 1,
+        "digest": "<digest>",
+        "hop": 0,
+        "matches": [
+          1
+        ],
+        "receipt": "found",
+        "receipt_amount": 1,
+        "recorded": true,
+        "reference": "teapot/<project>/dial",
+        "sequence": 1,
+        "target": "127.0.0.1:PORT/tcp"
+      }
+    ],
+    "established": false,
+    "message": "the send has no recorded end: what it used is not known, and a later lookup may show more",
+    "pass": {
+      "digest": "<digest>",
+      "id": "teapot-requests-ref-cli",
+      "path": "<root>/engagement.pass.toml"
+    },
+    "units": {
+      "charged": 1,
+      "unused": null,
+      "used": null
+    },
+    "why": "record-incomplete"
+  },
   "evidence": {
     "dial": "may-have-started",
     "dispatching_at": "<time>",

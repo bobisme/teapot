@@ -37,6 +37,24 @@
 //! [`lookup`] reads `send_refs` and the flows; it never sends and never
 //! replays, with the engine running or not.
 //!
+//! # Accounting (bn-6e58)
+//!
+//! Step 1 also records where the send's units come from: under a pass with
+//! a `requests` ceiling each request of the send is its own hallpass debit
+//! (`crate::allocator::dedicated`), and [`ChargeWriter`] appends each one
+//! (reference, ledger sequence, digest) to the row after hallpass recorded
+//! it and before its request is dialled. The order of a send is then:
+//! recorded, the checks, the debit, the charge written, dispatching, the
+//! dial; each redirect hop: the checks, the debit, the charge, the dial.
+//!
+//! The lookup's `accounting` asks hallpass for the receipt of every
+//! recorded debit (read-only), and also of every ordinal the record lacks
+//! up to one past the last, so a debit the record did not get to name (a
+//! crash between the ledger and the store) still shows. It is
+//! `established` only when every debit is found exactly once as recorded,
+//! nothing unrecorded is found, and the send ended. `units.charged` comes
+//! from the receipts alone.
+//!
 //! Owner: bn-1gah.
 
 use std::collections::HashSet;
@@ -44,19 +62,21 @@ use std::future::{Future, ready};
 use std::sync::{LazyLock, Mutex, PoisonError};
 
 use teapot_api::commands::requests::{
-    LookupEvidence, LookupFlow, RequestsLookup, RequestsLookupArgs, SendLookup, check_ref,
+    LookupAccounting, LookupCharge, LookupEvidence, LookupFlow, LookupPass, LookupUnits,
+    RequestsLookup, RequestsLookupArgs, SendLookup, check_ref,
 };
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, ErrorClass, Handler, Reply};
 use teapot_store::annotate::Connection;
 use teapot_store::budget::{CaptureHandle, GcError};
 use teapot_store::lock::EngineLock;
-use teapot_store::send_refs::{self as store, RefError, RefHop, RefState};
+use teapot_store::send_refs::{self as store, Accounting, RefCharge, RefError, RefHop, RefState};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::Offline;
 use super::findings::reader;
 use super::projects::existing;
+use crate::allocator::{ChargeLog, Dedicated, Spender, UnitSource, dedicated};
 use crate::clock::SharedClock;
 use crate::engine::EngineCtx;
 use crate::replay::{Outcome, Replayed};
@@ -128,7 +148,44 @@ pub(crate) struct Ledger {
     capture: CaptureHandle,
     clock: SharedClock,
     reference: String,
+    /// bn-6e58: the send's units, when each is its own debit.
+    units: UnitSource,
     _flight: Flight,
+}
+
+/// bn-6e58: where a referenced send's units come from, from the engine's
+/// allocator and the pass it was bound to at start (the pass the allocator
+/// debits).
+fn accounting_of(ctx: &EngineCtx) -> Accounting {
+    match ctx.gate.start_pass() {
+        None => Accounting::NoPass,
+        Some(_) if !ctx.allocator.is_metered() => Accounting::NotMetered,
+        Some(start) => Accounting::Dedicated {
+            pass_id: start.pass.id.clone(),
+            pass_path: std::path::absolute(&start.path)
+                .unwrap_or_else(|_| start.path.clone())
+                .to_string_lossy()
+                .into_owned(),
+        },
+    }
+}
+
+/// bn-6e58: appends each dedicated debit to the send's row (one writer
+/// job, committed when it returns).
+struct ChargeWriter {
+    capture: CaptureHandle,
+    reference: String,
+}
+
+impl ChargeLog for ChargeWriter {
+    fn charged(&self, charge: &RefCharge) -> Result<(), String> {
+        let reference = self.reference.clone();
+        let charge = charge.clone();
+        self.capture
+            .run_on_writer(move |conn, _, _, _| store::charge(conn, &reference, &charge))
+            .map_err(|e| writer_error(&e, "charged").message().to_owned())?
+            .map_err(|e| e.to_string())
+    }
 }
 
 impl Ledger {
@@ -151,20 +208,42 @@ impl Ledger {
             ctx.instance.clone(),
             ns(ctx.clock.now_utc()),
         );
+        let accounting = accounting_of(ctx);
+        let units = match &accounting {
+            Accounting::Dedicated { .. } => UnitSource::Dedicated(Dedicated::new(
+                &ctx.project_id.to_string(),
+                reference,
+                Box::new(ChargeWriter {
+                    capture: ctx.capture.clone(),
+                    reference: reference.to_owned(),
+                }),
+            )),
+            Accounting::NoPass | Accounting::NotMetered => UnitSource::Shared,
+        };
         let written = ctx
             .capture
-            .run_on_writer(move |conn, _, _, _| store::record(conn, &owned, &engine, at))
+            .run_on_writer(move |conn, _, _, _| {
+                store::record_with(conn, &owned, &engine, at, &accounting)
+            })
             .map_err(|e| writer_error(&e, "recorded"))?;
         match written {
             Ok(()) => Ok(Self {
                 capture: ctx.capture.clone(),
                 clock: ctx.clock.clone(),
                 reference: reference.to_owned(),
+                units,
                 _flight: flight,
             }),
             Err(RefError::InUse(_)) => Err(in_use(reference)),
             Err(e) => Err(ref_error(&e)),
         }
+    }
+
+    /// bn-6e58: where the send's units come from (the send's
+    /// `Send::units`): each its own debit under the pass with a `requests`
+    /// ceiling, the shared allocator otherwise (which then spends nothing).
+    pub(crate) fn units(&self) -> UnitSource {
+        self.units.clone()
     }
 
     fn write(
@@ -292,6 +371,9 @@ fn not_recorded(reference: &str, what: &str, error: &CommandError) -> Advice {
 struct Holder<'a> {
     running: Option<String>,
     in_flight: &'a dyn Fn(&str) -> bool,
+    /// bn-6e58: reads hallpass's receipts (the engine's spender, or
+    /// hallpass with the environment's state directory offline).
+    receipts: &'a dyn Spender,
 }
 
 fn time_text(at: i64) -> String {
@@ -464,6 +546,7 @@ fn lookup(
     let next = flows
         .first()
         .map(|f| format!("teapot flows show {}", f.flow));
+    let accounting = accounting(conn, &row, holder.receipts);
     let mut reply = Reply::new(SendLookup {
         reference: reference.to_owned(),
         state: state.to_owned(),
@@ -484,6 +567,7 @@ fn lookup(
             engine: row.engine,
             engine_running,
         },
+        accounting,
     });
     if state == "uncertain" {
         reply = reply.advise(Advice::new(
@@ -498,6 +582,386 @@ fn lookup(
     Ok(reply)
 }
 
+// ---- Accounting (bn-6e58) ---------------------------------------------------------
+
+/// Units the send's record shows used: none before admission or after a
+/// refusal (no byte of the request was written), its count once ended,
+/// unknown while admitted with no end.
+const fn used_of(row: &store::SendRef) -> Option<u64> {
+    match row.state {
+        RefState::Recorded | RefState::Refused => Some(0),
+        RefState::Completed | RefState::Failed => row.units_used,
+        RefState::Dispatching => None,
+    }
+}
+
+/// What hallpass's receipts say of one reference.
+struct Receipt {
+    word: &'static str,
+    /// The receipt's sequence, digest, amount and time, when found once.
+    found: Option<(u64, String, Option<u64>, i64)>,
+    matches: Vec<u64>,
+    error: Option<String>,
+}
+
+fn receipt_of(receipts: &dyn Spender, loaded: &hallpass::LoadedPass, reference: &str) -> Receipt {
+    match receipts.receipt(loaded, reference) {
+        Ok(lookup) => {
+            let matches = lookup.matches.iter().map(|m| m.seq).collect();
+            let found = (lookup.result == "found")
+                .then(|| lookup.matches.first())
+                .flatten()
+                .map(|m| {
+                    let amount = match m.charges.as_slice() {
+                        [one] if one.counter == crate::allocator::COUNTER => Some(one.amount),
+                        _ => None,
+                    };
+                    let at = OffsetDateTime::parse(&m.time, &Rfc3339).map_or(i64::MAX, ns);
+                    (m.seq, m.digest.clone(), amount, at)
+                });
+            Receipt {
+                word: match lookup.result {
+                    "found" => "found",
+                    "ambiguous" => "ambiguous",
+                    _ => "absent",
+                },
+                found,
+                matches,
+                error: None,
+            }
+        }
+        Err(e) => Receipt {
+            word: "error",
+            found: None,
+            matches: Vec::new(),
+            error: Some(e.to_string()),
+        },
+    }
+}
+
+/// The project's id, from the store (the derived references carry it).
+fn project_id(conn: &Connection) -> Option<String> {
+    conn.query_row("SELECT id FROM project WHERE singleton = 1", [], |r| {
+        r.get(0)
+    })
+    .ok()
+}
+
+/// One thing a receipt check found wrong, in the order the reason is chosen
+/// (the first that applies).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Problem {
+    Ambiguous,
+    Absent,
+    DigestDiffers,
+    ChargeDiffers,
+    Unrecorded,
+}
+
+/// What the receipts showed, across a send's debits.
+#[derive(Default)]
+struct Findings {
+    errors: Vec<String>,
+    problems: std::collections::BTreeSet<Problem>,
+}
+
+impl Findings {
+    /// The receipt could not be read, or was ambiguous: no total.
+    fn unknown(&self) -> bool {
+        !self.errors.is_empty() || self.problems.contains(&Problem::Ambiguous)
+    }
+}
+
+/// Each debit the send recorded, checked against its receipt.
+fn check_recorded(
+    row: &store::SendRef,
+    receipts: &dyn Spender,
+    loaded: &hallpass::LoadedPass,
+    found: &mut Findings,
+) -> Vec<LookupCharge> {
+    row.charges
+        .iter()
+        .map(|recorded| {
+            let receipt = receipt_of(receipts, loaded, &recorded.reference);
+            match receipt.word {
+                "absent" => {
+                    found.problems.insert(Problem::Absent);
+                }
+                "ambiguous" => {
+                    found.problems.insert(Problem::Ambiguous);
+                }
+                "error" => found.errors.extend(receipt.error),
+                _ => {}
+            }
+            if let Some((seq, digest, amount, _)) = &receipt.found {
+                if *digest != recorded.digest {
+                    found.problems.insert(Problem::DigestDiffers);
+                }
+                if *seq != recorded.seq || *amount != Some(recorded.amount) {
+                    found.problems.insert(Problem::ChargeDiffers);
+                }
+            }
+            LookupCharge {
+                receipt_amount: receipt.found.as_ref().and_then(|f| f.2),
+                receipt: receipt.word.to_owned(),
+                matches: receipt.matches,
+                ..charge_as_recorded(recorded)
+            }
+        })
+        .collect()
+}
+
+/// A recorded debit as the lookup lists it, its receipt not read yet.
+fn charge_as_recorded(recorded: &RefCharge) -> LookupCharge {
+    LookupCharge {
+        hop: recorded.n,
+        reference: recorded.reference.clone(),
+        sequence: Some(recorded.seq),
+        digest: Some(recorded.digest.clone()),
+        amount: Some(recorded.amount),
+        receipt_amount: None,
+        target: recorded.target.clone(),
+        recorded: true,
+        receipt: "error".to_owned(),
+        matches: Vec::new(),
+    }
+}
+
+/// A debit hallpass recorded that the send's record did not get to name:
+/// every ordinal the record lacks, up to one past the last. Only a receipt
+/// made after the send was recorded is the send's (an earlier copy of this
+/// store may have used the reference), and a refusal of the reference
+/// itself made no debit.
+fn probe_unrecorded(
+    conn: &Connection,
+    row: &store::SendRef,
+    receipts: &dyn Spender,
+    loaded: &hallpass::LoadedPass,
+    found: &mut Findings,
+) -> Vec<LookupCharge> {
+    let refused_reference = matches!(
+        row.reason.as_deref(),
+        Some("duplicate-reference" | "reference-inconclusive")
+    );
+    let Some(project) = project_id(conn).filter(|_| !refused_reference) else {
+        return Vec::new();
+    };
+    let last = row.charges.iter().map(|c| c.n).max();
+    let upto = last.map_or(0, |n| n + 1).min(dedicated::MAX_ORDINAL);
+    let mut extra = Vec::new();
+    for n in (0..=upto).filter(|n| !row.charges.iter().any(|c| c.n == *n)) {
+        let reference = dedicated::derived_reference(&project, &row.reference, n);
+        let receipt = receipt_of(receipts, loaded, &reference);
+        let (sequence, digest, amount) = match receipt.word {
+            "found" => match receipt.found.clone() {
+                Some((seq, digest, amount, at)) if at >= row.recorded_at => {
+                    (Some(seq), Some(digest), amount)
+                }
+                _ => continue,
+            },
+            "ambiguous" => {
+                found.problems.insert(Problem::Ambiguous);
+                (None, None, None)
+            }
+            "error" => {
+                found.errors.extend(receipt.error);
+                (None, None, None)
+            }
+            _ => continue,
+        };
+        found.problems.insert(Problem::Unrecorded);
+        extra.push(LookupCharge {
+            hop: n,
+            reference,
+            sequence,
+            digest,
+            amount,
+            receipt_amount: amount,
+            target: None,
+            recorded: false,
+            receipt: receipt.word.to_owned(),
+            matches: receipt.matches,
+        });
+    }
+    extra
+}
+
+/// The reason word and the sentence: the first that applies (module docs).
+fn verdict_of(
+    found: &Findings,
+    ended: bool,
+    debits: usize,
+    charged: Option<u64>,
+) -> (Option<&'static str>, String) {
+    if !found.errors.is_empty() {
+        return (
+            Some("receipt-error"),
+            format!(
+                "hallpass could not check the receipts: {}",
+                found.errors.join("; ")
+            ),
+        );
+    }
+    let (why, message) = match found.problems.first() {
+        Some(Problem::Ambiguous) => (
+            "receipt-ambiguous",
+            "a reference of this send occurs more than once in the ledger: the charge cannot be attributed (see `matches`)",
+        ),
+        Some(Problem::Absent) => (
+            "receipt-absent",
+            "a debit the send recorded is not in the ledger's history (a replaced or adopted ledger): the charge is not established",
+        ),
+        Some(Problem::DigestDiffers) => (
+            "digest-differs",
+            "a receipt's pass digest differs from the one the send recorded",
+        ),
+        Some(Problem::ChargeDiffers) => (
+            "charge-differs",
+            "a receipt's sequence, counter or amount differs from what the send recorded",
+        ),
+        Some(Problem::Unrecorded) => (
+            "record-incomplete",
+            "the ledger holds a debit of this send that its record does not name: the send was cut short after hallpass recorded it",
+        ),
+        None if !ended => (
+            "record-incomplete",
+            "the send has no recorded end: what it used is not known, and a later lookup may show more",
+        ),
+        None if debits == 0 => {
+            return (
+                None,
+                "nothing was charged: the send was refused before any unit was debited, and the ledger holds no debit of it".to_owned(),
+            );
+        }
+        None => {
+            let charged = charged.unwrap_or(0);
+            return (
+                None,
+                format!(
+                    "every debit of the send is in the ledger once, as recorded: {charged} unit{} charged",
+                    if charged == 1 { "" } else { "s" }
+                ),
+            );
+        }
+    };
+    (Some(why), message.to_owned())
+}
+
+/// A dedicated row's pass id and path, or the whole accounting of a row
+/// whose units were not dedicated.
+fn undedicated(
+    row: &store::SendRef,
+    used: Option<u64>,
+) -> Result<(&str, &str), Box<LookupAccounting>> {
+    let (why, message, charged) = match &row.accounting {
+        Some(Accounting::Dedicated { pass_id, pass_path }) => return Ok((pass_id, pass_path)),
+        None => (
+            "not-dedicated",
+            "this send's request units were not recorded per reference, so what the ledger charged it cannot be established",
+            None,
+        ),
+        Some(Accounting::NoPass) => (
+            "no-pass",
+            "the project had no pass when the send was recorded: no ledger was charged",
+            Some(0),
+        ),
+        Some(Accounting::NotMetered) => (
+            "not-metered",
+            "the pass sets no `requests` ceiling: no request unit was charged",
+            Some(0),
+        ),
+    };
+    Err(Box::new(LookupAccounting {
+        established: false,
+        why: Some(why.to_owned()),
+        message: message.to_owned(),
+        pass: None,
+        charges: Vec::new(),
+        units: LookupUnits {
+            charged,
+            used,
+            unused: charged,
+        },
+    }))
+}
+
+/// The `accounting` of `row` (module docs): every recorded debit, and every
+/// ordinal the record lacks up to one past the last, checked against
+/// hallpass's receipts; never inferred from anything else.
+fn accounting(conn: &Connection, row: &store::SendRef, receipts: &dyn Spender) -> LookupAccounting {
+    let used = used_of(row);
+    let (pass_id, pass_path) = match undedicated(row, used) {
+        Ok(pass) => pass,
+        Err(accounting) => return *accounting,
+    };
+    let pass = LookupPass {
+        id: pass_id.to_owned(),
+        path: pass_path.to_owned(),
+        digest: row.charges.first().map(|c| c.digest.clone()),
+    };
+    let unreadable = |message: String| LookupAccounting {
+        established: false,
+        why: Some("receipt-error".to_owned()),
+        message,
+        pass: Some(pass.clone()),
+        charges: row.charges.iter().map(charge_as_recorded).collect(),
+        units: LookupUnits {
+            charged: None,
+            used,
+            unused: None,
+        },
+    };
+    let loaded = match hallpass::load(std::path::Path::new(pass_path)) {
+        Ok(loaded) if loaded.pass.id == pass_id => loaded,
+        Ok(loaded) => {
+            return unreadable(format!(
+                "{pass_path} is now pass `{}`, not `{pass_id}` that the send was charged under, so its receipts cannot be checked",
+                loaded.pass.id
+            ));
+        }
+        Err(e) => {
+            return unreadable(format!(
+                "the pass the send was charged under cannot be read, so its receipts cannot be checked: {e}"
+            ));
+        }
+    };
+    let mut found = Findings::default();
+    let mut debits = check_recorded(row, receipts, &loaded, &mut found);
+    debits.extend(probe_unrecorded(conn, row, receipts, &loaded, &mut found));
+    debits.sort_by_key(|c| c.hop);
+    // From the receipts only: a found receipt with no single `requests`
+    // amount makes the total unknown, never a smaller sum.
+    let units_charged = (!found.unknown())
+        .then(|| {
+            debits
+                .iter()
+                .filter(|c| c.receipt == "found")
+                .map(|c| c.receipt_amount)
+                .sum::<Option<u64>>()
+        })
+        .flatten();
+    let unused = units_charged
+        .zip(used)
+        .and_then(|(charged, used)| charged.checked_sub(used));
+    let ended = matches!(
+        row.state,
+        RefState::Refused | RefState::Completed | RefState::Failed
+    );
+    let (why, message) = verdict_of(&found, ended, debits.len(), units_charged);
+    LookupAccounting {
+        established: why.is_none(),
+        why: why.map(str::to_owned),
+        message,
+        pass: Some(pass),
+        charges: debits,
+        units: LookupUnits {
+            charged: units_charged,
+            used,
+            unused,
+        },
+    }
+}
+
 impl Handler<EngineCtx> for RequestsLookup {
     fn run(
         ctx: &EngineCtx,
@@ -506,9 +970,11 @@ impl Handler<EngineCtx> for RequestsLookup {
         let reference = args.reference;
         let instance = ctx.instance.clone();
         let flying = |engine: &str| is_in_flight(engine, &reference);
+        let receipts = ctx.allocator.spender();
         let holder = Holder {
             running: Some(instance),
             in_flight: &flying,
+            receipts: receipts.as_ref(),
         };
         ready(reader(ctx).and_then(|conn| lookup(&conn, &reference, &holder)))
     }
@@ -532,6 +998,7 @@ impl Handler<Offline> for RequestsLookup {
         let holder = Holder {
             running,
             in_flight: &|_| false,
+            receipts: &crate::allocator::HallpassSpender,
         };
         ready(reader(ctx).and_then(|conn| lookup(&conn, &args.reference, &holder)))
     }

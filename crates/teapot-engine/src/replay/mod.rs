@@ -27,7 +27,10 @@
 //!    `Gate::permit_raw` for raw bytes.
 //! 4. **Units** (bn-ppz): one per request teapot generates, reserved before
 //!    any dial (`--times N`: all N at once, all or none), used immediately
-//!    before the request head is written.
+//!    before the request head is written. bn-6e58: a send whose
+//!    [`Send::units`] is dedicated (`requests send --ref`) takes each unit
+//!    as its own hallpass debit here instead (`Allocator::dedicated`), in
+//!    the same place, after the same checks.
 //! 5. **Address** (bn-3as): the connector resolves the destination and asks
 //!    the gate about every address with the permit (every wire name), then
 //!    dials only an address it allowed.
@@ -95,7 +98,7 @@ use teapot_store::budget::CaptureHandle;
 pub use outcome::{Answered, Batch, Hop, OUTCOME_UNKNOWN_TAG, Outcome, Replayed, SendError};
 pub use raw::HOST_NONCANONICAL_TAG;
 
-use crate::allocator::{Allocator, Draw, Units};
+use crate::allocator::{AllocError, Allocator, Draw, UnitSource, Units};
 use crate::capture::bus::EventBus;
 use crate::clock::SharedClock;
 use crate::gate::Gate;
@@ -184,6 +187,11 @@ pub struct Send {
     /// `crate::sessions::SessionSend`, never by a caller directly. Only the
     /// stored error's words depend on it ([`Outcome::stored_error`]).
     pub resend_if_unknown: bool,
+    /// bn-6e58: where its request units come from: the shared block, or
+    /// (a referenced `requests send`) a hallpass debit of its own for each
+    /// request it writes, the first and every redirect hop. A clone (a
+    /// retry after a login) shares it.
+    pub units: UnitSource,
 }
 
 /// What a session does to each request a send writes (bn-wef0,
@@ -301,6 +309,7 @@ impl Send {
             job: None,
             session: None,
             resend_if_unknown: false,
+            units: UnitSource::Shared,
         }
     }
 }
@@ -625,7 +634,9 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         // bn-1woy: a job's send draws in the job, so an exhausted ceiling
         // stops that job.
         let draw = checked.send.job.map_or(draw, |job| draw.in_job(job));
-        let units = self.allocator.reserve(cx, draw).await?;
+        let units = self
+            .units_for(cx, &checked.send, &checked.send.destination, draw)
+            .await?;
         Ok(checked.ready(units, None))
     }
 
@@ -869,9 +880,24 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             // bn-1woy: a job's send draws in the job, so an exhausted
             // ceiling stops that job.
             let draw = send.job.map_or(draw, |job| draw.in_job(job));
-            *units = Some(self.allocator.reserve(cx, draw).await?);
+            *units = Some(self.units_for(cx, send, leg.destination, draw).await?);
         }
         Ok((ticket, permit))
+    }
+
+    /// Step 4's units for one request of `send` to `destination`: `draw`
+    /// from the shared block, or one dedicated debit (bn-6e58).
+    async fn units_for(
+        &self,
+        cx: &Cx,
+        send: &Send,
+        destination: &Destination,
+        draw: Draw,
+    ) -> Result<Units, AllocError> {
+        match &send.units {
+            UnitSource::Shared => self.allocator.reserve(cx, draw).await,
+            UnitSource::Dedicated(units) => self.allocator.dedicated(cx, units, destination).await,
+        }
     }
 
     /// Admits and sends one request.

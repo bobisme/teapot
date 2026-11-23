@@ -397,7 +397,11 @@ impl Command for PassShow {
          `left`, in a running engine `unused` is 0. An engine killed without a \
          clean stop (kill -9, a crash) notes nothing: the units it had in hand are \
          lost and show as spent (a block is at most a tenth of what is left, so \
-         under a ceiling of 20 units are drawn one at a time). In upstream mode \
+         under a ceiling of 20 units are drawn one at a time). The ledger is the \
+         pass's, not the project's: its spent count includes other projects' draws \
+         on the same pass and units an engine holds unused, so it is not what one \
+         send or run cost; what one `requests send --ref REF` was charged is in \
+         `teapot requests lookup REF` (`accounting`). In upstream mode \
          (`--mode upstream:http://host:port`), `upstream_proxy` says that a proxy is in \
          use, whether the pass permits the proxy's own address (it must, like any \
          destination), and what playpen sees: only the proxy, not where it forwards; \

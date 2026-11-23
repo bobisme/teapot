@@ -178,6 +178,12 @@ const M5_ROWS: &str = "
                            units_admitted, units_used, reason, hops)
         VALUES ('scourge:run-1.step_3', 'failed', 'i-1', 63, 64, 65, 1, 1, 'outcome-unknown',
                 '[{\"flow\":2,\"outcome\":\"unknown\"}]');
+    INSERT INTO send_refs (ref, state, engine, recorded_at, dispatching_at, ended_at,
+                           units_admitted, units_used, hops, accounting, pass_id, pass_path,
+                           charges)
+        VALUES ('scourge:run-1.step_4', 'completed', 'i-1', 66, 67, 68, 1, 1,
+                '[{\"flow\":3,\"outcome\":\"complete\"}]', 'dedicated', 'p-1', '/p/pass.toml',
+                '[{\"n\":0,\"ref\":\"teapot/x/scourge:run-1.step_4\",\"seq\":4,\"digest\":\"sha256:00\",\"amount\":1,\"target\":null}]');
 ";
 
 /// Statements each M5 key or check refuses, run after [`M5_ROWS`].
@@ -239,6 +245,18 @@ const REFUSED: &[&str] = &[
                  VALUES ('r', 'failed', 'i', 1, 2, 3, 1)",
     "INSERT INTO send_refs (ref, state, engine, recorded_at, ended_at, units_used, reason)
                  VALUES ('r', 'failed', 'i', 1, 3, 1, 'outcome-unknown')",
+    // bn-6e58: accounting is a fixed set; a dedicated row names its pass,
+    // and only a dedicated row holds charges, a JSON array.
+    "INSERT INTO send_refs (ref, state, engine, recorded_at, accounting)
+                 VALUES ('r', 'recorded', 'i', 1, 'shared')",
+    "INSERT INTO send_refs (ref, state, engine, recorded_at, accounting, pass_id)
+                 VALUES ('r', 'recorded', 'i', 1, 'dedicated', 'p')",
+    "INSERT INTO send_refs (ref, state, engine, recorded_at, accounting, pass_id, pass_path)
+                 VALUES ('r', 'recorded', 'i', 1, 'no-pass', 'p', '/p')",
+    "INSERT INTO send_refs (ref, state, engine, recorded_at, accounting, charges)
+                 VALUES ('r', 'recorded', 'i', 1, 'no-pass', '[{}]')",
+    "INSERT INTO send_refs (ref, state, engine, recorded_at, accounting, pass_id, pass_path, charges)
+                 VALUES ('r', 'recorded', 'i', 1, 'dedicated', 'p', '/p', '{}')",
 ];
 
 #[test]
