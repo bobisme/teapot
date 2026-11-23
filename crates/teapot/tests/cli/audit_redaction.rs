@@ -163,3 +163,221 @@ fn typed_credentials_never_reach_the_audit_log_and_the_row_still_says_where() {
         "the flow should hold what was sent"
     );
 }
+
+/// bn-4j5i: a `set-header` value.
+const R1: &str = "R1hdr-3e8a1c5b7d";
+/// A `replace` pattern.
+const R2: &str = "R2pat-7b2d9f4a1c";
+/// A `replace` replacement.
+const R3: &str = "R3rep-1c6e3a8d5f";
+/// The password of a `map-remote` destination's user information.
+const R4: &str = "R4user-5a9c2e7b3d";
+/// A sensitive query value of a `map-remote` destination.
+const R5: &str = "R5url-8d1f6b3a9e";
+/// A word after `run --`.
+const R6: &str = "R6word-2f7a4c9e1b";
+/// A credential inside a later word after `run --`.
+const R7: &str = "R7flag-6c3e8a1d5f";
+
+/// Every marker the rules and run test plants.
+const RULE_MARKERS: [&str; 7] = [R1, R2, R3, R4, R5, R6, R7];
+
+fn holds_rule_marker(text: &str) -> Vec<&'static str> {
+    RULE_MARKERS
+        .into_iter()
+        .filter(|m| text.contains(m))
+        .collect()
+}
+
+/// The audit rows of `command`, once there are `n` (in the order written).
+fn rows_n(world: &World, command: &str, n: usize) -> Vec<Value> {
+    world
+        .audited(command, n)
+        .into_iter()
+        .filter(|e| e.command == command)
+        .map(|e| serde_json::from_str(&e.args).expect("args are JSON"))
+        .collect()
+}
+
+/// A reference to `text`, as the record holds it.
+fn reference(text: &str) -> Value {
+    teapot_api::registry::reference(text)
+}
+
+/// The audit rows of `rules add` and `run --` hold no value typed in a
+/// rule's arguments or in the command's words; they keep the rule kind, the
+/// filter, the name, the target, the header name, the destination's host and
+/// path, the file, and the program.
+///
+/// Only the RECORD of the command is redacted. The stored rule keeps its
+/// real value (it must, to work), so `rules list` still shows it: this test
+/// checks that too, and nothing here changes what `rules list` prints.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one engine, every rule kind and run, read back in one place"
+)]
+fn rule_arguments_and_run_words_never_reach_the_audit_log() {
+    let world = World::new(&[]);
+    let tb = world.tb_origin();
+    let host = tb.trim_start_matches("http://").to_owned();
+
+    // Every kind `rules add` takes (`RuleKind`): block, map-remote,
+    // map-local, set-header (set and --remove), replace (body and headers).
+    let header = format!("Authorization: Bearer {R1}");
+    // A destination is a scheme, a host and a port; one with user
+    // information and a query is refused (exit 1), and the refusal is
+    // recorded all the same.
+    let to = format!("http://bob:{R4}@{host}/staging?api_key={R5}&q=1");
+    let adds: Vec<(Vec<String>, i32)> = vec![
+        (
+            vec![
+                "block".into(),
+                "path:/blocked".into(),
+                "--name".into(),
+                "no-ads".into(),
+            ],
+            0,
+        ),
+        (
+            vec!["map-remote".into(), "path:/moved".into(), tb.clone()],
+            0,
+        ),
+        (vec!["map-remote".into(), "path:/moved".into(), to], 1),
+        (
+            vec![
+                "map-local".into(),
+                "path:/local".into(),
+                "fixtures/answer.json".into(),
+            ],
+            0,
+        ),
+        (
+            vec![
+                "set-header".into(),
+                "-".into(),
+                header,
+                "--name".into(),
+                "auth".into(),
+            ],
+            0,
+        ),
+        (
+            vec![
+                "set-header".into(),
+                "-".into(),
+                "X-Debug".into(),
+                "--remove".into(),
+            ],
+            0,
+        ),
+        (
+            vec![
+                "replace".into(),
+                "-".into(),
+                R2.into(),
+                R3.into(),
+                "--target".into(),
+                "headers".into(),
+            ],
+            0,
+        ),
+    ];
+    for (add, want) in &adds {
+        let mut args = vec!["rules", "add"];
+        args.extend(add.iter().map(String::as_str));
+        let (exit, answer) = world.json(&args);
+        assert_eq!(exit, *want, "{args:?}: {answer:#}");
+    }
+
+    // In the order of `adds`.
+    let rules = rows_n(&world, "rules.add", adds.len());
+    assert_eq!(rules.len(), adds.len(), "{rules:#?}");
+    let text = Value::Array(rules.clone()).to_string();
+    assert!(
+        holds_rule_marker(&text).is_empty(),
+        "the audit rows hold {:?}: {text}",
+        holds_rule_marker(&text)
+    );
+    // block: kind, filter and name kept; it takes no arguments.
+    assert_eq!(rules[0]["kind"], "block", "{text}");
+    assert_eq!(rules[0]["filter"], "path:/blocked", "{text}");
+    assert_eq!(rules[0]["name"], "no-ads", "{text}");
+    assert!(rules[0].get("args").is_none(), "{text}");
+    // map-remote: the destination is recorded as a URL (host and path
+    // kept, user information gone, a sensitive parameter value masked).
+    assert_eq!(rules[1]["args"], serde_json::json!([tb]), "{text}");
+    assert_eq!(
+        rules[2]["args"],
+        serde_json::json!([format!("http://{host}/staging?api_key=[REDACTED]&q=1")]),
+        "{text}"
+    );
+    // map-local: the file is kept (a path on this machine, not a value).
+    assert_eq!(
+        rules[3]["args"],
+        serde_json::json!(["fixtures/answer.json"]),
+        "{text}"
+    );
+    // set-header: the name kept, the value a reference.
+    assert_eq!(
+        rules[4]["args"],
+        serde_json::json!([{"name": "Authorization", "value": reference(&format!("Bearer {R1}"))}]),
+        "{text}"
+    );
+    assert_eq!(rules[4]["name"], "auth", "{text}");
+    // set-header --remove: only a name, kept.
+    assert_eq!(
+        rules[5]["args"],
+        serde_json::json!([{"name": "X-Debug"}]),
+        "{text}"
+    );
+    assert_eq!(rules[5]["remove"], true, "{text}");
+    // replace: the pattern and the replacement are references; the target kept.
+    assert_eq!(
+        rules[6]["args"],
+        serde_json::json!([reference(R2), reference(R3)]),
+        "{text}"
+    );
+    assert_eq!(rules[6]["target"], "headers", "{text}");
+
+    // The stored rules keep their values (not vacuous: what was typed
+    // reached the rule), and `rules list` shows them as before.
+    let (exit, listed) = world.json(&["rules", "list"]);
+    assert_eq!(exit, 0, "{listed:#}");
+    let listed = listed.to_string();
+    for marker in [R1, R2, R3] {
+        assert!(listed.contains(marker), "{marker} not in {listed}");
+    }
+
+    // `run -- <program> <words>`: the program kept, every later word a
+    // reference.
+    let flag = format!("--token={R7}");
+    let out = world.run(&["run", "--", "/bin/echo", R6, &flag]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(R6),
+        "the command ran with its words"
+    );
+    let run = rows_n(&world, "run", 1);
+    assert_eq!(run.len(), 1, "{run:#?}");
+    let text = run[0].to_string();
+    assert!(
+        holds_rule_marker(&text).is_empty(),
+        "the audit row holds {:?}: {text}",
+        holds_rule_marker(&text)
+    );
+    assert_eq!(
+        run[0]["command"],
+        serde_json::json!(["/bin/echo", reference(R6), reference(&flag)]),
+        "{text}"
+    );
+
+    // Nothing else in the audit log or the job rows holds a marker either.
+    let all = format!(
+        "{:?}",
+        teapot_store::audit::recent(&world.store(), 1000).expect("rows")
+    );
+    assert!(holds_rule_marker(&all).is_empty(), "{all}");
+    let jobs = job_table(&world);
+    assert!(holds_rule_marker(&jobs).is_empty(), "{jobs}");
+}

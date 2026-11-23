@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::registry::{
     ArgHint, Command, CommandError, CommandInfo, CommandSpec, Destructive, Example, Exit, Handler,
-    Items, Registry, RegistryError, Reply, StreamHandler, Streaming,
+    Items, Redaction, Registry, RegistryError, Reply, StreamHandler, Streaming,
 };
 
 /// The descriptions of the debug commands.
@@ -265,7 +265,9 @@ impl Command for Sibling {
         "Run a stand-in for hallpass or playpen and translate its exit",
         "sibling",
     )
-    .args(&[ArgHint::trailing("command").value_name("CMD")])
+    .args(&[ArgHint::trailing("command")
+        .redact(Redaction::Program)
+        .value_name("CMD")])
     .examples(&[Example::new(
         "A refusing stand-in exits 4",
         "teapot debug sibling -- sh -c 'exit 2'",

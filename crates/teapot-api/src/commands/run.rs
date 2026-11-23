@@ -15,7 +15,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::registry::{ArgHint, Command, CommandSpec, Example};
+use crate::registry::{ArgHint, Command, CommandSpec, Example, Redaction};
 
 /// The dotted name of `run`.
 pub const NAME: &str = "run";
@@ -97,7 +97,9 @@ impl Command for Run {
          enforcement it is refused from outside the sandbox: start it from a shell inside.",
     )
     .mutating()
-    .args(&[ArgHint::trailing("command").value_name("CMD")])
+    .args(&[ArgHint::trailing("command")
+        .redact(Redaction::Program)
+        .value_name("CMD")])
     .examples(&[
         Example::new(
             "Fetch a page through the proxy",

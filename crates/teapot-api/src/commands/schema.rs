@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use super::all;
 use crate::registry::{
-    ArgHint, Command, CommandError, CommandInfo, CommandSpec, Example, Handler, Reply,
+    ArgHint, Command, CommandError, CommandInfo, CommandSpec, Example, Handler, Redaction, Reply,
     error_schema, reason,
 };
 
@@ -116,7 +116,9 @@ impl Command for Schema {
          `teapot <its words> --help` its help. \
          Read-only; reads no project and works with no engine running.",
     )
-    .args(&[ArgHint::positional("command").value_name("COMMAND")])
+    .args(&[ArgHint::positional("command")
+        .redact(Redaction::Kept)
+        .value_name("COMMAND")])
     .columns(&["command", "effect", "destructive", "summary"])
     .examples(&[
         Example::new("Every command", "teapot schema"),

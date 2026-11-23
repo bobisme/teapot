@@ -285,9 +285,10 @@ impl CommandInfo {
                         }
                     }
                     Some(arg) => {
-                        let recorded = arg
-                            .redaction
-                            .map_or_else(|| value.clone(), |class| redaction::apply(class, value));
+                        let recorded = arg.redaction.map_or_else(
+                            || value.clone(),
+                            |class| redaction::apply_in(class, value, map),
+                        );
                         out.insert(key.clone(), recorded);
                     }
                     None => {}

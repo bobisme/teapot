@@ -216,7 +216,9 @@ impl Command for RulesAdd {
     .args(&[
         ArgHint::positional("kind").value_name("KIND"),
         ArgHint::positional("filter").value_name("FILTER"),
-        ArgHint::positional("args").value_name("ARGS"),
+        ArgHint::positional("args")
+            .redact(Redaction::RuleArgs)
+            .value_name("ARGS"),
         ArgHint::flag("name").value_name("NAME"),
         ArgHint::flag("direction").value_name("DIRECTION"),
         ArgHint::flag("order").value_name("N"),
