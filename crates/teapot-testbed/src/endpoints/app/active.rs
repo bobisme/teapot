@@ -50,6 +50,19 @@
 //! `findings repro --verify` of a finding answers `fixed`. The issue names are
 //! [`ISSUES`].
 //!
+//! # The WAF switch (bn-nrr8)
+//!
+//! `POST /app/_waf?from=PATH` arms a challenge for the whole section: from
+//! the first request whose path is exactly `PATH` on (that one included),
+//! every answer under `/app/vuln/` is the bot-protection challenge page
+//! (`403`, `cf-mitigated: challenge`, "Just a moment..."), whatever route
+//! it would have reached, an unknown path included. A scan visits its
+//! endpoints in plan order, so arming at one endpoint's path switches the
+//! challenge on part-way through a scan, ordered by the scan's progress and
+//! not by time. `POST /app/_waf?off=1` disarms it; `GET /app/_waf` shows
+//! the state and how many answers were challenged (`vuln_challenged`);
+//! `POST /app/_reset` clears it with everything else.
+//!
 //! # How a scan reaches the section
 //!
 //! Nothing outside `/app/vuln/` links to it, and `/robots.txt` and the sitemap
@@ -66,8 +79,9 @@
 //!
 //! `vuln_requests` (every request to a case, not the fix switch),
 //! `vuln_triggered` (a simulated flaw did what a vulnerable server would),
-//! `vuln_delayed` (an answer that waited) and `vuln_fix_switched` (a fix switch
-//! changed an issue).
+//! `vuln_delayed` (an answer that waited), `vuln_fix_switched` (a fix switch
+//! changed an issue) and `vuln_challenged` (an answer the WAF switch
+//! replaced with the challenge page, bn-nrr8).
 //!
 //! # Route table
 //!
@@ -77,6 +91,8 @@
 //! |---|---|
 //! | `POST /app/_fix/{issue}` | Test-only: fix the issue (`?fixed=0` breaks it again) |
 //! | `GET /app/_fix` | Test-only: every issue and whether it is fixed |
+//! | `POST /app/_waf` | Test-only: arm the section's challenge from a path (`?from=PATH`), or disarm it (`?off=1`) |
+//! | `GET /app/_waf` | Test-only: the challenge switch's state and how many answers it challenged |
 //! | `GET /app/vuln/index` | The seed page: links to every GET case |
 //! | `GET /app/vuln/xss/html` | PLANTED reflected XSS, HTML text context (`q`) |
 //! | `POST /app/vuln/xss/html` | PLANTED, the same as a form field (`q`) |
@@ -96,6 +112,7 @@
 //! | `GET /app/vuln/sqli/preexisting` | Control: a database error already exists before probing |
 //! | `GET /app/vuln/sqli/param` | Control: bound parameter, no differential |
 //! | `GET /app/vuln/sqli/token` | Control: bound parameter, a one-time token varies each answer |
+//! | `GET /app/vuln/rotate/page` | Control: an HTML page whose token, nonce and stamp change on every answer; `q` escaped (bn-nrr8) |
 //! | `GET /app/vuln/time/constant` | Control: slow by 400 ms whatever the input |
 //! | `GET /app/vuln/cmd/ping` | PLANTED command injection, time-based (`host`) |
 //! | `POST /app/vuln/cmd/ping` | PLANTED, the same as a JSON body (`$.host`) |
@@ -158,6 +175,20 @@ use pages::Reply;
 pub struct ActiveState {
     fixed: Vec<&'static str>,
     serial: u64,
+    /// bn-nrr8: the section's challenge switch.
+    waf: Waf,
+}
+
+/// The section's challenge switch (bn-nrr8): armed at a path, on from the
+/// first request to it.
+#[derive(Clone, Debug, Default)]
+struct Waf {
+    /// The path that switches the challenge on; `None`: disarmed.
+    from: Option<String>,
+    /// Every answer of the section is the challenge page.
+    on: bool,
+    /// Answers replaced by the challenge page.
+    challenged: u64,
 }
 
 impl ActiveState {
@@ -185,6 +216,28 @@ impl ActiveState {
         self.serial += 1;
         self.serial
     }
+
+    /// bn-nrr8: arm the challenge at `from` (off until a request reaches it),
+    /// or disarm it (`None`). Either way the count starts again.
+    pub fn arm_waf(&mut self, from: Option<String>) {
+        self.waf = Waf {
+            from,
+            on: false,
+            challenged: 0,
+        };
+    }
+
+    /// bn-nrr8: whether the answer to a request for `path` (in the section)
+    /// is the challenge page; a request to the armed path switches it on.
+    pub fn waf_hit(&mut self, path: &str) -> bool {
+        if !self.waf.on && self.waf.from.as_deref() == Some(path) {
+            self.waf.on = true;
+        }
+        if self.waf.on {
+            self.waf.challenged += 1;
+        }
+        self.waf.on
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -196,6 +249,18 @@ impl ActiveState {
 pub const ROUTES: &[AppRoute] = &[
     AppRoute::new("POST", "/app/_fix/{issue}", "fix", "fix one planted issue"),
     AppRoute::new("GET", "/app/_fix", "fixes", "every issue and its state"),
+    AppRoute::new(
+        "POST",
+        "/app/_waf",
+        "waf",
+        "arm or disarm the section's challenge",
+    ),
+    AppRoute::new(
+        "GET",
+        "/app/_waf",
+        "waf_status",
+        "the challenge switch's state",
+    ),
     AppRoute::new("GET", "/app/vuln/index", "index", "the seed page"),
     AppRoute::new(
         "GET",
@@ -299,6 +364,12 @@ pub const ROUTES: &[AppRoute] = &[
         "/app/vuln/sqli/token",
         "control_sqli_token",
         "varying token",
+    ),
+    AppRoute::new(
+        "GET",
+        "/app/vuln/rotate/page",
+        "control_rotating",
+        "rotating token, nonce and stamp",
     ),
     AppRoute::new(
         "GET",
@@ -1068,6 +1139,17 @@ pub const CONTROLS: &[Control] = &[
         Req::get("/app/vuln/sqli/token?category=tea"),
         Req::get("/app/vuln/sqli/token?category=tea%27%20AND%20%271%27%3D%271")
     ),
+    // bn-nrr8: an HTML page that differs on every answer.
+    clean!(
+        "control-rotating",
+        "sqli and xss",
+        "GET",
+        "/app/vuln/rotate/page",
+        "query:q",
+        "a token, a nonce and a stamp change on every answer, so any two answers differ in content and length, whatever was sent; q comes back escaped",
+        Req::get("/app/vuln/rotate/page?q=tea"),
+        Req::get("/app/vuln/rotate/page?q=tea%27%20AND%20%271%27%3D%271")
+    ),
     clean!(
         "control-time-constant",
         "sqli-time and cmdi-time",
@@ -1489,6 +1571,14 @@ pub const CLEAN: &[Clean] = &[
         "\"csrf\":\"tok-",
         "a one-time token varies every answer, whatever was sent",
     ),
+    // bn-nrr8: the HTML twin of the token control.
+    Clean::new(
+        "control-rotating",
+        "/app/vuln/rotate/page?q=tea%27%20AND%20%271%27%3D%271",
+        "two answers to the same request differ",
+        "name=\"csrf-token\"",
+        "a token, a nonce and a stamp change on every answer, whatever was sent; nothing else does",
+    ),
     Clean::new(
         "control-time-constant",
         "/app/vuln/time/constant?id=1%20AND%20SLEEP(3)",
@@ -1677,6 +1767,55 @@ fn fix_reply(call: &Call, req: &Request) -> Reply {
     )
 }
 
+/// bn-nrr8: `POST /app/_waf?from=PATH` arms, `?off=1` disarms.
+fn waf_reply(req: &Request) -> Reply {
+    if matches!(req.param("off"), Some("1" | "true" | "on")) {
+        state::with(|s| s.active.arm_waf(None));
+        return Reply::new(Out::json(200, &json!({ "armed": false })));
+    }
+    let Some(from) = req.param("from").filter(|p| p.starts_with(SECTION)) else {
+        return Reply::new(Out::json(
+            400,
+            &json!({ "error": "from must be a path under /app/vuln/" }),
+        ));
+    };
+    let from = from.to_owned();
+    state::with(|s| s.active.arm_waf(Some(from.clone())));
+    Reply::new(Out::json(200, &json!({ "armed": true, "from": from })))
+}
+
+fn waf_status() -> Reply {
+    let (from, on, challenged) = state::with(|s| {
+        (
+            s.active.waf.from.clone(),
+            s.active.waf.on,
+            s.active.waf.challenged,
+        )
+    });
+    Reply::new(Out::json(
+        200,
+        &json!({ "armed": from.is_some(), "from": from, "on": on, "challenged": challenged }),
+    ))
+}
+
+/// The section's path prefix.
+pub const SECTION: &str = "/app/vuln/";
+
+/// bn-nrr8: the challenge page when the WAF switch is on and `req` is in the
+/// section (any path under it, routed or not); `None` otherwise. The router
+/// calls it before any route of the section.
+#[must_use]
+pub fn waf_gate(req: &Request) -> Option<Out> {
+    if !req.path.starts_with(SECTION) {
+        return None;
+    }
+    if !state::with(|s| s.active.waf_hit(&req.path)) {
+        return None;
+    }
+    state::bump("vuln_challenged");
+    Some(super::planted::challenge_page())
+}
+
 fn fixes_reply() -> Reply {
     let rows = state::with(|s| {
         ISSUES
@@ -1694,6 +1833,8 @@ pub fn answer(call: &Call, req: &Request, body: &[u8]) -> Reply {
     match call.id {
         "fix" => return fix_reply(call, req),
         "fixes" => return fixes_reply(),
+        "waf" => return waf_reply(req),
+        "waf_status" => return waf_status(),
         _ => {}
     }
     state::bump("vuln_requests");
@@ -1729,6 +1870,10 @@ fn route(id: &str, req: &Request, body: &[u8], fixed: bool) -> Reply {
         "control_sqli_token" => {
             let serial = state::with(|s| s.active.next_serial());
             pages::control_sqli_token(req, body, serial)
+        }
+        "control_rotating" => {
+            let serial = state::with(|s| s.active.next_serial());
+            pages::control_rotating(req, body, serial)
         }
         "control_time_constant" => pages::control_time_constant(),
         "cmdi_time" | "cmdi_time_post" => pages::cmdi_time(req, body, fixed),

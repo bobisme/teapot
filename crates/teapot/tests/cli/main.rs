@@ -54,6 +54,8 @@ mod m4_outcomes;
 mod m4_surface;
 mod m5_containment;
 mod m5_exit;
+// bn-nrr8: the false-positive suite on the real binary.
+mod m5_false_positives;
 mod m5_guide;
 mod m5_surface;
 mod macros;

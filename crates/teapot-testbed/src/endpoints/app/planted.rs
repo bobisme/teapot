@@ -867,15 +867,21 @@ fn challenge(req: &Request) -> Out {
         challenged
     });
     if challenged {
-        Out::text(403, "text/html; charset=utf-8", CHALLENGE_PAGE)
-            .with_header("cf-mitigated", "challenge".to_owned())
-            .with_header("Cache-Control", "no-store".to_owned())
+        challenge_page()
     } else {
         Out::html(
             200,
             "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>Welcome</title></head>\n<body><h1>You are through</h1><p><a href=\"/app/home\">Home</a></p></body></html>\n",
         )
     }
+}
+
+/// The challenge answer: `403`, `cf-mitigated: challenge` and the
+/// interstitial. bn-nrr8: also what the active section's WAF switch answers.
+pub(super) fn challenge_page() -> Out {
+    Out::text(403, "text/html; charset=utf-8", CHALLENGE_PAGE)
+        .with_header("cf-mitigated", "challenge".to_owned())
+        .with_header("Cache-Control", "no-store".to_owned())
 }
 
 fn challenge_set(req: &Request) -> Out {

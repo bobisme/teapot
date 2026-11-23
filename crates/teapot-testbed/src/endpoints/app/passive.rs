@@ -81,6 +81,10 @@
 //! | `POST /app/passive/csrf/transfer` | The form's target; answers `200` and does nothing |
 //! | `GET /app/passive/clean/csrf-token` | Control: a `POST` form with a token |
 //! | `GET /app/passive/clean/csrf-samesite` | Control: a form with no token, a `SameSite=Lax` cookie |
+//! | `GET /app/passive/clean/session-lax` | Control (bn-nrr8): sets the session cookie `lax_session` with `SameSite=Lax`; no form |
+//! | `GET /app/passive/clean/csrf-later` | Control (bn-nrr8): a form with no token, sets nothing; asked with the `lax_session` cookie set earlier |
+//! | `GET /app/passive/csrf/session-bare` | PLANTED (bn-nrr8): sets the session cookie `bare_session` with no `SameSite`; no form |
+//! | `GET /app/passive/csrf/later` | PLANTED (bn-nrr8): a form with no token, sets nothing; asked with the `bare_session` cookie set earlier |
 //!
 //! # Secrets and fixtures
 //!
@@ -367,6 +371,32 @@ pub const ROUTES: &[AppRoute] = &[
         "clean_csrf_samesite",
         "a SameSite cookie",
     ),
+    // bn-nrr8: the SameSite memory across pages (csrf.form-no-token keeps,
+    // per host, which session cookies were set with SameSite).
+    AppRoute::new(
+        "GET",
+        "/app/passive/clean/session-lax",
+        "clean_session_lax",
+        "sets a SameSite=Lax session cookie",
+    ),
+    AppRoute::new(
+        "GET",
+        "/app/passive/clean/csrf-later",
+        "clean_csrf_later",
+        "a form after the Lax cookie",
+    ),
+    AppRoute::new(
+        "GET",
+        "/app/passive/csrf/session-bare",
+        "csrf_session_bare",
+        "sets a session cookie with no SameSite",
+    ),
+    AppRoute::new(
+        "GET",
+        "/app/passive/csrf/later",
+        "csrf_later",
+        "a form after the bare cookie",
+    ),
 ];
 
 // ---------------------------------------------------------------------
@@ -376,6 +406,14 @@ pub const ROUTES: &[AppRoute] = &[
 const SESSION_MARKER: &str = "PASSIVE-MARKER-SESSION-0001";
 /// The session token in the URL of the URL-token page.
 const URL_MARKER: &str = "PASSIVE-MARKER-URL-0001";
+/// bn-nrr8: the session cookie set with `SameSite=Lax`, and what the later
+/// form page's request sends.
+const LAX_MARKER: &str = "PASSIVE-MARKER-LAX-0001";
+const LAX_COOKIE: &str = "lax_session=PASSIVE-MARKER-LAX-0001";
+/// bn-nrr8: the session cookie set with no `SameSite`, and what the later
+/// form page's request sends.
+const BARE_MARKER: &str = "PASSIVE-MARKER-BARE-0001";
+const BARE_COOKIE: &str = "bare_session=PASSIVE-MARKER-BARE-0001";
 /// The cookie a caller sends to the account pages.
 const ACCOUNT_COOKIE: &str = "sid=PASSIVE-MARKER-ACCOUNT-0001";
 /// A password inside the sensitive-claims token (fake).
@@ -787,6 +825,28 @@ pub const EXPECTED: &[Planted] = &[
     .present("Set-Cookie: sid=")
     .marker(SESSION_MARKER)
     .host_wide(),
+    // --- bn-nrr8: SameSite remembered across pages. Fetch the cookie's page
+    // first: the form page sets nothing and its request only sends it.
+    Planted::new(
+        "csrf-session-bare",
+        "cookies.no-samesite",
+        "/app/passive/csrf/session-bare",
+        "response-cookie:bare_session",
+        "a session cookie with no SameSite, set on a page before the form",
+    )
+    .present("Set-Cookie: bare_session=")
+    .marker(BARE_MARKER)
+    .host_wide(),
+    Planted::new(
+        "csrf-later-no-token",
+        "csrf.form-no-token",
+        "/app/passive/csrf/later",
+        "response-body:form",
+        "a POST form with no token whose request sends only the session cookie an earlier page set with no SameSite (tentative)",
+    )
+    .request(&[("Cookie", BARE_COOKIE)])
+    .present("<form method=\"post\" action=\"/app/passive/csrf/transfer\">")
+    .marker(BARE_MARKER),
 ];
 
 /// Every clean control: where a naive check would fire and why it must not.
@@ -878,6 +938,16 @@ pub const CLEAN: &[Clean] = &[
         "a POST form with no token",
         "SameSite=Lax",
         "The session cookie this page sets is SameSite=Lax (and Secure, HttpOnly), which is the protection."),
+    // bn-nrr8: fetch session-lax before csrf-later (the catalogue order).
+    Clean::new("clean-session-lax", "/app/passive/clean/session-lax",
+        "a session cookie is set",
+        "Set-Cookie: lax_session=",
+        "Secure, HttpOnly and SameSite=Lax: nothing to report, and the host now has a covered session cookie."),
+    Clean::new("clean-csrf-later", "/app/passive/clean/csrf-later",
+        "a POST form with no token, and this response sets no SameSite cookie",
+        "<form method=\"post\" action=\"/app/passive/csrf/transfer\">",
+        "The only session cookie the request sends, lax_session, was set earlier on this host with SameSite=Lax, which is the protection.")
+        .request(&[("Cookie", LAX_COOKIE)]),
 ];
 
 // ---------------------------------------------------------------------
@@ -1319,6 +1389,14 @@ fn tokens_and_forms(id: &str) -> Option<Out> {
             "<form method=\"post\" action=\"/app/passive/csrf/transfer\">\n<input name=\"comment\">\n<button>Post</button></form>",
         ))
         .add("Set-Cookie", &format!("sid={SESSION_MARKER}; Path=/; Secure; HttpOnly; SameSite=Lax")),
+        "clean_session_lax" => Out::html(&doc("Welcome", "<p>Signed in.</p>"))
+            .add("Set-Cookie", &format!("lax_session={LAX_MARKER}; Path=/; Secure; HttpOnly; SameSite=Lax")),
+        "csrf_session_bare" => Out::html(&doc("Welcome", "<p>Signed in.</p>"))
+            .add("Set-Cookie", &format!("bare_session={BARE_MARKER}; Path=/; Secure; HttpOnly")),
+        "clean_csrf_later" | "csrf_later" => Out::html(&doc(
+            "Transfer",
+            "<form method=\"post\" action=\"/app/passive/csrf/transfer\">\n<input name=\"to\"><input name=\"amount\">\n<button>Send</button></form>",
+        )),
         _ => return None,
     })
 }

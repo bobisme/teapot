@@ -156,6 +156,8 @@ pub const KNOWN_COUNTERS: &[&str] = &[
     "vuln_triggered",
     "vuln_delayed",
     "vuln_fix_switched",
+    // bn-nrr8: answers the section's challenge switch replaced.
+    "vuln_challenged",
     // bn-22hg: coupons redeemed (the race's proof), jitter and sleeper calls.
     "coupon_racy_granted",
     "coupon_racy_refused",
