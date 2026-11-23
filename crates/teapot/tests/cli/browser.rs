@@ -765,7 +765,21 @@ impl World {
     }
 
     /// Rows of `sql` (one `json_array(...)` column) from the project store.
+    ///
+    /// bn-3obc: the engine's writer commits capture in batches, so a flow
+    /// whose client already has its answer may not be in the file yet. A
+    /// command through the engine sees it (`flows list` first waits for every
+    /// record the engine has accepted to commit, bn-3akz); this direct read
+    /// is not such a command, so with an engine running it asks for that
+    /// wait first. With none running, everything is committed.
     fn rows(&self, sql: &str) -> Vec<Value> {
+        if EngineLock::holder(&self.dir().lock_path())
+            .expect("lock readable")
+            .is_some()
+        {
+            let out = self.run(&["flows", "list", "--limit", "1", "--json"]);
+            assert_eq!(code(&out), 0, "{}", stderr(&out));
+        }
         let conn = teapot_store::open::open_read(&self.dir()).expect("open");
         let mut stmt = conn.prepare(sql).expect("prepare");
         stmt.query_map([], |r| r.get::<_, String>(0))
