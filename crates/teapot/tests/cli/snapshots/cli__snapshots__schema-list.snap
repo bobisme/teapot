@@ -382,6 +382,14 @@ expression: pretty(&listing)
       "summary": "Send a new request"
     },
     {
+      "command": "requests lookup",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "requests.lookup",
+      "streaming": false,
+      "summary": "Look up a send by its reference"
+    },
+    {
       "command": "flows diff",
       "destructive": 1,
       "effect": "read-only",

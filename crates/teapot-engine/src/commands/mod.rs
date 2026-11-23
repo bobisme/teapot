@@ -59,6 +59,8 @@ pub mod pass;
 pub mod projects;
 pub mod proxy;
 pub mod requests;
+// bn-1gah: requests send --ref and requests lookup.
+pub mod requests_ref;
 pub mod rules;
 pub mod run;
 pub mod scan;
@@ -167,6 +169,8 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::stop::ResumeCommand>,
     // bn-21q: flows replay.
     // bn-2tc: requests send.
+    // bn-1gah: requests lookup (read-only: the store alone).
+    Registry::register::<teapot_api::commands::requests::RequestsLookup>,
     // bn-1w9: flows diff.
     Registry::register::<teapot_api::commands::flows_diff::FlowsDiff>,
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
@@ -348,6 +352,8 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::flows_replay::FlowsReplay>,
     // bn-2tc: requests send.
     Registry::register::<teapot_api::commands::requests::RequestsSend>,
+    // bn-1gah: requests lookup.
+    Registry::register::<teapot_api::commands::requests::RequestsLookup>,
     // bn-1w9: flows diff.
     Registry::register::<teapot_api::commands::flows_diff::FlowsDiff>,
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.

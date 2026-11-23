@@ -197,6 +197,7 @@ and `projects verify`; every key, check and reference holds).
 | `flows.shape_key` + index `flows_shape_key` | a flow's shape key, written by the site-map follower | bn-iq7y (also the backfill) |
 | `sitemap_state.shape_backfill` | the backfill's place (highest flow id done) | bn-iq7y |
 | index `params_group` | `params (location, name, count)`, covering the by-name `GROUP BY` | bn-22fg |
+| `send_refs` | one row per `requests send --ref` reference: state (recorded, dispatching, refused, completed), the times, the engine instance, units, a refusal's reason, each hop's flow and outcome; no request content | bn-1gah (added to v8 before any release carried it, rule 4) |
 
 Severity and confidence are CHECKed sets (`info low medium high
 critical`, `tentative firm certain`); dismiss scopes too. Other names are

@@ -2,13 +2,14 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-send
+lookup, send
 
 Usage: teapot requests [OPTIONS] <COMMAND>
 
 Commands:
-  send  Send a new request
-  help  Print this message or the help of the given subcommand(s)
+  lookup  Look up a send by its reference
+  send    Send a new request
+  help    Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help

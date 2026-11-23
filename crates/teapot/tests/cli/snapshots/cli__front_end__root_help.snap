@@ -32,7 +32,7 @@ Commands:
   pass       attach, check, detach, show
   projects   backup, init, list, remove, show, verify
   proxy      capture, start, status, stop
-  requests   send
+  requests   lookup, send
   resume     Lift a pass stop once the pass file is valid again
   rules      add, approve, list, remove, revoke, toggle
   run        Run a command with the proxy and CA variables set

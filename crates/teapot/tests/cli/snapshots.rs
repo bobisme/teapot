@@ -394,6 +394,11 @@ const STRUCTURAL_ONLY: &[(&str, &str)] = &[
         "requests.send",
         "succeeds only against a running engine with a scope and a pass that lists the destination; m2_surface.rs checks its real output against this schema",
     ),
+    // bn-1gah: requests lookup.
+    (
+        "requests.lookup",
+        "succeeds only for a reference a send recorded, and a scratch project has none (its unknown-ref error is checked below); requests_ref.rs checks its real output in every state against this schema",
+    ),
     // bn-1w9: flows diff.
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
     (
@@ -683,6 +688,8 @@ fn real_output_validates_against_the_published_schema() {
         &["requests", "send", "GET", "http://127.0.0.1:9/"],
         &[2],
     );
+    // bn-1gah: requests lookup (no reference is recorded here).
+    seen.case(&lab, &["requests", "lookup", "order-7"], &[1]);
     // bn-1w9: flows diff.
     seen.case(&lab, &["flows", "diff", "1", "2"], &[0]);
     // bn-24ts: flows values.
@@ -1268,6 +1275,8 @@ const EXAMPLE_EXITS: &[(&str, i32)] = &[
     // bn-1ih: stop, resume.
     // bn-21q: flows replay.
     // bn-2tc: requests send.
+    // bn-1gah: requests lookup: no reference is recorded in a scratch project.
+    ("teapot requests lookup order-7", 1),
     // bn-1w9: flows diff.
     ("teapot flows diff 412 431", 1),
     // bn-2u5o: no such flow in a scratch project.
@@ -1786,6 +1795,11 @@ const NO_CAPTURED: &[(&str, &str)] = &[
     ),
     // bn-21q: flows replay.
     // bn-2tc: requests send.
+    // bn-1gah: requests lookup.
+    (
+        "requests.lookup",
+        "the reference (A-Z a-z 0-9 . _ : - only), teapot's state and reason words, times, units, flow ids, flow states and statuses: no byte a peer sent",
+    ),
     // bn-1w9: flows diff.
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
     (

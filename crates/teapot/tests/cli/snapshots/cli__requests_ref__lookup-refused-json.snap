@@ -1,0 +1,22 @@
+---
+source: crates/teapot/tests/cli/requests_ref.rs
+expression: steady
+---
+{
+  "evidence": {
+    "dial": "not-started",
+    "dispatching_at": null,
+    "ended_at": "<time>",
+    "engine": "<engine>",
+    "engine_running": true,
+    "last_recorded": "refused",
+    "recorded_at": "<time>",
+    "units_admitted": 0,
+    "units_used": null
+  },
+  "flows": [],
+  "message": "refused before it was admitted (out-of-scope): nothing was sent",
+  "reason": "out-of-scope",
+  "ref": "nope",
+  "state": "refused"
+}

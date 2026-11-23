@@ -98,6 +98,8 @@ pub const MIGRATIONS: &[Migration] = &[
     // bn-2qw2: findings, finding_evidence, leads, lead_flows, lead_dismissals,
     // endpoint_tests, fuzz_results, passive_state, flows.shape_key,
     // sitemap_state.shape_backfill, params_group (tests/schema_m5.rs).
+    // bn-1gah: send_refs (`requests send --ref`), added before any release
+    // carried version 8.
     Migration {
         version: 8,
         sql: &[include_str!("../sql/v8_m5.sql")],

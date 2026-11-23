@@ -1,0 +1,32 @@
+---
+source: crates/teapot/tests/cli/requests_ref.rs
+expression: steady
+---
+{
+  "evidence": {
+    "dial": "started",
+    "dispatching_at": "<time>",
+    "ended_at": "<time>",
+    "engine": "<engine>",
+    "engine_running": true,
+    "last_recorded": "completed",
+    "recorded_at": "<time>",
+    "units_admitted": 1,
+    "units_used": 1
+  },
+  "flows": [
+    {
+      "flow": 1,
+      "hop": 0,
+      "outcome": "complete",
+      "present": true,
+      "source": "record",
+      "state": "complete",
+      "status": 200
+    }
+  ],
+  "message": "completed at <time>: 1 request (flow 1)",
+  "reason": null,
+  "ref": "probe-a",
+  "state": "completed"
+}

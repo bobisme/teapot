@@ -141,6 +141,8 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of::<flows_replay::FlowsReplay>,
     // bn-2tc: requests send.
     CommandInfo::of::<requests::RequestsSend>,
+    // bn-1gah: requests lookup.
+    CommandInfo::of::<requests::RequestsLookup>,
     // bn-1w9: flows diff.
     CommandInfo::of::<flows_diff::FlowsDiff>,
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.

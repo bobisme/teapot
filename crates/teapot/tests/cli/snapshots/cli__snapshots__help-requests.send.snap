@@ -21,6 +21,12 @@ Options:
       --raw-file <FILE>            Send the bytes of this file exactly as they are, with no correction
                                    (plan 6.2). The URL gives the destination. Not with `--body`,
                                    `--header` or `--set`.
+      --ref <REF>                  A reference of your own for this send, 1 to 128 bytes of
+                                   `A-Z a-z 0-9 . _ : -`, unique in the project. Recorded before
+                                   anything is admitted; a second send with it is refused
+                                   (`ref-in-use`) and sends nothing. Recover a lost reply with
+                                   `teapot requests lookup REF`. Not a secret: the audit log keeps it
+                                   as typed. `--dry-run` records nothing and does not use it.
       --session <NAME|anon|none>   `NAME`: send as that session. `anon`: send with no credentials
                                    (Cookie, Authorization and every session's extra header names are
                                    removed). `none`: no session, overriding the project default.
@@ -65,6 +71,9 @@ Edits:
 Sessions:
 --session NAME sends the request as that session: its cookies, and its headers only to the origins it names. `--session anon` sends with NO credentials: Cookie, Authorization and every extra header name any session declares are removed. `--session none` sends no session at all. Without --session the project default (`teapot sessions use`) applies, then none: PASS --session EXPLICITLY, so the result does not depend on what the project default is. The result names the session used and where the choice came from (`session.source`: flag, default, none) and the names of headers the origin rule kept off (`withheld`; never a value). A paused session exits 4 (session-paused), an unknown one exits 1 (no-such-session).
 
+References (for a caller that must learn what happened if the reply is lost):
+--ref REF names the send with a reference of your own: 1 to 128 bytes of A-Z a-z 0-9 . _ : -, unique in the project. It is recorded in the project before anything is admitted or dialled, with each step as it happens (refused, dispatching, then completed or failed with every hop's flow). A session with a CSRF source may fetch its token before the send is admitted; a crash there reads uncertain with the dial not started. A second send with the same reference is refused before it is admitted (exit 4, `ref-in-use`) and sends nothing, so a retry under one reference never sends twice. If the reply is lost, `teapot requests lookup REF` says what became of it, also after an engine restart or with the engine stopped: recover with the lookup, never by sending again. Each flow the send records is tagged `send-ref:REF`. The reference is not a secret: the audit log keeps it as typed. `--dry-run` records nothing and does not use the reference.
+
 Examples:
   # A GET
   teapot requests send GET https://app.example.test/health
@@ -84,6 +93,9 @@ Examples:
   # See the request first
   teapot requests send GET https://app.example.test/health --dry-run
 
+  # With a reference of your own, to look it up if the reply is lost
+  teapot requests send POST https://app.example.test/api/items --body '{"qty":1}' --ref order-7
+
 Agent workflow:
   # Put the target in scope (an empty scope refuses it)
   teapot scope add app.example.test
@@ -100,6 +112,12 @@ Agent workflow:
 
   # Compare two sends
   teapot flows diff 430 431
+
+  # A reply that may be lost: send with a reference of your own
+  teapot requests send POST https://app.example.test/api/items --body '{"qty":1}' --ref order-7 --json
+
+  # The reply was lost: look it up, never send again
+  teapot requests lookup order-7 --json
 
 Changes state; needs a running engine.
 Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.
