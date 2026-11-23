@@ -11,7 +11,7 @@ expression: body
     },
     {
       "level": "info",
-      "message": "nothing was sent; the scan sends at most 4896 request(s) to 1 endpoint(s) and spends a unit for each (an upper bound: 1232 if no probe reacts and nothing is found); the pass has no ceiling left",
+      "message": "nothing was sent; the scan sends at most 5776 request(s) to 1 endpoint(s) and spends a unit for each (an upper bound: 1232 if no probe reacts and nothing is found); the pass has no ceiling left",
       "type": "dry-run"
     },
     {
@@ -21,7 +21,7 @@ expression: body
     },
     {
       "level": "info",
-      "message": "macro checkout: steps 1 to 3 run before every request to step 4 (--macro-each request): 924 request(s) of them if nothing reacts, at most 3672",
+      "message": "macro checkout: steps 1 to 3 run before every request to step 4 (--macro-each request): 924 request(s) of them if nothing reacts, at most 4332",
       "type": "macro-steps"
     }
   ],
@@ -39,7 +39,7 @@ expression: body
         "ran": 0,
         "state": "planned",
         "template": "/app/vuln/xss/html",
-        "work": 27
+        "work": 32
       }
     ],
     "errors": 0,
@@ -84,7 +84,7 @@ expression: body
       "notes": [],
       "points": 8,
       "requests": {
-        "at_most": 4896,
+        "at_most": 5776,
         "exact_if_silent": 1232
       },
       "skipped": [
@@ -103,7 +103,7 @@ expression: body
           "exact_if_silent": 3
         },
         "macro_steps": {
-          "at_most": 3672,
+          "at_most": 4332,
           "exact_if_silent": 924
         },
         "payloads": {
@@ -115,11 +115,11 @@ expression: body
           "exact_if_silent": 24
         },
         "reproductions": {
-          "at_most": 864,
+          "at_most": 1024,
           "exact_if_silent": 0
         },
         "timing": {
-          "at_most": 0,
+          "at_most": 60,
           "exact_if_silent": 0
         }
       },
@@ -127,9 +127,9 @@ expression: body
         "at_most": 0,
         "exact_if_silent": 0
       },
-      "units": 4896,
+      "units": 5776,
       "units_left": null,
-      "work": 27
+      "work": 32
     },
     "probe": {
       "blocked": 0,
@@ -176,6 +176,7 @@ expression: body
     "settings": {
       "active": true,
       "checks": [
+        "cmdi.time",
         "cors.reflect",
         "crlf.header",
         "exposed.files",

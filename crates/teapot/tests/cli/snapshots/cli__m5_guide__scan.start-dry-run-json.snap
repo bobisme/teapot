@@ -11,7 +11,7 @@ expression: body
     },
     {
       "level": "info",
-      "message": "nothing was sent; the scan sends at most 2448 request(s) to 2 endpoint(s) and spends a unit for each (an upper bound: 616 if no probe reacts and nothing is found); the pass has no ceiling left",
+      "message": "nothing was sent; the scan sends at most 2888 request(s) to 2 endpoint(s) and spends a unit for each (an upper bound: 616 if no probe reacts and nothing is found); the pass has no ceiling left",
       "type": "dry-run"
     }
   ],
@@ -29,7 +29,7 @@ expression: body
         "ran": 0,
         "state": "planned",
         "template": "/app/vuln/files/read",
-        "work": 27
+        "work": 32
       },
       {
         "flow": 1,
@@ -39,7 +39,7 @@ expression: body
         "ran": 0,
         "state": "planned",
         "template": "/app/vuln/xss/html",
-        "work": 27
+        "work": 32
       }
     ],
     "errors": 0,
@@ -72,7 +72,7 @@ expression: body
       "notes": [],
       "points": 16,
       "requests": {
-        "at_most": 2448,
+        "at_most": 2888,
         "exact_if_silent": 616
       },
       "skipped": [
@@ -99,11 +99,11 @@ expression: body
           "exact_if_silent": 48
         },
         "reproductions": {
-          "at_most": 1728,
+          "at_most": 2048,
           "exact_if_silent": 0
         },
         "timing": {
-          "at_most": 0,
+          "at_most": 120,
           "exact_if_silent": 0
         }
       },
@@ -111,9 +111,9 @@ expression: body
         "at_most": 0,
         "exact_if_silent": 0
       },
-      "units": 2448,
+      "units": 2888,
       "units_left": null,
-      "work": 54
+      "work": 64
     },
     "probe": {
       "blocked": 0,
@@ -160,6 +160,7 @@ expression: body
     "settings": {
       "active": true,
       "checks": [
+        "cmdi.time",
         "cors.reflect",
         "crlf.header",
         "exposed.files",

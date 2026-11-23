@@ -32,20 +32,20 @@ expression: body
         "method": "GET",
         "origin": "http://TESTBED",
         "points": 8,
-        "ran": 26,
+        "ran": 31,
         "state": "done",
         "template": "/app/vuln/files/read",
-        "work": 27
+        "work": 32
       },
       {
         "flow": 1,
         "method": "GET",
         "origin": "http://TESTBED",
         "points": 8,
-        "ran": 27,
+        "ran": 32,
         "state": "done",
         "template": "/app/vuln/xss/html",
-        "work": 27
+        "work": 32
       }
     ],
     "errors": 0,
@@ -81,7 +81,7 @@ expression: body
       "notes": [],
       "points": 16,
       "requests": {
-        "at_most": 2448,
+        "at_most": 2888,
         "exact_if_silent": 616
       },
       "skipped": [
@@ -108,11 +108,11 @@ expression: body
           "exact_if_silent": 48
         },
         "reproductions": {
-          "at_most": 1728,
+          "at_most": 2048,
           "exact_if_silent": 0
         },
         "timing": {
-          "at_most": 0,
+          "at_most": 120,
           "exact_if_silent": 0
         }
       },
@@ -122,7 +122,7 @@ expression: body
       },
       "units": 500,
       "units_left": null,
-      "work": 54
+      "work": 64
     },
     "probe": {
       "blocked": 0,
@@ -137,7 +137,7 @@ expression: body
       "check_errors": 0,
       "endpoints_blocked": 0,
       "endpoints_done": 2,
-      "work_ran": 53,
+      "work_ran": 63,
       "work_skipped": [
         {
           "count": 1,
@@ -149,7 +149,7 @@ expression: body
     "refused_by_reason": [],
     "refused_total": 0,
     "reproductions": {
-      "budget": 1696,
+      "budget": 2016,
       "ended": null,
       "findings": 2,
       "full": 0,
@@ -169,7 +169,7 @@ expression: body
       "flows": 2,
       "kind": "url"
     },
-    "sent": 308,
+    "sent": 368,
     "session": {
       "name": null,
       "source": "none"
@@ -177,6 +177,7 @@ expression: body
     "settings": {
       "active": true,
       "checks": [
+        "cmdi.time",
         "cors.reflect",
         "crlf.header",
         "exposed.files",
@@ -206,7 +207,7 @@ expression: body
     "stage": "done",
     "started": "<time>",
     "state": "completed",
-    "units": 308,
+    "units": 368,
     "units_left": null
   }
 }

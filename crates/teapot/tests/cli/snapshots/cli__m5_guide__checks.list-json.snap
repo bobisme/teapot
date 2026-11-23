@@ -31,6 +31,22 @@ expression: body
     {
       "confidence": "firm",
       "file": null,
+      "id": "cmdi.time",
+      "kind": "active",
+      "line": 17,
+      "profile": "standard",
+      "reason": null,
+      "replaced_by": null,
+      "replaces": [],
+      "script": "active-oscmd",
+      "severity": "high",
+      "source": "bundled",
+      "state": "enabled",
+      "title": "OS command injection (time-based)"
+    },
+    {
+      "confidence": "firm",
+      "file": null,
       "health": {
         "calls": 4,
         "consecutive_failures": 0,
