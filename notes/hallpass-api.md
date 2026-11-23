@@ -1,6 +1,6 @@
 # hallpass API that teapot depends on
 
-Pinned revision: `44f749ac158e8378705bab80d855ed0a1f634a54` ("Close ten reviewed and integrated Hallpass improvements", 2026-11-22), version 0.2.0, `MIT OR Apache-2.0`, Unix only. First read on 2026-11-19 at `df90119` (version 0.1.0); refreshed on 2026-11-22 by bn-rf42 for the caller references on spends (`SpendChargesRequest.caller_ref`, `docs/EVIDENCE.md`) that bn-6e58 needs. teapot does not call those yet. "Changes at 0.2.0" below lists what moved for the surface teapot uses. `spikes/hallpass-pin` builds against it on Rust 1.100.0 and has ten tests for the points below. hallpass declares no `rust-version`; edition 2024.
+Pinned revision: `44f749ac158e8378705bab80d855ed0a1f634a54` ("Close ten reviewed and integrated Hallpass improvements", 2026-11-22), version 0.2.0, `MIT OR Apache-2.0`, Unix only. First read on 2026-11-19 at `df90119` (version 0.1.0); refreshed on 2026-11-22 by bn-rf42 for the caller references on spends (`SpendChargesRequest.caller_ref`, `docs/EVIDENCE.md`) that bn-6e58 needs. bn-6e58 calls `spend_charges` and `evidence::lookup_receipt`. "Changes at 0.2.0" below lists what moved for the surface teapot uses. `spikes/hallpass-pin` builds against it on Rust 1.100.0 and has ten tests for the points below. hallpass declares no `rust-version`; edition 2024.
 
 Dependency: `hallpass = { path = "vendor/hallpass", default-features = false }` in the root `[workspace.dependencies]`; `crates/teapot-engine` uses `hallpass.workspace = true`. `vendor/hallpass` is a read-only snapshot of the pinned revision (`vendor/README.md`; one appended `[workspace]` table in its `Cargo.toml`, checked by `vendor/verify-hallpass.sh`), excluded from the workspace members, so `just check` does not format or lint it. The `cli` feature (default) is only clap and the binary, so turning it off drops clap. Library dependencies: `rustix` (new in 0.2.0: `geteuid` for the pass owner check, `accessat`), `serde`, `serde_json`, `sha2`, `thiserror`, `time`, `toml`. hallpass re-exports `time`; the `time::macros` need `time` as a direct dependency of the caller, so teapot should depend on `time` itself.
 
@@ -60,11 +60,20 @@ results (`tests/fixtures/hallpass-df90119/`).
   `warnings`, as before.
 - New `spend_charges*` (`SpendChargesRequest` with `caller_ref`), `permits_in`,
   `preview_spend*`, `export_checkpoint`, `evidence`, `review`, `archive_pass`.
-  Unused by teapot (bn-6e58 is the first user of `spend_charges`).
+  bn-6e58 uses `spend_charges` / `spend_charges_in` for each request of a
+  `requests send --ref REF` (amount 1 on `requests`, `caller_ref`
+  `teapot/<project-id>/<REF>[/<n>]`, `require_new_ref`, `expect_digest`,
+  `record_targets` with the target when it is a listed IP address) and
+  `evidence::lookup_receipt` to verify a lookup's accounting. The refusal
+  codes `required-counter-missing`, `target-required`, `duplicate-reference`
+  and `reference-inconclusive` have fix lines (`gate::refusal::hallpass_fix`).
+  The rest is unused.
 - Ledger: a plain spend still writes the 0.1.0 line (`seq`, `time`, `counter`,
   `n`, `digest`, `note`, `prev`), so a 0.1.0 reader can still read and extend a
   ledger teapot extends now. Only a versioned debit (`spend_charges`, or a spend
-  with a receipt) writes a line a 0.1.0 reader refuses; teapot makes none.
+  with a receipt) writes a line a 0.1.0 reader refuses; teapot makes one for
+  each request of a referenced send (bn-6e58), so a ledger with a referenced
+  send needs a 0.2.0 reader.
 - `load` (stricter): refuses a pass owned by a user other than the effective
   user or root (`Error::UntrustedOwner`; teapot: `pass-unreadable`, whose fix
   already says "owned by you"). The oversize error has a longer text.

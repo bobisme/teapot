@@ -104,9 +104,26 @@
 //! for `proxy status` (`health.requests`) and `pass show` (the `requests`
 //! ceiling's `left`).
 //!
+//! # Dedicated units of a referenced send (bn-6e58)
+//!
+//! A `requests send --ref REF` takes no unit from the shared block: each
+//! request it writes is its own hallpass debit of one unit
+//! ([`Allocator::dedicated`], [`dedicated`]), under a caller reference
+//! derived from REF, with `require_new_ref`, the digest the gate accepted and
+//! the target when it is known. The debit runs where a block spend runs (the
+//! spend thread), one at a time with them, and is refused exactly as a block
+//! spend is (a lowered or reached ceiling, a changed pass, a window refusal,
+//! which the gate then latches). It counts against the same `requests`
+//! ceiling: hallpass decides it under its lock, the total loaded at start
+//! bounds it, and the status's `spent` and `left` include it (the ledger's
+//! tally grows by one and nothing goes in hand). Units in hand are not used
+//! for it. A dedicated unit not used is never given back to the block: it
+//! was charged to the reference.
+//!
 //! Owner: bn-ppz.
 
 pub mod book;
+pub mod dedicated;
 pub mod spender;
 pub mod stranded;
 pub mod thread;
@@ -118,12 +135,13 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use asupersync::Cx;
 use asupersync::channel::oneshot;
 use hallpass::time::Duration as PassDuration;
-use hallpass::{RefusalCode, SpendRequest};
+use hallpass::{Charge, RefusalCode, SpendChargesRequest, SpendRequest, Target};
 use serde::Serialize;
 use teapot_api::registry::{ErrorClass, Failure};
 use teapot_store::project::ProjectDir;
 
 pub use book::{BLOCK, Book, Plan, block_size};
+pub use dedicated::{ChargeLog, Dedicated, UnitSource};
 pub use spender::{HallpassSpender, Spender, StateDirSpender};
 pub use thread::SpendThread;
 
@@ -254,6 +272,13 @@ pub enum AllocError {
     /// [`Units::use_one`] with none left: a caller's bug, never a send.
     #[error("no request unit is left in this reservation; nothing was sent")]
     Exhausted,
+    /// bn-6e58: hallpass recorded a referenced send's debit, and the send's
+    /// record could not take it, so the request is not sent. The ledger
+    /// holds the charge; `requests lookup` finds it.
+    #[error(
+        "the request unit was debited to the reference, but the send's record could not take it ({0}), so nothing was sent"
+    )]
+    Unrecorded(String),
 }
 
 impl Failure for AllocError {
@@ -263,7 +288,9 @@ impl Failure for AllocError {
                 ErrorClass::Refused
             }
             Self::Stopped(stop) => stop.class(),
-            Self::Spend(_) | Self::Busy | Self::Closed | Self::Cancelled => ErrorClass::System,
+            Self::Spend(_) | Self::Busy | Self::Closed | Self::Cancelled | Self::Unrecorded(_) => {
+                ErrorClass::System
+            }
         }
     }
 
@@ -277,6 +304,7 @@ impl Failure for AllocError {
             Self::Closed => "allocator-closed",
             Self::Cancelled => "cancelled",
             Self::Exhausted => "no-unit",
+            Self::Unrecorded(_) => "ref-unrecorded",
         }
     }
 
@@ -284,6 +312,11 @@ impl Failure for AllocError {
         match self {
             Self::Stopped(stop) => stop.fix(),
             Self::CeilingReached { .. } => Some("teapot pass show".to_owned()),
+            // bn-6e58: hallpass's own codes, the new ones of a dedicated
+            // debit included, get their fix line.
+            Self::Refused { code, .. } => {
+                crate::gate::refusal::hallpass_fix(*code).map(str::to_owned)
+            }
             _ => None,
         }
     }
@@ -297,6 +330,9 @@ impl Failure for AllocError {
 pub struct Units {
     left: u64,
     meter: Option<Arc<Meter>>,
+    /// bn-6e58: a referenced send's own debit: never given back to the
+    /// block (it was charged to the reference).
+    dedicated: bool,
 }
 
 impl Units {
@@ -323,6 +359,7 @@ impl Units {
         Self {
             left: n,
             meter: self.meter.clone(),
+            dedicated: self.dedicated,
         }
     }
 
@@ -344,10 +381,24 @@ impl Drop for Units {
     fn drop(&mut self) {
         if let Some(meter) = &self.meter
             && self.left > 0
+            && !self.dedicated
         {
             meter.book().give_back(self.left);
         }
     }
+}
+
+/// bn-6e58: what hallpass recorded for one dedicated debit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Debited {
+    /// The ledger sequence.
+    pub seq: u64,
+    /// The pass digest it was decided under (`sha256:...`).
+    pub digest: String,
+    /// The pass's id.
+    pub pass_id: String,
+    /// The target recorded (`ADDR:PORT/PROTO`), if any.
+    pub target: Option<String>,
 }
 
 /// Remaining units, for `proxy status` (`health.requests`) and `pass show`.
@@ -562,6 +613,127 @@ impl Meter {
         ))
     }
 
+    /// bn-6e58: one dedicated debit of one unit under `caller_ref` (module
+    /// docs), with `target` recorded when given. Runs on the spend thread,
+    /// or on the caller in [`SpendOn::Caller`], one at a time with block
+    /// fills.
+    ///
+    /// # Errors
+    ///
+    /// As a block fill: nothing was recorded, except for
+    /// [`AllocError::Spend`], after which hallpass may or may not hold it.
+    pub(crate) fn debit(
+        &self,
+        caller_ref: &str,
+        target: Option<Target>,
+    ) -> Result<Debited, AllocError> {
+        let _one_at_a_time = locked(&self.spending);
+        if matches!(self.book().plan(1), Plan::Short) {
+            return Err(AllocError::CeilingReached {
+                message: self.book().dedicated_short_message(),
+            });
+        }
+        let charges = [Charge {
+            counter: COUNTER,
+            amount: 1,
+        }];
+        let mut digest_retried = false;
+        for _ in 0..ATTEMPTS {
+            let mut request = SpendChargesRequest::new(&charges);
+            request.policy.note = Some(dedicated::NOTE);
+            request.policy.expect_digest = self.gate.current_pass().map(|p| p.digest);
+            request.policy.needed = PassDuration::ZERO;
+            request.policy.target = target;
+            request.caller_ref = Some(caller_ref);
+            request.require_new_ref = true;
+            request.record_targets = target.is_some();
+            let outcome =
+                match self
+                    .spender
+                    .spend_charges(&self.pass, &request, self.clock.now_utc())
+                {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        tracing::warn!(error = %error, "a referenced send's debit failed");
+                        self.judge_pass()?;
+                        return Err(AllocError::Spend(error.to_string()));
+                    }
+                };
+            for warning in &outcome.warnings {
+                tracing::warn!("hallpass: {warning}");
+            }
+            if let Some(charge) = outcome.charges.first() {
+                self.book().observe(charge.spent, charge.total);
+            }
+            let Some(refusal) = outcome.refusal else {
+                let Some(seq) = outcome.seq else {
+                    return Err(AllocError::Spend(
+                        "hallpass recorded the debit without a ledger sequence".to_owned(),
+                    ));
+                };
+                tracing::debug!(seq, "referenced send's unit debited");
+                return Ok(Debited {
+                    seq,
+                    digest: outcome.digest.to_string(),
+                    pass_id: outcome.pass_id,
+                    target: target.map(|t| t.to_string()),
+                });
+            };
+            match refusal.code {
+                RefusalCode::PassChanged if !digest_retried => {
+                    digest_retried = true;
+                    self.judge_pass()?;
+                }
+                RefusalCode::CeilingReached => {
+                    return Err(AllocError::CeilingReached {
+                        message: refusal.message,
+                    });
+                }
+                RefusalCode::Revoked
+                | RefusalCode::Expired
+                | RefusalCode::NotYetValid
+                | RefusalCode::WindowTooShort
+                | RefusalCode::PassChanged => {
+                    self.judge_pass()?;
+                    return Err(AllocError::Refused {
+                        code: refusal.code,
+                        message: refusal.message,
+                    });
+                }
+                code => {
+                    return Err(AllocError::Refused {
+                        code,
+                        message: refusal.message,
+                    });
+                }
+            }
+        }
+        Err(AllocError::Spend(
+            "the pass kept changing during the debit".to_owned(),
+        ))
+    }
+
+    /// bn-6e58: the target a dedicated debit records for `destination`: an
+    /// IP literal the pass in force permits with no name. A host name is
+    /// resolved only later (the connector asks the gate about every
+    /// address), and a destination that lists names wants the name: both
+    /// are debited with no target, the gate's checks unchanged.
+    fn target_of(&self, destination: &teapot_core::flow::Destination) -> Option<Target> {
+        let ip: std::net::IpAddr = destination.host.parse().ok()?;
+        let target = Target {
+            ip: ip.to_canonical(),
+            port: destination.port,
+            protocol: hallpass::Protocol::Tcp,
+        };
+        let pass = self.gate.current_pass()?;
+        matches!(
+            pass.pass
+                .permits(&target, self.clock.now_utc(), PassDuration::ZERO),
+            hallpass::Decision::Allowed { .. }
+        )
+        .then_some(target)
+    }
+
     /// Asks the gate to re-read the pass now and the stop controller to act
     /// on a stop it latched.
     ///
@@ -712,6 +884,7 @@ impl Allocator {
                 return Ok(Units {
                     left: n,
                     meter: None,
+                    dedicated: false,
                 });
             }
             Mode::On { meter, thread } => (meter, thread),
@@ -719,6 +892,7 @@ impl Allocator {
         let granted = || Units {
             left: n,
             meter: Some(Arc::clone(meter)),
+            dedicated: false,
         };
         if n == 0 || meter.book().take(n) {
             return Ok(granted());
@@ -727,17 +901,106 @@ impl Allocator {
             return meter.fill(n, draw.job).map(|()| granted());
         };
         let (tx, mut rx) = oneshot::channel();
-        thread.submit(thread::Request {
+        thread.submit(thread::Job::Fill(thread::Request {
             wanted: n,
             job: draw.job,
             reply: tx,
-        })?;
+        }))?;
         match rx.recv(cx).await {
             Ok(Ok(())) => Ok(granted()),
             Ok(Err(error)) => Err(error),
             // The thread gives the units back if it grants them later.
             Err(oneshot::RecvError::Cancelled) => Err(AllocError::Cancelled),
             Err(_) => Err(AllocError::Closed),
+        }
+    }
+
+    /// bn-6e58: one unit for the next request of the referenced send
+    /// `units`, to `destination`, as its own hallpass debit (module docs),
+    /// written to the send's record before it is returned. Called where
+    /// [`Self::reserve`] would be, after every other check. When nothing is
+    /// metered, nothing is debited (the send's record says why).
+    ///
+    /// # Errors
+    ///
+    /// [`AllocError`]; nothing may be sent. [`AllocError::Unrecorded`]: the
+    /// debit was made and the record could not take it.
+    pub async fn dedicated(
+        &self,
+        cx: &Cx,
+        units: &Dedicated,
+        destination: &teapot_core::flow::Destination,
+    ) -> Result<Units, AllocError> {
+        let Mode::On { meter, thread } = &*self.mode else {
+            return Ok(Units {
+                left: 1,
+                meter: None,
+                dedicated: true,
+            });
+        };
+        let n = units.next();
+        if n > dedicated::MAX_ORDINAL {
+            return Err(AllocError::Spend(format!(
+                "one referenced send asked for more than {} request units",
+                dedicated::MAX_ORDINAL + 1
+            )));
+        }
+        let caller_ref = units.derived(n);
+        let target = meter.target_of(destination);
+        let result = match thread {
+            None => meter.debit(&caller_ref, target),
+            Some(thread) => {
+                let (tx, mut rx) = oneshot::channel();
+                thread.submit(thread::Job::Debit(thread::Debit {
+                    caller_ref: caller_ref.clone(),
+                    target,
+                    reply: tx,
+                }))?;
+                match rx.recv(cx).await {
+                    Ok(result) => result,
+                    Err(oneshot::RecvError::Cancelled) => Err(AllocError::Cancelled),
+                    Err(_) => Err(AllocError::Closed),
+                }
+            }
+        };
+        match &result {
+            // Nothing was recorded: the ordinal is free for the next try.
+            Err(
+                AllocError::CeilingReached { .. }
+                | AllocError::Refused { .. }
+                | AllocError::Stopped(_)
+                | AllocError::Busy
+                | AllocError::Closed,
+            ) => {}
+            // Recorded, or it may have been (a failed append, a requester
+            // that stopped waiting): the ordinal is not used again.
+            _ => units.taken(n),
+        }
+        let debited = result?;
+        let charge = teapot_store::send_refs::RefCharge {
+            n,
+            reference: caller_ref,
+            seq: debited.seq,
+            digest: debited.digest,
+            amount: 1,
+            target: debited.target,
+        };
+        units.log(&charge).map_err(AllocError::Unrecorded)?;
+        Ok(Units {
+            left: 1,
+            meter: Some(Arc::clone(meter)),
+            dedicated: true,
+        })
+    }
+
+    /// bn-6e58: what reads a dedicated debit's receipts back: the spender
+    /// of the metered allocator (its state directory), else hallpass with
+    /// the environment's.
+    #[must_use]
+    pub fn spender(&self) -> Arc<dyn Spender> {
+        match &*self.mode {
+            Mode::On { meter, .. } => Arc::clone(&meter.spender),
+            Mode::Off => Arc::new(HallpassSpender),
         }
     }
 

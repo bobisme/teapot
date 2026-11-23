@@ -3,6 +3,37 @@ source: crates/teapot/tests/cli/requests_ref.rs
 expression: steady
 ---
 {
+  "accounting": {
+    "charges": [
+      {
+        "amount": 1,
+        "digest": "<digest>",
+        "hop": 0,
+        "matches": [
+          1
+        ],
+        "receipt": "found",
+        "receipt_amount": 1,
+        "recorded": true,
+        "reference": "teapot/<project>/probe-a",
+        "sequence": 1,
+        "target": "127.0.0.1:PORT/tcp"
+      }
+    ],
+    "established": true,
+    "message": "every debit of the send is in the ledger once, as recorded: 1 unit charged",
+    "pass": {
+      "digest": "<digest>",
+      "id": "teapot-requests-ref-cli",
+      "path": "<root>/engagement.pass.toml"
+    },
+    "units": {
+      "charged": 1,
+      "unused": 0,
+      "used": 1
+    },
+    "why": null
+  },
   "evidence": {
     "dial": "started",
     "dispatching_at": "<time>",

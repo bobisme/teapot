@@ -277,6 +277,30 @@ impl Book {
         message
     }
 
+    /// bn-6e58: the refusal of a referenced send's unit when the ledger has
+    /// none left under the total in force. Units in hand are not used for
+    /// it: they were drawn for sends without a reference.
+    #[must_use]
+    pub fn dedicated_short_message(&self) -> String {
+        let ledger = self.spent.unwrap_or(0);
+        let mut message = format!(
+            "a referenced send is charged its own unit in the ledger, and the ledger has none left: {ledger} of {} {COUNTER} already spent",
+            self.total
+        );
+        if self.in_hand > 0 {
+            use std::fmt::Write as _;
+            let _ = write!(
+                message,
+                " ({} of them drawn by this engine for sends without --ref and not used yet; a referenced send does not use them)",
+                self.in_hand
+            );
+        }
+        message.push_str(
+            "; stop, or ask the owner to raise the ceiling in writing. Nothing was recorded",
+        );
+        message
+    }
+
     /// The status form.
     #[must_use]
     pub const fn status(&self) -> RequestsStatus {

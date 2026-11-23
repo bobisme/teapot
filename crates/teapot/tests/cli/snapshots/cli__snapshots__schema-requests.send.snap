@@ -55,7 +55,7 @@ expression: pretty(schema)
           },
           "ref": {
             "default": null,
-            "description": "A reference of your own for this send, 1 to 128 bytes of\n`A-Z a-z 0-9 . _ : -`, unique in the project. Recorded before\nanything is admitted; a second send with it is refused\n(`ref-in-use`) and sends nothing. Recover a lost reply with\n`teapot requests lookup REF`. Not a secret: the audit log keeps it\nas typed. `--dry-run` records nothing and does not use it.",
+            "description": "A reference of your own for this send, 1 to 128 bytes of\n`A-Z a-z 0-9 . _ : -`, unique in the project. Recorded before\nanything is admitted; a second send with it is refused\n(`ref-in-use`) and sends nothing. Recover a lost reply with\n`teapot requests lookup REF`. Not a secret: the audit log keeps it\nas typed. `--dry-run` records nothing and does not use it. Under a\npass with a `requests` ceiling, each request of the send (the\nfirst, each redirect hop, a retry after a login) is charged as its\nown ledger debit under a reference derived from REF instead of\ncoming from the shared block, so the lookup can show what the send\nwas charged; it counts against the same ceiling. A CSRF source fetch\nor a login's steps the session makes are charged to the shared\nblock, not to REF.",
             "type": [
               "string",
               "null"

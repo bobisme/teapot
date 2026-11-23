@@ -264,7 +264,9 @@ CREATE INDEX params_group ON params (location, name, count);
 -- content: the reference (the caller's own opaque key, not a secret), the
 -- last transition and its times, the engine instance that held it, the
 -- units, a refusal's reason word and, once completed, each hop's flow and
--- outcome. Kept as long as the project (no collection in M5).
+-- outcome; and (bn-6e58) where its units came from, the pass, and each
+-- dedicated hallpass debit's reference and ledger sequence. Kept as long as
+-- the project (no collection in M5).
 CREATE TABLE send_refs (
     ref            TEXT    PRIMARY KEY
                    CHECK (length(ref) BETWEEN 1 AND 128 AND ref NOT GLOB '*[^A-Za-z0-9._:-]*'),
@@ -284,6 +286,22 @@ CREATE TABLE send_refs (
     reason         TEXT    CHECK (reason IS NULL OR length(reason) BETWEEN 1 AND 64),
     -- JSON array of {"flow": id|null, "outcome": word}, first hop first.
     hops           TEXT    NOT NULL DEFAULT '[]' CHECK (json_valid(hops) AND json_type(hops) = 'array'),
+    -- bn-6e58: where the send's request units come from, written with the
+    -- record: dedicated (each unit its own hallpass debit under a reference
+    -- derived from `ref`), no-pass, not-metered (a pass with no `requests`
+    -- ceiling); NULL for a row written with no accounting.
+    accounting     TEXT    CHECK (accounting IS NULL OR accounting IN ('dedicated', 'no-pass', 'not-metered')),
+    -- The pass the debits are made against: its id and its file (the
+    -- ledger is beside it; the lookup reads it offline too).
+    pass_id        TEXT    CHECK (pass_id IS NULL OR length(pass_id) BETWEEN 1 AND 256),
+    pass_path      TEXT    CHECK (pass_path IS NULL OR length(pass_path) BETWEEN 1 AND 4096),
+    -- JSON array of the dedicated debits, in the order made: {"n": ordinal,
+    -- "ref": the hallpass caller reference, "seq": its ledger sequence,
+    -- "digest": the pass digest it was decided under, "amount": units,
+    -- "target": the recorded target or null}.
+    charges        TEXT    NOT NULL DEFAULT '[]' CHECK (json_valid(charges) AND json_type(charges) = 'array'),
+    CHECK ((accounting IS 'dedicated') = (pass_id IS NOT NULL AND pass_path IS NOT NULL)),
+    CHECK (accounting IS 'dedicated' OR charges = '[]'),
     CHECK ((state IN ('refused', 'failed')) = (reason IS NOT NULL)),
     CHECK ((state IN ('refused', 'completed', 'failed')) = (ended_at IS NOT NULL)),
     CHECK (state <> 'dispatching' OR dispatching_at IS NOT NULL),

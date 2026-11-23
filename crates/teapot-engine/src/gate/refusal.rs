@@ -255,6 +255,19 @@ pub const fn hallpass_fix(code: hallpass::RefusalCode) -> Option<&'static str> {
             "stop: the owner's ceiling is reached; only the owner can raise it (takes effect at the next start)",
         ),
         C::PassChanged => Some("the pass changed on disk; check the edit, then `teapot resume`"),
+        // bn-6e58: the codes hallpass 0.2.0 added, each with its own line.
+        C::RequiredCounterMissing => Some(
+            "the pass requires a counter teapot does not spend (it spends only `requests`); the owner changes `required_counters_v1` in writing, then start teapot again",
+        ),
+        C::TargetRequired => Some(
+            "the pass requires a target on every debit (`require_target_v1`): a block of units has none, so only `requests send --ref REF` to an IP address the pass lists can be charged; or the owner removes the key in writing",
+        ),
+        C::DuplicateReference => Some(
+            "the ledger already holds this reference (an earlier copy of this project's store used it): nothing was sent; `teapot requests lookup REF` says what is recorded, or send with a new REF",
+        ),
+        C::ReferenceInconclusive => Some(
+            "hallpass cannot tell that the reference is new (an adopted ledger, or no local witness): nothing was sent; check the ledger with the owner (`hallpass receipt`), or send with a new REF",
+        ),
         _ => None,
     }
 }
@@ -299,7 +312,7 @@ mod tests {
     use hallpass::RefusalCode as C;
 
     /// Every code `notes/hallpass-api.md` lists.
-    const LISTED: [(C, &str); 13] = [
+    const LISTED: [(C, &str); 17] = [
         (C::NotYetValid, "not-yet-valid"),
         (C::Expired, "expired"),
         (C::Revoked, "revoked"),
@@ -313,6 +326,11 @@ mod tests {
         (C::UnknownCounter, "unknown-counter"),
         (C::CeilingReached, "ceiling-reached"),
         (C::PassChanged, "pass-changed"),
+        // bn-6e58: the codes hallpass 0.2.0 added.
+        (C::RequiredCounterMissing, "required-counter-missing"),
+        (C::TargetRequired, "target-required"),
+        (C::DuplicateReference, "duplicate-reference"),
+        (C::ReferenceInconclusive, "reference-inconclusive"),
     ];
 
     #[test]

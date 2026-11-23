@@ -612,6 +612,10 @@ impl Handler<EngineCtx> for RequestsSend {
                 .as_deref()
                 .map(|r| super::requests_ref::Ledger::record(ctx, r))
                 .transpose()?;
+            // bn-6e58: each request of a referenced send is its own debit.
+            if let Some(ledger) = &ledger {
+                send.units = ledger.units();
+            }
             // bn-wef0: through `SessionSend`; raw bytes go as written.
             let request = crate::sessions::SessionRequest::new(send, chosen.reference.clone());
             let answered = Box::pin(send_recorded(&cx, &client, request, ledger.as_ref())).await?;

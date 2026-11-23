@@ -26,6 +26,17 @@
 //! not a secret), the state and its times, the engine instance that held
 //! it, the units, a reason word and the hops' flow ids and outcome words.
 //!
+//! # Accounting (bn-6e58)
+//!
+//! [`record_with`] also writes where the send's request units come from
+//! ([`Accounting`]): each its own hallpass debit (`dedicated`, with the
+//! pass's id and file), or nothing to charge (`no-pass`, `not-metered`).
+//! Each dedicated debit is appended with [`charge`] once hallpass has
+//! recorded it and before its request is dialled: the hallpass caller
+//! reference, the ledger sequence, the digest and the amount
+//! ([`RefCharge`]). `requests lookup` checks them against hallpass's
+//! receipts.
+//!
 //! Each flow such a send records also carries the tag `send-ref:REF`
 //! ([`tag_of`]), so a send cut short by a crash still names the flows that
 //! were committed ([`tagged_flows`]).
@@ -118,6 +129,53 @@ pub struct RefHop {
     pub outcome: String,
 }
 
+/// Where a referenced send's request units come from (bn-6e58).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Accounting {
+    /// Each unit is its own hallpass debit against this pass.
+    Dedicated {
+        /// The pass's id.
+        pass_id: String,
+        /// The pass file (the ledger is beside it).
+        pass_path: String,
+    },
+    /// The project has no pass: nothing is charged.
+    NoPass,
+    /// The pass sets no `requests` ceiling: nothing is charged.
+    NotMetered,
+}
+
+impl Accounting {
+    /// The word stored.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Dedicated { .. } => "dedicated",
+            Self::NoPass => "no-pass",
+            Self::NotMetered => "not-metered",
+        }
+    }
+}
+
+/// One dedicated hallpass debit of a referenced send (bn-6e58).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefCharge {
+    /// Its place among the send's debits: 0 for the first request, then
+    /// one more for each request after it (redirect hops, a retry).
+    pub n: u32,
+    /// The hallpass caller reference it was debited under.
+    #[serde(rename = "ref")]
+    pub reference: String,
+    /// The ledger sequence hallpass returned.
+    pub seq: u64,
+    /// The pass digest it was decided under (`sha256:...`).
+    pub digest: String,
+    /// Units debited.
+    pub amount: u64,
+    /// The target hallpass recorded (`ADDR:PORT/PROTO`), if any.
+    pub target: Option<String>,
+}
+
 /// One row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendRef {
@@ -141,6 +199,11 @@ pub struct SendRef {
     pub reason: Option<String>,
     /// A completed send's hops, first first.
     pub hops: Vec<RefHop>,
+    /// Where its units come from; `None` for a row written with no
+    /// accounting ([`record`]).
+    pub accounting: Option<Accounting>,
+    /// Its dedicated debits, in the order made.
+    pub charges: Vec<RefCharge>,
 }
 
 /// A write or read failed.
@@ -175,12 +238,51 @@ pub enum RefError {
 /// [`RefError::InUse`] when it is already recorded, [`RefError::Invalid`],
 /// or SQLite's error.
 pub fn record(conn: &Connection, reference: &str, engine: &str, at: i64) -> Result<(), RefError> {
+    insert(conn, reference, engine, at, None)
+}
+
+/// [`record`] with where the send's units come from (bn-6e58).
+///
+/// # Errors
+///
+/// As [`record`].
+pub fn record_with(
+    conn: &Connection,
+    reference: &str,
+    engine: &str,
+    at: i64,
+    accounting: &Accounting,
+) -> Result<(), RefError> {
+    insert(conn, reference, engine, at, Some(accounting))
+}
+
+fn insert(
+    conn: &Connection,
+    reference: &str,
+    engine: &str,
+    at: i64,
+    accounting: Option<&Accounting>,
+) -> Result<(), RefError> {
     if !is_valid(reference) {
         return Err(RefError::Invalid);
     }
+    let (pass_id, pass_path) = match accounting {
+        Some(Accounting::Dedicated { pass_id, pass_path }) => {
+            (Some(pass_id.as_str()), Some(pass_path.as_str()))
+        }
+        _ => (None, None),
+    };
     match conn.execute(
-        "INSERT INTO send_refs (ref, state, engine, recorded_at) VALUES (?1, 'recorded', ?2, ?3)",
-        params![reference, engine, at],
+        "INSERT INTO send_refs (ref, state, engine, recorded_at, accounting, pass_id, pass_path) \
+         VALUES (?1, 'recorded', ?2, ?3, ?4, ?5, ?6)",
+        params![
+            reference,
+            engine,
+            at,
+            accounting.map(Accounting::as_str),
+            pass_id,
+            pass_path
+        ],
     ) {
         Ok(_) => Ok(()),
         Err(rusqlite::Error::SqliteFailure(e, _))
@@ -202,6 +304,27 @@ fn changed(n: usize, reference: &str, expected: &'static str) -> Result<(), RefE
             expected,
         })
     }
+}
+
+/// Appends one dedicated debit to the row of `reference` (bn-6e58): hallpass
+/// recorded it; its request is not dialled yet.
+///
+/// # Errors
+///
+/// [`RefError::WrongState`] unless the row is `recorded` or `dispatching`
+/// and dedicated; SQLite's or JSON's error.
+pub fn charge(conn: &Connection, reference: &str, charge: &RefCharge) -> Result<(), RefError> {
+    let charge = serde_json::to_string(charge)?;
+    let n = conn.execute(
+        "UPDATE send_refs SET charges = json_insert(charges, '$[#]', json(?2)) \
+         WHERE ref = ?1 AND state IN ('recorded', 'dispatching') AND accounting = 'dedicated'",
+        params![reference, charge],
+    )?;
+    changed(
+        n,
+        reference,
+        "recorded or dispatching, with dedicated units",
+    )
 }
 
 /// `recorded` to `dispatching`: admitted for `units` at `at`.
@@ -311,7 +434,8 @@ pub fn get(conn: &Connection, reference: &str) -> Result<Option<SendRef>, RefErr
     let row = conn
         .query_row(
             "SELECT state, engine, recorded_at, dispatching_at, ended_at, units_admitted, \
-             units_used, reason, hops FROM send_refs WHERE ref = ?1",
+             units_used, reason, hops, accounting, pass_id, pass_path, charges \
+             FROM send_refs WHERE ref = ?1",
             [reference],
             |r| {
                 Ok((
@@ -324,14 +448,44 @@ pub fn get(conn: &Connection, reference: &str) -> Result<Option<SendRef>, RefErr
                     r.get::<_, Option<i64>>(6)?,
                     r.get::<_, Option<String>>(7)?,
                     r.get::<_, String>(8)?,
+                    (
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, Option<String>>(10)?,
+                        r.get::<_, Option<String>>(11)?,
+                        r.get::<_, String>(12)?,
+                    ),
                 ))
             },
         )
         .optional()?;
-    let Some((state, engine, recorded_at, dispatching_at, ended_at, admitted, used, reason, hops)) =
-        row
+    let Some((
+        state,
+        engine,
+        recorded_at,
+        dispatching_at,
+        ended_at,
+        admitted,
+        used,
+        reason,
+        hops,
+        (accounting, pass_id, pass_path, charges),
+    )) = row
     else {
         return Ok(None);
+    };
+    let accounting = match (accounting.as_deref(), pass_id, pass_path) {
+        (None, ..) => None,
+        (Some("dedicated"), Some(pass_id), Some(pass_path)) => {
+            Some(Accounting::Dedicated { pass_id, pass_path })
+        }
+        (Some("no-pass"), ..) => Some(Accounting::NoPass),
+        (Some("not-metered"), ..) => Some(Accounting::NotMetered),
+        _ => {
+            return Err(RefError::WrongState {
+                reference: reference.to_owned(),
+                expected: "a known accounting",
+            });
+        }
     };
     let state = RefState::parse(&state).ok_or_else(|| RefError::WrongState {
         reference: reference.to_owned(),
@@ -348,6 +502,8 @@ pub fn get(conn: &Connection, reference: &str) -> Result<Option<SendRef>, RefErr
         units_used: used.map(|u| u64::try_from(u).unwrap_or(0)),
         reason,
         hops: serde_json::from_str(&hops)?,
+        accounting,
+        charges: serde_json::from_str(&charges)?,
     }))
 }
 
@@ -526,6 +682,49 @@ mod tests {
             complete(&c, "r2", &[], 1, 13),
             Err(RefError::WrongState { .. })
         ));
+    }
+
+    #[test]
+    fn dedicated_debits_are_appended_in_order_before_the_end_only() {
+        let c = conn();
+        let dedicated = Accounting::Dedicated {
+            pass_id: "p-1".to_owned(),
+            pass_path: "/x/engagement.pass.toml".to_owned(),
+        };
+        record_with(&c, "d1", "e", 1, &dedicated).expect("record");
+        let one = |n: u32, seq: u64| RefCharge {
+            n,
+            reference: format!("teapot/{}/d1/{n}", "0".repeat(32)),
+            seq,
+            digest: "sha256:00".to_owned(),
+            amount: 1,
+            target: Some("127.0.0.1:80/tcp".to_owned()),
+        };
+        charge(&c, "d1", &one(0, 7)).expect("charge");
+        dispatching(&c, "d1", 1, 2).expect("dispatching");
+        charge(&c, "d1", &one(1, 9)).expect("charge");
+        complete(&c, "d1", &[], 2, 3).expect("complete");
+        // Final: nothing is appended after the end.
+        assert!(matches!(
+            charge(&c, "d1", &one(2, 11)),
+            Err(RefError::WrongState { .. })
+        ));
+        let row = get(&c, "d1").expect("get").expect("row");
+        assert_eq!(row.accounting, Some(dedicated));
+        assert_eq!(row.charges, vec![one(0, 7), one(1, 9)]);
+        // A send with nothing to charge takes no debit, and a row with no
+        // accounting reads as none.
+        record_with(&c, "d2", "e", 1, &Accounting::NoPass).expect("record");
+        assert!(matches!(
+            charge(&c, "d2", &one(0, 1)),
+            Err(RefError::WrongState { .. })
+        ));
+        assert_eq!(
+            get(&c, "d2").expect("get").expect("row").accounting,
+            Some(Accounting::NoPass)
+        );
+        record(&c, "d3", "e", 1).expect("record");
+        assert_eq!(get(&c, "d3").expect("get").expect("row").accounting, None);
     }
 
     #[test]

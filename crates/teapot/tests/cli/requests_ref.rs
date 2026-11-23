@@ -39,7 +39,7 @@ use time::format_description::well_known::Rfc3339;
 use crate::exit_codes::{code, stderr, stdout};
 
 /// Hang guard of every wait.
-const GUARD: Duration = Duration::from_secs(45);
+pub const GUARD: Duration = Duration::from_secs(45);
 
 /// What the origin saw, shared with its threads.
 #[derive(Default)]
@@ -60,9 +60,9 @@ struct Seen {
 /// whole request and closes without a byte of answer; `/slow` answers 200
 /// once [`Seen::go`] is set; `/redir` answers 302 to `/stall`, `/redir-ok`
 /// 302 to `/health`; anything else 200 `ok`. A TLS hello is held unanswered.
-struct Origin {
+pub struct Origin {
     seen: Arc<Seen>,
-    port: u16,
+    pub port: u16,
     accept: Option<JoinHandle<()>>,
 }
 
@@ -94,15 +94,15 @@ impl Origin {
         }
     }
 
-    fn count(&self) -> usize {
+    pub fn count(&self) -> usize {
         self.seen.requests.lock().expect("seen").len()
     }
 
-    fn requests(&self) -> Vec<String> {
+    pub fn requests(&self) -> Vec<String> {
         self.seen.requests.lock().expect("seen").clone()
     }
 
-    fn tls(&self) -> usize {
+    pub fn tls(&self) -> usize {
         self.seen.tls.load(Ordering::SeqCst)
     }
 }
@@ -198,17 +198,25 @@ fn handle(mut stream: TcpStream, seen: &Seen, port: u16) {
     }
 }
 
-struct World {
+pub struct World {
     tmp: tempfile::TempDir,
-    origin: Origin,
+    pub origin: Origin,
     /// A loopback port the pass lists and nothing listens on.
-    closed: u16,
+    pub closed: u16,
+    /// bn-6e58: projects added beside `p` (their engines stop with it).
+    others: Mutex<Vec<String>>,
 }
 
 impl World {
     /// A project, the origin, and an engine under a pass that lists the
     /// origin with a `requests` ceiling of 100. 127.0.0.1 is in scope.
-    fn new() -> Self {
+    pub fn new() -> Self {
+        Self::with_pass(true)
+    }
+
+    /// bn-6e58: a world whose engine starts with no pass when `pass` is
+    /// false (the gate then allows everything; 127.0.0.1 is in scope).
+    pub fn with_pass(pass: bool) -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         for dir in ["bin", "run", "p"] {
             fs::create_dir(tmp.path().join(dir)).expect("dir");
@@ -225,27 +233,54 @@ impl World {
             tmp,
             origin: Origin::start(),
             closed,
+            others: Mutex::default(),
         };
-        world.write_pass();
-        world.start_engine();
+        if pass {
+            world.write_pass();
+            world.start_engine();
+        } else {
+            world.start_engine_in("p", None);
+        }
         let (exit, value) = world.json(&["scope", "add", "127.0.0.1"]);
         assert_eq!(exit, 0, "{value:#}");
         world
     }
 
-    fn root(&self) -> &Path {
+    pub fn root(&self) -> &Path {
         self.tmp.path()
     }
 
-    fn dir(&self) -> ProjectDir {
-        ProjectDir::new(self.root().join("p"))
+    pub fn dir(&self) -> ProjectDir {
+        self.dir_of("p")
     }
 
-    fn pass_path(&self) -> PathBuf {
+    /// bn-6e58: the project directory `name` under the root.
+    pub fn dir_of(&self, name: &str) -> ProjectDir {
+        ProjectDir::new(self.root().join(name))
+    }
+
+    /// bn-6e58: another project `name` beside `p`, its own engine started
+    /// on the same pass (or none), 127.0.0.1 in its scope.
+    pub fn add_project(&self, name: &str, pass: bool) {
+        fs::create_dir(self.root().join(name)).expect("dir");
+        self.others.lock().expect("others").push(name.to_owned());
+        let path = self.pass_path();
+        self.start_engine_in(name, pass.then_some(path.as_path()));
+        let (exit, value) = self.json_in(name, &["scope", "add", "127.0.0.1"]);
+        assert_eq!(exit, 0, "{value:#}");
+    }
+
+    pub fn pass_path(&self) -> PathBuf {
         self.root().join("engagement.pass.toml")
     }
 
-    fn write_pass(&self) {
+    pub fn write_pass(&self) {
+        self.write_pass_with("", 100);
+    }
+
+    /// bn-6e58: the pass with `top` (top-level keys, each line ending in a
+    /// newline) and a `requests` ceiling of `requests`.
+    pub fn write_pass_with(&self, top: &str, requests: u64) {
         let stamp = |at: OffsetDateTime| {
             at.replace_nanosecond(0)
                 .expect("ns")
@@ -254,11 +289,11 @@ impl World {
         };
         let now = OffsetDateTime::now_utc();
         let text = format!(
-            "format = 1\nid = \"teapot-requests-ref-cli\"\nname = \"teapot requests --ref cli tests\"\n\n\
+            "format = 1\nid = \"teapot-requests-ref-cli\"\nname = \"teapot requests --ref cli tests\"\n{top}\n\
              [approval]\nowner = \"teapot tests (loopback only)\"\nreference = \"bn-1gah\"\n\
              operator = \"teapot tests\"\nvalid_from = {}\nvalid_until = {}\nrevoked = false\n\n\
              [[destination]]\nlabel = \"origin\"\naddress = \"127.0.0.1\"\nprotocol = \"tcp\"\nports = [{}, {}]\n\n\
-             [ceilings]\nrequests = 100\n",
+             [ceilings]\nrequests = {requests}\n",
             stamp(now - time::Duration::hours(1)),
             stamp(now + time::Duration::days(1)),
             self.origin.port,
@@ -269,22 +304,25 @@ impl World {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
     }
 
-    fn start_engine(&self) {
-        let (exit, value) = self.json(&[
-            "proxy",
-            "start",
-            "--detach",
-            "--listen",
-            "127.0.0.1:0",
-            "--pass",
-            &self.pass_path().to_string_lossy(),
-        ]);
+    pub fn start_engine(&self) {
+        let path = self.pass_path();
+        self.start_engine_in("p", Some(path.as_path()));
+    }
+
+    /// bn-6e58: starts project `name`'s engine with `pass`, or with none.
+    pub fn start_engine_in(&self, name: &str, pass: Option<&Path>) {
+        let pass = pass.map(|p| p.to_string_lossy().into_owned());
+        let mut args = vec!["proxy", "start", "--detach", "--listen", "127.0.0.1:0"];
+        if let Some(pass) = &pass {
+            args.extend(["--pass", pass.as_str()]);
+        }
+        let (exit, value) = self.json_in(name, &args);
         assert_eq!(exit, 0, "{value:#}");
     }
 
     /// SIGKILL to the engine this test started (the pid its lock file
     /// names), then waits until the project's lock is free.
-    fn kill_engine(&self) {
+    pub fn kill_engine(&self) {
         let holder = EngineLock::holder(&self.dir().lock_path())
             .expect("lock readable")
             .expect("an engine holds the project");
@@ -300,7 +338,7 @@ impl World {
         });
     }
 
-    fn stop_engine(&self) {
+    pub fn stop_engine(&self) {
         let (exit, value) = self.json(&["proxy", "stop", "--timeout", "10"]);
         assert_eq!(exit, 0, "{value:#}");
         assert!(
@@ -310,11 +348,16 @@ impl World {
         );
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    pub fn command(&self, args: &[&str]) -> Command {
+        self.command_in("p", args)
+    }
+
+    /// bn-6e58: a command for project `name`.
+    pub fn command_in(&self, name: &str, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_teapot"));
         cmd.args(args)
             .arg("--project")
-            .arg(self.root().join("p"))
+            .arg(self.root().join(name))
             .env("HOME", self.root())
             .env("PATH", self.root().join("bin"))
             .env("XDG_RUNTIME_DIR", self.root().join("run"))
@@ -333,15 +376,20 @@ impl World {
         cmd
     }
 
-    fn run(&self, args: &[&str]) -> Output {
+    pub fn run(&self, args: &[&str]) -> Output {
         self.command(args).output().expect("teapot runs")
     }
 
     /// Runs with `--json`: the exit code and the envelope.
-    fn json(&self, args: &[&str]) -> (i32, Value) {
+    pub fn json(&self, args: &[&str]) -> (i32, Value) {
+        self.json_in("p", args)
+    }
+
+    /// bn-6e58: [`Self::json`] for project `name`.
+    pub fn json_in(&self, name: &str, args: &[&str]) -> (i32, Value) {
         let mut all = args.to_vec();
         all.push("--json");
-        let out = self.run(&all);
+        let out = self.command_in(name, &all).output().expect("teapot runs");
         let text = if code(&out) == 0 {
             stdout(&out)
         } else {
@@ -364,7 +412,7 @@ impl World {
 
     /// Starts `requests send` with `args` in the background: its output is
     /// the caller's lost reply.
-    fn send_in_background(&self, args: &[&str]) -> std::process::Child {
+    pub fn send_in_background(&self, args: &[&str]) -> std::process::Child {
         let mut all = vec!["requests", "send"];
         all.extend_from_slice(args);
         all.push("--json");
@@ -375,15 +423,20 @@ impl World {
             .expect("spawn send")
     }
 
-    fn url(&self, path: &str) -> String {
+    pub fn url(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}{path}", self.origin.port)
     }
 
     /// The lookup's exit code and envelope, checked against the schema
     /// `teapot schema requests.lookup` publishes (the result on exit 0, the
     /// error otherwise).
-    fn lookup(&self, reference: &str) -> (i32, Value) {
-        let (exit, value) = self.json(&["requests", "lookup", reference]);
+    pub fn lookup(&self, reference: &str) -> (i32, Value) {
+        self.lookup_in("p", reference)
+    }
+
+    /// bn-6e58: [`Self::lookup`] in project `name`.
+    pub fn lookup_in(&self, name: &str, reference: &str) -> (i32, Value) {
+        let (exit, value) = self.json_in(name, &["requests", "lookup", reference]);
         let info = teapot_api::registry::CommandInfo::of::<RequestsLookup>().expect("lookup");
         let schema = if exit == 0 {
             info.schema().result.clone()
@@ -399,14 +452,31 @@ impl World {
     }
 
     /// The `lookup` object of a lookup that must succeed.
-    fn found(&self, reference: &str) -> Value {
-        let (exit, value) = self.lookup(reference);
+    pub fn found(&self, reference: &str) -> Value {
+        self.found_in("p", reference)
+    }
+
+    /// bn-6e58: [`Self::found`] in project `name`.
+    pub fn found_in(&self, name: &str, reference: &str) -> Value {
+        let (exit, value) = self.lookup_in(name, reference);
         assert_eq!(exit, 0, "{value:#}");
         value["lookup"].clone()
     }
 
+    /// bn-6e58: the spend and debit lines of the pass's ledger, one JSON
+    /// object each (the header line, which names the pass, left out).
+    pub fn ledger(&self) -> Vec<Value> {
+        let path = self.root().join("engagement.pass.toml.ledger");
+        fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).expect("a ledger line is JSON"))
+            .filter(|l| l.get("hallpass_ledger").is_none())
+            .collect()
+    }
+
     /// Polls the lookup of `reference` until `done` holds; returns it.
-    fn wait_lookup(&self, reference: &str, done: impl Fn(&Value) -> bool) -> Value {
+    pub fn wait_lookup(&self, reference: &str, done: impl Fn(&Value) -> bool) -> Value {
         let deadline = Instant::now() + GUARD;
         loop {
             let (exit, value) = self.lookup(reference);
@@ -418,7 +488,7 @@ impl World {
         }
     }
 
-    fn spent(&self) -> u64 {
+    pub fn spent(&self) -> u64 {
         let (exit, value) = self.json(&["pass", "show"]);
         assert_eq!(exit, 0, "{value:#}");
         value["pass"]["ceilings"]
@@ -428,7 +498,40 @@ impl World {
             .unwrap_or_else(|| panic!("no requests ceiling: {value:#}"))
     }
 
-    fn tags_of(&self, flow: u64) -> Vec<String> {
+    /// bn-6e58: replaces what varies from run to run in a lookup's
+    /// `accounting` (the project id in each reference, the pass digest, the
+    /// pass's path, the origin's port) with placeholders.
+    pub fn steady_accounting(&self, lookup: &mut Value) {
+        let mut text = lookup["accounting"].to_string();
+        let project = lookup["accounting"]["charges"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c["reference"].as_str())
+            .find_map(|r| r.split('/').nth(1).map(str::to_owned));
+        if let Some(project) = project {
+            text = text.replace(&project, "<project>");
+        }
+        let digests: Vec<String> = std::iter::once(&lookup["accounting"]["pass"]["digest"])
+            .chain(
+                lookup["accounting"]["charges"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|c| &c["digest"]),
+            )
+            .filter_map(|d| d.as_str().map(str::to_owned))
+            .collect();
+        for digest in digests {
+            text = text.replace(&digest, "<digest>");
+        }
+        text = text
+            .replace(self.root().to_string_lossy().as_ref(), "<root>")
+            .replace(&format!(":{}/tcp", self.origin.port), ":PORT/tcp");
+        lookup["accounting"] = serde_json::from_str(&text).expect("accounting");
+    }
+
+    pub fn tags_of(&self, flow: u64) -> Vec<String> {
         let (exit, value) = self.json(&["flows", "show", &flow.to_string()]);
         assert_eq!(exit, 0, "{value:#}");
         value["flow"]["tags"]
@@ -443,11 +546,17 @@ impl World {
 impl Drop for World {
     fn drop(&mut self) {
         let _ = self.command(&["proxy", "stop", "--timeout", "10"]).output();
+        let others = std::mem::take(&mut *self.others.lock().expect("others"));
+        for name in others {
+            let _ = self
+                .command_in(&name, &["proxy", "stop", "--timeout", "10"])
+                .output();
+        }
     }
 }
 
 /// Polls `what` (hang guard).
-fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+pub fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + GUARD;
     while !done() {
         assert!(Instant::now() < deadline, "no {what} within {GUARD:?}");
@@ -455,7 +564,7 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-fn flow_ids(lookup: &Value) -> Vec<u64> {
+pub fn flow_ids(lookup: &Value) -> Vec<u64> {
     lookup["flows"]
         .as_array()
         .into_iter()
@@ -530,6 +639,19 @@ fn two_identical_sends_are_told_apart_by_their_references_and_a_lookup_sends_not
         "<engine>",
     ));
     steady["evidence"]["engine"] = "<engine>".into();
+    // bn-6e58: the accounting's project id and pass digest.
+    let reference = a["accounting"]["charges"][0]["reference"]
+        .as_str()
+        .expect("a charge");
+    let project = reference.split('/').nth(1).expect("project id").to_owned();
+    names.push((project, "<project>"));
+    names.push((
+        a["accounting"]["pass"]["digest"]
+            .as_str()
+            .expect("digest")
+            .to_owned(),
+        "<digest>",
+    ));
     let clean = |text: &str| {
         let mut text = text
             .replace(w.root().to_string_lossy().as_ref(), "<root>")
@@ -540,6 +662,7 @@ fn two_identical_sends_are_told_apart_by_their_references_and_a_lookup_sends_not
         text
     };
     steady["message"] = clean(a["message"].as_str().unwrap_or_default()).into();
+    w.steady_accounting(&mut steady);
     insta::assert_json_snapshot!("lookup-completed-json", steady);
     let text = clean(&stdout(&w.run(&["requests", "lookup", "probe-a"])));
     insta::assert_snapshot!("lookup-completed-text", text);
@@ -635,6 +758,7 @@ fn a_pre_dispatch_refusal_reads_refused_with_its_reason_and_no_flow() {
         steady["evidence"][field] = "<time>".into();
     }
     steady["evidence"]["engine"] = "<engine>".into();
+    w.steady_accounting(&mut steady);
     insta::assert_json_snapshot!("lookup-refused-json", steady);
 
     // Used up: with the scope fixed, the same reference is refused.
@@ -798,6 +922,11 @@ fn a_kill_during_the_dial_reads_uncertain_with_no_flow_and_nothing_is_sent_again
     assert_eq!(offline["evidence"]["units_admitted"], 1);
     assert_eq!(offline["evidence"]["engine_running"], false);
     assert_eq!(offline["flows"], Value::Array(Vec::new()));
+    // bn-6e58: the debit was made before the dial: charged 1, used unknown.
+    assert_eq!(offline["accounting"]["established"], false, "{offline:#}");
+    assert_eq!(offline["accounting"]["why"], "record-incomplete");
+    assert_eq!(offline["accounting"]["units"]["charged"], 1);
+    assert_eq!(offline["accounting"]["units"]["used"], Value::Null);
     let mut steady = offline.clone();
     for field in ["recorded_at", "dispatching_at"] {
         steady["evidence"][field] = "<time>".into();
@@ -818,6 +947,7 @@ fn a_kill_during_the_dial_reads_uncertain_with_no_flow_and_nothing_is_sent_again
             "<time>",
         )
         .into();
+    w.steady_accounting(&mut steady);
     insta::assert_json_snapshot!("lookup-uncertain-json", steady);
 
     w.start_engine();
@@ -877,6 +1007,14 @@ fn a_kill_between_redirect_hops_reads_uncertain_with_each_committed_hop() {
     assert_eq!(offline["state"], "uncertain", "{offline:#}");
     assert_eq!(flow_ids(&offline), flows);
     assert!(flows[0] < flows[1]);
+    // bn-6e58: both hops were debited before their dial, in order.
+    let accounting = &offline["accounting"];
+    assert_eq!(accounting["why"], "record-incomplete", "{offline:#}");
+    assert_eq!(accounting["units"]["charged"], 2, "{offline:#}");
+    assert_eq!(accounting["units"]["used"], Value::Null);
+    assert_eq!(accounting["charges"][0]["hop"], 0);
+    assert_eq!(accounting["charges"][1]["hop"], 1);
+    assert_eq!(accounting["charges"][1]["recorded"], true);
     w.start_engine();
     assert_eq!(w.found("chain")["state"], "uncertain");
     assert_eq!(
@@ -959,7 +1097,7 @@ fn a_reference_left_recorded_by_a_gone_engine_reads_uncertain_and_not_dialled() 
 }
 
 /// Replaces the times and the engine id of a lookup with placeholders.
-fn steadied(found: &Value) -> Value {
+pub fn steadied(found: &Value) -> Value {
     let mut steady = found.clone();
     let engine = found["evidence"]["engine"]
         .as_str()
@@ -1021,6 +1159,7 @@ fn a_request_read_whole_and_closed_unanswered_reads_failed_with_its_flow() {
         .unwrap_or_default()
         .replace(&found["flows"][0]["flow"].to_string(), "<flow>")
         .into();
+    w.steady_accounting(&mut steady);
     insta::assert_json_snapshot!("lookup-failed-json", steady);
     assert_eq!(w.origin.count(), 1, "the lookup sent it again");
 }
