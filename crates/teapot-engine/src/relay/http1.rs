@@ -943,20 +943,23 @@ where
         if let Some(job) = ctx.job.clone() {
             return Box::pin(self.connect_job(fl, dial, &job)).await;
         }
-        // bn-2bfz: on a `teapot browser` session's listener, the browser's
-        // own service calls are answered here (`browser::own_traffic`):
-        // nothing is resolved or dialled, unless the pass lists the host.
-        let own_call = ctx.own_traffic.as_ref().and_then(|own| {
-            let target = fl.ex.working_request()?.line.as_ref()?.target.as_bytes();
-            let entry = own_traffic::request_entry(&dial.destination.host, target)?;
-            Some((own, entry, own_traffic::name_of(&dial.destination.host)?))
-        });
-        if let Some((own, entry, name)) = own_call
-            && let Some(message) = own_traffic::refuse(self.cx, ctx, own, entry, &name).await
+        // bn-2bfz, bn-1hox: on a `teapot browser` session's listener a
+        // request is relayed as browsing only with evidence that a page the
+        // person uses asked for it (`browser::own_traffic`); the browser's
+        // own calls, known or not, are answered here: nothing is resolved
+        // (unless the pass must be asked) or dialled.
+        if let Some(own) = ctx.own_traffic.as_ref()
+            && let Some(request) = fl.ex.working_request()
+            && let Some(refused) =
+                own_traffic::judge_request(self.cx, ctx, own, &dial.destination.host, request).await
         {
             fl.cause = Cause::Refused;
-            let refusal = PipelineRefusal::new(own_traffic::BROWSER_OWN_TRAFFIC, message)
-                .with_tag(own_traffic::BROWSER_OWN_TAG);
+            let mut refusal =
+                PipelineRefusal::new(own_traffic::BROWSER_OWN_TRAFFIC, refused.message)
+                    .with_tag(own_traffic::BROWSER_OWN_TAG);
+            if refused.unknown {
+                refusal = refusal.with_tag(own_traffic::BROWSER_OWN_UNKNOWN_TAG);
+            }
             return Got::Input(Input::ConnectFailed(ConnectFailure::Refused(refusal)));
         }
         // The gate's request-level check on the final request: every wire

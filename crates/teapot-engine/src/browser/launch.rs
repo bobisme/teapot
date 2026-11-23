@@ -919,6 +919,7 @@ fn run(spec: SessionSpec, tx: &Sender<SessionEvent>, cancel: &AtomicBool) {
             profile_removed: removed,
             engine_started: false,
             refused_own_traffic: 0,
+            refused_unknown_hosts: Vec::new(),
         }
     });
     let _ = tx.send(SessionEvent::Done(Box::new(

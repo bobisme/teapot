@@ -319,10 +319,18 @@ expression: pretty(schema)
           },
           "refused_own_traffic": {
             "default": 0,
-            "description": "Requests the browser made on its own (time checks, account checks,\nupdates) that its listener refused and recorded, tagged\n`browser-own` (`[browser] refuse-own-traffic`).",
+            "description": "Requests the browser made on its own (time checks, account checks,\nupdates, and any request no page you browsed led to) that its\nlistener refused and recorded, tagged `browser-own`\n(`[browser] refuse-own-traffic`).",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "refused_unknown_hosts": {
+            "default": [],
+            "description": "The hosts of the refused requests that no known own call matched and\nno page you browsed led to (tagged `browser-own-unknown`), at most 64.\nIf one is your browsing, add it to scope: `teapot scope add HOST`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "sandbox": {
             "$ref": "#/$defs/SandboxReport",

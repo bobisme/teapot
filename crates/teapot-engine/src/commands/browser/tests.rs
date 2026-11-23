@@ -349,6 +349,7 @@ fn a_failed_page_load_is_an_error_naming_it() {
         profile_removed: true,
         engine_started: false,
         refused_own_traffic: 0,
+        refused_unknown_hosts: Vec::new(),
     };
     let err = finish(Ok(closed.clone()), Vec::new()).expect_err("page error");
     assert_eq!(err.reason(), "page-load-failed");

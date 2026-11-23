@@ -176,8 +176,10 @@ pub struct ConnContext<R, D: Dial> {
     /// join the same set.
     pub listeners: crate::relay::loop_guard::OwnListeners,
     /// Set only on a `teapot browser` session's own listener (bn-2bfz,
-    /// `browser::own_traffic`): the table of the browser's own service calls
-    /// that are refused there. `None` on the main listener.
+    /// bn-1hox, `browser::own_traffic`): its page hosts and refusal count;
+    /// there a request is relayed only with evidence that a page asked for
+    /// it, and the browser's own calls are refused. `None` on the main
+    /// listener and on a job's.
     pub own_traffic: Option<Arc<crate::browser::own_traffic::OwnTraffic>>,
     /// bn-g4f: the request allocator: a relayed request a stage sent to a
     /// new destination draws one unit here (`relay::http1`). Off (meters

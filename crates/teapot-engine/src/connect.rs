@@ -962,6 +962,50 @@ where
     Some(outcome(Route::Refused(code), ended))
 }
 
+/// A tunnel teapot would not read, refused where no request inside could
+/// vouch for it; `None` lets it open.
+///
+/// - bn-241n: a job's listener opens none: the job judges every request,
+///   and a raw tunnel has none.
+/// - bn-1hox: a `teapot browser` session's listener opens one only to a page
+///   host or a declared target (`browser::own_traffic`). Otherwise the
+///   `CONNECT` is recorded refused, tagged `browser-own` and
+///   `browser-own-unknown`, the client's side (already answered `200`) is
+///   closed, and nothing is dialled.
+async fn refuse_blind_tunnel<W, R, D, T, H, C>(
+    cx: &Cx,
+    ctx: &ConnContext<R, D>,
+    env: &ConnectEnv<'_, T, H, C>,
+    req: &ConnectRequest,
+    target: &ConnectTarget,
+    client: &mut W,
+) -> Option<ConnectOutcome>
+where
+    W: AsyncWrite + Unpin,
+    R: Resolve + 'static,
+    D: Dial,
+    T: Sync,
+    H: Sync,
+    C: CaptureSource,
+{
+    if let Some(job) = &ctx.job {
+        return Some(job.refuse_raw_tunnel(cx, ctx, req, target).await);
+    }
+    let own = ctx.own_traffic.as_ref()?;
+    let message = own_traffic::judge_blind_tunnel(cx, ctx, own, &target.host).await?;
+    let code = own_traffic::BROWSER_OWN_TRAFFIC;
+    let ending = Ending {
+        destination: Some(target.destination(Scheme::Https)),
+        tag: Some(own_traffic::BROWSER_OWN_TAG),
+        notice: Some(own_traffic::BROWSER_OWN_UNKNOWN_TAG),
+        state: FlowState::Error,
+        error: format!("refused ({code}): {message}"),
+    };
+    record_once(cx, &ctx.clock, env.capture, req, ending).await;
+    let _ = poll_fn(|task| std::pin::Pin::new(&mut *client).poll_shutdown(task)).await;
+    Some(outcome(Route::Refused(code), Ended::Clean))
+}
+
 /// Serves a `CONNECT` (module docs) on `stream`, until the connection ends.
 pub async fn serve<S, R, D, T, H, C>(
     cx: &Cx,
@@ -1386,10 +1430,8 @@ where
         admitted,
         mut facts,
     } = parts;
-    // bn-241n: a job's listener opens no tunnel it cannot read: the job
-    // judges every request, and a raw tunnel has none.
-    if let Some(job) = &ctx.job {
-        return job.refuse_raw_tunnel(cx, ctx, req, &target).await;
+    if let Some(refused) = refuse_blind_tunnel(cx, ctx, env, req, &target, &mut client).await {
+        return refused;
     }
     let mut flow = ConnectFlow::start(
         cx,

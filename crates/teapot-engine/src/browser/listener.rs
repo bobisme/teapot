@@ -3,12 +3,14 @@
 //!
 //! The browser's `--proxy-server` names a loopback listener opened for its
 //! session alone, on a free port, and closed with it. What arrives there is
-//! the user's browsing, relayed as on the main listener (provenance
-//! `relayed`, the same gate, pool, capture and counters: the listener's
-//! connection context is a [`ConnContext::sibling`] of the main one), with one
-//! difference: with `[browser] refuse-own-traffic` on (the default), the
-//! browser's own service calls are refused there
-//! ([`super::own_traffic`]). The main listener never refuses them.
+//! relayed as on the main listener (provenance `relayed`, the same gate,
+//! pool, capture and counters: the listener's connection context is a
+//! [`ConnContext::sibling`] of the main one), with one difference: with
+//! `[browser] refuse-own-traffic` on (the default), only what shows that a
+//! page the person uses asked for it is relayed as browsing, and the
+//! browser's own calls, those the table knows and any other, are refused
+//! there ([`super::own_traffic`], bn-1hox). The main listener never refuses
+//! them.
 //!
 //! The listener joins the engine's `relay::loop_guard::OwnListeners` set while it runs, so a
 //! request on any listener to it (or from it to the main one) is refused as
@@ -348,6 +350,15 @@ impl SessionListener {
     #[must_use]
     pub fn refused(&self) -> u64 {
         self.live.own.as_ref().map_or(0, |o| o.refused())
+    }
+
+    /// bn-1hox: the distinct hosts of the unknown calls refused so far.
+    #[must_use]
+    pub fn unknown_hosts(&self) -> Vec<String> {
+        self.live
+            .own
+            .as_ref()
+            .map_or_else(Vec::new, |o| o.unknown_hosts())
     }
 
     /// Runs the accept loop until `other` completes, and returns its
