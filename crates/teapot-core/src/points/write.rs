@@ -41,7 +41,9 @@
 //! A payload that cannot be written at a point is **skipped, not changed**:
 //! CR, LF or NUL in a header, cookie or file name (a raw send writes those),
 //! bytes that are not UTF-8 in JSON, XML or a nested value, the boundary in
-//! a multipart value, an empty XML element `<a/>` (nothing to replace). The
+//! a multipart value, bytes that would make a body whose boundary was read
+//! from the body itself (the `Content-Type` did not parse) stop reading as
+//! multipart, an empty XML element `<a/>` (nothing to replace). The
 //! [`Report`] says which, with a [`SkipReason`] code.
 //!
 //! A payload equal to the point's current value writes the original bytes
@@ -192,7 +194,8 @@ pub enum SkipReason {
     /// The payload has a CR, LF or NUL a header, cookie or file name cannot
     /// carry.
     UnwritableBytes,
-    /// The payload would end its multipart part.
+    /// The payload would end its multipart part, or (with a boundary read
+    /// from the body) stop the body reading as multipart.
     BreaksFraming,
     /// The point is not in this request (its points are of another request,
     /// or the body changed): nothing was written.

@@ -14,8 +14,7 @@ use crate::edit::MAX_BODY_BYTES;
 use crate::edit::json_path;
 use crate::flow::{Headers, RequestLine, WireBytes};
 use crate::points::{Address, Location, MAX_POINT_VALUE, Part, Point};
-use crate::shape::MAX_NAME;
-use crate::sniff::parse_content_type;
+use crate::shape::{MAX_NAME, multipart_boundary};
 use crate::sniff::pretty::percent_decode;
 
 /// How a value is written into a location that percent-encodes.
@@ -321,9 +320,29 @@ fn xml(src: &Source<'_>, point: &Point, value: &[u8], changes: &mut Changes) -> 
     Ok(escaped)
 }
 
-/// The multipart boundary of the request.
+/// The multipart boundary of the request, found as the reader found it
+/// (`shape::multipart_boundary`): from the `Content-Type`, or from the body
+/// when that header cannot be parsed. Reading only the header missed a
+/// sniffed boundary, so a payload holding it went in and ended the part
+/// (bn-21ea).
 fn boundary(src: &Source<'_>) -> Option<String> {
-    parse_content_type(src.request.headers.get(b"content-type")?)?.boundary
+    multipart_boundary(src.request.headers.get(b"content-type"), src.body)
+}
+
+/// `edited` when the reader still reads it as multipart with `boundary`.
+/// With a declared boundary that always holds; with one sniffed from the
+/// body (the `Content-Type` did not parse), the bytes written decide it: a
+/// NUL or bytes that are not UTF-8 make `core::sniff` call the body binary,
+/// and every part's point would be gone (bn-21ea).
+fn still_multipart(src: &Source<'_>, boundary: Option<&str>, edited: Vec<u8>) -> Result<Vec<u8>> {
+    let content_type = src.request.headers.get(b"content-type");
+    if multipart_boundary(content_type, &edited).as_deref() == boundary {
+        return Ok(edited);
+    }
+    Err(Refused::new(
+        SkipReason::BreaksFraming,
+        "the multipart boundary is read from the body, and the payload would stop it reading as multipart",
+    ))
 }
 
 fn multipart(
@@ -346,7 +365,8 @@ fn multipart(
             ));
         }
     }
-    changes.body = Some(splice(src.body, start, end, value));
+    let edited = splice(src.body, start, end, value);
+    changes.body = Some(still_multipart(src, boundary.as_deref(), edited)?);
     Ok(0)
 }
 
@@ -522,7 +542,8 @@ fn file_name(
         .and_then(|b| filename_range(src.body, b, name, *occurrence))
         .ok_or_else(|| Refused::stale("this body has no such file part"))?;
     let (bytes, escaped) = encode::quoted(value);
-    changes.body = Some(splice(src.body, start, end, &bytes));
+    let edited = splice(src.body, start, end, &bytes);
+    changes.body = Some(still_multipart(src, boundary, edited)?);
     Ok(escaped)
 }
 
