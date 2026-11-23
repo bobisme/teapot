@@ -91,6 +91,8 @@ t.command("orders.show", {
                 required: true,
                 help: "The flow".into(),
                 positional: true,
+                secret: None,
+                redact: None,
             },
             ArgSpec {
                 name: "raw".into(),
@@ -98,9 +100,85 @@ t.command("orders.show", {
                 required: false,
                 help: String::new(),
                 positional: false,
+                secret: None,
+                redact: None,
             },
         ]
     );
+}
+
+/// bn-f11l: the table of one argument, loaded.
+fn arg(fields: &str) -> Result<ArgSpec, String> {
+    one(&format!(
+        "local t = require('teapot')\nt.command('orders.dump', {{args = {{ {{{fields}}} }}}}, function() end)"
+    ))
+    .map(|mut regs| regs.remove(0).args.remove(0))
+}
+
+#[test]
+fn an_argument_declares_secret_and_a_redaction_class() {
+    let a = arg(r#"name = "key", type = "string""#).expect("loads");
+    assert_eq!(
+        (a.secret, a.redact),
+        (None, None),
+        "absent when not written"
+    );
+    let a = arg(r#"name = "key", type = "string", secret = true"#).expect("loads");
+    assert_eq!((a.secret, a.redact), (Some(true), None));
+    let a = arg(r#"name = "token", type = "string", secret = false"#).expect("loads");
+    assert_eq!(a.secret, Some(false), "an explicit false is kept");
+    for word in ["header", "body", "set", "url", "cookie", "kept"] {
+        let a = arg(&format!(
+            r#"name = "note", type = "string", redact = "{word}""#
+        ))
+        .expect("loads");
+        assert_eq!(a.redact.map(Redact::as_str), Some(word));
+    }
+    // `secret = false` with a class is fine: the class decides.
+    let a = arg(r#"name = "token", type = "string", secret = false, redact = "header""#)
+        .expect("loads");
+    assert_eq!((a.secret, a.redact), (Some(false), Some(Redact::Header)));
+}
+
+#[test]
+fn a_bad_secret_or_redact_fails_the_load_naming_the_command_and_the_argument() {
+    let bad = arg(r#"name = "note", type = "string", redact = "bdy""#).expect_err("unknown word");
+    assert!(
+        bad.contains("orders.dump")
+            && bad.contains("`note`")
+            && bad.contains("unknown redact `bdy`"),
+        "{bad}"
+    );
+    assert!(bad.contains("Did you mean `body`?"), "{bad}");
+    assert!(
+        bad.contains(
+            r#"Fix: write redact = one of "header", "body", "set", "url", "cookie", "kept""#
+        ),
+        "{bad}"
+    );
+    // Not a string, and not a boolean.
+    let bad = arg(r#"name = "note", type = "string", redact = 3"#).expect_err("number");
+    assert!(bad.contains("`redact` must be a string"), "{bad}");
+    let bad = arg(r#"name = "note", type = "string", secret = "yes""#).expect_err("string");
+    assert!(
+        bad.contains("`secret` must be true or false, not string") && bad.contains("Fix:"),
+        "{bad}"
+    );
+    // Both at once.
+    let bad =
+        arg(r#"name = "key", type = "string", secret = true, redact = "body""#).expect_err("both");
+    assert!(
+        bad.contains("`key`") && bad.contains("both `secret = true` and `redact`"),
+        "{bad}"
+    );
+    // A class on an argument that is no text; a secret switch.
+    let bad = arg(r#"name = "limit", type = "integer", redact = "kept""#).expect_err("integer");
+    assert!(
+        bad.contains("`redact` applies to a string argument"),
+        "{bad}"
+    );
+    let bad = arg(r#"name = "raw", type = "boolean", secret = true"#).expect_err("switch");
+    assert!(bad.contains("cannot be `secret = true`"), "{bad}");
 }
 
 #[test]

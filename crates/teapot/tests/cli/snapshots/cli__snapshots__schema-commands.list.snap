@@ -191,9 +191,23 @@ expression: pretty(schema)
             "description": "A positional word rather than a flag.",
             "type": "boolean"
           },
+          "redact": {
+            "description": "The script's `redact` word (`header`, `body`, `set`, `url`, `cookie`\nor `kept`) that says how the audit log records the value; absent when\nit wrote none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "required": {
             "description": "Must be given.",
             "type": "boolean"
+          },
+          "secret": {
+            "description": "`secret = true` or `secret = false` as the script wrote it; absent\nwhen it wrote neither. A credential-like name is a secret unless this\nis `false`.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "type": {
             "description": "`string`, `integer`, `number`, `boolean` (a switch) or `flow` (a flow\nID).",

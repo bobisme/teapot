@@ -23,6 +23,17 @@
 //!   "number" | "boolean" | "flow", required = false, help = "...",
 //!   positional = false}`; a boolean is a switch, so it can be neither
 //!   required nor positional; no name twice, none that is a global flag.
+//! - How an argument is recorded in the audit log (bn-f11l): `secret = true`
+//!   records a reference with the name and no value; `redact = "header" |
+//!   "body" | "set" | "url" | "cookie" | "kept"` records the value as that
+//!   class does for the built-in commands (`kept`: it is not a value, recorded
+//!   as given). A declaration wins over the name rule, except that a
+//!   credential-like name (`token`, `password`, `api_key`, ...) stays a secret
+//!   unless the script writes `secret = false`. `secret = true` together with
+//!   `redact` is a load error, as is a `redact` word outside the six, a
+//!   `secret` that is not true or false, a `redact` on a non-string argument
+//!   and `secret = true` on a boolean. The classes of `rules add`, `run --`
+//!   and `scripts run --` are not offered to scripts.
 //! - `mutates` (default `true`) and `level` (`1` or `2`, default `2`): an
 //!   undeclared command needs `--yes` off a terminal, so no client without a
 //!   person runs it silently (lead decision). Level 3 cannot be declared.
@@ -49,14 +60,22 @@ use crate::api::Role;
 use crate::api::on::OnError;
 use crate::api::reference::{ApiEntry, Availability};
 use crate::ops::OpError;
-use crate::registrations::{ArgKind, ArgSpec, CommandLevel, CommandReg};
+use crate::registrations::{ArgKind, ArgSpec, CommandLevel, CommandReg, Redact};
 
 /// The keys of the options table. `summary` is the one-line text of a
 /// command; `help` is its older name, still accepted (bn-2kig).
 pub const OPTIONS: &[&str] = &["summary", "help", "args", "mutates", "level"];
 
 /// The keys of one argument's table.
-pub const ARG_KEYS: &[&str] = &["name", "type", "required", "help", "positional"];
+pub const ARG_KEYS: &[&str] = &[
+    "name",
+    "type",
+    "required",
+    "help",
+    "positional",
+    "secret",
+    "redact",
+];
 
 /// The most segments a command name has.
 pub const MAX_SEGMENTS: usize = 4;
@@ -77,8 +96,8 @@ pub const MAX_ARG_NAME: usize = 32;
 pub const REFERENCE: ApiEntry = ApiEntry {
     name: "t.command",
     availability: Availability::Both,
-    signature: "t.command(name, {summary = \"...\", args = {{name = \"id\", type = \"flow\", required = true, help = \"...\", positional = false}}, mutates = true, level = 2}, function(args) ... return value end)",
-    summary: "Register a command at a script's top level: it is then `teapot <name words>` in the CLI, in the socket's `commands list` and in the palette, while an engine that loaded the script runs. Argument types: string, integer, number, boolean (a switch), flow (a flow ID). `mutates` (default true) and `level` (1 or 2, default 2: needs --yes off a terminal) are declared here. The handler runs as a job in the check state with the arguments table; its return value is the JSON result. A name that collides with a built-in fails the load.",
+    signature: "t.command(name, {summary = \"...\", args = {{name = \"id\", type = \"flow\", required = true, help = \"...\", positional = false}, {name = \"note\", type = \"string\", redact = \"body\"}}, mutates = true, level = 2}, function(args) ... return value end)",
+    summary: "Register a command at a script's top level: it is then `teapot <name words>` in the CLI, in the socket's `commands list` and in the palette, while an engine that loaded the script runs. Argument types: string, integer, number, boolean (a switch), flow (a flow ID). `mutates` (default true) and `level` (1 or 2, default 2: needs --yes off a terminal) are declared here. The handler runs as a job in the check state with the arguments table; its return value is the JSON result. A name that collides with a built-in fails the load. The audit log and the job table record a command's arguments by name and never hold a typed credential, so say how each string argument is recorded: `secret = true` records only that it was given, `redact = \"header\"` | \"body\" | \"set\" | \"url\" | \"cookie\" records its value as the built-in commands record that kind of value (a reference for a header, body, set or cookie value; a URL without user information and secret query values), and `redact = \"kept\"` says it is not a value (an id, a filter, a count) and records it as given. Both are optional. A declaration wins over the name rule (a name like `header`, `body`, `url` or `target` is recorded as that kind, and a credential-like name such as `token`, `password` or `api_key` as a secret) with one limit: a credential-like name stays a secret unless you write `secret = false`. `secret = true` with `redact`, an unknown redact word and a `redact` on an argument that is not a string fail the load; there are no other classes (the richer ones of `rules add` and `run --` are not offered to scripts). An argument with none of these is recorded as typed, so declare any string that can hold a credential under a name the rules do not know (`--key`, `--auth`).",
 };
 
 /// Names a script command may not use.
@@ -473,12 +492,15 @@ fn read_args(
 fn read_arg(context: &str, at: usize, arg: &Table) -> Result<ArgSpec, String> {
     let here = format!("{context}, argument {at}");
     let mut name = None;
+    let mut redact_word: Option<String> = None;
     let mut spec = ArgSpec {
         name: String::new(),
         kind: ArgKind::default(),
         required: false,
         help: String::new(),
         positional: false,
+        secret: None,
+        redact: None,
     };
     for pair in arg.pairs::<Value, Value>() {
         let (key, value) = pair.map_err(|e| e.to_string())?;
@@ -503,9 +525,25 @@ fn read_arg(context: &str, at: usize, arg: &Table) -> Result<ArgSpec, String> {
             ("help", Value::String(s)) => {
                 spec.help = help_line(&here, "help", &s.to_string_lossy())?;
             }
+            ("secret", Value::Boolean(b)) => spec.secret = Some(b),
+            ("redact", Value::String(s)) => {
+                redact_word = Some(s.to_string_lossy());
+            }
             (key @ ("name" | "type" | "help"), other) => {
                 return Err(format!(
                     "{here}: `{key}` must be a string, not {}",
+                    other.type_name()
+                ));
+            }
+            ("redact", other) => {
+                return Err(format!(
+                    "{here}: `redact` must be a string, not {}. Fix: write redact = \"header\", \"body\", \"set\", \"url\", \"cookie\" or \"kept\"",
+                    other.type_name()
+                ));
+            }
+            ("secret", other) => {
+                return Err(format!(
+                    "{here}: `secret` must be true or false, not {}. Fix: write secret = true to record the argument as a secret, or leave `secret` out",
                     other.type_name()
                 ));
             }
@@ -541,8 +579,52 @@ fn read_arg(context: &str, at: usize, arg: &Table) -> Result<ArgSpec, String> {
             name.replace('_', "-")
         ));
     }
+    check_recording(&here, &name, &mut spec, redact_word.as_deref())?;
     spec.name = name;
     Ok(spec)
+}
+
+/// The `secret` and `redact` declarations of one argument, read together
+/// (bn-f11l): the word is a class, and the pair and the type agree.
+fn check_recording(
+    here: &str,
+    name: &str,
+    spec: &mut ArgSpec,
+    redact_word: Option<&str>,
+) -> Result<(), String> {
+    if let Some(word) = redact_word {
+        spec.redact = Some(Redact::parse(word).ok_or_else(|| bad_redact(here, name, word))?);
+    }
+    if spec.secret == Some(true) && spec.redact.is_some() {
+        return Err(format!(
+            "{here}: `{name}` declares both `secret = true` and `redact`; a secret is recorded as a name with no value, so a class has nothing to do. Fix: keep `secret = true`, or keep `redact = \"{}\"` (and drop `secret`, or write `secret = false`)",
+            spec.redact.map_or("body", Redact::as_str)
+        ));
+    }
+    if spec.redact.is_some() && spec.kind != ArgKind::String {
+        return Err(format!(
+            "{here}: `redact` applies to a string argument, and `{name}` is {}. Fix: drop `redact`, or make the argument type = \"string\"",
+            spec.kind.as_str()
+        ));
+    }
+    if spec.secret == Some(true) && spec.kind == ArgKind::Boolean {
+        return Err(format!(
+            "{here}: boolean `{name}` is a switch and carries no value, so it cannot be `secret = true`. Fix: drop `secret`"
+        ));
+    }
+    Ok(())
+}
+
+/// The load error of a `redact` word outside the six.
+fn bad_redact(here: &str, name: &str, word: &str) -> String {
+    let all = Redact::ALL.map(Redact::as_str);
+    let hint = nearest(word, all.iter().copied())
+        .map_or_else(String::new, |n| format!(" Did you mean `{n}`?"));
+    format!(
+        "{here} (`{name}`): unknown redact `{}`.{hint} Fix: write redact = one of {}",
+        word.escape_default(),
+        all.map(|w| format!("\"{w}\"")).join(", ")
+    )
 }
 
 /// A refusal an operation raised inside a command, uncaught: it ends the job

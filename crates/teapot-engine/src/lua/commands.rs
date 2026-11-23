@@ -107,6 +107,8 @@ pub fn describe(script: &str, reg: &CommandReg) -> ScriptCommand {
                 required: a.required,
                 positional: a.positional,
                 help: a.help.clone(),
+                secret: a.secret,
+                redact: a.redact.map(|r| r.as_str().to_owned()),
             })
             .collect(),
     }

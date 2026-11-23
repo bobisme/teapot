@@ -127,6 +127,59 @@ impl ArgKind {
     }
 }
 
+/// How a script command's argument is recorded in the audit log (bn-f11l).
+///
+/// The six words of `redact = "..."`. The names are the registry's
+/// redaction classes (`teapot_api::registry::Redaction`); the engine maps
+/// each one. The richer classes of the built-in rules (`rules add`, `run --`,
+/// `scripts run --`) are not offered to scripts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Redact {
+    /// `Name: value`: the name kept, the value a reference.
+    Header,
+    /// A body or a whole message: a reference.
+    Body,
+    /// `LOCATION:PATH=VALUE` or `NAME=VALUE`: the point kept, the value a reference.
+    Set,
+    /// A URL: user information removed, secret query values masked.
+    Url,
+    /// `name=value; name2=value2`: the names kept, the values references.
+    Cookie,
+    /// Not a value: recorded as given.
+    Kept,
+}
+
+impl Redact {
+    /// Every word, in the order messages list them.
+    pub const ALL: [Self; 6] = [
+        Self::Header,
+        Self::Body,
+        Self::Set,
+        Self::Url,
+        Self::Cookie,
+        Self::Kept,
+    ];
+
+    /// The word a script writes (`redact = "header"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Header => "header",
+            Self::Body => "body",
+            Self::Set => "set",
+            Self::Url => "url",
+            Self::Cookie => "cookie",
+            Self::Kept => "kept",
+        }
+    }
+
+    /// The class called `word`.
+    #[must_use]
+    pub fn parse(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|r| r.as_str() == word)
+    }
+}
+
 /// One argument of a script command (`args = { {name=..., type=..., ...} }`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ArgSpec {
@@ -140,6 +193,12 @@ pub struct ArgSpec {
     pub help: String,
     /// A positional word rather than a `--flag` (in declaration order).
     pub positional: bool,
+    /// bn-f11l: `secret = true` or `secret = false` as written; `None` when
+    /// the script wrote neither (the name rule decides).
+    pub secret: Option<bool>,
+    /// bn-f11l: `redact = "..."` as written; `None` when absent. Never
+    /// together with `secret = true`.
+    pub redact: Option<Redact>,
 }
 
 /// One `t.command(name, {summary = ..., args = ..., mutates = ..., level = ...}, fn)`
