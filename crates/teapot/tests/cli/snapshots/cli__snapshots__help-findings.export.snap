@@ -30,9 +30,7 @@ Options:
   -o, --output <FILE>
           Write to this file (mode 0600, a regular file there is replaced)
           instead of standard output. A relative path is relative to where you
-          run teapot when no engine is running; a running engine (the
-          background `teapot proxy` process) works in another directory, so give
-          it an absolute path.
+          run teapot (with an engine running, the CLI makes it absolute first).
       --severity <SEVERITY>
           Only these severities (`info`, `low`, `medium`, `high`, `critical`);
           repeat the flag or separate them by commas.
@@ -59,7 +57,7 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Writes the findings the filter selects (the filter of `findings list`) for other people: --as json (default, the document `teapot.findings-export` version 1), --as sarif (SARIF 2.1.0, one rule per check id, the fingerprint as `partialFingerprints`) or --as markdown (grouped by severity). Every format opens with the approval: the pass id, its owner, reference, window and digest, or `unbound` when no pass is attached, and the operator from `[report] operator` when it is set (never taken from the user name). Findings are in finding-ID order; a Markdown report lists the worst severity first. Evidence flows are embedded as request and response with headers, redacted as `flows export --as har` is (cookies, authorization, configured sensitive fields and URL parameters, secret formats): the default; --bodies adds the bodies (at most 64 KiB each), --no-redact keeps every value as stored and says so on standard error. A finding shows at most 16 evidence flows; the rest are counted. The export is read a page at a time and written as it goes: with --output the file is created mode 0600 (a regular file there is replaced, as `flows export` does) and only appears when the export is whole; without it the export is printed alone on standard output (escaped when that is a terminal), at most 4 MiB. Read-only; works with no engine running. When an engine is running it writes --output files itself from its own working directory, so give it an absolute path.
+Writes the findings the filter selects (the filter of `findings list`) for other people: --as json (default, the document `teapot.findings-export` version 1), --as sarif (SARIF 2.1.0, one rule per check id, the fingerprint as `partialFingerprints`) or --as markdown (grouped by severity). Every format opens with the approval: the pass id, its owner, reference, window and digest, or `unbound` when no pass is attached, and the operator from `[report] operator` when it is set (never taken from the user name). Findings are in finding-ID order; a Markdown report lists the worst severity first. Evidence flows are embedded as request and response with headers, redacted as `flows export --as har` is (cookies, authorization, configured sensitive fields and URL parameters, secret formats): the default; --bodies adds the bodies (at most 64 KiB each), --no-redact keeps every value as stored and says so on standard error. A finding shows at most 16 evidence flows; the rest are counted. The export is read a page at a time and written as it goes: with --output the file is created mode 0600 (a regular file there is replaced, as `flows export` does) and only appears when the export is whole; without it the export is printed alone on standard output (escaped when that is a terminal), at most 4 MiB. Read-only; works with no engine running. A relative --output is relative to where you run teapot, also when an engine writes it.
 
 Examples:
   # Every open finding as JSON

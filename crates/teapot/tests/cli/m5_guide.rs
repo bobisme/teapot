@@ -96,7 +96,7 @@ fn settled(w: &World, before: Option<u64>) -> u64 {
 
 /// Browses `paths` through the proxy, one after the other; the IDs of the
 /// flows they made.
-fn browse_all(w: &World, paths: &[&str]) -> Vec<u64> {
+pub fn browse_all(w: &World, paths: &[&str]) -> Vec<u64> {
     let mut last = newest(w);
     let mut ids = Vec::new();
     for path in paths {
@@ -144,9 +144,18 @@ fn args_of(w: &World, line: &str, ids: &[(&str, String)]) -> Vec<String> {
         .collect()
 }
 
+/// The directory every step of a walk runs in: not the engine's, not the
+/// project's, so a relative path in a guide line is the person's own.
+fn work(w: &World) -> std::path::PathBuf {
+    let dir = w.root().join("work");
+    std::fs::create_dir_all(&dir).expect("work directory");
+    dir
+}
+
 fn run_args(w: &World, args: &[String]) -> Output {
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut cmd = w.command(&refs);
+    cmd.current_dir(work(w));
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     cmd.output().expect("teapot runs")
 }
@@ -495,20 +504,164 @@ fn timing_json(snap: &str, mut json: Value) -> Value {
     json
 }
 
+/// bn-3mhv: the job and flow ids a snapshot shows, by order of first
+/// appearance. Which id a job or a flow gets depends on how many requests
+/// the steps before it sent, so a new check (a few more requests in a scan)
+/// would change every id printed after it: a snapshot says `<flow-3>`, the
+/// same placeholder for the same flow, so a step's id can still be seen to be
+/// the one the next step uses. Counts (`flows 2`) and ids of other things
+/// (findings, leads) are not touched.
+#[derive(Default)]
+struct Ids {
+    jobs: Vec<u64>,
+    flows: Vec<u64>,
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Job,
+    Flow,
+}
+
+impl Ids {
+    /// The placeholder of id `n`. Id 0 is "none" and stays.
+    fn name(&mut self, kind: Kind, n: u64) -> String {
+        if n == 0 {
+            return "0".to_owned();
+        }
+        let (seen, word) = match kind {
+            Kind::Job => (&mut self.jobs, "job"),
+            Kind::Flow => (&mut self.flows, "flow"),
+        };
+        let at = seen.iter().position(|v| *v == n).unwrap_or_else(|| {
+            seen.push(n);
+            seen.len() - 1
+        });
+        format!("<{word}-{}>", at + 1)
+    }
+
+    /// `text` with the id after `job`, `flow`, `minimised` and `flows show`
+    /// (a number after spaces or `=`), and the ids the commands of the
+    /// recipes take (`fuzz results 1`), replaced.
+    fn text(&mut self, text: &str) -> String {
+        // A word that takes spaces or `=` before the id, then a phrase that
+        // ends in a space (the id follows it at once).
+        const WORDS: [(&str, Kind); 10] = [
+            ("job", Kind::Job),
+            ("scan", Kind::Job),
+            ("flow", Kind::Flow),
+            ("minimised", Kind::Flow),
+            ("fuzz run ", Kind::Job),
+            ("fuzz results ", Kind::Job),
+            ("flows show ", Kind::Flow),
+            ("flows replay ", Kind::Flow),
+            ("fuzz start ", Kind::Flow),
+            ("scan start ", Kind::Flow),
+        ];
+        let chars: Vec<char> = text.chars().collect();
+        let word_char = |c: char| c.is_alphanumeric() || c == '_';
+        let mut out = String::new();
+        let mut at = 0;
+        'next: while at < chars.len() {
+            if at == 0 || !word_char(chars[at - 1]) {
+                for (word, kind) in &WORDS {
+                    let phrase: Vec<char> = word.chars().collect();
+                    if !chars[at..].starts_with(&phrase) {
+                        continue;
+                    }
+                    let mut from = at + phrase.len();
+                    if !word.ends_with(' ') && !matches!(chars.get(from), Some(' ' | '\t' | '=')) {
+                        continue;
+                    }
+                    while matches!(chars.get(from), Some(' ' | '\t')) {
+                        from += 1;
+                    }
+                    if chars.get(from) == Some(&'=') && !word.ends_with(' ') {
+                        from += 1;
+                    }
+                    let digits = chars[from..]
+                        .iter()
+                        .take_while(|c| c.is_ascii_digit())
+                        .count();
+                    let end = from + digits;
+                    let more = chars.get(end).is_some_and(|c| word_char(*c))
+                        || (chars.get(end) == Some(&'.')
+                            && chars.get(end + 1).is_some_and(char::is_ascii_digit));
+                    if digits == 0 || more {
+                        continue;
+                    }
+                    let id: u64 = chars[from..end]
+                        .iter()
+                        .collect::<String>()
+                        .parse()
+                        .unwrap_or(0);
+                    out.extend(&chars[at..from]);
+                    out.push_str(&self.name(*kind, id));
+                    at = end;
+                    continue 'next;
+                }
+            }
+            out.push(chars[at]);
+            at += 1;
+        }
+        out
+    }
+
+    /// `value` with every string run through [`Ids::text`] and the number
+    /// under `job`, `flow` or `minimised` (and the numbers of a `jobs` or
+    /// `flows` list) replaced.
+    fn json(&mut self, value: &Value) -> Value {
+        match value {
+            Value::String(s) => Value::String(self.text(s)),
+            Value::Array(a) => Value::Array(a.iter().map(|v| self.json(v)).collect()),
+            Value::Object(o) => Value::Object(
+                o.iter()
+                    .map(|(k, v)| (k.clone(), self.json_field(k, v)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    fn json_field(&mut self, key: &str, value: &Value) -> Value {
+        let kind = match key {
+            "job" | "jobs" => Kind::Job,
+            "flow" | "flows" | "minimised" => Kind::Flow,
+            _ => return self.json(value),
+        };
+        let mut id = |v: &Value| match v.as_u64() {
+            Some(n) if n > 0 => Value::String(self.name(kind, n)),
+            _ => v.clone(),
+        };
+        match value {
+            Value::Number(_) => id(value),
+            Value::Array(a) if matches!(key, "jobs" | "flows") => {
+                Value::Array(a.iter().map(id).collect())
+            }
+            other => self.json(other),
+        }
+    }
+}
+
 /// The snapshot `<snap>-<mode>` of one step's output.
 fn snapshot(w: &World, mode: Mode, snap: &str, out: &Output, json: Option<&Value>) {
     let name = format!("{snap}-{}", mode.name());
     let body = json.map_or_else(
         || {
-            let mut text = timing_text(snap, &steady(w, &stdout(out)));
+            let mut ids = Ids::default();
+            let mut text = ids.text(&timing_text(snap, &steady(w, &stdout(out))));
             let err = stderr(out);
             if !err.is_empty() {
-                let _ = write!(text, "--- standard error ---\n{}", steady(w, &err));
+                let _ = write!(
+                    text,
+                    "--- standard error ---\n{}",
+                    ids.text(&steady(w, &err))
+                );
             }
             text
         },
         |json| {
-            let json = timing_json(snap, steady_json(w, json));
+            let json = timing_json(snap, Ids::default().json(&steady_json(w, json)));
             let mut text = serde_json::to_string_pretty(&json).expect("serializes");
             text.push('\n');
             text
@@ -520,12 +673,12 @@ fn snapshot(w: &World, mode: Mode, snap: &str, out: &Output, json: Option<&Value
 // ---- the worlds -----------------------------------------------------------------------
 
 /// A world with the per-host rate lifted, so a scan or a run takes as long
-/// as its requests, not as long as the default politeness.
-fn world() -> World {
-    let w = World::new(&[]);
-    let (exit, value) = w.json(&["config", "set", "jobs.rate", "1000"]);
-    assert_eq!(exit, 0, "{value:#}");
-    w
+/// as its requests, not as long as the default politeness (10 a second to a
+/// host). `[jobs] rate` is read when the engine starts, so it is set before
+/// the engine does (bn-3mhv: set after, it had no effect, and a scan of 300
+/// requests took 30 s).
+pub fn world() -> World {
+    World::with_config(&[], &[("jobs.rate", "1000")])
 }
 
 /// `args` as JSON in `w`: the result on exit 0 or 3.
@@ -537,15 +690,29 @@ fn read(w: &World, args: &[&str]) -> Value {
 
 /// The pages a person browses before the scan: a reflected `q` and a page
 /// that reads a file by name.
-const SCAN_PAGES: &[&str] = &[
+pub const SCAN_PAGES: &[&str] = &[
     "/app/vuln/xss/html?q=hello",
     "/app/vuln/files/read?name=notes.txt",
 ];
 
+/// Runs `recipe` in both modes at once, each in its own world (its own
+/// engine, project and testbed): the text pass and the JSON pass do not
+/// depend on one another, and the walk of a scan is mostly waiting for
+/// requests, so the two together take as long as one.
+fn both(recipe: fn(Mode)) {
+    std::thread::scope(|scope| {
+        let json = scope.spawn(|| recipe(Mode::Json));
+        recipe(Mode::Text);
+        if let Err(panic) = json.join() {
+            std::panic::resume_unwind(panic);
+        }
+    });
+}
+
 // ---- the scan topic -------------------------------------------------------------------
 
 const SCAN_START: &str =
-    "teapot scan start https://app.example.test/ --max-requests 500 --wait --fail-on high --yes";
+    "teapot scan start https://app.example.test/ --max-requests 1500 --wait --fail-on high --yes";
 
 const SCAN_WALK: &[Row] = &[
     ("teapot flows list 'host:app.example.test'", 0, ""),
@@ -562,10 +729,11 @@ const SCAN_WALK: &[Row] = &[
     // The testbed has a high finding (a file read): the gate fails.
     (SCAN_START, 3, "scan.start"),
     ("teapot scan status", 0, "scan.status"),
-    // The scan ended when --wait returned: there is none to stop.
-    ("teapot scan stop", 1, "scan.stop"),
+    // The scan ended when --wait returned: stop is the no-op `already-ended`
+    // (bn-3mhv), with one exit whether or not the scan had just ended.
+    ("teapot scan stop", 0, "scan.stop"),
     (
-        "teapot scan start --macro checkout --step 4 --macro-each request --methods all --dry-run",
+        "teapot scan start --macro checkout --step 4 --macro-each request --methods all --session alice --dry-run",
         0,
         "scan.start-macro-dry-run",
     ),
@@ -579,32 +747,34 @@ const SCAN_WALK: &[Row] = &[
     ("teapot flows minimise 412 --yes", 0, "flows.minimise"),
 ];
 
-/// A macro of four reads with no secret in it (the guide's line names no
-/// session, and a macro that uses a session's secrets runs only as it).
-fn read_only_macro() -> String {
-    let mut text = String::from("format = 1\n");
-    for page in ["/app/vuln/xss/safe-html?q=a"; 3]
-        .into_iter()
-        .chain(["/app/vuln/xss/html?q=hello"])
-    {
-        let _ = write!(
-            text,
-            "\n[[steps]]\nstate_changing = false\n\n[steps.request]\nmethod = \"GET\"\nurl = \"http://TB{page}\"\n"
-        );
-    }
-    text
-}
-
 fn scan_recipe(mode: Mode) {
     let w = world();
     let flows = browse_all(&w, SCAN_PAGES);
-    w.macro_file("checkout", &read_only_macro());
+    // The real checkout macro: it uses alice's secrets, so the printed line
+    // names her session, as a person must type it.
+    w.macro_file("checkout", CHECKOUT);
     let ran = walk(&w, mode, "scan", SCAN_WALK, |_, _| {
         vec![("412", flows[0].to_string())]
     });
     // The scan found the planted file read and the reflected `q`.
     let scan = &output_of(&ran, SCAN_START).out;
     assert!(scan.contains("completed"), "{scan}");
+    // The recipe's budget has headroom (bn-3mhv): every check added to the
+    // bundle sends more requests, and a scan that ends on its budget is
+    // `incomplete`, which flips the walk's exit. Say so before a snapshot does.
+    let status = read(&w, &["scan", "status"]);
+    let (sent, cap) = (
+        status["scan"]["sent"].as_u64().expect("sent"),
+        status["scan"]["settings"]["max_requests"]
+            .as_u64()
+            .expect("the budget"),
+    );
+    assert_eq!(status["scan"]["state"], "completed", "{status:#}");
+    assert!(
+        sent * 2 <= cap,
+        "the guide scan used {sent} of {cap} requests: raise the recipe's --max-requests \
+         (in the scan topic of guide.rs and SCAN_START here) so it keeps twice what the scan sends"
+    );
     let found = read(&w, &["findings", "list", "--ungrouped"]);
     let checks: Vec<&str> = found["findings"]["rows"]
         .as_array()
@@ -617,13 +787,12 @@ fn scan_recipe(mode: Mode) {
         "{checks:?}"
     );
     let stop = &output_of(&ran, "teapot scan stop").out;
-    assert!(stop.contains("no-scan"), "{stop}");
+    assert!(stop.contains("already ended: completed"), "{stop}");
 }
 
 #[test]
 fn the_scan_guide_walks_from_browsing_to_a_scan_and_its_findings() {
-    scan_recipe(Mode::Text);
-    scan_recipe(Mode::Json);
+    both(scan_recipe);
 }
 
 // ---- the race topic -------------------------------------------------------------------
@@ -667,8 +836,7 @@ fn race_recipe(mode: Mode) {
 
 #[test]
 fn the_race_guide_walks_from_a_coupon_flow_to_the_finding() {
-    race_recipe(Mode::Text);
-    race_recipe(Mode::Json);
+    both(race_recipe);
 }
 
 // ---- the findings topic ---------------------------------------------------------------
@@ -700,12 +868,12 @@ const FINDINGS_WALK: &[Row] = &[
     ),
     ("teapot findings list --fail-on high", 3, ""),
     (
-        "teapot findings export --as markdown --output /tmp/report.md",
+        "teapot findings export --as markdown --output report.md",
         0,
         "findings.export",
     ),
     (
-        "teapot findings export --as sarif --output /tmp/findings.sarif",
+        "teapot findings export --as sarif --output findings.sarif",
         0,
         "findings.export-sarif",
     ),
@@ -776,31 +944,23 @@ fn findings_recipe(mode: Mode) {
         .find(|(_, c)| c.starts_with("headers."))
         .expect("header")
         .0;
-    let root = w.root().to_string_lossy().into_owned();
     walk(&w, mode, "findings", FINDINGS_WALK, |_, line| {
         if line.contains("dismiss") {
             vec![("2", header.to_string())]
-        } else if line.contains("export") {
-            // The engine writes the file: the docs' /tmp is this world's root.
-            vec![
-                ("/tmp/report.md", format!("{root}/report.md")),
-                ("/tmp/findings.sarif", format!("{root}/findings.sarif")),
-            ]
         } else {
             vec![("1", xss.to_string())]
         }
     });
     for file in ["report.md", "findings.sarif"] {
         let text =
-            std::fs::read_to_string(w.root().join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+            std::fs::read_to_string(work(&w).join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
         assert!(text.contains("xss.reflected"), "{file}: {text}");
     }
 }
 
 #[test]
 fn the_findings_guide_walks_from_the_list_to_the_exported_report() {
-    findings_recipe(Mode::Text);
-    findings_recipe(Mode::Json);
+    both(findings_recipe);
 }
 
 // ---- the leads topic ------------------------------------------------------------------
@@ -878,8 +1038,7 @@ fn leads_recipe(mode: Mode) {
 
 #[test]
 fn the_leads_guide_walks_from_the_site_map_to_a_promoted_lead() {
-    leads_recipe(Mode::Text);
-    leads_recipe(Mode::Json);
+    both(leads_recipe);
 }
 
 // ---- the fuzz topic -------------------------------------------------------------------
@@ -898,8 +1057,8 @@ const FUZZ_WALK: &[Row] = &[
     ),
     ("teapot fuzz status", 0, "fuzz.status"),
     ("teapot fuzz results --sort similarity", 0, "fuzz.results"),
-    // The run ended when --wait returned: there is none to stop.
-    ("teapot fuzz stop", 1, "fuzz.stop"),
+    // The run ended when --wait returned: stop is the no-op `already-ended`.
+    ("teapot fuzz stop", 0, "fuzz.stop"),
     (
         "teapot fuzz start http://app.example.test/app/ --preset content --dry-run",
         0,
@@ -927,12 +1086,13 @@ fn fuzz_recipe(mode: Mode) {
     });
     let status = &output_of(&ran, "teapot fuzz status").out;
     assert!(status.contains("completed"), "{status}");
+    let stop = &output_of(&ran, "teapot fuzz stop").out;
+    assert!(stop.contains("already ended: completed"), "{stop}");
 }
 
 #[test]
 fn the_fuzz_guide_walks_from_a_parameter_to_the_rows_that_differ() {
-    fuzz_recipe(Mode::Text);
-    fuzz_recipe(Mode::Json);
+    both(fuzz_recipe);
 }
 
 // ---- the checks topic -----------------------------------------------------------------
@@ -958,6 +1118,5 @@ fn checks_recipe(mode: Mode) {
 
 #[test]
 fn the_checks_guide_walks_from_the_bundled_checks_to_one_of_your_own() {
-    checks_recipe(Mode::Text);
-    checks_recipe(Mode::Json);
+    both(checks_recipe);
 }

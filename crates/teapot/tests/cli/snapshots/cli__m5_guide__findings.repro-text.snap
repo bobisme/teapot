@@ -2,13 +2,13 @@
 source: crates/teapot/tests/cli/m5_guide.rs
 expression: body
 ---
-# finding 7 xss.reflected: the reproduction (flow 170), complete (not redacted): it contains the credentials that were sent, so that it can be run again
+# finding 7 xss.reflected: the reproduction (flow <flow-1>), complete (not redacted): it contains the credentials that were sent, so that it can be run again
 teapot requests send \
   GET \
   'http://TESTBED' \
   --session 'none'
 
-# teapot flow 170: curl, complete (not redacted), contains the credentials that were sent
+# teapot flow <flow-1>: curl, complete (not redacted), contains the credentials that were sent
 curl \
   --noproxy '*' \
   --globoff \

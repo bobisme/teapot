@@ -792,9 +792,25 @@ fn fuzz_stop_ends_one_run_and_keeps_its_rows() {
     let seen = w.seen("GET /slow").len();
     std::thread::sleep(Duration::from_millis(600));
     assert_eq!(w.seen("GET /slow").len(), seen);
-    // With a wait the stopped run is an exit 2 and its rows are named.
+    // bn-3mhv: with no id and no run going, the latest run's no-op (exit 0,
+    // how it ended), as `crawl stop` answers: a stop that races the run's
+    // end has one exit.
+    let (exit, latest) = w.fuzz(&["stop"]);
+    assert_eq!(exit, 0, "nothing is running: {latest:#}");
+    assert_eq!(latest["fuzz"]["job"], job);
+    assert_eq!(latest["fuzz"]["state"], "stopped");
+    assert!(advice(&latest, "already-ended").is_some(), "{latest:#}");
+    let (exit, none) = w.fuzz(&["stop", "9999"]);
+    assert_eq!(exit, 1, "{none:#}");
+    assert_eq!(none["error"]["reason"], "no-such-job");
+}
+
+/// bn-3mhv: a project that never ran a fuzz run has nothing to stop.
+#[test]
+fn fuzz_stop_with_no_run_ever_started_is_the_usage_error() {
+    let w = World::new();
     let (exit, none) = w.fuzz(&["stop"]);
-    assert_eq!(exit, 1, "nothing is running: {none:#}");
+    assert_eq!(exit, 1, "{none:#}");
     assert_eq!(none["error"]["reason"], "no-fuzz");
 }
 

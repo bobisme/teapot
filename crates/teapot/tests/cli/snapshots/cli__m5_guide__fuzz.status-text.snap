@@ -2,10 +2,10 @@
 source: crates/teapot/tests/cli/m5_guide.rs
 expression: body
 ---
-job           1
+job           <job-1>
 state         completed
 reason        -
-flow          1
+flow          <flow-1>
 mode          sniper
 planned       100
 max_requests  10000
@@ -20,5 +20,5 @@ skipped       0
 statuses      (count=100, status=200)
 started       <time>
 ended         <time>
-results       teapot fuzz results 1
-Next: teapot fuzz results 1 --project <root>/p
+results       teapot fuzz results <job-1>
+Next: teapot fuzz results <job-1> --project <root>/p

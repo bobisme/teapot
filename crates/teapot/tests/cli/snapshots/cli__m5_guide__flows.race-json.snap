@@ -6,7 +6,7 @@ expression: body
   "advice": [
     {
       "level": "info",
-      "message": "job 1 ended completed: 20 requests sent",
+      "message": "job <job-1> ended completed: 20 requests sent",
       "type": "raced"
     },
     {
@@ -29,10 +29,10 @@ expression: body
       "id": 1,
       "new": true
     },
-    "flow": 1,
+    "flow": "<flow-1>",
     "groups": "<groups: how the answers split by body depends on timing>",
     "host": "http://TESTBED",
-    "job": 1,
+    "job": "<job-1>",
     "macro": null,
     "method": "POST",
     "once": true,

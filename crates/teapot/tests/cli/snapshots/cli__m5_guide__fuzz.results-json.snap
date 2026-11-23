@@ -5,15 +5,15 @@ expression: body
 {
   "advice": [
     {
-      "command": "teapot fuzz results 1 --offset 50 --sort similarity --project <root>/p",
+      "command": "teapot fuzz results <job-1> --offset 50 --sort similarity --project <root>/p",
       "level": "info",
-      "message": "teapot fuzz results 1 --offset 50 --sort similarity --project <root>/p",
+      "message": "teapot fuzz results <job-1> --offset 50 --sort similarity --project <root>/p",
       "type": "next"
     }
   ],
   "results": {
     "desc": false,
-    "job": 1,
+    "job": "<job-1>",
     "matched_only": false,
     "more": true,
     "offset": 0,
@@ -28,7 +28,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 10,
+        "flow": "<flow-1>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -44,7 +44,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 11,
+        "flow": "<flow-2>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -60,7 +60,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 12,
+        "flow": "<flow-3>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -76,7 +76,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 13,
+        "flow": "<flow-4>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -92,7 +92,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 14,
+        "flow": "<flow-5>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -108,7 +108,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 15,
+        "flow": "<flow-6>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -124,7 +124,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 16,
+        "flow": "<flow-7>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -140,7 +140,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 17,
+        "flow": "<flow-8>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -156,7 +156,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 18,
+        "flow": "<flow-9>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -172,7 +172,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 19,
+        "flow": "<flow-10>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -188,7 +188,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 20,
+        "flow": "<flow-11>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -204,7 +204,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 21,
+        "flow": "<flow-12>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -220,7 +220,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 22,
+        "flow": "<flow-13>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -236,7 +236,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 23,
+        "flow": "<flow-14>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -252,7 +252,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 24,
+        "flow": "<flow-15>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -268,7 +268,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 25,
+        "flow": "<flow-16>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -284,7 +284,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 26,
+        "flow": "<flow-17>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -300,7 +300,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 27,
+        "flow": "<flow-18>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -316,7 +316,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 28,
+        "flow": "<flow-19>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -332,7 +332,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 29,
+        "flow": "<flow-20>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -348,7 +348,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 30,
+        "flow": "<flow-21>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -364,7 +364,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 31,
+        "flow": "<flow-22>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -380,7 +380,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 32,
+        "flow": "<flow-23>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -396,7 +396,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 33,
+        "flow": "<flow-24>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -412,7 +412,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 34,
+        "flow": "<flow-25>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -428,7 +428,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 35,
+        "flow": "<flow-26>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -444,7 +444,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 36,
+        "flow": "<flow-27>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -460,7 +460,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 37,
+        "flow": "<flow-28>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -476,7 +476,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 38,
+        "flow": "<flow-29>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -492,7 +492,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 39,
+        "flow": "<flow-30>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -508,7 +508,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 40,
+        "flow": "<flow-31>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -524,7 +524,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 41,
+        "flow": "<flow-32>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -540,7 +540,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 42,
+        "flow": "<flow-33>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -556,7 +556,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 43,
+        "flow": "<flow-34>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -572,7 +572,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 44,
+        "flow": "<flow-35>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -588,7 +588,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 45,
+        "flow": "<flow-36>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -604,7 +604,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 46,
+        "flow": "<flow-37>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -620,7 +620,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 47,
+        "flow": "<flow-38>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -636,7 +636,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 48,
+        "flow": "<flow-39>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -652,7 +652,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 49,
+        "flow": "<flow-40>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -668,7 +668,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 50,
+        "flow": "<flow-41>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -684,7 +684,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 51,
+        "flow": "<flow-42>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -700,7 +700,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 52,
+        "flow": "<flow-43>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -716,7 +716,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 53,
+        "flow": "<flow-44>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -732,7 +732,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 54,
+        "flow": "<flow-45>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -748,7 +748,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 55,
+        "flow": "<flow-46>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -764,7 +764,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 56,
+        "flow": "<flow-47>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -780,7 +780,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 57,
+        "flow": "<flow-48>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -796,7 +796,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 58,
+        "flow": "<flow-49>",
         "length": 25,
         "matched": true,
         "outcome": "sent",
@@ -812,7 +812,7 @@ expression: body
       {
         "diff": "different",
         "extracted": {},
-        "flow": 59,
+        "flow": "<flow-50>",
         "length": 25,
         "matched": true,
         "outcome": "sent",

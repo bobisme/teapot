@@ -370,6 +370,102 @@ mod tests {
         assert!(decided >= 40, "only {decided} carrying arguments seen");
     }
 
+    /// bn-3mhv: an argument the completion hints call a file or a directory
+    /// says how the CLI makes it absolute for an engine
+    /// ([`PathForm`](crate::registry::PathForm)): a new path argument without
+    /// it would fail with `absolute-path-needed` whenever an engine runs.
+    #[test]
+    fn every_path_argument_declares_how_the_cli_resolves_it() {
+        use crate::registry::{PathForm, ValueHint};
+        let mut infos = all().expect("declarations are valid");
+        infos.extend(debug::all().expect("debug declarations are valid"));
+        let mut undeclared = Vec::new();
+        let mut seen = 0;
+        for info in &infos {
+            for hint in info.spec().args {
+                match (hint.hint, hint.path) {
+                    (ValueHint::FilePath | ValueHint::DirPath, None) => {
+                        undeclared.push(format!("{} {}", info.name(), hint.name));
+                    }
+                    (_, Some(_)) => seen += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            undeclared.is_empty(),
+            "give each a PathForm (ArgHint::path), so the CLI resolves it: {undeclared:?}"
+        );
+        // Not vacuous: the files of the export, import, fuzz and send
+        // commands are among them.
+        assert!(seen >= 15, "only {seen} path arguments seen");
+        let named = |command: &str, arg: &str| {
+            infos
+                .iter()
+                .find(|i| i.name() == command)
+                .and_then(|i| i.spec().args.iter().find(|h| h.name == arg))
+                .and_then(|h| h.path)
+        };
+        assert_eq!(named("findings.export", "output"), Some(PathForm::File));
+        assert_eq!(named("flows.import", "file"), Some(PathForm::File));
+        assert_eq!(
+            named("fuzz.start", "payloads"),
+            Some(PathForm::PayloadSource)
+        );
+        assert_eq!(named("requests.send", "body"), Some(PathForm::AtFile));
+    }
+
+    /// bn-3mhv: every argument marked as a path is made absolute by the
+    /// resolver the CLI and the TUI use, in the forms it names, and a value
+    /// that is not a path in its form is left as it is.
+    #[test]
+    fn every_marked_path_argument_is_resolved_against_the_callers_directory() {
+        use crate::registry::{PathForm, resolve_paths};
+        use serde_json::{Value, json};
+        use std::path::Path;
+        let cwd = Path::new("/work/here");
+        // (a path in the form, what it becomes, a value that stays)
+        let sample = |form: PathForm| -> (&str, &str, &str) {
+            match form {
+                PathForm::File => ("out.md", "/work/here/out.md", "/abs/out.md"),
+                PathForm::FileOrStdin => ("req.txt", "/work/here/req.txt", "-"),
+                PathForm::AtFile => ("@body.bin", "@/work/here/body.bin", "plain text"),
+                PathForm::SetAtFile => ("json:a=@v.txt", "json:a=@/work/here/v.txt", "json:a=text"),
+                PathForm::PayloadSource => ("words.txt", "/work/here/words.txt", "range:1-3"),
+                PathForm::NameOrFile => ("./s.lua", "/work/here/./s.lua", "orders"),
+            }
+        };
+        let mut infos = all().expect("declarations are valid");
+        infos.extend(debug::all().expect("debug declarations are valid"));
+        let mut checked = 0;
+        for info in &infos {
+            for hint in info.spec().args {
+                let Some(form) = hint.path else { continue };
+                let (given, resolved, kept) = sample(form);
+                for (value, want) in [(given, resolved), (kept, kept)] {
+                    // A value, and a list of one (a repeatable argument).
+                    for shape in [json!(value), json!([value])] {
+                        let mut args = json!({ hint.name: shape });
+                        resolve_paths(info.spec(), &mut args, cwd);
+                        let got = match &args[hint.name] {
+                            Value::Array(items) => items[0].clone(),
+                            one => one.clone(),
+                        };
+                        assert_eq!(
+                            got,
+                            json!(want),
+                            "{} {} ({form:?}): {value}",
+                            info.name(),
+                            hint.name
+                        );
+                    }
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked >= 15, "only {checked} path arguments resolved");
+    }
+
     /// bn-4j5i: `rules add` records its words by the rule's kind and keeps
     /// the kind, the filter, the name and the target; `run --` keeps the
     /// program and references every later word; `scripts run` references

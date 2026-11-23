@@ -16,7 +16,7 @@ expression: body
     "earlier_steps": 0,
     "ended": null,
     "extract": [],
-    "flow": 1,
+    "flow": "<flow-1>",
     "job": null,
     "macro_each": null,
     "macro_name": null,

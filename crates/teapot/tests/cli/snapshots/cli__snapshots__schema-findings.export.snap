@@ -67,7 +67,7 @@ expression: pretty(schema)
           },
           "output": {
             "default": null,
-            "description": "Write to this file (mode 0600, a regular file there is replaced)\ninstead of standard output. A relative path is relative to where you\nrun teapot when no engine is running; a running engine (the\nbackground `teapot proxy` process) works in another directory, so give\nit an absolute path.",
+            "description": "Write to this file (mode 0600, a regular file there is replaced)\ninstead of standard output. A relative path is relative to where you\nrun teapot (with an engine running, the CLI makes it absolute first).",
             "type": [
               "string",
               "null"

@@ -28,6 +28,7 @@ pub mod command;
 pub mod envelope;
 pub mod error;
 pub mod middleware;
+pub mod paths;
 pub mod redaction;
 pub mod schema;
 // bn-2c0y: the command line grammar the CLI and the TUI share.
@@ -49,14 +50,15 @@ use time::OffsetDateTime;
 pub use audit::{AuditError, AuditLog, AuditRecord, AuditSink, MemorySink, PassInForce};
 pub use command::{
     ArgHint, CollectItems, Command, CommandSpec, Confirmation, Destructive, Digested, Effect,
-    Example, Handler, ItemSink, Items, NoArgs, NoItems, Preview, Redaction, Secret, StreamClosed,
-    StreamHandler, Streaming, ValueHint,
+    Example, Handler, ItemSink, Items, NoArgs, NoItems, PathForm, Preview, Redaction, Secret,
+    StreamClosed, StreamHandler, Streaming, ValueHint,
 };
 pub use envelope::{
     Advice, AdviceLevel, Envelope, EnvelopeError, GateFailed, Reply, default_command,
 };
 pub use error::{CommandError, ErrorBody, ErrorClass, Exit, Failure, RegistryError, reason};
 pub use middleware::{Invocation, Middleware, Outcome, Prepare, Prepared};
+pub use paths::resolve_paths;
 pub use redaction::{class_by_name, reference, url_for_record};
 pub use schema::{ArgKind, ArgSpec, CommandInfo, CommandSchema, ValueType, error_schema};
 

@@ -3,7 +3,7 @@ source: crates/teapot/tests/cli/m5_guide.rs
 expression: body
 ---
 desc          false
-job           1
+job           <job-1>
 matched_only  false
 more          true
 offset        0

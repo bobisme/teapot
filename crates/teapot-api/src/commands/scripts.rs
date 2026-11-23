@@ -15,7 +15,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::registry::{ArgHint, Command, CommandSpec, Example, Redaction, ValueHint};
+use crate::registry::{ArgHint, Command, CommandSpec, Example, PathForm, Redaction, ValueHint};
 
 /// The states a script row can be in (`ScriptRow::state`).
 pub mod state {
@@ -359,7 +359,8 @@ impl Command for ScriptsRun {
     .args(&[
         ArgHint::positional("file")
             .value_name("FILE")
-            .hint(ValueHint::FilePath),
+            .hint(ValueHint::FilePath)
+            .path(PathForm::File),
         ArgHint::trailing("args")
             .redact(Redaction::Words)
             .value_name("ARGS"),

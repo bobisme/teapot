@@ -2,11 +2,11 @@
 source: crates/teapot/tests/cli/m5_guide.rs
 expression: body
 ---
-job               1
+job               <job-1>
 state             completed
 reason            -
 session           name=-, source=none
-flow              1
+flow              <flow-1>
 method            GET
 path              http://TESTBED/app/vuln/sqli/error?id=1
 mode              sniper
@@ -34,5 +34,5 @@ match             status:200
 extract           -
 started           <time>
 ended             <time>
-results           teapot fuzz results 1
-Next: teapot fuzz results 1 --project <root>/p
+results           teapot fuzz results <job-1>
+Next: teapot fuzz results <job-1> --project <root>/p

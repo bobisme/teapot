@@ -93,6 +93,18 @@ fn offline(project: Option<std::path::PathBuf>) -> Result<Box<dyn Backend>, Comm
     Ok(Box::new(InProcess::new(registry, Offline::new(project))))
 }
 
+/// bn-3mhv: an engine has another working directory, so every file argument
+/// the registry marks (`ArgHint::path`) is made absolute against this one.
+fn absolute_paths(
+    spec: &teapot_api::registry::CommandSpec,
+    args: &mut serde_json::Value,
+) -> Result<(), CommandError> {
+    let cwd = std::env::current_dir()
+        .map_err(|e| CommandError::system("cwd-unreadable", format!("working directory: {e}")))?;
+    teapot_api::registry::resolve_paths(spec, args, &cwd);
+    Ok(())
+}
+
 /// Reads what a command names on the caller's side, so that an engine, which
 /// has neither the caller's standard input nor its working directory, gets
 /// the text.
@@ -135,14 +147,6 @@ fn read_inputs(command: &str, args: &mut serde_json::Value) -> Result<(), Comman
             CommandError::system("cwd-unreadable", format!("working directory: {e}"))
         })?;
         teapot_api::commands::sessions::resolve_input(args, &mut std::io::stdin().lock(), &cwd)?;
-    }
-    // bn-1hcj: `fuzz start --raw FILE` and a relative `--payloads` file are
-    // the caller's, not the engine's.
-    if command == teapot_api::commands::fuzz::START {
-        let cwd = std::env::current_dir().map_err(|e| {
-            CommandError::system("cwd-unreadable", format!("working directory: {e}"))
-        })?;
-        teapot_api::commands::fuzz::resolve_input(args, &cwd);
     }
     Ok(())
 }
@@ -437,6 +441,11 @@ fn run(
         Ok(b) => b,
         Err(e) => return errors::report(stderr, &fixed(e), &style),
     };
+    if backend.reaches_engine()
+        && let Err(e) = absolute_paths(info.spec(), &mut parsed.args)
+    {
+        return errors::report(stderr, &fixed(e), &style);
+    }
     if let Err(e) = read_inputs(info.name(), &mut parsed.args) {
         return errors::report(stderr, &fixed(e), &style);
     }

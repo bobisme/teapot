@@ -15,7 +15,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::registry::{
-    ArgHint, Command, CommandSpec, Destructive, Example, NoArgs, Redaction, ValueHint,
+    ArgHint, Command, CommandSpec, Destructive, Example, NoArgs, PathForm, Redaction, ValueHint,
 };
 
 /// Arguments of `teapot pass attach`.
@@ -73,7 +73,8 @@ impl Command for PassAttach {
     .offline()
     .args(&[ArgHint::positional("file")
         .value_name("FILE")
-        .hint(ValueHint::FilePath)])
+        .hint(ValueHint::FilePath)
+        .path(PathForm::File)])
     .examples(&[
         Example::new(
             "Attach the owner's pass",

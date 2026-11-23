@@ -10,7 +10,7 @@ expression: pretty(schema)
         "properties": {
           "output": {
             "default": null,
-            "description": "Write the reproduction to this file, mode 0600, instead of printing\nit. A running engine takes absolute paths only.",
+            "description": "Write the reproduction to this file, mode 0600, instead of printing\nit. A relative path is relative to where you run teapot.",
             "type": [
               "string",
               "null"

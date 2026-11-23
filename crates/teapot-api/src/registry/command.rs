@@ -389,6 +389,33 @@ pub enum ValueHint {
     CommandName,
 }
 
+/// bn-3mhv: how an argument names a file the engine reads or writes.
+///
+/// An engine has another working directory than the caller, so the CLI (and
+/// the TUI `:` line) makes a relative path absolute against its own working
+/// directory before the call ([`resolve_paths`](super::resolve_paths)); the
+/// engine refuses a relative one it receives. The form says which part of the
+/// value is a path: an argument that is text, `-` or a source word as well
+/// is resolved only in its path form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PathForm {
+    /// The whole value is a path.
+    File,
+    /// A path, or `-` (standard input), which is kept.
+    FileOrStdin,
+    /// Text, unless it starts with one `@`: then `@FILE`. `@@text` is the
+    /// text `@text`, and `@-` (standard input) is kept.
+    AtFile,
+    /// `LOCATION=VALUE` (`--set`): a path when VALUE is `@FILE`.
+    SetAtFile,
+    /// A `--payloads` source: a path, unless it is `list:NAME`,
+    /// `range:A-B[:STEP]`, `cmd:NAME` or `-`.
+    PayloadSource,
+    /// A script name, or a path when it has a `/` or ends in `.lua`.
+    NameOrFile,
+}
+
 /// bn-37b2: how an argument that can carry part of a request is recorded.
 ///
 /// The audit log (and every other record of the arguments) says what was
@@ -466,6 +493,10 @@ pub struct ArgHint {
     /// part of `teapot schema`.
     #[serde(skip)]
     pub redact: Option<Redaction>,
+    /// bn-3mhv: set when the value (or a form of it) names a file the engine
+    /// reads or writes. Not part of `teapot schema`.
+    #[serde(skip)]
+    pub path: Option<PathForm>,
 }
 
 impl ArgHint {
@@ -480,6 +511,7 @@ impl ArgHint {
             value_name: None,
             hint: ValueHint::Unknown,
             redact: None,
+            path: None,
         }
     }
 
@@ -521,6 +553,14 @@ impl ArgHint {
     #[must_use]
     pub const fn hint(mut self, hint: ValueHint) -> Self {
         self.hint = hint;
+        self
+    }
+
+    /// bn-3mhv: says the value names a file, in the given form
+    /// ([`PathForm`]); the CLI resolves it against its working directory.
+    #[must_use]
+    pub const fn path(mut self, form: PathForm) -> Self {
+        self.path = Some(form);
         self
     }
 

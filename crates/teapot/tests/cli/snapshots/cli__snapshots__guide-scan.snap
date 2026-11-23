@@ -14,16 +14,16 @@ Scan what you browsed
    teapot scan start 'host:app.example.test' --passive --wait
 
 4. Run the active checks within a budget and wait; exit 3 on a high finding or an incomplete scan
-   teapot scan start https://app.example.test/ --max-requests 500 --wait --fail-on high --yes
+   teapot scan start https://app.example.test/ --max-requests 1500 --wait --fail-on high --yes
 
 5. How far the latest scan got: endpoints done, requests sent, findings
    teapot scan status
 
-6. Stop a scan that is still running: nothing more is sent, and the result says what ran and what did not (when none is running it says so and exits 1)
+6. Stop a scan that is still running: nothing more is sent, and the result says what ran and what did not (one that has already ended says how it ended and exits 0; exit 1 only when no scan ever ran)
    teapot scan stop
 
-7. Scan one step of a recorded macro: the steps before it run first, every request carries fresh tokens
-   teapot scan start --macro checkout --step 4 --macro-each request --methods all --dry-run
+7. Scan one step of a recorded macro: the steps before it run first, every request carries fresh tokens (a macro that uses a session's secrets runs only as that session)
+   teapot scan start --macro checkout --step 4 --macro-each request --methods all --session alice --dry-run
 
 8. What a standard scan runs: the active and passive checks of that profile
    teapot checks list --profile standard

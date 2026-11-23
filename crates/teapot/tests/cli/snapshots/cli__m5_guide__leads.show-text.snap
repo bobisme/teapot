@@ -12,7 +12,7 @@ Lead 1
   point        name (query)
   seen         1 time(s), last <time>
   flows        1
-  follow-up    teapot fuzz start 1 --at query:name --payloads list:traversal
+  follow-up    teapot fuzz start <flow-1> --at query:name --payloads list:traversal
   key          l1-<hash>
 
 Detail
@@ -20,4 +20,4 @@ Detail
   file inclusion and arbitrary file reads are the questions; no value is shown
   here.
 --- standard error ---
-Next: teapot fuzz start 1 --at query:name --payloads list:traversal --project <root>/p
+Next: teapot fuzz start <flow-1> --at query:name --payloads list:traversal --project <root>/p

@@ -11,7 +11,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::registry::{ArgHint, Command, CommandSpec, Example, Redaction};
+use crate::registry::{ArgHint, Command, CommandSpec, Example, PathForm, Redaction};
 
 /// The dotted name of `scripts check`.
 pub const NAME: &str = "scripts.check";
@@ -110,7 +110,9 @@ impl Command for ScriptsCheck {
          Read-only; works with no engine running.",
     )
     .args(&[ArgHint::positional("targets")
-                .redact(Redaction::Kept).value_name("NAME|FILE")])
+                .redact(Redaction::Kept)
+                .value_name("NAME|FILE")
+                .path(PathForm::NameOrFile)])
     .rows_field("findings")
     .columns(&["file", "line", "severity", "code", "message", "detail", "fix"])
     .ascii_text()

@@ -11,13 +11,13 @@ expression: body
     },
     {
       "level": "error",
-      "message": "findings: scan 2: 1 open finding(s) of severity high or worse",
+      "message": "findings: scan <job-1>: 1 open finding(s) of severity high or worse",
       "type": "gate-failed"
     },
     {
-      "command": "teapot findings list --job 2 --project <root>/p",
+      "command": "teapot findings list --job <job-1> --project <root>/p",
       "level": "info",
-      "message": "teapot findings list --job 2 --project <root>/p",
+      "message": "teapot findings list --job <job-1> --project <root>/p",
       "type": "next"
     }
   ],
@@ -28,7 +28,7 @@ expression: body
     "ended": "<time>",
     "endpoints": [
       {
-        "flow": 2,
+        "flow": "<flow-1>",
         "method": "GET",
         "origin": "http://TESTBED",
         "points": 8,
@@ -38,7 +38,7 @@ expression: body
         "work": 47
       },
       {
-        "flow": 1,
+        "flow": "<flow-2>",
         "method": "GET",
         "origin": "http://TESTBED",
         "points": 8,
@@ -65,7 +65,7 @@ expression: body
       "reported": 2
     },
     "incomplete": null,
-    "job": 2,
+    "job": "<job-1>",
     "methods": {
       "command": null,
       "points": 0
@@ -73,7 +73,7 @@ expression: body
     "passive": null,
     "plan": {
       "endpoints": 2,
-      "flows": 2,
+      "flows": "<flow-1>",
       "methods_all_adds": {
         "at_most": 0,
         "exact_if_silent": 0
@@ -120,7 +120,7 @@ expression: body
         "at_most": 0,
         "exact_if_silent": 0
       },
-      "units": 500,
+      "units": 1500,
       "units_left": null,
       "work": 94
     },
@@ -155,7 +155,7 @@ expression: body
       "full": 0,
       "full_by_reason": [],
       "limit": 32,
-      "minimised": 2,
+      "minimised": "<flow-1>",
       "order": [
         1,
         2
@@ -166,7 +166,7 @@ expression: body
     "selection": {
       "asked": "http://TESTBED/",
       "cut": false,
-      "flows": 2,
+      "flows": "<flow-1>",
       "kind": "url"
     },
     "sent": 498,
@@ -200,7 +200,7 @@ expression: body
         "ambient"
       ],
       "fail_on": "high",
-      "max_requests": 500,
+      "max_requests": 1500,
       "max_time_secs": 0,
       "methods": "get",
       "passive": false,

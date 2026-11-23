@@ -189,6 +189,26 @@ fn a_line_is_parsed_like_the_shell_and_sent_through_the_client() {
     assert_eq!(sim.model().overlays().top(), Some("result"));
 }
 
+/// bn-3mhv: the engine refuses a relative path, so the line resolves one
+/// against the TUI process's working directory, by the rule the CLI uses.
+#[test]
+fn a_relative_file_argument_is_made_absolute_against_the_working_directory() {
+    let cwd = std::env::current_dir().expect("cwd");
+    let at = |name: &str| cwd.join(name).to_string_lossy().into_owned();
+    let sent = |line: &str| {
+        let client = FakeClient::new();
+        let mut sim = app_with(&client);
+        run_line(&mut sim, line);
+        client.calls().remove(0).args
+    };
+    let output = sent("findings export --as markdown --output report.md");
+    assert_eq!(output["output"], json!(at("report.md")));
+    let import = sent("flows import capture.har");
+    assert_eq!(import["file"], json!(at("capture.har")));
+    let absolute = sent("findings export --output /abs/findings.json");
+    assert_eq!(absolute["output"], json!("/abs/findings.json"));
+}
+
 #[test]
 fn an_unknown_command_suggests_the_nearest_and_the_line_stays() {
     let client = FakeClient::new();

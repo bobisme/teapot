@@ -68,6 +68,7 @@ mod pass_hosts;
 mod projects_config;
 mod proxy;
 mod proxy_mode;
+mod relative_paths;
 mod replay;
 mod replay_macro;
 mod requests;

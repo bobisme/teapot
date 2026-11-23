@@ -740,7 +740,7 @@ impl Command for ScanStop {
          `stopped`. Waits up to 10 seconds for the end, then prints the scan as `scan status` does: \
          what ran (endpoints done, work items run, requests sent) and what did not. Only that scan \
          stops; `teapot stop` stops everything. It only narrows, so it asks for no confirmation. A \
-         scan that already ended is a no-op that says how it ended. Run it again later: findings are \
+         scan that already ended (with no job id: the latest one, none running) is a no-op, exit 0, advice `already-ended`, that says how it ended; `no-scan` (exit 1) is for a project that never ran one. Run it again later: findings are \
          matched by fingerprint, so nothing is reported twice. Needs a running engine.",
     )
     .mutating()

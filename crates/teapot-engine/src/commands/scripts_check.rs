@@ -62,7 +62,7 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 fn looks_like_a_path(target: &str) -> bool {
-    target.contains('/') || Path::new(target).extension().is_some_and(|x| x == "lua")
+    teapot_api::registry::paths::looks_like_a_path(target)
 }
 
 fn stem(path: &Path) -> String {

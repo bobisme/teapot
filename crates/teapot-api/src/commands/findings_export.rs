@@ -17,7 +17,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::registry::{ArgHint, Command, CommandSpec, Example, ValueHint};
+use crate::registry::{ArgHint, Command, CommandSpec, Example, PathForm, ValueHint};
 
 /// A format `findings export` writes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -65,9 +65,7 @@ pub struct FindingsExportArgs {
     pub group: Option<String>,
     /// Write to this file (mode 0600, a regular file there is replaced)
     /// instead of standard output. A relative path is relative to where you
-    /// run teapot when no engine is running; a running engine (the
-    /// background `teapot proxy` process) works in another directory, so give
-    /// it an absolute path.
+    /// run teapot (with an engine running, the CLI makes it absolute first).
     #[serde(default)]
     pub output: Option<String>,
     /// Embed the bodies of the evidence flows (redacted unless
@@ -148,9 +146,8 @@ impl Command for FindingsExport {
          --output the file is created mode 0600 (a regular file there is replaced, as \
          `flows export` does) and only appears when the export is whole; without it the \
          export is printed alone on standard output (escaped when that is a terminal), \
-         at most 4 MiB. Read-only; works with no engine running. When an engine is \
-         running it writes --output files itself from its own working directory, so give \
-         it an absolute path.",
+         at most 4 MiB. Read-only; works with no engine running. A relative \
+         --output is relative to where you run teapot, also when an engine writes it.",
     )
     .args(&[
         ArgHint::flag("as").value_name("json|sarif|markdown"),
@@ -164,7 +161,8 @@ impl Command for FindingsExport {
         ArgHint::flag("output")
             .short('o')
             .value_name("FILE")
-            .hint(ValueHint::FilePath),
+            .hint(ValueHint::FilePath)
+            .path(PathForm::File),
     ])
     .document("content")
     .examples(&[

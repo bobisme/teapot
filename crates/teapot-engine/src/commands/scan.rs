@@ -1546,7 +1546,14 @@ fn status(ctx: &impl JobsCtx, args: &ScanStatusArgs) -> Result<Reply<ScanReport>
 // ---- stop -------------------------------------------------------------------------
 
 async fn stop(ctx: &EngineCtx, args: ScanStopArgs) -> Result<Reply<ScanReport>, CommandError> {
-    let row = row_of(ctx, args.job, args.job.is_none())?;
+    // bn-3mhv: with no id, the running scan; with none running, the latest
+    // one, so a stop that races the job's natural end is the documented
+    // no-op that says how it ended (it was `no-scan`, exit 1). `no-scan` is
+    // left for a project where none ever ran. Same shape as `crawl stop`.
+    let row = match args.job {
+        Some(_) => row_of(ctx, args.job, false)?,
+        None => row_of(ctx, None, true).or_else(|_| row_of(ctx, None, false))?,
+    };
     let id = row.id;
     if row.state != JobState::Running.as_str() {
         let report = shown(&row, true);

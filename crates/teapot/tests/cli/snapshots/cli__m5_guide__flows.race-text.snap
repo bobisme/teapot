@@ -5,9 +5,9 @@ expression: body
 dry_run            false
 earlier_steps      0
 finding            check=race.condition, id=1, new=true
-flow               1
+flow               <flow-1>
 host               http://TESTBED
-job                1
+job                <job-1>
 macro              -
 method             POST
 once               true
@@ -28,6 +28,6 @@ units_left         -
 with               -
 within_ceiling     -
 <groups: how the answers split by body depends on timing>
-Note: job 1 ended completed: 20 requests sent
+Note: job <job-1> ended completed: 20 requests sent
 Warn: 20 of 20 concurrent requests succeeded for an action that should happen once: a race.condition finding was recorded
 Next: teapot findings show 1 --project <root>/p

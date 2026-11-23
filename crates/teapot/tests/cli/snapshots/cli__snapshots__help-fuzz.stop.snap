@@ -29,7 +29,7 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Stops a running fuzz run (the latest one when no job id is given): its request in flight is cut, nothing more is sent, and the job ends `stopped`. Waits up to 10 seconds for the end, then prints the run as `fuzz status` does. The rows stored so far stay. Only that run stops; `teapot stop` stops everything. It only narrows, so it asks for no confirmation. A run that already ended is a no-op that says how it ended. Needs a running engine.
+Stops a running fuzz run (the latest one when no job id is given): its request in flight is cut, nothing more is sent, and the job ends `stopped`. Waits up to 10 seconds for the end, then prints the run as `fuzz status` does. The rows stored so far stay. Only that run stops; `teapot stop` stops everything. It only narrows, so it asks for no confirmation. A run that already ended (with no job id: the latest one, none running) is a no-op, exit 0, advice `already-ended`, that says how it ended; `no-fuzz` (exit 1) is for a project that never ran one. Needs a running engine.
 
 Examples:
   # Stop the running fuzz run

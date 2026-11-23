@@ -20,7 +20,7 @@ expression: body
     "format": "markdown",
     "matched": 6,
     "mode": "0600",
-    "path": "<root>/report.md",
+    "path": "<root>/work/report.md",
     "redacted": true,
     "version": 1
   }
