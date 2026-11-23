@@ -85,7 +85,10 @@ pub const ALL: &[Bundled] = &[
         text: include_str!("../../bundled/active-ssti.lua"),
     },
     // bn-3s39: active path traversal.
-
+    Bundled {
+        name: "active-path-traversal",
+        text: include_str!("../../bundled/active-path-traversal.lua"),
+    },
     // bn-3bdi: active XXE.
 
     // bn-j2ux: active open redirect, CRLF, header injection.

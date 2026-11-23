@@ -11,6 +11,8 @@ mod active_xss;
 mod active_host_cors;
 // bn-4xv0: the bundled SSTI arithmetic check through a real scan.
 mod active_ssti;
+// bn-3s39: the bundled path-traversal check through a real scan.
+mod active_path_traversal;
 mod allocator;
 mod authz_compare;
 mod capture;
