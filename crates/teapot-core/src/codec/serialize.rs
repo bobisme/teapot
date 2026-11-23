@@ -668,6 +668,33 @@ fn next_hop_target(line: &RequestLine, hop: NextHop) -> Result<Target<'_>, Forwa
     }
 }
 
+/// The `Host` the next hop gets instead of the request's own, if any.
+///
+/// It is the authority (userinfo removed) of an
+/// absolute-form target whose request has not exactly one `Host` header
+/// holding those bytes. The same for either [`NextHop`]: the serializer
+/// replaces the first `Host` with it, adds it when there is none and drops
+/// the later ones (module docs). `None` when the next hop gets the `Host`
+/// headers as they are: origin-form, `CONNECT`, `*`, an absolute-form target
+/// that agrees, or one the serializer refuses anyway (no `//authority` for
+/// an origin, an empty host).
+///
+/// For a caller that must not send a `Host` it did not mean to (bn-2j4o: the
+/// point writer, whose writes change only the point asked for).
+#[must_use]
+pub fn host_rewrite<'a>(method: &[u8], target: &'a [u8], headers: &Headers) -> Option<&'a [u8]> {
+    if method == b"CONNECT" || TargetForm::of(target) != TargetForm::Absolute {
+        return None;
+    }
+    let host = split_absolute(target)?.host;
+    if host.is_empty() {
+        return None;
+    }
+    let mut hosts = headers.get_all(b"host");
+    let agrees = hosts.next() == Some(host) && hosts.next().is_none();
+    (!agrees).then_some(host)
+}
+
 struct Absolute<'a> {
     /// `host[:port]`, userinfo removed.
     host: &'a [u8],

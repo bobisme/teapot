@@ -1288,3 +1288,79 @@ fn written_head_records_what_was_sent() {
         vec![&b"Host"[..], b"A"]
     );
 }
+
+/// `host_rewrite` says `Some` exactly when the head written for either next
+/// hop has other `Host` lines than the request (bn-2j4o): the point writer
+/// relies on it to never send a `Host` nobody wrote.
+#[test]
+fn host_rewrite_is_exactly_when_the_written_host_lines_differ() {
+    let hosts = |raw: &[u8]| -> Vec<Vec<u8>> {
+        let head = parse(MessageKind::Request, raw);
+        head.headers.get_all(b"host").map(<[u8]>::to_vec).collect()
+    };
+    let cases: &[(&[u8], Option<&[u8]>)] = &[
+        (
+            b"GET http://example.com/api HTTP/1.1\r\nHost: shop.example\r\n\r\n",
+            Some(b"example.com"),
+        ),
+        (
+            b"GET https://example.com/api HTTP/1.1\r\nHost: shop.example\r\n\r\n",
+            Some(b"example.com"),
+        ),
+        (
+            b"GET http://example.com/api HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            None,
+        ),
+        (
+            b"GET http://example.com/api HTTP/1.1\r\n\r\n",
+            Some(b"example.com"),
+        ),
+        (
+            b"GET http://a/ HTTP/1.1\r\nHost: a\r\nHost: a\r\n\r\n",
+            Some(b"a"),
+        ),
+        (b"GET http://u:p@a:81/ HTTP/1.1\r\nHost: a:81\r\n\r\n", None),
+        (
+            b"GET http://a:81/ HTTP/1.1\r\nHost: a\r\n\r\n",
+            Some(b"a:81"),
+        ),
+        (b"GET http://A/ HTTP/1.1\r\nHost: a\r\n\r\n", Some(b"A")),
+        (b"GET /api HTTP/1.1\r\nHost: shop.example\r\n\r\n", None),
+        (b"GET /api HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", None),
+        (b"GET /api HTTP/1.1\r\n\r\n", None),
+        (
+            b"CONNECT example.com:443 HTTP/1.1\r\nHost: shop.example\r\n\r\n",
+            None,
+        ),
+        (b"OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n", None),
+    ];
+    for &(raw, want) in cases {
+        let head = parse(MessageKind::Request, raw);
+        let StartLine::Request { line, .. } = &head.start else {
+            panic!("not a request");
+        };
+        let got = host_rewrite(
+            line.method.as_bytes(),
+            line.target.as_bytes(),
+            &head.headers,
+        );
+        assert_eq!(got, want, "{}", text(raw));
+        for hop in [NextHop::Origin, NextHop::Proxy] {
+            let forwarding = fwd(hop, Persistence::KeepAlive, NO_BODY);
+            let Ok(out) = forward(MessageKind::Request, raw, &forwarding) else {
+                continue; // CONNECT and `*` are not this hop's to write
+            };
+            let written = hosts(&out);
+            assert_eq!(
+                written != hosts(raw),
+                want.is_some(),
+                "{} via {hop:?}: {}",
+                text(raw),
+                text(&out)
+            );
+            if let Some(host) = want {
+                assert_eq!(written, vec![host.to_vec()]);
+            }
+        }
+    }
+}
