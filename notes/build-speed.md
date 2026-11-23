@@ -12,6 +12,9 @@ cores, 125 GB RAM, shared with other workers' builds. Toolchain 1.100.0.
   soak with fresh seeds on main), the cold start of a new workspace (a copied
   target seed; sccache does not help), the build options tried and rejected,
   and one more slow test (sections from "CI" on).
+- bn-1sxt: optimised dependencies and the 4-way test split ("CI test time").
+- bn-1r7e: the CI cache key, the test binaries built once into a nextest
+  archive and run from it ("Test archive", the last section).
 
 ## What changed
 
@@ -382,3 +385,113 @@ A cold target costs about 45 s more (the dependencies are built once at
 opt-level 2); a rebuild after an edit is no slower (the smaller dependency
 code links faster). `maw` workspaces seeded from a built target pay the cold
 cost only when the seed is rebuilt.
+
+## Test archive (bn-1r7e)
+
+Run 45096793160 (main 8e89b6d6) ended cancelled: `tests 1/4` and `tests 4/4`
+hit their 30-minute limit. Per slice (4 vCPU runner):
+
+| Slice | build | tests | job |
+|---|---|---|---|
+| 1/4 | 26 min 15 s | 187 s, 1424 tests | cancelled in the doctests |
+| 2/4 | 23 min 00 s | 160 s, 1348 tests | 26 min |
+| 3/4 | 22 min 26 s | 132 s, 1379 tests | 25 min |
+| 4/4 | 27 min 09 s | 143 s, 1518 tests | cancelled in the tests |
+
+The soak built for 22 min 04 s and ran 415 s; clippy in `lint` took 9 min 34 s.
+
+Why 23 minutes: every one of these jobs compiled all 352 crates, every
+dependency included, although rust-cache restored 452 MB with `full match:
+true`. rust-cache's key hashes `Cargo.lock` and the members' `Cargo.toml`
+files, not the root `Cargo.toml` (a virtual manifest), where the profiles are.
+The `test` cache was saved at 2026-11-22 06:55Z; bn-1sxt (dd66f47e, 23:42Z)
+then set `[profile.dev.package."*"] opt-level = 2` there. The key did not
+change, so every run since restored opt-level 0 dependencies that cargo cannot
+use, rebuilt them all at opt-level 2 (`asupersync` alone is a 119 s serial
+unit on the workstation), and never saved: the key had matched, so rust-cache
+skips the save. The same for `lint` (cache from 06:29Z) and `soak` (19:55Z).
+Fix: `key: ${{ hashFiles('Cargo.toml') }}` on every rust-cache of the
+workspace (`lint`, `build`). The first run after this change is cold.
+
+The workflow now (`.github/workflows/ci.yml`):
+
+- `build tests`: `just test-archive tests.tar.zst` (`cargo nextest archive
+  --workspace --locked`), upload as the `tests-archive` artifact (1 day,
+  compression level 0: it is zstd already), then `just doctests`, which only
+  runs rustdoc on top of the libraries just built (11 s on the runner).
+- `tests 1/2`, `tests 2/2`: check out, install just and cargo-nextest (no Rust
+  toolchain), download the archive, `just test-slice N/2 tests.tar.zst`.
+- `soak (fresh seeds)`, main only: the same, `just soak 5 tests.tar.zst`. It
+  no longer builds.
+- `CI ok` needs `build` too, and now wants the soak to pass on a push to main
+  with code (before, a skipped soak was accepted there).
+
+Timeouts, from the runner's numbers above (the arithmetic is in ci.yml):
+`build tests` 45 min (cold 27.2 + 3 = 30 min; warm about 9), slices 20 min
+(the worst half 347 s + 1.5 min setup = 7.5 min, plus a 5-minute hang kill =
+12.5), soak 25 min (7 + 1.5 = 8.5). Two slices, not one or four: one job would
+run 622 s of tests, four would add two more setups to save 3 minutes.
+
+### Running from an archive
+
+`just _from-archive` (behind `test-slice` and `soak` with an archive) runs
+`cargo-nextest nextest run --archive-file … --workspace-remap $PWD
+--extract-to $PWD --extract-overwrite`. Three things it needs, all found by a
+run in a fresh clone:
+
+- The same absolute path as the build. The binaries hold compile-time paths:
+  `env!("CARGO_BIN_EXE_teapot")` (about 80 uses in `crates/teapot/tests/cli/`),
+  `env!("CARGO_MANIFEST_DIR")` (about 25: tui sim, the core corpus, store
+  goldens, `m3_exit.rs` reading notes/plan.md, the browser-tests guard reading
+  the justfile and scripts) and `env!("CARGO_TARGET_TMPDIR")`. From a clone at
+  another path, with the build tree gone, about 650 tests fail. Extracting to
+  `$PWD` puts the binaries at `./target/debug`, where they were built; GitHub
+  checks out every job of a run to the same `$GITHUB_WORKSPACE`; the recipe
+  reads `workspace_root` from the archive's `target/nextest/cargo-metadata.json`
+  and refuses to run elsewhere. Changing those tests to runtime lookups would
+  lift this; not done (the snapshot files are other workers' and nothing needs
+  it).
+- `target/tmp` (`CARGO_TARGET_TMPDIR`) is not in the archive; the recipe makes
+  it. Without it the tests that make a temporary directory there (cli
+  `crawl_mode`, `crawl_browser` and others) fail at `tempdir_in`.
+- `INSTA_WORKSPACE_ROOT`: insta otherwise runs `cargo metadata` to find the
+  workspace, and with no cargo every snapshot reads as new.
+
+The self-spawning tests (`obs.rs`, the store durability tests, `enforce*`,
+`kill`, `leakage`) re-run `std::env::current_exe()`, which is the extracted
+binary: they pass from the archive.
+
+### Measured on the workstation
+
+CI's environment (`CARGO_INCREMENTAL=0`, debug 0), main 1c314da4, load 20 to 45.
+
+| Step | seconds |
+|---|---|
+| cold archive build, 64 cores (`--timings`) | 182 (CPU 1363 + 49) |
+| our crates only (dependencies built), pinned to 4 cores | 117 (CPU 408 + 10) |
+| archive | 511 MB, 48 binaries, 158 files, written in 1 s |
+| doctests after that build, 4 cores | 5 (16 doctests) |
+| extract | 2 |
+| `hash:1/2` from the archive, fresh clone, 4 cores, `ci` profile | 77 (2811 tests) |
+| `hash:2/2` the same | 69 (2883 tests) |
+| `just soak 2` from the archive | 31 |
+
+In the fresh clone there was no `target/` before the extract, and `cargo`,
+`rustc` and `rustdoc` were shims first on `PATH` that log and fail: none was
+called. `cargo nextest list` from the archive: the two slices share no test
+and together are the 5694 tests of the unpartitioned list (76 more are
+`#[ignore]`d, in neither).
+
+Where our crates' build goes (cold, `--timings`): 216 unit-seconds; the 36
+integration-test binaries 88 s, `teapot-engine`'s `lab` 51.8 s of it, and
+from 149 s to 181 s `lab` is the only unit compiling. Splitting it is bn-9ipr.
+The other 35 are under 10 s each (most under 2 s), so merging them saves
+seconds.
+
+### Only CI can show
+
+The warm build time with the fixed key (expected about 6 min, as run
+45064386889 before the profile change), the archive upload and download times,
+the slice and soak times on the runner, and that `$GITHUB_WORKSPACE` is the
+same in every job. The lead reads them from the first run on main after the
+push and adds them here.

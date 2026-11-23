@@ -22,19 +22,67 @@ test: _nextest
 # bn-1sxt: one slice of `test` for CI, which runs the slices side by side (one
 # job each). `slice` is `N/M`: the tests whose name hashes to N of M, so the M
 # slices together run every test exactly once. Locally: `just test-slice 1/4`.
-test-slice slice: _nextest
-    cargo nextest run --workspace --locked --partition hash:{{slice}}
+# bn-1r7e: with ARCHIVE (made by `just test-archive`) the slice runs the
+# archived binaries and compiles nothing; see `_from-archive` for where.
+test-slice slice archive="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -z '{{archive}}' ]; then
+        just _nextest
+        exec cargo nextest run --workspace --locked --partition 'hash:{{slice}}'
+    fi
+    exec just _from-archive '{{archive}}' --partition 'hash:{{slice}}'
 
-# The doctests alone (nextest does not run them); CI runs them in slice 1.
+# bn-1r7e: build every test binary of the workspace once, into a nextest
+# archive (zstd), for CI's slice jobs. Not part of `check`.
+test-archive archive: _nextest
+    cargo nextest archive --workspace --locked --archive-file '{{archive}}'
+
+# The doctests alone (nextest does not run them); CI runs them in the job that
+# builds the archive, which has already built the libraries they link.
 doctests:
     cargo test --workspace --locked --doc
 
 # bn-31ks: a property test that fails one run in a few passes a single `check`
 # (points::tests::the_cap_is_never_exceeded failed one run in three on main).
-# About 15 s a run on the workstation; CI runs it on pushes to main.
+# About 15 s a run on the workstation; CI runs it on pushes to main, from the
+# archive (`just soak 5 <archive>`).
 # The unit and property tests RUNS times over, each run with fresh random seeds.
-soak runs="5": _nextest
-    cargo nextest run --workspace --locked --stress-count {{runs}} -E 'kind(lib) | binary(codec_props) | binary(discover)'
+soak runs="5" archive="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    filter='kind(lib) | binary(codec_props) | binary(discover)'
+    if [ -z '{{archive}}' ]; then
+        just _nextest
+        exec cargo nextest run --workspace --locked --stress-count '{{runs}}' -E "$filter"
+    fi
+    exec just _from-archive '{{archive}}' --stress-count '{{runs}}' -E "$filter"
+
+# bn-1r7e (notes/build-speed.md, "Test archive"): run tests from ARCHIVE in
+# this checkout, which must be the commit the archive was built from AND sit at
+# the same absolute path: the binaries hold paths taken at compile time
+# (`env!("CARGO_BIN_EXE_teapot")`, `env!("CARGO_MANIFEST_DIR")`,
+# `env!("CARGO_TARGET_TMPDIR")`), and about 650 tests fail elsewhere. The
+# archive is extracted to ./target, where it was built. cargo-nextest is called
+# directly: no cargo, rustc or Rust toolchain is needed. insta would run
+# `cargo metadata` to find the workspace; INSTA_WORKSPACE_ROOT tells it.
+# ARGS go to nextest as given (positional, so a filter keeps its spaces).
+[positional-arguments]
+_from-archive archive *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    command -v cargo-nextest >/dev/null || { echo "needs cargo-nextest: cargo install cargo-nextest --locked"; exit 1; }
+    archive=$1
+    shift
+    root=$PWD
+    built=$(tar --zstd -xOf "$archive" target/nextest/cargo-metadata.json | grep -o '"workspace_root":"[^"]*"' | cut -d'"' -f4)
+    if [ "$built" != "$root" ]; then
+        echo "the archive was built in ${built:-?}; run it from a checkout at that path, not $root"
+        exit 1
+    fi
+    mkdir -p target/tmp
+    INSTA_WORKSPACE_ROOT=$root exec cargo-nextest nextest run --archive-file "$archive" \
+        --workspace-remap "$root" --extract-to "$root" --extract-overwrite "$@"
 
 _nextest:
     @cargo nextest --version >/dev/null 2>&1 || { echo "just check needs cargo-nextest: cargo install cargo-nextest --locked"; exit 1; }
