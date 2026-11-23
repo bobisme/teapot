@@ -615,7 +615,14 @@ impl FindingsView {
             self.draw_list(surface, list);
             self.draw_detail(surface, detail);
         }
-        let hint = "Tab detail · Enter flow · d dismiss · v verify · x export · s state · u group";
+        // The keys that change things stay on a narrow screen; the pane keys go.
+        let full = "Tab detail · Enter flow · d dismiss · f fix · o reopen · v verify · x export · s state · u group";
+        let short = "d dismiss · f fix · o reopen · v verify · x export · s state · u group";
+        let hint = if usize::from(area.width) >= full.chars().count() {
+            full
+        } else {
+            short
+        };
         muted(surface, area.row(area.height - 1), hint, Role::Muted);
     }
 }

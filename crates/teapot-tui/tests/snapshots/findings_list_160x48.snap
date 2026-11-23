@@ -42,7 +42,7 @@ INFO · 1 finding                                                               
                                                                                         │
                                                                                         │
                                                                                         │
-Tab detail · Enter flow · d dismiss · v verify · x export · s state · u group
+Tab detail · Enter flow · d dismiss · f fix · o reopen · v verify · x export · s state · u group
 
 
- q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  Tab pane  BackTab pane  Enter open  d dismiss  v verify  x export  s state  u group  Ctrl+r reread  1 flows  ? help
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  Tab pane  BackTab pane  Enter open  d dismiss  f fix  o reopen  v verify  x export  s state  u group  ? help

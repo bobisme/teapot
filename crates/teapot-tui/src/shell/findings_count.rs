@@ -92,6 +92,19 @@ fn refresh(app: &App) -> Cmd<Msg> {
     })
 }
 
+/// Reads the count now (bn-1n20): a key changed a finding's state, so the
+/// header need not wait for the next poll. A read already in flight is not
+/// doubled; its answer may predate the change, so the count is then marked
+/// stale and read again on the next tick.
+pub(crate) fn refresh_now(app: &App) -> Cmd<Msg> {
+    let in_flight = app.findings_count.lock().polling;
+    let cmd = refresh(app);
+    if in_flight {
+        app.findings_count.stale();
+    }
+    cmd
+}
+
 /// The tick: the first read at once, then every [`POLL_EVERY`] or when the
 /// count was marked stale.
 pub(crate) fn on_tick(app: &App, dt: Duration) -> Cmd<Msg> {
