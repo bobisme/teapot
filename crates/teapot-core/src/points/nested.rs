@@ -28,9 +28,11 @@
 //!
 //! **Percent-encoding is a layer, not an encoding name.** URL-encoded JSON
 //! and raw JSON are both `text`; URL-encoded base64 and raw base64 are both
-//! `base64`. So a write that removes the last `%XX` from a value (or adds
-//! the first) keeps every id: whether a value is decoded depends on the
-//! value, but the id of what is found never does. The
+//! `base64`. So a write that removes the last `%XX` from URL-encoded JSON
+//! or base64 (or adds the first) keeps every id: whether a value is
+//! decoded depends on the value, but the id of what is found never does.
+//! A URL-encoded form or XML is the exception: with no `%XX` it is not
+//! read at all, and [`rewrite`] refuses such a write ("Siblings kept"). The
 //! percent style read from the original is kept on writing, and the layer
 //! does not count towards [`MAX_NESTED_DEPTH`].
 //!
@@ -62,6 +64,21 @@
 //! trailing bits, `%7b` next to `%7D`, a byte both escaped and literal, a
 //! padded JWT segment are all not nested points. This is what makes
 //! "write the original value back" give the original request.
+//!
+//! **Siblings kept** (bn-34au). A write at a nested point must leave every
+//! other point where it was, so [`rewrite`] reads each holder's new value
+//! as extraction would and refuses ([`WriteError::ContainerChanges`]) when
+//! it is not read under the same encoding with every leaf it had (the
+//! written leaf aside: an XML element emptied by the write is not a leaf
+//! any more, and that is the written point's own business). The case it
+//! catches: the evidence for a URL-encoded form or XML is a `%XX` escape,
+//! and when the only escapes are in the written leaf, a payload that needs
+//! none (`""`, `1`) takes the last one away; `a=1&b=%40` with `b` written
+//! empty is `a=1&b=`, sent as asked but read as plain text, so `a` is gone.
+//! No escape can be added back faithfully (an unreserved byte escaped, or a
+//! byte both escaped and literal, fails the round trip), so the write is
+//! not made. A payload with a byte that needs escaping keeps an escape and
+//! is written.
 //!
 //! **Styles** read from the value (they are not in the id, which must not
 //! change when a value does):
@@ -138,7 +155,7 @@
 //!
 //! Owner: bn-1cea (M5, notes/m5-layout.md).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use base64::Engine as _;
@@ -310,6 +327,16 @@ pub enum WriteError {
         /// The point.
         id: PointId,
     },
+    /// The holder's new value would not be read as the same container: the
+    /// encoding the chain names would not be found in it, or a point beside
+    /// the written one would be lost (module doc, "Siblings kept"; bn-34au).
+    #[error(
+        "writing there would change how the value of {id} is read: the points beside it would be lost"
+    )]
+    ContainerChanges {
+        /// The holder whose value would read differently.
+        id: PointId,
+    },
 }
 
 /// The new value of `point`'s outermost point that puts `payload` at
@@ -348,6 +375,9 @@ pub fn rewrite<'a>(
     }
     let mut current = point;
     let mut value = payload.to_owned();
+    // The written leaf itself may stop being a leaf (an emptied XML
+    // element); a holder further out may not.
+    let mut written_leaf = true;
     while let Address::Nested {
         outer,
         encoding,
@@ -367,8 +397,17 @@ pub fn rewrite<'a>(
                 .ok_or_else(|| WriteError::OuterMissing {
                     id: holder_id.clone(),
                 })?;
-        value = rewrite_link(&holder.value, encoding, inner, &value)
-            .ok_or(WriteError::Stale { id: holder_id })?;
+        let written = rewrite_link(&holder.value, encoding, inner, &value).ok_or_else(|| {
+            WriteError::Stale {
+                id: holder_id.clone(),
+            }
+        })?;
+        let exempt = written_leaf.then_some(&**inner);
+        if !keeps_siblings(&holder.value, &written, encoding, exempt) {
+            return Err(WriteError::ContainerChanges { id: holder_id });
+        }
+        written_leaf = false;
+        value = written;
         current = holder;
     }
     Ok(Rewrite {
@@ -891,6 +930,37 @@ fn rewrite_link(holder: &str, encoding: Encoding, inner: &Step, payload: &str) -
     let (doc, wrapped) = unwrap(encoding, holder)?;
     let doc = write_leaf(&doc, inner, payload)?;
     Some(wrap(&wrapped, &doc))
+}
+
+/// True when `new`, the value `old` takes after a write inside it, is read
+/// as `old` was: under `encoding`, with every leaf of `old` but `exempt`
+/// (the written leaf, at the innermost link only; module doc, "Siblings
+/// kept"). An unchanged value is.
+fn keeps_siblings(old: &str, new: &str, encoding: Encoding, exempt: Option<&Step>) -> bool {
+    if old == new {
+        return true;
+    }
+    let read = |value: &str| {
+        let mut work = Work {
+            left: MAX_NESTED_WORK,
+        };
+        decode(value, MAX_POINTS, &mut work)
+    };
+    // Extraction read `old` under `encoding` (the first that gave a leaf);
+    // when it does not now, the points are of another value and the write
+    // is not this check's to refuse.
+    let Some(before) = read(old).filter(|f| f.encoding == encoding) else {
+        return true;
+    };
+    let Some(after) = read(new).filter(|f| f.encoding == encoding) else {
+        return false;
+    };
+    let kept: HashSet<&Step> = after.leaves.iter().map(|l| &l.step).collect();
+    before
+        .leaves
+        .iter()
+        .filter(|l| Some(&l.step) != exempt)
+        .all(|l| kept.contains(&l.step))
 }
 
 /// `doc` with `[start, end)` replaced by `text`; `None` off a character

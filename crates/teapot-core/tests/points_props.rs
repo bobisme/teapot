@@ -656,6 +656,92 @@ fn absolute_target_whose_host_disagrees_is_not_written_bn_2j4o() {
     }
 }
 
+/// bn-34au, found by the `points` fuzz target in CI: a multipart part
+/// (its `Content-Disposition` mangled, which does not matter) whose content
+/// `user=bob&pass=p%40sg"s` is a URL-encoded form; its one `%XX` escape is
+/// in `pass`. The empty payload at `pass` gave `user=bob&pass=`, which has
+/// no escape, so the next extraction read plain text and `user` was gone.
+/// The rule: a nested write that would change how its container is read is
+/// refused (`container-changes`); a payload that keeps an escape is written
+/// and keeps its sibling. The minimised input is a cookie `a=1&b=%40`.
+#[test]
+fn a_nested_write_that_would_lose_its_siblings_is_refused_bn_34au() {
+    for name in [
+        "multipart-nested-form-sibling-lost.bin",
+        "nested-form-last-escape-minimal.bin",
+    ] {
+        let input = files("points")
+            .into_iter()
+            .find_map(|(n, data)| (n == name).then_some(data))
+            .unwrap_or_else(|| panic!("{name} is in the corpus"));
+        check_input(&input);
+    }
+
+    let raw = |head: &str, body: &str| -> Vec<u8> {
+        let length = if body.is_empty() {
+            String::new()
+        } else {
+            format!("Content-Length: {}\r\n", body.len())
+        };
+        format!("{head}{length}\r\n{body}").into_bytes()
+    };
+    let json = "POST / HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\n";
+    // (request, the written point, its sibling)
+    let cases = [
+        (
+            raw("GET / HTTP/1.1\r\nHost: t\r\nCookie: c=a=1&b=%40\r\n", ""),
+            "p1:cookie:c>text>form:b",
+            "p1:cookie:c>text>form:a",
+        ),
+        (
+            raw("GET /?d=a=1%26b=%2540 HTTP/1.1\r\nHost: t\r\n", ""),
+            "p1:query:d>text>form:b",
+            "p1:query:d>text>form:a",
+        ),
+        (
+            raw(json, r#"{"d":"a=1&b=%40"}"#),
+            "p1:json:$.d>text>form:b",
+            "p1:json:$.d>text>form:a",
+        ),
+        (
+            raw(json, r#"{"d":"<r><a>%40</a><b>1</b></r>"}"#),
+            "p1:json:$.d>text>xml:/r/a",
+            "p1:json:$.d>text>xml:/r/b",
+        ),
+    ];
+    for (raw, id, sibling) in cases {
+        let (request, body) = captured(&raw).unwrap();
+        let found = extract(&Parts::of(&request, &body), &Options::default());
+        let point = found
+            .points
+            .iter()
+            .find(|p| p.id.as_str() == id)
+            .unwrap_or_else(|| panic!("no {id}"));
+        let src = Source::new(&request, &body, &found.points);
+        for payload in [&b""[..], b"1", b"abc"] {
+            let outcome = write(&src, point, payload, &write::Options::default(), None);
+            assert_eq!(
+                outcome.report.skip,
+                Some(write::SkipReason::ContainerChanges),
+                "{id} {payload:?}"
+            );
+            assert!(outcome.edited.is_none(), "{id}");
+        }
+        // A payload with a byte that needs an escape keeps one: written,
+        // and the sibling is still there.
+        let (_, after) = written(&raw, id, b"x y");
+        let ids: Vec<&str> = after.iter().map(|(i, _)| i.as_str()).collect();
+        assert!(ids.contains(&sibling), "{id}: {ids:?}");
+        assert!(
+            after.iter().any(|(i, v)| i == id && v == "x y"),
+            "{id}: {after:?}"
+        );
+        // The own value is written unchanged.
+        let (_, after) = written(&raw, id, point.value.as_bytes());
+        assert!(after.iter().any(|(i, _)| i == sibling), "{id}");
+    }
+}
+
 fn has_extension(name: &str, extension: &str) -> bool {
     std::path::Path::new(name)
         .extension()

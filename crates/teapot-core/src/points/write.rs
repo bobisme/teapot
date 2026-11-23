@@ -91,9 +91,11 @@
 //! on another). Re-extracting an *edited* request keeps every other point's
 //! id unless the payload changed the structure the id names (a `/` in a
 //! path segment, a rewritten JSON array); the escaping above is what stops
-//! the other payloads doing so. A known edge: a write that removes the
-//! last `%XX` of a URL-encoded value is read as raw text by the next
-//! extraction (`nested.rs` doc): same id, so no point moves.
+//! the other payloads doing so. A nested write that would change how its
+//! container is read (the last `%XX` of a URL-encoded form or XML taken
+//! away, so the next extraction reads plain text and the points beside it
+//! are gone) is skipped with [`SkipReason::ContainerChanges`] (bn-34au;
+//! `nested.rs`, "Siblings kept").
 //!
 //! # Markers
 //!
@@ -239,6 +241,11 @@ pub enum SkipReason {
     /// serializer would replace `Host`, so the write would change it too
     /// (bn-2j4o; module docs).
     HostFromTarget,
+    /// A nested write would change how its container is read (its
+    /// encoding no longer found, or a point beside the written one lost):
+    /// the request sent would not be the original with one point changed
+    /// (bn-34au; `nested.rs`, "Siblings kept").
+    ContainerChanges,
 }
 
 impl SkipReason {
@@ -259,6 +266,7 @@ impl SkipReason {
             Self::NoRequestLine => "no-request-line",
             Self::NoMarker => "no-marker",
             Self::HostFromTarget => "host-from-target",
+            Self::ContainerChanges => "container-changes",
         }
     }
 }
@@ -602,6 +610,7 @@ const fn nested_reason(error: &WriteError) -> SkipReason {
         WriteError::ReadOnly { .. } => SkipReason::ReadOnly,
         WriteError::UnknownEncoding { .. } => SkipReason::UnknownEncoding,
         WriteError::TooDeep { .. } => SkipReason::TooDeep,
+        WriteError::ContainerChanges { .. } => SkipReason::ContainerChanges,
         _ => SkipReason::StalePoint,
     }
 }
