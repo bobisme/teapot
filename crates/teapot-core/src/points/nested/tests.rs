@@ -543,6 +543,54 @@ fn percent_encoded_form_and_json_keep_their_style() {
     assert_eq!(cookie_value(&written), "%7b%22a%22%3a%22%27%22%7d");
 }
 
+/// Siblings kept (module doc, bn-34au): a URL-encoded form or XML is read
+/// on the evidence of a `%XX`; a write that takes the last one away would
+/// make the next extraction read plain text and lose the points beside
+/// the written one, so it is refused. A payload that needs an escape, a
+/// write that leaves another escape, and the own value are written.
+#[test]
+fn a_write_that_would_lose_the_points_beside_it_is_refused() {
+    for (value, id, sibling) in [
+        (
+            "a=1&b=%40",
+            "p1:cookie:c>text>form:b",
+            "p1:cookie:c>text>form:a",
+        ),
+        (
+            "<r><a>%40</a><b>1</b></r>",
+            "p1:cookie:c>text>xml:/r/a",
+            "p1:cookie:c>text>xml:/r/b",
+        ),
+    ] {
+        let req = Req::cookie("c", value);
+        let out = req.extract();
+        let point = find(&out, id);
+        for payload in ["", "1", "abc"] {
+            let error =
+                rewrite(&out.points, point, payload, WriteOptions::default()).expect_err(payload);
+            assert!(
+                matches!(&error, WriteError::ContainerChanges { id } if id.as_str() == "p1:cookie:c"),
+                "{error:?}"
+            );
+            assert!(!format!("{error}").contains("%40"), "{error}");
+        }
+        let written = write(&req, id, "x y", WriteOptions::default());
+        let again = written.extract();
+        assert_eq!(find(&again, id).value, "x y");
+        find(&again, sibling);
+        let own = rewrite(&out.points, point, &point.value, WriteOptions::default()).expect("own");
+        assert_eq!(own.value, value);
+    }
+    // The escape is the sibling's: taking the written leaf's away is fine.
+    let req = Req::cookie("c", "a=%40&b=1");
+    let written = write(&req, "p1:cookie:c>text>form:b", "", WriteOptions::default());
+    assert_eq!(cookie_value(&written), "a=%40&b=");
+    assert_eq!(
+        nested_ids(&written.extract()),
+        ["p1:cookie:c>text>form:a", "p1:cookie:c>text>form:b"]
+    );
+}
+
 #[test]
 fn base64_xml_and_json_in_a_json_string() {
     // Base64 XML in a header: a text leaf and an attribute; `<a/>` is none.
