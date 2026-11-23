@@ -292,6 +292,56 @@ mod tests {
     }
 
     #[test]
+    fn invalid_replace_pattern_stays_out_of_the_trace_log() {
+        use crate::approval::ApprovalStore;
+        use crate::rules::{LoadContext, Rules};
+        use teapot_store::config::Config;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("config.toml");
+        let name = "invalid-replace";
+        let marker = "TEST-SECRET-INVALID-REPLACE";
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+[[rules]]
+name = "{name}"
+kind = "replace"
+pattern = "({marker}"
+regex = true
+"#
+            ),
+        )
+        .expect("write config");
+        let rules = Config::read_rules_for_inspection(&config_path).expect("stored rules");
+        let path = dir.path().join("logs/p.log");
+        let clock: SharedClock = Arc::new(Fixed);
+        let config = LogConfig {
+            level: LogLevel::Trace,
+            ..LogConfig::default()
+        };
+        let (subscriber, _) =
+            build(path.clone(), &config, LogOptions::default(), &clock).expect("build");
+        let approvals = ApprovalStore::new(dir.path().to_path_buf());
+        let ctx = LoadContext {
+            project_id: "p",
+            project_root: dir.path(),
+            approvals: &approvals,
+        };
+
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(Rules::load(&rules, &ctx).current().is_empty());
+        });
+        let log = std::fs::read_to_string(path).expect("trace log");
+        assert!(
+            log.contains(name) && log.contains("invalid regex syntax"),
+            "{log}"
+        );
+        assert!(!log.contains(marker), "{log}");
+    }
+
+    #[test]
     fn lines_are_json_with_the_engines_time_and_levels_apply() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("logs/p.log");

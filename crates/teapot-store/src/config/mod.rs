@@ -438,6 +438,26 @@ impl Config {
     ///
     /// As [`Config::load`].
     pub fn load_with(path: &Path, registry: &'static [SectionEntry]) -> Result<Self, ConfigError> {
+        let config = Self::read(path, registry)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Reads rules for display, including stored patterns that fail to compile.
+    ///
+    /// # Errors
+    /// The file could not be read or parsed, or its rules have invalid fields.
+    pub fn read_rules_for_inspection(path: &Path) -> Result<rules::Rules, ConfigError> {
+        let config = Self::read(path, SECTIONS)?;
+        config.validate_sections(true)?;
+        let rules = config.section::<rules::Rules>()?;
+        rules
+            .check_fields()
+            .map_err(|message| config.section_error("rules", message))?;
+        Ok(rules)
+    }
+
+    fn read(path: &Path, registry: &'static [SectionEntry]) -> Result<Self, ConfigError> {
         let text = match read_limited(path) {
             Ok(text) => text,
             Err(ConfigError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
@@ -445,7 +465,7 @@ impl Config {
             }
             Err(e) => return Err(e),
         };
-        Self::parse_with(path, &text, registry)
+        Self::parse_document(path, &text, registry)
     }
 
     /// Parses `text` as the contents of `path` and validates it against
@@ -460,19 +480,27 @@ impl Config {
         text: &str,
         registry: &'static [SectionEntry],
     ) -> Result<Self, ConfigError> {
+        let config = Self::parse_document(path, text, registry)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn parse_document(
+        path: &Path,
+        text: &str,
+        registry: &'static [SectionEntry],
+    ) -> Result<Self, ConfigError> {
         let doc = text
             .parse::<DocumentMut>()
             .map_err(|e| ConfigError::Syntax {
                 path: path.to_owned(),
                 message: e.to_string(),
             })?;
-        let config = Self {
+        Ok(Self {
             path: path.to_owned(),
             doc,
             registry,
-        };
-        config.validate()?;
-        Ok(config)
+        })
     }
 
     /// The file this configuration is saved to.
@@ -541,7 +569,14 @@ impl Config {
     ///
     /// The first [`ConfigError::UnknownSection`] or [`ConfigError::Section`].
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.validate_sections(false)
+    }
+
+    fn validate_sections(&self, inspect_rules: bool) -> Result<(), ConfigError> {
         for (name, item) in self.doc.iter() {
+            if inspect_rules && name == "rules" {
+                continue;
+            }
             let Some(entry) = self.registry.iter().find(|e| e.name == name) else {
                 let mut known = String::new();
                 for (i, e) in self.registry.iter().enumerate() {
