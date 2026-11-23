@@ -12,6 +12,11 @@ default:
 # TEAPOT_CHECK=serial runs lint, then test. A pass on a tree that did not change
 # while it ran writes target/.check-ok (the tree's hash); the land script
 # skips its own check of that same tree.
+# NOT RUN BY `check` (bn-1ud0, .config/nextest.toml `default-filter`): the M5
+# exit demonstration `m5_exit::` and the false-positive suite
+# `m5_false_positives::` (lab and CLI). They are `just exit-tests`, and CI's
+# "exit tests" job on every code change. Run it before a commit that touches
+# a check, the scan runner, the testbed catalogue or the passive runner.
 # fmt, clippy, the tests and the doctests; on a pass, the stamp target/.check-ok.
 check: _nextest
     scripts/check.sh
@@ -87,13 +92,17 @@ soak runs="5" archive="":
 # ordinary run). CI runs it on every code change, from the archive
 # (`just exit-tests <archive>`); run it before a milestone sign-off and after
 # a change to the scan runner, the catalogue or a bundled check's identity.
+# bn-1ud0: with it, the false-positive suite (`m5_false_positives::`, the lab's
+# and the CLI's: plan 14's M5 exit criteria), which `check` no longer runs
+# either: about 60 s of CPU here, and the longest tests of an ordinary run (a
+# 30 s floor of real 400 ms waits). The two run side by side; about 150 s.
 exit-tests archive="":
     #!/usr/bin/env bash
     set -euo pipefail
-    filter='test(/^m5_exit::/)'
+    filter='test(/^m5_exit::/) | test(/^m5_false_positives::/)'
     if [ -z '{{archive}}' ]; then
         just _nextest
-        exec cargo nextest run -p teapot --test cli --locked --ignore-default-filter -E "$filter"
+        exec cargo nextest run --workspace --locked --ignore-default-filter -E "$filter"
     fi
     exec just _from-archive '{{archive}}' --ignore-default-filter -E "$filter"
 

@@ -46,19 +46,37 @@ fn infos() -> Vec<CommandInfo> {
     all().expect("the declarations are valid")
 }
 
+/// bn-1ud0: [`infos`] built once per test process, for code that looks a
+/// command up for every line it runs (each lookup built the whole registry,
+/// and each schema check generated that command's schemas again).
+fn infos_once() -> &'static [CommandInfo] {
+    static INFOS: std::sync::OnceLock<Vec<CommandInfo>> = std::sync::OnceLock::new();
+    INFOS.get_or_init(infos)
+}
+
+/// bn-1ud0: how many runs [`par_map`] and `help_examples_run_offline` keep
+/// going at once: the cores this test may use (`available_parallelism`
+/// honours `taskset` and the cgroup's CPU limit), at most 8. A fixed 8 put
+/// 8 processes on each test slot of a 2-core CI runner that nextest already
+/// fills 8 deep.
+pub fn width() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+}
+
 /// The words of a command: `flows.list` is `["flows", "list"]`.
 fn words(info: &CommandInfo) -> Vec<&'static str> {
     info.name().split('.').collect()
 }
 
-/// bn-2358: `f` of each item, 8 at a time, the results in the order of
-/// `items`. For runs that are independent of each other (no shared project
-/// or engine): the callers check and snapshot the results one after another
-/// on the test's own thread, as when the runs were serial.
+/// bn-2358: `f` of each item, [`width`] at a time (bn-1ud0; 8 before), the
+/// results in the order of `items`. For runs that are independent of each
+/// other (no shared project or engine): the callers check and snapshot the
+/// results one after another on the test's own thread, as when the runs
+/// were serial.
 pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..8)
+        let threads: Vec<_> = (0..width())
             .map(|_| {
                 scope.spawn(|| {
                     let mut mine = Vec::new();
@@ -409,8 +427,17 @@ impl Lab {
 
 impl Drop for Lab {
     fn drop(&mut self) {
-        // An engine this test started must not outlive it.
-        let _ = self.run(&["proxy", "stop", "--timeout", "10"]);
+        // An engine this test started must not outlive it. bn-1ud0: an
+        // engine keeps its control socket under XDG_RUNTIME_DIR, this lab's
+        // `run`, so while `run` is empty no engine was started here and there
+        // is nothing to stop (300 of the 770 runs of
+        // `help_examples_run_offline` were this `proxy stop`). When `run`
+        // cannot be read, stop as before.
+        let started = std::fs::read_dir(self.root().join("run"))
+            .map_or(true, |mut entries| entries.next().is_some());
+        if started {
+            let _ = self.run(&["proxy", "stop", "--timeout", "10"]);
+        }
     }
 }
 
@@ -562,9 +589,9 @@ impl Validated {
     /// they run. The exit code must be one of `exits`. Returns the parsed
     /// envelope: the result on success (exit 0 or 3), the error otherwise.
     fn case(&mut self, lab: &Lab, args: &[&str], exits: &[i32]) -> Value {
-        let infos = infos();
+        let infos = infos_once();
         let line = format!("teapot {}", args.join(" "));
-        let info = command_of(&infos, &line).unwrap_or_else(|| panic!("{line} is no command"));
+        let info = command_of(infos, &line).unwrap_or_else(|| panic!("{line} is no command"));
         let out = lab.run(args);
         let exit = code(&out);
         assert!(
@@ -1519,10 +1546,11 @@ fn help_examples_run_offline() {
         }
     }
     // bn-qky8: the examples run on 8 threads, each still in a fresh lab of
-    // its own; one after another they took about 24 s.
+    // its own; one after another they took about 24 s. bn-1ud0: on
+    // [`width`] threads, the cores this test may use.
     let next = std::sync::atomic::AtomicUsize::new(0);
     let per_thread: Vec<(usize, Vec<String>)> = std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..8)
+        let threads: Vec<_> = (0..width())
             .map(|_| scope.spawn(|| run_examples(&examples, &next)))
             .collect();
         threads

@@ -169,6 +169,14 @@ jobs:
         with:
           name: tests-archive
 
+      # bn-1ud0: the runner's size, which no log showed. The slices behave as
+      # on 2 vCPUs, not the 4 assumed (notes/build-speed.md).
+      - name: runner size
+        run: |
+          nproc
+          grep -m1 'model name' /proc/cpuinfo
+          free -h
+
       # The `ci` profile of .config/nextest.toml: 8 test threads, a JUnit file.
       - run: just test-slice ${{ matrix.slice }} tests.tar.zst
         env:
@@ -213,14 +221,18 @@ jobs:
   # The milestone exit demonstration (bn-1vd4, notes/m5-exit.md): one real scan
   # of the whole testbed against the catalogue. It is left out of the slices
   # (.config/nextest.toml) because it is one test of about 150 s on the
-  # workstation; here it runs beside them, from the same archive.
+  # workstation; here it runs beside them, from the same archive. bn-1ud0
+  # (notes/build-speed.md): the false-positive suite (`m5_false_positives::`,
+  # lab and CLI) runs here too, beside it: it held the slices' longest tests
+  # (up to 191 s) and a sixth of slice 2's CPU.
   exit:
     name: exit tests
     needs: [changes, build]
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
-    # Not measured on the runner yet: 150 s on the workstation, killed by
-    # nextest at 10 minutes, plus 1.5 min of download and extract.
+    # Measured on the runner with m5_exit alone (runs 45114084607 to
+    # 45159954259): 3 min 47 s to 3 min 59 s, the job. Each test is killed by
+    # nextest at 10 minutes; plus 1.5 min of download and extract.
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
