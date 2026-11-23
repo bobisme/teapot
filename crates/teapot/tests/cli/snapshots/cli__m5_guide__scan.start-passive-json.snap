@@ -59,6 +59,11 @@ expression: body
     },
     "passive": {
       "checked": 2,
+      "history": {
+        "exhausted": true,
+        "stopped_pages": 0,
+        "unreadable": 0
+      },
       "limited": false,
       "skipped": 0
     },

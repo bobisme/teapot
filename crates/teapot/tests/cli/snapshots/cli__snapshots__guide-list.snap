@@ -18,7 +18,7 @@ sessions      capture a login as a session, check it, and send requests as it
 authz         replay requests as two sessions and as nobody, then read the matrix
 macros        record a sequence, check what correlation explained, run and verify it
 crawl         crawl in scope over HTTP or in a browser, as a session, within a budget
-discovery     read the endpoints and parameters the proxy and the crawler saw
+sitemap       see endpoints with sitemap show and parameters with params list
 scan          plan, estimate and run a scan of history within a budget, then read what it found
 race          send one request many times at the same moment and see whether a one-time action works twice
 findings      read, verify and close findings, then export a report for the people who approved the test

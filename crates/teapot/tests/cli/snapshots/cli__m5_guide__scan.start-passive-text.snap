@@ -24,7 +24,7 @@ units              0
 units_left         -
 methods            command=-, points=0
 findings           by_severity=(critical=0, high=0, info=0, low=0, medium=0), ids=-, new=0, reported=0
-passive            checked=2, limited=false, skipped=0
+passive            checked=2, history=(exhausted=true, stopped_pages=0, unreadable=0), limited=false, skipped=0
 started            <time>
 ended              <time>
 Next: teapot findings list --job <job-1> --project <root>/p

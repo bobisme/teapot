@@ -426,6 +426,28 @@ pub struct ScanPassive {
     pub skipped: u64,
     /// Its flow limit stopped it with flows left.
     pub limited: bool,
+    /// What the replay could read. Null for jobs saved before this was tracked.
+    #[serde(default)]
+    pub history: Option<ScanPassiveHistory>,
+}
+
+/// Coverage of the passive replay's history query.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanPassiveHistory {
+    /// Rows the query could not evaluate and omitted.
+    pub unreadable: u64,
+    /// Pages that hit a query limit. The replay follows their cursors when possible.
+    pub stopped_pages: u64,
+    /// The replay reached the end of the selection.
+    pub exhausted: bool,
+}
+
+impl ScanPassiveHistory {
+    /// Whether the replay could evaluate the entire selection.
+    #[must_use]
+    pub const fn complete(self) -> bool {
+        self.exhausted && self.unreadable == 0
+    }
 }
 
 /// A scan: what `scan start`, `scan status` and `scan stop` answer, and the
@@ -449,7 +471,7 @@ pub struct ScanReport {
     pub complete: bool,
     /// Why it is not complete: `stopped`, `pass-stop`, `budget`,
     /// `refused-limit`, `failed`, `interrupted`, `blocked-endpoints`,
-    /// `running`; null when complete.
+    /// `running`, `passive-history`, `passive-unavailable`; null when complete.
     pub incomplete: Option<String>,
     /// The session it sends as, and where the choice came from.
     pub session: SessionUsed,
@@ -514,13 +536,16 @@ impl Command for ScanStart {
         "scan",
     )
     .about(
-        "Starts a scan job over flows of history and returns its job id at once; the scan runs in the \
-         engine. --wait follows it to the end and prints its result; Ctrl-C stops the waiting, not the \
-         scan (`teapot scan stop` stops it). What is scanned: a flow id (that flow's endpoint), a URL \
-         (the in-scope flows under that prefix; with none the scan is refused and the fix is `teapot \
-         crawl start`: a scan never crawls on its own), or a filter of `flows list`; nothing: every \
-         in-scope flow. Flows teapot sent itself are never seeds. One representative flow per endpoint \
-         shape is tested. The plan: the insertion points of each representative (`[scan] headers` \
+        "A scan tests only endpoints already in history. Browse through the proxy or use `teapot \
+         crawl start` to record pages. To record a POST form, submit it through the proxy, send the \
+         form with `teapot requests send`, or import a HAR with `teapot flows import`. Confirm the POST \
+         is in history with `teapot flows list method:POST`.\n\n\
+         Starts a scan job in the engine and returns its job id. --wait follows it to completion \
+         and prints its result. Ctrl-C ends the wait. Use `teapot scan stop` to stop the scan. \
+         Select a flow id (that flow's endpoint), a URL (the in-scope flows under that prefix), or \
+         a `flows list` filter. With no selection, the scan uses every in-scope flow. Bulk selections \
+         skip flows from scans, fuzzing, races and minimisation. One representative flow per \
+         endpoint shape is tested. The plan: the insertion points of each representative (`[scan] headers` \
          adds header points) of the classes the profile or --points selects, times the active checks \
          of the profile (--checks limits them by id or family). --profile quick tests query, body and \
          path points; standard every class, ambient points once per host and session; thorough \
@@ -533,8 +558,9 @@ impl Command for ScanStart {
          endpoints are tested unless --methods all, which repeats state-changing requests; the \
          result always says how many points were skipped for their method and the command that \
          includes them. A scan that sends needs --yes off a terminal (a dry run and --passive alone \
-         send nothing and do not). --passive runs the passive checks over the same \
-         flows (it sends nothing); alone, only them. Every request is admitted in the job (budget, \
+         send nothing and do not). --passive runs passive checks again over the selected history. \
+         Alone, it sends nothing. Enabled passive checks also run on capture. See those findings \
+         with `teapot findings list`. Every request is admitted in the job (budget, \
          stop, window, the per-host rate and concurrency of [jobs]) and sent by the session sender, \
          so the scope and the pass decide and a unit is spent; a refused request costs nothing and \
          is counted by reason; an answer that is a challenge is blocked, never content, and a host \
@@ -545,7 +571,8 @@ impl Command for ScanStart {
          beside the pass's units left and sends nothing. A scan that cannot finish inside the units \
          left even when nothing reacts is refused whole (ceiling-reached). With --wait the exit is 3 \
          when the scan is incomplete (stopped, a pass stop, the budget before the plan finished, \
-         more than half the endpoints blocked) or, with --fail-on SEVERITY, when an open finding of \
+         more than half the endpoints blocked, or passive replay could not check all selected \
+         history) or, with --fail-on SEVERITY, when an open finding of \
          this scan is that severity or worse. --sessions names the sessions the authorization check \
          compares. --macro NAME --step N scans step N of a recorded macro instead of flows of \
          history (no target, --passive or --sessions with it): the steps before it run first in the \

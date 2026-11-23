@@ -1095,6 +1095,56 @@ fn method_advice(report: &ScanReport) -> Option<Advice> {
     })
 }
 
+fn passive_advice(report: &ScanReport) -> Option<Advice> {
+    let Some(passive) = report.passive else {
+        return (report.incomplete.as_deref() == Some("passive-unavailable")).then(|| {
+            Advice::new(
+                AdviceLevel::Warn,
+                "passive-unavailable",
+                "Passive replay did not produce a result. Check the project store and engine logs.",
+            )
+            .with_command("teapot projects verify")
+        });
+    };
+    let history = passive.history?;
+    if history.unreadable > 0 {
+        return Some(
+            Advice::new(
+                AdviceLevel::Warn,
+                "unreadable-flows",
+                format!(
+                    "Passive replay is incomplete. It could not read {} history row(s).",
+                    history.unreadable
+                ),
+            )
+            .with_command("teapot projects verify"),
+        );
+    }
+    if !history.exhausted && report.state == "completed" {
+        return Some(Advice::new(
+            AdviceLevel::Warn,
+            "passive-history-incomplete",
+            "Passive replay stopped before reaching the end of history. Try a narrower filter.",
+        ));
+    }
+    if !history.complete() || passive.checked > 0 || !report.complete {
+        return None;
+    }
+    let message = if passive.skipped == 0 {
+        "No flows matched the passive scan's selection."
+    } else {
+        "The passive scan skipped every matching flow. Check the scope and flow origins."
+    };
+    Some(Advice::new(
+        AdviceLevel::Info,
+        "passive-no-flows",
+        format!(
+            "{message} Enabled passive checks also run on capture. See their findings with \
+             `teapot findings list`."
+        ),
+    ))
+}
+
 fn dry_run(prepared: &Prepared) -> Reply<ScanReport> {
     let report = prepared.report.clone();
     let plan = &prepared.job.plan;
@@ -1376,6 +1426,9 @@ async fn start(ctx: &EngineCtx, args: ScanStartArgs) -> Result<Reply<ScanReport>
     if let Some(note) = method_advice(&report) {
         notes.push(note);
     }
+    if let Some(note) = passive_advice(&report) {
+        notes.push(note);
+    }
     if !args.wait {
         notes.push(Advice::new(
             AdviceLevel::Info,
@@ -1544,6 +1597,9 @@ fn status(ctx: &impl JobsCtx, args: &ScanStatusArgs) -> Result<Reply<ScanReport>
         ));
     }
     if let Some(note) = method_advice(&report) {
+        reply = reply.advise(note);
+    }
+    if let Some(note) = passive_advice(&report) {
         reply = reply.advise(note);
     }
     Ok(reply.next(format!("teapot findings list --job {id}")))

@@ -556,6 +556,18 @@ expression: pretty(schema)
             "minimum": 0,
             "type": "integer"
           },
+          "history": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ScanPassiveHistory"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "What the replay could read. Null for jobs saved before this was tracked."
+          },
           "limited": {
             "description": "Its flow limit stopped it with flows left.",
             "type": "boolean"
@@ -571,6 +583,33 @@ expression: pretty(schema)
           "checked",
           "skipped",
           "limited"
+        ],
+        "type": "object"
+      },
+      "ScanPassiveHistory": {
+        "description": "Coverage of the passive replay's history query.",
+        "properties": {
+          "exhausted": {
+            "description": "The replay reached the end of the selection.",
+            "type": "boolean"
+          },
+          "stopped_pages": {
+            "description": "Pages that hit a query limit. The replay follows their cursors when possible.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unreadable": {
+            "description": "Rows the query could not evaluate and omitted.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "unreadable",
+          "stopped_pages",
+          "exhausted"
         ],
         "type": "object"
       },
@@ -808,7 +847,7 @@ expression: pretty(schema)
             "description": "The findings it reported."
           },
           "incomplete": {
-            "description": "Why it is not complete: `stopped`, `pass-stop`, `budget`,\n`refused-limit`, `failed`, `interrupted`, `blocked-endpoints`,\n`running`; null when complete.",
+            "description": "Why it is not complete: `stopped`, `pass-stop`, `budget`,\n`refused-limit`, `failed`, `interrupted`, `blocked-endpoints`,\n`running`, `passive-history`, `passive-unavailable`; null when complete.",
             "type": [
               "string",
               "null"

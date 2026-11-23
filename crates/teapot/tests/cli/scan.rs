@@ -137,8 +137,15 @@ impl World {
         let out = w.run(&["projects", "init"]);
         assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
         w.write_pass(ceiling);
-        let pass = w.pass_path();
-        let (exit, value) = w.json(&[
+        w.start();
+        let (exit, value) = w.json(&["scope", "add", "127.0.0.1"]);
+        assert_eq!(exit, 0, "{value:#}");
+        w
+    }
+
+    fn start(&self) {
+        let pass = self.pass_path();
+        let (exit, value) = self.json(&[
             "proxy",
             "start",
             "--detach",
@@ -148,9 +155,6 @@ impl World {
             &pass.to_string_lossy(),
         ]);
         assert_eq!(exit, 0, "{value:#}");
-        let (exit, value) = w.json(&["scope", "add", "127.0.0.1"]);
-        assert_eq!(exit, 0, "{value:#}");
-        w
     }
 
     fn root(&self) -> &Path {
@@ -422,6 +426,113 @@ fn a_url_with_no_history_exits_1_naming_crawl_start() {
         fix.starts_with(&format!("teapot crawl start {url}")),
         "{fix}"
     );
+}
+
+#[test]
+fn a_passive_scan_replays_in_scope_history_and_explains_zero() {
+    let w = World::new(1_000);
+    let before = w.requests();
+    let (exit, empty) = w.scan(&["start", "--passive", "--wait"]);
+    assert_eq!(exit, 0, "{empty:#}");
+    assert_eq!(empty["scan"]["passive"]["checked"], 0, "{empty:#}");
+    assert_eq!(empty["scan"]["passive"]["skipped"], 0, "{empty:#}");
+    let note = empty["advice"]
+        .as_array()
+        .expect("advice")
+        .iter()
+        .find(|a| a["type"] == "passive-no-flows")
+        .expect("empty replay advice");
+    let message = note["message"].as_str().expect("message");
+    assert!(message.contains("No flows matched"), "{message}");
+    assert!(message.contains("run on capture"), "{message}");
+
+    let status = w.run(&["scan", "status", "--format", "text"]);
+    assert_eq!(code(&status), 0, "{}", stderr(&status));
+    assert!(
+        format!("{}{}", stdout(&status), stderr(&status)).contains("No flows matched"),
+        "{}",
+        stdout(&status)
+    );
+
+    w.import("/hello");
+    let (exit, replayed) = w.scan(&["start", "--passive", "--wait"]);
+    assert_eq!(exit, 0, "{replayed:#}");
+    assert_eq!(replayed["scan"]["passive"]["checked"], 1, "{replayed:#}");
+    assert_eq!(replayed["scan"]["passive"]["skipped"], 0, "{replayed:#}");
+    assert!(
+        !replayed["advice"]
+            .as_array()
+            .expect("advice")
+            .iter()
+            .any(|a| a["type"] == "passive-no-flows"),
+        "{replayed:#}"
+    );
+    assert_eq!(w.requests(), before, "the passive replay sent nothing");
+}
+
+#[test]
+fn passive_replay_reports_unreadable_history_across_pages() {
+    let w = World::new(1_000);
+    let before = w.requests();
+    let stop = w.run(&["proxy", "stop", "--timeout", "10"]);
+    assert_eq!(code(&stop), 0, "{}", stderr(&stop));
+    let unreadable = i64::try_from(teapot_store::query::DEFAULT_SCAN_FLOWS).expect("limit") + 1;
+    {
+        let dir = teapot_store::project::ProjectDir::new(w.project());
+        let acquired = dir.acquire("test").expect("stopped project");
+        let conn = teapot_store::open::open_write(&dir, &acquired.lock).expect("open");
+        // This version cannot decode this origin. Put a full residual
+        // evaluation page of these rows before any readable match.
+        conn.execute(
+            "WITH RECURSIVE rows(n) AS (
+                VALUES(1) UNION ALL SELECT n + 1 FROM rows WHERE n < ?1
+             )
+             INSERT INTO flows (state, origin, provenance, started_at, scheme, host, host_rev,
+                                port, method, path)
+             SELECT 'complete', 'future-origin', 'recorded', n, 'http', '127.0.0.1', '1.0.0.721',
+                    ?2, 'GET', '/hello' FROM rows",
+            [unreadable, i64::from(w.port())],
+        )
+        .expect("insert unreadable rows");
+    }
+    w.start();
+
+    let check_history = |report: &Value, checked: u64| {
+        assert_eq!(
+            report["scan"]["incomplete"], "passive-history",
+            "{report:#}"
+        );
+        let passive = &report["scan"]["passive"];
+        assert_eq!(passive["checked"], checked, "{report:#}");
+        assert_eq!(passive["history"]["unreadable"], unreadable, "{report:#}");
+        assert_eq!(passive["history"]["stopped_pages"], 1, "{report:#}");
+        assert_eq!(passive["history"]["exhausted"], true, "{report:#}");
+        let advice = report["advice"].as_array().expect("advice");
+        assert!(!advice.iter().any(|a| a["type"] == "passive-no-flows"));
+        let warning = advice
+            .iter()
+            .find(|a| a["type"] == "unreadable-flows")
+            .expect("unreadable warning");
+        assert_eq!(warning["level"], "warn", "{warning:#}");
+        assert!(
+            warning["command"]
+                .as_str()
+                .is_some_and(|command| command.starts_with("teapot projects verify")),
+            "{warning:#}"
+        );
+    };
+    let (exit, defaults) = w.scan(&["start", "--passive", "--wait"]);
+    assert_eq!(exit, 3, "{defaults:#}");
+    check_history(&defaults, 0);
+
+    w.import("/hello");
+    let (exit, mixed) = w.scan(&["start", "path~/hello/", "--passive", "--wait"]);
+    assert_eq!(exit, 3, "{mixed:#}");
+    check_history(&mixed, 1);
+    let (exit, status) = w.scan(&["status"]);
+    assert_eq!(exit, 0, "{status:#}");
+    check_history(&status, 1);
+    assert_eq!(w.requests(), before, "passive replays sent nothing");
 }
 
 #[test]
