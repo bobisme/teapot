@@ -936,7 +936,7 @@ mod cross_rules {
             s
         };
         let blob = Headers::default().to_blob();
-        let rows: Vec<(u64, String, String, String, &'static str)> = (0..n + 3)
+        let mut rows = (0..n + 3)
             .map(|i| {
                 let (j, session, value) = if i < n {
                     (i, "alice", i)
@@ -954,41 +954,62 @@ mod cross_rules {
                     session,
                 )
             })
-            .collect();
+            .peekable();
+        // bn-3mwa: planted in chunks, one writer job each, with the
+        // statements prepared once. `run_on_writer` waits 30 s of real time
+        // for its job; the 300,009 rows as one job with a fresh prepare per
+        // row took 3 s here and over 30 s on the slow CI runner (`writer:
+        // Timeout`). A chunk of 5,000 flows is about 0.07 s here and about
+        // 1 s on one core shared with 12 busy processes, far inside the
+        // wait. Nothing reads the store until the watermark moves after the
+        // last chunk.
+        while rows.peek().is_some() {
+            let chunk: Vec<_> = rows.by_ref().take(5_000).collect();
+            let blob = blob.clone();
+            w.read(move |conn| {
+                let tx = conn.transaction().expect("tx");
+                {
+                    let mut node = tx
+                        .prepare(
+                            "INSERT OR IGNORE INTO sitemap_nodes (shape_key, scheme, host, port, \
+                             method, template, count, sessions) VALUES (?1, 'https', \
+                             'shop.example', 443, 'GET', ?2, 1, '[\"alice\",\"bob\"]')",
+                        )
+                        .expect("node statement");
+                    let mut flow = tx
+                        .prepare(
+                            "INSERT INTO flows (id, state, origin, provenance, started_at, scheme, \
+                             host, host_rev, port, method, path, query, status, noise, session) \
+                             VALUES (?1, 'complete', 'proxy', 'relayed', ?1, 'https', \
+                             'shop.example', 'elpmaxe.pohs', 443, 'GET', ?2, ?3, 200, 'none', ?4)",
+                        )
+                        .expect("flow statement");
+                    let mut message = tx
+                        .prepare(
+                            "INSERT INTO messages (flow_id, kind, method, target, version, \
+                             headers, raw_head, started_at) VALUES (?1, 'request', X'474554', ?2, \
+                             X'485454502f312e31', ?3, X'', ?1)",
+                        )
+                        .expect("message statement");
+                    for (id, path, query, key_template, session) in &chunk {
+                        let (key, template) = key_template.split_once('\t').expect("tab");
+                        let id = i64::try_from(*id).expect("id");
+                        node.execute((key, template)).expect("node");
+                        flow.execute((id, path, query, session)).expect("flow");
+                        message
+                            .execute((id, format!("{path}?{query}").into_bytes(), &blob))
+                            .expect("message");
+                    }
+                }
+                tx.commit().expect("commit");
+            });
+        }
         w.read(move |conn| {
-            let tx = conn.transaction().expect("tx");
-            for (id, path, query, key_template, session) in &rows {
-                let (key, template) = key_template.split_once('\t').expect("tab");
-                let id = i64::try_from(*id).expect("id");
-                tx.execute(
-                    "INSERT OR IGNORE INTO sitemap_nodes (shape_key, scheme, host, port, method, \
-                     template, count, sessions) VALUES (?1, 'https', 'shop.example', 443, \
-                     'GET', ?2, 1, '[\"alice\",\"bob\"]')",
-                    (key, template),
-                )
-                .expect("node");
-                tx.execute(
-                    "INSERT INTO flows (id, state, origin, provenance, started_at, scheme, host, \
-                     host_rev, port, method, path, query, status, noise, session) \
-                     VALUES (?1, 'complete', 'proxy', 'relayed', ?1, 'https', 'shop.example', \
-                     'elpmaxe.pohs', 443, 'GET', ?2, ?3, 200, 'none', ?4)",
-                    (id, path, query, session),
-                )
-                .expect("flow");
-                tx.execute(
-                    "INSERT INTO messages (flow_id, kind, method, target, version, headers, \
-                     raw_head, started_at) VALUES (?1, 'request', X'474554', ?2, X'485454502f312e31', ?3, \
-                     X'', ?1)",
-                    (id, format!("{path}?{query}").into_bytes(), &blob),
-                )
-                .expect("message");
-            }
-            tx.execute(
+            conn.execute(
                 "UPDATE sitemap_state SET watermark = ?1",
                 [i64::try_from(7 + n + 3).expect("n")],
             )
             .expect("watermark");
-            tx.commit().expect("commit");
         });
         let cross = cross_for(&w);
         let mut runs = 0u64;
