@@ -3,6 +3,13 @@
 # side by side, so the slowest test bounds the run instead of the slowest binary.
 
 [profile.default]
+# bn-1vd4: the milestone exit demonstration (one real scan of the whole
+# testbed, about 150 s of mostly real delays taken one at a time) is not part
+# of an ordinary run. `just exit-tests` runs it; CI runs it in a job of its
+# own on every code change. Every part of it has a fast test in the ordinary
+# run (notes/m5-exit.md, "Wall time"). Back into the ordinary run when a scan
+# overlaps endpoints (bn-1b46).
+default-filter = 'not test(/^m5_exit::/)'
 # A test running for 60 s is reported slow; at 5 periods (5 minutes) it is
 # killed and fails. That is the hang guard: no test needs a minute here, and the
 # CI runner is a few times slower than the 64-core workstation.
@@ -19,6 +26,12 @@ fail-fast = false
 # the first nextest run there took 1228 s on 4 test threads, about the sum of
 # the tests' times divided by 4. Twice as many threads as cores. A JUnit file
 # with every test's time, uploaded by the workflow, shows what to cut next.
+# The exit demonstration alone: 150 s on the workstation, more on a 4-core
+# runner; killed at 10 minutes instead of 5.
+[[profile.default.overrides]]
+filter = 'test(/^m5_exit::/)'
+slow-timeout = { period = "120s", terminate-after = 5 }
+
 [profile.ci]
 test-threads = 8
 

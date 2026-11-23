@@ -1277,6 +1277,7 @@ Two names for what ships: M1 and M2 together are the **capture preview** (HTTP/1
 - Suites: false positives on the clean pages and the jitter endpoint, budget and containment of every M5 job, credential leakage of every M5 output, CLI snapshots, schemas and the five guide topics (scan, findings, leads, fuzz, checks).
 - Carried from M4 review and benchmarks: `params list` by name on a covering index; `shape:` narrowing through `flows.shape_key`; `macros check` flags a stale literal; the browser crawl as a header session; the gate extracts a request's names once.
 - Exit: `teapot scan start --wait` against the testbed finds every planted issue with no false positives on its clean pages or its jittery endpoint; the run stays inside its request budget; each finding's reproduction passes `--verify`; `flows race` finds the coupon race.
+- **Done 2026-11-23.** The record is `notes/m5-exit.md`: each criterion with the run of the real binary that shows it (`crates/teapot/tests/cli/m5_exit.rs`, run by `just exit-tests` and by CI, on the loopback testbed, unenforced: playpen cannot enforce a loopback pass), the five identity and reproduction defects the first exit run found and their fixes, the TUI pass, the agent trial from `--help` alone, the browser tests with playpen, the decisions made on the way, and what went to M6 (bn-pze0).
 
 **M6. Harden and widen.**
 
