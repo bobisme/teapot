@@ -467,14 +467,24 @@ fn a_history_replay_is_bounded_cancellable_and_sends_nothing() {
 ///
 /// `lab.b-burn` spends its time in `string.rep`, which no instruction hook
 /// interrupts: a cancelled call ends only at the next hook, up to
-/// `INSTRUCTION_STEP` (1000) instructions, about 200 calls, later. At 16 KiB
-/// a call that stretch is a few milliseconds of CPU, so the time budget
-/// ends the check long before its 100 000 instructions and the check state
-/// stops within its bound after the cancel (watchdog `CHECK_BOUND`, 2 s of
-/// real time). bn-3mwa: at 1 MiB that stretch was about 0.3 s of CPU in a
-/// debug build, so a machine seven times slower crossed the 2 s bound: the
-/// state was replaced as stuck, the script disabled, and the follower ran
-/// no lab check on the remaining flows.
+/// `INSTRUCTION_STEP` (1000) instructions, about 200 calls, later. At 128 KiB
+/// a call that stretch is about 25 MiB of writes, milliseconds of CPU, so
+/// the check state stops within its bound after the cancel (watchdog
+/// `CHECK_BOUND`, 2 s of real time) even on one core shared with 30 busy
+/// processes, while its 100 000 instructions take longer than
+/// [`BURN_TIME_MS`] on a fast machine (all 30 calls end by time there): the
+/// time budget ends it.
+/// bn-3mwa: at 1 MiB that stretch was about 0.3 s of CPU in a debug build,
+/// so a machine seven times slower crossed the 2 s bound: the state was
+/// replaced as stuck, the script disabled, and the follower ran no lab
+/// check on the remaining flows.
+///
+/// The time budget is [`BURN_TIME_MS`], not less: it is real time from the
+/// submit, so it also holds the wait for the Lua thread to be scheduled.
+/// bn-3mwa: at 50 ms, on one core shared with 20 busy processes, that wait
+/// alone ended some calls of `lab.c-send` (which returns at once) and of
+/// `lab.a-spin` (about 1 ms of CPU) as timeouts, and their counters fell
+/// short of the cause each one is there to show.
 fn burners(method: &str) -> String {
     format!(
         r#"local t = require("teapot")
@@ -485,7 +495,7 @@ t.check.passive{{
 t.check.passive{{
   id = "lab.b-burn", title = "Burns time in native calls", severity = "info", methods = {{ "{method}" }},
   run = function(flow)
-    for _ = 1, 1000000000 do local s = string.rep("a", 16 * 1024) end
+    for _ = 1, 1000000000 do local s = string.rep("a", 128 * 1024) end
   end,
 }}
 t.check.passive{{
@@ -507,13 +517,21 @@ t.check.passive{{
     )
 }
 
+/// The time budget of the burners' runs: a quarter of a second, well above
+/// a scheduler's wait on a loaded machine (no call of `lab.a-spin`,
+/// `lab.c-send` or `lab.e-count` ended by it with 20 or 30 busy processes on
+/// the core) and below the CPU `lab.b-burn` needs to reach
+/// its instruction limit on a fast machine.
+const BURN_TIME_MS: u64 = 250;
+
 /// Runs `n` flows through an engine with `scripts`; the writer's numbers.
 fn capture_run(n: u64, method: &str, after: impl FnOnce(&Running)) -> (u64, u64, u64) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let testbed = Testbed::start().expect("testbed");
     let origin = testbed.http_addr();
     let script = burners(method);
-    let checks = format!("passive-instructions = 100000\npassive-time-ms = 50\n{NO_QUARANTINE}");
+    let checks =
+        format!("passive-instructions = 100000\npassive-time-ms = {BURN_TIME_MS}\n{NO_QUARANTINE}");
     let project = layout(tmp.path(), &checks, &[("burners", &script)]);
     let engine = Running::start(tmp.path(), &project);
     engine.ok("scope.add", &json!({"target": "127.0.0.1"}));
