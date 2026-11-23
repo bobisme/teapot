@@ -12,9 +12,10 @@ name: Browser tests
 #     runner-images tracker has no promise either way. The "user namespaces"
 #     step probes, tries the one documented sysctl on this ephemeral VM, probes
 #     again, and fails with a clear message if they still do not work.
-#   - that the Playwright install below gives the revision the lab expects. It
-#     installs the latest Chromium on purpose: a nightly that meets a new Chromium
-#     before the engagement does is the point of it.
+#   - that a Playwright install of the pinned version (PLAYWRIGHT_VERSION below)
+#     works on the hosted image. The version is pinned on purpose (bn-3lki): a red
+#     nightly then points at teapot, not at a new npm release that nobody reviewed.
+#     A newer Chromium is met by bumping the pin deliberately (notes/browser-tests.md).
 # The first run by hand (Actions, "Browser tests", Run workflow) is the check.
 on:
   schedule:
@@ -39,28 +40,60 @@ jobs:
     name: real-Chromium tests
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      # The one place the Playwright version is written. 1.65.1 is the release whose
+      # Chromium (Chrome for Testing 159.0.8154.6, revision 1255) run 45175973444
+      # downloaded. To bump it, see "Bumping the Playwright pin" in notes/browser-tests.md.
+      PLAYWRIGHT_VERSION: "1.65.1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0 (the branch; it sets the toolchain itself)
 
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: just,cargo-nextest
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
 
       # Playwright's Chromium and headless shell, with the system libraries
       # they need, into ~/.cache/ms-playwright (where teapot looks). Downloaded
-      # by the job, not by the tests.
+      # by the job, not by the tests. The version is pinned (PLAYWRIGHT_VERSION).
       - name: Install Chromium
-        run: npx --yes playwright install --with-deps chromium chromium-headless-shell
+        run: npx --yes playwright@"$PLAYWRIGHT_VERSION" install --with-deps chromium chromium-headless-shell
+
+      # The runner image has browsers of its own (Edge, Chrome) on PATH, and teapot
+      # prefers a browser on PATH to Playwright's cache. So name the Playwright
+      # build explicitly: scripts/browser-tests.sh reads BROWSER_TESTS_CHROMIUM,
+      # puts it first for every test, and prints it as "browser-tests: Chromium: ...".
+      # The image's browsers are left alone. Playwright has no "print the path"
+      # command, so glob the cache the way teapot's discovery does
+      # (chromium-<revision>/chrome-linux64/chrome, or chrome-linux/chrome) and
+      # insist on exactly one match: a fresh runner has one revision.
+      - name: Name the Chromium to test
+        run: |
+          shopt -s nullglob
+          cache="${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}"
+          found=( "$cache"/chromium-*/chrome-linux64/chrome "$cache"/chromium-*/chrome-linux/chrome )
+          if [ "${#found[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one Playwright Chromium under $cache/chromium-*/, found ${#found[@]}: ${found[*]:-none}"
+            exit 1
+          fi
+          chrome=${found[0]}
+          echo "Playwright $PLAYWRIGHT_VERSION Chromium: $chrome"
+          "$chrome" --version
+          echo "BROWSER_TESTS_CHROMIUM=$chrome" >> "$GITHUB_ENV"
 
       # The private-network labs need unprivileged user namespaces. This lifts
       # the AppArmor restriction on this runner VM only (it is thrown away after
       # the job); the recipe itself never needs sudo.
+      # Decided to keep (bn-3lki): the sysctl changes a throwaway VM and nothing
+      # else; the private-network test cannot run without user namespaces; and the
+      # probe after it fails the job with a clear message if the sysctl did not
+      # work, so a runner that changes again is reported, not skipped. The
+      # `|| true` only lets that probe, not sudo's own exit code, decide.
       - name: User namespaces
         run: |
           probe() { unshare -Urnpm --fork --mount-proc true; }
@@ -76,7 +109,7 @@ jobs:
         env:
           BROWSER_TESTS_ALLOW_UNSUPPORTED: "1"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: browser-tests-log
