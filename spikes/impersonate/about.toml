@@ -1,0 +1,20 @@
+# Proposed cargo-about acceptance set for this isolated graph. Production also
+# needs the BoringSSL attribution described in RESULTS.md because btls-sys only
+# declares its Rust wrapper's MIT licence in Cargo.toml.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+]
+private = { ignore = true }
+ignore-dev-dependencies = true
+ignore-build-dependencies = false
+ignore-transitive-dependencies = false
+targets = ["x86_64-unknown-linux-gnu"]
+
