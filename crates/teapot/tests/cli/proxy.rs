@@ -275,7 +275,13 @@ case "$1" in
 --version) echo "playpen 0.1.0"; exit 0 ;;
 doctor) echo '{doctor}'; [ "{ok}" = yes ]; exit $? ;;
 run)
-  if [ "$2" = "--help" ]; then echo "Usage: playpen run --pass P --only L --host H --expose D --report R --display -- CMD"; exit 0; fi
+  if [ "$2" = "--help" ]; then
+    # Like clap under CLICOLOR_FORCE: every flag in escapes, even into a pipe (bn-3huj).
+    b=""; e=""
+    if [ -n "$CLICOLOR_FORCE" ]; then b="$(printf '\033[1m')"; e="$(printf '\033[0m')"; fi
+    printf 'Usage: playpen run %s--pass%s P %s--only%s L %s--host%s H %s--expose%s D %s--report%s R %s--display%s -- CMD\n' "$b" "$e" "$b" "$e" "$b" "$e" "$b" "$e" "$b" "$e" "$b" "$e"
+    exit 0
+  fi
   shift
   report=""
   while [ $# -gt 0 ]; do
@@ -772,6 +778,42 @@ fn foreground_run(world: &World, extra: &[&str]) -> (Value, String) {
     world.assert_gone(&engine);
     world.assert_no_leftovers();
     (engine, err)
+}
+
+/// bn-3huj: a person with `CLICOLOR_FORCE=1` in the shell has a playpen that
+/// colours its help into a pipe; teapot must still find the flags and run
+/// enforced, not report playpen-too-old.
+#[test]
+fn forced_colour_in_the_environment_does_not_make_playpen_too_old() {
+    let world = World::new();
+    world.fake_playpen(true);
+    world.attach_pass("");
+    let mut cmd = world.command(&[
+        "proxy",
+        "start",
+        "--detach",
+        "--listen",
+        "127.0.0.1:0",
+        "--json",
+    ]);
+    cmd.env("CLICOLOR_FORCE", "1")
+        .env("CARGO_TERM_COLOR", "always");
+    let out = cmd.output().expect("teapot runs");
+    assert_eq!(code(&out), 0, "{} {}", stdout(&out), stderr(&out));
+    let last = stdout(&out)
+        .lines()
+        .rev()
+        .find(|l| l.starts_with('{'))
+        .expect("json")
+        .to_owned();
+    let value: Value = serde_json::from_str(&last).expect("json");
+    let engine = value["proxy"]["engine"].clone();
+    assert_eq!(engine["enforced"], true, "{engine:#}");
+    assert!(!stderr(&out).contains("too old"), "{}", stderr(&out));
+    let stopped = world.stop();
+    assert_eq!(stopped["stopped"], true);
+    world.assert_gone(&engine);
+    world.assert_no_leftovers();
 }
 
 #[test]

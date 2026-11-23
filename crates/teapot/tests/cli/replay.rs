@@ -473,7 +473,7 @@ fn steady_text(text: &str) -> String {
 }
 
 fn ports_as_text(value: &Value, port: u16) -> Value {
-    let text = value.to_string().replace(&port.to_string(), "PORT");
+    let text = crate::port_text::unport(&value.to_string(), port, "PORT");
     serde_json::from_str(&text).expect("json")
 }
 
@@ -552,7 +552,7 @@ fn dry_run_sends_nothing(engine: &Engine, server: &Server, port: u16) {
     );
     insta::assert_snapshot!(
         "dry_run_text",
-        stdout(&text).replace(&port.to_string(), "PORT")
+        crate::port_text::unport(&stdout(&text), port, "PORT")
     );
     assert!(server.requests().is_empty(), "a dry run reached the server");
 }

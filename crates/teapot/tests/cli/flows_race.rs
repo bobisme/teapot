@@ -450,8 +450,8 @@ fn a_race_over_the_ceiling_is_refused_whole() {
 fn text_and_json_snapshots_of_a_dry_run_and_a_safe_race() {
     let w = World::new(1000);
     let id = w.import("POST", &format!("{SAFE}/cli-snap/redeem"));
-    let port = w.port().to_string();
-    let unport = |text: String| text.replace(&port, "PORT");
+    let port = w.port();
+    let unport = |text: String| crate::port_text::unport(&text, port, "PORT");
     let dry = [
         "flows",
         "race",
