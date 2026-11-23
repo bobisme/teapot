@@ -74,7 +74,7 @@ use teapot_lua::api::check_ctx::{
     ActiveCall, CheckOp, CheckResponse, CheckValue, GivenBaseline, MAX_BODY, MAX_REPORTS,
     PointEdit, ReportRequest, ResponseClass, TIMING_PROBES, TimingRequest, TimingResult,
 };
-use teapot_lua::error::Reason;
+use teapot_lua::error::{ErrorKind, Reason};
 use teapot_lua::handoff::{BodyState, FlowSnapshot};
 use teapot_lua::ops::{
     Caller, Job, JobError, JobId, JobKind, JobResult, OpError, OpRequest, OpResult, OpValue,
@@ -390,6 +390,8 @@ struct RunState {
     ended: Option<JobEnded>,
     /// bn-bgg0: `ctx:timing` probes admitted (against `TIMING_PROBES`).
     timing: u32,
+    /// bn-2evr: the last `not-in-check` the run was answered with.
+    last_refusal: Option<OpError>,
 }
 
 impl RunState {
@@ -458,7 +460,7 @@ pub fn refusal(engine: &EngineCtx, job: JobId, request: &OpRequest) -> Option<Op
     if matches!(request, OpRequest::Check(_) | OpRequest::Findings(_)) {
         return None;
     }
-    active(job)?;
+    let call = active(job)?;
     // Only a `t.cmd` needs the list of read-only commands.
     let commands = if matches!(request, OpRequest::Cmd { .. }) {
         crate::checks::passive::read_only_commands(engine)
@@ -470,7 +472,10 @@ pub fn refusal(engine: &EngineCtx, job: JobId, request: &OpRequest) -> Option<Op
         OpRequest::Cmd { name, .. } => format!("t.cmd(\"{name}\")"),
         _ => api.to_owned(),
     };
-    Some(not_in_check(&api))
+    let error = not_in_check(&api);
+    // bn-2evr: kept, so a run that ends on it uncaught is named by its reason.
+    state(&call).last_refusal = Some(error.clone());
+    Some(error)
 }
 
 /// The `not-in-check` error of `api` in an active check's run.
@@ -549,6 +554,17 @@ pub async fn run_active(cx: &Cx, engine: &EngineCtx, run: ActiveRun) -> ActiveOu
     guard.done = true;
     drop(guard);
     let mut st = state(&registered);
+    // bn-2evr: Lua hands the host a raised table as its text only. A run that
+    // ends on the error text of its own `not-in-check` ends as that refusal,
+    // so the scan names its reason (a script's passive call does the same).
+    let result = match (result, st.last_refusal.take()) {
+        (Err(JobError::Script(e)), Some(refused))
+            if e.kind == ErrorKind::Runtime && e.message.ends_with(&refused.message) =>
+        {
+            Err(JobError::Refused(refused))
+        }
+        (result, _) => result,
+    };
     ActiveOutcome {
         lua_job: id,
         result,
