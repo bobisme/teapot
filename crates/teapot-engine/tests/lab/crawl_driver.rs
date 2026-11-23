@@ -443,6 +443,78 @@ fn a_quiet_page_still_waits_the_idle_time_once() {
     peer.finish(driver);
 }
 
+/// A request of document `loader`.
+fn request_of(id: &str, kind: &str, loader: &str) -> Vec<u8> {
+    ev(
+        "Network.requestWillBeSent",
+        &json!({"requestId": id, "loaderId": loader, "type": kind,
+                "request": {"url": format!("https://app.test/{id}")}}),
+    )
+}
+
+/// bn-m7gj: a request in flight when the main frame moves to a new document is
+/// cancelled, and Chromium sends no `loadingFailed` for it (a held long-poll,
+/// seen with real Chromium on the testbed's live view). Counting it made every
+/// later page of the browser never-quiet. The new document's own requests
+/// still count.
+#[test]
+fn a_request_of_a_replaced_document_is_not_in_flight() {
+    let mut loads = 0;
+    let (mut driver, peer) = start(quick(), move |method, msg| {
+        (method == "Page.navigate").then(|| {
+            loads += 1;
+            let loader = format!("L{loads}");
+            let doc = format!("D{loads}");
+            let commit = ev(
+                "Page.frameNavigated",
+                &json!({"frame": {"id": "F1", "loaderId": loader, "url": msg["params"]["url"]}}),
+            );
+            let reply = Reply::ok(json!({"frameId": "F1", "loaderId": loader}))
+                .then(request_of(&doc, "Document", &loader))
+                .then(commit);
+            let reply = match loads {
+                // The first document's poll: never answered.
+                1 => reply
+                    .then(finished(&doc))
+                    .then(request_of("P1", "Fetch", &loader)),
+                // The second document is still loading, and it starts a
+                // request that is never answered either.
+                2 => reply.then(request_of("N1", "Fetch", &loader)),
+                _ => reply,
+            };
+            reply.then(ev("Page.loadEventFired", &json!({"timestamp": 1.0})))
+        })
+    });
+    driver.navigate("https://app.test/live").expect("navigate");
+    assert_eq!(driver.in_flight(), 1, "the poll");
+    driver.navigate("https://app.test/next").expect("navigate");
+    assert_eq!(driver.in_flight(), 2, "D2 and N1, not P1");
+    // D2 ends; N1 never does: the page is busy, P1 or not.
+    let t0 = peer.now();
+    peer.at(Duration::from_millis(300), finished("D2"));
+    let busy = driver
+        .wait_quiet(Duration::from_millis(500), Duration::from_secs(2))
+        .expect("quiet");
+    assert!(!busy.quiet);
+    assert_eq!(busy.in_flight, 1, "N1");
+    assert_eq!(peer.since(t0), Duration::from_secs(2));
+    // A third document: N1 goes the way of P1, and only D3 is left.
+    driver.navigate("https://app.test/last").expect("navigate");
+    assert_eq!(driver.in_flight(), 1, "D3");
+    let t1 = peer.now();
+    peer.at(Duration::from_millis(300), finished("D3"));
+    let quiet = driver
+        .wait_quiet(Duration::from_millis(500), Duration::from_secs(5))
+        .expect("quiet");
+    assert!(quiet.quiet, "{quiet:?}");
+    assert_eq!(quiet.in_flight, 0);
+    // D3's end plus the idle time; one look late at most.
+    let at = peer.since(t1);
+    assert!(at >= Duration::from_millis(800), "{at:?}");
+    assert!(at <= Duration::from_millis(800) + TICK * 2, "{at:?}");
+    peer.finish(driver);
+}
+
 #[test]
 fn a_page_that_never_goes_quiet_ends_at_max() {
     let (mut driver, peer) = start(quick(), |method, msg| {

@@ -17,7 +17,6 @@
   var cfg = null;
   var cfgWait = null;
   var epoch = 0;
-  var timer = null;
   var shown = null;
 
   function rev(s) {
@@ -242,17 +241,19 @@
     });
   }
 
-  // A view that never goes network-quiet: it asks the server again 300 ms
-  // after each answer, until the route changes.
+  // A view that never goes network-quiet: the server holds each answer
+  // (LIVE_HOLD_MS in spa.rs) and the view asks again as soon as it has one,
+  // until the route changes. No timer between asks: a slow browser would
+  // stretch the pause into a quiet gap (bn-m7gj).
   function live(my) {
     view.innerHTML = '<h2 id="live-title">Live</h2><p id="tick">waiting</p>';
     function again() {
-      call('pulse').then(function (res) {
+      call('pulse', { query: '?wait=200' }).then(function (res) {
         if (!good(res, my)) {
           return;
         }
         byId('tick').textContent = 'tick ' + res.body.tick;
-        timer = setTimeout(again, 300);
+        again();
       });
     }
     again();
@@ -295,10 +296,6 @@
     }
     shown = location.href;
     epoch += 1;
-    if (timer) {
-      clearTimeout(timer);
-      timer = null;
-    }
     var my = epoch;
     if (location.hash === '#/help') {
       help();
