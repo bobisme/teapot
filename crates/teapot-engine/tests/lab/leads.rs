@@ -892,6 +892,37 @@ mod cross_rules {
         );
     }
 
+    /// bn-3li3: `settled` (what `leads list --wait` waits on for the cross
+    /// rules) follows the walk once what it read is raised, and never passes
+    /// the site map's watermark: a flow stored but not folded is not settled
+    /// until the map has folded it and the walk has had its pass.
+    #[test]
+    fn settled_follows_the_walk_and_never_passes_the_site_map() {
+        let w = world();
+        let cross = cross_for(&w);
+        assert_eq!(cross.settled(), 0);
+        plant(&w, 7, Some("alice"), "/orders/1001", None);
+        cross.run(&w.leads, scope()).expect("run");
+        assert_eq!(cross.settled(), 7);
+        // Bob's flow is stored; the site map has not folded it.
+        plant(&w, 8, Some("bob"), "/orders/1003", None);
+        let fold = |to: i64| {
+            w.read(move |conn| {
+                conn.execute("UPDATE sitemap_state SET watermark = ?1", [to])
+                    .expect("watermark");
+            });
+        };
+        fold(7);
+        let held = cross.run(&w.leads, scope()).expect("run");
+        assert_eq!((held.flows, cross.settled()), (0, 7));
+        assert_eq!(cross_leads(&w).len(), 0);
+        // Folded: walked, its lead raised, settled.
+        fold(8);
+        let ran = cross.run(&w.leads, scope()).expect("run");
+        assert_eq!((ran.flows, ran.raised, cross.settled()), (1, 1, 8));
+        assert_eq!(cross_leads(&w).len(), 1);
+    }
+
     #[test]
     fn an_endpoint_with_many_parameters_keeps_the_cap_and_counts_the_rest() {
         let w = world();
@@ -1153,6 +1184,10 @@ end)
         }
 
         fn ok(&self, command: &str, args: &Value) -> Value {
+            self.envelope(command, args).value
+        }
+
+        fn envelope(&self, command: &str, args: &Value) -> teapot_api::registry::Envelope {
             let mut conn = Connection::connect(
                 &self.started.control_socket,
                 &Hello::new(ClientKind::Cli, None),
@@ -1166,7 +1201,6 @@ end)
                 &mut CollectItems::default(),
             )
             .unwrap_or_else(|e| panic!("{command}: {e:?}"))
-            .value
         }
 
         /// A GET through the proxy; the status.
@@ -1200,21 +1234,40 @@ end)
             sleads::list(&conn, &LeadQuery::default()).expect("leads")
         }
 
-        /// The lead rows of `rule` once `done` says so (a hang guard).
-        fn wait_for(&self, what: &str, done: impl Fn(&[LeadRow]) -> bool) -> Vec<LeadRow> {
-            let deadline = std::time::Instant::now() + GUARD;
-            loop {
-                let rows = self.leads();
-                if done(&rows) {
-                    return rows;
-                }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "no {what}: {rows:?}\n{}",
-                    self.state()
-                );
-                std::thread::sleep(Duration::from_millis(50));
-            }
+        /// bn-3li3: `leads list --wait` through the control socket. It
+        /// returns once the store writer, the per-flow lead rules, the site
+        /// map's fold and the cross-flow rules' walk have passed every flow
+        /// stored when it was sent: no poll. The rules of the rows of its
+        /// answer (every state), after the check that it did not answer at
+        /// its bound.
+        fn rules_after_wait(&self) -> Vec<String> {
+            let answer = self.envelope("leads.list", &json!({"wait": true, "state": ["all"]}));
+            let behind: Vec<_> = answer
+                .advice
+                .iter()
+                .filter(|a| a.kind.starts_with("lead-rules-"))
+                .collect();
+            assert!(
+                behind.is_empty(),
+                "the wait ended before the rules caught up: {behind:?}\n{}",
+                self.state()
+            );
+            let listed = answer.value;
+            let rows = listed["rows"]
+                .as_array()
+                .or_else(|| listed["leads"]["rows"].as_array())
+                .unwrap_or_else(|| panic!("rows: {listed:#}"));
+            let rules: Vec<String> = rows
+                .iter()
+                .filter_map(|r| r["rule"].as_str().map(str::to_owned))
+                .collect();
+            let s = self.started.engine.passive.rules().positions();
+            assert!(
+                !s.ended && !s.paused,
+                "the rules were not running: {s:?}\n{}",
+                self.state()
+            );
+            rules
         }
 
         /// What decides a lead wait, for its failure message: the passive
@@ -1260,29 +1313,6 @@ end)
                 "passive: state={} decided={} newest={} watermark={}\nsite map watermark: {mark}\nnodes: {nodes:#?}\nflows: {flows:#?}",
                 s.state, s.decided, s.newest, s.watermark
             )
-        }
-
-        /// Waits until the passive runner and the site map have both passed
-        /// every flow, so the cross rules have had their pass.
-        fn settle(&self) {
-            let deadline = std::time::Instant::now() + GUARD;
-            loop {
-                let s = self.started.engine.passive.status();
-                let conn = open_read(&ProjectDir::new(&self.project)).expect("reader");
-                let (mark, newest): (i64, i64) = conn
-                    .query_row(
-                        "SELECT (SELECT watermark FROM sitemap_state), \
-                                (SELECT coalesce(max(id), 0) FROM flows)",
-                        [],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .expect("marks");
-                if mark >= newest && s.decided >= s.newest {
-                    return;
-                }
-                assert!(std::time::Instant::now() < deadline, "never caught up");
-                std::thread::sleep(Duration::from_millis(50));
-            }
         }
 
         fn stop(self) {
@@ -1426,10 +1456,15 @@ end)
         let before = state::counter("app_requests");
         engine.send_as(at, "/app/api/orders/1001", "alice");
         engine.send_as(at, "/app/api/orders/1003", "bob");
-        engine.wait_for("a session lead", |rows| {
-            rows.iter().any(|l| l.rule == SESSION_RULE)
-        });
-        engine.settle();
+        // bn-3li3: the lead needs the site map to have folded both flows
+        // and the cross rules to have walked them: it is in the answer of
+        // `leads list --wait` itself.
+        let listed = engine.rules_after_wait();
+        assert!(
+            listed.iter().any(|r| r == SESSION_RULE),
+            "no session lead when the wait returned: {listed:?}\n{}",
+            engine.state()
+        );
         let rows: Vec<LeadRow> = engine
             .leads()
             .into_iter()
@@ -1499,10 +1534,15 @@ end)
         assert_eq!(engine.get(planted.addr, "/app/spa/app.js"), 200);
         assert_eq!(engine.get(planted.addr, "/app/api/spa/items"), 200);
         assert_eq!(engine.get(planted.addr, "/big/app.js"), 200);
-        engine.wait_for("two bundle leads", |rows| {
-            rows.iter().filter(|l| l.rule == BUNDLE_RULE).count() >= 2
-        });
-        engine.settle();
+        // bn-3li3: a script is judged once the site map has folded every
+        // flow: both leads are in the answer of `leads list --wait`.
+        let listed = engine.rules_after_wait();
+        assert_eq!(
+            listed.iter().filter(|r| *r == BUNDLE_RULE).count(),
+            2,
+            "{listed:?}\n{}",
+            engine.state()
+        );
         let rows: Vec<LeadRow> = engine
             .leads()
             .into_iter()
@@ -1566,5 +1606,342 @@ end)
         assert_eq!(state::counter("spa_script"), 1);
         assert_eq!(state::counter("app_requests"), 1);
         engine.stop();
+    }
+}
+
+/// bn-3li3: `leads list --wait`'s wait (`teapot_engine::leads::progress`) on
+/// the lab runtime and its virtual clock. The positions are moved by hand,
+/// in the order the passive follower and the site map move them, so each
+/// stage can be held while the others have passed.
+mod rules_wait {
+    use std::future::{Future, ready};
+    use std::pin::pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Duration;
+
+    use asupersync::sync::Notify;
+    use asupersync::time::{sleep, timeout};
+    use teapot_engine::leads::progress::{
+        self, Behind, Caught, RULES_BEHIND, RulesProgress, SiteMapStage, Stage, Why,
+    };
+    use teapot_lab::driver::Lab;
+
+    use super::{RULE, SHAPE_A, raise, world};
+
+    const BOUND: Duration = Duration::from_secs(30);
+
+    /// A site map whose watermark the test moves.
+    #[derive(Debug, Clone, Default)]
+    struct Map(Arc<(Mutex<u64>, Notify)>);
+
+    impl Map {
+        fn fold(&self, to: u64) {
+            *self.0.0.lock().unwrap_or_else(PoisonError::into_inner) = to;
+            self.0.1.notify_waiters();
+        }
+    }
+
+    impl SiteMapStage for Map {
+        fn watermark(&self) -> u64 {
+            *self.0.0.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        fn reached(&self, flow: u64) -> impl Future<Output = bool> + Send {
+            let map = self.clone();
+            async move {
+                loop {
+                    let mut notified = pin!(map.0.1.notified());
+                    notified.as_mut().enable();
+                    if map.watermark() >= flow {
+                        return true;
+                    }
+                    notified.await;
+                }
+            }
+        }
+    }
+
+    /// A gate the writer stage waits on.
+    fn committed(gate: &Map) -> impl Future<Output = ()> + Send + use<> {
+        let gate = gate.clone();
+        async move {
+            let _ = gate.reached(1).await;
+        }
+    }
+
+    /// The follower is held: the wait has not returned after 10 s; the
+    /// follower raises its lead and passes the flows, and the wait returns
+    /// with the lead in the store. Each later stage holds it in turn: the
+    /// site map (the per-flow rules passed, the map not), then the
+    /// cross-flow rules (the map folded, the walk not), and the writer
+    /// before them all.
+    #[test]
+    fn the_wait_holds_until_each_stage_has_passed_the_flows_stored_and_returns_with_the_lead() {
+        let w = Arc::new(world());
+        let rules = RulesProgress::new();
+        let map = Map::default();
+        let gate = Map::default();
+        let returned = Arc::new(AtomicBool::new(false));
+        let run = Lab::new("lead rules held").run(31, {
+            let w = Arc::clone(&w);
+            move |cx| async move {
+                let mut waiting = {
+                    let (rules, map, gate, returned) =
+                        (rules.clone(), map.clone(), gate.clone(), returned.clone());
+                    cx.spawn(move |_| async move {
+                        let caught = progress::caught_up(
+                            committed(&gate),
+                            || Some(6),
+                            &rules,
+                            Some(&map),
+                            BOUND,
+                        )
+                        .await;
+                        returned.store(true, Ordering::Release);
+                        caught
+                    })
+                    .expect("spawn")
+                };
+                let mut held = Vec::new();
+                let mut step = |what: &'static str| {
+                    held.push((what, returned.load(Ordering::Acquire)));
+                };
+                // The writer has not committed what it took.
+                sleep(cx.now(), Duration::from_secs(2)).await;
+                step("writer");
+                gate.fold(1);
+                // The follower is held: no rule has run on flows 3 to 6.
+                rules.passive_reached(2);
+                map.fold(6);
+                rules.cross_reached(2);
+                sleep(cx.now(), Duration::from_secs(10)).await;
+                step("passive");
+                // The follower is let go: its rule raises the lead, then it
+                // passes the flows.
+                raise(&w, RULE, 7, SHAPE_A, Some("q"), 6);
+                map.fold(2);
+                rules.passive_reached(6);
+                sleep(cx.now(), Duration::from_secs(1)).await;
+                step("site map");
+                map.fold(6);
+                sleep(cx.now(), Duration::from_secs(1)).await;
+                step("cross");
+                rules.cross_reached(6);
+                let caught = waiting.join(&cx).await.expect("join");
+                (caught, held, cx.now())
+            }
+        });
+        let (caught, held, _) = run.output;
+        assert_eq!(caught, Caught::Current);
+        assert_eq!(
+            held,
+            [
+                ("writer", false),
+                ("passive", false),
+                ("site map", false),
+                ("cross", false)
+            ],
+            "the wait returned before a stage had passed the flows"
+        );
+        assert!(
+            run.report.now_nanos < u64::try_from(BOUND.as_nanos()).unwrap_or(u64::MAX),
+            "it returned before its bound"
+        );
+        // The lead the follower raised is there when the wait returns.
+        let leads = w.all_leads();
+        assert_eq!(leads.len(), 1, "{leads:?}");
+        assert_eq!(leads[0].rule, RULE);
+    }
+
+    /// Held at each stage, the wait ends at exactly its bound with what it
+    /// has: the stage it waited on, how far the rules were, and the advice
+    /// that says how many flows behind.
+    #[test]
+    fn a_held_stage_ends_the_wait_at_its_bound_with_the_count_behind() {
+        for (seed, stage) in [
+            (41, Stage::Passive),
+            (42, Stage::SiteMap),
+            (43, Stage::Cross),
+        ] {
+            let rules = RulesProgress::new();
+            let map = Map::default();
+            let run = Lab::new("lead rules behind").run(seed, {
+                move |_cx| async move {
+                    rules.passive_reached(if stage == Stage::Passive { 2 } else { 6 });
+                    map.fold(if stage == Stage::SiteMap { 3 } else { 6 });
+                    rules.cross_reached(match stage {
+                        Stage::Passive => 2,
+                        Stage::SiteMap => 3,
+                        _ => 4,
+                    });
+                    progress::caught_up(ready(()), || Some(6), &rules, Some(&map), BOUND).await
+                }
+            });
+            let reached = match stage {
+                Stage::Passive => 2,
+                Stage::SiteMap => 3,
+                _ => 4,
+            };
+            let behind = Behind {
+                target: 6,
+                reached,
+                stage,
+                why: Why::Bound(BOUND),
+            };
+            assert_eq!(run.output, Caught::Behind(behind), "{stage:?}");
+            assert!(
+                run.report.now_nanos >= u64::try_from(BOUND.as_nanos()).unwrap_or(u64::MAX),
+                "{stage:?}: it waited the whole bound"
+            );
+            let advice = progress::advice(&behind, "teapot leads list --wait");
+            assert_eq!(advice.kind, RULES_BEHIND);
+            let n = 6 - reached;
+            assert!(
+                advice
+                    .message
+                    .contains(&format!("{n} flows behind after 30 s ({}", stage.words())),
+                "{}",
+                advice.message
+            );
+            assert_eq!(advice.command.as_deref(), Some("teapot leads list --wait"));
+        }
+    }
+
+    /// Nothing can move a held position: a stopped follower, a capture that
+    /// is not running and a missing site map each end the wait at once.
+    #[test]
+    fn a_stopped_or_paused_follower_or_no_site_map_ends_the_wait_at_once() {
+        let rules = RulesProgress::new();
+        let map = Map::default();
+        let run = Lab::new("lead rules not running").run(51, {
+            move |cx| async move {
+                rules.passive_reached(2);
+                rules.cross_reached(2);
+                map.fold(6);
+                // Paused while it waits.
+                let mut waiting = {
+                    let (rules, map) = (rules.clone(), map.clone());
+                    cx.spawn(move |_| async move {
+                        progress::caught_up(ready(()), || Some(6), &rules, Some(&map), BOUND).await
+                    })
+                    .expect("spawn")
+                };
+                sleep(cx.now(), Duration::from_secs(1)).await;
+                rules.set_paused(true);
+                let paused = waiting.join(&cx).await.expect("join");
+                let paused_at = cx.now();
+                // A paused follower is moving again at its next pass.
+                rules.passive_reached(3);
+                let none =
+                    progress::caught_up(ready(()), || Some(3), &rules, None::<&Map>, BOUND).await;
+                rules.end();
+                let stopped =
+                    progress::caught_up(ready(()), || Some(6), &rules, Some(&map), BOUND).await;
+                (paused, paused_at, none, stopped, cx.now())
+            }
+        });
+        let (paused, paused_at, none, stopped, end) = run.output;
+        assert!(
+            matches!(
+                paused,
+                Caught::Behind(Behind {
+                    why: Why::Paused,
+                    stage: Stage::Passive,
+                    reached: 2,
+                    ..
+                })
+            ),
+            "{paused:?}"
+        );
+        assert_eq!(
+            paused_at.as_millis(),
+            1_000,
+            "it ended as the follower paused"
+        );
+        assert!(
+            matches!(
+                none,
+                Caught::Behind(Behind {
+                    why: Why::NoMap,
+                    stage: Stage::SiteMap,
+                    ..
+                })
+            ),
+            "{none:?}"
+        );
+        assert!(
+            matches!(
+                stopped,
+                Caught::Behind(Behind {
+                    why: Why::Stopped,
+                    stage: Stage::Passive,
+                    ..
+                })
+            ),
+            "{stopped:?}"
+        );
+        assert_eq!(end, paused_at, "no wait after the pause took any time");
+        // The advice says why and what to run.
+        for (caught, command) in [
+            (paused, "teapot proxy capture resume"),
+            (none, "teapot doctor"),
+            (stopped, "teapot doctor"),
+        ] {
+            let Caught::Behind(b) = caught else { panic!() };
+            assert!(!progress::may_catch_up(&b));
+            let a = progress::advice(&b, "teapot leads list --wait");
+            assert_eq!(a.kind, progress::RULES_NOT_RUNNING);
+            assert_eq!(a.command.as_deref(), Some(command));
+        }
+    }
+
+    /// bn-f6h6: a wait whose caller goes away (its future dropped, as the
+    /// registry drops a command whose caller hung up) leaves nothing
+    /// behind, and holds no lock while it waits: the follower moves the
+    /// positions during the wait, and a later wait answers at once.
+    #[test]
+    fn a_wait_whose_caller_goes_away_ends_and_holds_no_lock() {
+        let rules = RulesProgress::new();
+        let map = Map::default();
+        let run = Lab::new("lead rules wait dropped").run(61, {
+            let rules = rules.clone();
+            move |cx| async move {
+                map.fold(6);
+                let follower = {
+                    let rules = rules.clone();
+                    cx.spawn(move |scx| async move {
+                        // The follower moves while the wait waits: a lock
+                        // held across the wait would hold it here.
+                        sleep(scx.now(), Duration::from_secs(1)).await;
+                        rules.passive_reached(4);
+                        rules.cross_reached(4);
+                        rules.positions()
+                    })
+                    .expect("spawn")
+                };
+                let gone = timeout(
+                    cx.now(),
+                    Duration::from_secs(5),
+                    progress::caught_up(ready(()), || Some(6), &rules, Some(&map), BOUND),
+                )
+                .await;
+                let mut follower = follower;
+                let positions = follower.join(&cx).await.expect("join");
+                let left_at = cx.now();
+                rules.passive_reached(6);
+                rules.cross_reached(6);
+                let again =
+                    progress::caught_up(ready(()), || Some(6), &rules, Some(&map), BOUND).await;
+                (gone.is_err(), positions, left_at, again, cx.now())
+            }
+        });
+        let (gone, moved, left_at, again, end) = run.output;
+        assert!(gone, "the caller went away first");
+        assert_eq!((moved.passive, moved.cross), (4, 4));
+        assert_eq!(left_at.as_millis(), 5_000, "the caller left at 5 s");
+        assert_eq!(again, Caught::Current);
+        assert_eq!(end, left_at, "a current wait takes no time");
+        assert_eq!(rules.positions().passive, 6);
     }
 }

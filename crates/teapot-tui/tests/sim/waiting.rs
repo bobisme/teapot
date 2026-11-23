@@ -366,6 +366,16 @@ fn each_waiting_command_says_what_ending_its_wait_means() {
     assert!(fuzz_macro.contains("end the fuzz run"), "{fuzz_macro}");
     let compare = note("authz.compare", json!({"wait": true})).expect("a note");
     assert!(compare.contains("end the comparison"), "{compare}");
+    // bn-3li3: a read that waits for the lead rules changes nothing.
+    let leads = note("leads.list", json!({"wait": true})).expect("a note");
+    assert!(leads.contains("nothing changes"), "{leads}");
+    let what = waiting::describe(&Call::new(
+        "leads.list",
+        json!({"wait": true, "wait_timeout": 5}),
+    ))
+    .expect("a note");
+    assert!(what.what().contains("lead rules"), "{}", what.what());
+    assert!(note("leads.list", json!({})).is_none());
     // Without --wait nothing waits.
     assert!(note("scan.start", json!({})).is_none());
     assert!(note("sessions.list", json!({"wait": true})).is_none());

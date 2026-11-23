@@ -89,6 +89,7 @@ use crate::findings::Recorder;
 use crate::findings::clean::Cleaner;
 
 pub mod cross;
+pub mod progress;
 
 pub use teapot_core::findings::{DismissScope, LeadSource};
 
