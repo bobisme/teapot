@@ -1131,6 +1131,22 @@ expression: body
       "source": "bundled",
       "state": "enabled",
       "title": "Reflected cross-site scripting"
+    },
+    {
+      "confidence": "firm",
+      "file": null,
+      "id": "xxe.inband",
+      "kind": "active",
+      "line": 62,
+      "profile": "standard",
+      "reason": null,
+      "replaced_by": null,
+      "replaces": [],
+      "script": "active-xxe",
+      "severity": "high",
+      "source": "bundled",
+      "state": "enabled",
+      "title": "XML external entity expansion"
     }
   ]
 }

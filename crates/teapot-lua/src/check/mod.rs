@@ -1404,6 +1404,8 @@ mod bundled_xss_tests;
 #[cfg(test)]
 mod bundled_ssti_tests;
 #[cfg(test)]
+mod bundled_xxe_tests;
+#[cfg(test)]
 mod passive_tests;
 #[cfg(test)]
 mod tests;

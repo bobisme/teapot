@@ -8,7 +8,7 @@
 //! |---|---|
 //! | `ctx.check` | the check's id |
 //! | `ctx.point` | the point under test: `id`, `location`, `name`, `class`, `value` (the original, decoded), `present`, `file`, `encoding` (a nested point's chain), `probe` (the probe stage's result, or nil); `nil` for a run with no point |
-//! | `ctx.point:with(payload, {jwt = false})` | the point with `payload` written in: an edit for `ctx:send` (nothing is sent yet) |
+//! | `ctx.point:with(payload, {jwt = false, document = false})` | the point with `payload` written in: an edit for `ctx:send` (nothing is sent yet); `document = true` replaces an XML point's whole document |
 //! | `ctx.flow` | the endpoint's base flow, read only (as `t.flows.get` gives it) |
 //! | `ctx:send(edit)` | sends the edit through the scan job: a response object (below) |
 //! | `ctx:baseline()` | the point's baseline: the scan's, or the unmodified request sent `baselines` times |
@@ -204,8 +204,8 @@ pub const REFERENCE: [ApiEntry; 9] = [
     ApiEntry {
         name: "ctx.point:with",
         availability: Availability::CheckOnly,
-        signature: "local edit = ctx.point:with(payload, {jwt = false})",
-        summary: "The point with payload (a string of bytes, at most 4 MiB) written in, for ctx:send: nothing is sent yet. The bytes go in as given with only the escaping the location needs; jwt = true writes inside a JWT payload (read-only otherwise).",
+        signature: "local edit = ctx.point:with(payload, {jwt = false, document = false})",
+        summary: "The point with payload (a string of bytes, at most 4 MiB) written in, for ctx:send: nothing is sent yet. The bytes go in as given with only the escaping the location needs; jwt = true writes inside a JWT payload (read-only otherwise); document = true replaces the whole request body and is accepted only at an XML point.",
     },
     ApiEntry {
         name: "ctx.flow",
@@ -351,6 +351,8 @@ pub struct PointEdit {
     pub payload: Vec<u8>,
     /// Write inside a JWT payload (`Options::jwt`).
     pub jwt: bool,
+    /// Replace the whole XML document instead of the selected XML leaf.
+    pub document: bool,
 }
 
 impl fmt::Debug for PointEdit {
@@ -358,6 +360,7 @@ impl fmt::Debug for PointEdit {
         f.debug_struct("PointEdit")
             .field("payload", &format_args!("<{} bytes>", self.payload.len()))
             .field("jwt", &self.jwt)
+            .field("document", &self.document)
             .finish()
     }
 }
@@ -672,20 +675,20 @@ fn with(_: &Lua, args: MultiValue) -> mlua::Result<EditUd> {
             ),
         ));
     }
-    let jwt = match args.next() {
-        None | Some(Value::Nil) => false,
+    let (jwt, document) = match args.next() {
+        None | Some(Value::Nil) => (false, false),
         Some(Value::Table(opts)) => {
             for pair in opts.pairs::<Value, Value>().take(8) {
                 let (key, _) = pair?;
-                let ok = matches!(&key, Value::String(s) if s.as_bytes().as_ref() == b"jwt");
+                let ok = matches!(&key, Value::String(s) if matches!(s.as_bytes().as_ref(), b"jwt" | b"document"));
                 if !ok {
                     return Err(bad(
                         "ctx.point:with",
-                        "the options table takes `jwt` only".to_owned(),
+                        "the options table takes `jwt` and `document` only".to_owned(),
                     ));
                 }
             }
-            match opts.get::<Value>("jwt")? {
+            let jwt = match opts.get::<Value>("jwt")? {
                 Value::Nil => false,
                 Value::Boolean(b) => b,
                 other => {
@@ -694,7 +697,24 @@ fn with(_: &Lua, args: MultiValue) -> mlua::Result<EditUd> {
                         format!("`jwt` is true or false, not {}", other.type_name()),
                     ));
                 }
+            };
+            let document = match opts.get::<Value>("document")? {
+                Value::Nil => false,
+                Value::Boolean(b) => b,
+                other => {
+                    return Err(bad(
+                        "ctx.point:with",
+                        format!("`document` is true or false, not {}", other.type_name()),
+                    ));
+                }
+            };
+            if jwt && document {
+                return Err(bad(
+                    "ctx.point:with",
+                    "`jwt` and `document` cannot both be true".to_owned(),
+                ));
             }
+            (jwt, document)
         }
         Some(other) => {
             return Err(bad(
@@ -703,7 +723,11 @@ fn with(_: &Lua, args: MultiValue) -> mlua::Result<EditUd> {
             ));
         }
     };
-    Ok(EditUd(PointEdit { payload, jwt }))
+    Ok(EditUd(PointEdit {
+        payload,
+        jwt,
+        document,
+    }))
 }
 
 /// A wrong call: raised as the one error shape, reason `bad-argument`.
@@ -830,6 +854,7 @@ fn timing_payload(value: &Value, what: &str) -> mlua::Result<PointEdit> {
             Ok(PointEdit {
                 payload,
                 jwt: false,
+                document: false,
             })
         }
         Value::UserData(ud) => ud.borrow::<EditUd>().map(|e| e.0.clone()).map_err(|_| {
@@ -1300,6 +1325,7 @@ impl UserData for EditUd {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
         fields.add_field_method_get("length", |_, this| Ok(this.0.payload.len()));
         fields.add_field_method_get("jwt", |_, this| Ok(this.0.jwt));
+        fields.add_field_method_get("document", |_, this| Ok(this.0.document));
     }
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {

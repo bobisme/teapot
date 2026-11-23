@@ -404,8 +404,8 @@ fn a_check_sends_compares_and_reports_through_its_ctx() {
         panic!("a send: {seen:?}");
     };
     assert_eq!(
-        (edit.payload.as_slice(), edit.jwt),
-        (b"<x>".as_slice(), false)
+        (edit.payload.as_slice(), edit.jwt, edit.document),
+        (b"<x>".as_slice(), false, false)
     );
     let CheckOp::Report(report) = &seen[5] else {
         panic!("a report: {seen:?}");
@@ -503,6 +503,7 @@ fn debug_shows_sizes_never_bytes() {
     let edit = PointEdit {
         payload: b"secret-token-value".to_vec(),
         jwt: false,
+        document: false,
     };
     let text = format!("{edit:?}");
     assert!(!text.contains("secret"), "{text}");

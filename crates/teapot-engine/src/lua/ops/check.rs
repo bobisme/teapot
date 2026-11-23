@@ -59,13 +59,13 @@ use asupersync::channel::oneshot;
 use serde_json::Value;
 use teapot_api::registry::CommandError;
 use teapot_core::decode::{Limits as DecodeLimits, decode_body};
-use teapot_core::edit::{ApplyOptions, EditList};
+use teapot_core::edit::{ApplyOptions, Edit, EditList};
 use teapot_core::findings::{
     Confidence, Endpoint, Evidence, EvidenceRole, FindingSource, TestKind,
 };
 use teapot_core::flow::body::Completeness;
-use teapot_core::flow::{Destination, FlowId, Headers, Origin, Request};
-use teapot_core::points::{self, Point, write};
+use teapot_core::flow::{Destination, FlowId, Headers, Origin, Request, WireBytes};
+use teapot_core::points::{self, Location, Point, write};
 use teapot_core::scan::Profile;
 use teapot_core::session::SessionRef;
 use teapot_core::shape::{Input, Shape};
@@ -814,6 +814,44 @@ fn written(
     point: &Point,
     edit: &PointEdit,
 ) -> Result<Message, Box<CheckResponse>> {
+    if edit.document {
+        if point.location != Location::Xml {
+            return Err(Box::new(CheckResponse::refused(
+                "not-xml",
+                format!(
+                    "the document edit is only available at an XML point, not {}",
+                    point.location
+                ),
+            )));
+        }
+        let mut edits = EditList::new();
+        if let Err(error) = edits.push(Edit::Body {
+            content: WireBytes::from(edit.payload.clone()),
+        }) {
+            return Err(Box::new(CheckResponse::refused(
+                "not-written",
+                format!("the XML document edit was refused: {error}"),
+            )));
+        }
+        let supplied = target.raw_body.as_deref().or_else(|| {
+            let coded = target.request.headers.contains(b"content-encoding");
+            (!coded && !target.body.is_empty()).then_some(target.body.as_slice())
+        });
+        let edited = match edits.apply(&target.request, supplied, &ApplyOptions::default()) {
+            Ok(edited) => edited,
+            Err(error) => {
+                return Err(Box::new(CheckResponse::refused(
+                    "not-written",
+                    format!("the XML document edit was refused: {error}"),
+                )));
+            }
+        };
+        let body = edited.body().map(<[u8]>::to_vec);
+        return Ok(Message::Request {
+            request: Box::new(edited.request),
+            body,
+        });
+    }
     let outcome = write::write(
         &target.source(),
         point,

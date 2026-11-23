@@ -5,7 +5,7 @@ expression: lab.steady(&stdout(&out))
 failed      0
 generation  4
 hooks       0
-running     17
+running     18
 untrusted   0
 name                   source   state    hooks  calls  errors  p95_us  note
 passive-headers        bundled  running  -      0      0       -       -
@@ -21,6 +21,7 @@ active-xss             bundled  running  -      0      0       -       -
 active-oscmd           bundled  running  -      0      0       -       -
 active-ssti            bundled  running  -      0      0       -       -
 active-path-traversal  bundled  running  -      0      0       -       -
+active-xxe             bundled  running  -      0      0       -       -
 active-redirect-crlf   bundled  running  -      0      0       -       -
 active-host-cors       bundled  running  -      0      0       -       -
 active-exposed         bundled  running  -      0      0       -       -
