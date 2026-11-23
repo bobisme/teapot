@@ -220,6 +220,20 @@ mod tests {
         );
         assert_eq!(found.found_by, FoundBy::Playwright);
 
+        // A relative Playwright override is ignored in favor of HOME, matching
+        // the absolute-path rule used by browser-tests.sh for its shell probes.
+        let env = env.with(PLAYWRIGHT_ENV, "relative/browsers");
+        assert_eq!(
+            playwright(&env),
+            Some(root.join("chromium-1217/chrome-linux64/chrome"))
+        );
+
+        let no_absolute_root = Env::new()
+            .with("HOME", "relative-home")
+            .with(PLAYWRIGHT_ENV, "relative-browsers")
+            .with("PATH", "");
+        assert_eq!(discover(&no_absolute_root), None);
+
         // The override wins over HOME.
         let other = tmp.path().join("pw");
         exe(&other.join("chromium-1/chrome-linux64/chrome"));
