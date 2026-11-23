@@ -10,8 +10,21 @@ A test nobody runs guards nothing: on 2026-11-22 one was found failing on main b
 
 Every test whose name contains `real_chromium_` and is `#[ignore]`d (`scripts/browser-tests.sh`,
 through `cargo nextest run --run-ignored only -E 'test(/real_chromium_/)'`), one at a time. It
-prints nextest's line per test (PASS/FAIL, time) and a summary table at the end; the log is
-`target/browser-tests/run-<UTC time>.log`.
+prints nextest's own output (the log is `target/browser-tests/run-<UTC time>.log`) and then a
+summary table, one row per test, built from nextest's **JUnit report**
+(`target/nextest/browser/junit.xml`, the `browser` profile in `.config/nextest.toml`) by
+`scripts/browser-tests-verdict.sh`. The count and the verdict are never read from nextest's
+text (bn-2g45: the first nightly run passed 14 of 14 and still failed, because on a CI runner
+nextest's text carries colour codes and the plain-text count read 0). The verdict script is
+tested on committed JUnit reports (`crates/teapot/tests/cli/browser_tests_verdict.rs`, in
+`just check`): all passed, a failure, no test matched (the drift message), a test that cannot
+run here, a run that died, no report. The report's own total must equal its rows, so a change
+in nextest's format fails the run instead of passing it.
+
+"cannot run here" counts the tests the recipe itself left out of the run with `not test(...)`
+because the machine lacks what they need (see below); a test that ran and passed is never
+counted there. On the hosted runner it is always `real_chromium_under_playpen` (no playpen), and
+that is right.
 
 **The naming rule:** an ignored test that needs a real browser is named `real_chromium_...`.
 There is no list to keep. A guard test in the ordinary suite

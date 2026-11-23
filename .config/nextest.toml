@@ -54,3 +54,9 @@ test-threads = 8
 
 [profile.ci.junit]
 path = "junit.xml"
+
+# bn-2g45: `just browser-tests` (scripts/browser-tests.sh) reads its result from
+# this JUnit file, target/nextest/browser/junit.xml, and never from nextest's
+# human text (which carries colour codes on a CI runner).
+[profile.browser.junit]
+path = "junit.xml"

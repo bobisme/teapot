@@ -6,6 +6,7 @@ mod authz_compare;
 mod authz_matrix;
 mod browser;
 mod browser_tests_guard;
+mod browser_tests_verdict;
 mod ca;
 // M5 (notes/m5-layout.md, bn-2qw2): checks, findings, findings_export,
 // findings_repro, flows_minimise, flows_race, fuzz, leads, leakage_m5,

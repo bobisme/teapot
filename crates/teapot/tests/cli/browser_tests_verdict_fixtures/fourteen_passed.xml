@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="nextest-run" tests="14" failures="0" errors="0" uuid="00000000-0000-0000-0000-000000000000" timestamp="2026-11-23T13:06:36.000+00:00" time="342.343">
+    <testsuite name="teapot::cli" tests="14" disabled="0" errors="0" failures="0">
+        <testcase name="browser::real_chromium_loads_a_page_with_its_sandbox_on" classname="teapot::cli" timestamp="2026-11-23T13:06:36.000+00:00" time="18.846">
+        </testcase>
+        <testcase name="crawl_browser::real_chromium_crawls_the_bearer_area_as_a_header_session_and_no_other_origin_gets_the_token" classname="teapot::cli" timestamp="2026-11-23T13:06:36.000+00:00" time="18.477">
+        </testcase>
+        <testcase name="crawl_browser::real_chromium_crawls_the_testbed_spa_as_alice_and_refuses_the_off_scope_fetch" classname="teapot::cli" timestamp="2026-11-23T13:06:36.000+00:00" time="93.281">
+        </testcase>
+        <testcase name="crawl_browser::real_chromium_is_ended_by_crawl_stop_and_by_a_time_budget" classname="teapot::cli" timestamp="2026-11-23T13:06:36.000+00:00" time="6.354">
+        </testcase>
+        <testcase name="crawl_browser::real_chromium_sends_alices_cookie_never_bobs_and_the_session_learns_a_new_one" classname="teapot::cli" timestamp="2026-11-23T13:06:36.000+00:00" time="2.033">
+        </testcase>
+        <testcase name="crawl_browser::real_chromium_stops_at_the_first_401_to_the_header_and_sends_nothing_more" classname="teapot::cli" timestamp="2026-11-23T13:06:36.000+00:00" time="1.396">
+        </testcase>
+        <testcase name="crawl_mode::real_chromium_a_switched_crawl_with_max_requests_5_sends_at_most_5_in_all" classname="teapot::cli" timestamp="2026-11-23T13:06:36.000+00:00" time="1.526">
+        </testcase>
+        <testcase name="crawl_mode::real_chromium_the_spa_seed_with_no_mode_ends_in_browser_mode_and_reaches_a_browser_only_endpoint" classname="teapot::cli" timestamp="2026-11-23T13:06:36.000+00:00" time="38.479">
+        </testcase>
+        <testcase name="interop_lab::real_chromium_in_a_private_network" classname="teapot::cli" timestamp="2026-11-23T13:06:36.000+00:00" time="93.848">
+        </testcase>
+        <testcase name="ca::tests::real_chromium_and_curl_accept_leaves_for_a_name_and_a_bare_ip" classname="teapot-engine" timestamp="2026-11-23T13:06:36.000+00:00" time="1.576">
+        </testcase>
+        <testcase name="crawl_driver::real::real_chromium_crawls_a_small_spa" classname="teapot-engine::lab" timestamp="2026-11-23T13:06:36.000+00:00" time="3.440">
+        </testcase>
+        <testcase name="crawl_explore::real::real_chromium_explores_a_small_spa" classname="teapot-engine::lab" timestamp="2026-11-23T13:06:36.000+00:00" time="20.768">
+        </testcase>
+        <testcase name="testbed_spa::real::real_chromium_explores_the_testbed_spa" classname="teapot-engine::lab" timestamp="2026-11-23T13:06:36.000+00:00" time="34.137">
+        </testcase>
+        <testcase name="testbed_spa::real::real_chromium_reaches_every_browser_only_endpoint" classname="teapot-engine::lab" timestamp="2026-11-23T13:06:36.000+00:00" time="8.166">
+        </testcase>
+    </testsuite>
+</testsuites>
