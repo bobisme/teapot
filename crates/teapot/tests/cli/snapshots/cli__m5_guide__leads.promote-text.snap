@@ -1,0 +1,12 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+id           1
+changed      true
+finding      1
+fingerprint  f1-<hash>
+result       promoted
+rule         lead.file-param
+state        promoted
+Next: teapot findings show 1 --project <root>/p

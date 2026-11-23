@@ -95,7 +95,7 @@ expression: pretty(schema)
           },
           "payloads": {
             "default": [],
-            "description": "Where the payloads come from: a file (one per line), `range:A-B[:STEP]`,\n`list:NAME` (a bundled list) or `cmd:NAME` (a Lua command). One for\nsniper; for pitchfork and cluster one per position, or one for all.",
+            "description": "Where the payloads come from: a file (one per line), `range:A-B[:STEP]`,\n`list:NAME` (a bundled list) or `cmd:NAME` (a Lua command that only\nreturns values and must not send: a send is refused with\n`not-in-payload`). One for sniper; for pitchfork and cluster one per\nposition, or one for all.",
             "items": {
               "type": "string"
             },

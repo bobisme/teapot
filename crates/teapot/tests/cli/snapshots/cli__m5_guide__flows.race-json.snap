@@ -1,0 +1,59 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+{
+  "advice": [
+    {
+      "level": "info",
+      "message": "job 1 ended completed: 20 requests sent",
+      "type": "raced"
+    },
+    {
+      "level": "warn",
+      "message": "20 of 20 concurrent requests succeeded for an action that should happen once: a race.condition finding was recorded",
+      "type": "race-condition"
+    },
+    {
+      "command": "teapot findings show 1 --project <root>/p",
+      "level": "info",
+      "message": "teapot findings show 1 --project <root>/p",
+      "type": "next"
+    }
+  ],
+  "raced": {
+    "dry_run": false,
+    "earlier_steps": 0,
+    "finding": {
+      "check": "race.condition",
+      "id": 1,
+      "new": true
+    },
+    "flow": 1,
+    "groups": "<groups: how the answers split by body depends on timing>",
+    "host": "http://TESTBED",
+    "job": 1,
+    "macro": null,
+    "method": "POST",
+    "once": true,
+    "path": "/app/race/coupon/guide-json/redeem",
+    "relayed_during": 0,
+    "release_spread_ns": 0,
+    "released": 20,
+    "requested": 20,
+    "session": {
+      "name": null,
+      "source": "none"
+    },
+    "state": "released",
+    "state_changing": 20,
+    "step": null,
+    "success_class": "2xx",
+    "successes": 20,
+    "summary": "<the groups, and 20 successes>",
+    "units": 20,
+    "units_left": null,
+    "with": [],
+    "within_ceiling": null
+  }
+}

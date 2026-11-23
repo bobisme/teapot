@@ -1,0 +1,23 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+{
+  "advice": [
+    {
+      "command": "teapot findings list --project <root>/p",
+      "level": "info",
+      "message": "teapot findings list --project <root>/p",
+      "type": "next"
+    }
+  ],
+  "finding": {
+    "changed": true,
+    "check": "headers.content-type-options-missing",
+    "fingerprint": "f1-<hash>",
+    "id": 1,
+    "reason": "accepted risk",
+    "result": "dismissed",
+    "state": "dismissed"
+  }
+}

@@ -1,0 +1,72 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+{
+  "advice": [
+    {
+      "level": "info",
+      "message": "job 56 ended completed: 6 requests sent, 3 candidates judged",
+      "type": "minimised"
+    },
+    {
+      "command": "teapot flows show 314 --project <root>/p",
+      "level": "info",
+      "message": "teapot flows show 314 --project <root>/p",
+      "type": "next"
+    }
+  ],
+  "minimised": {
+    "baseline": {
+      "blocked": false,
+      "body": "html",
+      "length_max": 140,
+      "length_min": 140,
+      "notes": [],
+      "samples": 3,
+      "statuses": [
+        200
+      ],
+      "varying": [],
+      "varying_more": false
+    },
+    "candidate_ceiling": 61,
+    "dry_run": false,
+    "end": "minimal",
+    "flow": 1,
+    "items": 2,
+    "job": 56,
+    "judge": "baseline",
+    "judgements": 3,
+    "keep": null,
+    "max_requests": 64,
+    "method": "GET",
+    "minimal": true,
+    "minimised": 314,
+    "needed": [
+      {
+        "kind": "query",
+        "name": "q"
+      }
+    ],
+    "not_needed": [
+      {
+        "kind": "header",
+        "name": "connection"
+      }
+    ],
+    "not_tried": [],
+    "path": "http://TESTBED/app/vuln/xss/html?q=hello",
+    "samples": 3,
+    "sent": 6,
+    "session": {
+      "name": null,
+      "source": "none"
+    },
+    "state": "completed",
+    "summary": "needed: query q; not needed: 1 other",
+    "units": 6,
+    "units_left": null,
+    "within_ceiling": null
+  }
+}

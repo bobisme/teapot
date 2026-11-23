@@ -1,0 +1,44 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+{
+  "advice": [
+    {
+      "level": "info",
+      "message": "nothing was sent: at most 64 requests (an upper bound: 3 answers to the original, then at most 61 candidates); unmetered units left of the pass ceiling",
+      "type": "dry-run"
+    }
+  ],
+  "minimised": {
+    "baseline": null,
+    "candidate_ceiling": 61,
+    "dry_run": true,
+    "end": null,
+    "flow": 1,
+    "items": 2,
+    "job": null,
+    "judge": "baseline",
+    "judgements": 0,
+    "keep": null,
+    "max_requests": 64,
+    "method": "GET",
+    "minimal": false,
+    "minimised": null,
+    "needed": [],
+    "not_needed": [],
+    "not_tried": [],
+    "path": "http://TESTBED/app/vuln/xss/html?q=hello",
+    "samples": 3,
+    "sent": 0,
+    "session": {
+      "name": null,
+      "source": "none"
+    },
+    "state": "planned",
+    "summary": "would try removing 2 items: header connection, query q",
+    "units": 64,
+    "units_left": null,
+    "within_ceiling": null
+  }
+}

@@ -1,0 +1,55 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+id                                    kind     severity  source   state    profile   script                 reason
+authz.idor                            active   high      builtin  enabled  quick     -                      -
+cookies.host-prefix                   passive  low       bundled  enabled  standard  passive-cookies        -
+cookies.no-httponly                   passive  low       bundled  enabled  standard  passive-cookies        -
+cookies.no-samesite                   passive  info      bundled  enabled  standard  passive-cookies        -
+cookies.no-secure                     passive  low       bundled  enabled  standard  passive-cookies        -
+cookies.secure-prefix                 passive  low       bundled  enabled  standard  passive-cookies        -
+cookies.session-in-url                passive  medium    bundled  enabled  standard  passive-cookies        -
+cors.broad-policy                     passive  low       bundled  enabled  standard  passive-cors           -
+cors.null-origin                      passive  high      bundled  enabled  standard  passive-cors           -
+cors.origin-reflection                passive  high      bundled  enabled  standard  passive-cors           -
+cors.reflect                          active   high      bundled  enabled  standard  active-host-cors       -
+cors.wildcard-credentials             passive  low       bundled  enabled  standard  passive-cors           -
+crlf.header                           active   medium    bundled  enabled  standard  active-redirect-crlf   -
+csrf.form-no-token                    passive  low       bundled  enabled  standard  passive-csrf           -
+disclosure.aspnet-version             passive  low       bundled  enabled  standard  passive-disclosure     -
+disclosure.directory-listing          passive  low       bundled  enabled  standard  passive-disclosure     -
+disclosure.internal-ip                passive  low       bundled  enabled  standard  passive-disclosure     -
+disclosure.secret-aws-access-key      passive  medium    bundled  enabled  standard  passive-secrets        -
+disclosure.secret-github-token        passive  high      bundled  enabled  standard  passive-secrets        -
+disclosure.secret-private-key         passive  critical  bundled  enabled  standard  passive-secrets        -
+disclosure.secret-slack-token         passive  high      bundled  enabled  standard  passive-secrets        -
+disclosure.secret-stripe-key          passive  critical  bundled  enabled  standard  passive-secrets        -
+disclosure.server-banner              passive  low       bundled  enabled  standard  passive-disclosure     -
+disclosure.source-map                 passive  low       bundled  enabled  standard  passive-disclosure     -
+disclosure.stack-trace                passive  low       bundled  enabled  standard  passive-disclosure     -
+disclosure.x-powered-by               passive  low       bundled  enabled  standard  passive-disclosure     -
+exposed.files                         active   high      bundled  enabled  quick     active-exposed         -
+headers.content-type-options-invalid  passive  info      bundled  enabled  standard  passive-headers        -
+headers.content-type-options-missing  passive  info      bundled  enabled  standard  passive-headers        -
+headers.csp-missing                   passive  low       bundled  enabled  standard  passive-headers        -
+headers.csp-weak                      passive  low       bundled  enabled  standard  passive-headers        -
+headers.framing-missing               passive  low       bundled  enabled  standard  passive-headers        -
+headers.hsts-missing                  passive  low       bundled  enabled  standard  passive-headers        -
+headers.hsts-weak                     passive  low       bundled  enabled  standard  passive-headers        -
+headers.permissions-policy-missing    passive  info      bundled  enabled  standard  passive-headers        -
+headers.referrer-policy-missing       passive  info      bundled  enabled  standard  passive-headers        -
+headers.referrer-policy-weak          passive  low       bundled  enabled  standard  passive-headers        -
+host.header                           active   medium    bundled  enabled  standard  active-host-cors       -
+jwt.alg-none                          passive  medium    bundled  enabled  standard  passive-jwt            -
+jwt.long-expiry                       passive  low       bundled  enabled  standard  passive-jwt            -
+jwt.no-expiry                         passive  low       bundled  enabled  standard  passive-jwt            -
+jwt.sensitive-claims                  passive  medium    bundled  enabled  standard  passive-jwt            -
+redirect.open                         active   low       bundled  enabled  standard  active-redirect-crlf   -
+ssti.arith                            active   high      bundled  enabled  standard  active-ssti            -
+transport.cacheable-auth              passive  low       bundled  enabled  standard  passive-transport      -
+transport.form-http                   passive  medium    bundled  enabled  standard  passive-transport      -
+transport.mixed-content               passive  medium    bundled  enabled  standard  passive-transport      -
+traversal.file                        active   high      bundled  enabled  standard  active-path-traversal  -
+xss.reflected                         active   medium    bundled  enabled  quick     active-xss             -
+Next: teapot checks show authz.idor --project <root>/p

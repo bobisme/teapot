@@ -1,0 +1,44 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+{
+  "advice": [
+    {
+      "level": "info",
+      "message": "nothing was sent: the call needs 20 units (20 for the race); unmetered left of the pass ceiling",
+      "type": "dry-run"
+    }
+  ],
+  "raced": {
+    "dry_run": true,
+    "earlier_steps": 0,
+    "finding": null,
+    "flow": 1,
+    "groups": [],
+    "host": "http://TESTBED",
+    "job": null,
+    "macro": null,
+    "method": "POST",
+    "once": false,
+    "path": "/app/race/coupon/guide-json/redeem",
+    "relayed_during": 0,
+    "release_spread_ns": null,
+    "released": 0,
+    "requested": 20,
+    "session": {
+      "name": null,
+      "source": "none"
+    },
+    "state": "planned",
+    "state_changing": 20,
+    "step": null,
+    "success_class": "2xx",
+    "successes": 0,
+    "summary": "would race 20 requests (20 change state)",
+    "units": 20,
+    "units_left": null,
+    "with": [],
+    "within_ceiling": null
+  }
+}

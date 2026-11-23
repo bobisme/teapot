@@ -16,14 +16,17 @@ Write and run your own check
 4. One check in full: what it reports, its file and line, what it replaced
    teapot checks show xss.reflected
 
-5. Start a passive check from a commented template (it reads flows and never sends; `active-check` and `lead` make the other two kinds)
+5. A bundled check that only reads: a missing-file control, then plain, encoded and absolute path forms, confirmed by what the file looks like
+   teapot checks show traversal.file
+
+6. Start a passive check from a commented template (it reads flows and never sends; `active-check` and `lead` make the other two kinds)
    teapot scripts new passive-check my-passive-check
 
-6. Find mistakes without running anything: unknown names, a send in a passive check, ctx:send outside an active check
+7. Find mistakes without running anything: unknown names, a send in a passive check, a send in an active check that does not go through ctx:send or ctx:timing (at run time it is refused with `not-in-check`)
    teapot scripts check my-passive-check
 
-7. The hooks, checks and lead rules of each script as JSON (each hook has its event, filter and line)
+8. The hooks, checks and lead rules of each script as JSON (each hook has its event, filter and line)
    teapot scripts list --json
 
-8. The error and warning counts of a script check, as JSON
+9. The error and warning counts of a script check, as JSON
    teapot scripts check --json

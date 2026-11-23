@@ -1,0 +1,32 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+job                2
+state              completed
+reason             -
+stage              done
+complete           true
+incomplete         -
+session            name=-, source=none
+selection          asked=http://TESTBED/, cut=false, flows=2, kind=url
+settings           active=true, checks=(cors.reflect; crlf.header; exposed.files; host.header; redirect.open; ssti.arith; traversal.file; xss.reflected), classes=(query; body; path; cookie; header; ambient), fail_on=high, max_requests=500, max_time_secs=3600, methods=get, passive=false, profile=standard, rate=-, sessions=-
+plan               endpoints=2, flows=2, methods_all_adds=(at_most=0, exact_if_silent=0), notes=-, points=16, requests=(at_most=2448, exact_if_silent=616), skipped=((count=4, reason=no-check); (count=2, reason=authz-no-sessions)), stages=(baselines=(at_most=98, exact_if_silent=6), payloads=(at_most=574, exact_if_silent=562), probes=(at_most=48, exact_if_silent=48), reproductions=(at_most=1728, exact_if_silent=0), timing=(at_most=0, exact_if_silent=0)), state_changing=(at_most=0, exact_if_silent=0), units=500, units_left=-, work=54
+endpoints          (flow=2, method=GET, origin=http://TESTBED, points=8, ran=26, state=done, template=/app/vuln/files/read, work=27); (flow=1, method=GET, origin=http://TESTBED, points=8, ran=27, state=done, template=/app/vuln/xss/html, work=27)
+progress           check_errors=0, endpoints_blocked=0, endpoints_done=2, work_ran=53, work_skipped=((count=1, reason=silent))
+probe              blocked=0, incomplete=0, points=16, reacted=9, requests=54, silent=7, skipped_silent=1
+sent               308
+errors             0
+blocked            0
+refused_by_reason  -
+blocked_hosts      -
+units              308
+units_left         -
+methods            command=-, points=0
+findings           by_severity=(critical=0, high=1, info=0, low=0, medium=1), ids=(1; 2), new=2, reported=2
+passive            -
+started            <time>
+ended              <time>
+Warn: authz.idor did not run: it compares the answers of two stored sessions and --sessions named none; give --sessions with two or more sessions to run it; nothing was sent for it
+Error: findings: scan 2: 1 open finding(s) of severity high or worse
+Next: teapot findings list --job 2 --project <root>/p

@@ -1,0 +1,13 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+id       3
+changed  true
+hidden   1
+reason   static page
+result   dismissed
+rule     lead.reflection
+scope    endpoint
+state    dismissed
+Next: teapot leads list --project <root>/p

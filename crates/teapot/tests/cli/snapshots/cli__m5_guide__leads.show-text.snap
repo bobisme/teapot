@@ -1,0 +1,23 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+Lead 1
+  A parameter takes a file name or path
+
+  rule         lead.file-param (lua)
+  state        open
+  rank         7 (weight 7, untested)
+  endpoint     GET TESTBED/app/vuln/xss/html
+  point        name (query)
+  seen         1 time(s), last <time>
+  flows        1
+  follow-up    teapot fuzz start 1 --at query:name --payloads list:traversal
+  key          l1-<hash>
+
+Detail
+  text=query parameter name takes a file name or path. Path traversal, local
+  file inclusion and arbitrary file reads are the questions; no value is shown
+  here.
+--- standard error ---
+Next: teapot fuzz start 1 --at query:name --payloads list:traversal --project <root>/p

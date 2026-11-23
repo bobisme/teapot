@@ -1,0 +1,12 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+id           1
+changed      true
+check        headers.content-type-options-missing
+fingerprint  f1-<hash>
+reason       accepted risk
+result       dismissed
+state        dismissed
+Next: teapot findings list --project <root>/p

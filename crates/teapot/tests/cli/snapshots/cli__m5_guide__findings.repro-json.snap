@@ -1,0 +1,42 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+{
+  "advice": [
+    {
+      "level": "warn",
+      "message": "this export is complete, not redacted: it contains the credentials that were sent, so that it can be run again; a file is written with mode 0600",
+      "type": "not-redacted"
+    },
+    {
+      "level": "warn",
+      "message": "the request target is not expressible as a URL: the teapot line sends the nearest URL, `teapot flows replay --project <root>/p` sends it exactly",
+      "type": "repro-note"
+    },
+    {
+      "command": "teapot findings repro 7 --verify --project <root>/p",
+      "level": "info",
+      "message": "teapot findings repro 7 --verify --project <root>/p",
+      "type": "next"
+    }
+  ],
+  "repro": {
+    "check": "xss.reflected",
+    "complete": true,
+    "curl": "# teapot flow 170: curl, complete (not redacted), contains the credentials that were sent\ncurl \\\n  --noproxy '*' \\\n  --globoff \\\n  --path-as-is \\\n  --http1.1 \\\n  -X 'GET' \\\n  --url 'http://TESTBED' \\\n  --request-target '/app/vuln/xss/html?q=<tpxssa>' \\\n  -H 'host: TESTBED' \\\n  -H 'User-Agent:' \\\n  -H 'Accept:'\n",
+    "fingerprint": "f1-<hash>",
+    "flow": 170,
+    "id": 7,
+    "method": "GET",
+    "notes": [
+      "the request target is not expressible as a URL: the teapot line sends the nearest URL, `teapot flows replay` sends it exactly"
+    ],
+    "repro_state": "minimised",
+    "session": "none",
+    "source": "reproduction",
+    "state": "open",
+    "teapot": "teapot requests send \\\n  GET \\\n  'http://TESTBED' \\\n  --session 'none'\n",
+    "text": "# finding 7 xss.reflected: the reproduction (flow 170), complete (not redacted): it contains the credentials that were sent, so that it can be run again\nteapot requests send \\\n  GET \\\n  'http://TESTBED' \\\n  --session 'none'\n\n# teapot flow 170: curl, complete (not redacted), contains the credentials that were sent\ncurl \\\n  --noproxy '*' \\\n  --globoff \\\n  --path-as-is \\\n  --http1.1 \\\n  -X 'GET' \\\n  --url 'http://TESTBED' \\\n  --request-target '/app/vuln/xss/html?q=<tpxssa>' \\\n  -H 'host: TESTBED' \\\n  -H 'User-Agent:' \\\n  -H 'Accept:'\n"
+  }
+}

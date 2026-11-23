@@ -1,0 +1,12 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+count  4
+more   false
+id  rank  weight  rule             host       path                point  seen  tested  state
+1   7.0   7       lead.file-param  127.0.0.1  /app/vuln/xss/html  name   1     -       open
+2   6.0   6       lead.object-id   127.0.0.1  /app/vuln/xss/html  id     1     -       open
+4   6.0   6       lead.url-param   127.0.0.1  /app/vuln/xss/html  next   1     -       open
+3   4.0   4       lead.reflection  127.0.0.1  /app/vuln/xss/html  q      1     -       open
+Next: teapot fuzz start 1 --at query:name --payloads list:traversal --project <root>/p

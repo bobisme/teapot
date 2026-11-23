@@ -1,0 +1,39 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+job               -
+state             planned
+reason            -
+session           name=alice, source=flag
+flow              -
+method            POST
+path              /app/api/basket
+mode              sniper
+source            macro
+macro_name        checkout
+step              4
+macro_each        request
+earlier_steps     3
+positions         (at=p1:json:$.qty, index=0, location=json)
+planned           3
+baseline_samples  3
+max_requests      10000
+units             24
+units_left        -
+state_changing    3
+sent              0
+rows              0
+matched           0
+different         0
+refused           0
+unknown           0
+skipped           0
+statuses          -
+match             -
+extract           -
+started           -
+ended             -
+results           ""
+Note: nothing was sent; the run sends at most 24 request(s) (3 answers to the original, then 21 payload request(s)) and spends a unit for each; every one repeats a state-changing POST request: 3 of them; unmetered: no unit(s) left of the pass ceiling
+Note: macro checkout: step 4 is fuzzed; the 3 step(s) before it run again for every tested request and bind the values step 4 needs

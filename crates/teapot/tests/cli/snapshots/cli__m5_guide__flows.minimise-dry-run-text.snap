@@ -1,0 +1,9 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+job        -
+state      planned
+minimised  -
+summary    would try removing 2 items: header connection, query q
+Note: nothing was sent: at most 64 requests (an upper bound: 3 answers to the original, then at most 61 candidates); unmetered units left of the pass ceiling

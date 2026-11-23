@@ -802,27 +802,28 @@ pub const TOPICS: &[Topic] = &[
             ),
         ],
     },
-    // M5 (notes/m5-layout.md): five recipes. Each command bone adds its steps
-    // under its own slot; bn-bn9y orders each into one walk ("scan what you
-    // browsed", "follow the top lead", "fuzz a parameter", "race a coupon",
-    // "export a report"), drops the placeholder first step if the walk no
-    // longer needs it, and makes a test run every step against the testbed.
+    // M5 (notes/m5-layout.md): the recipes "scan what you browsed", "race a
+    // coupon", "export a report", "follow the top lead" and "fuzz a
+    // parameter". m5_guide.rs runs every step of each against the testbed.
     Topic {
         name: "scan",
         title: "Scan what you browsed",
-        summary: "plan, estimate and run an active scan of history within a budget",
+        summary: "plan, estimate and run a scan of history within a budget, then read what it found",
         steps: &[
             step(
-                "A scan starts from history: browse the site through the proxy first",
+                "A scan starts from history: browse the site through the proxy, then see what was captured",
                 "teapot flows list 'host:app.example.test'",
             ),
-            // bn-8gw9: scan start|status|stop (--dry-run first, then --wait).
             step(
                 "What a scan of it would test and cost, beside what the pass has left (sends nothing)",
                 "teapot scan start https://app.example.test/ --dry-run",
             ),
             step(
-                "Run it within a budget and wait; exit 3 on a high finding or an incomplete scan",
+                "Read-only first: the passive checks over what was captured send nothing",
+                "teapot scan start 'host:app.example.test' --passive --wait",
+            ),
+            step(
+                "Run the active checks within a budget and wait; exit 3 on a high finding or an incomplete scan",
                 "teapot scan start https://app.example.test/ --max-requests 500 --wait --fail-on high --yes",
             ),
             step(
@@ -830,7 +831,7 @@ pub const TOPICS: &[Topic] = &[
                 "teapot scan status",
             ),
             step(
-                "Stop it: nothing more is sent, and the result says what ran and what did not",
+                "Stop a scan that is still running: nothing more is sent, and the result says what ran and what did not (when none is running it says so and exits 1)",
                 "teapot scan stop",
             ),
             // bn-3w0b: scan start --macro.
@@ -838,35 +839,56 @@ pub const TOPICS: &[Topic] = &[
                 "Scan one step of a recorded macro: the steps before it run first, every request carries fresh tokens",
                 "teapot scan start --macro checkout --step 4 --macro-each request --methods all --dry-run",
             ),
-            // bn-hga0: scan start --passive.
-
-            // bn-2324: checks list (what a profile runs).
             step(
                 "What a standard scan runs: the active and passive checks of that profile",
                 "teapot checks list --profile standard",
             ),
-            // bn-31fz: flows race --once on a coupon.
             step(
-                "Race a one-time action: 20 copies at the same moment, a finding if more than one succeeds",
-                "teapot flows race 412 --times 20 --once --yes",
+                "Read what it found (the findings topic goes on from here)",
+                "teapot findings list",
             ),
-            // bn-ouj1: flows minimise.
             step(
                 "Find which headers, cookies and parameters a request needs (the upper bound first)",
                 "teapot flows minimise 412 --dry-run",
+            ),
+            step(
+                "Send it with parts left out, once each, and read what is needed",
+                "teapot flows minimise 412 --yes",
+            ),
+        ],
+    },
+    Topic {
+        name: "race",
+        title: "Race a coupon",
+        summary: "send one request many times at the same moment and see whether a one-time action works twice",
+        steps: &[
+            step(
+                "Find the request that redeems the coupon (it was captured when you used the coupon once)",
+                "teapot flows list 'method:post path:/app/race/coupon/*/redeem'",
+            ),
+            step(
+                "Count the requests before sending any (the pass's units left beside it)",
+                "teapot flows race 412 --times 20 --dry-run",
+            ),
+            step(
+                "Redeem it 20 times at the same moment; a finding if more than one succeeds",
+                "teapot flows race 412 --times 20 --once --yes",
+            ),
+            step(
+                "Read the finding it made (the id is in the result)",
+                "teapot findings show 1",
             ),
         ],
     },
     Topic {
         name: "findings",
-        title: "Read, verify and report findings",
-        summary: "list findings, check a reproduction, dismiss and export a report",
+        title: "Export a report",
+        summary: "read, verify and close findings, then export a report for the people who approved the test",
         steps: &[
             step(
                 "The flows behind any finding",
                 "teapot flows list has:finding",
             ),
-            // bn-2abw: findings list|show|dismiss.
             step(
                 "The open findings, duplicates grouped, with counts by severity",
                 "teapot findings list",
@@ -876,15 +898,6 @@ pub const TOPICS: &[Topic] = &[
                 "teapot findings show 1",
             ),
             step(
-                "Not a problem: dismiss it with a reason; it stays dismissed when found again",
-                "teapot findings dismiss 1 --reason \"accepted risk\"",
-            ),
-            step(
-                "Gate a run on what is left: exit 3 when an open high or worse remains",
-                "teapot findings list --fail-on high",
-            ),
-            // bn-29js: findings repro and --verify.
-            step(
                 "The smallest request that shows it, complete, as teapot and curl lines to run again",
                 "teapot findings repro 1",
             ),
@@ -892,7 +905,10 @@ pub const TOPICS: &[Topic] = &[
                 "After a fix, send it once: reproduces, fixed, changed or blocked",
                 "teapot findings repro 1 --verify",
             ),
-            // bn-1nu2: findings fix and reopen.
+            step(
+                "Not a problem: dismiss it with a reason; it stays dismissed when found again",
+                "teapot findings dismiss 2 --reason \"accepted risk\"",
+            ),
             step(
                 "Judged fixed by reading the change: close it as fixed, with a reason",
                 "teapot findings fix 1 --reason \"escaped in release 1.8\"",
@@ -901,14 +917,17 @@ pub const TOPICS: &[Topic] = &[
                 "Closed wrongly or the fix did not hold: open it again, with a reason",
                 "teapot findings reopen 1 --reason \"the fix did not hold\"",
             ),
-            // bn-2zjr: findings export --as sarif|markdown.
             step(
-                "Export a redacted report for the people who approved the test",
-                "teapot findings export --as markdown --output report.md",
+                "Gate a run on what is left: exit 3 when an open high or worse remains",
+                "teapot findings list --fail-on high",
+            ),
+            step(
+                "Export a redacted report for the people who approved the test (give a full path: the engine writes the file)",
+                "teapot findings export --as markdown --output /tmp/report.md",
             ),
             step(
                 "The same findings as SARIF, for a code-scanning upload",
-                "teapot findings export --as sarif --output findings.sarif",
+                "teapot findings export --as sarif --output /tmp/findings.sarif",
             ),
         ],
     },
@@ -918,12 +937,11 @@ pub const TOPICS: &[Topic] = &[
         summary: "what looks worth testing by hand, ranked, with the command to test it",
         steps: &[
             step(
-                "Leads come from the endpoints seen: read the site map first",
+                "Leads come from the endpoints seen: browse through the proxy, then read the site map",
                 "teapot sitemap show app.example.test",
             ),
-            // bn-1ae3: leads list|show|dismiss|promote.
             step(
-                "The leads, best first: the top one's follow-up command is the Next line",
+                "The leads, best first; the Next line is the top lead's follow-up command: run it as printed",
                 "teapot leads list",
             ),
             step(
@@ -932,12 +950,13 @@ pub const TOPICS: &[Topic] = &[
             ),
             step(
                 "Not worth a look: hide it, or its rule on this endpoint, or its rule everywhere",
-                "teapot leads dismiss 1 --scope endpoint --reason \"static page\"",
+                "teapot leads dismiss 2 --scope endpoint --reason \"static page\"",
             ),
             step(
                 "Worth keeping: promote it to a finding with your note",
                 "teapot leads promote 1 --note \"reflects in an attribute\"",
             ),
+            step("The finding it became", "teapot findings list"),
         ],
     },
     Topic {
@@ -949,25 +968,26 @@ pub const TOPICS: &[Topic] = &[
                 "Pick the parameter: every one seen, where it appears",
                 "teapot params list --host app.example.test",
             ),
-            // bn-1hcj: fuzz start|status|results|stop.
             step(
                 "Count the requests before sending any (the pass's units left beside it)",
-                "teapot fuzz start 412 --at query:id --payloads range:1-1000 --dry-run",
+                "teapot fuzz start 412 --at query:id --payloads range:1-100 --dry-run",
             ),
             step(
-                "Run it and mark the answers that matter",
-                "teapot fuzz start 412 --at query:id --payloads range:1-1000 --match status:200 --wait",
+                "Run it and mark the answers that matter; the run is over when --wait returns",
+                "teapot fuzz start 412 --at query:id --payloads range:1-100 --match status:200 --wait",
             ),
             step(
-                "Watch a run that is still going: requests sent, rows, matches",
+                "Read how the run ended: requests sent, rows, matches (a run still going shows its progress)",
                 "teapot fuzz status",
             ),
             step(
                 "Read the answers that differ most from the baseline first",
                 "teapot fuzz results --sort similarity",
             ),
-            step("Stop a run that goes on too long", "teapot fuzz stop"),
-            // bn-2b2e: fuzz start --preset content.
+            step(
+                "Stop a run that goes on too long (when none is running it says so and exits 1)",
+                "teapot fuzz stop",
+            ),
             step(
                 "Look for paths the site does not link: count the names under a directory first",
                 "teapot fuzz start http://app.example.test/app/ --preset content --dry-run",
@@ -977,7 +997,10 @@ pub const TOPICS: &[Topic] = &[
                 "teapot fuzz start http://app.example.test/app/ --preset content --wait",
             ),
             step("Read the paths found", "teapot fuzz results --matched"),
-            // bn-2ouu: --macro NAME --step N on fuzz start and scan start.
+            step(
+                "A field behind a token: run a recorded macro's earlier steps first, so every request carries fresh tokens (count it first)",
+                "teapot fuzz start --macro checkout --step 4 --at json:qty --payloads range:1-3 --methods all --macro-each request --session alice --dry-run",
+            ),
         ],
     },
     Topic {
@@ -1002,13 +1025,17 @@ pub const TOPICS: &[Topic] = &[
                 "One check in full: what it reports, its file and line, what it replaced",
                 "teapot checks show xss.reflected",
             ),
+            step(
+                "A bundled check that only reads: a missing-file control, then plain, encoded and absolute path forms, confirmed by what the file looks like",
+                "teapot checks show traversal.file",
+            ),
             // bn-dev6: scripts new passive-check|active-check|lead.
             step(
                 "Start a passive check from a commented template (it reads flows and never sends; `active-check` and `lead` make the other two kinds)",
                 "teapot scripts new passive-check my-passive-check",
             ),
             step(
-                "Find mistakes without running anything: unknown names, a send in a passive check, ctx:send outside an active check",
+                "Find mistakes without running anything: unknown names, a send in a passive check, a send in an active check that does not go through ctx:send or ctx:timing (at run time it is refused with `not-in-check`)",
                 "teapot scripts check my-passive-check",
             ),
             // bn-2kig: scripts list --json and scripts check counts.
@@ -1253,7 +1280,7 @@ pub fn render_payload_sources() -> String {
     use teapot_core::fuzz::payloads::{MAX_PAYLOADS, bundled_lists};
     let mut out = format!(
         "\nPayload sources (--payloads): a file path (one payload per line), range:A-B[:step], \
-         list:<name> or cmd:<name> (a Lua command that returns a list). At most {MAX_PAYLOADS} \
+         list:<name> or cmd:<name> (a Lua command that returns a list of values and must not send: a send is refused with not-in-payload). At most {MAX_PAYLOADS} \
          payloads are used from any source; the plan says when that cut something.\n\n\
          Bundled lists (--payloads list:<name>):\n"
     );

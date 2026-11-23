@@ -1,0 +1,123 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+{
+  "advice": [
+    {
+      "command": "teapot flows show 163 --project <root>/p",
+      "level": "info",
+      "message": "teapot flows show 163 --project <root>/p",
+      "type": "next"
+    }
+  ],
+  "finding": {
+    "check": "xss.reflected",
+    "confidence": "firm",
+    "description": "A value sent in a request comes back in the page as markup or script, in the place where the page wrote it, so a link that carries the value can run script in a visitor's browser.",
+    "detail": {
+      "changes": 3,
+      "confirmed": true,
+      "context": "html-text",
+      "csp": true,
+      "differs": true,
+      "location": "query",
+      "name": "q",
+      "payload": "<tpxssa>",
+      "point": "p1:query:q",
+      "proof": "tag",
+      "verify": "res.body:\": <tpxssa>\""
+    },
+    "dismissed_at": null,
+    "dismissed_reason": null,
+    "endpoint": {
+      "host": "127.0.0.1",
+      "method": "GET",
+      "path": "/app/vuln/xss/html",
+      "port": 0,
+      "scheme": "http",
+      "shape": "s1-<hash>"
+    },
+    "evidence": [
+      {
+        "at": "<time>",
+        "flow": 163,
+        "job": 2,
+        "note": {},
+        "role": "evidence"
+      },
+      {
+        "at": "<time>",
+        "flow": 164,
+        "job": 2,
+        "note": {},
+        "role": "evidence"
+      },
+      {
+        "at": "<time>",
+        "flow": 100,
+        "job": 2,
+        "note": {},
+        "role": "baseline"
+      },
+      {
+        "at": "<time>",
+        "flow": 101,
+        "job": 2,
+        "note": {},
+        "role": "baseline"
+      },
+      {
+        "at": "<time>",
+        "flow": 102,
+        "job": 2,
+        "note": {},
+        "role": "baseline"
+      }
+    ],
+    "evidence_more": false,
+    "fingerprint": "f1-<hash>",
+    "first_seen": "<time>",
+    "group": "xss.reflected#q",
+    "id": 7,
+    "jobs": [
+      2
+    ],
+    "last_seen": "<time>",
+    "note": null,
+    "point": {
+      "class": "query",
+      "id": "p1:query:q",
+      "location": "query",
+      "name": "q"
+    },
+    "remediation": "Encode the value for the place where it is written (HTML text, attribute, script string or URL), and allow only http, https and relative links in a link built from input. A Content-Security-Policy without 'unsafe-inline' limits the harm.",
+    "reproduction": {
+      "flow": 170,
+      "note": {
+        "complete": true,
+        "condition": "res.body:\": <tpxssa>\"",
+        "end": "minimal",
+        "judgements": 3,
+        "kept": [
+          "query q"
+        ],
+        "removed": [
+          "header connection"
+        ],
+        "sent": 4
+      },
+      "state": "minimised",
+      "verified_at": null,
+      "verify": null
+    },
+    "seen": 1,
+    "session": null,
+    "severity": "medium",
+    "source": "active",
+    "state": "open",
+    "text": "Finding 7\n  Reflected cross-site scripting in HTML text\n\n  severity     medium (firm)\n  check        xss.reflected\n  state        open\n  endpoint     GET http://TESTBED/app/vuln/xss/html\n  point        q (query)\n  point id     p1:query:q\n  group        xss.reflected#q\n  seen         1 time(s), last <time>\n  jobs         2\n  fingerprint  f1-<hash>\n\nDescription\n  A value sent in a request comes back in the page as markup or script, in the\n  place where the page wrote it, so a link that carries the value can run script\n  in a visitor's browser.\n\nRemediation\n  Encode the value for the place where it is written (HTML text, attribute,\n  script string or URL), and allow only http, https and relative links in a link\n  built from input. A Content-Security-Policy without 'unsafe-inline' limits the\n  harm.\n\nDetail\n  changes=3, confirmed=true, context=html-text, csp=true, differs=true,\n  location=query, name=q, payload=<tpxssa>, point=p1:query:q, proof=tag,\n  verify=res.body:\": <tpxssa>\"\n\nReproduction\n  minimised, flow 170\n    complete=true, condition=res.body:\": <tpxssa>\", end=minimal, judgements=3,\n    kept=(query q), removed=(header connection), sent=4\n\nEvidence\n  flow 163  evidence  job 2\n  flow 164  evidence  job 2\n  flow 100  baseline  job 2\n  flow 101  baseline  job 2\n  flow 102  baseline  job 2\n",
+    "title": "Reflected cross-site scripting in HTML text",
+    "values_shown": false
+  }
+}

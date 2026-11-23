@@ -1,0 +1,7 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+--- standard error ---
+Error: no fuzz run is running (no-fuzz)
+Fix: teapot fuzz start --help --project <root>/p

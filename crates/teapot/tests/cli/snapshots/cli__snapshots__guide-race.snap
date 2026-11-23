@@ -1,0 +1,17 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: text
+---
+Race a coupon
+
+1. Find the request that redeems the coupon (it was captured when you used the coupon once)
+   teapot flows list 'method:post path:/app/race/coupon/*/redeem'
+
+2. Count the requests before sending any (the pass's units left beside it)
+   teapot flows race 412 --times 20 --dry-run
+
+3. Redeem it 20 times at the same moment; a finding if more than one succeeds
+   teapot flows race 412 --times 20 --once --yes
+
+4. Read the finding it made (the id is in the result)
+   teapot findings show 1

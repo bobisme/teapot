@@ -1,0 +1,24 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+{
+  "advice": [
+    {
+      "command": "teapot findings show 7 --project <root>/p",
+      "level": "info",
+      "message": "teapot findings show 7 --project <root>/p",
+      "type": "next"
+    }
+  ],
+  "finding": {
+    "changed": true,
+    "check": "xss.reflected",
+    "fingerprint": "f1-<hash>",
+    "id": 7,
+    "previous": "open",
+    "reason": "escaped in release 1.8",
+    "result": "fixed",
+    "state": "fixed"
+  }
+}

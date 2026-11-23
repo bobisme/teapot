@@ -306,3 +306,40 @@ fn every_next_and_fix_line_of_the_m5_commands_is_tabled() {
         }
     }
 }
+
+/// The snapshot files of the CLI tests.
+fn snapshot_exists(name: &str) -> bool {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/cli/snapshots")
+        .join(format!("{name}.snap"))
+        .is_file()
+}
+
+/// Every registered M5 command has a help snapshot, a schema snapshot (both
+/// made by `snapshots.rs` for the whole registry) and a text and a JSON
+/// output snapshot, made by a step of a guide recipe (`m5_guide.rs`: the row
+/// whose snapshot is named after the command, `scan.start`,
+/// `findings.export`, ...). The set of commands is the registry's, so a new
+/// M5 command fails this test until a recipe runs it and snapshots it.
+#[test]
+fn every_m5_command_has_help_schema_text_and_json_snapshots() {
+    let infos: Vec<CommandInfo> = all().expect("registry");
+    let mut missing = Vec::new();
+    let mut seen = 0;
+    for info in infos.iter().filter(|i| is_m5(i.name())) {
+        seen += 1;
+        let name = info.name();
+        for file in [
+            format!("cli__snapshots__help-{name}"),
+            format!("cli__snapshots__schema-{name}"),
+            format!("cli__m5_guide__{name}-text"),
+            format!("cli__m5_guide__{name}-json"),
+        ] {
+            if !snapshot_exists(&file) {
+                missing.push(file);
+            }
+        }
+    }
+    assert!(seen >= 20, "{seen} M5 commands in the registry");
+    assert!(missing.is_empty(), "no snapshot: {missing:#?}");
+}

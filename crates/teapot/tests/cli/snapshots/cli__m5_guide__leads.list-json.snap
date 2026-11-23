@@ -1,0 +1,92 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+{
+  "advice": [
+    {
+      "command": "teapot fuzz start 1 --at query:name --payloads list:traversal --project <root>/p",
+      "level": "info",
+      "message": "teapot fuzz start 1 --at query:name --payloads list:traversal --project <root>/p",
+      "type": "next"
+    }
+  ],
+  "leads": {
+    "count": 4,
+    "more": false,
+    "rows": [
+      {
+        "finding": null,
+        "follow_up": "teapot fuzz start 1 --at query:name --payloads list:traversal",
+        "host": "127.0.0.1",
+        "id": 1,
+        "last_seen": "<time>",
+        "method": "GET",
+        "path": "/app/vuln/xss/html",
+        "point": "name",
+        "rank": 7.0,
+        "rule": "lead.file-param",
+        "seen": 1,
+        "source": "lua",
+        "state": "open",
+        "tested": false,
+        "title": "A parameter takes a file name or path",
+        "weight": 7
+      },
+      {
+        "finding": null,
+        "follow_up": "teapot authz compare host:127.0.0.1 path:/app/vuln/xss/html --sessions anon",
+        "host": "127.0.0.1",
+        "id": 2,
+        "last_seen": "<time>",
+        "method": "GET",
+        "path": "/app/vuln/xss/html",
+        "point": "id",
+        "rank": 6.0,
+        "rule": "lead.object-id",
+        "seen": 1,
+        "source": "lua",
+        "state": "open",
+        "tested": false,
+        "title": "A parameter looks like an object ID",
+        "weight": 6
+      },
+      {
+        "finding": null,
+        "follow_up": "teapot flows replay 1 --set query:next=https://example.invalid/",
+        "host": "127.0.0.1",
+        "id": 4,
+        "last_seen": "<time>",
+        "method": "GET",
+        "path": "/app/vuln/xss/html",
+        "point": "next",
+        "rank": 6.0,
+        "rule": "lead.url-param",
+        "seen": 1,
+        "source": "lua",
+        "state": "open",
+        "tested": false,
+        "title": "A parameter takes a URL",
+        "weight": 6
+      },
+      {
+        "finding": null,
+        "follow_up": "teapot scan start 1 --checks xss.reflected",
+        "host": "127.0.0.1",
+        "id": 3,
+        "last_seen": "<time>",
+        "method": "GET",
+        "path": "/app/vuln/xss/html",
+        "point": "q",
+        "rank": 4.0,
+        "rule": "lead.reflection",
+        "seen": 1,
+        "source": "lua",
+        "state": "open",
+        "tested": false,
+        "title": "A parameter value is reflected in the response",
+        "weight": 4
+      }
+    ]
+  }
+}

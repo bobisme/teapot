@@ -1,0 +1,23 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+{
+  "advice": [
+    {
+      "command": "teapot findings show 1 --project <root>/p",
+      "level": "info",
+      "message": "teapot findings show 1 --project <root>/p",
+      "type": "next"
+    }
+  ],
+  "lead": {
+    "changed": true,
+    "finding": 1,
+    "fingerprint": "f1-<hash>",
+    "id": 1,
+    "result": "promoted",
+    "rule": "lead.file-param",
+    "state": "promoted"
+  }
+}

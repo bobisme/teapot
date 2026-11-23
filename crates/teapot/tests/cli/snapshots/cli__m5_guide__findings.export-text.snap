@@ -1,0 +1,18 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+approval          bound: teapot-macros-run-cli
+bodies            false
+bytes  0
+evidence_flows    15
+evidence_omitted  0
+findings          6
+format            markdown
+matched           6
+mode              0600
+path              <root>/report.md
+redacted          true
+version           1
+--- standard error ---
+Note: redacted: 15 evidence flow(s) are embedded with cookies, authorization, configured sensitive fields and URL parameters and secret formats masked as [REDACTED], and no bodies (--bodies adds them); --no-redact keeps them

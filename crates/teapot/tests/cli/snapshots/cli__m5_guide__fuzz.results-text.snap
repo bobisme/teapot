@@ -1,0 +1,65 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+desc          false
+job           1
+matched_only  false
+more          true
+offset        0
+positions     (at=p1:query:id, index=0, location=query)
+sort          similarity
+state         completed
+total         100
+seq  payloads  status  length  time_ms  similarity  diff  matched  extracted  outcome  flow
+5  6  200  25  0  0.0  different  true  -  sent  10
+6  7  200  25  0  0.0  different  true  -  sent  11
+7  8  200  25  0  0.0  different  true  -  sent  12
+8  9  200  25  0  0.0  different  true  -  sent  13
+9  10  200  25  0  0.0  different  true  -  sent  14
+10  11  200  25  0  0.0  different  true  -  sent  15
+11  12  200  25  0  0.0  different  true  -  sent  16
+12  13  200  25  0  0.0  different  true  -  sent  17
+13  14  200  25  0  0.0  different  true  -  sent  18
+14  15  200  25  0  0.0  different  true  -  sent  19
+15  16  200  25  0  0.0  different  true  -  sent  20
+16  17  200  25  0  0.0  different  true  -  sent  21
+17  18  200  25  0  0.0  different  true  -  sent  22
+18  19  200  25  0  0.0  different  true  -  sent  23
+19  20  200  25  0  0.0  different  true  -  sent  24
+20  21  200  25  0  0.0  different  true  -  sent  25
+21  22  200  25  0  0.0  different  true  -  sent  26
+22  23  200  25  0  0.0  different  true  -  sent  27
+23  24  200  25  0  0.0  different  true  -  sent  28
+24  25  200  25  0  0.0  different  true  -  sent  29
+25  26  200  25  0  0.0  different  true  -  sent  30
+26  27  200  25  0  0.0  different  true  -  sent  31
+27  28  200  25  0  0.0  different  true  -  sent  32
+28  29  200  25  0  0.0  different  true  -  sent  33
+29  30  200  25  0  0.0  different  true  -  sent  34
+30  31  200  25  0  0.0  different  true  -  sent  35
+31  32  200  25  0  0.0  different  true  -  sent  36
+32  33  200  25  0  0.0  different  true  -  sent  37
+33  34  200  25  0  0.0  different  true  -  sent  38
+34  35  200  25  0  0.0  different  true  -  sent  39
+35  36  200  25  0  0.0  different  true  -  sent  40
+36  37  200  25  0  0.0  different  true  -  sent  41
+37  38  200  25  0  0.0  different  true  -  sent  42
+38  39  200  25  0  0.0  different  true  -  sent  43
+39  40  200  25  0  0.0  different  true  -  sent  44
+40  41  200  25  0  0.0  different  true  -  sent  45
+41  42  200  25  0  0.0  different  true  -  sent  46
+42  43  200  25  0  0.0  different  true  -  sent  47
+43  44  200  25  0  0.0  different  true  -  sent  48
+44  45  200  25  0  0.0  different  true  -  sent  49
+45  46  200  25  0  0.0  different  true  -  sent  50
+46  47  200  25  0  0.0  different  true  -  sent  51
+47  48  200  25  0  0.0  different  true  -  sent  52
+48  49  200  25  0  0.0  different  true  -  sent  53
+49  50  200  25  0  0.0  different  true  -  sent  54
+50  51  200  25  0  0.0  different  true  -  sent  55
+51  52  200  25  0  0.0  different  true  -  sent  56
+52  53  200  25  0  0.0  different  true  -  sent  57
+53  54  200  25  0  0.0  different  true  -  sent  58
+54  55  200  25  0  0.0  different  true  -  sent  59
+Next:  teapot  fuzz  results  0  --offset  50  --sort  similarity  --project  <root>/p

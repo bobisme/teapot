@@ -1,0 +1,13 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+id           7
+changed      true
+check        xss.reflected
+fingerprint  f1-<hash>
+previous     open
+reason       escaped in release 1.8
+result       fixed
+state        fixed
+Next: teapot findings show 7 --project <root>/p

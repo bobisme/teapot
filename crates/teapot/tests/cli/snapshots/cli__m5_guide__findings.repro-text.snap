@@ -1,0 +1,26 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+# finding 7 xss.reflected: the reproduction (flow 170), complete (not redacted): it contains the credentials that were sent, so that it can be run again
+teapot requests send \
+  GET \
+  'http://TESTBED' \
+  --session 'none'
+
+# teapot flow 170: curl, complete (not redacted), contains the credentials that were sent
+curl \
+  --noproxy '*' \
+  --globoff \
+  --path-as-is \
+  --http1.1 \
+  -X 'GET' \
+  --url 'http://TESTBED' \
+  --request-target '/app/vuln/xss/html?q=<tpxssa>' \
+  -H 'host: TESTBED' \
+  -H 'User-Agent:' \
+  -H 'Accept:'
+--- standard error ---
+Warn: this export is complete, not redacted: it contains the credentials that were sent, so that it can be run again; a file is written with mode 0600
+Warn: the request target is not expressible as a URL: the teapot line sends the nearest URL, `teapot flows replay --project <root>/p` sends it exactly
+Next: teapot findings repro 7 --verify --project <root>/p

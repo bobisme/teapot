@@ -1,0 +1,69 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+{
+  "advice": [
+    {
+      "level": "info",
+      "message": "nothing was sent; the run sends at most 24 request(s) (3 answers to the original, then 21 payload request(s)) and spends a unit for each; every one repeats a state-changing POST request: 3 of them; unmetered: no unit(s) left of the pass ceiling",
+      "type": "dry-run"
+    },
+    {
+      "level": "info",
+      "message": "macro checkout: step 4 is fuzzed; the 3 step(s) before it run again for every tested request and bind the values step 4 needs",
+      "type": "payload-note"
+    }
+  ],
+  "fuzz": {
+    "baseline_samples": 3,
+    "different": 0,
+    "earlier_steps": 3,
+    "ended": null,
+    "extract": [],
+    "flow": null,
+    "job": null,
+    "macro_each": "request",
+    "macro_name": "checkout",
+    "match": null,
+    "matched": 0,
+    "max_requests": 10000,
+    "method": "POST",
+    "mode": "sniper",
+    "notes": [
+      "macro checkout: step 4 is fuzzed; the 3 step(s) before it run again for every tested request and bind the values step 4 needs"
+    ],
+    "path": "/app/api/basket",
+    "payloads": [
+      "range:1-3"
+    ],
+    "planned": 3,
+    "positions": [
+      {
+        "at": "p1:json:$.qty",
+        "index": 0,
+        "location": "json"
+      }
+    ],
+    "reason": null,
+    "refused": 0,
+    "results": "",
+    "rows": 0,
+    "sent": 0,
+    "session": {
+      "name": "alice",
+      "source": "flag"
+    },
+    "skipped": 0,
+    "source": "macro",
+    "started": null,
+    "state": "planned",
+    "state_changing": 3,
+    "statuses": [],
+    "step": 4,
+    "units": 24,
+    "units_left": null,
+    "unknown": 0,
+    "within_ceiling": null
+  }
+}

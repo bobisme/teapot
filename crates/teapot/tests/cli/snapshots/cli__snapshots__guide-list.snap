@@ -19,8 +19,9 @@ authz         replay requests as two sessions and as nobody, then read the matri
 macros        record a sequence, check what correlation explained, run and verify it
 crawl         crawl in scope over HTTP or in a browser, as a session, within a budget
 discovery     read the endpoints and parameters the proxy and the crawler saw
-scan          plan, estimate and run an active scan of history within a budget
-findings      list findings, check a reproduction, dismiss and export a report
+scan          plan, estimate and run a scan of history within a budget, then read what it found
+race          send one request many times at the same moment and see whether a one-time action works twice
+findings      read, verify and close findings, then export a report for the people who approved the test
 leads         what looks worth testing by hand, ranked, with the command to test it
 fuzz          send payload lists at one or more positions and sort what came back
 checks        the bundled checks, a passive or active check of your own, and lead rules
