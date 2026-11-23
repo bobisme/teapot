@@ -47,6 +47,9 @@ jwt.long-expiry                       passive  low       bundled  enabled  stand
 jwt.no-expiry                         passive  low       bundled  enabled  standard  passive-jwt            -
 jwt.sensitive-claims                  passive  medium    bundled  enabled  standard  passive-jwt            -
 redirect.open                         active   low       bundled  enabled  standard  active-redirect-crlf   -
+sqli.boolean                          active   high      bundled  enabled  standard  active-sqli            -
+sqli.error                            active   high      bundled  enabled  standard  active-sqli            -
+sqli.time                             active   high      bundled  enabled  standard  active-sqli            -
 ssti.arith                            active   high      bundled  enabled  standard  active-ssti            -
 transport.cacheable-auth              passive  low       bundled  enabled  standard  passive-transport      -
 transport.form-http                   passive  medium    bundled  enabled  standard  passive-transport      -

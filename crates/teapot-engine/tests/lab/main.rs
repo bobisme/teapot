@@ -13,6 +13,8 @@ mod active_xss;
 mod active_xxe;
 // bn-3vn4: the bundled host-header and CORS checks through a real scan.
 mod active_host_cors;
+// bn-3v0p: the bundled SQL-injection checks through real scans.
+mod active_sqli;
 // bn-4xv0: the bundled SSTI arithmetic check through a real scan.
 mod active_ssti;
 // bn-3s39: the bundled path-traversal check through a real scan.

@@ -1389,6 +1389,9 @@ mod bundled_disclosure_tests;
 mod bundled_lead_tests;
 #[cfg(test)]
 mod bundled_passive_tests;
+// bn-3v0p: the bundled SQL-injection checks on built answers.
+#[cfg(test)]
+mod bundled_sqli_tests;
 // bn-1yet: the bundled reflected-XSS check on built answers.
 #[cfg(test)]
 mod bundled_passive_tokens_tests;

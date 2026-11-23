@@ -391,6 +391,13 @@ fn sql_controls_have_no_signal() {
     assert!(!text.contains("sql") && !text.contains("syntax") && !text.contains("mysql"));
     assert_eq!(get("/app/vuln/sqli/safe?id=2").out.status, 200);
 
+    let original = get("/app/vuln/sqli/preexisting?id=1");
+    let malformed = get("/app/vuln/sqli/preexisting?id=1%27");
+    let balanced = get("/app/vuln/sqli/preexisting?id=1%27%27");
+    assert!(body(&original).contains("You have an error in your SQL syntax"));
+    assert_eq!(body(&malformed), body(&original));
+    assert_eq!(balanced.out.status, 200);
+
     let plain = body(&get("/app/vuln/sqli/param?category=tea"));
     let yes = body(&get(
         "/app/vuln/sqli/param?category=tea%27%20AND%20%271%27%3D%271",
