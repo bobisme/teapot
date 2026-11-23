@@ -47,6 +47,9 @@ x509-parser.workspace = true
 [dev-dependencies]
 insta.workspace = true
 proptest.workspace = true
+# bn-3h1n: the lab peers read a connection's end with poll(POLLRDHUP), the
+# kernel's view, not when a peer thread gets to it.
+rustix = { version = "1.1.6", default-features = false, features = ["std", "event"] }
 teapot-lab.workspace = true
 teapot-testbed.workspace = true
 tempfile.workspace = true

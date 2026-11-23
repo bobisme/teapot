@@ -30,7 +30,9 @@
 //!   session sender, never retried, waiting at most its delay plus
 //!   `timing::SLACK` and cut `timing::GRACE` later. The lane is let go when
 //!   the measurement ends, on every path (the lane is dropped: a refusal,
-//!   an error, an ended job, a cancelled Lua job or scan). Probes count
+//!   an error, an ended job, a cancelled Lua job or scan); the host opens
+//!   to other requests only once a probe still in flight has closed its
+//!   connection (bn-3h1n, `send_message`). Probes count
 //!   against the run's timing allowance (`check_ctx::TIMING_PROBES`, for a
 //!   check that declares `timing = true`) and in [`ActiveOutcome::sent`].
 //!
@@ -1243,6 +1245,12 @@ async fn send_message(
         options = options.set_by_caller(target.set_by_caller.iter().cloned());
     }
     let request = SessionRequest::new(send, run.session.clone()).with_options(options);
+    // bn-3h1n: a timing probe's admission holds its host closed (even once
+    // the lane has ended: `jobs::lanes`, "The timing lane" 5), so it is
+    // settled only after the send's connection is closed: the send drops
+    // its stream before it returns, the probe's wait drops the whole send
+    // before `deliver` returns, and a cancelled run drops the send (the
+    // awaited future) before `admission` (declared first). Keep that order.
     let Some(delivered) = deliver(cx, engine, request, on_lane).await else {
         // bn-bgg0: a timing probe cut at its wait: written, no whole
         // answer; counted as sent, an error of the job, never sent again.

@@ -134,6 +134,65 @@ fn a_hold_drains_the_host_holds_every_other_job_and_takes_one_probe_at_a_time() 
     );
 }
 
+/// bn-3h1n: a probe still in flight when its hold ends (let go, lapsed by a
+/// stop, or at its time) keeps the host closed to every other request, the
+/// holder's own job included, until the probe is settled. The probe's slot
+/// frees only after its connection is closed (`replay::send` drops the
+/// stream before the hop returns), so no byte of another request reaches
+/// the host while a timed connection to it is open.
+#[test]
+fn a_probe_in_flight_keeps_its_host_closed_after_its_hold_ends_until_it_settles() {
+    for end in ["let go", "lapsed", "its time"] {
+        let mut s = State::default();
+        let k = key("app.example");
+        let mut now = Duration::ZERO;
+        let h = ask_hold(&mut s, &k, Duration::from_secs(10));
+        assert!(hold_granted(s.try_hold(h, now)), "{end}");
+        let p = probe(&mut s, 1, &k, h);
+        let g = granted(s.try_take(p, LIMITS, now)).expect("the probe");
+        let other = wait(&mut s, 2, FULL, &k);
+        let own = wait(&mut s, 1, FULL, &k);
+        // Both queue while the host is held.
+        assert!(granted(s.try_take(other, LIMITS, now)).is_none(), "{end}");
+        assert!(granted(s.try_take(own, LIMITS, now)).is_none(), "{end}");
+        match end {
+            "let go" => s.end_hold(h, None),
+            "lapsed" => s.end_hold(h, Some(LaneLapsed::stopped(&k, "jobs stop"))),
+            _ => now += Duration::from_secs(10),
+        }
+        // Past the host's rate: only the probe in flight holds them.
+        now += SECOND_FOR_RATE;
+        assert!(
+            matches!(s.try_take(other, LIMITS, now), Step::Wait(None)),
+            "{end}: another job's request waits for the probe in flight"
+        );
+        assert!(
+            matches!(s.try_take(own, LIMITS, now), Step::Wait(None)),
+            "{end}: so does the holder's own"
+        );
+        // A new hold waits for it too (the drain).
+        let next = ask_hold(&mut s, &k, Duration::from_secs(10));
+        assert!(!hold_granted(s.try_hold(next, now)), "{end}");
+        s.release(&k, JobId(1), g, true, now);
+        // The waiters that waited through the hold go first, then the hold.
+        let a = granted(s.try_take(other, LIMITS, now)).expect("the host opens");
+        s.release(&k, JobId(2), a, true, now);
+        now += SECOND_FOR_RATE;
+        let b = granted(s.try_take(own, LIMITS, now)).expect("the holder's own");
+        s.release(&k, JobId(1), b, true, now);
+        assert!(hold_granted(s.try_hold(next, now)), "{end}");
+        s.end_hold(next, None);
+        if end != "let go" {
+            s.end_hold(h, None);
+        }
+        assert_eq!(s.in_flight, 0, "{end}");
+        assert!(s.holds.is_empty(), "{end}");
+    }
+}
+
+/// More than one turn of the lab's rate (10 a second).
+const SECOND_FOR_RATE: Duration = Duration::from_millis(150);
+
 #[test]
 fn a_hold_ends_by_its_time_and_never_lasts_past_the_bound() {
     let mut s = State::default();
@@ -599,7 +658,9 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
     /// While a hold holds its host, the only request in flight there is at
-    /// most one probe of that hold; nothing leaks once everything ends.
+    /// most one probe of that hold; and (bn-3h1n) whenever a probe is in
+    /// flight on a host, held or not any more, it is the only request in
+    /// flight there. Nothing leaks once everything ends.
     #[test]
     fn a_held_host_has_at_most_one_request_in_flight_and_it_is_the_holds_probe(
         ops in prop::collection::vec(hold_op(), 1..300)
@@ -676,6 +737,14 @@ proptest! {
                 prop_assert!(here.len() <= 1, "{k}: {} in flight while held", here.len());
                 for (.., of) in here {
                     prop_assert_eq!(*of, Some(h), "{}: only the hold's probe", k);
+                }
+            }
+            // bn-3h1n: a probe in flight is alone on its host, whether its
+            // hold still holds the host, was let go, lapsed or ran out.
+            for k in &hosts {
+                let here: Vec<_> = held.iter().filter(|(hk, ..)| hk == k).collect();
+                if here.iter().any(|(.., of)| of.is_some()) {
+                    prop_assert!(here.len() == 1, "{k}: a probe and {} more in flight", here.len() - 1);
                 }
             }
         }

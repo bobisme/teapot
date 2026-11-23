@@ -14,6 +14,10 @@
 //!   (its sleeper and its jitter endpoint) and against a small peer here on
 //!   loopback that records when each request arrived and when its answer
 //!   began, so exclusivity and the lane's release are read at the peer.
+//!   Exclusivity is read in accept order (bn-3h1n): at each accept, the
+//!   connections still in flight (no answer begun, and no close from the
+//!   client by the kernel's `POLLRDHUP`), never from when a peer thread got
+//!   round to stamping a close.
 //!   Delays are hundreds of milliseconds and the proxy's response timeout
 //!   is 2 s, so a hostile peer ends a probe within 3 s. Nothing asserts on
 //!   how fast this machine is: the verdicts and the request counts at the
@@ -37,14 +41,15 @@ use teapot_core::points::{self, Location, Parts, extract};
 use teapot_core::scan::{FlowInput, FlowMeta, Options as PlanOptions, Profile, ScanPlan};
 use teapot_core::shape::{Input, Shape};
 use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
-use teapot_engine::jobs::{JobCounters, JobSpec};
+use teapot_engine::jobs::{JobCounters, JobSpec, JobState};
 use teapot_engine::lua::ops::check::{ActiveOutcome, ActiveRun, ActiveTarget, run_active};
 use teapot_engine::lua::ops::flows;
 use teapot_engine::scan::timing::{
     BASE_PROBES, Measurement, Outcome, PROBES, Probe, Verdict, hold_for,
 };
 use teapot_engine::stop::JobId as StopJobId;
-use teapot_lua::ops::OpValue;
+use teapot_lua::error::ErrorKind;
+use teapot_lua::ops::{JobError, OpValue};
 use teapot_store::open::open_read;
 use teapot_store::project::ProjectDir;
 use teapot_testbed::endpoints::app::race::{injected_sleep, jitter_ms, seed_for};
@@ -161,14 +166,62 @@ fn the_sleepers_reading_is_the_one_the_simulation_uses() {
 
 /// One request the peer read: when its head was read and when its answer
 /// began (before the answer's bytes, so a request that only follows the
-/// answer always starts later).
+/// answer always starts later), and (bn-3h1n) its connection's place in
+/// the accept order and the connections still in flight when it was
+/// accepted. Overlap is read from those ([`assert_alone`]), never from a
+/// stamp a peer thread takes when it gets round to it.
 #[derive(Debug, Clone)]
 struct Visit {
     /// Its place in the peer's log.
     n: usize,
     q: String,
+    /// Its connection, in accept order.
+    conn: usize,
+    /// The connections in flight when it was accepted ([`Conn::in_flight`]).
+    during: Vec<usize>,
     start: Instant,
     answered: Option<Instant>,
+}
+
+/// One connection the peer accepted (bn-3h1n).
+struct Conn {
+    /// A second handle on it, only to poll for the client's close; dropped
+    /// when its thread is done, so the peer's own close is never held up.
+    watch: Option<TcpStream>,
+    /// The peer began its answer (the client waits for it before it goes
+    /// on), or is done with the connection.
+    over: bool,
+}
+
+impl Conn {
+    /// In flight: the peer has not begun its answer and the client has not
+    /// closed it. The close is read from the kernel (`POLLRDHUP`: the FIN
+    /// arrived, whatever is still unread), so a peer thread that has not
+    /// yet read to the end of the stream does not keep it in flight.
+    fn in_flight(&self) -> bool {
+        !self.over && self.watch.as_ref().is_some_and(|s| !closed_by_client(s))
+    }
+}
+
+fn closed_by_client(stream: &TcpStream) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut fds = [PollFd::new(stream, PollFlags::RDHUP)];
+    let now = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    match poll(&mut fds, Some(&now)) {
+        Ok(_) => fds[0]
+            .revents()
+            .intersects(PollFlags::RDHUP | PollFlags::HUP | PollFlags::ERR),
+        Err(_) => true,
+    }
+}
+
+#[derive(Default)]
+struct Log {
+    conns: Vec<Conn>,
+    visits: Vec<Visit>,
 }
 
 /// A loopback HTTP/1.1 peer, one request per connection. `q` decides:
@@ -178,7 +231,7 @@ struct Visit {
 /// after the `SLEEP(n)` it holds (at most 10 s).
 struct Peer {
     addr: SocketAddr,
-    visits: Arc<Mutex<Vec<Visit>>>,
+    log: Arc<Mutex<Log>>,
     done: Arc<AtomicBool>,
     accept: Option<JoinHandle<()>>,
 }
@@ -187,31 +240,45 @@ impl Peer {
     fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
-        let visits = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::new(Mutex::new(Log::default()));
         let done = Arc::new(AtomicBool::new(false));
-        let (v, d) = (Arc::clone(&visits), Arc::clone(&done));
+        let (l, d) = (Arc::clone(&log), Arc::clone(&done));
         let accept = std::thread::spawn(move || {
             for stream in listener.incoming() {
                 if d.load(Ordering::SeqCst) {
                     break;
                 }
                 let Ok(stream) = stream else { continue };
-                let v = Arc::clone(&v);
-                std::thread::spawn(move || serve(stream, &v));
+                // What was in flight when this connection came: decided
+                // here, in accept order, before any thread serves it.
+                let conn = {
+                    let mut log = l.lock().unwrap_or_else(PoisonError::into_inner);
+                    let during: Vec<usize> = (0..log.conns.len())
+                        .filter(|&c| log.conns[c].in_flight())
+                        .collect();
+                    log.conns.push(Conn {
+                        watch: stream.try_clone().ok(),
+                        over: false,
+                    });
+                    (log.conns.len() - 1, during)
+                };
+                let l = Arc::clone(&l);
+                std::thread::spawn(move || serve(stream, &l, conn));
             }
         });
         Self {
             addr,
-            visits,
+            log,
             done,
             accept: Some(accept),
         }
     }
 
     fn visits(&self) -> Vec<Visit> {
-        self.visits
+        self.log
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .visits
             .clone()
     }
 }
@@ -268,7 +335,20 @@ fn sleep_of(q: &str) -> Duration {
         .map_or(Duration::ZERO, |s| Duration::from_secs_f64(s.min(10.0)))
 }
 
-fn serve(mut stream: TcpStream, visits: &Mutex<Vec<Visit>>) {
+/// The peer is done with connection `conn`: it is over, and its watch
+/// handle goes before the thread's own stream, so the close is real.
+struct Finished<'a>(&'a Mutex<Log>, usize);
+
+impl Drop for Finished<'_> {
+    fn drop(&mut self) {
+        let mut log = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        log.conns[self.1].over = true;
+        log.conns[self.1].watch = None;
+    }
+}
+
+fn serve(mut stream: TcpStream, log: &Mutex<Log>, (conn, during): (usize, Vec<usize>)) {
+    let _finished = Finished(log, conn);
     let _ = stream.set_read_timeout(Some(GUARD));
     let mut head = Vec::new();
     let mut buf = [0_u8; 4096];
@@ -285,26 +365,35 @@ fn serve(mut stream: TcpStream, visits: &Mutex<Vec<Visit>>) {
     let target = text.split(' ').nth(1).unwrap_or_default().to_owned();
     let q = q_of(&target);
     let at = {
-        let mut v = visits.lock().unwrap_or_else(PoisonError::into_inner);
-        let n = v.len();
-        v.push(Visit {
+        let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = log.visits.len();
+        log.visits.push(Visit {
             n,
             q: q.clone(),
+            conn,
+            during,
             start: Instant::now(),
             answered: None,
         });
-        v.len() - 1
+        n
     };
     let answered = || {
-        visits.lock().unwrap_or_else(PoisonError::into_inner)[at].answered = Some(Instant::now());
+        log.lock().unwrap_or_else(PoisonError::into_inner).visits[at].answered =
+            Some(Instant::now());
+    };
+    // The answer begins: the client goes on only after it, so the request
+    // is no longer in flight for a connection accepted later.
+    let over = || {
+        log.lock().unwrap_or_else(PoisonError::into_inner).conns[conn].over = true;
     };
     if q.starts_with("!hang") {
-        // Until the client gives up.
+        // Until the client gives up (in flight until then).
         while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
         answered();
         return;
     }
     if q.starts_with("!drip") {
+        // Answered at once, and in flight until the client closes it.
         answered();
         let _ = stream.write_all(
             b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n",
@@ -320,11 +409,13 @@ fn serve(mut stream: TcpStream, visits: &Mutex<Vec<Visit>>) {
     }
     if q.starts_with("!cut") {
         answered();
+        over();
         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc");
         return;
     }
     std::thread::sleep(sleep_of(&q));
     answered();
+    over();
     let body = b"{\"results\":0}";
     let _ = write!(
         stream,
@@ -334,19 +425,28 @@ fn serve(mut stream: TcpStream, visits: &Mutex<Vec<Visit>>) {
     let _ = stream.write_all(body);
 }
 
-/// No visit that `timed` picks overlaps any other visit, at the peer.
+/// Whether `a` and `b` were in flight at the peer at once: one of them was
+/// accepted while the other was (bn-3h1n: read in accept order from the
+/// kernel's view of each connection, not from a peer thread's stamps).
+fn overlapped(a: &Visit, b: &Visit) -> bool {
+    if a.conn == b.conn {
+        return false;
+    }
+    a.during.contains(&b.conn) || b.during.contains(&a.conn)
+}
+
+/// No visit that `timed` picks overlaps any other visit, at the peer: none
+/// was accepted while a timed one was in flight (not answered and not
+/// closed by the client), and no timed one while another was.
 fn assert_alone(visits: &[Visit], timed: impl Fn(&Visit) -> bool) {
-    for (i, t) in visits.iter().enumerate().filter(|(_, v)| timed(v)) {
-        let t_end = t.answered.expect("a timed probe was answered");
-        for (j, o) in visits.iter().enumerate() {
-            if i == j {
-                continue;
-            }
-            let o_end = o.answered.unwrap_or(t_end);
+    for t in visits.iter().filter(|v| timed(v)) {
+        for o in visits {
             assert!(
-                !(o.start < t_end && t.start < o_end),
-                "visit {j} ({:?}) overlapped timed visit {i} ({:?})",
+                !overlapped(t, o),
+                "visit {} ({:?}) overlapped timed visit {} ({:?})",
+                o.n,
                 o.q,
+                t.n,
                 t.q
             );
         }
@@ -841,13 +941,7 @@ fn with_eight_concurrent_scan_requests_a_confirmation_sees_one_request_at_a_time
     // The busy requests really were concurrent: some overlapped others.
     let busy: Vec<&Visit> = visits.iter().filter(|v| v.q.starts_with("busy")).collect();
     assert_eq!(busy.len(), 32);
-    let overlapping = busy.iter().enumerate().any(|(i, a)| {
-        busy.iter().enumerate().any(|(j, b)| {
-            i != j
-                && a.start < b.answered.unwrap_or(b.start)
-                && b.start < a.answered.unwrap_or(a.start)
-        })
-    });
+    let overlapping = busy.iter().any(|a| busy.iter().any(|b| overlapped(a, b)));
     assert!(overlapping, "the scan's own requests ran at once");
     // Each timing probe was alone at the peer, and the lane let the host
     // go when the measurement ended.
@@ -928,11 +1022,12 @@ fn assert_scenario(peer: &Peer, mark: usize, timed: impl Fn(&Visit) -> bool) {
     let visits = peer.visits();
     let timed = |v: &Visit| v.n >= mark && timed(v);
     assert!(visits.iter().any(&timed), "the scenario sent probes");
-    let last = visits.iter().filter(|v| timed(v)).map(|v| v.start).max();
+    // In accept order (bn-3h1n), not by the peer threads' stamps.
+    let last = visits.iter().filter(|v| timed(v)).map(|v| v.conn).max();
     let after = visits
         .iter()
         .filter(|v| v.n >= mark && v.q == "after")
-        .map(|v| v.start)
+        .map(|v| v.conn)
         .max();
     assert!(after > last, "the other request went after: {visits:?}");
     assert_alone(&visits, timed);
@@ -962,10 +1057,21 @@ fn a_stop_a_cancelled_scan_and_a_refusal_each_let_the_host_go() {
             let _ = engine.jobs.stop_job(StopJobId(id), "jobs stop");
         },
     );
-    match &stopped.outcomes[0].as_ref().expect("not cancelled").result {
-        Err(e) => assert!(e.to_string().contains("stopped"), "{e}"),
-        Ok(v) => panic!("the stop raised nothing: {v}"),
-    }
+    // The run ends in the stop. Where the stop meets the run decides its
+    // words (bn-3h1n): the Lua job's own stop path (`stopped`, kind
+    // Stopped), or an op that found the job ended (a send in flight, the
+    // lane's next probe, the job's own check before it: the job's end,
+    // state Stopped). So the kind and the state are read, not the message.
+    let stopped = stopped.outcomes[0].as_ref().expect("not cancelled");
+    let Err(JobError::Script(error)) = &stopped.result else {
+        panic!("the stop raised nothing: {:?}", stopped.result);
+    };
+    let ended = stopped.ended.as_ref().map(|e| e.state);
+    assert!(
+        error.kind == ErrorKind::Stopped || ended == Some(JobState::Stopped),
+        "{error:?}; the job's end: {:?}",
+        stopped.ended
+    );
     assert_eq!(value(other.outcomes[0].as_ref())["class"], "answered");
     assert_scenario(&peer, mark, probe);
 

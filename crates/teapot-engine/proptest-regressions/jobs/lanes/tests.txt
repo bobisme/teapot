@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc bda4226bac26012bd75ab7b3887d5f57fadec4633959b19405754c4fafd1c888 # shrinks to ops = [Admit { job: 2, host: 3 }, Poll(0), Stop(2), Admit { job: 0, host: 0 }, Admit { job: 0, host: 0 }, Admit { job: 0, host: 0 }, Admit { job: 0, host: 3 }, Poll(251), Stop(0), Admit { job: 0, host: 0 }]
+cc 6dcf328d68a34282f27276813431ea78d0459e346ca127d09d9e6d4bc4d85f42 # shrinks to ops = [Admit { job: 0, host: 0 }, Admit { job: 0, host: 0 }, Admit { job: 0, host: 0 }, Ask { host: 0, secs: 1 }, PollHold(0), Probe(0), Probe(0), Admit { job: 0, host: 0 }, Poll(153), Advance(100), Release(0), Poll(24)]

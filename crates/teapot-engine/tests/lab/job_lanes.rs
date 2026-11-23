@@ -1617,6 +1617,189 @@ fn jobs_stop_of_the_holder_releases_the_lane() {
     assert_released(&exit_path(33, Exit::JobStopped));
 }
 
+/// bn-3h1n: how a lane ends while its probe's connection is still open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// The holder lets the lane go (drop) before the probe has settled.
+    LetGo,
+    /// `jobs stop` of the holder's job (the lane lapses on the stop path).
+    JobStopped,
+    /// The hold reaches its time.
+    Expired,
+}
+
+/// What the peer saw, in the order it saw it, on one log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    /// The probe's request head.
+    Probe,
+    /// The end of the probe's connection (this side closed it).
+    ProbeClosed,
+    /// The other job's request head.
+    Other,
+}
+
+/// The probe's request; anything else the peer reads is the other job's.
+const PROBE: &[u8] = b"GET /probe HTTP/1.1\r\nhost: app.example\r\n\r\n";
+
+/// Logs each request head as it is read; the probe is never answered and
+/// its end of stream is logged as it is read.
+fn watching(log: Arc<Mutex<Vec<(u64, Seen)>>>) -> Peer {
+    Peer::handler(move |cx: Cx, mut conn: PeerConn| {
+        let log = Arc::clone(&log);
+        async move {
+            let push = |seen| {
+                log.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((now_ns(&cx), seen));
+            };
+            let mut head = Vec::new();
+            let mut buf = [0_u8; 256];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match conn.stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => head.extend_from_slice(&buf[..n]),
+                }
+            }
+            if head.starts_with(PROBE) {
+                push(Seen::Probe);
+                while matches!(conn.stream.read(&mut buf).await, Ok(n) if n > 0) {}
+                push(Seen::ProbeClosed);
+            } else {
+                push(Seen::Other);
+                let _ = conn.stream.write_all(OK).await;
+            }
+        }
+    })
+}
+
+/// bn-3h1n: the lane granted, one probe admitted and its request written,
+/// another job's request held by the lane; at 1 s the lane ends as `end`
+/// says while the probe's connection is still open; this side keeps it
+/// open one more second, closes it, then settles the probe (the order
+/// `replay::send` and `check::send_message` keep). The peer's log, the
+/// time the lane ended and the time the probe's connection was closed.
+fn ended_with_a_probe_open(seed: u64, end: End) -> (Vec<(u64, Seen)>, u64, u64) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().to_owned();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let net = VirtualNet::new();
+    net.peer(addr(HTTP), watching(Arc::clone(&log)));
+    let run = Lab::new("a timed connection closes before the host opens")
+        .workers(2)
+        .max_steps(MAX_STEPS * 2)
+        .trace_capacity(TRACE)
+        .run(seed, move |cx| async move {
+            let peers = net.start(&cx).expect("peers");
+            let w = world(&path, &pass_text(OPEN, None), JobLimits::default(), false);
+            let timing = w
+                .jobs
+                .start(&cx, JobSpec::new("scan", json!({})))
+                .await
+                .expect("timing");
+            let other = w
+                .jobs
+                .start(&cx, JobSpec::new("crawl", json!({})))
+                .await
+                .expect("other");
+            let hold = if end == End::Expired {
+                SECOND
+            } else {
+                MAX_HOLD
+            };
+            let lane = timing
+                .job_ref()
+                .timing_lane(&cx, "timing", &target(), hold)
+                .await
+                .expect("lane");
+            let admission = lane.admit(&cx, "probe").await.expect("probe");
+            let mut stream = net
+                .dial(&cx, addr(HTTP), Duration::from_secs(5))
+                .await
+                .expect("dial");
+            stream.write_all(PROBE).await.expect("write");
+            let (r, n) = (other.job_ref(), net.clone());
+            let mut queued = other
+                .spawn(move |tcx| async move {
+                    let a = r.admit(&tcx, "other", &target()).await.ok()?;
+                    let at = now_ns(&tcx);
+                    let _ = send(&tcx, &n, a.ticket(), addr(HTTP)).await;
+                    a.sent();
+                    Some(at)
+                })
+                .expect("spawn");
+            sleep(cx.now(), SECOND).await;
+            let ended_at = now_ns(&cx);
+            let mut lane = Some(lane);
+            match end {
+                End::LetGo => drop(lane.take()),
+                End::JobStopped => {
+                    w.jobs.stop_job(timing.job_ref().id(), "jobs stop");
+                }
+                // Its second from the grant is up now.
+                End::Expired => {}
+            }
+            // The probe's connection stays open a whole second after the
+            // lane ended: what a stopped exchange not yet polled, or a
+            // probe still waiting for its answer, looks like.
+            sleep(cx.now(), SECOND).await;
+            let closed_at = now_ns(&cx);
+            drop(stream);
+            admission.sent();
+            let other_at = queued.join(&cx).await.ok().flatten();
+            drop(lane);
+            let _ = timing.finish(json!({}));
+            let _ = other.finish(json!({}));
+            peers.stop(&cx).await;
+            (ended_at, closed_at, other_at)
+        });
+    let (ended_at, closed_at, other_at) = run.output;
+    let other_at = other_at.expect("the other job's request went");
+    assert!(
+        other_at >= closed_at,
+        "{end:?}: the other request's turn came {} ms before the probe's connection was closed",
+        (closed_at - other_at) / 1_000_000
+    );
+    let log = log.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    (log, ended_at, closed_at)
+}
+
+/// The peer read the probe's end of stream before the other request's
+/// first bytes, and the other request still went at once after it.
+fn assert_closed_first(end: End, seed: u64) {
+    let (log, ended_at, closed_at) = ended_with_a_probe_open(seed, end);
+    let order: Vec<Seen> = log.iter().map(|(_, s)| *s).collect();
+    assert_eq!(
+        order,
+        [Seen::Probe, Seen::ProbeClosed, Seen::Other],
+        "{end:?}: {log:?}"
+    );
+    let other_at = log[2].0;
+    assert!(
+        closed_at > ended_at && other_at >= closed_at,
+        "{end:?}: {log:?}"
+    );
+    assert!(
+        other_at - closed_at <= ns(SECOND),
+        "{end:?}: the host opened once the probe was closed: {log:?}"
+    );
+}
+
+#[test]
+fn a_lane_let_go_with_its_probe_open_opens_the_host_only_after_the_probe_is_closed() {
+    assert_closed_first(End::LetGo, 41);
+}
+
+#[test]
+fn jobs_stop_with_a_probe_open_opens_the_host_only_after_the_probe_is_closed() {
+    assert_closed_first(End::JobStopped, 42);
+}
+
+#[test]
+fn a_hold_that_runs_out_with_its_probe_open_opens_the_host_only_after_the_probe_is_closed() {
+    assert_closed_first(End::Expired, 43);
+}
+
 #[test]
 fn a_hold_asked_for_an_hour_ends_at_the_bound_and_its_late_probe_sends_nothing() {
     let e = exit_path(34, Exit::Expired);
