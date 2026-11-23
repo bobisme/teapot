@@ -696,6 +696,52 @@ t.check.active{
 }
 
 #[test]
+fn a_direct_send_in_an_active_check_is_a_warning() {
+    // bn-34w5: the engine refuses it (`not-in-check`); ctx:send is the way.
+    // A t.cmd is not flagged (a read-only built-in is allowed), nor a
+    // helper (where it runs is not known).
+    let report = run(&script(
+        r#"
+local function helper() return t.http.send{ url = "http://127.0.0.1:9/" } end
+t.check.active{
+  id = "a.one", title = "x", severity = "low",
+  run = function(ctx)
+    local r = ctx:send(ctx.point:with("x"))
+    local s = t.http.send{ url = "http://127.0.0.1:9/" }
+    local all = t.http.send_all({})
+    local scope = t.cmd("scope.list", {})
+  end,
+}
+local function named(ctx) return t.http.send{ url = "http://127.0.0.1:9/x" } end
+t.check.active{ id = "a.two", title = "x", severity = "low", run = named }
+"#,
+    ));
+    assert_eq!(
+        codes(&report),
+        [
+            "send-in-active-check",
+            "send-in-active-check",
+            "send-in-active-check"
+        ],
+        "{:?}",
+        report.findings
+    );
+    assert_eq!(
+        report.findings.iter().map(|f| f.line).collect::<Vec<_>>(),
+        [Some(8), Some(9), Some(13)]
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.severity == Severity::Warning
+                && f.fix.as_deref().is_some_and(|fix| fix.contains("ctx:send")))
+    );
+    assert_eq!(report.errors(), 0);
+    assert!(report.findings[1].message.contains("t.http.send_all"));
+}
+
+#[test]
 fn ctx_send_outside_an_active_check_is_a_warning() {
     let report = run(&script(
         r#"

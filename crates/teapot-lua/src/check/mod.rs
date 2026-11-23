@@ -634,11 +634,12 @@ fn passive_refusal(request: &OpRequest, commands: &[String]) -> Option<OpError> 
 
 /// The one rule of a context that only reads.
 ///
-/// Used by bn-hga0's passive call and bn-200o's fuzz payload command in
-/// the engine: `None` when `request` reads only, else the name of the API
+/// Used by bn-hga0's passive call, and in the engine by bn-200o's fuzz
+/// payload command and bn-34w5's active check (outside its `ctx`
+/// operations): `None` when `request` reads only, else the name of the API
 /// that sends or changes something (`"t.http.send"`), for the context's
-/// own `not-in-passive` message. `commands` are the commands its `t.cmd`
-/// may call. Unknown operations
+/// own message (`not-in-passive`, `not-in-payload`, `not-in-check`).
+/// `commands` are the commands its `t.cmd` may call. Unknown operations
 /// are refused: a new operation reads only once it is listed here.
 #[must_use]
 pub fn not_a_read(request: &OpRequest, commands: &[String]) -> Option<&'static str> {

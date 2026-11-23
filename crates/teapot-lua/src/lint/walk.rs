@@ -596,6 +596,22 @@ impl Walker<'_, '_> {
         );
     }
 
+    /// bn-34w5: `t.http.send` or `t.http.send_all` in the `run` of an active
+    /// check: the engine answers it `not-in-check`, since only `ctx:send`
+    /// and `ctx:timing` are counted by the scan. (A `t.cmd` is not flagged:
+    /// a read-only built-in is allowed there, and the lint does not know
+    /// which commands send.)
+    fn send_in_active(&mut self, line: u32, api: &str) {
+        self.push_warning(
+            line,
+            "send-in-active-check",
+            format!(
+                "{api} in an active check's run function: an active check sends only through ctx:send and ctx:timing, which the scan counts against its budget, and the call fails when it runs"
+            ),
+            "send with ctx:send(ctx.point:with(payload)) or measure with ctx:timing{...}".to_owned(),
+        );
+    }
+
     /// bn-dev6: `ctx:send(` outside the `run` of an active check. Only the
     /// name `ctx` is known; helpers (where the role is not known) are skipped.
     fn ctx_send(&mut self, at: usize) {
@@ -826,6 +842,12 @@ impl Walker<'_, '_> {
                         && matches!(entry.name, "t.http.send" | "t.http.send_all") =>
                     {
                         self.send_in_passive(line, entry.name);
+                    }
+                    _ if ctx == Ctx::Active
+                        && called
+                        && matches!(entry.name, "t.http.send" | "t.http.send_all") =>
+                    {
+                        self.send_in_active(line, entry.name);
                     }
                     _ => {}
                 }

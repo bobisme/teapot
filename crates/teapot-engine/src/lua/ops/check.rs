@@ -37,6 +37,13 @@
 //! `ctx:differs` runs in the check state (`teapot_core::baseline`), not
 //! here.
 //!
+//! bn-34w5: those are the only ways the check's run sends. Any other
+//! operation of the registered job that is not a read (`t.http.send`,
+//! `t.http.send_all`, `t.sessions.check`, a `t.cmd` that is not a
+//! read-only built-in) is refused with `not-in-check` before it runs
+//! ([`refusal`]), so the scan's budget and count cover every request the
+//! check causes.
+//!
 //! The response a check sees is bounded before it crosses to the check
 //! thread: the decoded body at `check_ctx::MAX_BODY` bytes, the headers at
 //! `check_ctx::MAX_HEADERS` fields. No value of the request, payload or
@@ -67,9 +74,10 @@ use teapot_lua::api::check_ctx::{
     ActiveCall, CheckOp, CheckResponse, CheckValue, GivenBaseline, MAX_BODY, MAX_REPORTS,
     PointEdit, ReportRequest, ResponseClass, TIMING_PROBES, TimingRequest, TimingResult,
 };
+use teapot_lua::error::Reason;
 use teapot_lua::handoff::{BodyState, FlowSnapshot};
 use teapot_lua::ops::{
-    Caller, Job, JobError, JobId, JobKind, JobResult, OpError, OpResult, OpValue,
+    Caller, Job, JobError, JobId, JobKind, JobResult, OpError, OpRequest, OpResult, OpValue,
 };
 
 use crate::engine::EngineCtx;
@@ -354,6 +362,58 @@ pub fn active_calls_of(job: crate::stop::JobId) -> usize {
 #[must_use]
 pub(crate) fn scan_job_of(job: JobId) -> Option<crate::stop::JobId> {
     active(job).map(|a| a.run.job.id())
+}
+
+/// bn-34w5: the `not-in-check` refusal of an active check's direct send.
+///
+/// `Some` when Lua job `job` runs an active check's `run(ctx)` and
+/// `request` is neither one of the check context's own operations nor a
+/// read; `None` otherwise (and for every other job).
+///
+/// An active check sends only through `ctx:send` and `ctx:timing`, which
+/// the scan job counts against its budget, `--max-requests`, the payloads
+/// ceiling, the pass and its `sent` count. A direct `t.http.send`,
+/// `t.http.send_all`, `t.sessions.check`, `t.sessions.get` with values, or
+/// `t.cmd` of anything but a built-in read-only command that sends nothing
+/// (so never a script command, whose job would not be this call's) would
+/// leave that count, so it is refused before it runs (`super::run`): it
+/// sends nothing and costs no unit. The rule is the passive one
+/// (`teapot_lua::check::not_a_read`); the check's own operations
+/// (`OpRequest::Check`: `ctx:send`, `ctx:baseline`, `ctx:report`,
+/// `ctx:timing`) and the `t.findings` reads pass. `ctx:differs` and
+/// `ctx.point:with` run in the check state and yield nothing.
+#[must_use]
+pub fn refusal(engine: &EngineCtx, job: JobId, request: &OpRequest) -> Option<OpError> {
+    if matches!(request, OpRequest::Check(_) | OpRequest::Findings(_)) {
+        return None;
+    }
+    active(job)?;
+    // Only a `t.cmd` needs the list of read-only commands.
+    let commands = if matches!(request, OpRequest::Cmd { .. }) {
+        crate::checks::passive::read_only_commands(engine)
+    } else {
+        Arc::from(Vec::new())
+    };
+    let api = teapot_lua::check::not_a_read(request, &commands)?;
+    let api = match request {
+        OpRequest::Cmd { name, .. } => format!("t.cmd(\"{name}\")"),
+        _ => api.to_owned(),
+    };
+    Some(not_in_check(&api))
+}
+
+/// The `not-in-check` error of `api` in an active check's run.
+#[must_use]
+pub fn not_in_check(api: &str) -> OpError {
+    Reason::NotInCheck.error(
+        format!(
+            "{api} is refused in an active check: an active check sends only through ctx:send and ctx:timing, which the scan job counts against its budget, --max-requests, the payloads ceiling and the pass; a send or change of its own would not be counted, so nothing was sent"
+        ),
+        Some(
+            "send with ctx:send(ctx.point:with(payload)) or measure with ctx:timing{...}, which the scan counts; reads (t.flows, t.findings, t.sessions.list, a read-only t.cmd) still work"
+                .to_owned(),
+        ),
+    )
 }
 
 /// Takes the call out of the registry and cancels its Lua job, when

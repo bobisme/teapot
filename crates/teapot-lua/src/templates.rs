@@ -669,5 +669,19 @@ mod tests {
         let report = crate::lint::check(text.as_bytes());
         let codes: Vec<_> = report.findings.iter().map(|f| f.code).collect();
         assert_eq!(codes, ["send-in-passive-check"], "{:?}", report.findings);
+        // bn-34w5: the active template as made sends only through ctx:send;
+        // a direct send added to its run function warns.
+        let active = render(Kind::ActiveCheck, "demo").expect("render");
+        assert!(
+            crate::lint::check(active.as_bytes()).findings.is_empty(),
+            "the active template as made"
+        );
+        let text = active.replace(
+            "local response = ctx:send(ctx.point:with(marker))",
+            "t.http.send{ method = \"GET\", url = \"http://127.0.0.1:9/\" }\n    local response = ctx:send(ctx.point:with(marker))",
+        );
+        let report = crate::lint::check(text.as_bytes());
+        let codes: Vec<_> = report.findings.iter().map(|f| f.code).collect();
+        assert_eq!(codes, ["send-in-active-check"], "{:?}", report.findings);
     }
 }

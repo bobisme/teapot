@@ -531,6 +531,14 @@ error.reason.not-in-passive  [both]
   e.reason == "not-in-passive"
   A passive check or lead rule called something that sends or changes state (t.http.send, a mutating t.cmd): a passive check reads what teapot already recorded. Report with a finding or a lead, or move the send to an active check.
 
+error.reason.not-in-check  [check]
+  e.reason == "not-in-check"
+  An active check's run called something that sends or changes state itself (t.http.send, t.http.send_all, t.sessions.check, a t.cmd that is not a read-only built-in): an active check sends only through ctx:send and ctx:timing, which the scan counts against its budget, --max-requests and the pass. Nothing was sent. Reads (t.flows, t.findings, t.sessions.list, a read-only t.cmd) work.
+
+error.reason.not-in-payload  [check]
+  e.reason == "not-in-payload"
+  A fuzz payload command (cmd:NAME) called something that sends or changes state (t.http.send, t.http.send_all, t.sessions.check, a t.cmd that is not a read-only built-in): a payload command only returns the payload values, and the fuzz job sends and counts every request. Nothing was sent. Reads work.
+
 error.reason.outside-coroutine  [both]
   e.reason == "outside-coroutine"
   A waiting call at a script's top level: it must run inside a command (t.command) or a job.

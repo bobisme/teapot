@@ -144,6 +144,14 @@ pub enum Reason {
     /// A send or a mutating command in a passive check or lead rule
     /// ([`NOT_IN_PASSIVE`]).
     NotInPassive,
+    /// bn-34w5: a direct send or change (`t.http.send`, `t.http.send_all`,
+    /// `t.sessions.check`, a `t.cmd` that is not a read-only built-in) in an
+    /// active check's run, which sends only through `ctx:send` and
+    /// `ctx:timing` (the engine's `lua::ops::check::refusal`).
+    NotInCheck,
+    /// bn-34w5: the same in a fuzz payload command (`cmd:NAME`), which only
+    /// returns values (the engine's `lua::payload::refusal`; bn-200o).
+    NotInPayload,
     /// A waiting call outside a coroutine ([`OUTSIDE_COROUTINE`]).
     OutsideCoroutine,
     /// A waiting call inside a coroutine the script made
@@ -185,6 +193,8 @@ impl Reason {
     pub const ALL: &'static [Self] = &[
         Self::NotInHook,
         Self::NotInPassive,
+        Self::NotInCheck,
+        Self::NotInPayload,
         Self::OutsideCoroutine,
         Self::NestedCoroutine,
         Self::NotAvailable,
@@ -205,6 +215,8 @@ impl Reason {
         match self {
             Self::NotInHook => "not-in-hook",
             Self::NotInPassive => "not-in-passive",
+            Self::NotInCheck => "not-in-check",
+            Self::NotInPayload => "not-in-payload",
             Self::OutsideCoroutine => "outside-coroutine",
             Self::NestedCoroutine => "nested-coroutine",
             Self::NotAvailable => "not-available",
@@ -337,7 +349,7 @@ pub fn raised(error: OpError) -> mlua::Error {
 /// The reference rows of the error shape and of each [`Reason`], in
 /// [`Reason::ALL`] order after the shape's own row (`teapot guide lua-api`).
 /// A test keeps them equal to [`Reason::ALL`].
-pub const REFERENCE: [ApiEntry; 15] = [
+pub const REFERENCE: [ApiEntry; 17] = [
     ApiEntry {
         name: "error",
         availability: Availability::Both,
@@ -355,6 +367,18 @@ pub const REFERENCE: [ApiEntry; 15] = [
         availability: Availability::Both,
         signature: "e.reason == \"not-in-passive\"",
         summary: "A passive check or lead rule called something that sends or changes state (t.http.send, a mutating t.cmd): a passive check reads what teapot already recorded. Report with a finding or a lead, or move the send to an active check.",
+    },
+    ApiEntry {
+        name: "error.reason.not-in-check",
+        availability: Availability::CheckOnly,
+        signature: "e.reason == \"not-in-check\"",
+        summary: "An active check's run called something that sends or changes state itself (t.http.send, t.http.send_all, t.sessions.check, a t.cmd that is not a read-only built-in): an active check sends only through ctx:send and ctx:timing, which the scan counts against its budget, --max-requests and the pass. Nothing was sent. Reads (t.flows, t.findings, t.sessions.list, a read-only t.cmd) work.",
+    },
+    ApiEntry {
+        name: "error.reason.not-in-payload",
+        availability: Availability::CheckOnly,
+        signature: "e.reason == \"not-in-payload\"",
+        summary: "A fuzz payload command (cmd:NAME) called something that sends or changes state (t.http.send, t.http.send_all, t.sessions.check, a t.cmd that is not a read-only built-in): a payload command only returns the payload values, and the fuzz job sends and counts every request. Nothing was sent. Reads work.",
     },
     ApiEntry {
         name: "error.reason.outside-coroutine",
@@ -744,7 +768,7 @@ mod tests {
             assert!(seen.insert(word), "{word} twice");
         }
         // The exhaustive match in `as_str` and this count move together.
-        assert_eq!(Reason::ALL.len(), 14);
+        assert_eq!(Reason::ALL.len(), 16);
     }
 
     #[test]
@@ -759,6 +783,21 @@ mod tests {
         for entry in &REFERENCE[1..] {
             let word = entry.name.strip_prefix("error.reason.").unwrap_or_default();
             assert_eq!(entry.signature, format!("e.reason == \"{word}\""));
+        }
+    }
+
+    #[test]
+    fn the_lua_reference_holds_every_error_row() {
+        // `api::reference` lists the rows one index at a time: a new reason
+        // whose row is not added there would be missing from the guide.
+        for entry in &REFERENCE {
+            assert!(
+                crate::api::reference::REFERENCE
+                    .iter()
+                    .any(|e| e.name == entry.name),
+                "{} is not in teapot guide lua-api",
+                entry.name
+            );
         }
     }
 
