@@ -158,6 +158,17 @@ pub mod reasons {
     pub const SEND_REFUSED: &str = "send-refused";
     /// The original request got no whole answer.
     pub const OUTCOME_UNKNOWN: &str = "outcome-unknown";
+    /// `--macro` names a macro that cannot be loaded, or `--macro`/`--step`
+    /// were given in a way that names no run.
+    pub const BAD_MACRO: &str = "bad-macro";
+    /// `--step` is outside the macro's steps, or `--macro-each` is not
+    /// `once` or `request`.
+    pub const BAD_STEP: &str = "bad-step";
+    /// A step before the fuzzed one changes state and `--methods all` was not
+    /// given.
+    pub const MACRO_STATE_CHANGING: &str = "macro-state-changing";
+    /// A step before the fuzzed one did not complete (names the step).
+    pub const EARLIER_STEP_FAILED: &str = "earlier-step-failed";
     /// `fuzz stop` with nothing to stop, or a job that is not a fuzz job.
     pub const NO_FUZZ: &str = "no-fuzz";
     /// Another job id.
@@ -171,8 +182,10 @@ pub mod reasons {
 pub struct FuzzStartArgs {
     /// The flow whose request is varied: an id, `@last` or `@-n`. With
     /// `--raw-file`, a flow (its destination) or an `http(s)` URL (the
-    /// destination; the request is the template).
-    pub target: String,
+    /// destination; the request is the template). Left out with `--macro`,
+    /// whose step N is the request varied.
+    #[serde(default)]
+    pub target: Option<String>,
     /// Where a payload goes: `query:id`, `json:user.role`, `header:X-Api`,
     /// `cookie:sid`, `path:2`, `class:query,body`, `p1:query:id`, `all`. Repeat
     /// for several positions (see `teapot fuzz start --help`).
@@ -219,6 +232,20 @@ pub struct FuzzStartArgs {
     /// as recorded. Default: the project default session, else none.
     #[serde(default)]
     pub session: Option<String>,
+    /// Fuzz step N of this macro: the steps before it run first in the job
+    /// (binding the values step N needs), step N's request is the one varied,
+    /// and those values are substituted into each sent request. The target is
+    /// not given with `--macro`.
+    #[serde(default, rename = "macro")]
+    pub macro_name: Option<String>,
+    /// With `--macro`: the step whose request is fuzzed (from 1).
+    #[serde(default)]
+    pub step: Option<u32>,
+    /// With `--macro`: `once` (default) runs the steps before step N once and
+    /// again whenever step N's answer class differs from the recorded one (an
+    /// expired value); `request` runs them again for every tested request.
+    #[serde(default)]
+    pub macro_each: Option<String>,
     /// The job's request budget, baseline included (default `[jobs]
     /// max-requests`).
     #[serde(default)]
@@ -356,8 +383,21 @@ pub struct FuzzReport {
     pub path: String,
     /// `sniper`, `pitchfork` or `cluster`.
     pub mode: String,
-    /// `points` (`--at`), `raw` (a template) or `content` (`--preset content`).
+    /// `points` (`--at`), `raw` (a template), `content` (`--preset content`)
+    /// or `macro` (`--macro NAME --step N`).
     pub source: String,
+    /// The macro whose step is fuzzed; null without `--macro`.
+    #[serde(default)]
+    pub macro_name: Option<String>,
+    /// The step fuzzed (from 1); null without `--macro`.
+    #[serde(default)]
+    pub step: Option<u32>,
+    /// `once` or `request`; null without `--macro`.
+    #[serde(default)]
+    pub macro_each: Option<String>,
+    /// Steps run before the fuzzed one (`step - 1`); 0 without `--macro`.
+    #[serde(default)]
+    pub earlier_steps: u64,
     /// The positions.
     pub positions: Vec<FuzzPosition>,
     /// The payload sources as given (`range:1-100`, a file path, ...).
@@ -507,7 +547,14 @@ impl Command for FuzzStart {
          baseline is 2 requests to made-up names (--baseline N, 2 to 8), so the run learns what a missing path looks like \
          there. A row is marked found (--matched) only when its answer is not a challenge, differs from those answers \
          and has status 2xx, 3xx, 401, 403 or 405: a site that answers every path with 200 or a redirect to its login \
-         page gives no found row. One directory a run, no recursion: it makes baseline + names requests. Needs a running engine.",
+         page gives no found row. One directory a run, no recursion: it makes baseline + names requests. \
+         --macro NAME --step N fuzzes step N of a recorded macro instead of a captured flow: the steps before it \
+         run first in the job (one admission and one unit each, the same session and budget), binding the values \
+         step N needs, and those values are substituted into every tested request after its payload is placed, so \
+         each one carries fresh single-use tokens. --macro-each once (default) runs the earlier steps once and again \
+         whenever step N's answer class differs from the one the first request saw (an expired value); request runs \
+         them again for every tested request. An earlier step that changes state needs --methods all, the same as a \
+         state-changing base request. Needs a running engine.",
     )
     .mutating()
     .sends()
@@ -521,6 +568,11 @@ impl Command for FuzzStart {
         "method",
         "path",
         "mode",
+        "source",
+        "macro_name",
+        "step",
+        "macro_each",
+        "earlier_steps",
         "positions",
         "planned",
         "baseline_samples",
@@ -556,6 +608,9 @@ impl Command for FuzzStart {
         ArgHint::flag("extract").value_name("NAME=regex:PATTERN|NAME=json:PATH"),
         ArgHint::flag("baseline").value_name("N"),
         ArgHint::flag("session").value_name("NAME|anon|none"),
+        ArgHint::flag("macro").value_name("NAME"),
+        ArgHint::flag("step").value_name("N"),
+        ArgHint::flag("macro_each").value_name("once|request"),
         ArgHint::flag("max_requests").value_name("N"),
         ArgHint::flag("max_time").value_name("SECS"),
         ArgHint::flag("rate").value_name("PER_SEC"),

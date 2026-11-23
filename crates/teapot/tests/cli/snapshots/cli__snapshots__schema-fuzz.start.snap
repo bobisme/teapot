@@ -39,6 +39,22 @@ expression: pretty(schema)
             },
             "type": "array"
           },
+          "macro": {
+            "default": null,
+            "description": "Fuzz step N of this macro: the steps before it run first in the job\n(binding the values step N needs), step N's request is the one varied,\nand those values are substituted into each sent request. The target is\nnot given with `--macro`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "macro_each": {
+            "default": null,
+            "description": "With `--macro`: `once` (default) runs the steps before step N once and\nagain whenever step N's answer class differs from the recorded one (an\nexpired value); `request` runs them again for every tested request.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "match": {
             "default": null,
             "description": "A filter over the response marking the rows that matter: `status:200`,\n`res.body:\"admin\"`, `res.header:location=/home`, `type:json`, joined\nwith `and`, `or`, `not`.",
@@ -119,9 +135,23 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "step": {
+            "default": null,
+            "description": "With `--macro`: the step whose request is fuzzed (from 1).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "target": {
-            "description": "The flow whose request is varied: an id, `@last` or `@-n`. With\n`--raw-file`, a flow (its destination) or an `http(s)` URL (the\ndestination; the request is the template).",
-            "type": "string"
+            "default": null,
+            "description": "The flow whose request is varied: an id, `@last` or `@-n`. With\n`--raw-file`, a flow (its destination) or an `http(s)` URL (the\ndestination; the request is the template). Left out with `--macro`,\nwhose step N is the request varied.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "wait": {
             "default": false,
@@ -129,9 +159,6 @@ expression: pretty(schema)
             "type": "boolean"
           }
         },
-        "required": [
-          "target"
-        ],
         "type": "object"
       },
       "Methods": {
@@ -377,6 +404,13 @@ expression: pretty(schema)
             "minimum": 0,
             "type": "integer"
           },
+          "earlier_steps": {
+            "default": 0,
+            "description": "Steps run before the fuzzed one (`step - 1`); 0 without `--macro`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "ended": {
             "description": "When it ended; null while it runs.",
             "type": [
@@ -406,6 +440,22 @@ expression: pretty(schema)
             "minimum": 0,
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "macro_each": {
+            "default": null,
+            "description": "`once` or `request`; null without `--macro`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "macro_name": {
+            "default": null,
+            "description": "The macro whose step is fuzzed; null without `--macro`.",
+            "type": [
+              "string",
               "null"
             ]
           },
@@ -507,7 +557,7 @@ expression: pretty(schema)
             "type": "integer"
           },
           "source": {
-            "description": "`points` (`--at`), `raw` (a template) or `content` (`--preset content`).",
+            "description": "`points` (`--at`), `raw` (a template), `content` (`--preset content`)\nor `macro` (`--macro NAME --step N`).",
             "type": "string"
           },
           "started": {
@@ -533,6 +583,16 @@ expression: pretty(schema)
               "$ref": "#/$defs/StatusCount"
             },
             "type": "array"
+          },
+          "step": {
+            "default": null,
+            "description": "The step fuzzed (from 1); null without `--macro`.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "units": {
             "description": "The most requests the run sends that count against a pass `requests`\nceiling: the baseline plus the payloads, or the budget when less. With\na run under way, the requests sent.",

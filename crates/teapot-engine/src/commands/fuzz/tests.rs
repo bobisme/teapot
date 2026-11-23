@@ -5,7 +5,7 @@ use super::*;
 
 fn args(target: &str) -> FuzzStartArgs {
     FuzzStartArgs {
-        target: target.to_owned(),
+        target: Some(target.to_owned()),
         at: vec!["query:id".to_owned()],
         payloads: vec!["range:1-10".to_owned()],
         ..FuzzStartArgs::default()

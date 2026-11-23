@@ -59,8 +59,10 @@ use teapot_core::fuzz::rules::{ExtractRule, MatchRule, Mode, Shape};
 use teapot_core::html::Url;
 use teapot_core::points::spec::{Spec, Template};
 use teapot_core::session::SessionRef;
+use teapot_store::export::redact::Redactor;
 use teapot_store::fuzz::{self as results, Query, Sort, Totals};
 use teapot_store::jobs::{self as store, ENGINE_CRASHED, JobFilter, JobRow, JobState};
+use teapot_store::macros::MacroDir;
 use teapot_store::open;
 use teapot_store::project::ProjectDir;
 use teapot_store::record::MessageKind;
@@ -77,8 +79,12 @@ use crate::clock::Clock as _;
 use crate::engine::EngineCtx;
 use crate::fuzz::build::{PointSet, Positions, point_options};
 use crate::fuzz::content::{self, Built};
-use crate::fuzz::{Env, MAX_LIST_BYTES, Plan, Refusal, RunOutcome, Stop, StoreSink, Target, run};
+use crate::fuzz::{
+    Env, MAX_LIST_BYTES, MacroEach, MacroPlan, Plan, Refusal, RunOutcome, Stop, StoreSink, Target,
+    run, run_macro,
+};
 use crate::jobs::{JobSpec, StartError};
+use crate::macros::run::{StoreSecrets, build_placeholder, check};
 use crate::stop::JobId;
 
 /// How often `--wait` and `fuzz stop` look whether the job ended.
@@ -131,6 +137,14 @@ struct Stored {
     path: String,
     mode: String,
     source: String,
+    #[serde(default)]
+    macro_name: Option<String>,
+    #[serde(default)]
+    step: Option<u32>,
+    #[serde(default)]
+    macro_each: Option<String>,
+    #[serde(default)]
+    earlier_steps: u64,
     positions: Vec<FuzzPosition>,
     payloads: Vec<String>,
     planned: u64,
@@ -155,6 +169,10 @@ fn base(stored: &Stored) -> FuzzReport {
         path: stored.path.clone(),
         mode: stored.mode.clone(),
         source: stored.source.clone(),
+        macro_name: stored.macro_name.clone(),
+        step: stored.step,
+        macro_each: stored.macro_each.clone(),
+        earlier_steps: stored.earlier_steps,
         positions: stored.positions.clone(),
         payloads: stored.payloads.clone(),
         planned: stored.planned,
@@ -198,7 +216,24 @@ struct Prepared {
 /// The command a person would run to start the same run with `extra`
 /// words, every value quoted for a shell.
 fn rerun(args: &FuzzStartArgs, extra: &str) -> String {
-    let mut line = format!("teapot fuzz start {}", shell_word(&args.target));
+    let mut line = args.macro_name.as_ref().map_or_else(
+        || {
+            format!(
+                "teapot fuzz start {}",
+                args.target.as_deref().map_or_default(shell_word)
+            )
+        },
+        |name| {
+            let mut subject = format!("--macro {}", shell_word(name));
+            if let Some(step) = args.step {
+                let _ = write!(subject, " --step {step}");
+            }
+            if let Some(each) = &args.macro_each {
+                let _ = write!(subject, " --macro-each {}", shell_word(each));
+            }
+            format!("teapot fuzz start {subject}")
+        },
+    );
     for spec in &args.at {
         let _ = write!(line, " --at {}", shell_word(spec));
     }
@@ -477,6 +512,65 @@ fn check_preset(args: &FuzzStartArgs, preset: &str) -> Result<(), CommandError> 
     Ok(())
 }
 
+/// `--macro-each once|request`; `once` by default.
+fn parse_macro_each(each: Option<&str>) -> Result<MacroEach, CommandError> {
+    match each {
+        None | Some("once") => Ok(MacroEach::Once),
+        Some("request") => Ok(MacroEach::Request),
+        Some(other) => Err(usage(
+            reasons::BAD_STEP,
+            format!(
+                "--macro-each takes `once` or `request`, not `{}`",
+                clip(other)
+            ),
+        )),
+    }
+}
+
+/// The options `--macro NAME --step N` needs (bn-2ouu): it fuzzes a macro
+/// step's insertion points, so it takes `--at` and no target, template or
+/// preset.
+fn check_macro_options(args: &FuzzStartArgs) -> Result<(), CommandError> {
+    if args.target.is_some() {
+        return Err(usage(
+            reasons::BAD_MACRO,
+            "give a target or --macro NAME --step N, not both: with --macro the request is step N of the macro",
+        ));
+    }
+    if args.preset.is_some() {
+        return Err(usage(
+            reasons::BAD_MACRO,
+            "--preset and --macro are two ways to choose the request: give one",
+        ));
+    }
+    if args.raw_file.is_some() {
+        return Err(usage(
+            reasons::BAD_MACRO,
+            "--macro fuzzes the insertion points of step N: give --at, not --raw-file",
+        ));
+    }
+    if args.at.is_empty() {
+        return Err(usage(
+            reasons::NO_POSITION,
+            "no position to fuzz: --macro needs --at (`query:id`, `json:user.role`, ...), the points of step N",
+        ));
+    }
+    if args.payloads.is_empty() {
+        return Err(usage(
+            reasons::BAD_PAYLOADS,
+            "no payloads: give --payloads (a file, range:1-100, list:NAME or cmd:NAME)",
+        ));
+    }
+    if args.step.is_none() {
+        return Err(usage(
+            reasons::BAD_MACRO,
+            "--macro NAME needs --step N (from 1)",
+        ));
+    }
+    parse_macro_each(args.macro_each.as_deref())?;
+    Ok(())
+}
+
 fn check_options(args: &FuzzStartArgs) -> Result<(), CommandError> {
     let bad = |why: String| usage(reasons::BAD_OPTION, why);
     if args.baseline.is_some_and(|n| n > MAX_BASELINE) {
@@ -490,6 +584,16 @@ fn check_options(args: &FuzzStartArgs) -> Result<(), CommandError> {
     }
     if args.rate == Some(0) {
         return Err(bad("--rate must be at least 1".to_owned()));
+    }
+    // bn-2ouu: --macro NAME --step N fuzzes a macro step's points.
+    if args.macro_name.is_some() {
+        return check_macro_options(args);
+    }
+    if args.step.is_some() {
+        return Err(usage(reasons::BAD_MACRO, "--step needs --macro NAME"));
+    }
+    if args.macro_each.is_some() {
+        return Err(usage(reasons::BAD_MACRO, "--macro-each needs --macro NAME"));
     }
     // bn-2b2e: --preset content names its own position and, unless given,
     // its own list.
@@ -521,16 +625,17 @@ fn check_options(args: &FuzzStartArgs) -> Result<(), CommandError> {
 async fn content_inputs(
     ctx: &EngineCtx,
     args: &FuzzStartArgs,
+    target_text: &str,
     list: Vec<Payload>,
     notes: &mut Vec<String>,
 ) -> Result<Built, CommandError> {
     let bad = |e: content::BuildError| usage(reasons::BAD_TARGET, e.to_string());
-    let (flow, destination, dir) = if args.target.contains("://") {
-        let destination = url_destination(&args.target)?;
-        let url = Url::parse(&args.target).map_err(|_| {
+    let (flow, destination, dir) = if target_text.contains("://") {
+        let destination = url_destination(target_text)?;
+        let url = Url::parse(target_text).map_err(|_| {
             usage(
                 reasons::BAD_TARGET,
-                format!("`{}` is not an http:// or https:// URL", clip(&args.target)),
+                format!("`{}` is not an http:// or https:// URL", clip(target_text)),
             )
         })?;
         let dir = content::directory_of_url(&url).map_err(bad)?;
@@ -538,7 +643,7 @@ async fn content_inputs(
     } else {
         let written = written(ctx).await?;
         let reader = open_reader(ctx)?;
-        let (id, flow, _) = resolve(&reader, &written, &args.target)
+        let (id, flow, _) = resolve(&reader, &written, target_text)
             .map_err(|e| usage(reasons::BAD_TARGET, e.message().to_owned()))?;
         drop(reader);
         let destination = destination(id, &flow)?;
@@ -632,20 +737,32 @@ async fn prepare(ctx: &EngineCtx, args: &FuzzStartArgs) -> Result<Prepared, Comm
     let mut lists = collect_lists(ctx, &sources, &mut notes).await?;
     let mut content_plan = None;
 
+    // bn-2ouu: `--macro NAME --step N` fuzzes step N of a macro; the request
+    // comes from the step, not a flow or a URL.
+    if args.macro_name.is_some() {
+        return prepare_macro(ctx, args, matching, extract, &specs, lists, &sources, notes);
+    }
+    let target_text = args.target.as_deref().ok_or_else(|| {
+        usage(
+            reasons::BAD_TARGET,
+            "give the flow or http(s) URL to fuzz (an id, @last or a URL), or --macro NAME --step N",
+        )
+    })?;
+
     // The request and where it goes.
     let now = ctx.clock.now_utc();
-    let by_url = template.is_some() && args.target.contains("://");
+    let by_url = template.is_some() && target_text.contains("://");
     let (target, positions, method) = if args.preset.is_some() {
         // bn-2b2e: a path segment after the directory, GET only.
         let first = lists.pop().unwrap_or_default();
-        let built = content_inputs(ctx, args, first, &mut notes).await?;
+        let built = content_inputs(ctx, args, target_text, first, &mut notes).await?;
         lists = built.lists;
         content_plan = Some(built.content);
         (built.target, built.positions, "GET".to_owned())
     } else if by_url {
         let template = template
             .ok_or_else(|| CommandError::system(reason::INTERNAL, "a template went missing"))?;
-        let destination = url_destination(&args.target)?;
+        let destination = url_destination(target_text)?;
         let defaults = template.render_defaults();
         let method = method_of(&defaults);
         let listed = format!("{} {}", clip(&method), destination.host);
@@ -663,7 +780,7 @@ async fn prepare(ctx: &EngineCtx, args: &FuzzStartArgs) -> Result<Prepared, Comm
     } else {
         let written = written(ctx).await?;
         let reader = open_reader(ctx)?;
-        let (id, flow, _) = resolve(&reader, &written, &args.target)
+        let (id, flow, _) = resolve(&reader, &written, target_text)
             .map_err(|e| usage(reasons::BAD_TARGET, e.message().to_owned()))?;
         let body = request_body(&reader, id, &flow)?;
         drop(reader);
@@ -781,6 +898,10 @@ async fn prepare(ctx: &EngineCtx, args: &FuzzStartArgs) -> Result<Prepared, Comm
         method: clip(&method),
         path,
         mode: args.mode.as_str().to_owned(),
+        macro_name: None,
+        step: None,
+        macro_each: None,
+        earlier_steps: 0,
         source: if content_plan.is_some() {
             content::PRESET.to_owned()
         } else {
@@ -823,9 +944,237 @@ async fn prepare(ctx: &EngineCtx, args: &FuzzStartArgs) -> Result<Prepared, Comm
             matching,
             extract,
             content: content_plan,
+            macro_plan: None,
         },
         spec,
         session: if raw { None } else { chosen.reference },
+        max_time_secs,
+        would_send,
+        ceiling_left: job_plan.ceiling_left,
+        advice: Vec::new(),
+    })
+}
+
+/// `--macro NAME --step N` (bn-2ouu): step N is the varied request. The steps
+/// before it are not run here (a dry run sends nothing and a real run runs
+/// them in the job); the structure of step N comes from a placeholder render,
+/// so its points and the budget are known before anything is sent.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the pieces prepare() already parsed, threaded to the macro branch"
+)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one ordered sequence of refusals, as the non-macro prepare()"
+)]
+fn prepare_macro(
+    ctx: &EngineCtx,
+    args: &FuzzStartArgs,
+    matching: Option<MatchRule>,
+    extract: Vec<ExtractRule>,
+    specs: &[Spec],
+    lists: Vec<Vec<Payload>>,
+    sources: &[String],
+    mut notes: Vec<String>,
+) -> Result<Prepared, CommandError> {
+    let name = args.macro_name.as_deref().unwrap_or_default();
+    let step_no = args
+        .step
+        .ok_or_else(|| usage(reasons::BAD_MACRO, "--macro NAME needs --step N (from 1)"))?;
+    let each = parse_macro_each(args.macro_each.as_deref())?;
+    let mac = MacroDir::of(&ctx.project)
+        .load(name, &Redactor::standard())
+        .map_err(|e| super::macros::load_error(name, &e))?
+        .mac;
+    let n = mac.steps.len();
+    let step = step_no as usize;
+    if step < 1 || step > n {
+        return Err(CommandError::usage(
+            reasons::BAD_STEP,
+            format!("--step {step_no}: macro {name} has steps 1 to {n}"),
+        )
+        .with_fix(format!("teapot macros show {}", shell_word(name))));
+    }
+    let chosen = choose(ctx.sessions.sessions(), args.session.as_deref(), false)?;
+    let secrets = StoreSecrets(ctx.project.clone());
+    let checked = check(
+        &mac,
+        chosen.reference.as_ref(),
+        ctx.sessions.sessions(),
+        &secrets,
+    )
+    .map_err(|f| f.error)?;
+
+    // The structure of step N (its insertion points), from a placeholder
+    // render: nothing of its real values is read here.
+    let now = ctx.clock.now_utc();
+    let step_index = step - 1;
+    let built = build_placeholder(step_index, &mac.steps[step_index], now).map_err(|e| {
+        CommandError::usage(
+            reasons::BAD_MACRO,
+            format!(
+                "step {step} of macro {name} has no request to fuzz: {}",
+                e.message()
+            ),
+        )
+        .with_fix(format!("teapot macros show {}", shell_word(name)))
+    })?;
+    let destination = built.url.destination.clone();
+    let (method, path) = built.request.line.as_ref().map_or_else(
+        || (mac.steps[step_index].request.method.clone(), String::new()),
+        |l| {
+            (
+                String::from_utf8_lossy(l.method.as_bytes()).into_owned(),
+                String::from_utf8_lossy(l.target.as_bytes()).into_owned(),
+            )
+        },
+    );
+    let point_opts = point_options(&args.at);
+    let mut set = PointSet::of(&built.request, built.body.as_deref(), point_opts.clone());
+    set.choose(specs).map_err(|e| {
+        usage(reasons::BAD_AT, format!("--at: {e}"))
+            .with_fix(format!("teapot macros show {}", shell_word(name)))
+    })?;
+    let positions = Positions::Points(set);
+
+    // A state-changing step before the fuzzed one runs again for every
+    // request, so --methods all is needed (refused before any send).
+    let changing = mac.state_changing_steps();
+    let step_changing = changing.contains(&step) || !is_safe_method(&method);
+    let earlier_changing: Vec<usize> = changing.iter().copied().filter(|&s| s < step).collect();
+    if args.methods == Methods::Get {
+        if !earlier_changing.is_empty() {
+            let numbers: Vec<String> = earlier_changing.iter().map(ToString::to_string).collect();
+            return Err(CommandError::usage(
+                reasons::MACRO_STATE_CHANGING,
+                format!(
+                    "step{} {} of macro {name} change state and run before step {step}: every tested request runs them again, so each may change state on the target more than once",
+                    if earlier_changing.len() == 1 { "" } else { "s" },
+                    numbers.join(", "),
+                ),
+            )
+            .with_fix(rerun(args, "--methods all --yes")));
+        }
+        if step_changing {
+            return Err(CommandError::usage(
+                reasons::STATE_CHANGING,
+                format!(
+                    "step {step} of macro {name} is a {} request: every payload would repeat it, and a method other than GET or HEAD may change state each time",
+                    clip(&method)
+                ),
+            )
+            .with_fix(rerun(args, "--methods all --yes")));
+        }
+    }
+
+    // The shape and the budget: the steps before step N spend units too.
+    let lens: Vec<usize> = lists.iter().map(Vec::len).collect();
+    let shape = Shape::new(args.mode, positions.len(), lens)
+        .map_err(|e| usage(reasons::BAD_MODE, e.to_string()))?;
+    let baseline = args.baseline.unwrap_or(BASELINE_SAMPLES);
+    let planned = shape.total();
+    let requests = baseline.saturating_add(planned);
+    let earlier = (step - 1) as u64;
+    let earlier_units = if each == MacroEach::Request {
+        earlier.saturating_mul(requests)
+    } else {
+        earlier
+    };
+    let estimate = earlier_units.saturating_add(requests);
+    let job_plan = ctx.jobs.plan(estimate, args.max_requests);
+    let max_requests = job_plan.max_requests;
+    if max_requests <= earlier.saturating_add(baseline) {
+        return Err(usage(
+            reasons::BUDGET_TOO_SMALL,
+            format!(
+                "--max-requests {max_requests} leaves no tested request after the {earlier} earlier step(s) and {baseline} baseline sample(s): give more"
+            ),
+        )
+        .with_fix(rerun(
+            args,
+            &format!("--max-requests {}", earlier.saturating_add(baseline).saturating_add(1)),
+        )));
+    }
+    let would_send = job_plan
+        .would_send
+        .min(estimate)
+        .min(crate::fuzz::MAX_ROWS.saturating_add(requests));
+    let state_changing = if is_safe_method(&method) { 0 } else { planned };
+    let max_time_secs = ctx
+        .jobs
+        .budget(args.max_requests, args.max_time.map(Duration::from_secs))
+        .max_time
+        .as_secs();
+    notes.push(format!(
+        "macro {name}: step {step} is fuzzed; the {earlier} step(s) before it run {} and bind the values step {step} needs",
+        if each == MacroEach::Request {
+            "again for every tested request"
+        } else {
+            "once, and again whenever step N's answer class changes (an expired value)"
+        }
+    ));
+
+    let stored = Stored {
+        session: chosen.used.clone(),
+        flow: None,
+        method: clip(&method),
+        path: clip(&path),
+        mode: args.mode.as_str().to_owned(),
+        source: "macro".to_owned(),
+        macro_name: Some(name.to_owned()),
+        step: Some(step_no),
+        macro_each: Some(each.as_str().to_owned()),
+        earlier_steps: earlier,
+        positions: positions.describe(),
+        payloads: sources.iter().map(|p| clip(p)).collect(),
+        planned,
+        baseline_samples: baseline,
+        max_requests,
+        state_changing,
+        matching: matching.as_ref().map(|m| m.text().to_owned()),
+        extract: extract.iter().map(|e| e.name().to_owned()).collect(),
+        notes,
+    };
+    let mut spec = JobSpec::new(JOB_KIND, json!(stored)).max_requests(max_requests);
+    if let Some(SessionRef::Named(named)) = &chosen.reference {
+        spec = spec.session(named.as_str());
+    }
+    if let Some(rate) = args.rate {
+        spec = spec.rate(rate);
+    }
+    if let Some(secs) = args.max_time {
+        spec = spec.max_time(Duration::from_secs(secs));
+    }
+    let listed = format!("{} {}", clip(&method), clip(&path));
+    Ok(Prepared {
+        stored,
+        plan: Plan {
+            target: Target {
+                flow: None,
+                request: built.request,
+                body: built.body,
+                destination,
+                listed,
+            },
+            positions,
+            shape,
+            lists,
+            baseline,
+            matching,
+            extract,
+            content: None,
+            macro_plan: Some(MacroPlan {
+                mac,
+                step,
+                checked,
+                each,
+                specs: specs.to_vec(),
+                point_opts,
+                earlier,
+            }),
+        },
+        spec,
+        session: chosen.reference,
         max_time_secs,
         would_send,
         ceiling_left: job_plan.ceiling_left,
@@ -999,6 +1348,42 @@ async fn spawn(ctx: &EngineCtx, prepared: Prepared, cx: &Cx) -> Result<u64, Comm
     })
 }
 
+/// Runs a `--macro` run to its end in the command's own context and answers
+/// its job id (bn-2ouu). Unlike an ordinary fuzz run it is not detached: the
+/// macro runner needs the engine's Lua host (for a step's `compute`), which
+/// cannot move to the detached task, so the command waits for the run. The
+/// job's state (`fuzz status`/`results`) is the same as any other.
+async fn run_macro_job(ctx: &EngineCtx, cx: &Cx, prepared: Prepared) -> Result<u64, CommandError> {
+    let Prepared {
+        plan,
+        spec,
+        session,
+        ..
+    } = prepared;
+    let job = ctx
+        .jobs
+        .start(cx, spec)
+        .await
+        .map_err(|e| start_error(&e))?;
+    let id = job.id().0;
+    let sink = StoreSink::new(ctx.capture.clone());
+    let env = Env {
+        sender: &ctx.sessions,
+        matcher: ctx.challenges.matcher(),
+        session,
+        sink: Some(&sink),
+        clock: &ctx.clock,
+        settle: true,
+    };
+    let secrets = StoreSecrets(ctx.project.clone());
+    let jr = job.job_ref();
+    let done = Box::pin(run_macro(cx, &env, &jr, &plan, &secrets, Some(&ctx.lua))).await;
+    // The flows the rows name can be read once the job has ended.
+    ctx.sessions.committed().await;
+    let _ = end_job(job, &done);
+    Ok(id)
+}
+
 /// True once the run `id`'s end row is written.
 fn ended(dir: &ProjectDir, id: u64) -> bool {
     open::open_read(dir)
@@ -1028,12 +1413,19 @@ async fn start(ctx: &EngineCtx, args: FuzzStartArgs) -> Result<Reply<FuzzReport>
         CommandError::system(reason::INTERNAL, "fuzz start has no runtime context")
     })?;
     let max_time = prepared.max_time_secs;
+    let is_macro = prepared.plan.macro_plan.is_some();
     let mut notes = prepared.advice.clone();
     for note in &prepared.stored.notes {
         notes.push(Advice::new(AdviceLevel::Info, "payload-note", clip(note)));
     }
-    let id = spawn(ctx, prepared, &cx).await?;
-    if args.wait {
+    // A macro run is not detached (it needs the Lua host): it runs here, to
+    // its end, and the job is already ended by the time this returns.
+    let id = if is_macro {
+        run_macro_job(ctx, &cx, prepared).await?
+    } else {
+        spawn(ctx, prepared, &cx).await?
+    };
+    if args.wait && !is_macro {
         let dir: ProjectDir = existing(ctx)?;
         if !wait_end(&cx, &dir, id, max_time.saturating_add(WAIT_GRACE_SECS)).await {
             notes.push(Advice::new(
@@ -1045,13 +1437,13 @@ async fn start(ctx: &EngineCtx, args: FuzzStartArgs) -> Result<Reply<FuzzReport>
     }
     let _ = ctx.jobs.end_written(&cx, id).await;
     let report = report_of(ctx, id)?;
-    if args.wait
+    if (args.wait || is_macro)
         && let Some(error) = failure(&report)
     {
         return Err(error);
     }
     let mut reply = Reply::new(report.clone());
-    if !args.wait {
+    if !args.wait && !is_macro {
         notes.push(Advice::new(
             AdviceLevel::Info,
             "fuzz-started",
@@ -1063,7 +1455,7 @@ async fn start(ctx: &EngineCtx, args: FuzzStartArgs) -> Result<Reply<FuzzReport>
     for note in notes {
         reply = reply.advise(note);
     }
-    Ok(if args.wait {
+    Ok(if args.wait || is_macro {
         reply.next(report.results)
     } else {
         reply.next(format!("teapot fuzz status {id}"))
@@ -1183,6 +1575,10 @@ fn shown(row: &JobRow, totals: &Totals, engine: bool, units_left: Option<u64>) -
                 path: String::new(),
                 mode: Mode::Sniper.as_str().to_owned(),
                 source: "points".to_owned(),
+                macro_name: None,
+                step: None,
+                macro_each: None,
+                earlier_steps: 0,
                 positions: Vec::new(),
                 payloads: Vec::new(),
                 planned: 0,

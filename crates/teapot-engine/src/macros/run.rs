@@ -834,11 +834,30 @@ pub(crate) struct Built {
 pub(crate) type EditStep<'a> =
     &'a mut (dyn FnMut(Built) -> Result<Built, CommandError> + std::marker::Send);
 
+/// Builds step `index`'s request with a placeholder for every reference, so
+/// its structure (the insertion points of its body and query) can be read
+/// before the steps that bind its real values have run: `scan`/`fuzz --macro`
+/// (bn-2ouu) plan the positions and the budget from it, then build it again,
+/// for real, inside the job. Nothing here is sent and no value is read.
+pub(crate) fn build_placeholder(
+    index: usize,
+    step: &Step,
+    now: time::OffsetDateTime,
+) -> Result<Built, CommandError> {
+    struct Placeholder;
+    impl Resolve for Placeholder {
+        fn resolve(&self, _reference: &Reference) -> Option<Vec<u8>> {
+            Some(b"x".to_vec())
+        }
+    }
+    build(index, step, &Placeholder, now)
+}
+
 /// Renders step `index` and builds its request (module docs, step 3).
 fn build(
     index: usize,
     step: &Step,
-    resolver: &StepResolver<'_>,
+    resolver: &dyn Resolve,
     now: time::OffsetDateTime,
 ) -> Result<Built, CommandError> {
     let words = || step_words(index, step);

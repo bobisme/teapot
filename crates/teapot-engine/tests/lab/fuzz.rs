@@ -605,6 +605,7 @@ fn plan(host: &str, target: &str, at: &str, payloads: &[&str], baseline: u64) ->
         matching: None,
         extract: Vec::new(),
         content: None,
+        macro_plan: None,
     }
 }
 
@@ -798,6 +799,7 @@ fn content_plan(dir: &str, words: &[String], baseline: u64) -> Plan {
         matching: None,
         extract: Vec::new(),
         content: Some(built.content),
+        macro_plan: None,
     }
 }
 
