@@ -10,7 +10,7 @@
 //! started is left.
 
 use std::fs;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -842,6 +842,31 @@ fn the_browser_listener_refuses_its_own_calls_and_only_there() {
     );
     assert!(session.ip().is_loopback(), "{session}");
 
+    // Once the client has its refusal, a flows list on the running engine
+    // must see that very CONNECT, without waiting or polling for capture.
+    let mut socket = std::net::TcpStream::connect(session).expect("connect to browser listener");
+    socket.set_read_timeout(Some(GUARD)).expect("read timeout");
+    socket
+        .write_all(
+            b"CONNECT clients2.google.com:444 HTTP/1.1\r\nHost: clients2.google.com:444\r\n\r\n",
+        )
+        .expect("write CONNECT");
+    let mut reply = Vec::new();
+    socket.read_to_end(&mut reply).expect("read refusal");
+    assert!(String::from_utf8_lossy(&reply).starts_with("HTTP/1.1 403"));
+    let listed = world.run(&[
+        "flows",
+        "list",
+        "host:clients2.google.com",
+        "port:444",
+        "--json",
+    ]);
+    assert_eq!(code(&listed), 0, "{}", stderr(&listed));
+    let listed: Value = serde_json::from_str(&stdout(&listed)).expect("flows JSON");
+    let flows = listed["flows"].as_array().expect("flows");
+    assert_eq!(flows.len(), 1, "{listed}");
+    assert_eq!(flows[0]["refused"], "browser-own-traffic", "{listed}");
+
     // On the session's listener.
     assert_eq!(
         read(&run, "connect_host"),
@@ -877,7 +902,7 @@ fn the_browser_listener_refuses_its_own_calls_and_only_there() {
     assert_eq!(listeners.len(), 1, "{health:#}");
     assert_eq!(listeners[0]["listener"], session.to_string());
     assert_eq!(listeners[0]["refuse_own_traffic"], true);
-    assert_eq!(listeners[0]["refused_own_traffic"], 4, "{health:#}");
+    assert_eq!(listeners[0]["refused_own_traffic"], 5, "{health:#}");
 
     // The same CONNECT on the main listener is not the browser's: relayed.
     let out = Command::new("curl")
@@ -906,7 +931,7 @@ fn the_browser_listener_refuses_its_own_calls_and_only_there() {
     let status = client.wait().expect("wait");
     assert!(status.success(), "{out}");
     let result = json_lines(&out).pop().expect("envelope")["browser"].clone();
-    assert_eq!(result["refused_own_traffic"], 4, "{result:#}");
+    assert_eq!(result["refused_own_traffic"], 5, "{result:#}");
     assert_eq!(result["launched"]["proxy"], proxy);
     let health = world.health();
     assert_eq!(
@@ -914,7 +939,7 @@ fn the_browser_listener_refuses_its_own_calls_and_only_there() {
         serde_json::json!([]),
         "{health:#}"
     );
-    assert_eq!(health["browser"]["refused_own_traffic"], 4);
+    assert_eq!(health["browser"]["refused_own_traffic"], 5);
     // The health listing above is the engine's own word that the listener is
     // closed; this is the kernel's. A connect would prove nothing (the port
     // may have been handed to another test's engine), so ask whether the
@@ -924,13 +949,13 @@ fn the_browser_listener_refuses_its_own_calls_and_only_there() {
         "the engine still listens on the session's port {session}"
     );
 
-    // Four flows tagged browser-own, in state error, none dialled; the
+    // Five flows tagged browser-own, in state error, none dialled; the
     // forwarded one and the main listener's are complete.
     let refused = world.rows(
         "SELECT json_array(f.state, f.host, coalesce(f.path,''), json_extract(f.connection, '$.server_addr')) FROM flows f \
          WHERE EXISTS (SELECT 1 FROM flow_tags t WHERE t.flow_id = f.id AND t.tag = 'browser-own') ORDER BY f.id",
     );
-    assert_eq!(refused.len(), 4, "{refused:?}");
+    assert_eq!(refused.len(), 5, "{refused:?}");
     for row in &refused {
         assert_eq!(row[0], "error", "{row}");
         assert_eq!(row[3], Value::Null, "dialled: {row}");
