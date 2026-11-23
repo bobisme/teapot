@@ -14,7 +14,10 @@ cores, 125 GB RAM, shared with other workers' builds. Toolchain 1.100.0.
   and one more slow test (sections from "CI" on).
 - bn-1sxt: optimised dependencies and the 4-way test split ("CI test time").
 - bn-1r7e: the CI cache key, the test binaries built once into a nextest
-  archive and run from it ("Test archive", the last section).
+  archive and run from it ("Test archive").
+- bn-2024: the workspace seed, the check stamp, lint and test side by side in
+  `just check`, the lead's scripts in the repository ("Tooling", the last
+  section).
 
 ## What changed
 
@@ -262,42 +265,27 @@ without base directories, and 185 calls are not cacheable at all (proc-macro
 and other crate types, incremental builds of our crates). It saves nothing
 here. Rejected.
 
+bn-2024 built this as `just seed-refresh` / `just seed-into` (section
+"Tooling" below) and changed two things this section assumed: the seed holds
+the dependencies only (the incremental state bought nothing, measured), and
+our crates' build state is never copied, because the safety argument in the
+next paragraph does not hold for a checkout whose files are older than the
+seed.
+
 The seed: cargo reused every dependency from the copy and rebuilt only our
 nine crates and `hallpass` (the path dependency under `vendor/`). The seed is
 safe because every file of a new checkout is newer than the copy's
-fingerprints, so cargo rebuilds all workspace crates; a dependency that changed
+fingerprints, so cargo rebuilds all workspace crates (bn-2024: only while that
+holds; see "The seed is not safe as first designed"); a dependency that changed
 since the seed was built is rebuilt because its version is part of its
 fingerprint. The seed's paths do not matter (it was built at another path).
 Size: 12 GB (6 GB of it incremental state for our crates, 4 GB our crates'
 outputs, 2 GB the dependencies); a dependencies-only seed would be 2 GB but
 would lose the incremental reuse of the 134 s line above.
 
-Lines for the lead's scripts (outside the repo; paths on /home, never /tmp):
-
-```sh
-# Seed refresh (after a merge that touches Cargo.lock, Cargo.toml,
-# rust-toolchain.toml or vendor/, and once a day). SEED_SRC is a clone of main
-# that nothing else builds in; the build is a full `just check` build.
-SEED_ROOT=/home/bob/.cache/teapot-seed
-SEED_SRC=$SEED_ROOT/src
-new=$SEED_ROOT/target.$(date +%Y%m%d%H%M%S)
-git -C "$SEED_SRC" pull --ff-only -q
-[ -d "$SEED_ROOT/current" ] && cp -a "$(readlink -f "$SEED_ROOT/current")" "$new"
-cd "$SEED_SRC" && CARGO_TARGET_DIR=$new .../m2/lock.sh sh -c \
-  'cargo clippy --workspace --all-targets --locked && cargo nextest run --workspace --locked --no-run' \
-  && ln -sfn "$new" "$SEED_ROOT/current.tmp" && mv -T "$SEED_ROOT/current.tmp" "$SEED_ROOT/current"
-# then remove target.* directories other than the one `current` points to
-
-# start.sh, after the workspace $WS is created and before the worker starts:
-seed=$(readlink -f /home/bob/.cache/teapot-seed/current) \
-  && [ -d "$seed" ] && [ ! -e "$WS/target" ] && cp -a "$seed" "$WS/target"
-```
-
-Copy from the resolved path (`readlink -f`) so a refresh that switches
-`current` mid-copy cannot mix two seeds. Never build into the seed from a
-workspace. A stale seed is still correct, only less of it is reused. Disk: one
-12 GB seed plus 12 GB per workspace (what each workspace's own build makes
-anyway).
+The shell lines first written here for the lead's scripts are replaced by
+`just seed-refresh` and `just seed-into` (bn-2024, "Tooling" below). They
+copied a full target, which is not safe for a checkout older than the seed.
 
 ## Build options
 
@@ -495,3 +483,214 @@ The warm build time with the fixed key (expected about 6 min, as run
 the slice and soak times on the runner, and that `$GITHUB_WORKSPACE` is the
 same in every job. The lead reads them from the first run on main after the
 push and adds them here.
+
+Measured on main under this workflow (the lead, 2026-11-23); job times, wall:
+
+| Run | build tests | tests 1/2 | tests 2/2 | soak | lint | fuzz |
+|---|---|---|---|---|---|---|
+| 45106117873 (cold: the new key) | 28 min 48 s | 5 min 12 s | 5 min 37 s | 8 min 18 s | 10 min 05 s | |
+| 45109037893 (warm) | 8 min 41 s | 5 min 45 s | 5 min 06 s | 8 min 32 s | 2 min 17 s | |
+| 45110244426 (warm) | 10 min 11 s | 5 min 43 s | 5 min 19 s | 6 min 54 s | 2 min 24 s | |
+| 45114084607 (warm, first green, fefe28a8) | 10 min 27 s | 6 min 55 s | 5 min 31 s | 8 min 24 s | 2 min 50 s | 4 min 11 s |
+
+Warm, a push gets its answer in about 15 to 17 minutes (build, then the
+slower slice), against 26 to 30 minutes, and timing out, before. The warm
+build is 9 to 10.5 minutes, not the 6 expected. The slices run from the archive
+at the same path, so `$GITHUB_WORKSPACE` is the same in every job. bn-1r7e is
+closed.
+
+## Tooling: the seed, the stamp, lint beside test (bn-2024)
+
+Three things slowed every bone: each new maw workspace built every dependency
+(minutes before its first test), the land re-ran a `just check` the worker had
+just passed on the same tree (the stamp was written only by a wrapper in the
+lead's RAM scratchpad), and `just check` ran clippy and the tests one after
+the other. And the lead's land, lock and start scripts lived in RAM.
+
+What is in the repository now:
+
+- `just seed-refresh`, `just seed-into [DIR]`, `just seed-status`
+  (`scripts/seed.sh`).
+- `just check` is `scripts/check.sh`: the same `lint` and `test` recipes, side
+  by side, and the stamp `target/.check-ok`.
+- `scripts/lead/land.sh`, `lock.sh`, `start.sh` and a README.
+
+All numbers below: the workstation (64 cores), toolchain 1.100.0, local
+defaults (incremental on), main at fefe28a8 (seeds: 95b933c2), with other
+workers building, as they always are. Load is the 1-minute load average at
+the start and the end of the step. Measurements in scratch clones
+(`git clone --local --no-hardlinks`) under `~/.cache`, one build slot each.
+
+### The seed
+
+`seed-refresh` keeps a clone of the repository in `~/.cache/teapot-seed/src`
+that nothing else builds in, checks out main there, and builds the two builds
+of `just check` into a new `target.<time>Z/` (clippy into its `lint/`, the
+test build into it), starting from a copy of the current seed so only changed
+dependencies build. It then removes our crates' units and the incremental
+state, writes `.teapot-seed` (commit, time), switches the symlink `current`
+with a rename, and removes the older `target.*Z` seeds it made (only those
+holding `.teapot-seed`, never the current one, and only while it can take
+`.lock` exclusively: a copy holds it shared, so a seed being copied is never
+removed). One refresh runs at a time (`.refresh.lock`).
+
+`seed-into DIR` copies `current`, resolved once, so a refresh that switches it
+mid-copy cannot mix two seeds, into `DIR/target.seeding` and renames that to
+`DIR/target`, so an interrupted copy never looks like a target. It does
+nothing when `DIR/target` is not empty. `scripts/lead/start.sh` runs it for
+every new workspace.
+
+**The seed is not safe as first designed.** Cargo decides a path package is
+fresh from file times, and in cargo 1.100's layout
+(`target/debug/build/<package>/<hash>/`, with `fingerprint/` inside; there is
+no `deps/` or `.fingerprint/`) the unit hash of a path package does not depend
+on where the checkout is. A checkout whose files are older than the seed's
+build therefore reuses that build. The test: a clone with `compile_error!`
+appended to `teapot-core/src/lib.rs`, every file's time set to 2026-01-01, and
+the full seed copied in. `cargo test --workspace --no-run` succeeded and
+listed every test binary, all stale. With our crates' fingerprints left out,
+the same build failed at the `compile_error!` (18 s). Older files happen when
+a workspace made earlier gets a seed refreshed later, or a sync leaves
+unchanged files old. So the seed never carries our crates (below), and `into`
+also leaves out our fingerprints in both layouts, old and new.
+
+Full seed or dependencies only, the first `just check` in a new clone (copy +
+check, seconds; the full seed held 15 GB of debug/ (8.0 GB of it incremental
+state, 5.0 GB our crates' units) plus 2.7 GB of lint/):
+
+| Start | serial (lint, then test) | parallel (lint beside test) |
+|---|---|---|
+| empty target | 422 (load 22 to 37; 2 tests failed, see below), 431 (39 to 36) | 279 (48 to 43) |
+| full seed, 18 GB | 119 + 229 (24 to 31), 28 + 210 (29 to 22) | 18 + 177 (37 to 44), 23 + 154 (22 to 23) |
+| dependencies only, 2.5 GB | 3 + 238 (30 to 48), 2 + 209 (21 to 24) | 4 + 171 (42 to 39), 2 + 152 (23 to 24) |
+
+The incremental state of our crates, built in another checkout, saves nothing:
+rustc rebuilds them either way, and the larger copy costs 18 to 119 s (the
+disk, shared with the other workers: 15 GB took 130 s with `cp -a` and 92 s
+with rsync at load 30; the old 17 s was a copy from the page cache). Chosen:
+dependencies only, 2.0 GB, copied in 2 to 4 s. A seeded first check is about
+half a cold one (152 to 171 s against 279 s in parallel, 209 to 238 against
+422 to 431 serial).
+
+The seed's own build, at main 95b933c2:
+
+| Build | clippy | test build | total | load |
+|---|---|---|---|---|
+| cold (no seed) | 121 | 189 | 311 | 32 to 10 |
+| refresh from the previous seed (`FORCE=1`, the same commit: our crates only) | 46 | 126 | 2 + 173 | 10 to 54 |
+| first experimental seed, cold, clippy twice (shared dir and lint/) | 144, 147 | 289 | 580 | 29 to 79 |
+
+A refresh costs about 3 minutes of one build slot when no dependency changed,
+and more for each dependency that did. **Stale:** `just seed-status` compares
+the seed's commit with main. The seed is stale when `Cargo.lock`, `Cargo.toml`
+(the profiles), `rust-toolchain.toml`, `vendor/` or `.cargo/` changed since
+then: a new workspace then rebuilds the changed dependencies (with a toolchain
+change, all of them). Other commits do not make it stale. A stale seed is
+never wrong, only less useful. Refresh after a merge that changes one of those
+files.
+
+Disk: the seed is 2.0 GB, once. A workspace's target is what its own build
+makes: 14.9 GB serial, 15.1 to 15.4 GB parallel (lint/ is 2.7 GB of it).
+
+`target-prune`: not added. No rule was found that cannot delete something
+still needed. Cargo writes nothing to a unit it finds fresh, so file times do
+not show which units are still used. The exact rule (keep the units that
+`--message-format=json` of the two check builds names) would delete what
+other commands still use: a release build, `cargo test -p` with other
+features, rust-analyzer's `flycheck0`, and any build running in that
+directory. In a workspace there is little to win: a seeded target is mostly
+live units, and `maw ws merge --destroy` removes the workspace with its
+target. The trunk's `target/` is the large one, 54 GB: `debug/build` 34 GB
+(up to 25 unit hashes per crate, 11-19 to 11-22), `debug/incremental` 19 GB
+(409 directories), `release` 1.4 GB. If nothing builds in the trunk, a plain
+`cargo clean` there is the lead's call.
+
+### The stamp
+
+`just check` removes `target/.check-ok` when it starts. When both halves pass,
+it writes one line there: the tree of the working directory, computed as
+`lock.sh` computed it (a copy of the index, `git add -A` into it,
+`git write-tree`; uncommitted and untracked files count, ignored ones do not),
+and only when that tree is the same before and after the check. A failing or
+interrupted check therefore leaves no stamp. `land.sh` reads the stamp as
+before: when it equals `HEAD^{tree}` of the workspace after the sync and
+nothing is uncommitted, the check is skipped.
+
+The land script was tested in a sandbox repository with stubs for `maw`
+(sync = rebase onto main, merge = `git merge`), `bn` and the two halves of
+`just`, and the real `check.sh`, `land.sh` and `lock.sh`:
+
+| Case | Result |
+|---|---|
+| checked, committed, clean | "already checked at tree …, check skipped", merged, 0 checks |
+| checked, then main moved (the sync changed the tree) | the check ran (1), merged |
+| checked, then an untracked file appeared | the check ran (1) |
+| the test half fails | the worker's check: rc 1, no stamp; the land: "CHECK FAILED", the failing half printed last, no merge |
+| a change under `scripts/` | "REFUSING … protected infra", 0 checks |
+| a change under `notes/` only | "docs only, check skipped", merged |
+
+The parallel `just check` with one half broken (a scratch clone with a stamp
+from a pass before each case; the file restored after each):
+
+| Break | exit | printed last | stamp after |
+|---|---|---|---|
+| none | 0 (55 s) | `check: lint ok, test ok` | written |
+| fmt (one line indented wrong) | 1 (52 s) | lint (FAILED): `Diff in …/engine.rs:215` | none |
+| clippy (`vec![1u32]` and `v.len() == 0`, formatted) | 1 (64 s) | lint (FAILED): `error: length comparison to zero`, `useless use of vec!` | none |
+| a unit test (`assert_eq!(black_box(1), 2)`) | 1 (50 s) | test (FAILED): `FAIL … engine::bn2024_probe::fails` | none |
+| a doctest (the same assertion in a doc example) | 1 (62 s) | test (FAILED): `engine::EngineShutdown::request (line 217) ... FAILED` | none |
+| none again | 0 (78 s) | | written, the same tree hash as the first pass |
+
+### lint beside test
+
+`just check` runs `just lint` with `CARGO_TARGET_DIR=target/lint` and
+`just test` at the same time. Cargo's build lock is per target directory, so
+the two builds do not wait for each other. Each half's output goes to
+`target/check-logs/<half>.log` and is printed whole when both are done, the
+failing half last, then one line (`check: lint ok, test FAILED, 62 s`). Both
+halves always run to the end, the check fails if either fails, and an
+interrupt stops both process groups. `TEAPOT_CHECK=serial` runs lint, then
+test, as before. CI does not run `check` (it runs `lint` and `test` as jobs),
+and those two recipes are unchanged.
+
+After a one-line change in `teapot-engine` (a `black_box` line in
+`ShutdownHandle::request`, changed before every run), the same warm clone,
+`just check` in three forms, alternating:
+
+| Form | run 1 | run 2 |
+|---|---|---|
+| serial (before) | 77 (load 50 to 36) | 105 (38 to 52) |
+| parallel, clippy in target/lint | 66 (36 to 38): lint 40, test 66 | 61 (52 to 57): lint 35, test 62 |
+| overlap: one target dir, test build, then clippy while the tests run, then doctests | 55 (38): build 11, lint 30, tests 37, doctests 7 | 65 (57): build 22, lint 36, tests 37, doctests 5 |
+
+After an edit, parallel and overlap are equal (about a minute against 77 to
+105 s); the check then takes as long as its test half. For a first check,
+parallel overlaps the two builds themselves (279 s cold against 422 to 431
+serial; 152 to 171 s seeded against 209 to 238), which overlap cannot: it
+hides only clippy behind the 37 s of tests. Parallel's cost is 0.2 to 0.5 GB of
+disk per workspace (build scripts and proc-macros built twice; clippy's own
+output only moves to lint/). Chosen: parallel. Overlap was removed; serial is
+kept as `TEAPOT_CHECK=serial`.
+
+Under these loads, two halves at once did not make a test flaky: 9 parallel
+runs, all 5790 tests passed each time. The one red run was serial and cold:
+`teapot::cli tui_quit::sighup_leaves_an_engine_that_answers_proxy_status`
+(`kill -HUP` found the process gone) and
+`tui_quit::leave_running_keeps_the_paused_flow_and_the_engine` (never saw
+"Leave running" in 45 s), at load 22 to 37. These are PTY tests that time out
+under load, not a result of this change.
+
+### The lab test binary (for bn-9ipr)
+
+The same warm clone, a one-line `teapot-engine` change,
+`cargo test --workspace --no-run --timings`, three runs at load 40 to 47:
+`lab` rebuilt and relinked in 12.3, 5.7 and 7.1 s, after the engine library's
+7.7, 3.1 and 3.6 s; the whole test build took 20.5, 9.0 and 10.8 s. With
+incremental on, `lab` is not the bottleneck of the local loop (the 52 s in
+bn-9ipr is the cold, incremental-off build of CI).
+
+### Only CI can show
+
+Nothing here changes what CI runs: it calls `lint`, `test-archive`,
+`test-slice`, `soak`, `doctests`, `deny`, `fuzz-build` and `fuzz-smoke`, all
+unchanged, and not `check` or the seed recipes.
