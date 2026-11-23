@@ -346,7 +346,10 @@ struct Scanned {
 
 impl Lab {
     fn new() -> Self {
-        let w = World::with_log(&[], Some("trace"));
+        // bn-2358: `jobs.rate` is set before the engine starts (after, it is
+        // not seen); at the default 10 a second the scan took most of the
+        // test. Nothing here is about pacing.
+        let w = World::with_log_and_config(&[], Some("trace"), &[("jobs.rate", "1000")]);
         let app = App::start(&w.a);
         Self {
             w,

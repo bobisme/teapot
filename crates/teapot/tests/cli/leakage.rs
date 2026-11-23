@@ -280,6 +280,11 @@ fn tls_name(proxy: SocketAddr) -> Vec<u8> {
     let head = read_head(&mut stream);
     if head.starts_with(b"HTTP/1.1 200") {
         let _ = stream.write_all(&client_hello(SNI));
+        // bn-2358: the client then leaves (half-close), so the proxy sends
+        // its server flight and closes at once. Stalled instead, the proxy
+        // held the connection for its 10 s client-handshake timeout, all of
+        // the test's time; the bytes read back are the same flight.
+        let _ = stream.shutdown(std::net::Shutdown::Write);
     }
     let mut rest = Vec::new();
     let _ = stream.read_to_end(&mut rest);

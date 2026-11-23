@@ -352,18 +352,34 @@ mod tests {
 
     #[test]
     fn stop_joins_with_a_job_that_catches_the_stop() {
-        for chunk in SWALLOWERS {
-            let (host, _runner) = host(u64::MAX);
-            let (tx, rx) = mpsc::channel();
-            host.submit(eval(1, chunk, &tx)).expect("queued");
-            assert_eq!(host.stats().map(|s| s.jobs), None, "the thread is busy");
-            assert_eq!(host.stop(), Stopped::Joined, "{chunk}");
-            let (_, r) = rx.recv_timeout(HANG).expect("answered");
-            match r {
-                Err(JobError::Script(e)) => assert_eq!(e.kind, ErrorKind::Stopped, "{chunk}"),
-                other => panic!("{chunk}: {other:?}"),
+        // bn-2358: each swallower has a host of its own, and `stats` of a
+        // busy thread answers `None` only after `STOP_WITHIN` (1 s): the
+        // chunks run side by side, one thread each, not one after another.
+        std::thread::scope(|scope| {
+            let runs: Vec<_> = SWALLOWERS
+                .iter()
+                .map(|&chunk| {
+                    scope.spawn(move || {
+                        let (host, _runner) = host(u64::MAX);
+                        let (tx, rx) = mpsc::channel();
+                        host.submit(eval(1, chunk, &tx)).expect("queued");
+                        assert_eq!(host.stats().map(|s| s.jobs), None, "the thread is busy");
+                        assert_eq!(host.stop(), Stopped::Joined, "{chunk}");
+                        let (_, r) = rx.recv_timeout(HANG).expect("answered");
+                        match r {
+                            Err(JobError::Script(e)) => {
+                                assert_eq!(e.kind, ErrorKind::Stopped, "{chunk}");
+                            }
+                            other => panic!("{chunk}: {other:?}"),
+                        }
+                    })
+                })
+                .collect();
+            for run in runs {
+                run.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
             }
-        }
+        });
     }
 
     #[test]

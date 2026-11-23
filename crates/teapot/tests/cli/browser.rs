@@ -431,21 +431,32 @@ fn no_browser_found_is_exit_2_with_the_fix() {
     let world = World::new();
     let out = world
         .command(&["browser", "--headless", "https://fake.test/", "--json"])
-        .env("PATH", "/usr/bin:/bin")
+        // bn-2358: only the world's own `bin` (empty: no fake browser is
+        // written in this test), so no browser is found on any machine.
+        // With `/usr/bin` on PATH the CI runner's Chrome was found: the
+        // test then ran a real headless browser against fake.test for 19 s
+        // and checked nothing.
+        .env("PATH", self_bin(&world))
         .output()
         .expect("runs");
-    // This machine may have a browser in /usr/bin; only check when not.
-    let error = json_lines(&stderr(&out)).pop();
-    if let Some(error) = error.filter(|e| e["error"]["reason"] == "browser-not-found") {
-        assert_eq!(code(&out), 2);
-        assert!(
-            error["error"]["fix"]
-                .as_str()
-                .is_some_and(|f| f.contains("browser.path"))
-        );
-    }
+    let error = json_lines(&stderr(&out))
+        .pop()
+        .unwrap_or_else(|| panic!("no error envelope: {}", stderr(&out)));
+    assert_eq!(error["error"]["reason"], "browser-not-found", "{error:#}");
+    assert_eq!(code(&out), 2);
+    assert!(
+        error["error"]["fix"]
+            .as_str()
+            .is_some_and(|f| f.contains("browser.path")),
+        "{error:#}"
+    );
     world.engine_gone();
     world.assert_no_leftovers();
+}
+
+/// The world's `bin` directory, as a `PATH`.
+fn self_bin(world: &World) -> PathBuf {
+    world.root().join("bin")
 }
 
 /// The run envelope `teapot run --json` leaves on standard error.

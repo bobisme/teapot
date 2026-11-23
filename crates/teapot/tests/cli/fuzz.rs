@@ -328,6 +328,22 @@ impl World {
         fs::write(self.root().join(name), text).expect("file");
     }
 
+    /// Waits (counted in polls, never in time) until the testbed has read
+    /// three `GET /slow` requests: the recording and two of run `job`'s
+    /// payloads. `fuzz status` must still answer for the job meanwhile.
+    fn until_under_way(&self, job: u64) {
+        for _ in 0..(GUARD.as_millis() / 50) {
+            if self.seen("GET /slow").len() >= 3 {
+                return;
+            }
+            let (exit, status) = self.fuzz(&["status", &job.to_string()]);
+            assert_eq!(exit, 0, "{status:#}");
+            assert_eq!(status["fuzz"]["state"], "running", "{status:#}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("the run never got going");
+    }
+
     /// The report of job `id` (`fuzz status`), once it is not running.
     fn until_ended(&self, id: u64) -> Value {
         for _ in 0..(GUARD.as_millis() / 50) {
@@ -712,17 +728,11 @@ fn teapot_stop_in_the_middle_of_a_run_leaves_the_peer_with_no_more_bytes() {
     let job = started["fuzz"]["job"].as_u64().expect("a job");
     assert_eq!(started["fuzz"]["state"], "running");
     assert!(advice(&started, "fuzz-started").is_some(), "{started:#}");
-    // Wait for the run to be under way (counted in polls, never in time).
-    let mut sent = 0;
-    for _ in 0..(GUARD.as_millis() / 50) {
-        let (_, status) = w.fuzz(&["status", &job.to_string()]);
-        sent = status["fuzz"]["sent"].as_u64().unwrap_or(0);
-        if sent >= 2 {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(sent >= 2, "the run never got going");
+    // Wait for the run to be under way (counted in polls, never in time):
+    // the peer has read the recording and two payloads. bn-2358: counted at
+    // the peer, not by `fuzz status`, whose `sent` of a running job is the
+    // last counters write (every 100 sends, so 10 s here); bn-2i7m.
+    w.until_under_way(job);
 
     let (exit, stopped) = w.json(&["stop"]);
     assert_eq!(exit, 0, "{stopped:#}");
@@ -776,15 +786,9 @@ fn fuzz_stop_ends_one_run_and_keeps_its_rows() {
     ]);
     assert_eq!(exit, 0, "{started:#}");
     let job = started["fuzz"]["job"].as_u64().expect("a job");
-    for _ in 0..(GUARD.as_millis() / 50) {
-        let (_, status) = w.fuzz(&["status", &job.to_string()]);
-        if status["fuzz"]["rows"].as_u64().unwrap_or(0) >= 1
-            || status["fuzz"]["sent"].as_u64().unwrap_or(0) >= 3
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    // bn-2358: under way at the peer (`fuzz status` counts lag: rows are
+    // stored 32 at a time, `sent` every 100 sends).
+    w.until_under_way(job);
     let (exit, stopped) = w.fuzz(&["stop"]);
     assert_eq!(exit, 0, "{stopped:#}");
     assert_eq!(stopped["fuzz"]["state"], "stopped");

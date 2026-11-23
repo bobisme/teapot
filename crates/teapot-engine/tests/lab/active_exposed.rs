@@ -79,8 +79,10 @@ impl Lab {
         std::fs::create_dir_all(project.join(".teapot")).expect("project dir");
         std::fs::create_dir_all(root.join("run")).expect("run dir");
         std::fs::write(
+            // bn-2358: the job rate is lifted from the default 10 requests a second;
+            // nothing here is about pacing, and at 10 a second the scans waited.
             project.join(".teapot/config.toml"),
-            "[proxy]\nport = 0\nworkers = 2\n",
+            "[proxy]\nport = 0\nworkers = 2\n\n[jobs]\nrate = 1000\n",
         )
         .expect("config");
         let env = Env::new()

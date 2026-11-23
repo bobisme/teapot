@@ -108,7 +108,26 @@ impl World {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_teapot"))
+        self.command(args).output().expect("teapot runs")
+    }
+
+    /// bn-2358: `args` started now, its output read by [`Started::output`].
+    /// A run against a stale or silent fake waits the client's real bounds
+    /// (2 and 3 s); the runs are independent, so a test starts them all,
+    /// then checks each in its order.
+    fn start(&self, args: &[&str]) -> Started {
+        Started(
+            self.command(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("teapot starts"),
+        )
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_teapot"));
+        command
             .arg("--project")
             .arg(&self.root)
             .args(args)
@@ -121,9 +140,17 @@ impl World {
             .env_remove("FORMAT")
             .env("TERM", "xterm")
             .current_dir(self.tmp.path())
-            .stdin(Stdio::null())
-            .output()
-            .expect("teapot runs")
+            .stdin(Stdio::null());
+        command
+    }
+}
+
+/// A run of `teapot` under way ([`World::start`]).
+struct Started(std::process::Child);
+
+impl Started {
+    fn output(self) -> Output {
+        self.0.wait_with_output().expect("teapot runs")
     }
 }
 
@@ -245,23 +272,37 @@ fn notes(out: &Output) -> Vec<String> {
 
 #[test]
 fn built_in_help_never_depends_on_the_engine() {
-    for fake in FAKES {
-        let world = World::new(fake);
+    const HELP: [(&[&str], &str); 3] = [
+        (&["flows", "list", "--help"], "List captured flows"),
+        (&["scripts", "--help"], "approvals, check, list"),
+        (&["lua", "eval", "-h"], "Run a Lua chunk once"),
+    ];
+    const ROOT: [&[&str]; 2] = [&["--help"], &["help"]];
+    // bn-2358: every run of every world is started first ([`World::start`]),
+    // then each is checked in this order.
+    let worlds: Vec<World> = FAKES.iter().map(|&fake| World::new(fake)).collect();
+    let started: Vec<_> = worlds
+        .iter()
+        .map(|world| {
+            (
+                HELP.map(|(args, _)| world.start(args)),
+                ROOT.map(|args| world.start(args)),
+                world.start(&["flows", "list"]),
+            )
+        })
+        .collect();
+    for (fake, (help, root, list)) in FAKES.into_iter().zip(started) {
         // A leaf and a noun: the engine is not asked, so no note either.
-        for (args, text) in [
-            (&["flows", "list", "--help"][..], "List captured flows"),
-            (&["scripts", "--help"][..], "approvals, check, list"),
-            (&["lua", "eval", "-h"][..], "Run a Lua chunk once"),
-        ] {
-            let out = world.run(args);
+        for ((args, text), run) in HELP.into_iter().zip(help) {
+            let out = run.output();
             assert_eq!(code(&out), 0, "{fake:?} {args:?}: {}", stderr(&out));
             assert!(stdout(&out).contains(text), "{fake:?} {args:?}");
             assert_eq!(stderr(&out), "", "{fake:?} {args:?}");
         }
         // The root help lists the built-in commands; script commands are an
         // extra section, so a failure is one note and exit 0.
-        for args in [&["--help"][..], &["help"][..]] {
-            let out = world.run(args);
+        for (args, run) in ROOT.into_iter().zip(root) {
+            let out = run.output();
             assert_eq!(code(&out), 0, "{fake:?} {args:?}: {}", stderr(&out));
             assert!(
                 stdout(&out).contains("scripts    approvals"),
@@ -280,7 +321,7 @@ fn built_in_help_never_depends_on_the_engine() {
         // commands: whatever the fake engine then does with the command
         // itself (a real engine answers it; these fakes refuse or fail), there
         // is no listing note, and `--dry-run`-free help text is not involved.
-        let out = world.run(&["flows", "list"]);
+        let out = list.output();
         assert!(notes(&out).is_empty(), "{fake:?}: {}", stderr(&out));
     }
 }
@@ -289,13 +330,25 @@ fn built_in_help_never_depends_on_the_engine() {
 fn a_word_that_is_no_built_in_is_never_called_unknown_because_the_engine_was_slow() {
     // bn-mn8z: the engine could not be asked: the error says so (exit 2,
     // engine-unreachable), in text and in JSON, and is never unknown-command.
-    for fake in [Fake::Stale, Fake::Silent, Fake::WrongShape, Fake::NotAFrame] {
-        let world = World::new(fake);
-        let out = world.run(&["orders", "dump"]);
+    // bn-2358: every run is started first ([`World::start`]), then each is
+    // checked in this order.
+    let fakes = [Fake::Stale, Fake::Silent, Fake::WrongShape, Fake::NotAFrame];
+    let worlds: Vec<World> = fakes.iter().map(|&fake| World::new(fake)).collect();
+    let started: Vec<_> = worlds
+        .iter()
+        .map(|world| {
+            (
+                world.start(&["orders", "dump"]),
+                world.start(&["orders", "dump", "--json"]),
+            )
+        })
+        .collect();
+    for (fake, (text, json)) in fakes.into_iter().zip(started) {
+        let out = text.output();
         assert_eq!(code(&out), 2, "{fake:?}: {}", stderr(&out));
         assert!(stderr(&out).contains("engine-unreachable"), "{fake:?}");
         assert!(notes(&out).is_empty(), "{fake:?}");
-        let out = world.run(&["orders", "dump", "--json"]);
+        let out = json.output();
         assert_eq!(code(&out), 2, "{fake:?}");
         let error: serde_json::Value =
             serde_json::from_str(stderr(&out).trim()).unwrap_or_else(|e| panic!("{fake:?}: {e}"));
@@ -308,6 +361,7 @@ fn a_word_that_is_no_built_in_is_never_called_unknown_because_the_engine_was_slo
         );
         assert_eq!(error["error"]["fix"], "teapot proxy status", "{error}");
     }
+    drop(worlds);
     // An engine that answers "no such command" has answered: unknown.
     let world = World::new(Fake::UnknownCommand);
     let out = world.run(&["orders", "dump", "--json"]);
