@@ -9,6 +9,8 @@ Reviewer roles: security
 ### Project rules
 
 - **A docs-only change may skip `just check`** (the owner, 2026-11-21). Docs-only means every changed file is `README.md`, `AGENTS.md`, another top-level `*.md`, or a file under `notes/` or `docs/`. Confirm it from the diff against `main`, not from memory. The exception is `notes/plan.md`: `crates/teapot/tests/cli/m3_exit.rs` reads its section 8.1 script at test time, so a change to it takes the full check. Everything else in the Rules below still applies: a bone, a workspace named after it, and the lead merges.
+- **Start a new workspace from the build seed** (bn-2024): right after `maw ws create <bone> --from main`, run `maw exec <bone> -- just seed-into`. It copies a built target (`~/.cache/teapot-seed/current`) into the empty `target/`, so the first build reuses every dependency instead of building them all; it does nothing when `target/` is not empty or no seed exists. `just seed-status` says how stale the seed is; the lead refreshes it (`just seed-refresh`).
+- **Run `just check` last, on the tree you hand over** (bn-2024): a passing `just check` writes `target/.check-ok`, the hash of the working tree it passed on, and the land skips its own check when the workspace's committed tree is that tree. Commit exactly what you checked and change nothing after it; any later edit, or an untracked file left in the tree, makes the land run the whole check again.
 
 <!-- edict:managed-start -->## Edict Workflow
 

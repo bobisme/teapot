@@ -5,9 +5,30 @@ default:
 # Everything that must pass before a commit (and in CI). The tests run under
 # cargo-nextest (.config/nextest.toml; about 7 times faster here than
 # `cargo test`, notes/build-speed.md); nextest does not run doctests, so they
-# run after it.
-# CI runs `lint` and `test` as two jobs (bn-31ks).
-check: _nextest lint test
+# run after it. CI runs `lint` and `test` as two jobs (bn-31ks).
+# bn-2024 (scripts/check.sh): exactly `lint` and `test`, side by side, clippy in
+# target/lint so the two cargo builds do not wait for each other; each half's
+# output whole at the end, a failing half last; fails if either fails.
+# TEAPOT_CHECK=serial runs lint, then test. A pass on a tree that did not change
+# while it ran writes target/.check-ok (the tree's hash); the land script
+# skips its own check of that same tree.
+# fmt, clippy, the tests and the doctests; on a pass, the stamp target/.check-ok.
+check: _nextest
+    scripts/check.sh
+
+# bn-2024 (notes/build-speed.md, "Workspace cold start"): a new workspace starts
+# from a built target in ~/.cache/teapot-seed (scripts/seed.sh).
+# Build or refresh the seed from main, in a clone of its own (a heavy build).
+seed-refresh:
+    scripts/seed.sh refresh
+
+# Copy the seed into DIR/target (DIR relative to the repository) when it has none.
+seed-into dir=".":
+    scripts/seed.sh into '{{dir}}'
+
+# Which commit the seed was built from, and whether it is stale.
+seed-status:
+    scripts/seed.sh status
 
 # Formatting and clippy: the first half of `check`.
 lint:
