@@ -913,5 +913,33 @@ bounded by `active_oscmd`'s real planted sleeps (15.8 s). Load 2 to 14.
   projected); a 4-vCPU runner (a larger runner, billed) would roughly halve
   them. Both are the lead's call; neither is done here.
 
-on the runner: to be filled by the lead after the next CI run (the `runner
-size` step's `nproc`, both slices' Summary, the exit job).
+**On the runner (the lead, CI run 45171217225, main `a25b7e70`,
+2026-11-23).** The `runner size` step: `nproc` 2, 7.7 GiB of memory (an AMD
+EPYC 7763 for one slice, an EPYC 9V45 for the other). The runner has 2
+vCPUs; the emulation was right and "4 vCPU" was wrong.
+
+| Job | Before (run 45159954259) | After | Projected |
+|---|---|---|---|
+| tests 1/2, nextest Summary | 390 s | 305 s | about 266 s |
+| tests 1/2, job | 432 s | 333 s | |
+| tests 2/2, nextest Summary | 481 s | 227 s | about 290 s |
+| tests 2/2, job | 536 s | 264 s | |
+| exit tests, job | 239 s | 374 s | 4.5 to 5.5 min |
+| build tests, job | 515 s | 619 s | |
+| soak, job | 493 s | 394 s | |
+
+- The longer slice went from 536 s to 333 s. Slice 1 missed its projection
+  by 39 s: its one slow test is
+  `leads::cross_rules::a_site_with_100000_endpoints…` at 69.7 s (2.6 s on
+  the workstation), CPU-bound at scale, and the two slices ran on different
+  processors.
+- Push to green is now the build plus the exit job (619 s + 374 s, about
+  16.5 min), not the build plus a slice: the exit job is the long one after
+  the build. In it, `m5_exit` takes 346 s (148 s alone on the workstation;
+  the whole job was 227 to 239 s when it ran alone) because the false-positive tests
+  beside it take the two cores; three of them run 131 to 179 s.
+- The build job is the largest single part and varies by run (444 to 627 s
+  over this day's runs). What would move push-to-green next: the exit job split
+  in two (m5_exit alone; the false-positive suite alone) for one more
+  1.5-minute setup, or bn-1b46 (the scan overlaps endpoints), which cuts
+  m5_exit itself; and the build (notes above, "CI").
