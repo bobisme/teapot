@@ -5,14 +5,19 @@
 A read-only snapshot of `hallpass`, the engagement-rules library teapot's pass
 gate depends on (`notes/hallpass-api.md`).
 
-- Revision: `df90119121e13205e2a3b69426b4221ae9ef043c` ("a destination can list
-  the only host names it is approved for"), version 0.1.0.
+- Revision: `44f749ac158e8378705bab80d855ed0a1f634a54` ("Close ten reviewed and
+  integrated Hallpass improvements", 2026-11-22), version 0.2.0. Refreshed from
+  `df90119` (2026-11-19) by bn-rf42 for the caller references on spends that
+  bn-6e58 needs; hallpass's own suite passed in a clean export of this revision
+  (256 tests, 0 failed). Nothing in teapot calls the new API yet.
 - Source: the owner's local checkout `~/src/hallpass`. It has no git remote and
   is not on crates.io, so a git or registry dependency is not possible yet.
-- Licence: `MIT OR Apache-2.0` (declared in its `Cargo.toml`; the snapshot has no
-  licence files, see `docs/licensing.md`).
+- Licence: `MIT OR Apache-2.0` (declared in its `Cargo.toml`; since this
+  revision the snapshot carries `LICENSE-MIT` and `LICENSE-APACHE`).
 - Used as `hallpass = { path = "vendor/hallpass", default-features = false }`.
-  `default-features = false` drops clap and the binary. The directory is in the
+  `default-features = false` drops clap and the binary. Library
+  dependencies: `rustix` (new at this revision), `serde`, `serde_json`, `sha2`,
+  `thiserror`, `time`, `toml`. The directory is in the
   workspace `exclude`, so it is not a member and `just check` does not format or
   lint it.
 
@@ -34,7 +39,8 @@ before it compares).
 
 Dropped from the archive: `.bones/` (the only tool directory it contained; it
 has no `.maw`, `.agents`, `.claude` or CI files). Kept: `Cargo.toml`,
-`Cargo.lock`, `README.md`, `rustfmt.toml`, `.gitignore`, `src/`, `docs/`, `tests/`.
+`Cargo.lock`, `README.md`, `LICENSE-MIT`, `LICENSE-APACHE`, `rustfmt.toml`,
+`.gitignore`, `src/`, `docs/`, `tests/`.
 
 ### Refresh
 
@@ -55,7 +61,7 @@ match.
 Checksum of the tracked tree, from the root of the repository:
 
     git ls-files -s vendor/hallpass | sha256sum
-    1d49834db7a3bdfb57599f50e2158a33184523134e1fe009aff7228dc4943c7d
+    b23b87402628cddbf67604a2f707e143f1733995f4df43f96af3d5788f476a7e
 
 ### Removal
 

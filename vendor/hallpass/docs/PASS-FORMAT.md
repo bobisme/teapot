@@ -46,8 +46,16 @@ requests = 500
   `revoked_reason`, `hostname`) must be quoted strings on one line: no
   control characters (newline, tab), no leading or trailing spaces, not
   empty.
+- **Numbers** (`format`, ports, ceilings) are plain decimal digits. TOML's
+  other spellings are refused: `0x10`, `0o17`, `0b110`, `1_000`, `+6`. A
+  reviewer who reads `0x10` as 10 would approve less than the 16 a tool
+  would use.
+- **Strings and quoted keys are written with the characters they hold.**
+  A backslash escape such as `\u0030` or `\x41`, or a line-continuation
+  backslash, is refused (`"192.0.2.1\u0030"` is `192.0.2.10` to TOML). Only
+  `\"` and `\\` are accepted; a single-quoted string has no escapes.
 - **The file** must be UTF-8, at most 1 MiB, a regular file (not a symbolic
-  link), and not writable by group or others (mode 0600 or 0644; `init`
+  link), owned by the effective user or root, and not writable by group or others (mode 0600 or 0644; `init`
   writes 0600).
 - **Field paths** in problems are dotted: `approval.valid_until`,
   `ceilings.calls`, `destination[2].ports`. Destinations count from 1, in
@@ -60,9 +68,36 @@ requests = 500
 | `format` | yes | the integer `1` |
 | `id` | yes | 1-64 characters from letters, digits, `.`, `_`, `-`, starting with a letter or digit. The ledger belongs to this id (see "Ledger") |
 | `name` | yes | text, at most 80 characters |
+| `required_counters_v1` | no | list of 1 to 64 distinct counter names from `[ceilings]` that every debit must charge |
+| `require_target_v1` | no | literal `true` to require a destination check on every debit |
 | `[approval]` | yes | see below |
 | `[[destination]]` | yes, at least one | see below; at most 1024 |
 | `[ceilings]` | no | see below; a pass without it has no counters |
+
+Place `required_counters_v1 = ["requests", "bytes"]` before any table header
+to require a positive cost for both counters on every spend, including
+targetless spends. The caller supplies the measured cost. Omitting the key
+lets a caller charge any subset of declared counters. Older format-1 readers
+reject the new key through their unknown-key check. Each debit uses the rule
+in its current pass revision. Historical ledger records retain their original
+charges. `permits` checks window and destination only.
+
+Place `require_target_v1 = true` before any table header to require a literal
+destination on every debit. For example, the top level of a metered pass
+can start with
+
+```toml
+format = 1
+id = "example-2026-11"
+name = "Metered endpoint checks"
+required_counters_v1 = ["requests", "bytes"]
+require_target_v1 = true
+```
+
+Omit the key to allow targetless accounting. Strict older readers reject this
+new key. Checking a destination does not store it in the ledger. The caller
+opts into retention with `spend --record-target` or `record_targets` in Rust.
+A targetless debit returns `target-required` after digest and window checks.
 
 ## `[approval]`
 
@@ -80,7 +115,9 @@ Timestamps are RFC 3339 with an explicit offset: `2026-11-20T08:00:00Z` or
 `2026-11-20T09:00:00+01:00`. Both TOML's unquoted date-time and a quoted
 string are accepted. A local time without an offset (`2026-11-20T08:00:00`)
 and a bare date are refused: their instant depends on the reader's time
-zone. Fractions of a second are kept.
+zone. Fractions of a second are kept. The instant must fall in the years
+0001 to 9999 in UTC (`9999-12-31T23:59:59-01:00` is refused: it is year
+10000 in UTC).
 
 A revoked pass permits nothing, whatever its window. `spend` reads the file
 again under the ledger lock, so setting `revoked = true` stops the next
@@ -118,11 +155,24 @@ alone would also approve every other party on it. `names` closes that gap.
 - Names are written in full, in lower case, without a trailing dot. There
   are no wildcards. An internationalized name is written in its `xn--`
   form. At most 64 names per destination; an empty list is refused.
+- A name whose last part is a number (`10.1`, `010.0.0.1`, `2130706433`,
+  `0x7f000001`, `example.123`) is refused, in a pass and in a query:
+  `inet_aton` and URL parsers read it as an IPv4 address, in exactly the
+  spellings the address rules refuse. The same holds for `hostname`.
 - A query's name is compared without regard to case, and one trailing dot
   is ignored.
 - hallpass is advisory, and this check more than most: nothing on the
   network can see the name inside an encrypted request, so only the tool
   that sends it can keep to it.
+
+### Reviewing an overlap
+
+Suppose `web` grants TCP port 443 on `192.0.2.10` for the name
+`app.example.com`. If a second rule `subnet` grants the same port on
+`192.0.2.0/28` with no names, an unnamed request to `192.0.2.10:443/tcp`
+also qualifies through `subnet` during the approval window. Run
+`hallpass lint PASS` to see both labels, the shared service and the example
+decision. The stable finding code is `name-restriction-overlap`.
 
 ### Address spelling
 
@@ -185,6 +235,14 @@ networks the owner approved.
 No network broader than **/8 (IPv4)** or **/32 (IPv6)** is accepted, even
 with `whole_network_approved`. That is the size of a whole provider
 allocation, not one owner's service.
+
+Across the whole pass, `check` and `status` count the union of declared
+addresses in each family, including IPv4 network edges. For example, a /28
+and two hosts inside it contribute 16 IPv4 addresses even if the service
+rules use different ports. A total above 16,777,216 IPv4 addresses (one /8)
+or 18,446,744,073,709,551,616 IPv6 addresses (one /64) produces an advisory
+warning. Pass validation continues to use the per-network limits above.
+JSON reports each total as a decimal string to preserve its exact value.
 
 ### Ports and protocols
 
@@ -275,3 +333,54 @@ edit it. It is JSON Lines:
 | counters | 64 |
 | ceiling total | 10^12 |
 | note on a spend | 500 characters, one line: no control characters, line separators or bidirectional controls |
+
+### Versioned debit records
+
+A debit represents one unit of work and has a single sequence number. It
+shares the version 1 ledger header, predecessor chain and witness with legacy
+spends and adoptions. Each named counter is charged once. The charges array
+holds 1 to 64 distinct counter names and amounts within the pass ceiling
+range. A reader rejects an unfamiliar debit version, unknown fields, an
+invalid charge, or a sum outside that range.
+
+The following example shows the writer's field order. The example digest and
+predecessor stand in for the SHA-256 digest of the actual pass bytes and the
+previous ledger line, respectively.
+
+~~~json
+{"seq":2,"time":"2026-11-20T09:00:00Z","event":"debit","version":1,"charges":[{"counter":"requests","n":1},{"counter":"bytes","n":100}],"digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111","note":"first send","receipt":{"caller_ref":"run-81/unit-02","targets":[{"target":"192.0.2.10:5060/udp","name":"sip.example.net","label":"sip-edge"}]},"prev":"sha256:2222222222222222222222222222222222222222222222222222222222222222"}
+~~~
+
+The note and receipt are optional. The receipt is present only if the caller
+opts in. A caller reference is nonblank, at most 128 characters, and excludes
+control characters and Unicode formatting and line controls that disguise
+text. The target list is optional and records the approved literals and
+matched labels in request order. Each name is the canonical request name, if
+supplied. Targets, names and labels reflect the pass checked at the recorded
+digest, so later edits do not rewrite prior receipts. Store only approved
+references and targets. The private ledger and any exported JSON containing
+receipts carry those details.
+
+Ordinary scalar spends keep their existing record format. A scalar spend
+with a receipt uses a debit with one charge. An old reader rejects the debit
+line and cannot verify or extend that ledger. Upgrade all readers and
+writers sharing a ledger before recording a debit. A target or reference is
+never needed to interpret the accounting.
+
+Ledger JSON places the debit once in the sequence-sorted entries array. It
+exposes seq, time, event, version, charges, digest, note and receipt. The
+last two are null when absent. With a counter filter, a matching debit still
+includes its full charge array and receipt. Legacy JSON entries keep their
+scalar counter and n fields.
+
+
+### Witness size
+
+Version 1 witness files are limited to 1 MiB, including the newline.
+The larger read limit also accepts valid witnesses written by older
+versions that exceeded their 64 KiB read limit. The witness retains
+historical counter names across pass edits. Before a spend or adoption
+appends an event, the writer checks that the resulting witness fits.
+If it would exceed the limit, preserve the existing ledger and witness.
+The approval owner can issue a new pass ID with ceilings that account
+for the amounts already spent. Deleting old evidence can lose those counts.

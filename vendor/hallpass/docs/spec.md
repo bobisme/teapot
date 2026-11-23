@@ -5,6 +5,53 @@ yet built is marked **planned**. The exact file format is in
 [PASS-FORMAT.md](PASS-FORMAT.md); the reasons behind the decisions are in
 [DESIGN.md](DESIGN.md).
 
+## Approval review
+
+`hallpass diff OLD NEW` is read-only and compares declared fields, printing
+both byte digests. It normalizes port ranges, distinguishes informational
+`hostname` from enforced `names`, reports destination additions/removals and
+order changes, and flags uncertain containment for owner review. It never
+authorizes a spend. `hallpass lint PASS` reports named rules overlapping
+nameless rules for the same address family, protocol, and ports; each claimed
+effective allowance is replayed through `permits_named` at the supplied time.
+Lint reports at most 256 findings and indicates when it truncated the list.
+
+`diff OLD NEW --examples --at TIMESTAMP` adds a bounded sample of changed
+destination decisions using the ordinary evaluator at the supplied offset
+timestamp. The report retains the field diff and review flags. Each
+`examples.rows` entry includes the target, optional name, instant and
+before/after label or refusal code. `examples.candidates` counts visits,
+`evaluated` counts distinct requests, and `truncated` signals omitted work.
+Sampling ends after 512 visits or 64 changed rows.
+
+`consumer-coverage PASS --can CAPABILITY` compares the full validated approval
+with declared checks for literal endpoints, names, time and revocation, and
+each charged counter. The response identifies its `pass_id`, `digest`,
+`declared` features and individual `findings`. The operator supplies the
+declaration. Live decisions and charges happen independently.
+
+`verify-approval` uses OpenSSH detached signatures under the fixed namespace
+`hallpass-approval-v1`. A verified result includes the expected principal,
+pass ID and digest of the exact bytes supplied to the verifier. The operator
+provisions the trust file and selects the principal. See the signing and
+digest-pinning workflow in the [integration guide](INTEGRATING.md).
+
+`hallpass test-pass PASS SUITE` checks up to 1,024 ordered cases offline.
+Exit 0 means all cases matched, 2 means an expectation differed, and 1 means
+invalid input or an error. See the [example suite](review-suite.toml).
+The opt-in `--strength` mode first checks the baseline, then evaluates up to 64
+in-memory mutations that remove destination name restrictions or extend a
+port range by one adjacent valid port. It reports the first case that
+distinguishes each edit or marks the edit as surviving. Work is capped at
+4,096 total case evaluations; incomplete analysis exits 2 and is explicitly
+truncated. Survivors are review prompts, never instructions to change the
+approval.
+
+`check` and `status` report exact declared address-space unions separately for
+IPv4 and IPv6. Duplicate and nested service rules count once. One IPv4 `/8`
+and one IPv6 `/64` are documented consumer comparison points; they are
+advisory only and do not change existing validation caps.
+
 ## Purpose
 
 An authorized test needs a written permission from the owner of what is
@@ -23,8 +70,10 @@ the same questions.
 - **Name resolution.** hallpass never resolves a host name and never
   accepts one as authorization.
 - **Storing secrets.** A pass holds no credentials.
-- **Signing or proving approval.** A pass records the reference to the
-  written approval; it is not cryptographic proof of it.
+- **Issuing approvals.** The owner creates the written approval and distributes
+  their public key through an independent trust channel. The optional offline
+  `verify-approval` command verifies a detached SSH signature over a pass.
+  Ordinary loading and live decisions use the pass and any supplied digest pin.
 - **Managing many passes.** One file is one approval.
 
 ## Concepts
@@ -148,7 +197,11 @@ A name never grants: it is looked at only after the address, protocol and
 port matched. Names compare in canonical form (ASCII lower case, no
 trailing dot); the pass must spell them that way, a query need not.
 
-### `spend(pass, counter, n, note, expected digest, needed, now)`
+### `spend(pass, counter, n, note, expected digest, needed, target, name, now)`
+
+With a target, one spend answers "may I send this much to this destination
+now, and count it". On a pass with `require_target_v1 = true`, every debit
+must supply at least one target. The request name follows the destination rules.
 
 1. Request checks, before any file is touched: `n` from 1 to 10^12, note one
    line of at most 500 characters with no control character (newline, tab,
@@ -156,6 +209,8 @@ trailing dot); the pass must spell them that way, a query need not.
    U+2029) and no bidirectional control (U+061C, U+200E, U+200F,
    U+202A-U+202E, U+2066-U+2069). Failure is a usage error. (Reading a
    ledger accepts notes that only avoid control characters, the 0.1 rule.)
+   A name without a target, a negative `needed`, and a `now` outside the
+   years 0001 to 9999 in UTC are usage errors too.
 2. Load and validate the pass. Find the state directory, create it if
    needed (0700), check that it is a private directory and writable, and
    take an exclusive lock on `<pass id>.lock` in it. Read the witness.
@@ -172,8 +227,15 @@ trailing dot); the pass must spell them that way, a query need not.
    witness now, with a warning.
 6. Refuse, recording nothing in the ledger, in this order: `pass-changed`
    (an expected digest was given and differs), the window rules (`revoked`,
-   `not-yet-valid`, `expired`, `window-too-short`), `unknown-counter` (not
-   in `[ceilings]`), `ceiling-reached` (spent + n > total).
+   `not-yet-valid`, `expired`, `window-too-short`), when a target was given
+   every refusal of `permits` for it, with the name and `needed`
+   (`embedded-ipv4`, `network-or-broadcast`, `address-not-listed`,
+   `port-not-listed`, `name-required`, `name-not-listed`),
+   `target-required` (an owner-required destination was omitted),
+   `required-counter-missing` (the debit omitted an owner-required charge),
+   `unknown-counter` (not in `[ceilings]`), `ceiling-reached` (spent + n >
+   total). The destination is decided against the pass as read under the
+   locks, the same reading the entry's digest names.
 7. Otherwise append one entry (time, counter, n, digest of the pass as just
    read, note, sequence number, hash of the previous line), sync it to disk,
    then replace the witness (written aside, synced, renamed), and release
@@ -247,7 +309,7 @@ the loss. The window is not checked: an adoption permits nothing.
 
 ### Fail-closed cases
 
-Each of these is an error (exit 1), permits nothing, and records nothing:
+Every error below exits 1. The caller must stop. An append or witness failure can leave a debit on disk.
 
 | Case | Code |
 |---|---|
@@ -262,6 +324,8 @@ Each of these is an error (exit 1), permits nothing, and records nothing:
 | the ledger is missing but its witness recorded lines | `ledger-missing` |
 | the ledger does not hold the line its witness recorded | `ledger-changed` |
 | `spend`, `adopt`: no state directory, or it is not a private writable directory, or the witness is damaged or not private | `witness-unavailable` |
+| the spend exhausted its optional writer lock wait budget before appending | `lock-timeout` |
+| the append or its sync failed and the caller must reconcile the ledger before retrying | `ledger-append-uncertain` |
 | the spend was recorded but the witness could not be updated afterwards (the spend counts; do not proceed) | `witness-not-updated` |
 | `init` target already exists (also a dangling link) | `exists` |
 | bad arguments: malformed `--to`, `--digest`, `--n 0`, a bad note or reason, nothing to adopt, a malformed test clock | `usage` |
@@ -272,23 +336,27 @@ pass id: it means nothing was spent.
 ## Command line
 
 ```text
-hallpass [--format text|json] <command>
-  init FILE
-  check FILE
-  status FILE
-  permits FILE --to ADDR:PORT/PROTO [--name HOSTNAME] [--duration SECONDS]
-  spend FILE COUNTER [--n N] [--note TEXT] [--digest DIGEST] [--duration SECONDS]
-  digest FILE
-  ledger FILE [--counter NAME]
-  adopt FILE --reason TEXT
+hallpass [--format text|pretty|json] <command>
+hallpass help [COMMAND]
+hallpass version
 ```
 
-Exit codes: **0** ok or allowed; **2** refused by the pass; **1** any other
-error, including command-line usage errors. Text output goes to standard
-output, except errors, which go to standard error. With `--format json`
-every command prints one JSON object on standard output, errors included,
-except command-line parse errors (unknown command, missing argument), which
-print the parser's text on standard error with exit 1.
+Use `hallpass help --format json` for the installed command directory and
+`hallpass help COMMAND --format json` for arguments, usage, examples and
+workflow. The global format option works on either side of the command,
+before the argument separator `--`. An explicit format overrides `FORMAT`.
+With neither set, terminals select pretty and pipes select text. Operational
+commands use their established plain output in both modes. The help command
+uses a compact listing in text and the expanded listing in pretty.
+
+Exit **0** indicates success, **1** indicates a usage, file or accounting
+error, and **2** indicates a policy refusal, verification mismatch or coverage gaps. Text
+errors go to stderr. In JSON mode every command emits one object on stdout,
+including usage errors, help and version. Parser failures also print their
+diagnostic to stderr and return `error.code = "usage"` with null `command`
+and `file`. Help and version requests return their own command name and
+`result = "ok"`. Counted work requires a successful spend reply. See the
+[caller contract](INTEGRATING.md).
 
 | Command | Exit 0 | Exit 2 | Exit 1 |
 |---|---|---|---|
@@ -296,8 +364,12 @@ print the parser's text on standard error with exit 1.
 | `check` | the pass validates | never | any problem |
 | `status` | the window is valid | not-yet-valid, expired or revoked | invalid pass, ledger error (also missing or changed per the witness) |
 | `permits` | allowed | refused | invalid pass or target, ledger error (as `status`) |
-| `spend` | recorded | refused, nothing recorded | any error, nothing recorded |
+| `capacity` | budget count, including zero | invalid unit policy | usage, pass or accounting error |
+| `spend` | recorded (with `--to`: and the destination is permitted) | refused by the window, the destination or the ceiling; nothing recorded | error; inspect recording state before retry |
 | `digest` | printed | never | invalid pass |
+| `diff` | field comparison completed, including any requested sample | never | invalid pass, instant or usage |
+| `consumer-coverage` | `covered` | `gaps` | invalid declaration or pass |
+| `verify-approval` | `verified` | `unverified` | invalid pass, unavailable verifier or input |
 | `ledger` | listed (also when there is no ledger yet) | never | invalid pass, ledger error (as `status`), bad `--counter` |
 | `adopt` | adoption recorded | never | invalid pass, damaged ledger, nothing to adopt, missing reason, unusable state directory |
 
@@ -323,19 +395,25 @@ sequence. JSON output carries the exact text.
 
 ### JSON fields
 
-Every object has `command` and `result` (`ok`, `allowed`, `refused`,
-`error`), `file`, and `warnings` (a list of strings, usually empty).
+Every object has `command`, a command-specific `result`, `warnings` (strings)
+and `advice` (objects with `level`, `type` and `message`). Both arrays can
+be empty. Commands that report a pass path use `file`.
+
+- **help** includes `topic` (null for root), `commands`, `usage`, `arguments`,
+  `examples`, `workflow` and `exit_codes`. Argument metadata describes
+  unconditional requirements. Consult the usage forms for conditional ones.
+- **version** returns the package version in `version`.
 
 - **error** (any command): `error` `{code, message, line}` (`line` is the
   1-based ledger line for `ledger-corrupt`, else null), `problems` (list of
   `{field, message}`, empty unless `invalid-pass`).
 - **init**: no more fields.
-- **check**: `digest`, `pass_id`, `problems` (empty).
+- **check**: `digest`, `pass_id`, `require_target`, `problems` (empty).
 - **status**: `digest`, `now`, `test_clock`, `pass` `{id, name, owner,
   reference, operator}`, `window`, `destinations` (list of `{label, kind`
   (`address` or `network`)`, destination, protocol, ports` (list of `{start,
   end}`)`, ports_text, hostname, names, whole_network_approved}`), `counters` (list
-  of `{name, total, spent, remaining}`), `unlisted_spends` (list of `{name,
+  of `{name, total, spent, remaining}`), `require_target`, `unlisted_spends` (list of `{name,
   spent}`), `ledger` `{path, exists, entries, adoptions, witness,
   moved_from}` (`witness` is `fresh`, `matches`, `extended`, `missing` or
   `not-checked`; `moved_from` the path the witness last saw, or null),
@@ -345,7 +423,9 @@ Every object has `command` and `result` (`ok`, `allowed`, `refused`,
 - **spend**: `digest`, `pass_id`, `now`, `test_clock`, `counter`, `n`,
   `total` (null for an unknown counter), `spent` (after the spend if
   recorded, else current), `remaining` (or null), `seq` (the new entry's
-  sequence number, or null), `note`, `refusal` (or null).
+  sequence number, or null), `note`, `target` and `name` (normalized, null
+  without `--to` or `--name`), `label` (the permitting destination when
+  recorded with `--to`, else null), `refusal` (or null).
 - **digest**: `digest`, `pass_id`.
 - **ledger**: `ledger` (its path), `exists`, `pass_id`, `digest` (of the
   pass now), `counter` (the `--counter` filter or null), `verified` (always
@@ -373,7 +453,7 @@ fields are null except the one that applies. Times are UTC, whole seconds,
 
 Refusal codes: `not-yet-valid`, `expired`, `revoked`, `window-too-short`,
 `embedded-ipv4`, `network-or-broadcast`, `address-not-listed`, `port-not-listed`, `name-required`, `name-not-listed`,
-`unknown-counter`, `ceiling-reached`, `pass-changed`.
+`required-counter-missing`, `unknown-counter`, `ceiling-reached`, `pass-changed`.
 
 ### Test clock
 
@@ -398,7 +478,8 @@ Crate `hallpass` (re-exports `time`):
 | `Pass::permits_named(&Target, Option<&HostName>, now, needed) -> Decision` | the same for a request that carries a host name; needed when the destination lists `names` |
 | `HostName` | a canonical DNS name; `str::parse` normalizes a query, `HostName::canonical` requires the pass spelling |
 | `Pass::destination_for(ip, port, protocol)` | the matching destination, window and `names` not checked |
-| `spend(path, &SpendRequest, now) -> Result<SpendOutcome, Error>` | atomic spend with the witness in `StateDir::from_env()`; `SpendOutcome.refusal` is `None` when recorded; `SpendOutcome.warnings` |
+| `SpendRequest::new(counter, amount)` | a request; set `note`, `expect_digest`, `needed`, `target`, `name` as needed (the struct is `non_exhaustive`: fields may be added) |
+| `spend(path, &SpendRequest, now) -> Result<SpendOutcome, Error>` | atomic spend with the witness in `StateDir::from_env()`; with `target` set it also decides the destination; `SpendOutcome.refusal` is `None` when recorded; `SpendOutcome.label`, `SpendOutcome.warnings` |
 | `spend_in(path, &SpendRequest, now, &StateDir)` | the same with an explicit state directory |
 | `adopt(path, reason, now, &StateDir) -> Result<AdoptOutcome, Error>` | record an adoption (`AdoptOutcome { case: AdoptCase, adoption: Adoption, ledger, created, pass_id, totals }`) |
 | `tally(&LoadedPass) -> Result<Tally, Error>` | spent per counter, under a shared lock; reads the ledger only, without the witness (as in 0.1) |
@@ -452,8 +533,155 @@ pass is revoked. [DESIGN.md](DESIGN.md) explains each.
   `valid_until`, and re-reads the pass every few seconds to stop the
   command when it is revoked, expired, unreadable, invalid or a destination
   in use changes. playpen does not spend: it limits where packets go, not
-  how many. Planned: the SIP assessment toolbox calling `hallpass ...
-  --format json` before each send and `spend` per call; the web tester
+  how many. Planned: the SIP assessment toolbox calling `hallpass
+  --format json spend --to ...` before each call ([INTEGRATING.md](INTEGRATING.md)); the web tester
   using the library per request.
 - **Protocols beyond tcp and udp**, and link-local destinations with an
   interface field: would need a new format version; not planned in detail.
+
+
+## Caller decision contract (0.2)
+
+Use `hallpass --version` for the binary version. Readers should accept extra
+JSON fields. Stable refusal/error codes and on-disk format versions are
+separate contracts. The CLI samples the live clock after evidence verification for status, permits
+and previews, and after preparatory witness writes under writer locks immediately
+before spend policy evaluation. Explicit-time Rust APIs use the instant supplied
+by their caller. Status and spend warn when that instant is strictly earlier than
+the latest ledger event; equal instants do not warn.
+
+The optional `permits --digest` precondition uses the byte digest and gives
+exit 2 / `pass-changed` on a mismatch after ledger verification. For permits
+and spend, repeat `--to ADDR:PORT/PROTO[@NAME]` up to 64 times. IPv6 uses
+brackets. A separate `--name` requires exactly one target without a suffix.
+All targets use one loaded pass. `targets` preserves input order and
+`refused_target` is a one-based index or null. Existing scalar target and
+label fields describe the first endpoint.
+
+`spend --dry-run` returns 0 / `would-allow`, 2 / `refused` or 1 / `error`.
+It reads a snapshot, checks observable write access and leaves the ledger
+and witness untouched. A positive preview has a null sequence, current spent
+and remaining amounts, and `projected_spent`. Concurrent changes and later
+filesystem failures can change the result of the real spend.
+
+| State evidence | permits | status / ledger | spend and spend preview |
+|---|---|---|---|
+| Fresh pass, no previous spend | evaluate policy | report fresh | evaluate policy |
+| Ledger without a witness | evaluate with warning | report missing witness | evaluate; only a real spend can establish the witness |
+| Unusable witness state | evaluate with warning | report not-checked | error |
+| Missing or divergent witnessed history | error | error | error |
+
+On a committing spend, `--lock-timeout-ms N` gives both writer locks one
+shared monotonic wait budget. Zero requests one nonblocking attempt per lock.
+Omitting the option uses blocking locks. A timeout exits 1 with
+`error.code = "lock-timeout"` and `error.recording = "not-recorded"`.
+The budget covers lock acquisition. It places no deadline on a subsequent
+append or sync. An external process timeout can leave the outcome unknown.
+
+After `witness-not-updated`, `error.recording` is `recorded` and the JSON
+error contains `seq` and `ledger`. A `ledger-append-uncertain` error includes
+the ledger path and `recording = "uncertain"`. Both exit 1. Inspect the
+ledger and reconcile before retrying.
+
+### Recovery preview and checkpoints
+
+`adopt --preview` is a read-only snapshot of an adoptable ledger, reporting its
+case, present totals, carry and projected totals, prior witness and a versioned
+opaque token. It checks observable ledger, directory and witness write access
+without creating files; later permission changes and I/O failures can still prevent
+application. `adopt --reason TEXT --token TOKEN` rechecks that snapshot under
+the writer's witness and ledger locks; a stale token is an error (exit 1) and
+requires a new preview. An adoption already appended before a subsequent witness
+write failure still counts; inspect the ledger before retrying.
+
+`checkpoint` exports a versioned pass ID, sequence and exact-line hash, plus
+whether a local witness corroborates the history. Sequence zero identifies the
+header. `verify-checkpoint` validates the supplied ledger and reports `exact`
+or `extended` (exit 0), `mismatch` (exit 2), or an input/error condition (exit
+1). Verification uses the supplied checkpoint as its trust input and does not
+read or create a witness. Retain checkpoints separately from the ledger.
+
+The guard coordinates hallpass writers through their locks. Programs that edit
+pass or ledger files without taking those locks can change them after a reviewed
+snapshot; the missing-ledger decision uses the validated pass snapshot held at
+publication time.
+
+### Atomic accounting
+
+One unit can debit multiple named budgets. The same policy decision checks
+the pass digest, active window, requested destinations, and every ceiling
+under the writer locks. A successful commit syncs one ledger sequence and
+updates the witness with every resulting balance. Refusal leaves every
+counter balance unchanged. Positive previews return projected_spent for each
+charge while leaving the reported current balances and the ledger unchanged. Historical
+scalar debits and adoption carry-forward remain valid, and tallying counts
+a multi-charge unit once while adding each charge to its counter.
+
+The versioned debit can retain an explicitly supplied caller reference and,
+when requested, the approved targets and matched destination labels. The
+reference correlates the caller's own run record with the digest and
+sequence. An older incompatible reader fails closed on a versioned debit.
+Charges remain monotone through restoration and adoption. Callers commit
+at first send and reconcile ambiguous append outcomes against the ledger.
+
+With `spend --require-new-ref --caller-ref TEXT`, the verified writer scan
+checks that exact reference under both locks across all digests of the pass
+ID. Digest and window refusals take precedence. A duplicate exits 2 with
+`refusal.code=duplicate-reference`, `seq: null`, and `reference_evidence`
+containing `caller_ref`, `match_count`, the first 64 `sequences` in ledger
+order, and `truncated`. The scan verifies the rest of the chain after a
+match, including entries after the witness.
+
+An absent reference in an adopted history or a nonempty unanchored history
+exits 2 with `reference-inconclusive` and empty match details. A guarded
+refusal does not anchor an unanchored nonempty history. Missing or invalid
+caller references are usage errors. A dry run reports observed matches
+without a reservation. The guard coordinates cooperating guarded writers
+on the same local history. External execution requires a separate record.
+The Rust option is `SpendChargesRequest::require_new_ref`.
+
+### Rehearsing a budget
+
+Run `hallpass --format json capacity PASS` with the same unit syntax as spend,
+using a positional counter with optional `--n` or repeated `--charge`.
+`--to`, `--name`, `--duration` and `--digest` apply the same debit policy at
+one instant. Each counter's capacity is `floor(remaining / n)`. The minimum
+is the overall `units`, and `limiting_counters` lists every tied counter in
+request order. The `counters` rows include `counter`, `n`, `total`, `spent`,
+`remaining`, that counter's `units` and `remaining_after` the overall count.
+A valid unit yields `result=capacity` and exit 0, including at zero with
+`unit_refusal` describing the first exhausted budget. An invalid unit policy
+yields exit 2, `result=refused`, `units: null`, `refusal` and a one-based
+`refused_target` when applicable. A usage or evidence error exits 1. Capacity
+writes no ledger or witness and reserves no budget.
+
+Run `hallpass --format json rehearse docs/required-counters.toml docs/rehearse.toml`
+to project three ordered debits of 40 bytes against a 100-byte ceiling. The first
+two steps leave 20 bytes. The third returns `simulation-refused` (exit 2) and
+preserves both balances. A complete projection returns `simulated` (exit 0).
+Submit each actual unit with `spend` to check the current approval and balances.
+
+A local UTF-8 TOML scenario has `version = 1` and 1–128 ordered `[[step]]`
+tables. Each table supplies a unique pass-style identifier `id`, a quoted RFC
+3339 `at` instant and an ordered list of `charges = [{counter = "bytes", n = 40}]`.
+Instants may be equal and must be nondecreasing. Optional `duration` is an
+unsigned 32-bit count of seconds. Optional `targets` lists up to 64 literal
+endpoints in spend's `ADDR:PORT/PROTO[@NAME]` syntax. Each step has 1–64
+distinct positive charges. The scenario file limit is 256 KiB.
+
+The command reads one validated pass and compares its ledger with the witness.
+The result identifies the pass digest, witness status and starting totals,
+including historical charges and adoption carry. Each evaluated step reports
+the before and after totals for its requested counters, remaining budget,
+matched labels or refusal evidence. Following steps report `unevaluated`.
+Every projection stays in memory. A subsequent live debit reads current state.
+
+### Projecting an amendment against live balances
+
+`hallpass diff CURRENT PROPOSED --budget-impact --json` reads one verified summary from CURRENT. Both digests identify the files compared. The projection gives the witness status and verified ledger tip (null before the first ledger). Each counter row shows the two limits, mandatory-charge flags and remaining amounts against the same historical spend, including adoption carry. A missing ceiling is null. For eight calls spent and a proposed ceiling of six, proposed_remaining is zero and over_proposed is two. This is a completed review (exit 0). Different pass IDs make a projection inapplicable (exit 2). Unusable accounting evidence exits 1. A proposal can change after review and concurrent spends can change these balances.
+
+### Proving endpoint containment
+
+`hallpass diff OLD NEW --containment --at TIMESTAMP` compares zero-duration endpoint admission at one explicit instant. Both validated revisions must have the same pass ID and open windows. Each proposed rule must fit within a single old rule's address range, protocol, ports and name domain. Every previously excluded IPv4 network or broadcast edge within a proposed destination must still be excluded for this proof. IPv6 transition exclusions apply identically to both revisions.
+
+The result `contained` (exit 0) certifies that every endpoint/name pair admitted by NEW at that instant was admitted by OLD. The proof compares at most 16,384 rule pairs. When the proof fails, the existing bounded example search can establish `expanded` (exit 2) by exhibiting a new allowance. Otherwise the result is `inconclusive` (exit 2), with a reason such as a work limit or coverage that would require combining old rules. Invalid input exits 1. Label attribution, other instants, costs and scope duration are outside this certificate. See the accompanying declared-field diff for those edits.

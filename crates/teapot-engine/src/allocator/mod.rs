@@ -483,13 +483,14 @@ impl Meter {
                     Plan::Draw(block) => block,
                 }
             };
-            let request = SpendRequest {
-                counter: COUNTER,
-                amount: block,
-                note: Some(NOTE),
-                expect_digest: self.gate.current_pass().map(|p| p.digest),
-                needed: PassDuration::ZERO,
-            };
+            // hallpass 0.2 (bn-rf42): built with `new`, which leaves the
+            // fields teapot does not set as before: no target (a block pays
+            // for requests the gate checks one by one), no caller reference,
+            // and no lock timeout (the spend thread waits for the locks).
+            let mut request = SpendRequest::new(COUNTER, block);
+            request.note = Some(NOTE);
+            request.expect_digest = self.gate.current_pass().map(|p| p.digest);
+            request.needed = PassDuration::ZERO;
             let outcome = match self
                 .spender
                 .spend(&self.pass, &request, self.clock.now_utc())

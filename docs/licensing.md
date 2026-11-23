@@ -16,9 +16,8 @@ is outside the workspace members. `cargo deny check` and `cargo about` still see
 it as a normal path dependency, so no `deny.toml` entry is needed: its licence is
 on the allow-list and path sources are not "unknown registry" or "unknown git".
 It is listed in `THIRD-PARTY-NOTICES`: it is a separate project from this
-package, and listing it is the safe choice. The snapshot has no licence file of
-its own, so the notices use the standard MIT text for it. Ask the hallpass
-project to add `LICENSE-MIT` and `LICENSE-APACHE` before it is published.
+package, and listing it is the safe choice. Since revision `44f749ac` (bn-rf42)
+the snapshot carries its own `LICENSE-MIT` and `LICENSE-APACHE`.
 
 ## Lua (M3)
 

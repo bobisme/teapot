@@ -145,12 +145,10 @@ impl World {
         let outcome = StateDirSpender(self.state.clone())
             .spend(
                 &self.pass,
-                &SpendRequest {
-                    counter: COUNTER,
-                    amount: n,
-                    note: Some("an earlier run"),
-                    expect_digest: None,
-                    needed: hallpass::time::Duration::ZERO,
+                &{
+                    let mut request = SpendRequest::new(COUNTER, n);
+                    request.note = Some("an earlier run");
+                    request
                 },
                 self.clock.now_utc(),
             )

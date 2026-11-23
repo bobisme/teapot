@@ -1,0 +1,23 @@
+format = 1
+id = "compat-invalid"
+name = "a pass with a duplicate label"
+
+[approval]
+owner = "Owner"
+reference = "fixture"
+operator = "tester"
+valid_from = "2029-12-31T00:00:00Z"
+valid_until = "2030-01-02T00:00:00Z"
+revoked = false
+
+[[destination]]
+label = "sink"
+address = "192.0.2.20"
+protocol = "tcp"
+ports = [81]
+
+[[destination]]
+label = "sink"
+address = "192.0.2.21"
+protocol = "tcp"
+ports = [81]

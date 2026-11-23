@@ -32,7 +32,10 @@ use crate::pass::{MAX_CEILING, is_counter_name};
 /// The witness format version.
 const WITNESS_VERSION: u32 = 1;
 /// The largest witness file hallpass reads.
-const MAX_WITNESS_BYTES: u64 = 64 * 1024;
+// Version 1 originally read only 64 KiB, but accepted appends could write
+// a larger witness. This limit leaves room for that last valid batch and
+// accommodates many revisions of a pass's counter set.
+const MAX_WITNESS_BYTES: usize = 1024 * 1024;
 
 /// Where hallpass keeps its witnesses: `$XDG_STATE_HOME/hallpass`, or
 /// `$HOME/.local/state/hallpass` when `XDG_STATE_HOME` is unset, empty or
@@ -132,10 +135,46 @@ impl StateDir {
         Ok(())
     }
 
+    /// Inspect writability without creating the state directory, probe, or lock.
+    pub(crate) fn preview_write_access(&self, pass_id: &str) -> Result<(), Error> {
+        let dir = self
+            .path()
+            .map_err(|s| self.unavailable(pass_id, s.into()))?;
+        let mut ancestor = dir;
+        loop {
+            match fs::metadata(ancestor) {
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    ancestor = ancestor
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."));
+                }
+                Err(e) => return Err(self.unavailable(pass_id, e.to_string())),
+            }
+        }
+        crate::files::writable_directory(ancestor)
+            .map_err(|e| self.unavailable(pass_id, e.to_string()))?;
+        let lock = dir.join(format!("{pass_id}.lock"));
+        match fs::symlink_metadata(&lock) {
+            Ok(_) => {
+                open_no_follow(&lock, OpenOptions::new().write(true))
+                    .map_err(|e| self.unavailable(pass_id, e.to_string()))?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(self.unavailable(pass_id, e.to_string())),
+        }
+        Ok(())
+    }
+
     /// Take the exclusive lock that serializes every writer of the witness
     /// for `pass_id` (held until the returned file is dropped). Creates the
     /// directory and the lock file as needed.
-    pub(crate) fn lock(&self, pass_id: &str) -> Result<File, Error> {
+    pub(crate) fn lock(
+        &self,
+        pass_id: &str,
+        wait: crate::files::WriterWait,
+    ) -> Result<File, Error> {
         let dir = self.ensure(pass_id)?;
         let path = dir.join(format!("{pass_id}.lock"));
         let file = match OpenOptions::new()
@@ -156,7 +195,7 @@ impl StateDir {
                 ));
             }
         };
-        file.lock().map_err(|e| {
+        wait.exclusive(&file, &path, |e| {
             self.unavailable(
                 pass_id,
                 format!("{} cannot be locked ({e})", path.display()),
@@ -223,9 +262,10 @@ impl StateDir {
             ));
         }
         let mut bytes = Vec::new();
-        file.take(MAX_WITNESS_BYTES + 1)
+        file.take(MAX_WITNESS_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| self.unavailable(pass_id, format!("{} ({e})", path.display())))?;
+        self.check_size(pass_id, bytes.len())?;
         let damaged = || {
             self.unavailable(
                 pass_id,
@@ -252,16 +292,21 @@ impl StateDir {
         }))
     }
 
-    /// Replace the witness for `pass_id` (written aside, synced, renamed into
-    /// place). The caller holds [`StateDir::lock`].
-    pub(crate) fn write(&self, pass_id: &str, witness: &Witnessed) -> Result<(), Error> {
-        let dir = self.ensure(pass_id)?;
-        let path = dir.join(format!("{pass_id}.witness"));
-        let temp = dir.join(format!(
-            ".{pass_id}.witness.{}.{}.tmp",
-            std::process::id(),
-            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
+    fn check_size(&self, pass_id: &str, len: usize) -> Result<(), Error> {
+        if len <= MAX_WITNESS_BYTES {
+            return Ok(());
+        }
+        Err(self.unavailable(pass_id, format!(
+            "the witness exceeds the {MAX_WITNESS_BYTES}-byte size limit. Preserve the ledger and witness and ask the approval owner to issue a new pass ID with ceilings that account for the existing spends"
+        )))
+    }
+
+    /// Serialize and check the final witness before appending its ledger record.
+    pub(crate) fn prepare(
+        &self,
+        pass_id: &str,
+        witness: &Witnessed,
+    ) -> Result<PreparedWitness, Error> {
         let mut text = serde_json::to_string(&WitnessFile {
             hallpass_witness: WITNESS_VERSION,
             pass_id: pass_id.to_owned(),
@@ -273,13 +318,32 @@ impl StateDir {
         })
         .map_err(|e| self.unavailable(pass_id, e.to_string()))?;
         text.push('\n');
+        self.check_size(pass_id, text.len())?;
+        Ok(PreparedWitness(text))
+    }
+
+    /// Prepare and replace a witness for already verified ledger evidence.
+    pub(crate) fn write(&self, pass_id: &str, witness: &Witnessed) -> Result<(), Error> {
+        self.publish(pass_id, &self.prepare(pass_id, witness)?)
+    }
+
+    /// Replace the witness by syncing a temporary file and renaming it.
+    /// The caller holds the witness lock.
+    pub(crate) fn publish(&self, pass_id: &str, witness: &PreparedWitness) -> Result<(), Error> {
+        let dir = self.ensure(pass_id)?;
+        let path = dir.join(format!("{pass_id}.witness"));
+        let temp = dir.join(format!(
+            ".{pass_id}.witness.{}.{}.tmp",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
         let result = (|| {
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .open(&temp)?;
-            file.write_all(text.as_bytes())?;
+            file.write_all(witness.0.as_bytes())?;
             file.sync_all()?;
             fs::rename(&temp, &path)?;
             File::open(dir)?.sync_all()
@@ -295,6 +359,9 @@ impl StateDir {
         })
     }
 }
+
+/// A fully serialized witness that fits the reader's size limit.
+pub struct PreparedWitness(String);
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -404,7 +471,7 @@ mod tests {
             path: resolve(None, None),
         };
         assert!(matches!(
-            none.lock("x"),
+            none.lock("x", crate::files::WriterWait::default()),
             Err(Error::WitnessUnavailable { .. })
         ));
         assert!(matches!(
@@ -419,7 +486,9 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let state = StateDir::new(tmp.path().join("a").join("hallpass"));
         assert_eq!(state.read("p1").expect("read"), None);
-        let lock = state.lock("p1").expect("lock");
+        let lock = state
+            .lock("p1", crate::files::WriterWait::default())
+            .expect("lock");
         let dir = state.path().expect("dir");
         assert_eq!(
             fs::metadata(dir).expect("dir").permissions().mode() & 0o777,
@@ -453,7 +522,7 @@ mod tests {
         ));
         fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).expect("chmod");
         assert!(matches!(
-            state.lock("p1"),
+            state.lock("p1", crate::files::WriterWait::default()),
             Err(Error::WitnessUnavailable { .. })
         ));
     }

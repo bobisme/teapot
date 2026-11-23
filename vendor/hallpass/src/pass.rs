@@ -108,6 +108,10 @@ pub struct Pass {
     pub destinations: Vec<Destination>,
     /// Named ceilings: counter name to total.
     pub ceilings: BTreeMap<String, u64>,
+    /// Counter names that every debit must charge, in sorted order.
+    pub required_counters: Vec<String>,
+    /// Whether every debit must check at least one destination.
+    pub require_target: bool,
 }
 
 struct Walker {
@@ -182,6 +186,16 @@ impl Walker {
                 kind(other)
             )),
         };
+        // Kept in UTC. A timestamp that has no UTC form in the years 0001
+        // to 9999 (9999-12-31T23:59:59-01:00) cannot be compared or shown.
+        let parsed = parsed.and_then(|instant| {
+            crate::decision::in_utc(instant).ok_or_else(|| {
+                format!(
+                    "`{}` is outside the years 0001 to 9999 in UTC; copy the timestamp from the written approval ({example})",
+                    crate::decision::stamp(instant)
+                )
+            })
+        });
         match parsed {
             Ok(instant) => Some(instant),
             Err(message) => {
@@ -233,7 +247,7 @@ fn check_text(text: &str, max: usize) -> Result<(), String> {
 }
 
 /// An identifier: `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`.
-fn is_identifier(text: &str) -> bool {
+pub fn is_identifier(text: &str) -> bool {
     let mut chars = text.chars();
     chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
         && text.len() <= 64
@@ -288,16 +302,24 @@ impl Pass {
     /// reported alone, since nothing else can be read.
     pub fn parse(text: &str) -> Result<Self, Vec<Problem>> {
         let table: Table = text.parse().map_err(|e: toml::de::Error| {
+            let at = e
+                .span()
+                .and_then(|span| text.get(..span.start))
+                .map_or_else(String::new, |before| {
+                    let line = before.matches('\n').count() + 1;
+                    let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+                    format!(" at line {line}, column {column}")
+                });
             vec![Problem {
                 field: "(file)".to_owned(),
                 message: format!(
-                    "the file is not valid TOML: {}; fix the syntax",
+                    "the file is not valid TOML{at}: {}; fix the syntax there",
                     e.message().trim()
                 ),
             }]
         })?;
         let mut w = Walker {
-            problems: Vec::new(),
+            problems: crate::literal::problems(text),
         };
         w.unknown_keys(
             &table,
@@ -309,6 +331,8 @@ impl Pass {
                 "approval",
                 "destination",
                 "ceilings",
+                "required_counters_v1",
+                "require_target_v1",
             ],
         );
         match table.get("format") {
@@ -334,6 +358,18 @@ impl Pass {
         let approval = parse_approval(&mut w, &table);
         let destinations = parse_destinations(&mut w, &table);
         let ceilings = parse_ceilings(&mut w, &table);
+        let required_counters = parse_required_counters(&mut w, &table, ceilings.as_ref());
+        let require_target = match table.get("require_target_v1") {
+            None => false,
+            Some(Value::Boolean(true)) => true,
+            Some(_) => {
+                w.problem(
+                    "require_target_v1",
+                    "must be true when present, or omit this key",
+                );
+                false
+            }
+        };
         if !w.problems.is_empty() {
             return Err(w.problems);
         }
@@ -345,6 +381,8 @@ impl Pass {
                     approval,
                     destinations,
                     ceilings,
+                    required_counters,
+                    require_target,
                 })
             }
             _ => Err(vec![Problem {
@@ -354,8 +392,12 @@ impl Pass {
         }
     }
 
-    /// The first destination entry that allows `ip`, `port` and `protocol`.
-    /// It does not look at `names`; [`Pass::permits_named`] does.
+    /// The first destination entry that lists `ip`, `port` and `protocol`.
+    ///
+    /// This is a lookup, not a decision: it does not look at the window,
+    /// revocation, `names`, IPv6 forms that carry IPv4, or the network and
+    /// broadcast addresses of a listed network. To decide whether something
+    /// may be sent, use [`Pass::permits`] or [`Pass::permits_named`].
     #[must_use]
     pub fn destination_for(
         &self,
@@ -582,7 +624,7 @@ fn parse_destination(w: &mut Walker, t: &Table, p: &str) -> Option<Destination> 
             let field = join(p, "hostname");
             let name = w.text_value(value, &field, 253);
             if let Some(n) = &name {
-                if n.parse::<IpAddr>().is_ok() {
+                if n.parse::<IpAddr>().is_ok() || crate::name::ends_in_number(n) {
                     w.problem(
                         &field,
                         "holds an address; addresses go in `address` or `network`. `hostname` is only what the owner calls it",
@@ -793,6 +835,46 @@ fn parse_ports(w: &mut Walker, t: &Table, p: &str) -> Option<PortSet> {
             None
         }
     }
+}
+
+fn parse_required_counters(
+    w: &mut Walker,
+    table: &Table,
+    ceilings: Option<&BTreeMap<String, u64>>,
+) -> Vec<String> {
+    const FIELD: &str = "required_counters_v1";
+    let Some(value) = table.get(FIELD) else {
+        return Vec::new();
+    };
+    let Some(items) = value.as_array() else {
+        w.problem(FIELD, "must be an array of names from [ceilings]");
+        return Vec::new();
+    };
+    if !(1..=MAX_COUNTERS).contains(&items.len()) {
+        w.problem(
+            FIELD,
+            format!("list 1 to {MAX_COUNTERS} distinct counter names, or omit this key"),
+        );
+        return Vec::new();
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for (i, item) in items.iter().enumerate() {
+        let field = format!("{FIELD}[{}]", i + 1);
+        let Some(name) = item.as_str().filter(|name| is_counter_name(name)) else {
+            w.problem(field, "must be a valid quoted counter name");
+            continue;
+        };
+        if !names.insert(name.to_owned()) {
+            w.problem(&field, format!("duplicate required counter `{name}`"));
+        }
+        if ceilings.is_some_and(|limits| !limits.contains_key(name)) {
+            w.problem(
+                field,
+                format!("required counter `{name}` must be declared in [ceilings]"),
+            );
+        }
+    }
+    names.into_iter().collect()
 }
 
 fn parse_ceilings(w: &mut Walker, table: &Table) -> Option<BTreeMap<String, u64>> {
@@ -1014,6 +1096,14 @@ requests = 500
         assert_eq!(problems(&ports).len(), 3);
         let host = GOOD.replace("sip.example.net", "192.0.2.10");
         assert_eq!(fields(&host), vec!["destination[1].hostname"]);
+        for ambiguous in ["010.0.2.10", "192.0.2", "3221225994", "0xc000020a"] {
+            let host = GOOD.replace("sip.example.net", ambiguous);
+            assert_eq!(
+                fields(&host),
+                vec!["destination[1].hostname"],
+                "{ambiguous}"
+            );
+        }
         let none = GOOD
             .split("[[destination]]")
             .next()
@@ -1057,6 +1147,136 @@ requests = 500
         assert_eq!(fields(&text), vec!["id"]);
         let text = GOOD.replace("format = 1", "format = 1\nformat = 1");
         assert_eq!(fields(&text), vec!["(file)"]);
+        // A syntax error says where it is.
+        let p = problems("format = 1\nid = \"x\"\nname = \n");
+        assert!(p[0].message.contains("line 3, column 8"), "{p:?}");
+    }
+
+    #[test]
+    fn a_window_that_does_not_fit_in_utc_is_refused_not_a_panic() {
+        // 9999-12-31T23:59:59-01:00 is year 10000 in UTC; every later
+        // `stamp` of it used to panic (status, permits, and library users).
+        for (from, to) in [
+            (
+                "valid_until = \"2026-11-20T18:00:00+01:00\"",
+                "valid_until = 9999-12-31T23:59:59-01:00",
+            ),
+            (
+                "valid_until = \"2026-11-20T18:00:00+01:00\"",
+                "valid_until = \"9999-12-31T23:59:59-01:00\"",
+            ),
+        ] {
+            let text = GOOD.replace(from, to);
+            assert_ne!(text, GOOD);
+            let p = problems(&text);
+            assert_eq!(p.len(), 1, "{p:?}");
+            assert_eq!(p[0].field, "approval.valid_until");
+            assert!(p[0].message.contains("0001 to 9999"), "{p:?}");
+        }
+        // Year 0 and earlier in UTC is not a real approval either.
+        let text = GOOD.replace(
+            "valid_from = 2026-11-20T08:00:00Z",
+            "valid_from = 0000-01-01T00:00:00+01:00",
+        );
+        assert_eq!(fields(&text), vec!["approval.valid_from"]);
+        // The last representable second is still a timestamp.
+        let text = GOOD.replace(
+            "valid_until = \"2026-11-20T18:00:00+01:00\"",
+            "valid_until = 9999-12-31T23:59:59Z",
+        );
+        let pass = Pass::parse(&text).expect("valid");
+        assert_eq!(
+            crate::decision::stamp(pass.approval.valid_until),
+            "9999-12-31T23:59:59Z"
+        );
+    }
+
+    #[test]
+    fn numbers_are_written_in_plain_decimal() {
+        // TOML also reads 0x10 (16), 0o17 (15), 0b110 (6), 1_0 (10) and +6.
+        // A reviewer may not: one spelling per number, as for addresses.
+        for (from, to, field) in [
+            ("calls = 6", "calls = 0x10", "ceilings.calls"),
+            ("calls = 6", "calls = 0o17", "ceilings.calls"),
+            ("calls = 6", "calls = 0b110", "ceilings.calls"),
+            ("calls = 6", "calls = 1_0", "ceilings.calls"),
+            ("calls = 6", "calls = +6", "ceilings.calls"),
+            ("ports = 443", "ports = 0x1BB", "destination[2].ports"),
+            (
+                "ports = [5060, \"10000-10100\"]",
+                "ports = [5060, 1_0000]",
+                "destination[1].ports[2]",
+            ),
+            ("format = 1", "format = 0x1", "format"),
+        ] {
+            let text = GOOD.replace(from, to);
+            assert_ne!(text, GOOD, "{to}");
+            let p = problems(&text);
+            assert_eq!(p.len(), 1, "{to}: {p:?}");
+            assert_eq!(p[0].field, field, "{to}");
+            assert!(p[0].message.contains("plain decimal"), "{to}: {p:?}");
+        }
+        let hex = problems(&GOOD.replace("calls = 6", "calls = 0x10"));
+        assert!(hex[0].message.contains("16"), "{hex:?}");
+        // Still one problem, with its own message, for these.
+        for (to, count) in [("calls = -1", 1), ("calls = 0", 0)] {
+            let text = GOOD.replace("calls = 6", to);
+            assert_eq!(
+                Pass::parse(&text).err().map_or(0, |p| p.len()),
+                count,
+                "{to}"
+            );
+        }
+    }
+
+    #[test]
+    fn strings_are_written_without_escapes() {
+        // "192.0.2.1\u0030" is 192.0.2.10 to TOML; the reviewer must read
+        // the same characters the tool uses.
+        for (from, to, field) in [
+            (
+                "address = \"192.0.2.10\"",
+                "address = \"192.0.2.1\\u0030\"",
+                "destination[1].address",
+            ),
+            (
+                "protocol = \"udp\"",
+                "protocol = \"\\u0075dp\"",
+                "destination[1].protocol",
+            ),
+            (
+                "owner = \"Pat Owner, Example Corp\"",
+                "owner = \"Pat \\u004fwner\"",
+                "approval.owner",
+            ),
+            (
+                "id = \"acme-2026-11\"",
+                "id = \"\"\"acme-\\\n  2026-11\"\"\"",
+                "id",
+            ),
+            ("calls = 6", "\"c\\u0061lls\" = 6", "ceilings.calls"),
+        ] {
+            let text = GOOD.replace(from, to);
+            assert_ne!(text, GOOD, "{to}");
+            let p = problems(&text);
+            assert_eq!(p.len(), 1, "{to}: {p:?}");
+            assert_eq!(p[0].field, field, "{to}");
+            assert!(p[0].message.contains("escape"), "{to}: {p:?}");
+        }
+        // A quote or a backslash in free text, and literal strings, are fine.
+        let text = GOOD
+            .replace(
+                "name = \"Example voice edge\"",
+                "name = \"The \\\"voice\\\" edge, C:\\\\share\"",
+            )
+            .replace(
+                "reference = \"email of 2026-11-18\"",
+                "reference = 'email \\u0041 of 2026-11-18'",
+            )
+            .replace("address = \"192.0.2.10\"", "address = '192.0.2.10'");
+        let pass = Pass::parse(&text).expect("valid");
+        assert_eq!(pass.name, "The \"voice\" edge, C:\\share");
+        assert_eq!(pass.approval.reference, "email \\u0041 of 2026-11-18");
     }
 
     fn with_names(value: &str) -> Result<Pass, Vec<Problem>> {

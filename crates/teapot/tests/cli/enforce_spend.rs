@@ -248,12 +248,10 @@ fn remaining_units_are_in_pass_show_and_proxy_status() {
     let outcome = StateDirSpender(StateDir::new(w.root().join("state").join("hallpass")))
         .spend(
             &w.pass(),
-            &SpendRequest {
-                counter: COUNTER,
-                amount: 8,
-                note: Some("an earlier run"),
-                expect_digest: None,
-                needed: time::Duration::ZERO,
+            &{
+                let mut request = SpendRequest::new(COUNTER, 8);
+                request.note = Some("an earlier run");
+                request
             },
             OffsetDateTime::now_utc(),
         )

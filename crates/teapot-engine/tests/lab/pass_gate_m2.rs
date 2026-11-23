@@ -479,12 +479,10 @@ where
         let outcome = StateDirSpender(state.clone())
             .spend(
                 &pass,
-                &hallpass::SpendRequest {
-                    counter: COUNTER,
-                    amount: setup.prespent,
-                    note: Some("an earlier run"),
-                    expect_digest: None,
-                    needed: hallpass::time::Duration::ZERO,
+                &{
+                    let mut request = hallpass::SpendRequest::new(COUNTER, setup.prespent);
+                    request.note = Some("an earlier run");
+                    request
                 },
                 clock.now_utc(),
             )

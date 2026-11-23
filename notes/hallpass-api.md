@@ -1,8 +1,8 @@
 # hallpass API that teapot depends on
 
-Pinned revision: `df90119121e13205e2a3b69426b4221ae9ef043c` ("a destination can list the only host names it is approved for"), version 0.1.0, `MIT OR Apache-2.0`, Unix only. Read on 2026-11-19 from `~/src/hallpass` (`src/`, `docs/spec.md`, `docs/PASS-FORMAT.md`). `spikes/hallpass-pin` builds against it on Rust 1.100.0 and has ten tests for the points below. hallpass declares no `rust-version`; edition 2024.
+Pinned revision: `44f749ac158e8378705bab80d855ed0a1f634a54` ("Close ten reviewed and integrated Hallpass improvements", 2026-11-22), version 0.2.0, `MIT OR Apache-2.0`, Unix only. First read on 2026-11-19 at `df90119` (version 0.1.0); refreshed on 2026-11-22 by bn-rf42 for the caller references on spends (`SpendChargesRequest.caller_ref`, `docs/EVIDENCE.md`) that bn-6e58 needs. teapot does not call those yet. "Changes at 0.2.0" below lists what moved for the surface teapot uses. `spikes/hallpass-pin` builds against it on Rust 1.100.0 and has ten tests for the points below. hallpass declares no `rust-version`; edition 2024.
 
-Dependency: `hallpass = { path = "vendor/hallpass", default-features = false }` in the root `[workspace.dependencies]`; `crates/teapot-engine` uses `hallpass.workspace = true`. `vendor/hallpass` is a read-only snapshot of the pinned revision (`vendor/README.md`; one appended `[workspace]` table in its `Cargo.toml`, checked by `vendor/verify-hallpass.sh`), excluded from the workspace members, so `just check` does not format or lint it. The `cli` feature (default) is only clap and the binary, so turning it off drops clap. Library dependencies: `serde`, `serde_json`, `sha2`, `thiserror`, `time`, `toml`. hallpass re-exports `time`; the `time::macros` need `time` as a direct dependency of the caller, so teapot should depend on `time` itself.
+Dependency: `hallpass = { path = "vendor/hallpass", default-features = false }` in the root `[workspace.dependencies]`; `crates/teapot-engine` uses `hallpass.workspace = true`. `vendor/hallpass` is a read-only snapshot of the pinned revision (`vendor/README.md`; one appended `[workspace]` table in its `Cargo.toml`, checked by `vendor/verify-hallpass.sh`), excluded from the workspace members, so `just check` does not format or lint it. The `cli` feature (default) is only clap and the binary, so turning it off drops clap. Library dependencies: `rustix` (new in 0.2.0: `geteuid` for the pass owner check, `accessat`), `serde`, `serde_json`, `sha2`, `thiserror`, `time`, `toml`. hallpass re-exports `time`; the `time::macros` need `time` as a direct dependency of the caller, so teapot should depend on `time` itself.
 
 hallpass has no git remote and is not on crates.io, hence the snapshot (decided 2026-11-19). When it has a remote, bone bn-2pp "Replace vendored hallpass with a pinned git or crates.io dependency" swaps the path for a pinned git dependency and removes `vendor/`. `tests/hallpass_vendored.rs` in the engine proves the dependency links.
 
@@ -18,7 +18,7 @@ hallpass has no git remote and is not on crates.io, hence the snapshot (decided 
 | `Decision::{Allowed { label }, Refused(Refusal)}` | `Refusal { code: RefusalCode, message: String }` |
 | `Pass::check_window(now, needed) -> Result<(), Refusal>`, `Pass::window_at(now) -> WindowState` | Window and revocation only |
 | `Pass::destination_for(ip, port, protocol)` | Matching destination; ignores window and names |
-| `spend(path, &SpendRequest, now) -> Result<SpendOutcome, Error>`, `spend_in(.., &StateDir)` | Locks, re-reads the pass, verifies the whole ledger and its witness, syncs. `SpendRequest { counter, amount (1..=MAX_CEILING), note, expect_digest, needed }`. A refusal comes back in `SpendOutcome.refusal`, nothing recorded; anything that prevents a sure decision is an `Err`. `spend` finds the witness directory from `XDG_STATE_HOME` or `HOME`; tests use `spend_in` with a temporary `StateDir` |
+| `spend(path, &SpendRequest, now) -> Result<SpendOutcome, Error>`, `spend_in(.., &StateDir)` | Locks, re-reads the pass, verifies the whole ledger and its witness, syncs. `SpendRequest` is `#[non_exhaustive]` since 0.2.0: build it with `SpendRequest::new(counter, amount)` (amount 1..=MAX_CEILING), then set `note`, `expect_digest`, `needed`; teapot leaves `lock_timeout` (`None`: wait for the locks, as before), `target`, `name` and `additional_targets` (none: a block pays for requests the gate checks one by one) at their defaults. A refusal comes back in `SpendOutcome.refusal`, nothing recorded; anything that prevents a sure decision is an `Err`. `spend` finds the witness directory from `XDG_STATE_HOME` or `HOME`; tests use `spend_in` with a temporary `StateDir` |
 | `Pass` fields | `id`, `name`, `approval` (`owner`, `reference`, `operator`, `valid_from`, `valid_until`, `revoked`, `revoked_reason`), `destinations`, `ceilings`. `Pass`, `Destination`, `Approval` and `RefusalCode` are `#[non_exhaustive]`: they cannot be built outside hallpass except by `Pass::parse(text)`, and a `match` on `RefusalCode` needs a wildcard arm |
 
 ## Order of decisions
@@ -28,6 +28,8 @@ In `permits_named`, first refusal wins: the window (`revoked`, `not-yet-valid`, 
 ## Refusal codes (`RefusalCode::as_str`)
 
 `not-yet-valid`, `expired`, `revoked`, `window-too-short`, `embedded-ipv4`, `network-or-broadcast`, `address-not-listed`, `port-not-listed`, `name-required`, `name-not-listed`, `unknown-counter`, `ceiling-reached`, `pass-changed`. The last three come from `spend`.
+
+New in 0.2.0, all from spends: `required-counter-missing` and `target-required` (only for a pass that sets `required_counters_v1` or `require_target_v1`, keys that 0.1.0 refused as unknown), `duplicate-reference` and `reference-inconclusive` (only for a spend with a caller reference, which teapot does not make yet). `gate::refusal::hallpass_fix` has no arm for them (its wildcard: no fix line; hallpass's message says what to do).
 
 ## Canonical host names (`HostName`)
 
@@ -42,9 +44,54 @@ In `permits_named`, first refusal wins: the window (`revoked`, `not-yet-valid`, 
 
 0 ok or allowed; 2 refused by the pass; 1 any other error, including usage errors. `--format json` prints one JSON object. playpen follows the same convention.
 
+## Changes at 0.2.0 (bn-rf42)
+
+From `df90119` to `44f749ac`, for the surface above. teapot's behaviour is
+unchanged for every pass and ledger that 0.1.0 accepted, except where marked
+"stricter"; `crates/teapot-engine/tests/lab/hallpass_disk.rs` reads a pass,
+ledger and witness that teapot wrote under `df90119` and requires the same
+results (`tests/fixtures/hallpass-df90119/`).
+
+- `SpendRequest`: `#[non_exhaustive]`, `SpendRequest::new`, new fields
+  `lock_timeout`, `target`, `name`, `additional_targets`. The allocator
+  (`allocator/mod.rs`) builds it with `new` and the same four values as before.
+- `SpendOutcome`: new fields `now`, `labels`, `refused_target`, `seq`,
+  `digest`, `pass_id`, `label`. teapot reads `refusal`, `spent`, `total` and
+  `warnings`, as before.
+- New `spend_charges*` (`SpendChargesRequest` with `caller_ref`), `permits_in`,
+  `preview_spend*`, `export_checkpoint`, `evidence`, `review`, `archive_pass`.
+  Unused by teapot (bn-6e58 is the first user of `spend_charges`).
+- Ledger: a plain spend still writes the 0.1.0 line (`seq`, `time`, `counter`,
+  `n`, `digest`, `note`, `prev`), so a 0.1.0 reader can still read and extend a
+  ledger teapot extends now. Only a versioned debit (`spend_charges`, or a spend
+  with a receipt) writes a line a 0.1.0 reader refuses; teapot makes none.
+- `load` (stricter): refuses a pass owned by a user other than the effective
+  user or root (`Error::UntrustedOwner`; teapot: `pass-unreadable`, whose fix
+  already says "owned by you"). The oversize error has a longer text.
+- Pass parsing (stricter): numbers only in plain decimal (`0x10`, `0o17`,
+  `0b110`, `1_000`, `+6` refused); no backslash escapes in strings or quoted
+  keys except `\"` and `\\`; instants outside the years 1 to 9999 UTC refused;
+  a `names` entry or `hostname` whose last label is a number refused (each
+  checked: `hallpass check` at `df90119` accepts the sample, at `44f749ac`
+  refuses it; `"192.0.2.10"` was silently `192.0.2.10` before). A pass
+  that used one of these loads as `pass-invalid` and must be rewritten in the
+  plain spelling. New optional top-level keys `required_counters_v1` and
+  `require_target_v1`; with `require_target_v1 = true` every teapot block
+  spend is refused `target-required` (teapot spends without a target), and
+  with `required_counters_v1` naming any counter but `requests`, with
+  `required-counter-missing`: teapot then refuses every metered request
+  (fails closed).
+- `HostName` parsing: a name whose last label is a number (all digits, or `0x`
+  and hex digits) is refused. teapot's `CanonicalName` already reads exactly
+  those as IPv4 addresses or `NumericHost` (`teapot_core::names`), so no name
+  teapot asks about is newly refused.
+- `Error`: new variants `UntrustedOwner`, `AppendUncertain` and
+  `LockTimeout` (the last only with a `lock_timeout`, which teapot does not
+  set). `stamp` no longer panics outside the years 1 to 9999 in UTC.
+
 ## Open questions for the hallpass project
 
-1. Publish hallpass to a git remote or crates.io, so teapot can drop the vendored snapshot (decided for teapot on 2026-11-19: vendored at `df90119` until then; bn-2pp does the swap). Add licence files (`LICENSE-MIT`, `LICENSE-APACHE`): the snapshot has none.
+1. Publish hallpass to a git remote or crates.io, so teapot can drop the vendored snapshot (decided for teapot on 2026-11-19: vendored until then, now at `44f749ac`; bn-2pp does the swap). Licence files: done, `44f749ac` carries `LICENSE-MIT` and `LICENSE-APACHE`.
 2. Move playpen's pass-watch edit judgement (`pass::PassWatch`: what a re-read pass permits, changed `id` or owner, changed destination in use) into the hallpass library, so teapot and playpen apply one rule. teapot re-reads every second and playpen every two.
 3. Exit codes: hallpass and playpen use 2 for "refused" and 1 for any other error. teapot uses 1 usage, 2 system error, 3 gate failed, 4 refused. Decided 2026-11-19: teapot keeps its five codes, and where it wraps hallpass or playpen it translates their 2 into 4. hallpass and playpen do not change. Closed.
 4. Optional, not needed for M1: a `HostName` constructor that accepts a Unicode name and converts it to `xn--` form, or a statement that this stays the caller's job. Wildcards are not asked for; the plan lives with their absence.
