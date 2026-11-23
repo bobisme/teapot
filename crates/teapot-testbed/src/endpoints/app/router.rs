@@ -443,7 +443,13 @@ where
         return super::passive::serve(conn, req, &call).await;
     }
 
-    // bn-1pp7: planted active issues and their controls.
+    // bn-1pp7: planted active issues and their controls. bn-nrr8: the
+    // section's challenge switch answers first, for every path under it.
+    if let Some(out) = super::active::waf_gate(req) {
+        let headers: Vec<(&str, &str)> =
+            out.headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+        return conn.respond(req, out.status, &headers, &out.body).await;
+    }
     if let Some(call) = miss.find(req, super::active::ROUTES) {
         return super::active::serve(conn, req, &call).await;
     }

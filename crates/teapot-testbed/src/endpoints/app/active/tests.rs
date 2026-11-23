@@ -89,7 +89,12 @@ fn routes_are_registered_and_the_fix_routes_are_test_only() {
     let all: Vec<_> = groups().into_iter().flatten().collect();
     for r in ROUTES {
         assert!(all.contains(&r), "{} {}", r.method, r.pattern);
-        assert_eq!(r.test_only(), r.id.starts_with("fix"), "{}", r.pattern);
+        assert_eq!(
+            r.test_only(),
+            r.id.starts_with("fix") || r.id.starts_with("waf"),
+            "{}",
+            r.pattern
+        );
     }
 }
 
@@ -1052,4 +1057,81 @@ fn the_chain_includes_this_group() {
     for c in super::CLEAN {
         assert!(clean.contains(&c.key), "{}", c.key);
     }
+}
+
+// ---------------------------------------------------------------------------
+// bn-nrr8: the challenge switch and the rotating control
+// ---------------------------------------------------------------------------
+
+fn gate(target: &str) -> Option<Out> {
+    waf_gate(&request("GET", target, &[], "", ""))
+}
+
+#[test]
+fn the_challenge_switch_turns_on_at_its_path_for_the_whole_section() {
+    let _g = serial();
+    // Disarmed: nothing is challenged.
+    assert!(gate("/app/vuln/xss/html?q=tea").is_none());
+    let bad = run_dyn("POST", "/app/_waf?from=/app/passive/", &[], "", "");
+    assert_eq!(bad.out.status, 400, "only a path in the section arms it");
+    let armed = run_dyn("POST", "/app/_waf?from=/app/vuln/ssti/greet", &[], "", "");
+    assert_eq!(armed.out.status, 200);
+    // Armed, not yet on: earlier endpoints answer as usual.
+    assert!(gate("/app/vuln/xss/html?q=tea").is_none());
+    assert!(gate("/app/vuln/ssti/greetings").is_none(), "the exact path");
+    // The armed path switches it on, itself included, for every path of the
+    // section (routed or not), and for nothing outside it.
+    let first = gate("/app/vuln/ssti/greet?name=x").expect("challenged");
+    assert_eq!(first.status, 403);
+    assert!(
+        first
+            .headers
+            .iter()
+            .any(|(n, v)| n.eq_ignore_ascii_case("cf-mitigated") && v == "challenge")
+    );
+    assert!(String::from_utf8_lossy(&first.body).contains("Just a moment"));
+    assert!(gate("/app/vuln/xss/html?q=tea").is_some());
+    assert!(gate("/app/vuln/.svn/entries").is_some());
+    assert!(gate("/app/passive/clean/headers").is_none());
+    assert!(gate("/app/vulnerable").is_none());
+    let status = body(&get_control("/app/_waf"));
+    assert!(
+        status.contains("\"on\":true") && status.contains("\"challenged\":3"),
+        "{status}"
+    );
+    assert_eq!(counter("vuln_challenged"), 3);
+    // Off, then a reset, clear it.
+    run_dyn("POST", "/app/_waf?off=1", &[], "", "");
+    assert!(gate("/app/vuln/ssti/greet?name=x").is_none());
+    run_dyn("POST", "/app/_waf?from=/app/vuln/index", &[], "", "");
+    assert!(gate("/app/vuln/index").is_some());
+    crate::endpoints::app::state::reset();
+    assert!(gate("/app/vuln/index").is_none());
+}
+
+fn get_control(target: &str) -> Reply {
+    run_dyn("GET", target, &[], "", "")
+}
+
+#[test]
+fn the_rotating_control_differs_on_every_answer_only_in_letters_and_escapes_q() {
+    let _g = serial();
+    let target = "/app/vuln/rotate/page?q=%3Cb%3E%22tea%27";
+    let answers: Vec<String> = (0..8).map(|_| body(&get(target))).collect();
+    let mut lengths: Vec<usize> = answers.iter().map(String::len).collect();
+    lengths.sort_unstable();
+    lengths.dedup();
+    assert!(lengths.len() > 1, "the length varies too");
+    for (i, a) in answers.iter().enumerate() {
+        assert!(a.contains("&lt;b&gt;&quot;tea&#39;"), "{a}");
+        assert!(!a.contains("<b>"), "{a}");
+        for b in &answers[i + 1..] {
+            assert_ne!(a, b, "two answers are the same");
+        }
+        // Every answer holds the same digits (the page's own): a rotating
+        // part never reads as a number.
+        let digits = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>();
+        assert_eq!(digits(a), digits(&answers[0]), "{a}");
+    }
+    assert!(!get(target).fired);
 }

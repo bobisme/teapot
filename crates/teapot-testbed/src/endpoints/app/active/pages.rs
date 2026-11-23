@@ -350,6 +350,47 @@ pub fn control_sqli_token(req: &Request, body: &[u8], serial: u64) -> Reply {
     Reply::new(Out::json(200, &v))
 }
 
+/// splitmix64: the rotating control's generator.
+const fn mix(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Letters only, so no rotating part can ever read as a number (an
+/// arithmetic or a count check's signal): `n` letters from `seed`.
+fn letters(seed: u64, n: usize) -> String {
+    let mut x = seed;
+    (0..n)
+        .map(|_| {
+            x = mix(x);
+            char::from(b'a' + u8::try_from(x % 26).unwrap_or(0))
+        })
+        .collect()
+}
+
+/// Control (bn-nrr8): a page whose token, nonce and stamp change on every answer.
+///
+/// The one-time token (a meta tag and a hidden field of a GET form), the
+/// nonce and the stamp change in content and in length, whatever was sent;
+/// `q` comes back HTML-escaped. Any two answers differ; only those regions
+/// do.
+#[must_use]
+pub fn control_rotating(req: &Request, body: &[u8], serial: u64) -> Reply {
+    let q = html_escape(&value(req, body, "q"));
+    let seed = mix(serial ^ 0x726f_7461_7465);
+    let token = letters(seed, 12 + usize::try_from(seed % 9).unwrap_or(0));
+    let nonce = letters(seed ^ 1, 8 + usize::try_from((seed >> 8) % 5).unwrap_or(0));
+    let stamp = letters(seed ^ 2, 6 + usize::try_from((seed >> 16) % 7).unwrap_or(0));
+    Reply::new(page(
+        "Catalogue",
+        &format!(
+            "<meta name=\"csrf-token\" content=\"{token}\"><h1>Catalogue</h1><p>Showing results for: {q}</p><form method=\"get\" action=\"/app/vuln/rotate/page\"><input type=\"text\" name=\"q\" value=\"{q}\"><input type=\"hidden\" name=\"csrf_token\" value=\"{token}\"></form><p class=\"nonce\">nonce {nonce}</p><p class=\"stamp\">served by node {stamp}</p>"
+        ),
+    ))
+}
+
 /// PLANTED (time-based): `SLEEP(n)`, `pg_sleep(n)` or `WAITFOR DELAY` in `id`
 /// delays the answer by `n` seconds (at most [`sim::MAX_SLEEP`]).
 #[must_use]

@@ -55,6 +55,16 @@
 //! the next index and the delays the next requests will get. It is the clean
 //! contrast for the sleeper: a timing check must not fire on it.
 //!
+//! bn-nrr8: `POST /app/_race/jitter?seed=S` picks lab seed `S` for the
+//! **lane** of the request's `Host` (each testbed listener is its own
+//! `127.0.0.1:PORT`, so its own lane): the jitter requests with that `Host`
+//! then get `jitter_ms(seed_for("jitter") ^ S, i)` (the seeds of
+//! `teapot-engine/tests/lab/scan_timing.rs`) with their own index from 0,
+//! and `GET /app/_race/jitter` with that `Host` shows the lane. So several
+//! seeds can be driven at once, one listener each. A `Host` with no lane
+//! uses the endpoint's own sequence and index, as before; a reset drops
+//! every lane. At most [`MAX_JITTER_LANES`] lanes (another is refused, 429).
+//!
 //! # The sleeper
 //!
 //! `GET /app/race/sleep?q=...` really waits when `q` holds `SLEEP(n)`
@@ -97,6 +107,7 @@
 //! | `GET /app/_race/coupon/{id}` | Test-only: the counters of a coupon id, both kinds |
 //! | `GET /app/race/jitter` | Control: a seeded 100 to 400 ms delay, whatever `q` says |
 //! | `GET /app/_race/jitter` | Test-only: the seed, the next index and the next delays |
+//! | `POST /app/_race/jitter` | Test-only: pick lab seed `S` (`?seed=S`) for the lane of the request's `Host`, its sequence from the start (bn-nrr8) |
 //! | `GET /app/race/sleep` | PLANTED: sleeps for an injected `SLEEP(n)` in `q` |
 //! | `GET /app/race/record/{user}` | Control: a user's record; the time, epoch and request id vary |
 //! | `GET /app/race/record-idor/{user}` | PLANTED: the same record for any viewer |
@@ -188,6 +199,12 @@ pub const ROUTES: &[AppRoute] = &[
         "/app/_race/jitter",
         "jitter_status",
         "the jitter's seed, next index and next delays",
+    ),
+    AppRoute::new(
+        "POST",
+        "/app/_race/jitter",
+        "jitter_seed",
+        "pick the jitter's lab seed",
     ),
     AppRoute::new(
         "GET",
@@ -404,12 +421,26 @@ pub enum Refusal {
     TooMany,
 }
 
+/// bn-nrr8: the most jitter lanes (lab seeds set at once).
+pub const MAX_JITTER_LANES: usize = 1024;
+
+/// bn-nrr8: one lane of the jitter: its lab seed and its next index.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JitterLane {
+    /// The lab seed `S`: the sequence is `jitter_seed() ^ S`.
+    pub lab: u64,
+    /// The index the lane's next request takes.
+    pub next: u64,
+}
+
 /// The group's state, inside [`State`] and cleared by its reset.
 #[derive(Clone, Debug, Default)]
 pub struct RaceState {
     racy: BTreeMap<String, Coupon>,
     safe: BTreeMap<String, Coupon>,
     jitter_next: u64,
+    /// bn-nrr8: the lab seed and next index of each lane, by `Host`.
+    jitter_lanes: BTreeMap<String, JitterLane>,
     steps: BTreeMap<&'static str, u64>,
 }
 
@@ -487,6 +518,42 @@ impl RaceState {
     #[must_use]
     pub const fn jitter_index(&self) -> u64 {
         self.jitter_next
+    }
+
+    /// bn-nrr8: pick lab seed `lab` for `lane` and start its sequence again.
+    ///
+    /// # Errors
+    /// [`Refusal::TooMany`] for a new lane past [`MAX_JITTER_LANES`].
+    pub fn set_jitter_lab(&mut self, lane: &str, lab: u64) -> Result<(), Refusal> {
+        if !self.jitter_lanes.contains_key(lane) && self.jitter_lanes.len() >= MAX_JITTER_LANES {
+            return Err(Refusal::TooMany);
+        }
+        self.jitter_lanes
+            .insert(lane.to_owned(), JitterLane { lab, next: 0 });
+        Ok(())
+    }
+
+    /// bn-nrr8: the sequence's seed and the index for a jitter request of
+    /// `lane` (and move that index on): the lane's when it has one, else
+    /// the endpoint's own.
+    pub fn take_jitter(&mut self, lane: &str) -> (u64, u64) {
+        if let Some(l) = self.jitter_lanes.get_mut(lane) {
+            let i = l.next;
+            l.next += 1;
+            return (jitter_seed() ^ l.lab, i);
+        }
+        (jitter_seed(), self.next_jitter())
+    }
+
+    /// bn-nrr8: what `lane`'s next request gets, without taking it: the
+    /// sequence's seed, the next index and the lab seed (`None`: no lane).
+    #[must_use]
+    pub fn jitter_view(&self, lane: &str) -> (u64, u64, Option<u64>) {
+        self.jitter_lanes
+            .get(lane)
+            .map_or((jitter_seed(), self.jitter_next, None), |l| {
+                (jitter_seed() ^ l.lab, l.next, Some(l.lab))
+            })
     }
 
     /// The step of `user`'s next request (and move it on).
@@ -747,22 +814,30 @@ async fn coupon_status<S: Stream>(
     answer(conn, req, 200, &body).await
 }
 
+/// bn-nrr8: the jitter lane of `req`: its `Host`.
+fn jitter_lane(req: &Request) -> String {
+    String::from_utf8_lossy(req.header("host").unwrap_or_default()).into_owned()
+}
+
 async fn jitter<S: Stream>(conn: &mut Conn<S>, req: &Request) -> io::Result<Next> {
-    let index = state::with(|s| s.race.next_jitter());
+    let lane = jitter_lane(req);
+    let (seed, index) = state::with(|s| s.race.take_jitter(&lane));
     state::bump("jitter_calls");
-    conn.pause(Duration::from_millis(jitter_ms(jitter_seed(), index)))
+    conn.pause(Duration::from_millis(jitter_ms(seed, index)))
         .await;
     answer(conn, req, 200, &json!({"results": 0})).await
 }
 
 async fn jitter_status<S: Stream>(conn: &mut Conn<S>, req: &Request) -> io::Result<Next> {
-    let next = state::with(|s| s.race.jitter_index());
+    let lane = jitter_lane(req);
+    let (seed, next, lab) = state::with(|s| s.race.jitter_view(&lane));
     let count = req.param_u64("count", 8).min(64);
-    let seed = jitter_seed();
     let upcoming: Vec<u64> = (next..next + count).map(|i| jitter_ms(seed, i)).collect();
     let body = json!({
         "endpoint": "jitter",
         "seed": seed,
+        "lab_seed": lab,
+        "lane": lane,
         "next": next,
         "min_ms": JITTER_MIN_MS,
         "max_ms": JITTER_MAX_MS,
@@ -827,6 +902,17 @@ pub async fn serve<S: Stream>(conn: &mut Conn<S>, req: &Request, call: &Call) ->
         "coupon_status" => coupon_status(conn, req, call).await,
         "jitter" => jitter(conn, req).await,
         "jitter_status" => jitter_status(conn, req).await,
+        "jitter_seed" => {
+            let lab = req.param_u64("seed", 0);
+            let lane = jitter_lane(req);
+            match state::with(|s| s.race.set_jitter_lab(&lane, lab)) {
+                Ok(()) => {
+                    let body = json!({"lab_seed": lab, "lane": lane, "seed": jitter_seed() ^ lab, "next": 0});
+                    answer(conn, req, 200, &body).await
+                }
+                Err(_) => answer(conn, req, 429, &json!({"error": "too_many_lanes"})).await,
+            }
+        }
         "sleeper" => sleeper(conn, req).await,
         "record" => record_route(conn, req, call, true).await,
         "record_idor" => record_route(conn, req, call, false).await,
@@ -875,7 +961,7 @@ mod tests {
                 r.pattern
             );
         }
-        assert_eq!(ROUTES.iter().filter(|r| r.test_only()).count(), 2);
+        assert_eq!(ROUTES.iter().filter(|r| r.test_only()).count(), 3);
         for r in ROUTES.iter().filter(|r| r.test_only()) {
             assert!(r.pattern.starts_with("/app/_race/"));
         }
@@ -1129,5 +1215,33 @@ mod tests {
         assert_eq!(decode("a%20b+c%2"), "a b c%2");
         assert_eq!(decode("%41%4a"), "AJ");
         assert_eq!(decode("%zz"), "%zz");
+    }
+
+    #[test]
+    fn a_lab_seed_restarts_its_lane_with_the_scan_timing_seeds_and_leaves_the_others() {
+        let mut r = RaceState::default();
+        assert_eq!(r.take_jitter("a"), (jitter_seed(), 0));
+        r.set_jitter_lab("a", 7).expect("a lane");
+        r.set_jitter_lab("b", 0).expect("a lane");
+        assert_eq!(r.jitter_view("a"), (seed_for("jitter") ^ 7, 0, Some(7)));
+        assert_eq!(r.take_jitter("a"), (seed_for("jitter") ^ 7, 0));
+        assert_eq!(r.take_jitter("a"), (seed_for("jitter") ^ 7, 1));
+        // Lane b is untouched by a, and lab seed 0 is the endpoint's own.
+        assert_eq!(r.take_jitter("b"), (jitter_seed(), 0));
+        // A Host with no lane goes on with the endpoint's own index.
+        assert_eq!(r.take_jitter("c"), (jitter_seed(), 1));
+        assert_eq!(r.jitter_view("c"), (jitter_seed(), 2, None));
+        r.set_jitter_lab("a", 9).expect("the same lane");
+        assert_eq!(r.jitter_view("a"), (seed_for("jitter") ^ 9, 0, Some(9)));
+    }
+
+    #[test]
+    fn the_jitter_lanes_are_bounded() {
+        let mut r = RaceState::default();
+        for i in 0..MAX_JITTER_LANES {
+            r.set_jitter_lab(&i.to_string(), 1).expect("room");
+        }
+        assert_eq!(r.set_jitter_lab("one more", 1), Err(Refusal::TooMany));
+        r.set_jitter_lab("0", 2).expect("an existing lane");
     }
 }
