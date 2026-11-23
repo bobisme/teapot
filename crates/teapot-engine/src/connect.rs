@@ -945,7 +945,6 @@ where
     let message = own_traffic::refuse(cx, ctx, own, entry, name).await?;
     let code = own_traffic::BROWSER_OWN_TRAFFIC;
     let reply = relay_reply::to_bytes(&relay_reply::refused(code, &message));
-    let ended = reply_and_end(stream, &reply, Ended::Clean).await;
     let scheme = if target.port == 443 {
         Scheme::Https
     } else {
@@ -959,6 +958,7 @@ where
         error: format!("refused ({code}): {message}"),
     };
     record_once(cx, &ctx.clock, env.capture, req, ending).await;
+    let ended = reply_and_end(stream, &reply, Ended::Clean).await;
     Some(outcome(Route::Refused(code), ended))
 }
 
