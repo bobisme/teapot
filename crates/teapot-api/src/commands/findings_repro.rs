@@ -5,8 +5,12 @@
 //!
 //! A finding's reproduction is the minimised request `flows minimise` or the
 //! scan's end-of-run minimisation stored (`findings show` names its flow);
-//! with none, the finding's first evidence flow, whole (`source`
-//! `evidence`, and the reproduction state says `not minimised`). The command
+//! with none, an evidence flow, whole (`source` `evidence`, and the
+//! reproduction state says `not minimised`): the first, in evidence order,
+//! whose recorded answer meets the finding's `detail.verify` (bn-2gvy: a
+//! check may record probes that did not show the issue before the one that
+//! did), or the first with no `detail.verify`. When none meets it, the lines
+//! show the first evidence flow with a `condition-not-in-evidence` warning. The command
 //! prints that request twice: as a `teapot requests send` line (with
 //! `--session`: the finding's session by name, or `none`, so the project
 //! default never changes whose request it is) and as a `curl` command, both
@@ -28,7 +32,11 @@
 //!   recorded one. One sample cannot tell a fix from a page that changes by
 //!   itself, so this is inconclusive: the state is not changed;
 //! - `blocked`: a challenge page (plan 9.4) or a logged-out session answered,
-//!   so the answer says nothing about the finding.
+//!   so the answer says nothing about the finding;
+//! - `condition-not-in-evidence`: the finding records a condition and no
+//!   evidence flow's recorded answer meets it, so no request is known to
+//!   show the finding. Nothing is sent and the state is not changed: a
+//!   replay of a request that never showed the condition cannot say `fixed`.
 //!
 //! The judge is the finding's recorded condition when it has one
 //! (`detail.verify`: a response rule in the language of `flows minimise
@@ -67,6 +75,10 @@ pub mod verdicts {
     pub const CHANGED: &str = "changed";
     /// A challenge or a logged-out session answered: nothing is concluded.
     pub const BLOCKED: &str = "blocked";
+    /// bn-2gvy: the finding records a condition and no evidence flow's
+    /// recorded answer meets it: nothing is sent, nothing is concluded. Also
+    /// the scan-end reproduction's reason and `findings repro`'s warning.
+    pub const CONDITION_NOT_IN_EVIDENCE: &str = "condition-not-in-evidence";
 }
 
 /// Stable reasons of this command's errors.
@@ -100,8 +112,9 @@ pub struct FindingsReproArgs {
     #[serde(default)]
     pub output: Option<String>,
     /// Send the request once and say whether the finding still reproduces
-    /// (`reproduces`, `fixed`, `changed` or `blocked`). Level 2 for a request that is
-    /// not `GET` or `HEAD`.
+    /// (`reproduces`, `fixed`, `changed`, `blocked` or
+    /// `condition-not-in-evidence`). Level 2 for a request that is not `GET`
+    /// or `HEAD`.
     #[serde(default)]
     pub verify: bool,
     /// `NAME`: send as that session; `anon`: with no credentials; `none`:
@@ -114,7 +127,8 @@ pub struct FindingsReproArgs {
 /// What `--verify` found.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ReproVerified {
-    /// `reproduces`, `fixed`, `changed` or `blocked`.
+    /// `reproduces`, `fixed`, `changed`, `blocked` or
+    /// `condition-not-in-evidence` (nothing sent).
     pub verdict: String,
     /// How it was judged: `condition` (the finding's recorded condition) or
     /// `baseline` (compared with the reproduction's recorded answer).
@@ -148,7 +162,8 @@ pub struct FindingReproduced {
     /// The finding's state.
     pub state: String,
     /// Where the request comes from: `reproduction` (the stored minimised
-    /// request) or `evidence` (the first evidence flow, not minimised).
+    /// request) or `evidence` (an evidence flow, not minimised: the first
+    /// whose recorded answer meets `detail.verify`, or the first).
     pub source: String,
     /// The reproduction state as stored (`minimised`, `not-minimised`,
     /// `none`, ...).
@@ -201,21 +216,24 @@ impl Command for FindingsRepro {
          scan's end-of-run minimisation) found, as a `teapot requests send` line and a `curl` \
          command, complete: cookies, tokens and every other credential the request carried \
          are in it, because the lines exist to be run again. It says so on standard error, \
-         and `-o FILE` writes the file mode 0600 (a relative path is relative to where you run teapot). A finding that was not minimised reproduces from its first evidence flow, \
-         whole, and says `not minimised`. The teapot line names the finding's session \
+         and `-o FILE` writes the file mode 0600 (a relative path is relative to where you run teapot). A finding that was not minimised reproduces from an evidence flow, \
+         whole, and says `not minimised`: the first whose recorded answer meets the finding's \
+         condition (`detail.verify`), or with no condition the first; when none meets it, it \
+         shows the first with a `condition-not-in-evidence` warning. The teapot line names the finding's session \
          (`--session`), or `none`: the project default session is never used. `--verify` \
          sends the request ONCE through the finding's session (not a job: scope and pass \
          decide, one unit of the requests ceiling is spent, a refused send costs nothing, \
          nothing is retried) and answers `reproduces`, `fixed` (the retest after a fix), \
          `changed` or `blocked` (a challenge page or a logged-out session answered, so \
-         nothing is concluded). The answer is judged by the finding's recorded condition \
+         nothing is concluded), or `condition-not-in-evidence` without sending (no evidence \
+         flow's recorded answer meets the condition, so no request is known to show it). The answer is judged by the finding's recorded condition \
          (`detail.verify`, a response rule as `flows minimise --keep` reads) or, with none, \
          compared with the reproduction's own recorded answer by the baseline: the same \
          answer reproduces, a different one is `changed` (inconclusive: one sample cannot \
          tell a fix from a page that varies by itself; it names `flows diff` to look). The \
          verdict is stored on the finding; `fixed` (condition only) marks an open finding \
-         fixed and `reproduces` opens a fixed one again; `changed` and `blocked` change no \
-         state. A request that is not `GET` or `HEAD` repeats its action on the \
+         fixed and `reproduces` opens a fixed one again; `changed`, `blocked` and \
+         `condition-not-in-evidence` change no state. A request that is not `GET` or `HEAD` repeats its action on the \
          target: it is level 2 and needs `--yes` (off a terminal). The exit is 0 for every \
          verdict. Without `--verify` it reads the store and works with no engine; \
          `--verify` needs one.",

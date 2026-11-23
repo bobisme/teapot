@@ -979,6 +979,7 @@ fn evidence_section(page: &mut String, d: &FindingDetail) {
 /// A usage error for a target that is neither id nor fingerprint, or that
 /// names no finding; a system error when the store cannot be read.
 pub fn show_reply(
+    ctx: &impl ProjectCtx,
     conn: &Connection,
     args: &FindingsShowArgs,
 ) -> Result<Reply<FindingDetail>, CommandError> {
@@ -996,11 +997,11 @@ pub fn show_reply(
     jobs.extend(found.first_job);
     jobs.extend(found.last_job);
     jobs.extend(rows.iter().filter_map(|r| r.job));
-    let first_flow = rows
-        .iter()
-        .find(|r| r.role == teapot_core::findings::EvidenceRole::Evidence && r.flow.is_some())
-        .or_else(|| rows.iter().find(|r| r.flow.is_some()))
-        .and_then(|r| r.flow);
+    // bn-2gvy: the flow to look at is the one a reproduction starts from.
+    // A flow store that cannot be read only loses the judgement.
+    let first_flow = crate::findings::source::of_rows(ctx, &found, &rows)
+        .unwrap_or_else(|_| crate::findings::source::choose(&rows, None))
+        .shown();
     let e = &found.endpoint;
     let mut detail = FindingDetail {
         id: found.id,
@@ -1393,7 +1394,7 @@ impl Handler<Offline> for FindingsShow {
         ctx: &Offline,
         args: FindingsShowArgs,
     ) -> impl Future<Output = Result<Reply<FindingDetail>, CommandError>> + Send {
-        ready(reader(ctx).and_then(|conn| show_reply(&conn, &args)))
+        ready(reader(ctx).and_then(|conn| show_reply(ctx, &conn, &args)))
     }
 }
 
@@ -1402,7 +1403,7 @@ impl Handler<EngineCtx> for FindingsShow {
         ctx: &EngineCtx,
         args: FindingsShowArgs,
     ) -> impl Future<Output = Result<Reply<FindingDetail>, CommandError>> + Send {
-        ready(reader(ctx).and_then(|conn| show_reply(&conn, &args)))
+        ready(reader(ctx).and_then(|conn| show_reply(ctx, &conn, &args)))
     }
 }
 

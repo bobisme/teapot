@@ -12,9 +12,13 @@
 //!
 //! # What one finding gets
 //!
-//! 1. **The request**: the finding's first evidence flow (the request a
-//!    check sent), read whole. No flow, or one whose body was not kept
-//!    whole: the finding keeps what it has (`no-request`).
+//! 1. **The request**: the evidence flow `crate::findings::source` chooses
+//!    (the request a check sent), read whole: the first, in evidence order,
+//!    whose recorded answer meets `detail.verify`, or the first with no
+//!    condition (bn-2gvy). A condition that no evidence flow met:
+//!    `condition-not-in-evidence`, and nothing is sent. No flow, or one
+//!    whose body was not kept whole: the finding keeps what it has
+//!    (`no-request`).
 //! 2. **The method**: GET and HEAD only, unless the scan ran with
 //!    `--methods all` (which the operator confirmed): every candidate would
 //!    repeat the request. Otherwise `method`, and nothing is sent. (It comes
@@ -78,7 +82,6 @@ use serde_json::{Value, json};
 use teapot_api::commands::crawl::ReasonCount;
 use teapot_api::commands::flows_minimise::reasons as minimise_reasons;
 use teapot_api::commands::scan::{LISTED, ScanRepros};
-use teapot_core::findings::EvidenceRole;
 use teapot_core::flow::FlowId;
 use teapot_core::minimise::{End, items};
 use teapot_core::points;
@@ -112,6 +115,8 @@ pub mod reasons {
     pub const BAD_CONDITION: &str = "bad-condition";
     /// No evidence flow in the store, or its request cannot be sent again.
     pub const NO_REQUEST: &str = "no-request";
+    /// bn-2gvy: no evidence flow's recorded answer meets the condition.
+    pub const CONDITION_NOT_IN_EVIDENCE: &str = crate::findings::source::CONDITION_NOT_IN_EVIDENCE;
     /// The original's answer does not satisfy the condition any more.
     pub const CONDITION_NOT_MET: &str = "condition-not-met";
     /// A challenge answered (or the host was stopped).
@@ -225,18 +230,6 @@ fn new_findings(engine: &EngineCtx, job: u64) -> Vec<FindingRow> {
     rows.retain(|r| r.first_job == Some(job));
     rows.sort_by_key(|r| (Reverse(r.severity), r.id));
     rows
-}
-
-/// The flow of the request a check sent for `row`: its first evidence flow
-/// (any role when no flow has the evidence role).
-fn evidence_flow(engine: &EngineCtx, row: &FindingRow) -> Option<FlowId> {
-    let dir = crate::commands::projects::existing(engine).ok()?;
-    let conn = teapot_store::open::open_read(&dir).ok()?;
-    let rows = store::evidence(&conn, row.id, 256).ok()?;
-    rows.iter()
-        .filter(|e| e.role == EvidenceRole::Evidence)
-        .chain(rows.iter())
-        .find_map(|e| e.flow)
 }
 
 /// The evidence request as the minimiser's target.
@@ -409,8 +402,17 @@ pub async fn run_stage(
             );
             continue;
         }
-        let Some((target, active)) =
-            evidence_flow(engine, row).and_then(|flow| target_of(engine, row, flow))
+        let chosen = crate::findings::source::of(&**engine, row)
+            .unwrap_or(crate::findings::source::Source::NoFlow);
+        if let crate::findings::source::Source::NoneMeets { judged, .. } = chosen {
+            tally.full(
+                id,
+                reasons::CONDITION_NOT_IN_EVIDENCE,
+                json!({"evidence": judged}),
+            );
+            continue;
+        }
+        let Some((target, active)) = chosen.flow().and_then(|flow| target_of(engine, row, flow))
         else {
             tally.full(id, reasons::NO_REQUEST, json!({}));
             continue;

@@ -209,6 +209,22 @@ fn the_planted_parser_confirms_local_file_expansion_without_storing_file_bytes()
         );
     }
     assert_eq!(own_sends(&report, sent), DECLARED_THOROUGH);
+    // bn-2gvy: the reproduction starts from the evidence flow whose answer
+    // meets `detail.verify` (the file-entity probe), not from the first one
+    // (the internal-entity probe): the scan-end stage minimises it, and a
+    // retest reproduces instead of answering `fixed`.
+    let repro = &report["reproductions"];
+    assert_eq!(repro["minimised"], 1, "{report}");
+    assert_eq!(repro["full"], 0, "{report}");
+    assert_eq!(lab.text("SELECT repro_state FROM findings"), "minimised");
+    let verified = lab
+        .call(
+            "findings.repro",
+            &json!({"target": lab.query("SELECT id FROM findings").to_string(), "verify": true}),
+        )
+        .expect("findings repro --verify")
+        .value;
+    assert_eq!(verified["verify"]["verdict"], "reproduces", "{verified:#}");
     lab.stop();
 }
 

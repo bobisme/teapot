@@ -45,7 +45,7 @@ use teapot_api::registry::{
 };
 use teapot_core::baseline::{Baseline, Options as BaselineOptions, Sample};
 use teapot_core::decode::{Limits as DecodeLimits, decode_body};
-use teapot_core::findings::{EvidenceRole, FindingState};
+use teapot_core::findings::FindingState;
 use teapot_core::flow::{Flow, FlowId, Headers, Origin};
 use teapot_core::session::logged_out::CompiledRule;
 use teapot_store::export::request::{BodyPlan, Prepared, is_header_name, is_method, prepare};
@@ -64,12 +64,10 @@ use super::projects::ProjectCtx;
 use super::session_flag::choose;
 use crate::authz::is_safe_method;
 use crate::engine::EngineCtx;
+use crate::findings::source as chooser;
 use crate::replay::{Outcome, Send as ReplaySend};
 use crate::sessions::{SendOptions, SessionRequest};
 use crate::stop::WorkKind;
-
-/// The most evidence rows read to find the request.
-const EVIDENCE_READ: usize = 256;
 
 /// The tag on the flow a verification records.
 const TAG: &str = "repro-verify";
@@ -84,6 +82,10 @@ struct Source {
     flow: FlowId,
     /// `reproduction` or `evidence`.
     kind: &'static str,
+    /// bn-2gvy: the finding records a condition and none of this many
+    /// evidence flows recorded an answer that meets it. `flow` is then the
+    /// first evidence flow, shown and never judged.
+    unmet: Option<usize>,
 }
 
 fn shown(text: &str) -> String {
@@ -93,7 +95,11 @@ fn shown(text: &str) -> String {
     }
 }
 
+/// The stored reproduction, else the evidence flow
+/// [`crate::findings::source`] chooses (the one rule every reproduction
+/// follows).
 fn source(
+    ctx: &impl ProjectCtx,
     conn: &teapot_store::annotate::Connection,
     row: &FindingRow,
 ) -> Result<Source, CommandError> {
@@ -101,30 +107,31 @@ fn source(
         return Ok(Source {
             flow,
             kind: "reproduction",
+            unmet: None,
         });
     }
-    let evidence = store::evidence(conn, row.id, EVIDENCE_READ).map_err(|e| {
+    let evidence = store::evidence(conn, row.id, chooser::EVIDENCE_READ).map_err(|e| {
         CommandError::system("store-error", e.to_string()).with_fix("teapot projects verify")
     })?;
-    evidence
-        .iter()
-        .filter(|e| e.role == EvidenceRole::Evidence)
-        .chain(evidence.iter())
-        .find_map(|e| e.flow)
-        .map(|flow| Source {
-            flow,
-            kind: "evidence",
-        })
-        .ok_or_else(|| {
-            CommandError::usage(
-                reasons::NO_REPRODUCTION,
-                format!(
-                    "finding {} has no reproduction and no evidence flow in the store (the flows may have been deleted), so there is no request to print",
-                    row.id
-                ),
-            )
-            .with_fix(format!("teapot findings show {}", row.id))
-        })
+    let evidence_source = |flow, unmet| Source {
+        flow,
+        kind: "evidence",
+        unmet,
+    };
+    match chooser::of_rows(ctx, row, &evidence)? {
+        chooser::Source::Meets(flow) | chooser::Source::First(flow) => {
+            Ok(evidence_source(flow, None))
+        }
+        chooser::Source::NoneMeets { first, judged } => Ok(evidence_source(first, Some(judged))),
+        chooser::Source::NoFlow => Err(CommandError::usage(
+            reasons::NO_REPRODUCTION,
+            format!(
+                "finding {} has no reproduction and no evidence flow in the store (the flows may have been deleted), so there is no request to print",
+                row.id
+            ),
+        )
+        .with_fix(format!("teapot findings show {}", row.id))),
+    }
 }
 
 /// A finding, its request's flow and everything the lines need.
@@ -142,7 +149,7 @@ fn finding_row(
     let wanted: Target = target(&args.target)?;
     let conn = reader(ctx)?;
     let row = find(&conn, &wanted)?.ok_or_else(|| no_such_finding(args.target.trim()))?;
-    let source = source(&conn, &row)?;
+    let source = source(ctx, &conn, &row)?;
     Ok((row, source))
 }
 
@@ -174,6 +181,10 @@ fn load(ctx: &impl ProjectCtx, args: &FindingsReproArgs) -> Result<Loaded, Comma
 /// The method of the stored request, for the confirmation level.
 fn method_of(ctx: &impl ProjectCtx, args: &FindingsReproArgs) -> Option<String> {
     let (_, source) = finding_row(ctx, args).ok()?;
+    if source.unmet.is_some() {
+        // bn-2gvy: `--verify` sends nothing then.
+        return None;
+    }
     let reader = open_reader(ctx).ok()?;
     let flow = reader.get(source.flow).ok()??;
     flow.request
@@ -458,10 +469,26 @@ fn printed(
             ),
         ));
     }
+    if let Some(judged) = l.source.unmet {
+        reply = reply.advise(unmet_advice(&l.row, judged));
+    }
     for note in &made.notes {
         reply = reply.advise(Advice::new(AdviceLevel::Warn, "repro-note", note.clone()));
     }
     Ok(reply)
+}
+
+/// bn-2gvy: the warning of a finding whose condition no evidence flow met.
+fn unmet_advice(row: &FindingRow, judged: usize) -> Advice {
+    Advice::new(
+        AdviceLevel::Warn,
+        verdicts::CONDITION_NOT_IN_EVIDENCE,
+        format!(
+            "finding {} records a verify condition and none of its {judged} evidence flow(s) recorded an answer that meets it: this is its first evidence flow, which did not show the condition, so `--verify` will not judge by it",
+            row.id
+        ),
+    )
+    .with_command(format!("teapot findings show {}", row.id))
 }
 
 // ---- --verify -----------------------------------------------------------------
@@ -760,6 +787,25 @@ async fn verify(
     args: &FindingsReproArgs,
     l: &Loaded,
 ) -> Result<ReproVerified, CommandError> {
+    if let Some(judged) = l.source.unmet {
+        // bn-2gvy: replaying a flow that never showed the condition cannot
+        // say `fixed`. Nothing is sent and the state does not change.
+        let word = verdicts::CONDITION_NOT_IN_EVIDENCE;
+        let state_after = record(ctx, &l.row, word, ctx.clock.now_utc())?;
+        return Ok(ReproVerified {
+            verdict: word.to_owned(),
+            judged_by: "condition".to_owned(),
+            summary: format!(
+                "none of the finding's {judged} evidence flow(s) recorded an answer that meets the condition it recorded, so no request is known to show it: nothing was sent and the finding is unchanged"
+            ),
+            flow: None,
+            status: None,
+            reference_status: None,
+            state_before: l.row.state.as_str().to_owned(),
+            state_after: state_after.to_owned(),
+            blocked_by: None,
+        });
+    }
     let judge = judge(ctx, l)?;
     let reference_status = match &judge {
         Judge::Baseline(_, status) => *status,
@@ -801,7 +847,10 @@ fn verified_reply(
         .value
         .text
         .push_str(&String::from_utf8_lossy(&comment(&line)));
-    let level = if done.verdict == verdicts::BLOCKED {
+    let level = if matches!(
+        done.verdict.as_str(),
+        verdicts::BLOCKED | verdicts::CONDITION_NOT_IN_EVIDENCE
+    ) {
         AdviceLevel::Warn
     } else {
         AdviceLevel::Info

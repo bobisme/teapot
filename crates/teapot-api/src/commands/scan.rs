@@ -353,8 +353,10 @@ pub struct ScanRepros {
     pub full: u64,
     /// Why the full request was kept, by reason: `method` (not GET or
     /// HEAD without `--methods all`), `no-condition`, `no-request`,
-    /// `blocked`, `condition-not-met`, `nothing-to-remove`, `unsent`, `budget`,
-    /// `stopped`, `stage-budget`, `repro-max-zero`, `not-run`.
+    /// `condition-not-in-evidence` (no evidence flow's recorded answer meets
+    /// the condition), `blocked`, `condition-not-met`, `nothing-to-remove`,
+    /// `unsent`, `budget`, `stopped`, `stage-budget`, `repro-max-zero`,
+    /// `not-run`.
     pub full_by_reason: Vec<ReasonCount>,
     /// Minimised results that stopped before the search ended (a budget, a
     /// stop or a ceiling): the request is smaller, not minimal.

@@ -30,7 +30,7 @@ expression: pretty(schema)
           },
           "verify": {
             "default": false,
-            "description": "Send the request once and say whether the finding still reproduces\n(`reproduces`, `fixed`, `changed` or `blocked`). Level 2 for a request that is\nnot `GET` or `HEAD`.",
+            "description": "Send the request once and say whether the finding still reproduces\n(`reproduces`, `fixed`, `changed`, `blocked` or\n`condition-not-in-evidence`). Level 2 for a request that is not `GET`\nor `HEAD`.",
             "type": "boolean"
           }
         },
@@ -269,7 +269,7 @@ expression: pretty(schema)
             "type": "string"
           },
           "source": {
-            "description": "Where the request comes from: `reproduction` (the stored minimised\nrequest) or `evidence` (the first evidence flow, not minimised).",
+            "description": "Where the request comes from: `reproduction` (the stored minimised\nrequest) or `evidence` (an evidence flow, not minimised: the first\nwhose recorded answer meets `detail.verify`, or the first).",
             "type": "string"
           },
           "state": {
@@ -370,7 +370,7 @@ expression: pretty(schema)
             "type": "string"
           },
           "verdict": {
-            "description": "`reproduces`, `fixed`, `changed` or `blocked`.",
+            "description": "`reproduces`, `fixed`, `changed`, `blocked` or\n`condition-not-in-evidence` (nothing sent).",
             "type": "string"
           }
         },
