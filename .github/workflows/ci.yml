@@ -26,9 +26,10 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
 
-# bn-31ks (notes/build-speed.md): `just check` is two jobs that run side by
-# side, `lint` (fmt, clippy, deny) and `test` (nextest and doctests), each with
-# its own cache. A push whose files differ from the last green push only under
+# bn-31ks (notes/build-speed.md): `just check` is split over jobs that run side
+# by side: `lint` (fmt, clippy, deny) and the tests, which `build` compiles
+# once (with the doctests) and the `test` slices run (bn-1r7e). A push whose
+# files differ from the last green push only under
 # .bones/ skips the build jobs; `CI ok` is the one check to require: green when
 # every job passed or was skipped for that reason, red otherwise.
 jobs:
@@ -67,33 +68,38 @@ jobs:
         with:
           tool: just,cargo-deny
 
+      # `key`: rust-cache hashes Cargo.lock and the members' Cargo.toml, not
+      # the root one, where the profiles are. Without it a profile change
+      # (bn-1sxt) restored dependencies cargo cannot use, every run rebuilt
+      # all of them, and the cache was never saved again (bn-1r7e).
       - uses: Swatinem/rust-cache@v2
         with:
+          key: ${{ hashFiles('Cargo.toml') }}
           cache-on-failure: true
 
       - run: just lint
 
       - run: just deny
 
-  # bn-1sxt: the tests ran as one job and took 27 minutes (6 of them the build,
-  # 21 the tests on 4 slow cores). Now four jobs, side by side, each building
-  # the workspace and running one slice of the tests: `--partition hash:N/4`
-  # gives every test to exactly one slice, so every test still runs, once.
-  # The doctests run in slice 1. Dependencies and our two hot crates are
-  # optimised (Cargo.toml, notes/build-speed.md), which halves the CPU the
-  # tests need.
-  test:
-    name: tests ${{ matrix.slice }}
+  # bn-1r7e (notes/build-speed.md, "Test archive"): the test binaries are built
+  # once, here, into a nextest archive; the `tests` slices and the soak run
+  # from it and compile nothing. Before, each of four slices built all 46 test
+  # binaries (22 to 27 minutes, every dependency included: see the cache key)
+  # to run 2 to 3 minutes of tests, and two slices hit their 30-minute limit
+  # (run 45096793160). The doctests run here: they link the libraries this
+  # build has just made (11 s on the runner).
+  build:
+    name: build tests
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
-    # A hang guard (bn-3g23): a stuck test once ran this job for 20 minutes.
-    # nextest also kills a test at 5 minutes (.config/nextest.toml).
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        slice: ["1/4", "2/4", "3/4", "4/4"]
+    # Measured on the runner (run 45096793160): a build with no usable
+    # dependency cache took 22.5 to 27.2 min (27.2 is the longest); with the
+    # dependencies cached, 6.0 min (run 45064386889). Plus about 3 min for
+    # setup, archive, upload and doctests: cold 30 min, warm 9 min. The limit
+    # is 45: 1.5 times the cold case, so a Cargo.lock or profile change still
+    # passes. The first run after this change is cold (new cache key).
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -104,20 +110,69 @@ jobs:
           # cargo-nextest: `just test` runs the tests with it (bn-qky8).
           tool: just,cargo-nextest
 
-      # Saved after a failed test too: the build is still good, and the next
-      # run would otherwise build every dependency again.
+      # Saved after a failed step too: the build is still good, and the next
+      # run would otherwise build every dependency again. `key`: see `lint`.
       - uses: Swatinem/rust-cache@v2
         with:
+          key: ${{ hashFiles('Cargo.toml') }}
           cache-on-failure: true
 
+      - run: just test-archive tests.tar.zst
+
+      # The archive must be run at this same path: the slices check out to
+      # the same $GITHUB_WORKSPACE, and `just test-slice` checks it.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tests-archive
+          path: tests.tar.zst
+          # Already zstd (about 510 MB): compressing again only costs time.
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+      # The doctests (nextest does not run them), once.
+      - run: just doctests
+
+  # bn-1sxt split the tests over side-by-side jobs; `--partition hash:N/M`
+  # gives every test to exactly one slice, so every test still runs, once.
+  # Dependencies and our two hot crates are optimised (Cargo.toml,
+  # notes/build-speed.md), which halves the CPU the tests need.
+  test:
+    name: tests ${{ matrix.slice }}
+    needs: [changes, build]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    # Measured on the runner (run 45096793160): the four quarters took 187,
+    # 160, 132 and 143 s, 622 s in all, so a half is about 310 s and the worst
+    # pairing 347 s (6 min). Plus about 1.5 min to download and extract the
+    # archive: 7.5 min. A stuck test is killed at 5 minutes (.config/
+    # nextest.toml; bn-3g23): 12.5 min. The limit is 20: 2.7 times the
+    # measured case, 1.6 times one hang on top of it.
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # Two, not four or one: with the build shared, one job would take
+        # 10.5 min of tests (622 s) and four would add two more downloads and
+        # setups to save 3 min. Two put the tests at about 6 min each.
+        slice: ["1/2", "2/2"]
+    steps:
+      - uses: actions/checkout@v4
+
+      # No Rust toolchain: `just test-slice` with an archive runs cargo-nextest
+      # alone (checked: no cargo, rustc or rustdoc runs).
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-nextest
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: tests-archive
+
       # The `ci` profile of .config/nextest.toml: 8 test threads, a JUnit file.
-      - run: just test-slice ${{ matrix.slice }}
+      - run: just test-slice ${{ matrix.slice }} tests.tar.zst
         env:
           NEXTEST_PROFILE: ci
-
-      # The doctests (nextest does not run them), once, in slice 1.
-      - run: just doctests
-        if: matrix.slice == '1/4'
 
       # Every test's time, to see what to cut next (and why a run failed).
       - uses: actions/upload-artifact@v4
@@ -128,28 +183,30 @@ jobs:
           if-no-files-found: ignore
 
   # On pushes to main: the unit and property tests five times over with fresh
-  # random seeds (`just soak`), beside the other jobs. It catches a property
-  # test that fails one run in a few, which the one run of `tests` misses.
+  # random seeds (`just soak`), from the archive, beside the slices. It catches
+  # a property test that fails one run in a few, which the one run of `tests`
+  # misses.
   soak:
     name: soak (fresh seeds)
-    needs: changes
+    needs: [changes, build]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    # Measured on the runner (run 45096793160): the 5 runs took 415 s (7 min)
+    # after a 22-minute build that is now the `build` job's. Plus 1.5 min of
+    # download and extract: 8.5 min. The limit is 25: about 3 times that.
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@1.100.0
 
       - uses: taiki-e/install-action@v2
         with:
           tool: just,cargo-nextest
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
         with:
-          cache-on-failure: true
+          name: tests-archive
 
-      - run: just soak
+      - run: just soak 5 tests.tar.zst
         env:
           NEXTEST_PROFILE: ci
 
@@ -182,25 +239,30 @@ jobs:
       - run: just fuzz-smoke 10
 
   # The one check to require. A job skipped because only .bones/ changed is
-  # fine; failed, cancelled, or skipped because `changes` failed is not.
+  # fine; failed, cancelled, or skipped because `changes` or `build tests`
+  # failed is not. `needs.test.result` is the whole matrix: success only when
+  # every slice passed.
   ok:
     name: CI ok
     if: always()
-    needs: [changes, lint, test, fuzz, soak]
+    needs: [changes, lint, build, test, fuzz, soak]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - env:
           CHANGES: ${{ needs.changes.result }}
           CODE: ${{ needs.changes.outputs.code }}
-          RESULTS: ${{ needs.lint.result }} ${{ needs.test.result }} ${{ needs.fuzz.result }}
-          # The soak runs on main only: skipped elsewhere, never failed.
+          RESULTS: ${{ needs.lint.result }} ${{ needs.build.result }} ${{ needs.test.result }} ${{ needs.fuzz.result }}
+          # The soak runs on pushes to main only: there it must pass like the
+          # others; elsewhere it must be skipped.
           SOAK: ${{ needs.soak.result }}
+          MAIN_PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         run: |
-          echo "changes=$CHANGES code=$CODE jobs: $RESULTS soak: $SOAK"
+          echo "changes=$CHANGES code=$CODE jobs: $RESULTS soak: $SOAK (main push: $MAIN_PUSH)"
           [ "$CHANGES" = success ] || exit 1
+          if [ "$CODE" = true ]; then want=success; else want=skipped; fi
           for r in $RESULTS; do
-            if [ "$CODE" = true ]; then want=success; else want=skipped; fi
             [ "$r" = "$want" ] || { echo "a job ended $r, wanted $want"; exit 1; }
           done
-          case "$SOAK" in success|skipped) ;; *) echo "the soak ended $SOAK"; exit 1;; esac
+          if [ "$MAIN_PUSH" = true ]; then soak_want=$want; else soak_want=skipped; fi
+          [ "$SOAK" = "$soak_want" ] || { echo "the soak ended $SOAK, wanted $soak_want"; exit 1; }
