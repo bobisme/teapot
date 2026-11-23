@@ -2407,6 +2407,196 @@ fn measure_the_start_of_a_job_with_the_real_row_writer() {
     );
 }
 
+/// A settled acknowledgement still wins if the start future is polled only
+/// after its timer has expired. The row settles before the second poll.
+#[test]
+fn settled_start_row_wins_when_the_start_is_polled_after_its_deadline() {
+    let set = Alice {
+        rows: Rows::Held,
+        ..ALICE
+    };
+    seeds(|seed| {
+        world(seed, set, move |cx, ctl| async move {
+            let held = ctl.held.clone().expect("held rows");
+            let mut start = Box::pin(ctl.jobs.start(&cx, JobSpec::new("scan", json!({}))));
+            std::future::poll_fn(|task_cx| {
+                assert!(start.as_mut().poll(task_cx).is_pending());
+                if held
+                    .held
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_empty()
+                {
+                    std::task::Poll::Pending
+                } else {
+                    std::task::Poll::Ready(())
+                }
+            })
+            .await;
+            sleep(cx.now(), START_ROW_WAIT + Duration::from_secs(1)).await;
+            held.release();
+            let handle = start.await.expect("settled row permits start");
+            let _ = handle.finish(json!({}));
+        })
+    });
+}
+
+/// A pending writer call yields the sole runtime worker to unrelated work.
+#[test]
+fn pending_writer_call_does_not_block_a_single_runtime_worker() {
+    let store = Store::start();
+    let capture = store.handle();
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder_capture = capture.clone();
+    let holder = std::thread::spawn(move || {
+        holder_capture.run_on_writer(move |_, _, _, _| {
+            held_tx.send(()).expect("signal held");
+            release_rx.recv().expect("release");
+        })
+    });
+    held_rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("writer held");
+    let run = Lab::new("writer-single-worker")
+        .workers(1)
+        .run(7, move |cx| async move {
+            let mut call = Box::pin(capture.run_on_writer_async(|_, _, _, _| ()));
+            std::future::poll_fn(|task_cx| {
+                assert!(
+                    call.as_mut().poll(task_cx).is_pending(),
+                    "held writer must leave a pending future"
+                );
+                std::task::Poll::Ready(())
+            })
+            .await;
+            let mut unrelated = cx.spawn(|_| async { 42 }).expect("spawn unrelated");
+            let value = unrelated.join(&cx).await.expect("unrelated progresses");
+            assert_eq!(value, 42);
+            drop(call);
+            release_tx.send(()).expect("release after progress");
+        });
+    let _ = run;
+    holder
+        .join()
+        .expect("holder thread")
+        .expect("holder writer call");
+}
+
+/// A row trip overtakes concurrently queued ordinary calls while a real
+/// capture transaction is stalled at BEGIN. No ordering uses a timed sleep.
+#[test]
+#[allow(clippy::too_many_lines)] // Keep the synchronization and its assertions together.
+fn a_job_row_precedes_concurrent_writer_calls_after_a_capture_batch() {
+    const CALLS: usize = 20;
+    let store = Store::start();
+    let capture = store.handle();
+    let records = teapot_engine::jobs::WriterRecords::start(capture.clone()).expect("jobs thread");
+    let lock =
+        teapot_store::annotate::Connection::open(store.dir.db_path()).expect("lock connection");
+    lock.execute_batch("BEGIN IMMEDIATE").expect("hold writer");
+    capture
+        .sender()
+        .expect("sender")
+        .start_flow_blocking(teapot_store::record::FlowStart {
+            origin: teapot_core::flow::Origin::Proxy,
+            provenance: teapot_core::flow::Provenance::Relayed,
+            parent: None,
+            started_at: fixed_time(),
+            destination: None,
+            connection: Box::default(),
+        })
+        .expect("capture queued");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while capture.status().writer.expect("writer").busy_retries == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "writer did not reach the held batch"
+        );
+        std::thread::yield_now();
+    }
+    let mut calls: Vec<_> = (0..CALLS)
+        .map(|_| {
+            Box::pin(capture.run_on_writer_async(|conn, _, _, _| {
+                teapot_store::jobs::get(conn, 1)
+                    .expect("read row")
+                    .is_some()
+            }))
+        })
+        .collect();
+    let mut task_cx = std::task::Context::from_waker(std::task::Waker::noop());
+    for call in &mut calls {
+        assert!(
+            call.as_mut().poll(&mut task_cx).is_pending(),
+            "writer is held"
+        );
+    }
+    let cancelled_ran = Arc::new(AtomicU64::new(0));
+    let marker = Arc::clone(&cancelled_ran);
+    let mut cancelled = Box::pin(capture.run_on_writer_async(move |_, _, _, _| {
+        marker.fetch_add(1, Ordering::Relaxed);
+    }));
+    assert!(cancelled.as_mut().poll(&mut task_cx).is_pending());
+    drop(cancelled);
+    assert_eq!(
+        capture.status().writer.expect("writer").queued_control_jobs,
+        CALLS
+    );
+    let ack = records.write_acked(RecordOp::Start(Box::new(NewJob {
+        id: 1,
+        kind: "scan".to_owned(),
+        instance: "queue-test".to_owned(),
+        started_at: fixed_time(),
+        session: None,
+        scope: json!([]),
+        settings: json!({}),
+        pass: None,
+        max_requests: None,
+        max_time: None,
+    })));
+    while capture
+        .status()
+        .writer
+        .expect("writer")
+        .queued_priority_jobs
+        == 0
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "row trip was not queued"
+        );
+        std::thread::yield_now();
+    }
+    lock.execute_batch("COMMIT").expect("release writer");
+    for mut call in calls {
+        loop {
+            match call.as_mut().poll(&mut task_cx) {
+                std::task::Poll::Ready(result) => {
+                    assert!(
+                        result.expect("writer call"),
+                        "row must precede ordinary calls"
+                    );
+                    break;
+                }
+                std::task::Poll::Pending => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "writer call timed out"
+                    );
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+    assert!(records.flush(Duration::from_secs(20)));
+    assert_eq!(ack.result(), Some(Ok(())));
+    assert_eq!(
+        cancelled_ran.load(Ordering::Relaxed),
+        0,
+        "cancelled call stayed unrun"
+    );
+}
+
 /// bn-2mxs: the job row thread (`WriterRecords`) takes every row write
 /// queued behind the one it is making in its next trip to the store writer,
 /// not a trip each. On a 2-vCPU CI runner a burst of scan starts waited a

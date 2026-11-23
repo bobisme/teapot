@@ -32,3 +32,25 @@ pub use bus::{
 };
 pub use flow::FlowCapture;
 pub use notify::{Subscription, ThreadSubscription};
+
+/// Wait for a writer reply without occupying an engine worker.
+///
+/// # Errors
+///
+/// Returns a writer error, or a timeout after 30 seconds.
+pub async fn writer_wait<R>(
+    cx: &asupersync::Cx,
+    reply: impl std::future::Future<Output = Result<R, teapot_store::budget::GcError>>,
+) -> Result<R, teapot_store::budget::GcError> {
+    let mut reply = std::pin::pin!(reply);
+    let mut cancelled = std::pin::pin!(cx.cancelled());
+    let wait = std::future::poll_fn(|task_cx| {
+        if cancelled.as_mut().poll(task_cx).is_ready() {
+            return std::task::Poll::Ready(Err(teapot_store::budget::GcError::Timeout));
+        }
+        reply.as_mut().poll(task_cx)
+    });
+    asupersync::time::timeout(cx.now(), std::time::Duration::from_secs(30), wait)
+        .await
+        .unwrap_or(Err(teapot_store::budget::GcError::Timeout))
+}

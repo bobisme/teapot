@@ -354,6 +354,12 @@ pub struct WriterStats {
     pub state: WriterState,
     /// Records queued and not yet taken by the writer.
     pub queued_records: usize,
+    /// Control calls queued for the writer between batches.
+    pub queued_control_jobs: usize,
+    /// Reserved job-row calls awaiting the writer.
+    pub queued_priority_jobs: usize,
+    /// Ordinary calls waiting for bounded queue admission.
+    pub waiting_control_jobs: usize,
     /// Their bytes ([`crate::record::Record::cost`]).
     pub queued_bytes: usize,
     /// The record bound.
@@ -431,6 +437,9 @@ impl Shared {
         WriterStats {
             state,
             queued_records: depth.records,
+            queued_control_jobs: depth.control_jobs,
+            queued_priority_jobs: depth.priority_jobs,
+            waiting_control_jobs: depth.waiting_jobs,
             queued_bytes: depth.bytes,
             queue_records_limit: self.max_records,
             queue_bytes_limit: self.max_bytes,
@@ -663,14 +672,48 @@ impl Writer {
     ///
     /// # Errors
     ///
-    /// [`GcError::Busy`] when another job is waiting, and
-    /// [`GcError::WriterGone`] when the writer is not accepting records; the
-    /// job is handed back with the error.
+    /// [`GcError::WriterGone`] when the writer is not accepting records, or
+    /// [`GcError::Busy`] when its bounded queue is full. The job is handed back.
     pub fn request_job(&self, job: WriterJob) -> Result<(), (GcError, WriterJob)> {
-        match self.shared.request(Control::Job(job)) {
+        self.request_job_with_priority(job, false)
+    }
+
+    pub(crate) fn job_admission(&self, job: WriterJob, priority: bool) -> JobAdmission {
+        JobAdmission {
+            shared: std::sync::Arc::clone(&self.shared),
+            ticket: None,
+            job: Some(if priority {
+                Control::PriorityJob(job)
+            } else {
+                Control::Job(job)
+            }),
+            priority,
+        }
+    }
+
+    /// Enqueues a job-row write ahead of ordinary control calls.
+    ///
+    /// # Errors
+    ///
+    /// Returns the job if the writer is unavailable or its priority queue is full.
+    pub fn request_priority_job(&self, job: WriterJob) -> Result<(), (GcError, WriterJob)> {
+        self.request_job_with_priority(job, true)
+    }
+
+    fn request_job_with_priority(
+        &self,
+        job: WriterJob,
+        priority: bool,
+    ) -> Result<(), (GcError, WriterJob)> {
+        let control = if priority {
+            Control::PriorityJob(job)
+        } else {
+            Control::Job(job)
+        };
+        match self.shared.request(control) {
             Ok(()) => Ok(()),
             Err(control) => {
-                let Control::Job(job) = control else {
+                let (Control::Job(job) | Control::PriorityJob(job)) = control else {
                     unreachable!("request hands back the control call it was given");
                 };
                 if matches!(self.shared.intake(), Intake::Open) {
@@ -774,6 +817,96 @@ pub(crate) struct Supervision {
 /// itself, through a channel it captured.
 pub struct WriterJob(Box<JobFn>);
 
+/// Cancels a queued call when its waiter goes away. Taking the call and
+/// cancelling it are serialized by the queue lock.
+pub(crate) struct ControlGuard {
+    shared: std::sync::Weak<crate::queue::Shared>,
+    id: u64,
+}
+
+pub(crate) struct JobAdmission {
+    shared: std::sync::Arc<crate::queue::Shared>,
+    ticket: Option<u64>,
+    job: Option<Control>,
+    priority: bool,
+}
+
+struct AdmissionWake(std::thread::Thread);
+
+impl std::task::Wake for AdmissionWake {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.unpark();
+    }
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+impl JobAdmission {
+    /// Waits on a plain thread, retaining the same FIFO ticket as async callers.
+    pub(crate) fn wait(mut self, timeout: Duration) -> Result<ControlGuard, GcError> {
+        let waker =
+            std::task::Waker::from(std::sync::Arc::new(AdmissionWake(std::thread::current())));
+        let mut cx = std::task::Context::from_waker(&waker);
+        let started = Instant::now();
+        loop {
+            if started.elapsed() >= timeout {
+                return Err(GcError::Busy);
+            }
+            if let std::task::Poll::Ready(result) =
+                std::future::Future::poll(std::pin::Pin::new(&mut self), &mut cx)
+            {
+                return result;
+            }
+            let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
+                return Err(GcError::Busy);
+            };
+            if remaining.is_zero() {
+                return Err(GcError::Busy);
+            }
+            std::thread::park_timeout(remaining);
+        }
+    }
+}
+
+impl std::future::Future for JobAdmission {
+    type Output = Result<ControlGuard, GcError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = &mut *self;
+        match this
+            .shared
+            .poll_job_admission(&mut this.ticket, &mut this.job, cx.waker())
+        {
+            std::task::Poll::Ready(Ok(id)) => std::task::Poll::Ready(Ok(ControlGuard {
+                shared: std::sync::Arc::downgrade(&this.shared),
+                id,
+            })),
+            std::task::Poll::Ready(Err(_)) => std::task::Poll::Ready(Err(GcError::WriterGone)),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+impl Drop for JobAdmission {
+    fn drop(&mut self) {
+        if let Some(id) = self.ticket.take() {
+            self.shared.cancel_job_waiter(id, self.priority);
+        }
+    }
+}
+
+impl Drop for ControlGuard {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.cancel_control(self.id);
+        }
+    }
+}
+
 type JobFn = dyn FnOnce(&mut Connection, Option<&mut BlobStore>) + Send;
 
 impl WriterJob {
@@ -802,6 +935,8 @@ pub(crate) enum Control {
     /// Run a caller's function on the writer's connection and blob store (a
     /// delete or an annotation of existing flows: bn-pfv).
     Job(WriterJob),
+    /// A job-row write, served before ordinary queued control calls.
+    PriorityJob(WriterJob),
     /// Write one batch of full-text index rows (bn-2r0, `crate::index`).
     Index {
         batch: Box<crate::index::IndexBatch>,
@@ -961,7 +1096,9 @@ impl<S: BlobSink> Run<S> {
                     took: started.elapsed(),
                 });
             }
-            Control::Job(job) => (job.0)(&mut self.conn, self.sink.blob_store()),
+            Control::Job(job) | Control::PriorityJob(job) => {
+                (job.0)(&mut self.conn, self.sink.blob_store());
+            }
             Control::Index { batch, reply } => {
                 let started = Instant::now();
                 let result = crate::index::apply_batch(&mut self.conn, &batch);
