@@ -11,7 +11,7 @@ use crate::codec::head::{Feed, HeadParser, MessageKind};
 use crate::codec::limits::Limits as CodecLimits;
 use crate::codec::serialize::{NextHop, Persistence};
 use crate::flow::{Body, Timing};
-use crate::points::{Extraction, Options as ExtractOptions, Parts, extract};
+use crate::points::{Extraction, Note, Options as ExtractOptions, Parts, extract};
 
 /// A captured request and its body, as the codec would hold them.
 fn captured(raw: &[u8]) -> (Request, Vec<u8>) {
@@ -777,5 +777,156 @@ proptest! {
         payload in "[ -~]{0,24}"
     ) {
         check_any_payload(payload.as_bytes())?;
+    }
+}
+
+// ---- Host and absolute-form targets (bn-2j4o) ------------------------------
+
+/// Writes at `id` with `Host` a configured point too; the outcome, the bytes
+/// sent and the extraction's notes.
+fn put_hosted(raw: &[u8], id: &str, payload: &[u8]) -> (Outcome, Option<Vec<u8>>, Vec<Note>) {
+    let (request, body) = captured(raw);
+    let opts = ExtractOptions {
+        headers: vec!["User-Agent".into(), "Host".into()],
+        session_cookies: Vec::new(),
+    };
+    let found = extract(&Parts::of(&request, &body), &opts);
+    let point = find(&found, id);
+    let src = Source::new(&request, &body, &found.points);
+    let outcome = write(&src, point, payload, &Options::default(), None);
+    let wire = outcome.edited.as_ref().map(wire_of);
+    (outcome, wire, found.notes.clone())
+}
+
+/// An absolute-form request whose `Host` names another host, with a point
+/// of every flat kind.
+const DISAGREES: &[u8] = b"POST http://example.com/api?a=1 HTTP/1.1\r\n\
+    Host: shop.example\r\nCookie: c=2\r\nUser-Agent: u\r\n\
+    Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 3\r\n\r\nb=3";
+
+#[test]
+fn a_request_whose_host_disagrees_with_its_absolute_target_is_written_at_no_point() {
+    // The next-hop serializer takes Host from the target: any write would
+    // also have sent `Host: example.com`.
+    for id in [
+        "p1:path:1",
+        "p1:query:a",
+        "p1:cookie:c",
+        "p1:header:user-agent",
+        "p1:form:b",
+    ] {
+        for payload in [&b"X"[..], b"1", b"2", b"3", b"u", b"api"] {
+            let (outcome, wire, notes) = put_hosted(DISAGREES, id, payload);
+            assert_eq!(outcome.report.status, Status::Skipped, "{id}");
+            assert_eq!(
+                outcome.report.skip,
+                Some(SkipReason::HostFromTarget),
+                "{id}"
+            );
+            assert!(wire.is_none());
+            assert!(notes.contains(&Note::HostFromTarget));
+            let detail = outcome.report.detail.unwrap_or_default();
+            assert!(detail.contains("example.com"), "{detail}");
+        }
+    }
+    // The same for https and a JSON body.
+    let json = b"POST https://example.com/api HTTP/1.1\r\nHost: shop.example\r\n\
+        Content-Type: application/json\r\nContent-Length: 9\r\n\r\n{\"k\":\"v\"}";
+    let (outcome, _, _) = put_hosted(json, "p1:json:$.k", b"w");
+    assert_eq!(outcome.report.skip, Some(SkipReason::HostFromTarget));
+}
+
+#[test]
+fn a_write_at_host_of_an_absolute_request_never_changes_the_request_line() {
+    // Agrees: the write asks for another Host and is made in the request,
+    // the request line as captured. Sending it is the gate's decision
+    // (`host-disagrees` in the engine).
+    let agrees = b"GET http://example.com/api HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    let (outcome, _, notes) = put_hosted(agrees, "p1:header:host", b"evil.example");
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(outcome.report.status, Status::Written);
+    let request = outcome.edited.map(|e| e.request);
+    let line = request.as_ref().and_then(|r| r.line.as_ref());
+    assert_eq!(
+        line.map(|l| l.target.as_bytes()),
+        Some(&b"http://example.com/api"[..])
+    );
+    let hosts: Vec<&[u8]> = request
+        .iter()
+        .flat_map(|r| r.headers.get_all(b"host"))
+        .collect();
+    assert_eq!(hosts, vec![&b"evil.example"[..]]);
+    // Disagrees: refused at Host too, even with the target's authority.
+    for payload in [&b"example.com"[..], b"shop.example", b"evil.example"] {
+        let (outcome, wire, _) = put_hosted(DISAGREES, "p1:header:host", payload);
+        assert_eq!(outcome.report.skip, Some(SkipReason::HostFromTarget));
+        assert!(wire.is_none());
+    }
+}
+
+#[test]
+fn absolute_requests_whose_host_agrees_and_origin_form_requests_keep_host_as_it_was() {
+    let cases: &[(&[u8], &str)] = &[
+        // Agrees: written (as origin-form for the origin), Host as it was.
+        (
+            b"GET http://example.com/api?a=1 HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            "Host: example.com",
+        ),
+        (
+            b"GET https://example.com/api?a=1 HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            "Host: example.com",
+        ),
+        // Userinfo is not part of the host.
+        (
+            b"GET http://u:p@example.com/api?a=1 HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            "Host: example.com",
+        ),
+        (
+            b"GET http://example.com:8080/api?a=1 HTTP/1.1\r\nHost: example.com:8080\r\n\r\n",
+            "Host: example.com:8080",
+        ),
+        // Origin-form: Host is never the serializer's to change.
+        (b"GET /api?a=1 HTTP/1.1\r\n\r\n", ""),
+        (
+            b"GET /api?a=1 HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+            "Host: a\r\nHost: b",
+        ),
+    ];
+    for (raw, host) in cases {
+        let (outcome, wire, notes) = put_hosted(raw, "p1:query:a", b"X");
+        assert_eq!(outcome.report.status, Status::Written, "{}", text(raw));
+        assert!(!notes.contains(&Note::HostFromTarget));
+        let wire = text(&wire.unwrap_or_default());
+        assert!(wire.contains("?a=X "), "{wire}");
+        if host.is_empty() {
+            assert!(!wire.to_ascii_lowercase().contains("\r\nhost:"), "{wire}");
+        } else {
+            assert!(wire.contains(&format!("\r\n{host}\r\n")), "{wire}");
+        }
+    }
+}
+
+#[test]
+fn an_absolute_request_with_no_host_two_hosts_or_another_port_is_written_at_no_point() {
+    for raw in [
+        // The serializer would add `Host: example.com`.
+        &b"GET http://example.com/api?a=1 HTTP/1.1\r\n\r\n"[..],
+        // ... drop the second Host.
+        b"GET http://a/api?a=1 HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+        b"GET http://a/api?a=1 HTTP/1.1\r\nHost: a\r\nHost: a\r\n\r\n",
+        // ... write the port, or the case, of the target.
+        b"GET http://example.com:8080/api?a=1 HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        b"GET http://Example.com/api?a=1 HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        b"GET http://u@example.com/api?a=1 HTTP/1.1\r\nHost: u@example.com\r\n\r\n",
+    ] {
+        let (outcome, wire, notes) = put_hosted(raw, "p1:query:a", b"X");
+        assert_eq!(
+            outcome.report.skip,
+            Some(SkipReason::HostFromTarget),
+            "{}",
+            text(raw)
+        );
+        assert!(wire.is_none());
+        assert!(notes.contains(&Note::HostFromTarget), "{}", text(raw));
     }
 }

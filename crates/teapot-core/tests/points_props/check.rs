@@ -17,6 +17,11 @@
 //! * **Round trip**: writing a point's own value back gives a request with
 //!   the same points and values. Writing a plain text payload at a point of a
 //!   flat location gives a request whose point of the same id holds it.
+//! * **Host**: a written request reaches the next hop with the `Host`
+//!   headers it had (a write at `Host` excepted); a request whose
+//!   absolute-form target names another host than its one `Host` says (or
+//!   has none, or two) is written at no point, `Host` included, with
+//!   `host-from-target`, and its extraction says so (bn-2j4o).
 //! * **Independence**: a write at one point never changes another point's
 //!   id (the points that hold or lie inside the written one, and path
 //!   segments, which a `/` in the payload can add, excepted).
@@ -362,6 +367,7 @@ pub fn check_writes(
                 point.id
             );
         }
+        check_host_refusal(request, point, &outcome);
         if let Some(edited) = &outcome.edited
             && sendable
         {
@@ -372,6 +378,15 @@ pub fn check_writes(
                 )
             });
             if let Some((again, again_body)) = captured(&wire) {
+                if !is_host_point(point) {
+                    assert_eq!(
+                        hosts(&again),
+                        hosts(request),
+                        "writing at {} changed the Host headers sent\nwritten:\n{}",
+                        point.id,
+                        String::from_utf8_lossy(&wire)
+                    );
+                }
                 let again_found = extract(&Parts::of(&again, &again_body), &opts);
                 assert!(again_found.points.len() <= MAX_POINTS);
                 if flags.marker.is_none() {
@@ -422,6 +437,26 @@ pub fn check_writes(
     }
 }
 
+/// A request whose Host disagrees with its absolute-form target is written
+/// at no point; `host-from-target` is given for no other (bn-2j4o).
+fn check_host_refusal(request: &Request, point: &Point, outcome: &write::Outcome) {
+    let disagrees = host_from_target(request).is_some();
+    if disagrees {
+        assert!(
+            !outcome.written(),
+            "a request whose Host disagrees with its absolute-form target was written at {}",
+            point.id
+        );
+    }
+    if outcome.report.skip == Some(SkipReason::HostFromTarget) {
+        assert!(
+            disagrees,
+            "host-from-target at {} for a request whose Host agrees with its target",
+            point.id
+        );
+    }
+}
+
 /// One write changes no other point's id.
 fn check_independent(point: &Point, before: &BTreeSet<&str>, after: &Extraction, shown: &str) {
     if point.location == Location::Path {
@@ -456,10 +491,12 @@ fn check_independent(point: &Point, before: &BTreeSet<&str>, after: &Extraction,
 
 /// A plain payload written at a point is what the point holds afterwards.
 fn check_lands(point: &Point, payload: &[u8], after: &Extraction, shown: &str) {
-    // The serialiser takes `Host` from an absolute-form target, whatever
-    // the header says (documented in `codec::serialize`): a payload at
-    // `host` is replaced there, by design.
-    if point.id.as_str() == "p1:header:host" && shown.contains("\nrequest:\n") {
+    // A payload at `host` of an absolute-form request (whose Host agrees:
+    // the writer refuses the others, bn-2j4o) asks for another Host than
+    // the target's. The structured request holds it and the engine's gate
+    // refuses to send it (`host-disagrees`); the serialiser would write the
+    // target's authority instead (documented in `codec::serialize`).
+    if is_host_point(point) && shown.contains("\nrequest:\n") {
         let request = shown.split("\nrequest:\n").nth(1).unwrap_or_default();
         let line = request.lines().next().unwrap_or_default();
         if line.split(' ').nth(1).is_some_and(|t| t.contains("://")) {
@@ -524,6 +561,60 @@ fn wire_of_request(request: &Request, body: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The `Host` header values of a request, in order.
+fn hosts(request: &Request) -> Vec<Vec<u8>> {
+    request
+        .headers
+        .iter()
+        .filter(|h| h.is(b"host"))
+        .map(|h| h.value().to_vec())
+        .collect()
+}
+
+/// A `Host` header point, or a point inside one: a write there changes
+/// `Host` by asking to.
+fn is_host_point(point: &Point) -> bool {
+    let id = point.id.as_str();
+    id.strip_prefix("p1:header:host")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['#', '>']))
+}
+
+/// The authority of an absolute-form target (`scheme://authority`, userinfo
+/// removed) when the request has not exactly one `Host` holding it: what the
+/// next hop would get as `Host` instead (RFC 9112 3.2.2). Written here from
+/// the RFC, not with the codec's own helper, so the two are checked against
+/// each other (bn-2j4o).
+fn host_from_target(request: &Request) -> Option<&[u8]> {
+    let line = request.line.as_ref()?;
+    if line.method.as_bytes() == b"CONNECT" {
+        return None;
+    }
+    let target = line.target.as_bytes();
+    let colon = target.iter().position(|&b| b == b':')?;
+    let (scheme, after) = target.split_at(colon);
+    let valid_scheme = scheme.first().is_some_and(u8::is_ascii_alphabetic)
+        && scheme
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+    let after = after.strip_prefix(b"://")?;
+    if !valid_scheme {
+        return None;
+    }
+    let end = after
+        .iter()
+        .position(|&b| matches!(b, b'/' | b'?' | b'#'))
+        .unwrap_or(after.len());
+    let authority = &after[..end];
+    let host = authority
+        .iter()
+        .rposition(|&b| b == b'@')
+        .map_or(authority, |at| &authority[at + 1..]);
+    if host.is_empty() {
+        return None;
+    }
+    (hosts(request) != [host.to_vec()]).then_some(host)
+}
+
 /// The point's own value written back keeps every point and value.
 fn check_own_value(
     src: &Source<'_>,
@@ -537,6 +628,9 @@ fn check_own_value(
         None => {}
         // Reasons that are about the point, not about the bytes.
         Some(SkipReason::ReadOnly | SkipReason::NoPlace | SkipReason::TooDeep) => return,
+        // About the request, and only where it holds (bn-2j4o): the next
+        // hop would get another Host, so the write is refused, not made.
+        Some(SkipReason::HostFromTarget) if host_from_target(src.request).is_some() => return,
         Some(other) => panic!(
             "writing the original value at {} was skipped: {other} ({:?})",
             point.id, outcome.report.detail
@@ -579,6 +673,12 @@ pub fn check_request(raw: &[u8], payload: &[u8], at: &str, flags: Flags) {
     }
     let opts = options(flags);
     let found = check_extraction(&request, &body, &opts);
+    assert_eq!(
+        found.notes.contains(&Note::HostFromTarget),
+        host_from_target(&request).is_some(),
+        "the host-from-target note disagrees with the request ({:?})",
+        host_from_target(&request).map(|h| String::from_utf8_lossy(h).into_owned())
+    );
     check_writes(&request, &body, &found, payload, flags);
     check_selection(&found, at);
 }

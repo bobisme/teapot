@@ -583,6 +583,79 @@ fn regression_inputs_hold_the_invariants() {
     assert!(count >= 4, "only {count} regression inputs found");
 }
 
+/// bn-2j4o, found by the `points` fuzz target in CI: an absolute-form
+/// request line whose authority is not the `Host`, with a `Content-Length`
+/// (118) that is not the body's (124 bytes), so even the own value at
+/// `p1:path:1` could not go out as the captured bytes: the next-hop
+/// serializer corrected the length and took `Host` from the target, and
+/// the point `p1:header:host` read `example.com` instead of `shop.example`.
+/// Now no point of such a request is written (`host-from-target`).
+#[test]
+fn absolute_target_whose_host_disagrees_is_not_written_bn_2j4o() {
+    let head = concat!(
+        "POST http://example.com/api HTTP/1.1\r\n",
+        "Hosd: exampli/orders?dry=1 HTTP/1.1\r\n",
+        "Host: shop.example\r\n",
+        "Content-Type: application/json\r\n",
+        "Content-Length: 118\r\n",
+        "\r\n",
+    );
+    let body = [
+        &br#"{"user":{"role":"u","age":30,"ok":true,"note":null},"items":[{"qty":1,"s"#[..],
+        &[0; 28],
+        b"\r\no-",
+        &[0; 9],
+        b"s",
+        &[0; 7],
+        b"\n-\r",
+    ]
+    .concat();
+    let raw = [head.as_bytes(), &body].concat();
+    // Control 0x3F: JWT writes, a session cookie, hostile header names (one
+    // is `\r\nHost`, so `Host` is a point), no marker; no 0xFF, so the
+    // whole input is the request.
+    let control = 0x3F;
+    let input = [&[control][..], &raw].concat();
+    let file = files("points")
+        .into_iter()
+        .find(|(n, _)| n == "absolute-target-host-disagrees-own-value.bin")
+        .map(|(_, data)| data);
+    assert_eq!(
+        file.as_deref(),
+        Some(&input[..]),
+        "the corpus file is this input"
+    );
+    check_input(&input);
+
+    let (request, body) = captured(&raw).unwrap();
+    let opts = Options {
+        headers: vec!["User-Agent".into(), "Host".into()],
+        session_cookies: Vec::new(),
+    };
+    let found = extract(&Parts::of(&request, &body), &opts);
+    assert!(
+        found
+            .notes
+            .contains(&teapot_core::points::Note::HostFromTarget)
+    );
+    let src = Source::new(&request, &body, &found.points);
+    for point in &found.points {
+        let outcome = write(
+            &src,
+            point,
+            point.value.as_bytes(),
+            &write::Options::default(),
+            None,
+        );
+        assert_eq!(
+            outcome.report.skip,
+            Some(write::SkipReason::HostFromTarget),
+            "{}",
+            point.id
+        );
+    }
+}
+
 fn has_extension(name: &str, extension: &str) -> bool {
     std::path::Path::new(name)
         .extension()

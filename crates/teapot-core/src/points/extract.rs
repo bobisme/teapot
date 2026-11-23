@@ -11,6 +11,7 @@ use super::{
     AMBIENT_HEADERS, Address, Extraction, Location, MAX_HEADER_NAMES, MAX_POINT_VALUE, MAX_POINTS,
     Note, Options, Part, Parts, Point, PointClass, ValueRange,
 };
+use crate::codec::serialize::host_rewrite;
 use crate::edit::json_path::{JsonPath, Segment};
 use crate::flow::Headers;
 use crate::shape::{self, Input, MAX_BODY, MAX_NAME, MAX_PARAMS, MAX_QUERY, Param};
@@ -105,6 +106,9 @@ pub fn run(parts: &Parts<'_>, options: &Options) -> Extraction {
     }
     if out.cut {
         out.notes.insert(Note::ValueCut);
+    }
+    if host_rewrite(parts.method, parts.target, parts.headers).is_some() {
+        out.notes.insert(Note::HostFromTarget);
     }
     Extraction {
         points: out.points,

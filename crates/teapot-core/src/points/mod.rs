@@ -641,6 +641,11 @@ pub enum Note {
     XmlLimit,
     /// At least one value was cut to [`MAX_POINT_VALUE`] bytes.
     ValueCut,
+    /// The target is in absolute form and the request has not exactly one
+    /// `Host` holding its authority: the next hop would get the authority as
+    /// `Host`, so the writer writes no point of it
+    /// ([`write::SkipReason::HostFromTarget`], bn-2j4o).
+    HostFromTarget,
 }
 
 impl Note {
@@ -655,6 +660,7 @@ impl Note {
             Self::XmlMalformed => "xml-malformed",
             Self::XmlLimit => "xml-limit",
             Self::ValueCut => "value-cut",
+            Self::HostFromTarget => "host-from-target",
         }
     }
 }
@@ -670,7 +676,8 @@ impl fmt::Display for Note {
 pub struct Extraction {
     /// The points, in the module doc's order, at most [`MAX_POINTS`].
     pub points: Vec<Point>,
-    /// What limits or malformed input left out, sorted, each once.
+    /// What limits or malformed input left out, and whether the request can
+    /// be written at all ([`Note::HostFromTarget`]), sorted, each once.
     pub notes: Vec<Note>,
 }
 

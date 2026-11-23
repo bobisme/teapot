@@ -46,6 +46,23 @@
 //! multipart, an empty XML element `<a/>` (nothing to replace). The
 //! [`Report`] says which, with a [`SkipReason`] code.
 //!
+//! A request the next hop would get another `Host` for is **skipped at
+//! every point** ([`SkipReason::HostFromTarget`], bn-2j4o): an absolute-form
+//! target (`GET http://example.com/api`) whose request has not exactly one
+//! `Host` holding its authority (it disagrees, `Host: shop.example`; there is
+//! none; there are two). [`Edited::to_wire`] sends an edited request with
+//! the next-hop serializer, which takes `Host` from the target (RFC 9112
+//! 3.2.2, plan 6.2: the host teapot checked is the host the next hop routes
+//! by), so any write there would also change `Host`: the request sent would
+//! not be the original with one point changed. The request line is never
+//! changed to make the two agree, and the bytes as captured go out only
+//! through raw send. Extraction says so up front with
+//! [`super::Note::HostFromTarget`]. A write at the `Host` point of a request
+//! that agrees asks for another Host: it is written (the request line as
+//! captured), and the engine's gate refuses to send a Host that disagrees
+//! with the target (`host-disagrees`); [`Edited::to_wire`] would give the
+//! target's authority there instead.
+//!
 //! A payload equal to the point's current value writes the original bytes
 //! (the request comes out exactly as captured), so `write(p, p.value)` is the
 //! identity, escapes such as JSON `\/` or XML `&#65;` included.
@@ -115,6 +132,7 @@ pub use marker::{MarkerRecord, MarkerTable, Markers, Reflection, TOKEN_LEN, Weav
 
 use super::nested::{self, WriteError};
 use super::{Address, Location, MAX_POINT_VALUE, Point, PointClass, PointId};
+use crate::codec::serialize::host_rewrite;
 use crate::edit::{ApplyOptions, EditList, Edited, MAX_VALUE_BYTES};
 use crate::flow::{Request, WireBytes};
 
@@ -216,6 +234,11 @@ pub enum SkipReason {
     /// The marker could not be made: the placeholder weave found no
     /// placeholder, or no token was free.
     NoMarker,
+    /// The request's target is in absolute form and its `Host` headers are
+    /// not exactly one holding the target's authority: the next-hop
+    /// serializer would replace `Host`, so the write would change it too
+    /// (bn-2j4o; module docs).
+    HostFromTarget,
 }
 
 impl SkipReason {
@@ -235,6 +258,7 @@ impl SkipReason {
             Self::ResultTooLarge => "result-too-large",
             Self::NoRequestLine => "no-request-line",
             Self::NoMarker => "no-marker",
+            Self::HostFromTarget => "host-from-target",
         }
     }
 }
@@ -446,6 +470,31 @@ pub fn write(
     outcome
 }
 
+/// [`SkipReason::HostFromTarget`] when the captured request's absolute-form
+/// target and `Host` disagree (bn-2j4o). The captured request, not the
+/// edited one: a write at `Host` asks to change Host, and whether a Host
+/// other than the target's may be sent is the gate's decision
+/// (`host-disagrees`), not the writer's.
+fn host_refusal(src: &Source<'_>, point: &Point, payload_len: usize) -> Option<Outcome> {
+    let line = src.request.line.as_ref()?;
+    let authority = host_rewrite(
+        line.method.as_bytes(),
+        line.target.as_bytes(),
+        &src.request.headers,
+    )?;
+    Some(Outcome::skipped(
+        point,
+        payload_len,
+        SkipReason::HostFromTarget,
+        format!(
+            "the request line names {} and Host does not say exactly that: sent, Host would be \
+             replaced by the target's authority, so the write would change Host too (send the \
+             bytes as they are with raw send, or make the request line and Host agree)",
+            String::from_utf8_lossy(authority)
+        ),
+    ))
+}
+
 /// The write of exactly `bytes`, with no marker.
 fn write_bytes(src: &Source<'_>, point: &Point, bytes: &[u8], options: Options) -> Outcome {
     let skip = |reason, detail: String| Outcome::skipped(point, bytes.len(), reason, detail);
@@ -457,6 +506,9 @@ fn write_bytes(src: &Source<'_>, point: &Point, bytes: &[u8], options: Options) 
             SkipReason::NoRequestLine,
             "the request line did not parse, so the request cannot be sent".into(),
         );
+    }
+    if let Some(refused) = host_refusal(src, point, bytes.len()) {
+        return refused;
     }
     let mut notes = Vec::new();
     // Where it really goes: a nested point is written at its outermost one
