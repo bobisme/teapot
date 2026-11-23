@@ -1013,6 +1013,17 @@ pub const ACTIONS: &[ActionDef] = &[
         .keys(&[(FINDINGS, "d")])
         .hint("dismiss")
         .help("Dismiss the selected finding with a reason (findings dismiss; reversible)"),
+    ActionDef::ui("findings-view.fix", crate::views::findings::fix)
+        .keys(&[(FINDINGS, "f")])
+        .hint("fix")
+        .help(
+            "Mark the selected finding fixed, with a reason (findings fix; a dismissed finding \
+             is opened again first)",
+        ),
+    ActionDef::ui("findings-view.reopen", crate::views::findings::reopen)
+        .keys(&[(FINDINGS, "o")])
+        .hint("reopen")
+        .help("Open the selected fixed or dismissed finding again, with a reason (findings reopen)"),
     ActionDef::ui("findings-view.verify", crate::views::findings::verify)
         .keys(&[(FINDINGS, "v")])
         .hint("verify")
@@ -1051,6 +1062,18 @@ pub const ACTIONS: &[ActionDef] = &[
     )
     .hint("dismiss")
     .help("Dismiss the finding with the reason the prompt took"),
+    ActionDef::ui(
+        crate::views::findings::FIX_CHOSEN,
+        crate::views::findings::fix_chosen,
+    )
+    .hint("fix")
+    .help("Mark the finding fixed with the reason the prompt took"),
+    ActionDef::ui(
+        crate::views::findings::REOPEN_CHOSEN,
+        crate::views::findings::reopen_chosen,
+    )
+    .hint("reopen")
+    .help("Open the finding again with the reason the prompt took"),
     ActionDef::ui(
         crate::views::findings::VERIFY_CONFIRMED,
         crate::views::findings::verify_confirmed,

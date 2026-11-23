@@ -178,6 +178,39 @@ impl Engine {
         })))
     }
 
+    /// `findings fix` (`to` is `fixed`) and `findings reopen` (`open`), as
+    /// the engine answers them: a dismissed finding is not fixed.
+    fn set_state(&mut self, args: &Value, to: &str) -> Result<Envelope, CommandError> {
+        let id: i64 = args["target"]
+            .as_str()
+            .and_then(|t| t.parse().ok())
+            .expect("an id");
+        let row = self
+            .rows
+            .iter_mut()
+            .find(|r| r["id"] == json!(id))
+            .expect("a finding");
+        let previous = row["state"].as_str().unwrap_or("").to_owned();
+        if to == "fixed" && previous == "dismissed" {
+            return Err(CommandError::usage(
+                "finding-dismissed",
+                format!("finding #{id} is dismissed, not open"),
+            )
+            .with_fix(format!("teapot findings reopen {id} --reason TEXT")));
+        }
+        let changed = previous != to;
+        row["state"] = json!(to);
+        let result = if changed {
+            format!("{to} #{id}")
+        } else {
+            format!("#{id} is already {to}")
+        };
+        Ok(envelope(json!({
+            "id": id, "fingerprint": "f1-0", "check": row["check"], "previous": previous,
+            "state": to, "reason": args["reason"], "changed": changed, "result": result,
+        })))
+    }
+
     fn repro(&self, call: &Call) -> Result<Envelope, CommandError> {
         let id: i64 = call.args["target"]
             .as_str()
@@ -246,6 +279,8 @@ impl Engine {
                 self.show(id)
             }
             "findings.dismiss" => self.dismiss(&call.args),
+            "findings.fix" => self.set_state(&call.args, "fixed"),
+            "findings.reopen" => self.set_state(&call.args, "open"),
             "findings.repro" => self.repro(call),
             "flows.list" => Ok(envelope(if call.args["count"] == json!(true) {
                 json!({"matched": 0, "at_most": 0, "complete": true})
@@ -672,6 +707,146 @@ fn a_refused_dismissal_shows_its_reason_and_fix() {
             "findings dismiss: the store is busy (busy-writer) - fix: teapot proxy status"
         ),
         "{line}"
+    );
+}
+
+// ---- fixed and open again (bn-1n20) -----------------------------------------------
+
+/// The header's count of open findings, as drawn.
+fn header_count(sim: &mut Simulator<App>) -> String {
+    let text = sim.screen(LARGE.0, LARGE.1).text();
+    text.lines().next().unwrap_or("").to_owned()
+}
+
+#[test]
+fn f_marks_fixed_after_the_reason_and_o_opens_it_again() {
+    let fake = Fake::default();
+    shop(&fake);
+    let (mut sim, _feed) = opened(&fake);
+    sim.event(&Event::Tick);
+    assert!(
+        header_count(&mut sim).contains("6 findings"),
+        "{}",
+        header_count(&mut sim)
+    );
+    key(&mut sim, KeyCode::Down);
+    sim.key(Key::char('f'));
+    assert_eq!(sim.model().overlays().top(), Some("findings.fix"));
+    sim.type_text("encoded the value in the template");
+    let lists = fake.calls("findings.list").len();
+    key(&mut sim, KeyCode::Enter);
+    assert_eq!(sim.model().overlays().top(), None);
+    let calls = fake.calls("findings.fix");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].args,
+        json!({"target": "2", "reason": "encoded the value in the template"})
+    );
+    assert_eq!(calls[0].confirmation, Confirmation::None);
+    assert!(status(&sim).contains("fixed #2"), "{}", status(&sim));
+    // The list is read again, and the header's count at once (no tick).
+    assert!(fake.calls("findings.list").len() > lists);
+    assert_eq!(sim.model().findings().total(1), Some(1));
+    assert!(
+        header_count(&mut sim).contains("5 findings"),
+        "{}",
+        header_count(&mut sim)
+    );
+    // Show every state: the row is fixed; `o` opens it again.
+    sim.key(Key::char('s'));
+    sim.key(Key::char('s'));
+    assert_eq!(sim.model().findings().state_filter(), StateFilter::All);
+    assert!(
+        flat(&sim.screen(LARGE.0, LARGE.1)).contains("xss.reflected"),
+        "the fixed finding is still listed under all"
+    );
+    key(&mut sim, KeyCode::Down);
+    assert_eq!(sim.model().findings().selected_id(), Some(2));
+    sim.key(Key::char('o'));
+    assert_eq!(sim.model().overlays().top(), Some("findings.reopen"));
+    sim.type_text("it came back");
+    key(&mut sim, KeyCode::Enter);
+    let calls = fake.calls("findings.reopen");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].args,
+        json!({"target": "2", "reason": "it came back"})
+    );
+    assert!(status(&sim).contains("open #2"), "{}", status(&sim));
+    assert!(
+        header_count(&mut sim).contains("6 findings"),
+        "{}",
+        header_count(&mut sim)
+    );
+}
+
+#[test]
+fn an_empty_or_too_long_reason_sends_nothing_and_says_why() {
+    let fake = Fake::default();
+    shop(&fake);
+    let (mut sim, _feed) = opened(&fake);
+    let before = fake.all_calls().len();
+    sim.key(Key::char('f'));
+    key(&mut sim, KeyCode::Enter);
+    assert_eq!(sim.model().overlays().top(), Some("findings.fix"));
+    assert!(flat(&sim.screen(SMALL.0, SMALL.1)).contains("a reason is required"));
+    // Only blanks is as empty.
+    sim.type_text("   ");
+    key(&mut sim, KeyCode::Enter);
+    assert!(flat(&sim.screen(SMALL.0, SMALL.1)).contains("a reason is required"));
+    assert_eq!(fake.all_calls().len(), before, "the engine heard nothing");
+    key(&mut sim, KeyCode::Esc);
+    sim.key(Key::char('o'));
+    key(&mut sim, KeyCode::Enter);
+    assert_eq!(sim.model().overlays().top(), Some("findings.reopen"));
+    assert!(flat(&sim.screen(SMALL.0, SMALL.1)).contains("a reason is required"));
+    assert_eq!(fake.all_calls().len(), before);
+    assert_eq!(fake.calls("findings.fix").len(), 0);
+    assert_eq!(fake.calls("findings.reopen").len(), 0);
+    key(&mut sim, KeyCode::Esc);
+}
+
+#[test]
+fn a_refused_fix_shows_its_reason_and_fix() {
+    let fake = Fake::default();
+    shop(&fake);
+    let (mut sim, _feed) = opened(&fake);
+    // The dismissed finding (7) is shown under `s`.
+    sim.key(Key::char('s'));
+    assert_eq!(sim.model().findings().selected_id(), Some(7));
+    sim.key(Key::char('f'));
+    sim.type_text("looks fine now");
+    key(&mut sim, KeyCode::Enter);
+    let line = status(&sim);
+    assert!(
+        line.contains("findings fix: finding #7 is dismissed, not open (finding-dismissed)"),
+        "{line}"
+    );
+    assert!(
+        line.contains("fix: teapot findings reopen 7 --reason TEXT"),
+        "{line}"
+    );
+    // A dismissed finding opens again.
+    sim.key(Key::char('o'));
+    sim.type_text("it was a real one");
+    key(&mut sim, KeyCode::Enter);
+    assert!(status(&sim).contains("open #7"), "{}", status(&sim));
+}
+
+#[test]
+fn the_footer_and_the_help_list_the_two_keys() {
+    let fake = Fake::default();
+    shop(&fake);
+    let (mut sim, _feed) = opened(&fake);
+    let footer = flat(&sim.screen(LARGE.0, LARGE.1));
+    assert!(footer.contains("f fix"), "{footer}");
+    assert!(footer.contains("o reopen"), "{footer}");
+    sim.key(Key::char('?'));
+    let help = flat(&sim.screen(LARGE.0, LARGE.1));
+    assert!(help.contains("Mark the selected finding fixed"), "{help}");
+    assert!(
+        help.contains("Open the selected fixed or dismissed finding again"),
+        "{help}"
     );
 }
 

@@ -43,6 +43,8 @@
 //! | Tab / Shift-Tab | move the keys between the list and the detail pane |
 //! | Enter | in the list: the detail pane; on a flow in the detail pane: show it in Flows |
 //! | `d` | dismiss the selected finding: asks for a reason, then `findings dismiss` |
+//! | `f` | mark the selected finding fixed: asks for a reason, then `findings fix` |
+//! | `o` | open the selected fixed or dismissed finding again: asks for a reason, then `findings reopen` |
 //! | `v` | `findings repro --verify` on the selected finding: one request; a request that is not GET or HEAD asks first (level 2) |
 //! | `x` | export: opens the `:` line with `findings export ` typed (also in the palette) |
 //! | `s` | cycle the state shown: open, dismissed, all |
@@ -79,7 +81,9 @@ use std::cell::Cell;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use teapot_api::commands::findings::{FindingDetail, FindingDismissed, FindingListRow};
+use teapot_api::commands::findings::{
+    FindingDetail, FindingDismissed, FindingListRow, FindingStateChanged,
+};
 use teapot_api::registry::{CommandError, WILL_DO, reason};
 
 pub use self::dialog::NAME as DIALOG;
@@ -98,6 +102,10 @@ pub const SHOW: ActionId = "findings-view.show";
 pub const ARRIVED: ActionId = "findings-view.arrived";
 /// The reason prompt's Enter: dismiss with the reason it took.
 pub const DISMISS_CHOSEN: ActionId = "findings-view.dismiss-chosen";
+/// The reason prompt's Enter for a fix: `findings fix` with the reason.
+pub const FIX_CHOSEN: ActionId = "findings-view.fix-chosen";
+/// The reason prompt's Enter for a reopen: `findings reopen` with the reason.
+pub const REOPEN_CHOSEN: ActionId = "findings-view.reopen-chosen";
 /// The yes of the verify confirm.
 pub const VERIFY_CONFIRMED: ActionId = "findings-view.verify-confirmed";
 
@@ -831,6 +839,19 @@ fn take_done(app: &mut App, done: Done) -> Cmd<Msg> {
             app.findings.detail = None;
             read_all(app)
         }
+        (DoneKind::Fix(id) | DoneKind::Reopen(id), Ok(envelope)) => {
+            let line = serde_json::from_value::<FindingStateChanged>(envelope.value).map_or_else(
+                |_| format!("{} {id}: done", command.replace('.', " ")),
+                |d| format!("finding #{}: {}", d.id, d.result),
+            );
+            app.show_result(Role::Success, &line);
+            app.findings.detail = None;
+            // The header's count follows at once, not at the next poll.
+            Cmd::Batch(vec![
+                crate::shell::findings_count::refresh_now(app),
+                read_all(app),
+            ])
+        }
         (DoneKind::VerifyAsk(id) | DoneKind::Verify(id), Ok(envelope)) => {
             let word = draw::verify_word(&envelope.value);
             app.show_result(
@@ -1040,12 +1061,83 @@ pub fn dismiss(app: &mut App) -> Cmd<Msg> {
         )
     });
     app.open(dialog::ReasonDialog::new(
+        dialog::Purpose::Dismiss,
         row.id,
         what,
         note,
         Arc::clone(&app.findings.inbox),
     ));
     Cmd::None
+}
+
+/// What the prompt of `f` and `o` says about the finding.
+fn what_of(row: &FindingListRow) -> String {
+    format!(
+        "#{} {} {} {}{} ({})",
+        row.id, row.check, row.method, row.host, row.path, row.state
+    )
+}
+
+/// `f`: asks for a reason, then `findings fix`. A dismissed finding is not
+/// held back here: the engine refuses it and its refusal is shown.
+pub fn fix(app: &mut App) -> Cmd<Msg> {
+    let Some(row) = chosen(app) else {
+        return Cmd::None;
+    };
+    app.open(dialog::ReasonDialog::new(
+        dialog::Purpose::Fix,
+        row.id,
+        what_of(&row),
+        None,
+        Arc::clone(&app.findings.inbox),
+    ));
+    Cmd::None
+}
+
+/// `o`: asks for a reason, then `findings reopen`.
+pub fn reopen(app: &mut App) -> Cmd<Msg> {
+    let Some(row) = chosen(app) else {
+        return Cmd::None;
+    };
+    app.open(dialog::ReasonDialog::new(
+        dialog::Purpose::Reopen,
+        row.id,
+        what_of(&row),
+        None,
+        Arc::clone(&app.findings.inbox),
+    ));
+    Cmd::None
+}
+
+/// The fix prompt's Enter: `findings fix` with the reason.
+pub fn fix_chosen(app: &mut App) -> Cmd<Msg> {
+    state_chosen(app, DoneKind::Fix, "findings.fix", "marking fixed")
+}
+
+/// The reopen prompt's Enter: `findings reopen` with the reason.
+pub fn reopen_chosen(app: &mut App) -> Cmd<Msg> {
+    state_chosen(app, DoneKind::Reopen, "findings.reopen", "opening again")
+}
+
+fn state_chosen(
+    app: &mut App,
+    kind: fn(i64) -> DoneKind,
+    command: &'static str,
+    doing: &str,
+) -> Cmd<Msg> {
+    let Some((id, reason)) = lock(&app.findings.inbox).reason.take() else {
+        return Cmd::None;
+    };
+    app.show_result(
+        Role::Muted,
+        &format!("{} {id}: {doing}…", command.replace('.', " ")),
+    );
+    send(
+        app,
+        kind(id),
+        command,
+        Call::new(command, load::dismiss_args(id, &reason)),
+    )
 }
 
 /// The prompt's Enter: `findings dismiss` with the reason.

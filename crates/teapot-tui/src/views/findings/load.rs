@@ -35,6 +35,10 @@ pub(super) struct DetailRead {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum DoneKind {
     Dismiss(i64),
+    /// `findings fix` (bn-1n20).
+    Fix(i64),
+    /// `findings reopen` (bn-1n20).
+    Reopen(i64),
     /// `--verify` sent without the person's yes: the registry may ask.
     VerifyAsk(i64),
     Verify(i64),
@@ -108,7 +112,7 @@ pub(super) fn read_detail(client: &SharedClient, id: i64) -> Result<FindingDetai
     serde_json::from_value(envelope.value).map_err(|e| odd("findings.show", &e))
 }
 
-/// The arguments of `findings dismiss`.
+/// The arguments of `findings dismiss`, `findings fix` and `findings reopen`.
 pub(super) fn dismiss_args(id: i64, reason: &str) -> Value {
     json!({ "target": id.to_string(), "reason": reason })
 }
