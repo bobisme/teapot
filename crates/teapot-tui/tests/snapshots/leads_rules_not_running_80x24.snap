@@ -1,0 +1,24 @@
+ teapot shop  proxy :8080  intercept -
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
+ 0 leads · open · tested or not · best first
+No engine is running, so no lead rule is running: the lead rules have not run
+on 3 flows; they run when an engine starts. Fix: teapot proxy start
+
+
+
+
+
+
+ Detail
+ No lead selected
+
+
+
+
+
+
+
+Enter follow-up to : · d dismiss · o flow · s state · t tested
+
+ leads: showing open
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  Enter follow up  o flow  ? help

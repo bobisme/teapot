@@ -18,7 +18,47 @@ pub(super) struct Page {
     pub generation: u64,
     /// A later page, appended to what is held.
     pub append: bool,
-    pub result: Result<LeadsListed, String>,
+    pub result: Result<(LeadsListed, Option<Rules>), String>,
+}
+
+/// What the engine said about the lead rules in the `leads list` answer
+/// (the advice of bn-3li3): the rules are behind the flows, or nothing runs
+/// them. The message and the command are the advice's own words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Rules {
+    pub kind: RulesKind,
+    pub message: String,
+    pub command: Option<String>,
+}
+
+/// Which advice about the lead rules the answer carried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RulesKind {
+    /// `lead-rules-running`: the rules are catching up.
+    Running,
+    /// `lead-rules-behind`: a `--wait` bound was reached (the view never
+    /// waits, so it is worded like `Running` and not refreshed faster).
+    Behind,
+    /// `lead-rules-not-running`: nothing can advance them.
+    NotRunning,
+}
+
+/// The lead-rules advice of an answer, if it has one. The types are the
+/// engine's `leads::progress` constants (a test compares them).
+pub(super) fn rules_of(advice: &[teapot_api::registry::Advice]) -> Option<Rules> {
+    advice.iter().find_map(|a| {
+        let kind = match &*a.kind {
+            "lead-rules-running" => RulesKind::Running,
+            "lead-rules-behind" => RulesKind::Behind,
+            "lead-rules-not-running" => RulesKind::NotRunning,
+            _ => return None,
+        };
+        Some(Rules {
+            kind,
+            message: a.message.clone(),
+            command: a.command.clone(),
+        })
+    })
 }
 
 /// One lead's detail as a worker read it.
@@ -108,7 +148,7 @@ pub(super) fn read_page(
     state: StateFilter,
     tested: TestedFilter,
     after: Option<i64>,
-) -> Result<LeadsListed, String> {
+) -> Result<(LeadsListed, Option<Rules>), String> {
     let args = LeadsListArgs {
         state: vec![state.as_str().to_owned()],
         untested: tested == TestedFilter::Untested,
@@ -121,7 +161,9 @@ pub(super) fn read_page(
     let envelope = client
         .call(&Call::new("leads.list", value))
         .map_err(|e| refusal("leads.list", &e))?;
-    serde_json::from_value(envelope.value).map_err(|e| odd("leads.list", &e))
+    let rules = rules_of(&envelope.advice);
+    let listed = serde_json::from_value(envelope.value).map_err(|e| odd("leads.list", &e))?;
+    Ok((listed, rules))
 }
 
 /// `leads show ID`, never with `--values`.

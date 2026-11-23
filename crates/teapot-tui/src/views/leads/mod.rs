@@ -64,8 +64,8 @@ use std::time::Duration;
 use teapot_api::commands::leads::{LeadDetail, LeadListRow};
 
 pub use self::dialog::NAME as DIALOG;
-pub use self::load::Scope;
-use self::load::{Done, DoneKind, Inbox};
+use self::load::{Done, DoneKind, Inbox, Rules};
+pub use self::load::{RulesKind, Scope};
 use crate::app::actions::{ActionGroup, ActionId};
 use crate::app::client::Call;
 use crate::app::{App, Msg};
@@ -109,6 +109,12 @@ pub const MAX_TEXT_LINES: usize = 40;
 pub const MAX_FOLLOW_UP: usize = 1_000;
 /// How often the list is read again while it is shown, on the TUI's tick.
 pub const REFRESH: Duration = Duration::from_secs(10);
+/// How often the list is read again while the last answer said the lead
+/// rules were still running (`lead-rules-running`).
+pub const REFRESH_BEHIND: Duration = Duration::from_secs(1);
+/// How long the fast re-read goes on while the answers keep saying the rules
+/// are behind; after it the normal [`REFRESH`] applies and the message stays.
+pub const BEHIND_BOUND: Duration = Duration::from_secs(30);
 
 /// Which leads the view lists (`leads list --state`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -227,6 +233,12 @@ pub struct LeadsView {
     pending_open: Option<u64>,
     wait: Duration,
     refresh: Duration,
+    /// What the last first-page answer said about the lead rules.
+    rules: Option<Rules>,
+    /// Tick time the answers have said "running" without a break.
+    behind_for: Duration,
+    refresh_behind: Duration,
+    behind_bound: Duration,
 }
 
 impl Default for LeadsView {
@@ -257,6 +269,10 @@ impl Default for LeadsView {
             pending_open: None,
             wait: Duration::ZERO,
             refresh: REFRESH,
+            rules: None,
+            behind_for: Duration::ZERO,
+            refresh_behind: REFRESH_BEHIND,
+            behind_bound: BEHIND_BOUND,
         }
     }
 }
@@ -330,6 +346,34 @@ impl LeadsView {
     /// tests.
     pub const fn set_refresh(&mut self, list: Duration) {
         self.refresh = list;
+    }
+
+    /// Sets the fast re-read's period and how long it goes on; for tests.
+    pub const fn set_behind(&mut self, every: Duration, bound: Duration) {
+        self.refresh_behind = every;
+        self.behind_bound = bound;
+    }
+
+    /// What the last answer said about the lead rules, if anything:
+    /// whether they are still running, and the advice's message.
+    #[must_use]
+    pub fn rules_note(&self) -> Option<(RulesKind, &str)> {
+        self.rules.as_ref().map(|r| (r.kind, r.message.as_str()))
+    }
+
+    /// The period of the next re-read: fast while the rules are running and
+    /// the fast re-read has not run its bound, else the normal one.
+    fn period(&self) -> Duration {
+        let fast = self
+            .rules
+            .as_ref()
+            .is_some_and(|r| r.kind == RulesKind::Running)
+            && self.behind_for < self.behind_bound;
+        if fast {
+            self.refresh_behind.min(self.refresh)
+        } else {
+            self.refresh
+        }
     }
 
     // --- lines ---------------------------------------------------------------
@@ -411,6 +455,8 @@ impl LeadsView {
         self.selected_id = None;
         self.moved = false;
         self.detail = None;
+        self.rules = None;
+        self.behind_for = Duration::ZERO;
         self.detail_scroll.set(0);
         self.list_offset.set(0);
     }
@@ -443,7 +489,13 @@ pub(crate) fn on_tick(app: &mut App, dt: Duration) -> Cmd<Msg> {
     }
     let v = &mut app.leads;
     v.wait = v.wait.saturating_add(dt);
-    if v.wait >= v.refresh && !v.loading && !v.paged_deep() {
+    if v.rules
+        .as_ref()
+        .is_some_and(|r| r.kind == RulesKind::Running)
+    {
+        v.behind_for = v.behind_for.saturating_add(dt);
+    }
+    if v.wait >= v.period() && !v.loading && !v.paged_deep() {
         return read_all(app);
     }
     Cmd::None
@@ -641,10 +693,15 @@ fn take_page(app: &mut App, page: load::Page) {
     v.loading = false;
     v.read = true;
     match page.result {
-        Ok(listed) => {
+        Ok((listed, rules)) => {
             v.problem = None;
             if !page.append {
                 v.rows.clear();
+                // A later page says nothing new about the rules.
+                if rules.as_ref().map(|r| r.kind) != Some(RulesKind::Running) {
+                    v.behind_for = Duration::ZERO;
+                }
+                v.rules = rules;
             }
             let room = MAX_ROWS.saturating_sub(v.rows.len());
             let mut rows = listed.rows;
@@ -654,6 +711,7 @@ fn take_page(app: &mut App, page: load::Page) {
         }
         Err(why) => {
             v.problem = Some(why);
+            v.rules = None;
             v.more = false;
         }
     }
