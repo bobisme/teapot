@@ -80,7 +80,11 @@ pub trait ChargeLog: Send + Sync {
     /// # Errors
     ///
     /// Why it was not recorded, in words: the request is then not sent.
-    fn charged(&self, charge: &RefCharge) -> Result<(), String>;
+    fn charged<'a>(
+        &'a self,
+        cx: &'a asupersync::Cx,
+        charge: RefCharge,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>;
 }
 
 struct Inner {
@@ -131,8 +135,8 @@ impl Dedicated {
         derived_reference(&self.0.project, &self.0.reference, n)
     }
 
-    pub(crate) fn log(&self, charge: &RefCharge) -> Result<(), String> {
-        self.0.log.charged(charge)
+    pub(crate) async fn log(&self, cx: &asupersync::Cx, charge: RefCharge) -> Result<(), String> {
+        self.0.log.charged(cx, charge).await
     }
 }
 

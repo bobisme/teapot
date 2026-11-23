@@ -103,7 +103,16 @@ pub(crate) trait SessionHost: ProjectCtx {
         SystemClock::shared()
     }
 
+    /// Runs the mutation through publication once its synchronous work starts.
+    fn mutate<R: Send + 'static>(
+        &self,
+        mutation: impl FnOnce(&Self) -> Result<R, CommandError> + Send + 'static,
+    ) -> impl Future<Output = Result<R, CommandError>> + Send {
+        ready(mutation(self))
+    }
+
     /// Runs `job` where writes to `project.db` happen in this context.
+    /// Engine commands call this inside the synchronous mutation leaf.
     fn write<R: Send + 'static>(
         &self,
         job: impl FnOnce(&mut Connection) -> R + Send + 'static,
@@ -226,31 +235,22 @@ impl SessionHost for EngineCtx {
         self.clock.clone()
     }
 
+    async fn mutate<R: Send + 'static>(
+        &self,
+        mutation: impl FnOnce(&Self) -> Result<R, CommandError> + Send + 'static,
+    ) -> Result<R, CommandError> {
+        self.run_mutation(mutation).await
+    }
+
     /// bn-1vwh: the running engine rereads the session the command wrote
     /// (`Sessions::invalidate`), so the next send, `t.sessions.get` and
     /// hook see it (bn-2ife: and `[sessions] default`). The engine drops its in-memory copy of the session (or rereads
-    /// `[sessions] default`). `invalidate` waits for the store writer, so it
-    /// runs on a short-lived thread of its own (the pattern of
-    /// `lua::stop_off_worker`) and is joined before the command answers:
+    /// `[sessions] default`). This runs in the command mutation worker:
     /// the next send already sees the change. bn-2pcb: the declared
     /// logged-out rule comes with it, so the next send judges by what was
     /// written.
     fn changed(&self, session: Option<&SessionName>) {
-        let sessions = self.sessions.sessions().clone();
-        let name = session.cloned();
-        let spawned = std::thread::Builder::new()
-            .name("teapot-sessions-changed".to_owned())
-            .spawn(move || sessions.invalidate(name.as_ref()));
-        match spawned {
-            Ok(handle) => {
-                if handle.join().is_err() {
-                    tracing::error!("sessions: the change was not taken up (the thread panicked)");
-                }
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "sessions: no thread to take up a session change; a restart picks it up");
-            }
-        }
+        self.sessions.sessions().invalidate(session);
     }
 
     fn live_state(&self, session: &SessionName) -> Option<SessionState> {
@@ -285,7 +285,7 @@ impl SessionHost for EngineCtx {
         job: impl FnOnce(&mut Connection) -> R + Send + 'static,
     ) -> Result<R, CommandError> {
         self.capture
-            .run_on_writer(move |conn, _blobs, _gate, _rows| job(conn))
+            .run_on_writer_to_completion(move |conn, _blobs, _gate, _rows| job(conn))
             .map_err(|e| match e {
                 GcError::WriterGone => CommandError::system(
                     "capture-not-running",
@@ -364,6 +364,13 @@ pub(super) fn no_such_session(name: &str) -> CommandError {
     .with_fix("teapot sessions list")
 }
 
+pub(super) fn origins_changed(name: &SessionName) -> CommandError {
+    CommandError::system(
+        "session-changed",
+        format!("the origins of {name} changed while the command was waiting; try again"),
+    )
+}
+
 /// The refusal of the origin rule (exit 1): `what` values with no origin to
 /// send them to. The fix is the one flag to add; the caller says to which
 /// command.
@@ -391,10 +398,24 @@ pub(super) fn declared(config: &Config) -> Result<Sessions, CommandError> {
     config.section::<Sessions>().map_err(|e| config_error(&e))
 }
 
-pub(super) fn save_config(config: &mut Config, sessions: &Sessions) -> Result<(), CommandError> {
+fn save_config(config: &mut Config, sessions: &Sessions) -> Result<(), CommandError> {
     config.set_section(sessions).map_err(|e| config_error(&e))?;
     config.validate().map_err(|e| config_error(&e))?;
     config.save().map_err(|e| config_error(&e))
+}
+
+/// Reads the current declarations after the command takes its mutation turn.
+pub(super) fn edit_declarations<R>(
+    ctx: &impl ProjectCtx,
+    edit: impl FnOnce(&mut Sessions) -> (R, bool),
+) -> Result<R, CommandError> {
+    let mut config = load_config(ctx)?;
+    let mut sessions = declared(&config)?;
+    let (out, changed) = edit(&mut sessions);
+    if changed {
+        save_config(&mut config, &sessions)?;
+    }
+    Ok(out)
 }
 
 pub(super) fn reader(ctx: &impl ProjectCtx) -> Result<Connection, CommandError> {
@@ -571,7 +592,7 @@ fn fill_jar(
 
 // ---- create ---------------------------------------------------------------------------
 
-fn create(
+async fn create(
     ctx: &impl SessionHost,
     args: &SessionsCreateArgs,
 ) -> Result<Reply<SessionWritten>, CommandError> {
@@ -627,7 +648,7 @@ fn create(
         ));
     }
 
-    let mut config = load_config(ctx)?;
+    let config = load_config(ctx)?;
     let mut sessions = declared(&config)?;
     let has_declaration =
         session.login.is_some() || session.logged_out.is_some() || !session.headers().is_empty();
@@ -639,25 +660,36 @@ fn create(
 
     if !args.dry_run {
         let stored = session.clone();
-        ctx.write(move |conn| {
-            store::create(conn, &stored)?;
-            for (secret, value) in &secrets {
-                if let Err(e) = store::set_secret(conn, &stored.name, secret, value, now) {
-                    // Whole or not at all: no session with half its secrets.
-                    let _ = store::remove(conn, &stored.name);
-                    return Err(e);
+        let changed = name.clone();
+        let declaration = has_declaration.then(|| session.clone());
+        ctx.mutate(move |ctx| {
+            ctx.write(move |conn| {
+                store::create(conn, &stored)?;
+                for (secret, value) in &secrets {
+                    if let Err(e) = store::set_secret(conn, &stored.name, secret, value, now) {
+                        // Whole or not at all: no session with half its secrets.
+                        let _ = store::remove(conn, &stored.name);
+                        return Err(e);
+                    }
                 }
+                Ok(())
+            })?
+            .map_err(|e| store_error(&e))?;
+            let saved = declaration.map_or(Ok(()), |declaration| {
+                edit_declarations(ctx, |sessions| {
+                    sessions.declare(&declaration);
+                    ((), true)
+                })
+            });
+            if saved.is_err() {
+                // The row is rolled back so a retry starts clean.
+                let gone = changed.clone();
+                let _ = ctx.write(move |conn| store::remove(conn, &gone));
             }
-            Ok(())
-        })?
-        .map_err(|e| store_error(&e))?;
-        if has_declaration && let Err(e) = save_config(&mut config, &sessions) {
-            // The row is rolled back so a retry starts clean.
-            let gone = session.name.clone();
-            let _ = ctx.write(move |conn| store::remove(conn, &gone));
-            return Err(e);
-        }
-        ctx.changed(Some(&name));
+            ctx.changed(Some(&changed));
+            saved
+        })
+        .await?;
     }
     Ok(Reply::new(written(&session, &secret_names, !args.dry_run))
         .next(format!("teapot sessions show {name}")))
@@ -842,7 +874,34 @@ fn show(
 
 // ---- set ------------------------------------------------------------------------------
 
-fn set(
+fn change_origins(
+    session: &mut Session,
+    replace: Vec<OriginPattern>,
+    add: Vec<OriginPattern>,
+    remove: &[OriginPattern],
+) -> Result<(), CommandError> {
+    let name = &session.name;
+    let mut origins: Vec<OriginPattern> = if replace.is_empty() {
+        session.origins().to_vec()
+    } else {
+        replace
+    };
+    origins.extend(add);
+    for gone in remove {
+        let before = origins.len();
+        origins.retain(|o| o != gone);
+        if origins.len() == before {
+            return Err(CommandError::usage(
+                "no-such-origin",
+                format!("session {name} has no origin {gone}"),
+            )
+            .with_fix(format!("teapot sessions show {name}")));
+        }
+    }
+    session.set_origins(origins).map_err(|e| session_error(&e))
+}
+
+async fn set(
     ctx: &impl SessionHost,
     args: &SessionsSetArgs,
 ) -> Result<Reply<SessionWritten>, CommandError> {
@@ -858,33 +917,15 @@ fn set(
         )
         .with_fix("teapot sessions set --help"));
     }
-    let mut config = load_config(ctx)?;
-    let mut sessions = declared(&config)?;
+    let config = load_config(ctx)?;
+    let sessions = declared(&config)?;
     let conn = reader(ctx)?;
     let mut session = load_session(&conn, &name, &sessions)?;
     let secret_names = store::secret_names(&conn, &name).map_err(|e| store_error(&e))?;
     drop(conn);
 
-    let mut origins: Vec<OriginPattern> = if replace.is_empty() {
-        session.origins().to_vec()
-    } else {
-        replace
-    };
-    origins.extend(add);
-    for gone in &remove {
-        let before = origins.len();
-        origins.retain(|o| o != gone);
-        if origins.len() == before {
-            return Err(CommandError::usage(
-                "no-such-origin",
-                format!("session {name} has no origin {gone}"),
-            )
-            .with_fix(format!("teapot sessions show {name}")));
-        }
-    }
-    session
-        .set_origins(origins)
-        .map_err(|e| session_error(&e))?;
+    let previous_origins = session.origins().to_vec();
+    change_origins(&mut session, replace, add, &remove)?;
     let holds_values = !session.headers().is_empty() || !secret_names.is_empty();
     if edits_origins && holds_values && session.origins().is_empty() {
         return Err(no_origin_for_values(
@@ -898,43 +939,69 @@ fn set(
         ));
     }
     if let Some(login) = &args.login {
-        session.login = if login == NONE_WORD {
-            None
-        } else {
-            Some(MacroName::new(login).map_err(|e| session_error(&e))?)
-        };
+        session.login = (login != NONE_WORD)
+            .then(|| MacroName::new(login))
+            .transpose()
+            .map_err(|e| session_error(&e))?;
     }
     if let Some(rule) = &args.logged_out {
-        session.logged_out = if rule == NONE_WORD {
-            None
-        } else {
-            Some(checked_rule(rule)?)
-        };
+        session.logged_out = (rule != NONE_WORD)
+            .then(|| checked_rule(rule))
+            .transpose()?;
     }
 
     if !args.dry_run {
-        if edits_origins {
-            let (gone, to) = (name.clone(), session.origins().to_vec());
-            ctx.write(move |conn| {
-                let mut stored = store::load(conn, &gone)?
-                    .ok_or_else(|| SessionStoreError::NotFound(gone.to_string()))?;
-                stored.set_origins(to)?;
-                store::save(conn, &stored)
-            })?
-            .map_err(|e| store_error(&e))?;
-        }
-        if args.login.is_some() || args.logged_out.is_some() {
-            let mut table: Declared = sessions.get(&name).cloned().unwrap_or_default();
-            table.login = session.login.as_ref().map(ToString::to_string);
-            table.logged_out = session.logged_out.as_ref().map(|r| r.as_str().to_owned());
-            if table == Declared::default() {
-                sessions.remove(&name);
-            } else {
-                sessions.named.insert(name.to_string(), table);
+        let login = args
+            .login
+            .is_some()
+            .then(|| session.login.as_ref().map(ToString::to_string));
+        let logged_out = args.logged_out.is_some().then(|| {
+            session
+                .logged_out
+                .as_ref()
+                .map(|rule| rule.as_str().to_owned())
+        });
+        let changed = name.clone();
+        let to = session.origins().to_vec();
+        ctx.mutate(move |ctx| {
+            if edits_origins {
+                let gone = changed.clone();
+                ctx.write(move |conn| {
+                    let mut stored = store::load(conn, &gone)
+                        .map_err(|e| store_error(&e))?
+                        .ok_or_else(|| no_such_session(gone.as_str()))?;
+                    if stored.origins() != previous_origins {
+                        return Err(origins_changed(&gone));
+                    }
+                    stored.set_origins(to).map_err(|e| session_error(&e))?;
+                    store::save(conn, &stored).map_err(|e| store_error(&e))
+                })??;
             }
-            save_config(&mut config, &sessions)?;
-        }
-        ctx.changed(Some(&name));
+            let saved = if login.is_some() || logged_out.is_some() {
+                edit_declarations(ctx, |sessions| {
+                    let mut table: Declared = sessions.get(&changed).cloned().unwrap_or_default();
+                    if let Some(login) = login {
+                        table.login = login;
+                    }
+                    if let Some(logged_out) = logged_out {
+                        table.logged_out = logged_out;
+                    }
+                    if table == Declared::default() {
+                        sessions.remove(&changed);
+                    } else {
+                        sessions.named.insert(changed.to_string(), table);
+                    }
+                    ((), true)
+                })
+            } else {
+                Ok(())
+            };
+            if edits_origins || saved.is_ok() {
+                ctx.changed(Some(&changed));
+            }
+            saved
+        })
+        .await?;
     }
     Ok(Reply::new(written(&session, &secret_names, !args.dry_run))
         .next(format!("teapot sessions show {name}")))
@@ -942,7 +1009,7 @@ fn set(
 
 // ---- use ------------------------------------------------------------------------------
 
-fn use_session(
+async fn use_session(
     ctx: &impl SessionHost,
     args: &SessionsUseArgs,
 ) -> Result<Reply<DefaultChange>, CommandError> {
@@ -982,34 +1049,44 @@ fn use_session(
             return Err(no_such_session(name.as_str()));
         }
     }
-    let mut config = load_config(ctx)?;
-    let mut sessions = declared(&config)?;
-    let previous = sessions.default.clone();
+    let config = load_config(ctx)?;
+    let previous = declared(&config)?.default;
     let now_default = chosen.as_ref().map(ToString::to_string);
     let changed = previous != now_default;
-    if changed && !args.dry_run {
-        sessions.default.clone_from(&now_default);
-        save_config(&mut config, &sessions)?;
-        ctx.changed(None);
-    }
+    let config_path = config.path().display().to_string();
+    let previous = if changed && !args.dry_run {
+        let requested = now_default.clone();
+        ctx.mutate(move |ctx| {
+            let previous = edit_declarations(ctx, |sessions| {
+                let changed = sessions.default != requested;
+                (std::mem::replace(&mut sessions.default, requested), changed)
+            })?;
+            ctx.changed(None);
+            Ok(previous)
+        })
+        .await?
+    } else {
+        previous
+    };
+    let saved = previous != now_default && !args.dry_run;
     let reply = Reply::new(DefaultChange {
         default: now_default,
         previous,
-        saved: changed && !args.dry_run,
-        config: config.path().display().to_string(),
+        saved,
+        config: config_path,
     });
     Ok(reply.next("teapot sessions list"))
 }
 
 // ---- remove ---------------------------------------------------------------------------
 
-fn remove(
+async fn remove(
     ctx: &impl SessionHost,
     args: &SessionsRemoveArgs,
 ) -> Result<Reply<SessionRemoved>, CommandError> {
     let name = session_name(&args.name)?;
-    let mut config = load_config(ctx)?;
-    let mut sessions = declared(&config)?;
+    let config = load_config(ctx)?;
+    let sessions = declared(&config)?;
     let conn = reader(ctx)?;
     let session = load_session(&conn, &name, &sessions)?;
     let secrets = store::secret_names(&conn, &name).map_err(|e| store_error(&e))?;
@@ -1017,7 +1094,7 @@ fn remove(
 
     let declaration = sessions.get(&name).is_some();
     let default_cleared = sessions.default.as_deref() == Some(name.as_str());
-    let result = SessionRemoved {
+    let mut result = SessionRemoved {
         name: name.to_string(),
         dry_run: args.dry_run,
         cookies: session.jar.len() as u64,
@@ -1029,27 +1106,40 @@ fn remove(
     if args.dry_run {
         return Ok(Reply::new(result).next(format!("teapot sessions remove {name} --yes")));
     }
-    let gone = name.clone();
-    ctx.write(move |conn| store::remove(conn, &gone))?
-        .map_err(|e| store_error(&e))?;
-    if declaration || default_cleared {
-        sessions.remove(&name);
-        if default_cleared {
-            sessions.default = None;
-        }
-        save_config(&mut config, &sessions)?;
-    }
-    ctx.changed(Some(&name));
-    if default_cleared {
-        // bn-2ife: the project default went with it.
-        ctx.changed(None);
-    }
+    let changed = name.clone();
+    let (declaration, default_cleared) = ctx
+        .mutate(move |ctx| {
+            let gone = changed.clone();
+            ctx.write(move |conn| store::remove(conn, &gone))?
+                .map_err(|e| store_error(&e))?;
+            let mut default_cleared = false;
+            let saved = edit_declarations(ctx, |sessions| {
+                let declaration = sessions.get(&changed).is_some();
+                default_cleared = sessions.default.as_deref() == Some(changed.as_str());
+                sessions.remove(&changed);
+                if default_cleared {
+                    sessions.default = None;
+                }
+                (
+                    (declaration, default_cleared),
+                    declaration || default_cleared,
+                )
+            });
+            ctx.changed(Some(&changed));
+            if default_cleared {
+                ctx.changed(None);
+            }
+            saved
+        })
+        .await?;
+    result.declaration_removed = declaration;
+    result.default_cleared = default_cleared;
     Ok(Reply::new(result).next("teapot sessions list"))
 }
 
 // ---- resume (bn-k64x) -----------------------------------------------------------------
 
-fn resume(
+async fn resume(
     ctx: &impl SessionHost,
     args: &SessionsResumeArgs,
 ) -> Result<Reply<SessionResumed>, CommandError> {
@@ -1076,7 +1166,8 @@ fn resume(
         evidence,
     };
     if was_paused && !args.dry_run {
-        ctx.make_active(&name)?;
+        let changed = name.clone();
+        ctx.mutate(move |ctx| ctx.make_active(&changed)).await?;
         result.resumed = true;
     }
     let text = result.text();
@@ -1098,11 +1189,11 @@ fn resume(
 macro_rules! session_handlers {
     ($ctx:ty) => {
         impl Handler<$ctx> for SessionsCreate {
-            fn run(
+            async fn run(
                 ctx: &$ctx,
                 args: SessionsCreateArgs,
-            ) -> impl Future<Output = Result<Reply<SessionWritten>, CommandError>> + Send {
-                ready(create(ctx, &args))
+            ) -> Result<Reply<SessionWritten>, CommandError> {
+                create(ctx, &args).await
             }
         }
         impl Handler<$ctx> for SessionsList {
@@ -1122,36 +1213,36 @@ macro_rules! session_handlers {
             }
         }
         impl Handler<$ctx> for SessionsSet {
-            fn run(
+            async fn run(
                 ctx: &$ctx,
                 args: SessionsSetArgs,
-            ) -> impl Future<Output = Result<Reply<SessionWritten>, CommandError>> + Send {
-                ready(set(ctx, &args))
+            ) -> Result<Reply<SessionWritten>, CommandError> {
+                set(ctx, &args).await
             }
         }
         impl Handler<$ctx> for SessionsUse {
-            fn run(
+            async fn run(
                 ctx: &$ctx,
                 args: SessionsUseArgs,
-            ) -> impl Future<Output = Result<Reply<DefaultChange>, CommandError>> + Send {
-                ready(use_session(ctx, &args))
+            ) -> Result<Reply<DefaultChange>, CommandError> {
+                use_session(ctx, &args).await
             }
         }
         impl Handler<$ctx> for SessionsRemove {
-            fn run(
+            async fn run(
                 ctx: &$ctx,
                 args: SessionsRemoveArgs,
-            ) -> impl Future<Output = Result<Reply<SessionRemoved>, CommandError>> + Send {
-                ready(remove(ctx, &args))
+            ) -> Result<Reply<SessionRemoved>, CommandError> {
+                remove(ctx, &args).await
             }
         }
         // bn-k64x: sessions resume.
         impl Handler<$ctx> for SessionsResume {
-            fn run(
+            async fn run(
                 ctx: &$ctx,
                 args: SessionsResumeArgs,
-            ) -> impl Future<Output = Result<Reply<SessionResumed>, CommandError>> + Send {
-                ready(resume(ctx, &args))
+            ) -> Result<Reply<SessionResumed>, CommandError> {
+                resume(ctx, &args).await
             }
         }
     };

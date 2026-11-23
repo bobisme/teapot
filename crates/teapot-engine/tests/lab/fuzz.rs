@@ -635,7 +635,7 @@ async fn fuzz(cx: &Cx, ctl: &Ctl, plan: &Plan, max_requests: u64) -> (u64, RunOu
             .expect("the job row");
         })
         .expect("writer");
-    let sink = StoreSink::new(ctl.capture.clone());
+    let sink = StoreSink::new(ctl.capture.clone()).with_simulated_scheduler();
     let env = Env {
         sender: &ctl.sender,
         // The engine's own signatures (a challenge is a challenge).

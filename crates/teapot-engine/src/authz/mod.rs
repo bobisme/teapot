@@ -1072,14 +1072,25 @@ pub fn notes(
 /// Writes result rows through the store writer.
 #[derive(Debug, Clone)]
 pub struct StoreSink {
-    capture: CaptureHandle,
+    writer: crate::capture::EvidenceWriter,
 }
 
 impl StoreSink {
     /// A sink over the engine's capture (`ctx.capture`).
     #[must_use]
     pub const fn new(capture: CaptureHandle) -> Self {
-        Self { capture }
+        Self {
+            writer: crate::capture::EvidenceWriter::new(capture),
+        }
+    }
+
+    /// Completes real store I/O at the virtual lab's calling thread, preserving
+    /// the lab's timing for the retry policy.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn with_simulated_scheduler(mut self) -> Self {
+        self.writer.use_simulated_scheduler();
+        self
     }
 
     /// Writes `rows`. The job's own row is written already (`Jobs::start`);
@@ -1098,8 +1109,9 @@ impl StoreSink {
         for last in [false, true] {
             let batch = Arc::clone(&rows);
             let done = self
-                .capture
-                .run_on_writer(move |conn, _, _, _| teapot_store::authz::insert(conn, &batch))
+                .writer
+                .write(cx, move |conn| teapot_store::authz::insert(conn, &batch))
+                .await
                 .map_err(|e| e.to_string())?;
             match done {
                 Ok(n) => return Ok(n),

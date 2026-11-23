@@ -696,34 +696,41 @@ pub(crate) trait LeadsHost: FindingsHost {
         id: i64,
         scope: DismissScope,
         reason: String,
-    ) -> Result<store::Dismissed, CommandError>;
+    ) -> impl Future<Output = Result<store::Dismissed, CommandError>> + Send;
 }
 
 impl LeadsHost for Offline {
-    fn dismiss_lead(
+    async fn dismiss_lead(
         &self,
         id: i64,
         scope: DismissScope,
         reason: String,
     ) -> Result<store::Dismissed, CommandError> {
         let at = self.clock().now_utc();
-        self.write(move |conn| -> Result<store::Dismissed, LeadError> {
-            let lead = store::get(conn, id)?.ok_or(LeadError::NotFound(id))?;
-            store::dismiss(conn, &Dismissal::of_lead(&lead, scope, reason, at))
-        })?
-        .map_err(|e| lead_error(&e))
+        self.write(move |conn| {
+            let result = store::get(conn, id)
+                .map_err(LeadError::from)
+                .and_then(|lead| lead.ok_or(LeadError::NotFound(id)))
+                .and_then(|lead| {
+                    store::dismiss(conn, &Dismissal::of_lead(&lead, scope, reason, at))
+                });
+            result.map(|done| (done, false)).map_err(|e| lead_error(&e))
+        })
+        .await
     }
 }
 
 impl LeadsHost for EngineCtx {
-    fn dismiss_lead(
+    async fn dismiss_lead(
         &self,
         id: i64,
         scope: DismissScope,
         reason: String,
     ) -> Result<store::Dismissed, CommandError> {
+        let cx = super::writer::current_cx()?;
         self.leads
-            .dismiss(id, scope, reason)
+            .dismiss_async(&cx, id, scope, reason)
+            .await
             .map_err(|e| leads_error(&e))
     }
 }
@@ -737,7 +744,7 @@ fn stored_reason(conn: &Connection, lead: &LeadRow, scope: DismissScope) -> Stri
         .map_or_else(String::new, |d| d.dismissal.reason)
 }
 
-fn dismiss_reply<C: LeadsHost>(
+async fn dismiss_reply<C: LeadsHost>(
     ctx: &C,
     args: &LeadsDismissArgs,
 ) -> Result<Reply<LeadDismissed>, CommandError> {
@@ -748,7 +755,7 @@ fn dismiss_reply<C: LeadsHost>(
     let lead = store::get(&conn, id)
         .map_err(|e| sql_error(&e))?
         .ok_or_else(|| no_such_lead(&plain(args.target.trim())))?;
-    let done = ctx.dismiss_lead(id, scope, reason.clone())?;
+    let done = ctx.dismiss_lead(id, scope, reason.clone()).await?;
     let after = store::get(&conn, id)
         .map_err(|e| sql_error(&e))?
         .ok_or_else(|| no_such_lead(&id.to_string()))?;
@@ -785,15 +792,17 @@ fn dismiss_reply<C: LeadsHost>(
 
 // ---- promote --------------------------------------------------------------------
 
-fn promote_reply(
+async fn promote_reply(
     ctx: &EngineCtx,
     args: &LeadsPromoteArgs,
 ) -> Result<Reply<LeadPromoted>, CommandError> {
     let id = target(&args.target)?;
     let note = bounded_text("note", args.note.as_deref())?;
+    let cx = super::writer::current_cx()?;
     let lead = ctx
         .leads
-        .get(id)
+        .get_async(&cx, id)
+        .await
         .map_err(|e| leads_error(&e))?
         .ok_or_else(|| no_such_lead(&plain(args.target.trim())))?;
     let out = if let (LeadState::Promoted, Some(finding)) = (lead.state, lead.promoted_finding) {
@@ -813,7 +822,8 @@ fn promote_reply(
     } else {
         let promoted = ctx
             .leads
-            .promote(id, note.as_deref())
+            .promote_async(&cx, id, note)
+            .await
             .map_err(|e| leads_error(&e))?;
         LeadPromoted {
             id,
@@ -891,28 +901,28 @@ impl Handler<EngineCtx> for LeadsShow {
 }
 
 impl Handler<Offline> for LeadsDismiss {
-    fn run(
+    async fn run(
         ctx: &Offline,
         args: LeadsDismissArgs,
-    ) -> impl Future<Output = Result<Reply<LeadDismissed>, CommandError>> + Send {
-        ready(dismiss_reply(ctx, &args))
+    ) -> Result<Reply<LeadDismissed>, CommandError> {
+        dismiss_reply(ctx, &args).await
     }
 }
 
 impl Handler<EngineCtx> for LeadsDismiss {
-    fn run(
+    async fn run(
         ctx: &EngineCtx,
         args: LeadsDismissArgs,
-    ) -> impl Future<Output = Result<Reply<LeadDismissed>, CommandError>> + Send {
-        ready(dismiss_reply(ctx, &args))
+    ) -> Result<Reply<LeadDismissed>, CommandError> {
+        dismiss_reply(ctx, &args).await
     }
 }
 
 impl Handler<EngineCtx> for LeadsPromote {
-    fn run(
+    async fn run(
         ctx: &EngineCtx,
         args: LeadsPromoteArgs,
-    ) -> impl Future<Output = Result<Reply<LeadPromoted>, CommandError>> + Send {
-        ready(promote_reply(ctx, &args))
+    ) -> Result<Reply<LeadPromoted>, CommandError> {
+        promote_reply(ctx, &args).await
     }
 }

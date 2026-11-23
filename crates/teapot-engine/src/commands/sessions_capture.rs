@@ -50,8 +50,8 @@ use super::Offline;
 use super::flows::{Written, open_reader, query_error, selector_error, written};
 use super::projects::existing;
 use super::sessions::{
-    SessionHost, declared, load_config, load_session, origin_texts, reader, save_config, sends,
-    session_error, session_name, store_error,
+    SessionHost, declared, edit_declarations, load_config, load_session, origin_texts,
+    origins_changed, reader, sends, session_error, session_name, store_error,
 };
 use crate::engine::EngineCtx;
 use crate::sessions::capture::{
@@ -295,7 +295,7 @@ fn replace_fix(name: &SessionName, flow: FlowId) -> String {
 }
 
 #[allow(clippy::too_many_lines)]
-fn capture_flow(
+async fn capture_flow(
     ctx: &impl SessionHost,
     written: &Written,
     args: &SessionsCaptureArgs,
@@ -328,7 +328,7 @@ fn capture_flow(
     let macros = MacroDir::of(&dir);
     let file = macros.path_of(&mac_name).map_err(|e| macro_error(&e))?;
     let macro_exists = std::fs::symlink_metadata(&file).is_ok();
-    let mut config = load_config(ctx)?;
+    let config = load_config(ctx)?;
     let mut sessions = declared(&config)?;
     let conn = reader(ctx)?;
     let found = store::exists(&conn, name).map_err(|e| store_error(&e))?;
@@ -362,7 +362,8 @@ fn capture_flow(
     drop(conn);
 
     // The origin rule: set when there is none, never widened.
-    let origin_set = session.origins().is_empty();
+    let previous_origins = session.origins().to_vec();
+    let origin_set = previous_origins.is_empty();
     if origin_set {
         let pattern = OriginPattern::parse(&origin).map_err(|e| {
             CommandError::usage("invalid-session", format!("the login's origin: {e}"))
@@ -441,64 +442,79 @@ fn capture_flow(
         })
         .collect();
 
-    let verified_kept;
-    if args.dry_run {
-        verified_kept = false;
+    let verified_kept = if args.dry_run {
+        false
     } else {
         let stored = session.clone();
+        let declaration = session.clone();
+        let changed = name.clone();
+        let macro_name = mac_name.clone();
         let pairs: Vec<(SecretName, StoredSecret)> = secret_names
             .iter()
             .cloned()
             .zip(built.secrets.iter().cloned())
             .collect();
-        ctx.write(move |conn| {
-            if found {
-                store::save(conn, &stored)?;
-            } else {
-                store::create(conn, &stored)?;
-            }
-            for (secret, value) in &pairs {
-                if let Err(e) = store::set_secret(conn, &stored.name, secret, &value.value, now) {
-                    if !found {
-                        let _ = store::remove(conn, &stored.name);
-                    }
-                    return Err(e);
-                }
-            }
-            Ok(())
-        })?
-        .map_err(|e| store_error(&e))?;
-        // A new session's row goes again when a later write fails, so a
-        // retry starts clean.
-        let rollback = || {
-            if !found {
-                let gone = name.clone();
-                let _ = ctx.write(move |conn| store::remove(conn, &gone));
-            }
-        };
         let mode = if args.replace {
             WriteMode::Replace
         } else {
             WriteMode::Create
         };
-        let written = macros.write(&mac, mode, &Redactor::standard(), &values);
-        let written = match written {
-            Ok(m) => m,
-            Err(e) => {
+        ctx.mutate(move |ctx| {
+            ctx.write(move |conn| {
+                if found {
+                    let current = store::load(conn, &stored.name)
+                        .map_err(|e| store_error(&e))?
+                        .ok_or_else(|| super::sessions::no_such_session(stored.name.as_str()))?;
+                    if current.origins() != previous_origins {
+                        return Err(origins_changed(&stored.name));
+                    }
+                    store::save(conn, &stored).map_err(|e| store_error(&e))?;
+                } else {
+                    store::create(conn, &stored).map_err(|e| store_error(&e))?;
+                }
+                for (secret, value) in &pairs {
+                    if let Err(e) = store::set_secret(conn, &stored.name, secret, &value.value, now)
+                    {
+                        if !found {
+                            let _ = store::remove(conn, &stored.name);
+                        }
+                        return Err(store_error(&e));
+                    }
+                }
+                Ok(())
+            })??;
+            // A new session's row goes again when a later write fails, so a
+            // retry starts clean.
+            let rollback = || {
+                if !found {
+                    let gone = changed.clone();
+                    let _ = ctx.write(move |conn| store::remove(conn, &gone));
+                }
+                ctx.changed(Some(&changed));
+            };
+            let written = macros.write(&mac, mode, &Redactor::standard(), &values);
+            let written = match written {
+                Ok(m) => m,
+                Err(e) => {
+                    rollback();
+                    return Err(macro_error(&e));
+                }
+            };
+            if let Err(e) = edit_declarations(ctx, |sessions| {
+                sessions.declare(&declaration);
+                ((), true)
+            }) {
                 rollback();
-                return Err(macro_error(&e));
+                if !found {
+                    let _ = macros.remove(&macro_name);
+                }
+                return Err(e);
             }
-        };
-        verified_kept = written.verified.is_some();
-        if let Err(e) = save_config(&mut config, &sessions) {
-            rollback();
-            if !found {
-                let _ = macros.remove(&mac_name);
-            }
-            return Err(e);
-        }
-        ctx.changed(Some(name));
-    }
+            ctx.changed(Some(&changed));
+            Ok(written.verified.is_some())
+        })
+        .await?
+    };
 
     let result = SessionCaptured {
         name: name.to_string(),
@@ -668,7 +684,7 @@ fn capture_flow(
     }
 }
 
-fn from_flow(
+async fn from_flow(
     ctx: &impl SessionHost,
     written: &Written,
     args: &SessionsCaptureArgs,
@@ -676,10 +692,10 @@ fn from_flow(
     let name = check_args(args)?;
     let from = args.from.as_deref().unwrap_or("@last");
     let flow = resolve_from(&open_reader(ctx)?, written, from)?;
-    capture_flow(ctx, written, args, &name, flow, false)
+    capture_flow(ctx, written, args, &name, flow, false).await
 }
 
-fn offline(
+async fn offline(
     ctx: &Offline,
     written: &Written,
     args: &SessionsCaptureArgs,
@@ -692,7 +708,7 @@ fn offline(
         )
         .with_fix("teapot proxy start --detach"));
     }
-    from_flow(ctx, written, args)
+    from_flow(ctx, written, args).await
 }
 
 /// The highest flow ID now (0 when there is none).
@@ -713,7 +729,7 @@ async fn wait(
     // flow captured when the command arrived.
     let written = written(ctx).await?;
     if !args.wait {
-        return from_flow(ctx, &written, &args);
+        return from_flow(ctx, &written, &args).await;
     }
     let timeout = timeout_of(&args)?;
     let cx = Cx::current().ok_or_else(|| {
@@ -750,7 +766,7 @@ async fn wait(
             if let Ok(loaded) = with_bodies(&flows, flow)
                 && capture::recognise_flow(&loaded).is_some()
             {
-                return capture_flow(ctx, &written, &args, &name, id, true);
+                return capture_flow(ctx, &written, &args, &name, id, true).await;
             }
         }
         if ctx.clock.monotonic() >= deadline {
@@ -776,7 +792,7 @@ impl Handler<Offline> for SessionsCapture {
         args: SessionsCaptureArgs,
     ) -> Result<Reply<SessionCaptured>, CommandError> {
         // Offline there is no writer: `written` is ready at once.
-        offline(ctx, &written(ctx).await?, &args)
+        offline(ctx, &written(ctx).await?, &args).await
     }
 }
 

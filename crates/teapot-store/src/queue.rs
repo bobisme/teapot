@@ -585,7 +585,7 @@ impl Shared {
     }
 
     /// Remove a still-queued call; an already-taken call continues.
-    pub(crate) fn cancel_control(&self, id: u64) {
+    pub(crate) fn cancel_control(&self, id: u64) -> bool {
         let (removed, wake, priority_wake) = {
             let mut state = lock(&self.state);
             let removed = state
@@ -599,6 +599,7 @@ impl Shared {
                 state.priority_waiters.front().map(|(_, w)| w.clone()),
             )
         };
+        let withdrawn = removed.is_some();
         drop(removed);
         if let Some(waker) = wake {
             waker.wake();
@@ -606,6 +607,7 @@ impl Shared {
         if let Some(waker) = priority_wake {
             waker.wake();
         }
+        withdrawn
     }
 
     /// The waiting control call, if any.

@@ -32,6 +32,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::future::{Future, ready};
 use std::str::FromStr;
+use std::sync::Arc;
 
 use teapot_api::commands::macros_record::{
     MAX_FROM, MAX_RECORD_FLOWS, MacroRecorded, MacrosCreate, MacrosCreateArgs, MacrosRecord,
@@ -715,13 +716,14 @@ fn from_session(reference: Option<&str>) -> bool {
     clippy::too_many_lines,
     reason = "the steps of the write in the order the module doc gives them"
 )]
-fn make(
+async fn make(
     ctx: &impl SessionHost,
-    reader: &FlowReader,
+    reader: FlowReader,
     candidates: &[Candidate],
     recording: bool,
     mut tally: Tally,
     make: &Make<'_>,
+    finish: impl FnOnce() + Send + 'static,
 ) -> Result<Reply<MacroRecorded>, CommandError> {
     let rules = Redactor::standard();
     let now = ctx.clock().now_utc();
@@ -743,7 +745,7 @@ fn make(
         )
         .with_fix(format!("{} --replace", make.again)));
     }
-    let flows = step_flows(reader, candidates, recording, &mut tally)?;
+    let flows = step_flows(&reader, candidates, recording, &mut tally)?;
     let session = match &make.session {
         Some(raw) => {
             let name = session_name(raw)?;
@@ -751,6 +753,7 @@ fn make(
         }
         None => None,
     };
+    drop(reader);
     let built = build(
         make.name,
         &flows,
@@ -829,38 +832,45 @@ fn make(
         ));
     }
     if !make.dry_run {
-        if let Some((s, _)) = &session {
-            // The sessions commands' path: one write, then `changed`, so a
-            // running engine drops its copy of the session.
-            ctx.fill(SessionFill {
-                name: s.name.clone(),
-                origins: origins_set,
-                cookies: built.new_cookies.clone(),
-                secrets: built.new_secrets.clone(),
-                now,
-            })?;
-        }
+        let session_updates = session.as_ref().map(|(s, _)| SessionFill {
+            name: s.name.clone(),
+            origins: origins_set,
+            cookies: built.new_cookies.clone(),
+            secrets: built.new_secrets.clone(),
+            now,
+        });
         let mode = if exists {
             WriteMode::Replace
         } else {
             WriteMode::Create
         };
-        dir.write(&built.mac, mode, &rules, &built.secret_values)
-            .map_err(|e| {
+        let mac = built.mac;
+        let secret_values = built.secret_values;
+        let has_new_secrets = !built.new_secrets.is_empty();
+        let secret_names = built.secret_names;
+        ctx.mutate(move |ctx| {
+            if let Some(fill) = session_updates {
+                ctx.fill(fill)?;
+            }
+            dir.write(&mac, mode, &rules, &secret_values).map_err(|e| {
                 let error = macros_dir_error(&e);
-                if built.new_secrets.is_empty() {
-                    error
-                } else {
+                if has_new_secrets {
                     CommandError::refused(
                         "macro-not-written",
                         format!(
                             "{} (the session's new secrets were stored: {})",
                             error.message(),
-                            built.secret_names.join(", ")
+                            secret_names.join(", ")
                         ),
                     )
+                } else {
+                    error
                 }
             })?;
+            finish();
+            Ok(())
+        })
+        .await?;
         view.written = true;
     }
     let mut reply = Reply::new(view);
@@ -950,9 +960,9 @@ fn record(ctx: &EngineCtx, args: &MacrosRecordArgs) -> Result<Reply<RecordingVie
 // ---- stop -----------------------------------------------------------------------
 
 /// `stop` in `ctx` (the engine's), with its recording slot `recorder`.
-fn stop(
+async fn stop(
     ctx: &impl SessionHost,
-    recorder: &Recorder,
+    recorder: &Arc<Recorder>,
     args: &MacrosStopArgs,
 ) -> Result<Reply<MacroRecorded>, CommandError> {
     let Some(recording) = recorder.current() else {
@@ -1015,16 +1025,25 @@ fn stop(
         flows: total,
         cut: span.cut,
     };
-    let reply = make(ctx, &reader, &span.candidates, true, tally, &options)?;
-    if !args.dry_run {
-        recorder.end(&recording);
-    }
-    Ok(reply)
+    let recorder = Arc::clone(recorder);
+    let ended = recording.clone();
+    make(
+        ctx,
+        reader,
+        &span.candidates,
+        true,
+        tally,
+        &options,
+        move || {
+            recorder.end(&ended);
+        },
+    )
+    .await
 }
 
 // ---- create ---------------------------------------------------------------------
 
-fn create(
+async fn create(
     ctx: &impl SessionHost,
     args: &MacrosCreateArgs,
 ) -> Result<Reply<MacroRecorded>, CommandError> {
@@ -1050,7 +1069,16 @@ fn create(
         flows: candidates.len(),
         cut: None,
     };
-    let reply = make(ctx, &reader, &candidates, false, Tally::default(), &options)?;
+    let reply = make(
+        ctx,
+        reader,
+        &candidates,
+        false,
+        Tally::default(),
+        &options,
+        || {},
+    )
+    .await?;
     // bn-32pm: the steps are in flow order (later steps use values from
     // earlier answers); say so when the order given was another.
     let given = given_order(&args.from);
@@ -1100,22 +1128,22 @@ impl Handler<EngineCtx> for MacrosRecord {
 }
 
 impl Handler<EngineCtx> for MacrosStop {
-    fn run(
+    async fn run(
         ctx: &EngineCtx,
         args: MacrosStopArgs,
-    ) -> impl Future<Output = Result<Reply<MacroRecorded>, CommandError>> + Send {
-        ready(stop(ctx, &ctx.macro_recorder, &args))
+    ) -> Result<Reply<MacroRecorded>, CommandError> {
+        stop(ctx, &ctx.macro_recorder, &args).await
     }
 }
 
 macro_rules! create_handler {
     ($ctx:ty) => {
         impl Handler<$ctx> for MacrosCreate {
-            fn run(
+            async fn run(
                 ctx: &$ctx,
                 args: MacrosCreateArgs,
-            ) -> impl Future<Output = Result<Reply<MacroRecorded>, CommandError>> + Send {
-                ready(create(ctx, &args))
+            ) -> Result<Reply<MacroRecorded>, CommandError> {
+                create(ctx, &args).await
             }
         }
     };

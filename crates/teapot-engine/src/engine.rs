@@ -345,6 +345,9 @@ impl Started {
 /// into the connections' [`MinterSlot`].
 #[derive(Debug)]
 pub struct EngineCtx {
+    /// Shared context for synchronous command mutation leaves.
+    self_ref: std::sync::Weak<Self>,
+    pub(crate) mutations: crate::commands::writer::Mutations,
     /// The engine instance ID.
     pub instance: String,
     /// The project ID.
@@ -474,7 +477,7 @@ pub struct EngineCtx {
     // bn-1752: the macro recording mark (`crate::macros::record`).
     /// The macro being recorded (`macros record`, bn-1752): one at a time,
     /// lost when the engine stops.
-    pub macro_recorder: crate::macros::record::Recorder,
+    pub macro_recorder: Arc<crate::macros::record::Recorder>,
 
     // bn-ouw4: the listener mode (`crate::modes`).
     /// The listener mode the engine runs in, from `--mode` or `proxy.mode`.
@@ -537,6 +540,17 @@ pub struct ListenerStatus {
 }
 
 impl EngineCtx {
+    pub(crate) async fn run_mutation<R: Send + 'static>(
+        &self,
+        mutation: impl FnOnce(&Self) -> Result<R, CommandError> + Send + 'static,
+    ) -> Result<R, CommandError> {
+        let engine = self
+            .self_ref
+            .upgrade()
+            .ok_or_else(|| CommandError::system("engine-stopping", "the engine is stopping"))?;
+        self.mutations.run(move || mutation(&engine)).await
+    }
+
     /// The runtime and listener part of `proxy status`.
     #[must_use]
     pub fn listener_status(&self) -> ListenerStatus {
@@ -697,6 +711,9 @@ pub enum EngineError {
     /// The command registry could not be built (a bug in a registration).
     #[error(transparent)]
     Registry(#[from] RegistryError),
+    /// The command mutation worker could not be started.
+    #[error("cannot start the command mutation worker: {0}")]
+    CommandWriter(io::Error),
     /// The control socket could not be bound.
     #[error(transparent)]
     Control(#[from] ServerError),
@@ -1224,7 +1241,11 @@ pub fn run(
             .unwrap_or_default(),
     ));
 
-    let engine_ctx = Arc::new(EngineCtx {
+    let (command_worker, mutations) =
+        crate::commands::writer::Worker::start().map_err(EngineError::CommandWriter)?;
+    let engine_ctx = Arc::new_cyclic(|weak| EngineCtx {
+        self_ref: weak.clone(),
+        mutations,
         instance: instance.clone(),
         project_id,
         listener: bound.addr,
@@ -1290,7 +1311,7 @@ pub fn run(
         // bn-175c: the challenge matcher.
         challenges,
         // bn-1752: the macro recording mark.
-        macro_recorder: crate::macros::record::Recorder::default(),
+        macro_recorder: Arc::default(),
 
         // bn-ouw4: the listener mode.
         mode: listener_mode,
@@ -1640,6 +1661,9 @@ pub fn run(
             asupersync::time::sleep(cx.now(), linger).await;
         }
 
+        // The engine caller joins the last started command mutation before
+        // closing the session registry and the capture writer it may use.
+        drop(command_worker);
         // bn-wef0: the sessions' last changes are written while the writer
         // still runs (`crate::sessions::Sessions::stop`; nothing sends now).
         lua_ctx.sessions.sessions().stop();

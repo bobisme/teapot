@@ -17,6 +17,10 @@
 //! 127.0.0.1.
 
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::process::Stdio;
 
 use serde_json::Value;
 use teapot_engine::allocator::spender::{Charge, SpendChargesRequest, StateDir};
@@ -321,6 +325,92 @@ fn a_failed_send_is_charged_one_and_used_one() {
     let found = w.found("cut-off");
     assert_eq!(found["state"], "failed", "{found:#}");
     one_established_charge(&found);
+}
+
+#[test]
+fn a_debit_whose_charge_cannot_be_recorded_never_reaches_the_origin() {
+    let w = World::new();
+    let witness_dir = w.root().join("state/hallpass");
+    fs::create_dir_all(&witness_dir).expect("witness directory");
+    fs::set_permissions(&witness_dir, fs::Permissions::from_mode(0o700))
+        .expect("private witness directory");
+    let witness = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(witness_dir.join(format!("{PASS_ID}.lock")))
+        .expect("witness lock");
+    witness.lock().expect("hold the debit");
+    let send = w
+        .command(&[
+            "requests",
+            "send",
+            "GET",
+            &w.url("/health"),
+            "--ref",
+            "fail-charge",
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start the referenced send");
+    w.wait_lookup("fail-charge", |l| {
+        l["state"] == "in-progress" && l["evidence"]["last_recorded"] == "recorded"
+    });
+    let conn = teapot_store::annotate::Connection::open(w.dir().db_path()).expect("open");
+    conn.busy_timeout(GUARD).expect("busy");
+    let pass: (String, String) = conn
+        .query_row(
+            "SELECT pass_id, pass_path FROM send_refs WHERE ref = 'fail-charge'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("dedicated record");
+    // The send already chose its dedicated debit. Make only its charge
+    // append fail while leaving the reference writable for its refusal.
+    conn.execute(
+        "UPDATE send_refs SET accounting = 'not-metered', pass_id = NULL, pass_path = NULL
+         WHERE ref = 'fail-charge'",
+        [],
+    )
+    .expect("refuse the charge append");
+    witness.unlock().expect("release the debit");
+    let reply = send.wait_with_output().expect("send reply");
+    let value: Value = serde_json::from_slice(&reply.stderr).expect("reply JSON");
+    assert_eq!(reply.status.code(), Some(2), "{value:#}");
+    assert_eq!(value["error"]["reason"], "ref-unrecorded", "{value:#}");
+    assert_eq!(w.origin.count(), 0);
+    conn.execute(
+        "UPDATE send_refs SET accounting = 'dedicated', pass_id = ?1, pass_path = ?2
+         WHERE ref = 'fail-charge'",
+        [pass.0, pass.1],
+    )
+    .expect("restore the pass identity for receipt lookup");
+    drop(conn);
+    let found = w.found("fail-charge");
+    assert_eq!(found["state"], "refused", "{found:#}");
+    let a = accounting(&found);
+    assert_eq!(a["units"]["charged"], 1, "{found:#}");
+    assert_eq!(a["units"]["used"], 0, "{found:#}");
+    assert_eq!(a["charges"][0]["recorded"], false, "{found:#}");
+    assert_eq!(a["charges"][0]["receipt"], "found", "{found:#}");
+
+    // Fence the listener's accept queue. The first connection it accepts
+    // must be this one, even if an early dial sent no HTTP bytes.
+    let mut fence = TcpStream::connect(("127.0.0.1", w.origin.port)).expect("dial fence");
+    fence.set_read_timeout(Some(GUARD)).expect("read guard");
+    fence
+        .write_all(b"GET /accounting-fence HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .expect("send fence");
+    fence
+        .read_exact(&mut [0])
+        .expect("the origin accepted the fence");
+    assert_eq!(
+        w.origin.connections(),
+        1,
+        "the referenced send dialed early"
+    );
 }
 
 /// Window: hallpass recorded the debit and the send's record did not get to

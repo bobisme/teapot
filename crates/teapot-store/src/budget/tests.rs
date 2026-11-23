@@ -1005,3 +1005,73 @@ fn a_collection_needs_a_running_writer() {
         Err(GcError::WriterGone)
     ));
 }
+
+const CLAIM_GUARD: Duration = Duration::from_secs(10);
+
+fn submit_reply<R: Send + 'static>(
+    capture: &CaptureHandle,
+    work: impl FnOnce() -> R + Send + 'static,
+) -> (ControlGuard, Receiver<R>) {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let job = crate::writer::WriterJob::new(move |_, _| {
+        let _ = tx.try_send(work());
+    });
+    let admission = capture
+        .inner
+        .core()
+        .writer
+        .as_ref()
+        .expect("writer")
+        .job_admission(job, false);
+    (admission.wait(CLAIM_GUARD).expect("admitted"), rx)
+}
+
+#[test]
+fn completion_deadline_withdraws_a_queued_job_and_releases_its_captures() {
+    let rig = rig();
+    let capture = rig.start();
+    let handle = capture.handle();
+    let (entered, started) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let (_hold, holder) = submit_reply(&handle, move || {
+        entered.send(()).expect("writer entered");
+        held.recv_timeout(CLAIM_GUARD).expect("release writer");
+    });
+    started.recv_timeout(CLAIM_GUARD).expect("writer held");
+    let (called, was_called) = std::sync::mpsc::channel();
+    let (guard, reply) = submit_reply(&handle, move || {
+        called.send(()).expect("job should have been withdrawn");
+    });
+
+    // Drive the deadline branch while the job is still queued.
+    assert!(matches!(
+        claimed_reply(&reply, guard),
+        Err(GcError::Timeout)
+    ));
+    assert_eq!(was_called.try_recv(), Err(TryRecvError::Disconnected));
+    release.send(()).expect("release writer");
+    holder.recv_timeout(CLAIM_GUARD).expect("holder replied");
+}
+
+#[test]
+fn completion_deadline_reaps_the_result_of_an_already_claimed_job() {
+    let rig = rig();
+    let capture = rig.start();
+    let (entered, started) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let (guard, reply) = submit_reply(&capture.handle(), move || {
+        entered.send(()).expect("writer entered");
+        held.recv_timeout(CLAIM_GUARD).expect("release claimed job");
+        42
+    });
+    started
+        .recv_timeout(CLAIM_GUARD)
+        .expect("writer claimed job");
+    std::thread::scope(|scope| {
+        // Drive the same deadline branch after the queue has handed off
+        // the job. The caller now needs the actual result.
+        let caller = scope.spawn(move || claimed_reply(&reply, guard));
+        release.send(()).expect("release writer");
+        assert_eq!(caller.join().expect("caller").expect("claimed reply"), 42);
+    });
+}

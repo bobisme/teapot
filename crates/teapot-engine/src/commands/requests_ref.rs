@@ -59,8 +59,10 @@
 
 use std::collections::HashSet;
 use std::future::{Future, ready};
+use std::pin::Pin;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
+use asupersync::Cx;
 use teapot_api::commands::requests::{
     LookupAccounting, LookupCharge, LookupEvidence, LookupFlow, LookupPass, LookupUnits,
     RequestsLookup, RequestsLookupArgs, SendLookup, check_ref,
@@ -77,6 +79,7 @@ use super::Offline;
 use super::findings::reader;
 use super::projects::existing;
 use crate::allocator::{ChargeLog, Dedicated, Spender, UnitSource, dedicated};
+use crate::capture::writer_wait;
 use crate::clock::SharedClock;
 use crate::engine::EngineCtx;
 use crate::replay::{Outcome, Replayed};
@@ -178,13 +181,23 @@ struct ChargeWriter {
 }
 
 impl ChargeLog for ChargeWriter {
-    fn charged(&self, charge: &RefCharge) -> Result<(), String> {
+    fn charged<'a>(
+        &'a self,
+        cx: &'a Cx,
+        charge: RefCharge,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         let reference = self.reference.clone();
-        let charge = charge.clone();
-        self.capture
-            .run_on_writer(move |conn, _, _, _| store::charge(conn, &reference, &charge))
+        Box::pin(async move {
+            writer_wait(
+                cx,
+                self.capture.run_on_writer_async(move |conn, _, _, _| {
+                    store::charge(conn, &reference, &charge)
+                }),
+            )
+            .await
             .map_err(|e| writer_error(&e, "charged").message().to_owned())?
             .map_err(|e| e.to_string())
+        })
     }
 }
 
@@ -196,7 +209,11 @@ impl Ledger {
     /// `ref-in-use` (exit 4) when it is recorded or being sent;
     /// `capture-not-running` or `writer-busy` (exit 2) when the store
     /// cannot take it. Nothing is sent in any of these.
-    pub(crate) fn record(ctx: &EngineCtx, reference: &str) -> Result<Self, CommandError> {
+    pub(crate) async fn record(
+        cx: &Cx,
+        ctx: &EngineCtx,
+        reference: &str,
+    ) -> Result<Self, CommandError> {
         check_ref(reference)?;
         let key = (ctx.instance.clone(), reference.to_owned());
         if !in_flight().insert(key.clone()) {
@@ -220,12 +237,14 @@ impl Ledger {
             )),
             Accounting::NoPass | Accounting::NotMetered => UnitSource::Shared,
         };
-        let written = ctx
-            .capture
-            .run_on_writer(move |conn, _, _, _| {
+        let written = writer_wait(
+            cx,
+            ctx.capture.run_on_writer_async(move |conn, _, _, _| {
                 store::record_with(conn, &owned, &engine, at, &accounting)
-            })
-            .map_err(|e| writer_error(&e, "recorded"))?;
+            }),
+        )
+        .await
+        .map_err(|e| writer_error(&e, "recorded"))?;
         match written {
             Ok(()) => Ok(Self {
                 capture: ctx.capture.clone(),
@@ -246,27 +265,35 @@ impl Ledger {
         self.units.clone()
     }
 
-    fn write(
+    async fn write(
         &self,
+        cx: &Cx,
         what: &str,
         job: impl FnOnce(&Connection, &str, i64) -> Result<(), RefError> + Send + 'static,
     ) -> Result<(), CommandError> {
         let reference = self.reference.clone();
         let at = ns(self.clock.now_utc());
-        self.capture
-            .run_on_writer(move |conn, _, _, _| job(conn, &reference, at))
-            .map_err(|e| writer_error(&e, what))?
-            .map_err(|e| ref_error(&e))
+        writer_wait(
+            cx,
+            self.capture
+                .run_on_writer_async(move |conn, _, _, _| job(conn, &reference, at)),
+        )
+        .await
+        .map_err(|e| writer_error(&e, what))?
+        .map_err(|e| ref_error(&e))
     }
 
     /// An error of `send_prepared` after request bytes were written (a
     /// raced request aborted part-written): `failed` with its reason, as
     /// the error's advice when it cannot be written.
-    pub(crate) fn failed(&self, error: CommandError) -> CommandError {
+    pub(crate) async fn failed(&self, cx: &Cx, error: CommandError) -> CommandError {
         let reason = error.reason().to_owned();
-        match self.write("recorded as failed", move |conn, r, at| {
-            store::fail(conn, r, &[], 1, &reason, at)
-        }) {
+        match self
+            .write(cx, "recorded as failed", move |conn, r, at| {
+                store::fail(conn, r, &[], 1, &reason, at)
+            })
+            .await
+        {
             Ok(()) => error,
             Err(e) => error.with_advice(not_recorded(&self.reference, "failure", &e)),
         }
@@ -275,11 +302,14 @@ impl Ledger {
     /// Step 2: no byte of the request was written to the target, for
     /// `reason`. A failure to write it is an advice on the refusal, which
     /// is returned anyway.
-    pub(crate) fn refused(&self, error: CommandError) -> CommandError {
+    pub(crate) async fn refused(&self, cx: &Cx, error: CommandError) -> CommandError {
         let reason = error.reason().to_owned();
-        match self.write("refused", move |conn, r, at| {
-            store::refuse(conn, r, &reason, at)
-        }) {
+        match self
+            .write(cx, "refused", move |conn, r, at| {
+                store::refuse(conn, r, &reason, at)
+            })
+            .await
+        {
             Ok(()) => error,
             Err(e) => error.with_advice(not_recorded(&self.reference, "refusal", &e)),
         }
@@ -291,10 +321,11 @@ impl Ledger {
     ///
     /// The store's error, as `ref-unrecorded`: the caller drops the send
     /// unsent.
-    pub(crate) fn dispatching(&self) -> Result<(), CommandError> {
-        self.write("recorded as dispatching", |conn, r, at| {
+    pub(crate) async fn dispatching(&self, cx: &Cx) -> Result<(), CommandError> {
+        self.write(cx, "recorded as dispatching", |conn, r, at| {
             store::dispatching(conn, r, 1, at)
         })
+        .await
         .map_err(|e| {
             CommandError::system(
                 "ref-unrecorded",
@@ -310,7 +341,7 @@ impl Ledger {
     /// Step 4: every hop, once the store committed the flows. `None` when it
     /// was written; otherwise the advice that says it was not (the send
     /// happened, so its result is returned anyway).
-    pub(crate) fn completed(&self, replayed: &Replayed) -> Option<Advice> {
+    pub(crate) async fn completed(&self, cx: &Cx, replayed: &Replayed) -> Option<Advice> {
         let hops: Vec<RefHop> = replayed
             .hops
             .iter()
@@ -325,7 +356,7 @@ impl Ledger {
             })
             .collect();
         let tag = store::tag_of(&self.reference);
-        self.write("recorded as completed", move |conn, r, at| {
+        self.write(cx, "recorded as completed", move |conn, r, at| {
             // One unit per flow the send wrote: every hop, and the first
             // send before a retry after a login (each carries the tag).
             let tagged: i64 = conn.query_row(
@@ -347,6 +378,7 @@ impl Ledger {
                 |reason| store::fail(conn, r, &hops, used, reason, at),
             )
         })
+        .await
         .err()
         .map(|e| not_recorded(&self.reference, "completion", &e))
     }

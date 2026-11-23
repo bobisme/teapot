@@ -44,6 +44,8 @@ pub const GUARD: Duration = Duration::from_secs(45);
 /// What the origin saw, shared with its threads.
 #[derive(Default)]
 struct Seen {
+    /// Accepted TCP connections, including ones that send no HTTP bytes.
+    connections: AtomicUsize,
     /// The request line of every HTTP request, in arrival order.
     requests: Mutex<Vec<String>>,
     /// Connections that opened with a TLS record.
@@ -77,6 +79,7 @@ impl Origin {
             while !shared.stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        shared.connections.fetch_add(1, Ordering::SeqCst);
                         let seen = Arc::clone(&shared);
                         std::thread::spawn(move || handle(stream, &seen, port));
                     }
@@ -96,6 +99,10 @@ impl Origin {
 
     pub fn count(&self) -> usize {
         self.seen.requests.lock().expect("seen").len()
+    }
+
+    pub fn connections(&self) -> usize {
+        self.seen.connections.load(Ordering::SeqCst)
     }
 
     pub fn requests(&self) -> Vec<String> {
@@ -1033,6 +1040,11 @@ fn a_kill_after_the_response_before_it_is_stored_reads_uncertain() {
     let w = World::new();
     let mut send = w.send_in_background(&["GET", &w.url("/slow"), "--ref", "late"]);
     wait_for("the request at the origin", || w.origin.count() == 1);
+    let at_origin = w.found("late");
+    assert_eq!(
+        at_origin["accounting"]["charges"][0]["recorded"], true,
+        "{at_origin:#}"
+    );
     w.wait_lookup("late", |l| {
         l["state"] == "in-progress" && !flow_ids(l).is_empty()
     });

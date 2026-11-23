@@ -84,30 +84,27 @@ pub(crate) trait FindingsHost: ProjectCtx {
         SystemClock::shared()
     }
 
-    /// Runs `job` where writes to `project.db` happen in this context.
+    /// Writes to `project.db`. The flag says whether the open counts changed.
     fn write<R: Send + 'static>(
         &self,
-        job: impl FnOnce(&mut Connection) -> R + Send + 'static,
-    ) -> Result<R, CommandError>;
-
-    /// Findings were dismissed: a running engine refreshes the counts of its
-    /// header. Offline there is none.
-    fn changed(&self) {}
+        job: impl FnOnce(&mut Connection) -> Result<(R, bool), CommandError> + Send + 'static,
+    ) -> impl Future<Output = Result<R, CommandError>> + Send;
 }
 
 impl FindingsHost for Offline {
     fn write<R: Send + 'static>(
         &self,
-        job: impl FnOnce(&mut Connection) -> R + Send + 'static,
-    ) -> Result<R, CommandError> {
-        let dir = existing(self)?;
-        let lock = EngineLock::acquire(
-            &dir.lock_path(),
-            &format!("findings-{}", std::process::id()),
-        )
-        .map_err(|e| lock_error(&e))?;
-        let mut conn = open::open_write(&dir, &lock).map_err(|e| open_error(&e))?;
-        Ok(job(&mut conn))
+        job: impl FnOnce(&mut Connection) -> Result<(R, bool), CommandError> + Send + 'static,
+    ) -> impl Future<Output = Result<R, CommandError>> + Send {
+        ready(existing(self).and_then(|dir| {
+            let lock = EngineLock::acquire(
+                &dir.lock_path(),
+                &format!("findings-{}", std::process::id()),
+            )
+            .map_err(|e| lock_error(&e))?;
+            let mut conn = open::open_write(&dir, &lock).map_err(|e| open_error(&e))?;
+            job(&mut conn).map(|(out, _)| out)
+        }))
     }
 }
 
@@ -116,12 +113,20 @@ impl FindingsHost for EngineCtx {
         self.clock.clone()
     }
 
-    fn write<R: Send + 'static>(
+    async fn write<R: Send + 'static>(
         &self,
-        job: impl FnOnce(&mut Connection) -> R + Send + 'static,
+        job: impl FnOnce(&mut Connection) -> Result<(R, bool), CommandError> + Send + 'static,
     ) -> Result<R, CommandError> {
-        self.capture
-            .run_on_writer(move |conn, _blobs, _gate, _rows| job(conn))
+        let cx = super::writer::current_cx()?;
+        let findings = self.findings.clone();
+        crate::capture::writer_wait(&cx, self.capture.run_on_writer_async(move |conn, _, _, _| {
+            let (out, changed) = job(conn)?;
+            if changed && let Err(e) = findings.refresh_counts_from(conn) {
+                tracing::warn!(error = %e, "findings: the open counts were not refreshed after a change");
+            }
+            Ok(out)
+        }))
+            .await
             .map_err(|e| match e {
                 GcError::WriterGone => CommandError::system(
                     "capture-not-running",
@@ -133,15 +138,7 @@ impl FindingsHost for EngineCtx {
                     "the store writer did not take the change in time; try again",
                 ),
                 GcError::Blob(e) => CommandError::system("store-error", e.to_string()),
-            })
-    }
-
-    /// The header count follows a dismissal (bn-89xq's recorder rereads the
-    /// open counts by severity from the store).
-    fn changed(&self) {
-        if let Err(e) = self.findings.refresh_counts() {
-            tracing::warn!(error = %e, "findings: the open counts were not refreshed after a dismissal");
-        }
+            })?
     }
 }
 
@@ -1075,7 +1072,7 @@ enum Dismissal {
     Done(FindingRow),
 }
 
-fn dismiss_reply<C: FindingsHost>(
+async fn dismiss_reply<C: FindingsHost>(
     ctx: &C,
     args: &FindingsDismissArgs,
 ) -> Result<Reply<FindingDismissed>, CommandError> {
@@ -1094,26 +1091,25 @@ fn dismiss_reply<C: FindingsHost>(
     }
     let wanted = target(&args.target)?;
     let now = ctx.clock().now_utc();
-    let done = ctx.write(move |conn| -> Result<Dismissal, CommandError> {
-        let Some(row) = find(conn, &wanted)? else {
-            return Ok(Dismissal::Missing);
-        };
-        if row.state == FindingState::Dismissed {
-            return Ok(Dismissal::Already(row));
-        }
-        store::dismiss(conn, row.id, &reason, now)
-            .map_err(|e| finding_error(&e))?
-            .map(Dismissal::Done)
-            .ok_or_else(|| no_such_finding(&row.id.to_string()))
-    })??;
+    let done = ctx
+        .write(move |conn| {
+            let Some(row) = find(conn, &wanted)? else {
+                return Ok((Dismissal::Missing, false));
+            };
+            if row.state == FindingState::Dismissed {
+                return Ok((Dismissal::Already(row), false));
+            }
+            store::dismiss(conn, row.id, &reason, now)
+                .map_err(|e| finding_error(&e))?
+                .map(|row| (Dismissal::Done(row), true))
+                .ok_or_else(|| no_such_finding(&row.id.to_string()))
+        })
+        .await?;
     let (row, changed) = match done {
         Dismissal::Missing => return Err(no_such_finding(&plain(args.target.trim()))),
         Dismissal::Already(row) => (row, false),
         Dismissal::Done(row) => (row, true),
     };
-    if changed {
-        ctx.changed();
-    }
     let kept = row.dismissed_reason.clone().unwrap_or_default();
     let result = if changed {
         "dismissed".to_owned()
@@ -1250,7 +1246,7 @@ fn move_in_store(
         .ok_or_else(|| no_such_finding(&row.id.to_string()))
 }
 
-fn state_reply<C: FindingsHost>(
+async fn state_reply<C: FindingsHost>(
     ctx: &C,
     args: &FindingsStateArgs,
     step: Move,
@@ -1273,7 +1269,13 @@ fn state_reply<C: FindingsHost>(
     }
     let wanted = target(&args.target)?;
     let given = reason.clone();
-    let moved = ctx.write(move |conn| move_in_store(conn, &wanted, step, &reason))??;
+    let moved = ctx
+        .write(move |conn| {
+            let moved = move_in_store(conn, &wanted, step, &reason)?;
+            let changed = matches!(moved, Moved::Done(..));
+            Ok((moved, changed))
+        })
+        .await?;
     let (row, previous, changed) = match moved {
         Moved::Missing => return Err(no_such_finding(&plain(args.target.trim()))),
         Moved::Dismissed(row) => {
@@ -1292,9 +1294,6 @@ fn state_reply<C: FindingsHost>(
         }
         Moved::Done(row, before) => (row, before, true),
     };
-    if changed {
-        ctx.changed();
-    }
     let mask = Mask::new(true);
     let kept = if changed {
         Some(given)
@@ -1336,38 +1335,38 @@ fn state_reply<C: FindingsHost>(
 // ---- Handlers -------------------------------------------------------------------
 
 impl Handler<Offline> for FindingsFix {
-    fn run(
+    async fn run(
         ctx: &Offline,
         args: FindingsStateArgs,
-    ) -> impl Future<Output = Result<Reply<FindingStateChanged>, CommandError>> + Send {
-        ready(state_reply(ctx, &args, Move::Fix))
+    ) -> Result<Reply<FindingStateChanged>, CommandError> {
+        state_reply(ctx, &args, Move::Fix).await
     }
 }
 
 impl Handler<EngineCtx> for FindingsFix {
-    fn run(
+    async fn run(
         ctx: &EngineCtx,
         args: FindingsStateArgs,
-    ) -> impl Future<Output = Result<Reply<FindingStateChanged>, CommandError>> + Send {
-        ready(state_reply(ctx, &args, Move::Fix))
+    ) -> Result<Reply<FindingStateChanged>, CommandError> {
+        state_reply(ctx, &args, Move::Fix).await
     }
 }
 
 impl Handler<Offline> for FindingsReopen {
-    fn run(
+    async fn run(
         ctx: &Offline,
         args: FindingsStateArgs,
-    ) -> impl Future<Output = Result<Reply<FindingStateChanged>, CommandError>> + Send {
-        ready(state_reply(ctx, &args, Move::Reopen))
+    ) -> Result<Reply<FindingStateChanged>, CommandError> {
+        state_reply(ctx, &args, Move::Reopen).await
     }
 }
 
 impl Handler<EngineCtx> for FindingsReopen {
-    fn run(
+    async fn run(
         ctx: &EngineCtx,
         args: FindingsStateArgs,
-    ) -> impl Future<Output = Result<Reply<FindingStateChanged>, CommandError>> + Send {
-        ready(state_reply(ctx, &args, Move::Reopen))
+    ) -> Result<Reply<FindingStateChanged>, CommandError> {
+        state_reply(ctx, &args, Move::Reopen).await
     }
 }
 
@@ -1408,19 +1407,19 @@ impl Handler<EngineCtx> for FindingsShow {
 }
 
 impl Handler<Offline> for FindingsDismiss {
-    fn run(
+    async fn run(
         ctx: &Offline,
         args: FindingsDismissArgs,
-    ) -> impl Future<Output = Result<Reply<FindingDismissed>, CommandError>> + Send {
-        ready(dismiss_reply(ctx, &args))
+    ) -> Result<Reply<FindingDismissed>, CommandError> {
+        dismiss_reply(ctx, &args).await
     }
 }
 
 impl Handler<EngineCtx> for FindingsDismiss {
-    fn run(
+    async fn run(
         ctx: &EngineCtx,
         args: FindingsDismissArgs,
-    ) -> impl Future<Output = Result<Reply<FindingDismissed>, CommandError>> + Send {
-        ready(dismiss_reply(ctx, &args))
+    ) -> Result<Reply<FindingDismissed>, CommandError> {
+        dismiss_reply(ctx, &args).await
     }
 }

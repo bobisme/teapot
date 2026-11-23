@@ -255,7 +255,9 @@ impl Persist for WriterPersist {
         let wanted = name.clone();
         let row = self
             .capture
-            .run_on_writer(move |conn, _, _, _| teapot_store::sessions::load(conn, &wanted))
+            .run_on_writer_to_completion(move |conn, _, _, _| {
+                teapot_store::sessions::load(conn, &wanted)
+            })
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
         let Some(mut session) = row else {

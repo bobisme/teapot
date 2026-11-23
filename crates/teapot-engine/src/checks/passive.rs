@@ -382,22 +382,36 @@ impl Passive {
 // ---- The reader thread ---------------------------------------------------------------
 
 type ReadFn = Box<dyn FnOnce(&mut FlowReader) + Send>;
+type ReadSlot = Arc<Mutex<Option<ReadFn>>>;
+
+/// Cancels a read the thread has yet to take.
+struct PendingRead(ReadSlot);
+
+impl Drop for PendingRead {
+    fn drop(&mut self) {
+        let pending = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        drop(pending);
+    }
+}
 
 /// The runner's reads, on a thread of their own with a read connection.
 struct Reader {
-    tx: std::sync::mpsc::Sender<ReadFn>,
+    tx: std::sync::mpsc::SyncSender<ReadSlot>,
 }
 
 impl Reader {
     fn open(project: &ProjectDir) -> Result<Self, String> {
         let reader = FlowReader::open(project).map_err(|e| e.to_string())?;
-        let (tx, rx) = std::sync::mpsc::channel::<ReadFn>();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<ReadSlot>(1);
         std::thread::Builder::new()
             .name("teapot-passive-read".to_owned())
             .spawn(move || {
                 let mut reader = reader;
-                while let Ok(f) = rx.recv() {
-                    f(&mut reader);
+                while let Ok(slot) = rx.recv() {
+                    let f = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+                    if let Some(f) = f {
+                        f(&mut reader);
+                    }
                 }
             })
             .map_err(|e| e.to_string())?;
@@ -415,7 +429,8 @@ impl Reader {
         let job: ReadFn = Box::new(move |reader| {
             let _ = tx.send_blocking(f(reader));
         });
-        self.tx.send(job).ok()?;
+        let pending = PendingRead(Arc::new(Mutex::new(Some(job))));
+        self.tx.try_send(Arc::clone(&pending.0)).ok()?;
         match timeout(cx.now(), READ_GUARD, rx.recv(cx)).await {
             Ok(Ok(value)) => Some(value),
             _ => None,
@@ -628,7 +643,7 @@ async fn follow(
     let mut stored = 0u64;
     let mut warned = false;
     // bn-mnn6: the cross-flow lead rules, run once per pass (incremental).
-    let cross = crate::leads::cross::Cross::new(project.clone());
+    let cross = Arc::new(crate::leads::cross::Cross::new(project.clone()));
     loop {
         if stopping(&shared) {
             return;
@@ -694,8 +709,9 @@ async fn follow(
         // bn-mnn6: after the site map follower, a bounded pass of the
         // cross-flow lead rules (`crate::leads::cross`): two indexed reads
         // when nothing is new.
-        cross_pass(&ctx, &cross);
-        shared.rules.cross_reached(cross.settled());
+        if let Some(settled) = cross_pass(cx, &ctx, &cross, &reader).await {
+            shared.rules.cross_reached(settled);
+        }
         let idle = retry || rows.is_empty() || done == at;
         drop(ctx);
         if idle {
@@ -709,10 +725,23 @@ async fn follow(
 
 /// One pass of the cross-flow lead rules. A refusal (the writer busy or
 /// gone, a read that failed) is tried again at the next pass.
-fn cross_pass(ctx: &EngineCtx, cross: &crate::leads::cross::Cross) {
-    if let Err(e) = cross.run(&ctx.leads, ctx.scope.current()) {
-        tracing::debug!(error = %e, "the cross-flow lead rules will try again");
-    }
+async fn cross_pass(
+    cx: &Cx,
+    ctx: &EngineCtx,
+    cross: &Arc<crate::leads::cross::Cross>,
+    reader: &Reader,
+) -> Option<u64> {
+    let cross = Arc::clone(cross);
+    let leads = Arc::clone(&ctx.leads);
+    let scope = ctx.scope.current();
+    reader
+        .with(cx, move |_| {
+            if let Err(e) = cross.run(&leads, scope) {
+                tracing::debug!(error = %e, "the cross-flow lead rules will try again");
+            }
+            cross.settled()
+        })
+        .await
 }
 
 fn publish(shared: &Shared, stored: u64, decided: u64, newest: u64, warned: &mut bool) {
@@ -788,13 +817,17 @@ async fn write_watermark(cx: &Cx, ctx: &EngineCtx, to: u64) -> bool {
     let Ok(to) = i64::try_from(to) else {
         return false;
     };
-    let written = ctx.capture.run_on_writer(move |conn, _, _, _| {
-        conn.execute(
-            "UPDATE passive_state SET watermark = ?1 WHERE singleton = 1 AND watermark < ?1",
-            [to],
-        )
-        .map_err(|e| e.to_string())
-    });
+    let written = crate::capture::writer_wait(
+        cx,
+        ctx.capture.run_on_writer_async(move |conn, _, _, _| {
+            conn.execute(
+                "UPDATE passive_state SET watermark = ?1 WHERE singleton = 1 AND watermark < ?1",
+                [to],
+            )
+            .map_err(|e| e.to_string())
+        }),
+    )
+    .await;
     match written {
         Ok(Ok(_)) => true,
         Ok(Err(e)) => {
@@ -1014,7 +1047,7 @@ async fn run_leads(
                 leads: &leads,
                 flows: &[snapshot.flow.id],
             };
-            match ctx.leads.raise(&input) {
+            match ctx.leads.raise_async(cx, &input).await {
                 Ok(done) => raised = u64::try_from(done.raised.len()).unwrap_or(u64::MAX),
                 Err(e @ (LeadsError::WriterGone | LeadsError::WriterBusy)) => {
                     tracing::debug!(rule = %reg.id, reason = e.reason(), "a lead waits for the writer");

@@ -821,7 +821,7 @@ pub struct WriterJob(Box<JobFn>);
 /// cancelling it are serialized by the queue lock.
 pub(crate) struct ControlGuard {
     shared: std::sync::Weak<crate::queue::Shared>,
-    id: u64,
+    id: Option<u64>,
 }
 
 pub(crate) struct JobAdmission {
@@ -883,7 +883,7 @@ impl std::future::Future for JobAdmission {
         {
             std::task::Poll::Ready(Ok(id)) => std::task::Poll::Ready(Ok(ControlGuard {
                 shared: std::sync::Arc::downgrade(&this.shared),
-                id,
+                id: Some(id),
             })),
             std::task::Poll::Ready(Err(_)) => std::task::Poll::Ready(Err(GcError::WriterGone)),
             std::task::Poll::Pending => std::task::Poll::Pending,
@@ -899,11 +899,21 @@ impl Drop for JobAdmission {
     }
 }
 
+impl ControlGuard {
+    /// Returns true when the job was still pending and was removed.
+    pub(crate) fn withdraw(&mut self) -> bool {
+        let Some(id) = self.id.take() else {
+            return false;
+        };
+        self.shared
+            .upgrade()
+            .is_some_and(|shared| shared.cancel_control(id))
+    }
+}
+
 impl Drop for ControlGuard {
     fn drop(&mut self) {
-        if let Some(shared) = self.shared.upgrade() {
-            shared.cancel_control(self.id);
-        }
+        self.withdraw();
     }
 }
 
