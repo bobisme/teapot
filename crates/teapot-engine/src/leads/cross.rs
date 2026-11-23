@@ -565,8 +565,16 @@ fn target_of(row: &Row) -> String {
         .map_or_else(|| row.path.clone(), |q| format!("{}?{q}", row.path))
 }
 
-/// The site-map node of `shape_key` when it was seen in two sessions and is
-/// not out of scope; its endpoint.
+/// The site-map node of `shape_key` when it is not out of scope; its
+/// endpoint.
+///
+/// bn-46z5: the node is not required to have been seen in two sessions.
+/// The site map folds flows one by one and the walk reads each flow once,
+/// so the first session's flows on an endpoint are usually walked while
+/// the node lists that session only (always so when a tester browses as
+/// one user and later as another). Their values must be kept for the
+/// second session's flows to be compared with; [`Values::differs`] is what
+/// asks for two sessions.
 fn node_of(
     reader: &FlowReader,
     shape_key: &str,
@@ -577,8 +585,7 @@ fn node_of(
     let mut stmt = conn
         .prepare_cached(
             "SELECT scheme, host, port, method, template FROM sitemap_nodes \
-             WHERE shape_key = ?1 AND json_array_length(sessions) >= 2 \
-               AND coalesce(in_scope, 1) = 1",
+             WHERE shape_key = ?1 AND coalesce(in_scope, 1) = 1",
         )
         .map_err(|e| text(&e))?;
     let mut rows = stmt
