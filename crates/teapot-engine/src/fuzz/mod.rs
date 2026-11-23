@@ -50,7 +50,7 @@ use std::time::Duration;
 
 use asupersync::Cx;
 use teapot_api::commands::fuzz::{TAG, reasons};
-use teapot_api::registry::{CommandError, reason};
+use teapot_api::registry::CommandError;
 use teapot_core::authz::MAX_COMPARE_BODY;
 use teapot_core::baseline::{Baseline, Class, Note, Options as BaselineOptions, Sample, Summary};
 use teapot_core::challenge::Matcher;
@@ -69,9 +69,8 @@ use teapot_core::points::spec::Spec;
 
 use crate::clock::SharedClock;
 use crate::jobs::{AdmitError, JobEnded, JobRef, RequestTarget};
-use crate::macros::run::{
-    Built, Checked, MacroEnv, SecretSource, Variables, run_edited_step, run_in_job,
-};
+use crate::macros::run::{Built, Checked, MacroEnv, SecretSource, Variables};
+use crate::macros::step::class_word;
 use crate::replay::{Message, Outcome, Send};
 use crate::sessions::{SendOptions, SessionRequest, SessionSend, SessionSendError};
 use crate::stop::WorkKind;
@@ -132,26 +131,7 @@ pub struct Plan {
     pub macro_plan: Option<MacroPlan>,
 }
 
-/// How often the steps before the fuzzed one run again (plan 9.8).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MacroEach {
-    /// Once, and again whenever step N's answer class differs from the first
-    /// (an expired value).
-    Once,
-    /// Again for every tested request.
-    Request,
-}
-
-impl MacroEach {
-    /// The word on the command line and in the result.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Once => "once",
-            Self::Request => "request",
-        }
-    }
-}
+pub use crate::macros::step::MacroEach;
 
 /// `--macro NAME --step N` (bn-2ouu): the steps before step N bind the values
 /// step N needs, inside the fuzz job; step N is the varied request.
@@ -753,32 +733,12 @@ pub async fn run<R: Resolve + 'static, D: Dial>(
 
 // ---- macro runs (bn-2ouu) --------------------------------------------------------------
 
-/// The answer's class, as [`run_macro`] compares it with the recorded one: a
-/// challenge is `blocked`, otherwise the status class.
-const fn class_word(status: Option<u16>, blocked: bool) -> &'static str {
-    if blocked {
-        return "blocked";
-    }
-    match status {
-        Some(s) => match s / 100 {
-            1 => "1xx",
-            2 => "2xx",
-            3 => "3xx",
-            4 => "4xx",
-            _ => "5xx",
-        },
-        None => "none",
-    }
-}
-
 /// Most times one tested request is built again with fresh values after an
 /// expiry before it is recorded as it last answered.
 const MAX_MACRO_ATTEMPTS: u32 = 2;
 
-/// The steps before step N (binding its values) and step N built ready to send
-/// (its substitutions applied, nothing sent): the earlier steps run only when
-/// `vars` is `None`. An earlier step that does not complete is a [`Stop`] that
-/// ends the run (never retried).
+/// [`crate::macros::step::fresh_step`] for `mp`: an earlier step that does
+/// not complete is a [`Stop`] that ends the run (never retried).
 async fn fresh_step<R: Resolve + 'static, D: Dial>(
     cx: &Cx,
     macro_env: &MacroEnv<'_, R, D>,
@@ -788,50 +748,19 @@ async fn fresh_step<R: Resolve + 'static, D: Dial>(
     vars: &mut Option<Variables>,
     sent: &mut u64,
 ) -> Result<Built, Stop> {
-    if vars.is_none() {
-        let prep = Box::pin(run_in_job(
-            cx,
-            macro_env,
-            job,
-            &mp.mac,
-            session,
-            Variables::new(),
-            Some(mp.step - 1),
-        ))
-        .await;
-        *sent += prep.sent;
-        if let Some(failure) = prep.failure {
-            return Err(Stop::Refused(failure.error));
-        }
-        *vars = Some(prep.variables);
-    }
-    let current = vars.clone().unwrap_or_default();
-    let mut captured: Option<Built> = None;
-    let mut hook = |built: Built| {
-        captured = Some(built);
-        Err(CommandError::system(
-            "fuzz-captured",
-            "the step was built to be fuzzed, not sent alone",
-        ))
-    };
-    let edited = Box::pin(run_edited_step(
+    Box::pin(crate::macros::step::fresh_step(
         cx,
         macro_env,
         job,
         &mp.mac,
-        mp.step - 1,
-        session,
+        mp.step,
         &mp.checked,
-        current,
-        &mut hook,
+        session,
+        vars,
+        sent,
     ))
-    .await;
-    captured.ok_or_else(|| {
-        Stop::Refused(edited.failure.map_or_else(
-            || CommandError::system(reason::INTERNAL, "the macro step was not built"),
-            |f| f.error,
-        ))
-    })
+    .await
+    .map_err(Stop::Refused)
 }
 
 /// Runs `plan`'s macro (bn-2ouu).

@@ -103,7 +103,10 @@ use teapot_core::session::SessionRef;
 
 pub use context::{Context, ERROR_SIGNS};
 
+use super::fresh::{MacroLink, Next, Phase, class_of};
+use crate::engine::EngineCtx;
 use crate::jobs::{AdmitError, JobRef, RequestTarget};
+use crate::lua::ops::check::ActiveTarget;
 use crate::replay::{Message, Outcome, Send};
 use crate::sessions::{SendOptions, SessionRequest, SessionSend, SessionSendError};
 use crate::stop::WorkKind;
@@ -420,6 +423,16 @@ pub struct Env<'a, R, D: Dial> {
     pub session: Option<SessionRef>,
 }
 
+/// bn-3w0b: the endpoint is a macro step (`scan start --macro`): every send
+/// is built from the current values (`super::fresh`).
+#[derive(Debug, Clone, Copy)]
+pub struct Fresh<'a> {
+    /// The macro link.
+    pub link: &'a MacroLink,
+    /// The engine (the earlier steps run through its runner).
+    pub engine: &'a EngineCtx,
+}
+
 /// The endpoint probed: its representative request and that request's
 /// points.
 #[derive(Debug, Clone, Copy)]
@@ -439,6 +452,8 @@ pub struct Endpoint<'a> {
     pub destination: &'a Destination,
     /// `GET /path` for labels and refusal rows (never a value).
     pub listed: &'a str,
+    /// bn-3w0b: a macro step's link; `None` for a flow of history.
+    pub fresh: Option<Fresh<'a>>,
 }
 
 impl Endpoint<'_> {
@@ -482,16 +497,32 @@ fn decoded(headers: &Headers, wire: &[u8]) -> Vec<u8> {
 }
 
 /// One admission and one send (`Err`: why nothing more goes to this point).
+/// `to` (bn-3w0b) is a macro step's current build: its destination, parent
+/// and the names it sets go with the send.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the stage's context, the send, and bn-3w0b's current build"
+)]
 async fn send_one<R: Resolve + 'static, D: Dial>(
     cx: &Cx,
     env: &Env<'_, R, D>,
     job: &JobRef,
     endpoint: &Endpoint<'_>,
+    to: Option<&ActiveTarget>,
     message: Message,
     label: String,
     written: &mut u32,
 ) -> Result<Answer, Interrupted> {
-    let target = endpoint.target();
+    let target = to.map_or_else(
+        || endpoint.target(),
+        |t| {
+            RequestTarget::new(
+                t.destination.scheme.as_str(),
+                t.destination.host.clone(),
+                t.destination.port,
+            )
+        },
+    );
     let admission = match job.admit(cx, label.clone(), &target).await {
         Ok(a) => a,
         Err(AdmitError::Ended(ended)) => {
@@ -501,7 +532,11 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
         }
         Err(AdmitError::Skipped(_)) => return Err(Interrupted::HostBlocked),
     };
-    let mut send = Send::replay(message, endpoint.destination.clone(), Some(endpoint.flow));
+    let (destination, parent) = to.map_or_else(
+        || (endpoint.destination.clone(), Some(endpoint.flow)),
+        |t| (t.destination.clone(), t.parent),
+    );
+    let mut send = Send::replay(message, destination, parent);
     send.origin = Origin::Scan;
     send.kind = WorkKind::Job;
     send.label = label;
@@ -509,7 +544,12 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
     send.keep_answer = true;
     send.tags = vec![TAG.to_owned()];
     send.job = Some(job.id());
-    let options = SendOptions::default().in_job(job.clone());
+    let mut options = SendOptions::default().in_job(job.clone());
+    if let Some(t) = to
+        && !t.set_by_caller.is_empty()
+    {
+        options = options.set_by_caller(t.set_by_caller.iter().cloned());
+    }
     let request = SessionRequest::new(send, env.session.clone()).with_options(options);
     // Boxed: a send's future is large (clippy large_futures).
     let answered = match Box::pin(env.sender.send(cx, request)).await {
@@ -570,6 +610,82 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
     })
 }
 
+/// bn-3w0b: one request to a macro step through its link: `make` writes it
+/// into the current build (`None`: it cannot be written, nothing sent), and
+/// the expiry protocol runs (`super::fresh`: a control, one retry after the
+/// earlier steps ran again). The answer taken, with what `make` gave beside
+/// the message.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "send_one's arguments, the link and the request's key"
+)]
+async fn send_fresh<R: Resolve + 'static, D: Dial, X>(
+    cx: &Cx,
+    env: &Env<'_, R, D>,
+    job: &JobRef,
+    endpoint: &Endpoint<'_>,
+    fresh: Fresh<'_>,
+    key: &str,
+    label: &str,
+    written: &mut u32,
+    mut make: impl FnMut(&ActiveTarget) -> Option<(Message, X)>,
+) -> Result<Option<(Answer, X)>, Interrupted> {
+    let mut turn = fresh.link.turn(key);
+    let mut first: Option<(Answer, X)> = None;
+    loop {
+        let target = fresh
+            .link
+            .target(cx, fresh.engine, job, env.session.as_ref())
+            .await
+            .map_err(|stop| Interrupted::Ended {
+                reason: stop.reason(),
+            })?;
+        match turn.phase() {
+            Phase::Send => {
+                let Some((message, extra)) = make(&target) else {
+                    return Ok(None);
+                };
+                let answer = send_one(
+                    cx,
+                    env,
+                    job,
+                    endpoint,
+                    Some(&target),
+                    message,
+                    label.to_owned(),
+                    written,
+                )
+                .await?;
+                let class = class_of(answer.status, answer.blocked);
+                if turn.answered(Some(class)) == Next::Control {
+                    first = Some((answer, extra));
+                } else {
+                    return Ok(Some((answer, extra)));
+                }
+            }
+            Phase::Control => {
+                let Some(message) = target.original() else {
+                    return Ok(first);
+                };
+                let answer = send_one(
+                    cx,
+                    env,
+                    job,
+                    endpoint,
+                    Some(&target),
+                    message,
+                    format!("{label} (control)"),
+                    written,
+                )
+                .await?;
+                if turn.answered(Some(class_of(answer.status, answer.blocked))) != Next::Retry {
+                    return Ok(first);
+                }
+            }
+        }
+    }
+}
+
 /// Sends the baseline of `endpoint`: its request unchanged, `samples` times
 /// (1 to [`MAX_SAMPLES`]; the planner's `baseline_requests`).
 ///
@@ -596,7 +712,37 @@ pub async fn baseline<R: Resolve + 'static, D: Dial>(
             "scan probe flow {}: baseline {n} of {samples}",
             endpoint.flow.0
         );
-        match send_one(cx, env, job, endpoint, message, label, &mut written).await {
+        let sent = match endpoint.fresh {
+            None => send_one(cx, env, job, endpoint, None, message, label, &mut written).await,
+            Some(fresh) => {
+                let make = |t: &ActiveTarget| t.original().map(|m| (m, ()));
+                let got = send_fresh(
+                    cx,
+                    env,
+                    job,
+                    endpoint,
+                    fresh,
+                    "baseline",
+                    &label,
+                    &mut written,
+                    make,
+                )
+                .await;
+                match got {
+                    Ok(Some((answer, ()))) => {
+                        // The first sample is the checks' `ctx.flow` and
+                        // every later send's parent.
+                        if let Some(flow) = answer.flow {
+                            fresh.link.set_base(fresh.engine, flow).await;
+                        }
+                        Ok(answer)
+                    }
+                    Ok(None) => Err(Interrupted::Unknown),
+                    Err(e) => Err(e),
+                }
+            }
+        };
+        match sent {
             Ok(answer) => {
                 let challenged = answer.blocked;
                 answers.push(answer);
@@ -933,6 +1079,12 @@ pub async fn probe_point<R: Resolve + 'static, D: Dial>(
         probe.blocked = true;
         return probe;
     }
+    if let Some(fresh) = endpoint.fresh {
+        return Box::pin(probe_fresh(
+            cx, env, job, endpoint, fresh, base, point, markers, probe,
+        ))
+        .await;
+    }
     let src = endpoint.source();
     let mut canary: Option<String> = None;
     let weave = markers.weave;
@@ -982,13 +1134,149 @@ pub async fn probe_point<R: Resolve + 'static, D: Dial>(
             point.id,
             kind.as_str()
         );
-        let answer = match send_one(cx, env, job, endpoint, message, label, &mut probe.sent).await {
+        let answer = match send_one(
+            cx,
+            env,
+            job,
+            endpoint,
+            None,
+            message,
+            label,
+            &mut probe.sent,
+        )
+        .await
+        {
             Ok(answer) => answer,
             Err(stop) => {
                 probe.interrupted = Some(stop);
                 break;
             }
         };
+        if let Some(flow) = answer.flow {
+            probe.flows.push(flow.0);
+        }
+        if !judge(
+            &mut probe,
+            base,
+            &env.matcher,
+            markers.table(),
+            &written,
+            &answer,
+        ) {
+            break;
+        }
+    }
+    probe
+}
+
+/// What one probe writes into a build of `point`: the message and how its
+/// answer is read; `Err` the skip reason (nothing sent).
+fn write_probe(
+    src: &Source<'_>,
+    point: &Point,
+    kind: ProbeKind,
+    canary: Option<&str>,
+    markers: &mut Markers,
+) -> Result<(Message, Written), Option<SkipReason>> {
+    let (with, payload, restore) = plan(kind, point, canary);
+    let weave = markers.weave;
+    let outcome = match with {
+        Some(w) => {
+            markers.weave = w;
+            let out = write(
+                src,
+                point,
+                &payload,
+                &WriteOptions::default(),
+                Some(markers),
+            );
+            markers.weave = weave;
+            out
+        }
+        None => write(src, point, &payload, &WriteOptions::default(), None),
+    };
+    let Some(edited) = outcome.edited else {
+        return Err(outcome.report.skip);
+    };
+    let token = outcome.report.marker;
+    let written = Written {
+        kind,
+        plain: token.is_none().then(|| payload.clone()),
+        token,
+        restore,
+    };
+    let message = Message::Request {
+        body: edited.body().map(<[u8]>::to_vec),
+        request: Box::new(edited.request),
+    };
+    Ok((message, written))
+}
+
+/// bn-3w0b: [`probe_point`] at a macro step: each probe is written into the
+/// build with the current values (the point found by id) and sent through
+/// the link, key `probe:<point>`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "probe_point's arguments and the link"
+)]
+async fn probe_fresh<R: Resolve + 'static, D: Dial>(
+    cx: &Cx,
+    env: &Env<'_, R, D>,
+    job: &JobRef,
+    endpoint: &Endpoint<'_>,
+    fresh: Fresh<'_>,
+    base: &EndpointBaseline,
+    point: &Point,
+    markers: &mut Markers,
+    mut probe: Probe,
+) -> Probe {
+    let key = format!("probe:{}", point.id.as_str());
+    let mut canary: Option<String> = None;
+    for kind in ProbeKind::ALL {
+        let label = format!("scan probe macro step: {} {}", point.id, kind.as_str());
+        let mut skipped: Option<SkipReason> = None;
+        let make = |t: &ActiveTarget| {
+            let at = t.point(point.id.as_str()).unwrap_or(point);
+            let src = Source::new(&t.request, &t.body, &t.points);
+            match write_probe(&src, at, kind, canary.as_deref(), markers) {
+                Ok(v) => Some(v),
+                Err(reason) => {
+                    skipped = reason;
+                    None
+                }
+            }
+        };
+        let got = send_fresh(
+            cx,
+            env,
+            job,
+            endpoint,
+            fresh,
+            &key,
+            &label,
+            &mut probe.sent,
+            make,
+        )
+        .await;
+        let (answer, written) = match got {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                if let Some(reason) = skipped {
+                    probe.skipped.push(SkippedWrite {
+                        probe: kind,
+                        reason,
+                    });
+                }
+                continue;
+            }
+            Err(stop) => {
+                probe.interrupted = Some(stop);
+                break;
+            }
+        };
+        if kind == ProbeKind::Canary {
+            canary.clone_from(&written.token);
+        }
         if let Some(flow) = answer.flow {
             probe.flows.push(flow.0);
         }

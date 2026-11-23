@@ -87,6 +87,8 @@ use crate::clock::Clock as _;
 use crate::engine::EngineCtx;
 use crate::jobs::JobSpec;
 use crate::lua::ops::check::ActiveTarget;
+use crate::macros::step::MacroEach;
+use crate::scan::fresh::MacroLink;
 use crate::scan::run::{JOB_KIND, Live, ScanCheck, ScanJob, conclude, end, endpoint_row};
 use crate::stop::JobId;
 
@@ -135,13 +137,8 @@ struct Flags {
 }
 
 fn flags(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Flags, CommandError> {
-    if args.macro_name.is_some() || args.step.is_some() {
-        return Err(usage(
-            "macro-not-available",
-            "--macro and --step (a macro's steps before each tested request) are not available \
-             yet; scan the flows of history without them",
-        ));
-    }
+    // bn-3w0b: what goes with --macro, before anything is read.
+    macro_flags(args)?;
     let fail_on = args
         .fail_on
         .as_deref()
@@ -217,6 +214,157 @@ fn flags(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Flags, CommandError> {
         fail_on,
         active: args.active || !args.passive,
         passive: args.passive,
+    })
+}
+
+/// bn-3w0b: `--macro NAME --step N [--macro-each once|request]`: what may
+/// go with it (usage, exit 1; nothing read, nothing sent).
+fn macro_flags(args: &ScanStartArgs) -> Result<(), CommandError> {
+    let Some(_) = args.macro_name.as_deref() else {
+        if args.step.is_some() || args.macro_each.is_some() {
+            return Err(usage(
+                reasons::BAD_MACRO,
+                "--step and --macro-each go with --macro NAME (the macro whose step is scanned)",
+            ));
+        }
+        return Ok(());
+    };
+    if args.step.is_none() {
+        return Err(usage(
+            reasons::BAD_MACRO,
+            "--macro NAME needs --step N (from 1): the step whose request is scanned",
+        ));
+    }
+    if args.target.is_some() {
+        return Err(usage(
+            reasons::BAD_MACRO,
+            "--macro scans step N of the macro, not flows of history: give no flow, URL or \
+             filter with it",
+        ));
+    }
+    if args.passive {
+        return Err(usage(
+            reasons::BAD_MACRO,
+            "--passive reads flows of history and --macro scans one macro step: run them as two \
+             scans",
+        ));
+    }
+    if args.sessions.is_some() {
+        return Err(usage(
+            reasons::BAD_MACRO,
+            "--sessions compares sessions at each endpoint, and the values a macro binds are \
+             one session's (--session)",
+        ));
+    }
+    MacroEach::parse(args.macro_each.as_deref())
+        .map(|_| ())
+        .map_err(|e| e.with_fix("teapot scan start --help"))
+}
+
+/// bn-3w0b: the scan's one endpoint, step N of a macro: loaded and built
+/// with placeholders (its points and method; nothing sent), refused before
+/// any send when an earlier step changes state without `--methods all`.
+struct MacroEndpoint {
+    link: Arc<MacroLink>,
+    input: FlowInput,
+    target: Arc<ActiveTarget>,
+    shown: ScanSelection,
+}
+
+fn macro_endpoint(
+    ctx: &EngineCtx,
+    args: &ScanStartArgs,
+    flags: &Flags,
+    session: Option<&teapot_core::session::SessionRef>,
+    options: &points::Options,
+) -> Result<MacroEndpoint, CommandError> {
+    let name = args.macro_name.as_deref().unwrap_or_default();
+    let step_no = args.step.unwrap_or_default();
+    let each = MacroEach::parse(args.macro_each.as_deref())?;
+    let super::macro_step::Loaded {
+        mac,
+        step,
+        checked,
+        built,
+        ..
+    } = super::macro_step::load(ctx, name, step_no, session, "scan")?;
+    let changing = crate::macros::step::earlier_changing(&mac, step);
+    if flags.methods != Methods::All && !changing.is_empty() {
+        let numbers: Vec<String> = changing.iter().map(ToString::to_string).collect();
+        let mut error = CommandError::usage(
+            reasons::MACRO_STATE_CHANGING,
+            format!(
+                "step(s) {} of macro {} change state and run before step {step} (again when a \
+                 value expires), so the scan needs --methods all; nothing was sent",
+                numbers.join(", "),
+                clip(name)
+            ),
+        );
+        if let Some(line) = methods_command(args) {
+            error = error.with_fix(line);
+        }
+        return Err(error);
+    }
+    let link = Arc::new(MacroLink::new(mac, step, checked, each, options.clone()));
+    let planned = link.planned(built).map_err(|e| {
+        CommandError::usage(reasons::BAD_MACRO, e.message().to_owned())
+            .with_fix(format!("teapot macros show {}", shell_word(name)))
+    })?;
+    let request = &planned.request;
+    let dest = &planned.destination;
+    let shape = Input::from_request(dest, request, &[])
+        .map(|i| Shape::of(&i))
+        .ok_or_else(|| {
+            CommandError::usage(
+                reasons::BAD_MACRO,
+                format!(
+                    "step {step} of macro {} has no request line to scan",
+                    clip(name)
+                ),
+            )
+        })?;
+    let reader = open_reader(ctx)?;
+    let in_scope = reader.flow_in_scope(&planned.flow.flow).unwrap_or(false);
+    drop(reader);
+    if !in_scope {
+        let host = dest.host.clone();
+        return Err(CommandError::refused(
+            "out-of-scope",
+            format!(
+                "step {step} of macro {} goes to {}, which is not in scope, so the scan would \
+                 send nothing; nothing was sent; adding it to the scope (the fix) is right only \
+                 if {} belongs to the engagement",
+                clip(name),
+                clip(&host),
+                clip(&host)
+            ),
+        )
+        .with_fix(format!("teapot scope add {}", shell_word(&host))));
+    }
+    let extraction = points::extract(&Parts::of(request, &planned.body), options);
+    let input = FlowInput {
+        meta: FlowMeta {
+            id: 0,
+            shape,
+            answered: true,
+            in_scope,
+            session: None,
+            name_restricted: ctx.gate.host_names_restricted(&dest.host, dest.port),
+        },
+        extraction,
+    };
+    let mut target = planned;
+    target.macro_link = Some(Arc::clone(&link));
+    Ok(MacroEndpoint {
+        link,
+        input,
+        target: Arc::new(target),
+        shown: ScanSelection {
+            asked: clip(&format!("macro {name} step {step}")),
+            kind: "macro".to_owned(),
+            flows: 0,
+            cut: false,
+        },
     })
 }
 
@@ -620,6 +768,25 @@ async fn prepare(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Prepared, Comm
     let asked = asked(args.target.as_deref())?;
     let chosen =
         super::session_flag::choose(ctx.sessions.sessions(), args.session.as_deref(), false)?;
+    let point_options = points::Options {
+        headers: flags.headers.clone(),
+        // Module docs: no session cookie names yet.
+        session_cookies: Vec::new(),
+    };
+    // bn-3w0b: a macro step instead of flows of history.
+    if args.macro_name.is_some() {
+        let m = macro_endpoint(ctx, args, &flags, chosen.reference.as_ref(), &point_options)?;
+        let targets = BTreeMap::from([(0, Arc::clone(&m.target))]);
+        let source = Source {
+            shown: m.shown,
+            passive: String::new(),
+            inputs: vec![m.input],
+            targets,
+            unusable: 0,
+            link: Some(m.link),
+        };
+        return finish(ctx, args, flags, chosen, source);
+    }
     let written = written(ctx).await?;
     let text = args.target.clone().unwrap_or_default();
     let selection = select(ctx, &asked, &written, &text)?;
@@ -653,11 +820,54 @@ async fn prepare(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Prepared, Comm
         )
         .with_fix(format!("teapot scope add {}", shell_word(&host))));
     }
-    let point_options = points::Options {
-        headers: flags.headers.clone(),
-        // Module docs: no session cookie names yet.
-        session_cookies: Vec::new(),
+    let shown = selection.shown;
+    let passive = selection.passive;
+    let (inputs, targets, unusable) = load(ctx, selection.flows, &point_options);
+    let source = Source {
+        shown,
+        passive,
+        inputs,
+        targets,
+        unusable,
+        link: None,
     };
+    finish(ctx, args, flags, chosen, source)
+}
+
+/// What a scan tests: flows of history, or (bn-3w0b) a macro step.
+struct Source {
+    shown: ScanSelection,
+    passive: String,
+    inputs: Vec<FlowInput>,
+    targets: BTreeMap<u64, Arc<ActiveTarget>>,
+    unusable: u64,
+    link: Option<Arc<MacroLink>>,
+}
+
+/// The plan, the report and the job of `source`.
+#[allow(
+    clippy::too_many_lines,
+    reason = "every check of the command line in the order the help gives them"
+)]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "the pieces prepare() decided, taken whole"
+)]
+fn finish(
+    ctx: &EngineCtx,
+    args: &ScanStartArgs,
+    flags: Flags,
+    chosen: super::session_flag::Chosen,
+    source: Source,
+) -> Result<Prepared, CommandError> {
+    let Source {
+        shown,
+        passive: passive_source,
+        inputs,
+        targets,
+        unusable,
+        link,
+    } = source;
     let (mut specs, mut by_id) = checks(ctx, flags.profile, args.checks.as_deref())?;
     // bn-3twn: the built-in authz.idor, planned only with two --sessions.
     let authz_skip = crate::checks::authz::plan(
@@ -668,9 +878,6 @@ async fn prepare(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Prepared, Comm
         &mut specs,
         &mut by_id,
     )?;
-    let shown = selection.shown;
-    let passive_source = selection.passive;
-    let (inputs, targets, unusable) = load(ctx, selection.flows, &point_options);
     let options = teapot_core::scan::Options {
         profile: flags.profile,
         points: flags.classes.clone(),
@@ -680,7 +887,11 @@ async fn prepare(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Prepared, Comm
         ..teapot_core::scan::Options::default()
     };
     let active_specs = if flags.active { specs } else { Vec::new() };
-    let plan = ScanPlan::build(&inputs, &active_specs, &options);
+    let mut plan = ScanPlan::build(&inputs, &active_specs, &options);
+    // bn-3w0b: the steps before step N, in the estimate.
+    if let Some(link) = &link {
+        plan.add_macro_steps(link.earlier_steps(), link.each() == MacroEach::Request);
+    }
     let budget = ctx
         .jobs
         .budget(args.max_requests, args.max_time.map(Duration::from_secs));
@@ -803,6 +1014,7 @@ async fn prepare(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Prepared, Comm
         passive: None,
         started: None,
         ended: None,
+        macro_run: link.as_ref().map(|l| l.counts()),
     };
     let exact = plan
         .estimate()
@@ -838,6 +1050,7 @@ async fn prepare(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Prepared, Comm
             // bn-zjj3:
             repro_max: flags.repro_max,
             report,
+            macro_link: link,
         },
         spec,
         advice,
@@ -920,6 +1133,24 @@ fn dry_run(prepared: &Prepared) -> Reply<ScanReport> {
     if let Some(note) = method_advice(&report) {
         reply = reply.advise(note);
     }
+    if let Some(m) = &report.macro_run {
+        let b = e.stages.macro_steps;
+        let text = if m.each == MacroEach::Request.as_str() {
+            format!(
+                "macro {}: steps 1 to {} run before every request to step {} (--macro-each \
+                 request): {} request(s) of them if nothing reacts, at most {}",
+                m.name, m.earlier_steps, m.step, b.exact_if_silent, b.at_most
+            )
+        } else {
+            format!(
+                "macro {}: steps 1 to {} run first ({} request(s)); at most {} with the allowance \
+                 for expired values (per request to step {}: one control, the earlier steps \
+                 again and one retry)",
+                m.name, m.earlier_steps, b.exact_if_silent, b.at_most, m.step
+            )
+        };
+        reply = reply.advise(Advice::new(AdviceLevel::Info, "macro-steps", text));
+    }
     reply
 }
 
@@ -961,11 +1192,13 @@ async fn spawn(ctx: &EngineCtx, prepared: Prepared, cx: &Cx) -> Result<u64, Comm
             let live = Live::register(id, first);
             let _ = tx.send_blocking(Ok(id));
             let jr = job.job_ref();
+            let link = scan.macro_link.clone();
             let report =
                 Box::pin(crate::scan::run::run_in_job(&cx, &engine, &jr, scan, &live)).await;
             // The flows can be read (`flows list`, evidence) once it ended.
             engine.sessions.committed().await;
-            end(&engine, job, report);
+            let failure = link.and_then(|l| l.failure());
+            end(&engine, job, report, failure.as_ref());
         })
         .map_err(|e| {
             CommandError::system(
@@ -1241,6 +1474,7 @@ fn empty(row: &JobRow) -> ScanReport {
         passive: None,
         started: None,
         ended: None,
+        macro_run: None,
     }
 }
 

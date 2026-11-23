@@ -1,0 +1,610 @@
+//! CLI tests of `scan start --macro NAME --step N` (bn-3w0b, M5): the built
+//! binary, a real engine on loopback, the testbed in this process and a
+//! token origin of this test on `World::a` (`macros_run::World`: a private
+//! HOME and XDG directories, a pass for the loopback ports of the test).
+//!
+//! Every count is taken at the peer (the testbed's recorder, the token
+//! origin's own log) and compared with the scan's report. The token origin
+//! answers one request per connection; it issues `t-1`, `t-2`, ... and
+//! takes only the newest, so a stale value is a `409`. Waits follow the
+//! job's end (`--wait`); the origin's thread blocks on `accept`, with the
+//! read guard of `macros_run`.
+
+use std::io::{Read as _, Write as _};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use serde_json::Value;
+use teapot_testbed::endpoints::app::state;
+
+use crate::macros_run::{ACT_DROP_GET, CHECKOUT, GUARD, World, find};
+
+/// The lab checks: `lab.zero` sends `0` at `qty` (the token origin answers
+/// it `400`), `lab.nine` sends `9` and reports a finding with a condition,
+/// `lab.qty` sends `2` at the checkout basket's `qty`.
+const CHECKS: &str = r#"local t = require("teapot")
+t.check.active{
+  id = "lab.zero", title = "Sends a zero", severity = "info", payloads = 1,
+  points = { "query" },
+  run = function(ctx)
+    if ctx.point.name ~= "qty" then return {} end
+    ctx:send(ctx.point:with("0"))
+    return {}
+  end,
+}
+t.check.active{
+  id = "lab.nine", title = "Reports nine", severity = "medium", payloads = 1,
+  points = { "query" },
+  run = function(ctx)
+    if ctx.point.name ~= "qty" then return {} end
+    local r = ctx:send(ctx.point:with("9"))
+    ctx:report{ confidence = "firm", evidence = { r },
+                detail = { verify = "status:" .. r.status } }
+    return {}
+  end,
+}
+t.check.active{
+  id = "lab.qty", title = "Basket quantity", severity = "info", payloads = 1,
+  points = { "body" },
+  run = function(ctx)
+    if not string.find(ctx.point.name, "qty", 1, true) then return {} end
+    ctx:send(ctx.point:with("2"))
+    return {}
+  end,
+}
+"#;
+
+/// Step 1 reads a token, step 2 (the one scanned) carries it in a header
+/// that no insertion point covers.
+const TOKEN: &str = r#"format = 1
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://ORIGIN_A/token"
+
+[[steps.extract]]
+name = "tok"
+from = "json_pointer"
+expr = "/token"
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://ORIGIN_A/item?qty=1"
+headers = [["X-Token", "{{tok}}"]]
+"#;
+
+/// What the token origin saw and how it answers.
+#[derive(Default)]
+struct Origin {
+    /// `METHOD target` of every request, in order.
+    seen: Vec<String>,
+    /// The token taken now (`None`: none, or it expired).
+    valid: Option<String>,
+    /// Tokens issued.
+    issued: u64,
+    /// `/item` requests so far.
+    items: u64,
+    /// The token expires as the `/item` request of this number arrives.
+    expire_at: Option<u64>,
+    /// The `X-Token` of every `/item` request, in order.
+    tokens: Vec<String>,
+}
+
+impl Origin {
+    fn count(&self, prefix: &str) -> usize {
+        self.seen.iter().filter(|s| s.starts_with(prefix)).count()
+    }
+}
+
+fn answer(status: u16, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// One request's answer (module docs).
+fn respond(origin: &mut Origin, head: &str) -> String {
+    let line = head.lines().next().unwrap_or_default().to_owned();
+    let target = line.split(' ').nth(1).unwrap_or_default().to_owned();
+    origin
+        .seen
+        .push(line.split(' ').take(2).collect::<Vec<_>>().join(" "));
+    if target == "/token" {
+        origin.issued += 1;
+        let token = format!("t-{}", origin.issued);
+        origin.valid = Some(token.clone());
+        return answer(200, &format!("{{\"token\":\"{token}\"}}"));
+    }
+    origin.items += 1;
+    if origin.expire_at == Some(origin.items) {
+        origin.valid = None;
+    }
+    let presented = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("x-token")
+                .then(|| v.trim().to_owned())
+        })
+        .unwrap_or_default();
+    origin.tokens.push(presented.clone());
+    if origin.valid.as_deref() != Some(presented.as_str()) {
+        return answer(409, "{\"error\":\"stale\"}");
+    }
+    let qty = target
+        .split_once("qty=")
+        .map_or_else(String::new, |(_, q)| {
+            q.split('&').next().unwrap_or_default().to_owned()
+        });
+    match qty.as_str() {
+        "0" => answer(400, "{\"error\":\"bad qty\"}"),
+        "9" => answer(200, "{\"ok\":\"nine\"}"),
+        _ => answer(200, "{\"ok\":true}"),
+    }
+}
+
+/// Serves the token origin on `listener` until the process ends.
+fn token_origin(listener: &TcpListener, expire_at: Option<u64>) -> Arc<Mutex<Origin>> {
+    let origin = Arc::new(Mutex::new(Origin {
+        expire_at,
+        ..Origin::default()
+    }));
+    let listener = listener.try_clone().expect("clone");
+    let shared = Arc::clone(&origin);
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            stream.set_read_timeout(Some(GUARD)).expect("timeout");
+            let mut got = Vec::new();
+            let mut buf = [0_u8; 4096];
+            while !String::from_utf8_lossy(&got).contains("\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                }
+            }
+            if got.is_empty() {
+                continue;
+            }
+            let head = String::from_utf8_lossy(&got).into_owned();
+            let reply = respond(
+                &mut shared.lock().unwrap_or_else(PoisonError::into_inner),
+                &head,
+            );
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    origin
+}
+
+fn seen(origin: &Arc<Mutex<Origin>>) -> std::sync::MutexGuard<'_, Origin> {
+    origin.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A world whose alice signs in to the token origin, with the token macro
+/// and the lab checks.
+fn token_world() -> World {
+    let world = World::with_scripts(&["http://ORIGIN_A"], &[("lab", CHECKS)]);
+    world.macro_file("tok", TOKEN);
+    world
+}
+
+/// `scan start --macro tok --step 2 --session alice --wait --yes <extra>`,
+/// checked against the published schema: the exit and the report.
+fn scan_token(world: &World, extra: &[&str]) -> (i32, Value) {
+    let mut args = vec![
+        "scan",
+        "start",
+        "--macro",
+        "tok",
+        "--step",
+        "2",
+        "--points",
+        "query",
+        "--session",
+        "alice",
+        "--yes",
+    ];
+    args.extend_from_slice(extra);
+    world.checked(&args)
+}
+
+fn macro_of(report: &Value) -> &Value {
+    &report["scan"]["macro"]
+}
+
+fn count(value: &Value, key: &str) -> u64 {
+    value[key]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{key} in {value:#}"))
+}
+
+/// Criterion 2, first half: a payload that changes the answer's class
+/// while the token is valid gets exactly one control (step 2 unmodified),
+/// which matches: no earlier step runs again.
+#[test]
+fn a_payload_that_changes_the_class_gets_one_control_and_no_rerun() {
+    let world = token_world();
+    let origin = token_origin(&world.a, None);
+    let (exit, value) = scan_token(&world, &["--checks", "lab.zero", "--wait"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let o = seen(&origin);
+    // One token; 3 baseline samples, 3 probes, the payload and its control.
+    assert_eq!(o.count("GET /token"), 1, "{:?}", o.seen);
+    assert_eq!(o.count("GET /item"), 8, "{:?}", o.seen);
+    let m = macro_of(&value);
+    assert_eq!(count(m, "runs"), 1, "{m:#}");
+    assert_eq!(count(m, "earlier_sent"), 1, "{m:#}");
+    assert_eq!(count(m, "controls"), 1, "{m:#}");
+    assert_eq!(count(m, "matched"), 1, "{m:#}");
+    assert_eq!(count(m, "expired"), 0, "{m:#}");
+    // Every request carried the one token.
+    assert!(o.tokens.iter().all(|t| t == "t-1"), "{:?}", o.tokens);
+    // The peer and the report agree.
+    let scan = &value["scan"];
+    assert_eq!(count(scan, "sent"), o.seen.len() as u64, "{scan:#}");
+    assert_eq!(count(scan, "units"), o.seen.len() as u64, "{scan:#}");
+    assert_eq!(scan["state"], "completed", "{scan:#}");
+}
+
+/// Criterion 2, second half: an expired token: the payload's answer
+/// differs, the control differs too, the earlier step runs again and the
+/// payload is sent once more with the new token.
+#[test]
+fn an_expired_token_gets_a_control_one_rerun_and_one_retry() {
+    let world = token_world();
+    // The 7th `/item` request is the payload's: the token expires there.
+    let origin = token_origin(&world.a, Some(7));
+    let (exit, value) = scan_token(&world, &["--checks", "lab.zero", "--wait"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let o = seen(&origin);
+    assert_eq!(o.count("GET /token"), 2, "{:?}", o.seen);
+    // 3 baseline, 3 probes, the payload (409), the control (409), the retry.
+    assert_eq!(o.count("GET /item"), 9, "{:?}", o.seen);
+    assert_eq!(&o.tokens[6..], ["t-1", "t-1", "t-2"], "{:?}", o.tokens);
+    assert!(o.seen[9].starts_with("GET /token"), "{:?}", o.seen);
+    assert!(
+        o.seen[10].contains("qty=0"),
+        "the retry is the payload: {:?}",
+        o.seen
+    );
+    let m = macro_of(&value);
+    assert_eq!(count(m, "runs"), 2, "{m:#}");
+    assert_eq!(count(m, "controls"), 1, "{m:#}");
+    assert_eq!(count(m, "matched"), 0, "{m:#}");
+    assert_eq!(count(m, "expired"), 1, "{m:#}");
+    let scan = &value["scan"];
+    assert_eq!(count(scan, "sent"), o.seen.len() as u64, "{scan:#}");
+    assert_eq!(count(scan, "units"), o.seen.len() as u64, "{scan:#}");
+}
+
+/// Criterion 4: `--max-requests` covers the earlier steps too: the peer
+/// read exactly the limit, which is what the report sent and spent.
+#[test]
+fn max_requests_counts_the_earlier_steps_and_is_exact_at_the_peer() {
+    let world = token_world();
+    let origin = token_origin(&world.a, None);
+    let (exit, value) = scan_token(
+        &world,
+        &["--checks", "lab.zero", "--max-requests", "5", "--wait"],
+    );
+    // Incomplete: the budget ended it (exit 3 with --wait).
+    assert_eq!(exit, 3, "{value:#}");
+    let (total, tokens) = {
+        let o = seen(&origin);
+        (o.seen.len(), o.count("GET /token"))
+    };
+    let scan = &value["scan"];
+    assert_eq!(total, 5, "the peer read the limit");
+    assert_eq!(tokens, 1, "the earlier step once");
+    assert_eq!(count(scan, "sent"), 5, "{scan:#}");
+    assert_eq!(count(scan, "units"), 5, "{scan:#}");
+    assert_eq!(count(macro_of(&value), "earlier_sent"), 1, "{value:#}");
+    assert_ne!(scan["state"], "completed", "{scan:#}");
+}
+
+/// Criterion 3: the dry run counts the earlier steps (once: N-1 and the
+/// allowance; request: times every request) and sends nothing.
+#[test]
+fn the_dry_run_counts_the_earlier_steps_and_request_mode_multiplies() {
+    let world = token_world();
+    let origin = token_origin(&world.a, None);
+    let (exit, once) = scan_token(&world, &["--checks", "lab.zero", "--dry-run"]);
+    assert_eq!(exit, 0, "{once:#}");
+    let (exit, each) = scan_token(
+        &world,
+        &[
+            "--checks",
+            "lab.zero",
+            "--dry-run",
+            "--macro-each",
+            "request",
+        ],
+    );
+    assert_eq!(exit, 0, "{each:#}");
+    assert_eq!(seen(&origin).seen.len(), 0, "a dry run sends nothing");
+    let stage = |v: &Value| v["scan"]["plan"]["stages"]["macro_steps"].clone();
+    let total = |v: &Value| v["scan"]["plan"]["requests"].clone();
+    // Step 2's own requests (without the earlier steps).
+    let (o_stage, o_total) = (stage(&once), total(&once));
+    let step_exact = count(&o_total, "exact_if_silent") - count(&o_stage, "exact_if_silent");
+    let step_most = count(&o_total, "at_most") - count(&o_stage, "at_most");
+    assert_eq!(step_exact, 7, "3 baseline, 3 probes, 1 payload: {once:#}");
+    assert_eq!(count(&o_stage, "exact_if_silent"), 1, "{once:#}");
+    // The allowance: a control, the earlier step and a retry per request.
+    assert_eq!(count(&o_stage, "at_most"), 1 + step_most * 3, "{once:#}");
+    let e_stage = stage(&each);
+    assert_eq!(count(&e_stage, "exact_if_silent"), step_exact, "{each:#}");
+    assert_eq!(count(&e_stage, "at_most"), step_most, "{each:#}");
+    assert_eq!(
+        count(&total(&each), "exact_if_silent"),
+        step_exact * 2,
+        "{each:#}"
+    );
+    for v in [&once, &each] {
+        let advice = v["advice"].to_string();
+        assert!(advice.contains("macro-steps"), "{v:#}");
+    }
+    assert_eq!(macro_of(&each)["each"], "request", "{each:#}");
+    // A scan without --macro has no such stage.
+    assert!(
+        !world
+            .run(&["scan", "start", "--dry-run", "--json"])
+            .stdout
+            .windows(11)
+            .any(|w| w == b"macro_steps"),
+        "a scan of history has no macro stage"
+    );
+}
+
+/// Criterion 7: a reproduction at scan end runs the earlier step again and
+/// carries the fresh token with the finding's value.
+#[test]
+fn a_reproduction_carries_fresh_values() {
+    let world = token_world();
+    let origin = token_origin(&world.a, None);
+    let (exit, value) = scan_token(&world, &["--checks", "lab.nine", "--wait"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let o = seen(&origin);
+    let scan = &value["scan"];
+    assert_eq!(count(&scan["findings"], "new"), 1, "{scan:#}");
+    // The scan's run, then the reproduction's.
+    assert_eq!(o.count("GET /token"), 2, "{:?}", o.seen);
+    assert_eq!(count(macro_of(&value), "runs"), 2, "{value:#}");
+    let repro = &scan["reproductions"];
+    assert_eq!(count(repro, "minimised"), 1, "{repro:#}");
+    // The reproduction's requests carried the new token and the value.
+    let after = o
+        .seen
+        .iter()
+        .position(|s| s == "GET /token")
+        .expect("token");
+    let second = o
+        .seen
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.starts_with("GET /token"))
+        .nth(1)
+        .map(|(i, _)| i)
+        .expect("a second token");
+    assert!(second > after);
+    let first_repro = &o.seen[second + 1];
+    assert!(first_repro.contains("qty=9"), "{:?}", o.seen);
+    let item_index = o.seen[..=second + 1]
+        .iter()
+        .filter(|s| s.starts_with("GET /item"))
+        .count()
+        - 1;
+    assert_eq!(o.tokens[item_index], "t-2", "{:?}", o.tokens);
+    assert_eq!(count(scan, "sent"), o.seen.len() as u64, "{scan:#}");
+}
+
+/// Criterion 1: the testbed checkout's basket step, scanned with
+/// `--macro-each request` (its token is single-use): no request with a
+/// real token was stale, and the earlier steps ran once per request.
+#[test]
+fn the_checkout_basket_step_is_scanned_with_a_fresh_token_every_request() {
+    let world = World::with_scripts(&[], &[("lab", CHECKS)]);
+    world.macro_file("checkout", CHECKOUT);
+    let count_of = |prefix: &str| {
+        world
+            .testbed()
+            .recorder()
+            .connections()
+            .iter()
+            .flat_map(|c| c.targets.clone())
+            .filter(|t| t.starts_with(prefix))
+            .count() as u64
+    };
+    let before = world.testbed().recorder().request_count();
+    let (exit, value) = world.checked(&[
+        "scan",
+        "start",
+        "--macro",
+        "checkout",
+        "--step",
+        "4",
+        "--macro-each",
+        "request",
+        "--methods",
+        "all",
+        "--checks",
+        "lab.qty",
+        "--points",
+        "body",
+        "--session",
+        "alice",
+        "--wait",
+        "--yes",
+    ]);
+    assert_eq!(exit, 0, "{value:#}");
+    let scan = &value["scan"];
+    assert_eq!(scan["state"], "completed", "{scan:#}");
+    let m = macro_of(&value);
+    let runs = count(m, "runs");
+    let baskets = count_of("POST /app/api/basket");
+    // Every request to step 4 had its own run of steps 1 to 3.
+    assert!(baskets >= 7, "baseline and probes at least: {baskets}");
+    assert_eq!(runs, baskets, "{m:#}");
+    assert_eq!(count_of("GET /app/login"), runs);
+    assert_eq!(count_of("POST /app/login"), runs);
+    assert_eq!(count_of("GET /app/checkout"), runs);
+    assert_eq!(
+        count(m, "controls"),
+        0,
+        "request mode sends no control: {m:#}"
+    );
+    let peer = world.testbed().recorder().request_count() - before;
+    assert_eq!(count(scan, "sent"), peer, "{scan:#}");
+    // No answer to a request with a real checkout token was stale (a
+    // probe replaces the token whole, so `chk-` in a body is a real one).
+    let (exit, stale) = world.json(&[
+        "flows",
+        "list",
+        "path:/app/api/basket status:409 req.body:chk-",
+    ]);
+    assert_eq!(exit, 0, "{stale:#}");
+    let rows = find(&stale, "flows").and_then(Value::as_array).cloned();
+    assert_eq!(rows.map(|r| r.len()), Some(0), "{stale:#}");
+    // ... and the filter finds the requests that carried a real token.
+    let (exit, fresh) = world.json(&["flows", "list", "path:/app/api/basket req.body:chk-"]);
+    assert_eq!(exit, 0, "{fresh:#}");
+    let carried = find(&fresh, "flows")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    assert!(carried >= 3, "the baseline samples at least: {fresh:#}");
+    eprintln!("checkout: runs {runs}, basket requests {baskets}, sent {peer}");
+}
+
+/// Criterion 5: an earlier step that changes state is refused without
+/// `--methods all`, before anything is sent.
+#[test]
+fn a_state_changing_earlier_step_is_refused_before_any_send() {
+    let world = World::with_scripts(&[], &[("lab", CHECKS)]);
+    world.macro_file("checkout", CHECKOUT);
+    let before = world.testbed().recorder().request_count();
+    let (exit, value) = world.checked(&[
+        "scan",
+        "start",
+        "--macro",
+        "checkout",
+        "--step",
+        "4",
+        "--checks",
+        "lab.qty",
+        "--session",
+        "alice",
+        "--yes",
+    ]);
+    assert_eq!(exit, 1, "{value:#}");
+    assert_eq!(
+        value["error"]["reason"], "macro-state-changing",
+        "{value:#}"
+    );
+    let fix = value["error"]["fix"].as_str().unwrap_or_default();
+    assert!(fix.contains("--methods all"), "{value:#}");
+    assert_eq!(world.testbed().recorder().request_count(), before);
+}
+
+/// Criterion 6: an unknown outcome in an earlier step stops the scan with
+/// `earlier-step-failed`; the step acted once and nothing is retried.
+#[test]
+fn an_unknown_outcome_in_an_earlier_step_stops_the_scan() {
+    let _act = ACT_DROP_GET.lock().unwrap_or_else(PoisonError::into_inner);
+    let world = World::with_scripts(&[], &[("lab", CHECKS)]);
+    world.macro_file(
+        "drop",
+        r#"format = 1
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://TB/app/api/act-drop"
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://TB/hello?qty=1"
+"#,
+    );
+    let acted = state::counter("act_drop_get");
+    let hello = |w: &World| {
+        w.testbed()
+            .recorder()
+            .connections()
+            .iter()
+            .flat_map(|c| c.targets.clone())
+            .filter(|t| t.starts_with("GET /hello"))
+            .count()
+    };
+    let (exit, value) = world.checked(&[
+        "scan",
+        "start",
+        "--macro",
+        "drop",
+        "--step",
+        "2",
+        "--checks",
+        "lab.zero",
+        "--session",
+        "alice",
+        "--wait",
+        "--yes",
+    ]);
+    assert_eq!(exit, 3, "incomplete: {value:#}");
+    let scan = &value["scan"];
+    assert_eq!(scan["state"], "failed", "{scan:#}");
+    assert_eq!(scan["reason"], "earlier-step-failed", "{scan:#}");
+    assert_eq!(state::counter("act_drop_get"), acted + 1, "acted once");
+    assert_eq!(hello(&world), 0, "step 2 was never sent");
+    assert_eq!(count(macro_of(&value), "earlier_sent"), 1, "{value:#}");
+    assert_eq!(count(scan, "sent"), 1, "{scan:#}");
+}
+
+/// The bounds: what goes with --macro, refused before anything is read.
+#[test]
+fn macro_refuses_a_target_passive_sessions_and_a_lone_step() {
+    let world = token_world();
+    let origin = token_origin(&world.a, None);
+    for extra in [
+        vec!["--macro", "tok", "--step", "2", "in:scope"],
+        vec!["--macro", "tok", "--step", "2", "--passive"],
+        vec!["--macro", "tok", "--step", "2", "--sessions", "alice,bob"],
+        vec!["--macro", "tok"],
+        vec!["--step", "2"],
+        vec!["--macro-each", "request"],
+    ] {
+        let mut args = vec!["scan", "start", "--yes"];
+        args.extend(extra.iter().copied());
+        let (exit, value) = world.checked(&args);
+        assert_eq!(exit, 1, "{extra:?}: {value:#}");
+        assert_eq!(
+            value["error"]["reason"], "bad-macro",
+            "{extra:?}: {value:#}"
+        );
+    }
+    let (exit, value) = world.checked(&[
+        "scan",
+        "start",
+        "--macro",
+        "tok",
+        "--step",
+        "2",
+        "--macro-each",
+        "always",
+        "--yes",
+    ]);
+    assert_eq!(exit, 1, "{value:#}");
+    assert_eq!(value["error"]["reason"], "bad-step", "{value:#}");
+    assert_eq!(seen(&origin).seen.len(), 0, "nothing was sent");
+}

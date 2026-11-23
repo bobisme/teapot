@@ -12,9 +12,11 @@
 //! | `probe.rs` | the probe-first stage: baseline pair and harmless probes per point | bn-2x8g |
 //! | `timing.rs` | `ctx:timing`: confirm a delay alone on the exclusive lane | bn-bgg0 |
 //! | `repro.rs` | minimised reproductions at scan end, inside the scan budget | bn-zjj3 |
+//! | `fresh.rs` | `--macro NAME --step N`: the earlier steps in the job, every send with current values, the expiry control | bn-3w0b |
 //!
 //! Owner: bn-8gw9. M5, notes/m5-layout.md (bn-2qw2 wrote this list).
 
+pub mod fresh;
 pub mod probe;
 pub mod repro;
 pub mod run;

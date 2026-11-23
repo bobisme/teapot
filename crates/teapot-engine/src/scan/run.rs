@@ -107,6 +107,9 @@ pub struct ScanJob {
     pub repro_max: u32,
     /// The report the job starts from (the plan's numbers in it).
     pub report: ScanReport,
+    /// bn-3w0b: `--macro NAME --step N`: the one endpoint's macro link
+    /// (also on its target); `None` for a scan of history.
+    pub macro_link: Option<Arc<super::fresh::MacroLink>>,
 }
 
 // ---- The live reports ----------------------------------------------------------------
@@ -242,6 +245,21 @@ struct Progress {
     counts: StageCounts,
     blocked_hosts: BTreeSet<String>,
     over: bool,
+    /// bn-3w0b: the macro link, for its counts and its failure.
+    link: Option<Arc<super::fresh::MacroLink>>,
+}
+
+impl Progress {
+    /// The job is over, or (bn-3w0b) an earlier macro step failed.
+    fn stopped(&mut self, job: &JobRef) -> bool {
+        if self.over
+            || job.ending().is_some()
+            || self.link.as_ref().is_some_and(|l| l.failure().is_some())
+        {
+            self.over = true;
+        }
+        self.over
+    }
 }
 
 impl Progress {
@@ -258,6 +276,9 @@ impl Progress {
 
     /// The job's own numbers into the report.
     fn counters(&mut self, job: &JobRef) {
+        if let Some(link) = &self.link {
+            self.report.macro_run = Some(link.counts());
+        }
         let c = job.counters();
         self.report.sent = c.sent;
         self.report.errors = c.errors;
@@ -288,7 +309,22 @@ fn probe_endpoint<'a>(target: &'a ActiveTarget, listed: &'a str) -> probe::Endpo
         points: &target.points,
         destination: &target.destination,
         listed,
+        fresh: None,
     }
+}
+
+/// bn-3w0b: a macro step's target as the checks get it: its last build (the
+/// base flow set) with the link on it; any other target as it is.
+fn macro_target(target: &Arc<ActiveTarget>) -> Arc<ActiveTarget> {
+    let Some(link) = &target.macro_link else {
+        return Arc::clone(target);
+    };
+    let Some(current) = link.current() else {
+        return Arc::clone(target);
+    };
+    let mut t = (*current).clone();
+    t.macro_link = Some(Arc::clone(link));
+    Arc::new(t)
 }
 
 /// The scan's baseline of an endpoint, as a check's `ctx:baseline` gives it.
@@ -414,12 +450,14 @@ pub async fn run_in_job(
         // bn-zjj3:
         repro_max,
         report,
+        macro_link,
     } = scan;
     let mut p = Progress {
         report,
         counts: StageCounts::default(),
         blocked_hosts: BTreeSet::new(),
         over: false,
+        link: macro_link.clone(),
     };
     if let Some(filter) = passive {
         "passive".clone_into(&mut p.report.stage);
@@ -443,8 +481,7 @@ pub async fn run_in_job(
     let profile: Profile = plan.profile;
     let mut reported = 0u64;
     for (i, (endpoint, items)) in plan.endpoints.iter().zip(&work).enumerate() {
-        if p.over || job.ending().is_some() {
-            p.over = true;
+        if p.stopped(job) {
             p.skip(SKIP_ENDED, items.len() as u64);
             p.set_endpoint(i, "not-run", 0);
             continue;
@@ -468,7 +505,11 @@ pub async fn run_in_job(
             .iter()
             .filter_map(|pp| target.points.iter().find(|tp| tp.id == pp.id))
             .collect();
-        let probe_target = probe_endpoint(target, &listed);
+        let mut probe_target = probe_endpoint(target, &listed);
+        probe_target.fresh = target
+            .macro_link
+            .as_deref()
+            .map(|link| probe::Fresh { link, engine });
         let probes = probe::run(
             cx,
             &env,
@@ -493,6 +534,15 @@ pub async fn run_in_job(
         {
             p.over = true;
         }
+        // bn-3w0b: the checks start from the step as last built, its base
+        // flow the first baseline sample (`ctx.flow`, each send's parent).
+        let target = &macro_target(target);
+        if let Some(row) = p.report.endpoints.get_mut(i)
+            && let Some(base) = target.parent
+            && target.macro_link.is_some()
+        {
+            row.flow = base.0;
+        }
         let base_blocked = probes.base.as_ref().is_none_or(|b| b.blocked);
         let all_blocked = !probes.probes.is_empty() && probes.probes.iter().all(|pr| pr.blocked);
         let blocked = !p.over && (base_blocked || all_blocked);
@@ -506,8 +556,7 @@ pub async fn run_in_job(
         let mut ran = 0u64;
         let mut tests = Vec::new();
         for item in items {
-            if p.over || job.ending().is_some() {
-                p.over = true;
+            if p.stopped(job) {
                 p.skip(SKIP_ENDED, 1);
                 continue;
             }
@@ -581,7 +630,7 @@ pub async fn run_in_job(
                 point_id: item.point.as_ref().map(|id| id.as_str().to_owned()),
                 kind: TestKind::Scanned,
                 job: Some(job.id().0),
-                flow: Some(target.flow.flow.id),
+                flow: target.parent,
                 detail: json!({
                     "check": item.check,
                     "sent": outcome.sent,
@@ -618,7 +667,9 @@ pub async fn run_in_job(
         live.set(&p.report);
     }
     // bn-zjj3: reproductions at scan end, inside this job's budget.
-    if active {
+    // bn-3w0b: not after an earlier macro step failed (the scan stopped).
+    let link_failed = p.link.as_ref().is_some_and(|l| l.failure().is_some());
+    if active && !link_failed {
         "reproducing".clone_into(&mut p.report.stage);
         live.set(&p.report);
         let stage = super::repro::Stage {
@@ -626,6 +677,7 @@ pub async fn run_in_job(
             work_ran: p.report.progress.work_ran,
             methods: plan.methods,
             session: session.clone(),
+            macro_link: macro_link.clone(),
         };
         p.report.reproductions = super::repro::run_stage(cx, engine, job, &stage).await;
     }
@@ -656,18 +708,41 @@ pub fn conclude(report: &mut ScanReport, state: &str) {
 
 /// Ends the job with `report` as its result and takes the scan off the
 /// live table: the end row first, so `scan status` always finds one.
-pub fn end(engine: &EngineCtx, job: JobHandle, mut report: ScanReport) {
+///
+/// `failure` (bn-3w0b): an earlier macro step that failed; the job then
+/// ends `failed` with reason `earlier-step-failed`, unless a stop or a
+/// budget ended it first.
+pub fn end(
+    engine: &EngineCtx,
+    job: JobHandle,
+    mut report: ScanReport,
+    failure: Option<&teapot_api::registry::CommandError>,
+) {
     let id = job.id().0;
     report.units_left = engine.allocator.left();
     report.ended = Some(stamp(engine.clock.now_utc()));
-    let state = job
-        .ending()
-        .map_or_else(|| "completed".to_owned(), |s| s.as_str().to_owned());
+    let failed = failure.filter(|_| job.ending().is_none());
+    let state = job.ending().map_or_else(
+        || {
+            if failed.is_some() {
+                "failed".to_owned()
+            } else {
+                "completed".to_owned()
+            }
+        },
+        |s| s.as_str().to_owned(),
+    );
     conclude(&mut report, &state);
+    if let Some(e) = failed {
+        report.reason = Some(e.reason().to_owned());
+    }
     // bn-37b2: the stored result holds the selection as the audit log
     // records a URL.
     report.selection.asked = teapot_api::registry::url_for_record(&report.selection.asked);
     let stored = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
-    let _ = job.finish(stored);
+    let _ = match failed {
+        Some(e) => job.fail(e.reason(), e.message(), stored),
+        None => job.finish(stored),
+    };
     Live::unregister(id);
 }

@@ -312,6 +312,7 @@ async fn stage(cx: &Cx, ctl: &Ctl, host: &str, target: &str) -> EndpointProbes {
         points: &points,
         destination: &dest,
         listed: &listed,
+        fresh: None,
     };
     let env = Env {
         sender: &ctl.sender,

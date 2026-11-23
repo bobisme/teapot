@@ -180,6 +180,16 @@ impl World {
     /// [`World::new`] with `[log] level` set before the engine starts
     /// (bn-pr9j: the leakage suite reads the log at `trace`).
     pub(crate) fn with_log(alice_origins: &[&str], level: Option<&str>) -> Self {
+        Self::build(alice_origins, level, &[])
+    }
+
+    /// [`World::new`] with more user scripts (`name.lua`, text) written
+    /// before the engine starts (bn-3w0b: the scan's lab checks).
+    pub(crate) fn with_scripts(alice_origins: &[&str], scripts: &[(&str, &str)]) -> Self {
+        Self::build(alice_origins, None, scripts)
+    }
+
+    fn build(alice_origins: &[&str], level: Option<&str>, scripts: &[(&str, &str)]) -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         for dir in ["bin", "run", "config/teapot/scripts"] {
             fs::create_dir_all(tmp.path().join(dir)).expect("dir");
@@ -201,6 +211,15 @@ impl World {
             SCRIPT.replace("ORIGIN_A", &world.authority_a()),
         )
         .expect("script");
+        for (name, text) in scripts {
+            fs::write(
+                world
+                    .root()
+                    .join(format!("config/teapot/scripts/{name}.lua")),
+                text,
+            )
+            .expect("script");
+        }
         world.secret_file("alice-password", "alice-pass-1");
         world.secret_file("alice-token", SECRET_MARK);
         world.secret_file("bob-password", "bob-pass-1");
@@ -251,6 +270,11 @@ impl World {
 
     pub(crate) fn root(&self) -> &Path {
         self.tmp.path()
+    }
+
+    /// The testbed of this world (its recorder counts what it read).
+    pub(crate) const fn testbed(&self) -> &Testbed {
+        &self.testbed
     }
 
     pub(crate) fn project(&self) -> PathBuf {
