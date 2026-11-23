@@ -1688,3 +1688,159 @@ fn content_discovery_refuses_what_makes_no_run_and_escapes_what_it_prints() {
         "{text:?}"
     );
 }
+
+// ---- --macro NAME --step N (bn-2ouu) --------------------------------------
+//
+// A step of a recorded macro is the base request that is fuzzed; the steps
+// before it run inside the fuzz job (its admit, budget and session) and bind
+// the single-use values that step needs. These tests use the testbed checkout
+// macro from `macros_run` (its own `World`, testbed, alice session and pass),
+// fuzzing step 4 (`POST /app/api/basket`, body `…"qty":1…`). Steps 2, 4 and 5
+// change state, so step 2 runs before the fuzzed one.
+
+/// With `--macro-each request` the earlier steps re-run for every tested
+/// request, so each basket carries a fresh checkout token and the peer answers
+/// `200` every time — a reused (stale) token would be a `409`. The run's own
+/// `sent` counter shows the earlier steps spent their units: `(3 + 1) * 5`.
+#[test]
+fn a_macro_step_is_fuzzed_with_a_fresh_token_each_request() {
+    let world = crate::macros_run::World::new(&[]);
+    world.macro_file("checkout", crate::macros_run::CHECKOUT);
+    let (exit, run) = world.json(&[
+        "fuzz",
+        "start",
+        "--macro",
+        "checkout",
+        "--step",
+        "4",
+        "--at",
+        "json:qty",
+        "--payloads",
+        "range:1-5",
+        "--baseline",
+        "0",
+        "--methods",
+        "all",
+        "--macro-each",
+        "request",
+        "--session",
+        "alice",
+        "--max-requests",
+        "1000",
+        "--yes",
+        "--wait",
+    ]);
+    assert_eq!(exit, 0, "{run:#}");
+    let r = &run["fuzz"];
+    assert_eq!(r["state"], "completed", "{run:#}");
+    assert_eq!(r["source"], "macro", "{run:#}");
+    assert_eq!(r["macro_name"], "checkout", "{run:#}");
+    assert_eq!(r["step"].as_u64(), Some(4), "{run:#}");
+    assert_eq!(r["macro_each"], "request", "{run:#}");
+    assert_eq!(r["earlier_steps"].as_u64(), Some(3), "{run:#}");
+    // Three earlier steps re-run for each of the five tested requests, then the
+    // basket itself: (3 + 1) * 5 sends in all.
+    assert_eq!(r["sent"].as_u64(), Some(20), "{run:#}");
+    assert_eq!(r["rows"].as_u64(), Some(5), "{run:#}");
+
+    let job = r["job"].as_u64().expect("a job");
+    let (exit, results) = world.json(&["fuzz", "results", &job.to_string(), "--limit", "1000"]);
+    assert_eq!(exit, 0, "{results:#}");
+    let all = results["results"]["rows"].as_array().expect("rows");
+    assert_eq!(all.len(), 5, "{results:#}");
+    for (i, row) in all.iter().enumerate() {
+        assert_eq!(row["outcome"], "sent", "{row}");
+        // A fresh token each time; a reused one would be 409 stale_checkout_token.
+        assert_eq!(row["status"], 200, "a fresh token each request: {row}");
+        assert_eq!(
+            row["payloads"][0],
+            (i + 1).to_string(),
+            "the qty payload: {row}"
+        );
+    }
+}
+
+/// `--dry-run` counts the earlier steps alongside the payload requests, and
+/// `--macro-each request` multiplies the earlier steps into the estimate. The
+/// earlier state-changing step is still enforced, so `--methods all` is given
+/// even though a dry run sends nothing.
+#[test]
+fn a_macro_dry_run_counts_the_earlier_steps_and_macro_each_multiplies() {
+    let world = crate::macros_run::World::new(&[]);
+    world.macro_file("checkout", crate::macros_run::CHECKOUT);
+    let base = [
+        "fuzz",
+        "start",
+        "--macro",
+        "checkout",
+        "--step",
+        "4",
+        "--at",
+        "json:qty",
+        "--payloads",
+        "range:1-5",
+        "--baseline",
+        "0",
+        "--methods",
+        "all",
+        "--session",
+        "alice",
+        "--max-requests",
+        "1000",
+        "--yes",
+        "--dry-run",
+    ];
+    let (exit, once) = world.json(&base);
+    assert_eq!(exit, 0, "{once:#}");
+    assert_eq!(once["fuzz"]["state"], "planned", "{once:#}");
+    assert!(once["fuzz"]["job"].is_null(), "{once:#}");
+    assert_eq!(once["fuzz"]["earlier_steps"].as_u64(), Some(3), "{once:#}");
+    // Three earlier steps run once, plus five payload requests.
+    assert_eq!(once["fuzz"]["units"].as_u64(), Some(8), "{once:#}");
+
+    let mut each = base.to_vec();
+    each.extend(["--macro-each", "request"]);
+    let (exit, req) = world.json(&each);
+    assert_eq!(exit, 0, "{req:#}");
+    // The three earlier steps now run for every payload request: 3 * 5 + 5.
+    assert_eq!(req["fuzz"]["units"].as_u64(), Some(20), "{req:#}");
+    assert!(
+        req["fuzz"]["units"].as_u64() > once["fuzz"]["units"].as_u64(),
+        "--macro-each request multiplies the earlier steps into the estimate: {req:#}",
+    );
+}
+
+/// A state-changing step before the fuzzed one is refused without
+/// `--methods all` — before any request is sent, because the check is in the
+/// plan, not the run.
+#[test]
+fn a_macro_earlier_state_changing_step_is_refused_without_methods_all() {
+    let world = crate::macros_run::World::new(&[]);
+    world.macro_file("checkout", crate::macros_run::CHECKOUT);
+    // Step 2 (the login POST) changes state and runs before the fuzzed step 4.
+    let (exit, err) = world.json(&[
+        "fuzz",
+        "start",
+        "--macro",
+        "checkout",
+        "--step",
+        "4",
+        "--at",
+        "json:qty",
+        "--payloads",
+        "range:1-5",
+        "--baseline",
+        "0",
+        "--session",
+        "alice",
+        "--max-requests",
+        "1000",
+        "--yes",
+    ]);
+    assert_ne!(exit, 0, "{err:#}");
+    assert_eq!(err["error"]["reason"], "macro-state-changing", "{err:#}");
+    assert!(
+        err["error"]["job"].is_null(),
+        "refused before any job: {err:#}"
+    );
+}

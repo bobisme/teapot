@@ -229,6 +229,13 @@ expression: pretty(schema)
             "minimum": 0,
             "type": "integer"
           },
+          "earlier_steps": {
+            "default": 0,
+            "description": "Steps run before the fuzzed one (`step - 1`); 0 without `--macro`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "ended": {
             "description": "When it ended; null while it runs.",
             "type": [
@@ -258,6 +265,22 @@ expression: pretty(schema)
             "minimum": 0,
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "macro_each": {
+            "default": null,
+            "description": "`once` or `request`; null without `--macro`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "macro_name": {
+            "default": null,
+            "description": "The macro whose step is fuzzed; null without `--macro`.",
+            "type": [
+              "string",
               "null"
             ]
           },
@@ -359,7 +382,7 @@ expression: pretty(schema)
             "type": "integer"
           },
           "source": {
-            "description": "`points` (`--at`), `raw` (a template) or `content` (`--preset content`).",
+            "description": "`points` (`--at`), `raw` (a template), `content` (`--preset content`)\nor `macro` (`--macro NAME --step N`).",
             "type": "string"
           },
           "started": {
@@ -385,6 +408,16 @@ expression: pretty(schema)
               "$ref": "#/$defs/StatusCount"
             },
             "type": "array"
+          },
+          "step": {
+            "default": null,
+            "description": "The step fuzzed (from 1); null without `--macro`.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "units": {
             "description": "The most requests the run sends that count against a pass `requests`\nceiling: the baseline plus the payloads, or the budget when less. With\na run under way, the requests sent.",

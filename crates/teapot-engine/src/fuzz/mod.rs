@@ -44,13 +44,13 @@
 pub mod build;
 pub mod content;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use asupersync::Cx;
 use teapot_api::commands::fuzz::{TAG, reasons};
-use teapot_api::registry::CommandError;
+use teapot_api::registry::{CommandError, reason};
 use teapot_core::authz::MAX_COMPARE_BODY;
 use teapot_core::baseline::{Baseline, Class, Note, Options as BaselineOptions, Sample, Summary};
 use teapot_core::challenge::Matcher;
@@ -63,14 +63,21 @@ use teapot_store::budget::CaptureHandle;
 use teapot_store::export::redact::{MASK, Redactor};
 use teapot_store::fuzz::{InsertError, NewRow};
 
+use teapot_core::macros::Macro;
+use teapot_core::points::Options as PointOptions;
+use teapot_core::points::spec::Spec;
+
 use crate::clock::SharedClock;
 use crate::jobs::{AdmitError, JobEnded, JobRef, RequestTarget};
+use crate::macros::run::{
+    Built, Checked, MacroEnv, SecretSource, Variables, run_edited_step, run_in_job,
+};
 use crate::replay::{Message, Outcome, Send};
 use crate::sessions::{SendOptions, SessionRequest, SessionSend, SessionSendError};
 use crate::stop::WorkKind;
 use crate::upstream::dial::Dial;
 use crate::upstream::resolve::Resolve;
-use build::Positions;
+use build::{PointSet, Positions};
 
 /// Rows one run makes at most, skipped payloads included.
 pub const MAX_ROWS: u64 = 200_000;
@@ -120,6 +127,50 @@ pub struct Plan {
     /// `--preset content` (bn-2b2e): the baseline's own requests and the
     /// found rule ([`content::is_found`]); `None` for every other run.
     pub content: Option<content::Content>,
+    /// `--macro NAME --step N` (bn-2ouu): the macro whose step N is fuzzed;
+    /// `None` for every other run.
+    pub macro_plan: Option<MacroPlan>,
+}
+
+/// How often the steps before the fuzzed one run again (plan 9.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacroEach {
+    /// Once, and again whenever step N's answer class differs from the first
+    /// (an expired value).
+    Once,
+    /// Again for every tested request.
+    Request,
+}
+
+impl MacroEach {
+    /// The word on the command line and in the result.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Once => "once",
+            Self::Request => "request",
+        }
+    }
+}
+
+/// `--macro NAME --step N` (bn-2ouu): the steps before step N bind the values
+/// step N needs, inside the fuzz job; step N is the varied request.
+#[derive(Debug, Clone)]
+pub struct MacroPlan {
+    /// The macro.
+    pub mac: Macro,
+    /// The fuzzed step, from 1.
+    pub step: usize,
+    /// The secrets the macro named, read once by [`crate::macros::run::check`].
+    pub checked: Checked,
+    /// How often the earlier steps run again.
+    pub each: MacroEach,
+    /// The `--at` specs, re-chosen on each freshly built step N.
+    pub specs: Vec<Spec>,
+    /// The point options the specs need (the header points they name).
+    pub point_opts: PointOptions,
+    /// Steps before the fuzzed one (`step - 1`).
+    pub earlier: u64,
 }
 
 /// What [`run`] needs besides the job.
@@ -268,7 +319,13 @@ fn decoded(headers: &Headers, wire: &[u8]) -> Vec<u8> {
     }
 }
 
-/// One admission and one send. `Err` is a [`Stop`].
+/// One admission and one send. `Err` is a [`Stop`]. `caller_set` are the
+/// names the caller set itself (a macro's substitutions), which the session's
+/// CSRF tracking leaves alone; it is empty for an ordinary fuzz request.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the send's context, its message and label, and the run's counters"
+)]
 async fn send_one<R: Resolve + 'static, D: Dial>(
     cx: &Cx,
     env: &Env<'_, R, D>,
@@ -276,6 +333,7 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
     target: &Target,
     message: Message,
     label: String,
+    caller_set: &BTreeSet<String>,
     written: &mut u64,
 ) -> Result<Got, Stop> {
     let destination = &target.destination;
@@ -297,7 +355,10 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
     send.keep_answer = true;
     send.tags = vec![TAG.to_owned()];
     send.job = Some(job.id());
-    let options = SendOptions::default().in_job(job.clone());
+    let mut options = SendOptions::default().in_job(job.clone());
+    if !caller_set.is_empty() {
+        options = options.set_by_caller(caller_set.iter().cloned());
+    }
     let request = SessionRequest::new(send, env.session.clone()).with_options(options);
     // Boxed: a send's future is large (clippy large_futures).
     let answered = match Box::pin(env.sender.send(cx, request)).await {
@@ -558,7 +619,18 @@ pub async fn run<R: Resolve + 'static, D: Dial>(
                 })
                 .unwrap_or(&original)
                 .clone();
-            match send_one(cx, env, job, target, message, label, &mut out.sent).await {
+            match send_one(
+                cx,
+                env,
+                job,
+                target,
+                message,
+                label,
+                &BTreeSet::new(),
+                &mut out.sent,
+            )
+            .await
+            {
                 Ok(Got::Answer(a)) => answers.push(*a),
                 Ok(Got::Unknown(flow)) => {
                     out.stop = Some(Stop::Unknown { flow });
@@ -629,7 +701,18 @@ pub async fn run<R: Resolve + 'static, D: Dial>(
             }
         };
         let label = format!("fuzz {flow_label}: payload {}", seq + 1);
-        match send_one(cx, env, job, target, message, label, &mut out.sent).await {
+        match send_one(
+            cx,
+            env,
+            job,
+            target,
+            message,
+            label,
+            &BTreeSet::new(),
+            &mut out.sent,
+        )
+        .await
+        {
             Ok(Got::Answer(answer)) => {
                 row = judged(
                     row,
@@ -657,6 +740,305 @@ pub async fn run<R: Resolve + 'static, D: Dial>(
                 out.stop = Some(stop);
                 break;
             }
+        }
+        out.rows += 1;
+        pending.push(row);
+        if pending.len() >= FLUSH_ROWS {
+            flush(cx, env, &mut pending, &mut out).await;
+        }
+    }
+    flush(cx, env, &mut pending, &mut out).await;
+    out
+}
+
+// ---- macro runs (bn-2ouu) --------------------------------------------------------------
+
+/// The answer's class, as [`run_macro`] compares it with the recorded one: a
+/// challenge is `blocked`, otherwise the status class.
+const fn class_word(status: Option<u16>, blocked: bool) -> &'static str {
+    if blocked {
+        return "blocked";
+    }
+    match status {
+        Some(s) => match s / 100 {
+            1 => "1xx",
+            2 => "2xx",
+            3 => "3xx",
+            4 => "4xx",
+            _ => "5xx",
+        },
+        None => "none",
+    }
+}
+
+/// Most times one tested request is built again with fresh values after an
+/// expiry before it is recorded as it last answered.
+const MAX_MACRO_ATTEMPTS: u32 = 2;
+
+/// The steps before step N (binding its values) and step N built ready to send
+/// (its substitutions applied, nothing sent): the earlier steps run only when
+/// `vars` is `None`. An earlier step that does not complete is a [`Stop`] that
+/// ends the run (never retried).
+async fn fresh_step<R: Resolve + 'static, D: Dial>(
+    cx: &Cx,
+    macro_env: &MacroEnv<'_, R, D>,
+    job: &JobRef,
+    mp: &MacroPlan,
+    session: Option<&SessionRef>,
+    vars: &mut Option<Variables>,
+    sent: &mut u64,
+) -> Result<Built, Stop> {
+    if vars.is_none() {
+        let prep = Box::pin(run_in_job(
+            cx,
+            macro_env,
+            job,
+            &mp.mac,
+            session,
+            Variables::new(),
+            Some(mp.step - 1),
+        ))
+        .await;
+        *sent += prep.sent;
+        if let Some(failure) = prep.failure {
+            return Err(Stop::Refused(failure.error));
+        }
+        *vars = Some(prep.variables);
+    }
+    let current = vars.clone().unwrap_or_default();
+    let mut captured: Option<Built> = None;
+    let mut hook = |built: Built| {
+        captured = Some(built);
+        Err(CommandError::system(
+            "fuzz-captured",
+            "the step was built to be fuzzed, not sent alone",
+        ))
+    };
+    let edited = Box::pin(run_edited_step(
+        cx,
+        macro_env,
+        job,
+        &mp.mac,
+        mp.step - 1,
+        session,
+        &mp.checked,
+        current,
+        &mut hook,
+    ))
+    .await;
+    captured.ok_or_else(|| {
+        Stop::Refused(edited.failure.map_or_else(
+            || CommandError::system(reason::INTERNAL, "the macro step was not built"),
+            |f| f.error,
+        ))
+    })
+}
+
+/// Runs `plan`'s macro (bn-2ouu).
+///
+/// The steps before step N bind its values in the job, step N is the varied
+/// request, those values are substituted into each sent request and refreshed
+/// on an expiry. `secrets` and `lua` are the engine's, for the runner.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one loop: the baseline, then every combination, with the earlier steps between"
+)]
+pub async fn run_macro<R: Resolve + 'static, D: Dial>(
+    cx: &Cx,
+    env: &Env<'_, R, D>,
+    job: &JobRef,
+    plan: &Plan,
+    secrets: &dyn SecretSource,
+    lua: Option<&crate::lua::Lua>,
+) -> RunOutcome {
+    let mut out = RunOutcome::default();
+    let Some(mp) = &plan.macro_plan else {
+        return out;
+    };
+    let macro_env = MacroEnv {
+        sender: env.sender,
+        clock: env.clock,
+        secrets,
+        lua,
+    };
+    let session = env.session.as_ref();
+    let target = &plan.target;
+    let redactor = Redactor::standard();
+    let flow_label = format!("macro {} step {}", mp.mac.name, mp.step);
+    // `None`: the earlier steps must run before the next build.
+    let mut vars: Option<Variables> = (mp.step == 1).then(Variables::new);
+    let mut recorded: Option<&'static str> = None;
+    let mut baseline = None;
+
+    if plan.baseline > 0 {
+        let mut answers = Vec::new();
+        for n in 1..=plan.baseline {
+            if mp.each == MacroEach::Request {
+                vars = None;
+            }
+            let built = match fresh_step(cx, &macro_env, job, mp, session, &mut vars, &mut out.sent)
+                .await
+            {
+                Ok(b) => b,
+                Err(stop) => {
+                    out.stop = Some(stop);
+                    return out;
+                }
+            };
+            let caller = built.caller_set.clone();
+            let message = Message::Request {
+                request: Box::new(built.request),
+                body: built.body,
+            };
+            let label = format!("fuzz {flow_label}: original {n}");
+            match send_one(cx, env, job, target, message, label, &caller, &mut out.sent).await {
+                Ok(Got::Answer(a)) => {
+                    recorded.get_or_insert_with(|| class_word(a.status, a.blocked));
+                    answers.push(*a);
+                }
+                Ok(Got::Unknown(flow)) => {
+                    out.stop = Some(Stop::Unknown { flow });
+                    return out;
+                }
+                Err(stop) => {
+                    out.stop = Some(stop);
+                    return out;
+                }
+            }
+        }
+        match ready(&answers, &env.matcher) {
+            Ok((b, notes)) => {
+                out.baseline = Some(b.summary());
+                out.notes = notes;
+                baseline = Some(b);
+            }
+            Err(refusal) => {
+                out.refusal = Some(refusal);
+                return out;
+            }
+        }
+    }
+
+    let mut pending: Vec<NewRow> = Vec::new();
+    'combos: for (seq, combo) in plan.shape.combos().enumerate() {
+        let seq = seq as u64;
+        if seq >= MAX_ROWS {
+            out.stop = Some(Stop::RowLimit);
+            break;
+        }
+        if let Some(state) = job.ending() {
+            out.stop = Some(Stop::Ended(JobEnded {
+                id: job.id().0,
+                state,
+                reason: "stopped".to_owned(),
+                message: "the job ended".to_owned(),
+            }));
+            break;
+        }
+        let mut shown = vec![String::new(); plan.positions.len()];
+        let mut assigns: Vec<(usize, &[u8])> = Vec::with_capacity(combo.len());
+        for a in &combo {
+            let Some(payload) = plan.lists.get(a.list).and_then(|l| l.get(a.item)) else {
+                continue;
+            };
+            if let Some(slot) = shown.get_mut(a.position) {
+                *slot = text(payload);
+            }
+            assigns.push((a.position, payload));
+        }
+        let now = env.clock.now_utc();
+        let mut row = blank(job, seq, shown, now);
+        if mp.each == MacroEach::Request {
+            vars = None;
+        }
+        let mut attempt = 0;
+        let answer = loop {
+            let built = match fresh_step(cx, &macro_env, job, mp, session, &mut vars, &mut out.sent)
+                .await
+            {
+                Ok(b) => b,
+                Err(stop) => {
+                    out.stop = Some(stop);
+                    flush(cx, env, &mut pending, &mut out).await;
+                    return out;
+                }
+            };
+            // The payload is placed into the freshly built step N, so the
+            // macro's substitutions (already applied) are in the request and
+            // the payload goes where its id names.
+            let mut set =
+                PointSet::of(&built.request, built.body.as_deref(), mp.point_opts.clone());
+            if set.choose(&mp.specs).is_err() {
+                "skipped".clone_into(&mut row.outcome);
+                row.reason = Some("stale-point".to_owned());
+                out.rows += 1;
+                pending.push(row);
+                if pending.len() >= FLUSH_ROWS {
+                    flush(cx, env, &mut pending, &mut out).await;
+                }
+                continue 'combos;
+            }
+            let positions = Positions::Points(set);
+            let caller = built.caller_set.clone();
+            let message = match positions.build(&built.request, built.body.as_deref(), &assigns) {
+                Ok(m) => m,
+                Err(skip) => {
+                    "skipped".clone_into(&mut row.outcome);
+                    row.reason = Some(skip.reason.to_owned());
+                    out.rows += 1;
+                    pending.push(row);
+                    if pending.len() >= FLUSH_ROWS {
+                        flush(cx, env, &mut pending, &mut out).await;
+                    }
+                    continue 'combos;
+                }
+            };
+            let label = format!("fuzz {flow_label}: payload {}", seq + 1);
+            match send_one(cx, env, job, target, message, label, &caller, &mut out.sent).await {
+                Ok(Got::Answer(a)) => {
+                    let class = class_word(a.status, a.blocked);
+                    let rec = *recorded.get_or_insert(class);
+                    // An expiry (step N's class differs from the recorded one):
+                    // the steps before it run again and the request is built
+                    // once more with the fresh values.
+                    if class != rec && attempt + 1 < MAX_MACRO_ATTEMPTS {
+                        vars = None;
+                        attempt += 1;
+                        continue;
+                    }
+                    break Some(*a);
+                }
+                Ok(Got::Unknown(flow)) => {
+                    "unknown".clone_into(&mut row.outcome);
+                    row.reason = Some(reasons::OUTCOME_UNKNOWN.to_owned());
+                    row.flow = flow.map(|f| f.0);
+                    break None;
+                }
+                Err(Stop::Refused(e)) => {
+                    "refused".clone_into(&mut row.outcome);
+                    row.reason = Some(e.reason().to_owned());
+                    out.rows += 1;
+                    pending.push(row);
+                    out.stop = Some(Stop::Refused(e));
+                    flush(cx, env, &mut pending, &mut out).await;
+                    return out;
+                }
+                Err(stop) => {
+                    out.stop = Some(stop);
+                    flush(cx, env, &mut pending, &mut out).await;
+                    return out;
+                }
+            }
+        };
+        if let Some(answer) = answer {
+            row = judged(
+                row,
+                &answer,
+                baseline.as_ref(),
+                plan,
+                &env.matcher,
+                &redactor,
+            );
         }
         out.rows += 1;
         pending.push(row);
