@@ -1,0 +1,48 @@
+ teapot shop  proxy :8080  intercept -  jobs: 1  3 findings
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
+             # Method  Host              Path                         St    Size Type      Time│ Request   Response   Timing   Notes
+            40 GET     shop.test         /search                     200      2b json       8ms│#42 GET https://shop.test/search → 200 · 8 ms
+            41 GET     shop.test         /search                     200      2b json       8ms│Not loaded: flows.show answered something else: missing field `i
+            42 GET     shop.test         /search                     200      2b json       8ms│
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                      ┌Scan──────────────────────────────────────────────────────────────────────────────┐
+                                      │ Flow 42: GET shop.test/search                                                    │
+                                      │ p profile: default ([scan] profile)                                              │
+                                      │ t points:  the profile's classes                                                 │
+                                      │ m methods: get (GET and HEAD only)                                               │
+                                      │                                                                                  │
+                                      │ Estimate (dry run, nothing sent): 9 endpoints, 44 points, 44 work items          │
+                                      │ Requests: 120 if no probe reacts, at most 1500                                   │
+                                      │ Units: up to 1500, left in the pass: 5000                                        │
+                                      │ 17 points skipped for their method (m: all adds 1271)                            │
+                                      │                                                                                  │
+                                      │                                                                                  │
+                                      │                                                                                  │
+                                      │                                                                                  │
+                                      │ Enter: scan (asks first)   Esc: cancel                                           │
+                                      └──────────────────────────────────────────────────────────────────────────────────┘
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+
+                                                                                                                                     0 hidden (noise) · n shows
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort

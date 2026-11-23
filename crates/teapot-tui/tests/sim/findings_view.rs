@@ -445,8 +445,14 @@ fn the_list_is_grouped_by_severity_with_the_engines_counts_at_both_sizes() {
     assert!(text.contains("#1 sqli.error finding 1"), "{text}");
     assert_snapshot("findings_list_80x24", &small);
     assert_snapshot("findings_list_160x48", &large);
-    // One list read per severity, one show.
-    assert_eq!(fake.calls("findings.list").len(), 5);
+    // One list read per severity, one show (the header's count reads `findings
+    // list` too, bn-294t: it names no severity).
+    let by_severity = fake
+        .calls("findings.list")
+        .into_iter()
+        .filter(|c| c.args["severity"].is_array())
+        .count();
+    assert_eq!(by_severity, 5);
     assert_eq!(fake.calls("findings.show").len(), 1);
 }
 
