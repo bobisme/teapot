@@ -37,6 +37,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::{Rfc2822, Rfc3339};
 
 use super::msg::{Line, Msg, exchange};
+use super::redact::RedactMessage as _;
 use super::url::{self, locate, percent_decode, query_pairs};
 use super::{BodyPolicy, ExportError, ExportItem, ExportOptions, Rendered};
 

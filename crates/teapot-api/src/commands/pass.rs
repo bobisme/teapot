@@ -14,7 +14,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example, NoArgs, ValueHint};
+use crate::registry::{
+    ArgHint, Command, CommandSpec, Destructive, Example, NoArgs, Redaction, ValueHint,
+};
 
 /// Arguments of `teapot pass attach`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -497,6 +499,7 @@ impl Command for PassCheck {
          Sends no traffic and spends nothing.",
     )
     .args(&[ArgHint::positional("target")
+        .redact(Redaction::Url)
         .value_name("URL|HOST:PORT")
         .hint(ValueHint::Url)])
     .examples(&[

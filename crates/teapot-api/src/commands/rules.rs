@@ -11,7 +11,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example, NoArgs};
+use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example, NoArgs, Redaction};
 
 /// The columns `rules list` prints.
 const LIST_COLUMNS: &[&str] = &[
@@ -220,7 +220,8 @@ impl Command for RulesAdd {
         ArgHint::flag("name").value_name("NAME"),
         ArgHint::flag("direction").value_name("DIRECTION"),
         ArgHint::flag("order").value_name("N"),
-        ArgHint::flag("target").value_name("TARGET"),
+        ArgHint::flag("target")
+                .redact(Redaction::Kept).value_name("TARGET"),
         ArgHint::flag("status").value_name("CODE"),
         ArgHint::flag("content_type").value_name("TYPE"),
     ])

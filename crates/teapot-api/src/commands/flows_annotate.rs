@@ -16,7 +16,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example};
+use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example, Redaction};
 
 /// Flow IDs a result lists; past it `truncated` is set and `count` has the
 /// total.
@@ -78,7 +78,8 @@ impl Command for FlowsTag {
     .mutating()
     .offline()
     .args(&[
-        ArgHint::positional("target").value_name("FLOW|FILTER"),
+        ArgHint::positional("target")
+                .redact(Redaction::Kept).value_name("FLOW|FILTER"),
         ArgHint::positional("tags").value_name("TAG"),
     ])
     .examples(&[
@@ -225,7 +226,8 @@ impl Command for FlowsDelete {
     .mutating()
     .offline()
     .destructive(Destructive::Confirm)
-    .args(&[ArgHint::positional("target").value_name("FLOW|FILTER")])
+    .args(&[ArgHint::positional("target")
+                .redact(Redaction::Kept).value_name("FLOW|FILTER")])
     .examples(&[
         Example::new("See what would go", "teapot flows delete 412 --dry-run"),
         Example::new("Delete one flow", "teapot flows delete 412 --yes"),

@@ -49,7 +49,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example};
+use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example, Redaction};
 
 /// Rows `findings list` returns when `--limit` is not given.
 pub const DEFAULT_LIMIT: u32 = 50;
@@ -440,7 +440,8 @@ impl Command for FindingsShow {
     )
     .document("text")
     .destructive(Destructive::Confirm)
-    .args(&[ArgHint::positional("target").value_name("ID|FINGERPRINT")])
+    .args(&[ArgHint::positional("target")
+                .redact(Redaction::Kept).value_name("ID|FINGERPRINT")])
     .examples(&[
         Example::new("Read a finding", "teapot findings show 4"),
         Example::new("As JSON for an agent", "teapot findings show 4 --json"),
@@ -523,7 +524,8 @@ impl Command for FindingsDismiss {
     .mutating()
     .offline()
     .args(&[
-        ArgHint::positional("target").value_name("ID|FINGERPRINT"),
+        ArgHint::positional("target")
+                .redact(Redaction::Kept).value_name("ID|FINGERPRINT"),
         ArgHint::flag("reason").value_name("TEXT"),
     ])
     .examples(&[
@@ -614,7 +616,8 @@ impl Command for FindingsFix {
     .mutating()
     .offline()
     .args(&[
-        ArgHint::positional("target").value_name("ID|FINGERPRINT"),
+        ArgHint::positional("target")
+                .redact(Redaction::Kept).value_name("ID|FINGERPRINT"),
         ArgHint::flag("reason").value_name("TEXT"),
     ])
     .examples(&[
@@ -663,7 +666,8 @@ impl Command for FindingsReopen {
     .mutating()
     .offline()
     .args(&[
-        ArgHint::positional("target").value_name("ID|FINGERPRINT"),
+        ArgHint::positional("target")
+                .redact(Redaction::Kept).value_name("ID|FINGERPRINT"),
         ArgHint::flag("reason").value_name("TEXT"),
     ])
     .examples(&[

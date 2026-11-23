@@ -52,7 +52,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example, ValueHint};
+use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example, Redaction, ValueHint};
 
 /// The verdicts of `--verify`.
 pub mod verdicts {
@@ -225,7 +225,8 @@ impl Command for FindingsRepro {
     .destructive(Destructive::Confirm)
     .document("text")
     .args(&[
-        ArgHint::positional("target").value_name("ID|FINGERPRINT"),
+        ArgHint::positional("target")
+                .redact(Redaction::Kept).value_name("ID|FINGERPRINT"),
         ArgHint::flag("output")
             .short('o')
             .value_name("FILE")

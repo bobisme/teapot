@@ -57,6 +57,7 @@ crates/teapot-core/src/
   sniff/     mod detect pretty
   filter/    mod ast lexer parser error fields glob eval
   names/     mod canonical extract
+  redact.rs  (bn-37b2) the redaction rules moved from store/export/redact.rs: one list of sensitive names for the exports and the audit log (teapot-api's CommandInfo::redact); the Msg-level parts stay in the store
 crates/teapot-core/tests/codec_props.rs
 crates/teapot-core/fuzz/   Cargo.toml (own workspace)  fuzz_targets/ head framing chunked filter_parse
 

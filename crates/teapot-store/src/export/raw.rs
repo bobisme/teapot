@@ -21,6 +21,7 @@ use teapot_core::codec::raw::{exact_request, exact_response};
 use teapot_core::flow::{Flow, FlowId};
 
 use super::msg::Msg;
+use super::redact::RedactMessage as _;
 use super::{ExportBody, ExportError, ExportItem, ExportOptions, RawPart, Rendered};
 
 struct Chosen {

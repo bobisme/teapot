@@ -75,7 +75,7 @@ use teapot_core::fuzz::rules::Mode;
 
 pub use super::authz_compare::Methods;
 use super::sessions::SessionUsed;
-use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example};
+use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example, Redaction};
 
 /// The dotted name of `fuzz start`.
 pub const START: &str = "fuzz.start";
@@ -544,11 +544,13 @@ impl Command for FuzzStart {
     ])
     .ascii_text()
     .args(&[
-        ArgHint::positional("target").value_name("FLOW"),
+        ArgHint::positional("target")
+                .redact(Redaction::Url).value_name("FLOW"),
         ArgHint::flag("at").value_name("SPEC"),
         ArgHint::flag("raw_file").value_name("FILE"),
         ArgHint::flag("preset").value_name("content"),
-        ArgHint::flag("payloads").value_name("SOURCE"),
+        ArgHint::flag("payloads")
+                .redact(Redaction::Kept).value_name("SOURCE"),
         ArgHint::flag("mode").value_name("sniper|pitchfork|cluster"),
         ArgHint::flag("match").value_name("FILTER"),
         ArgHint::flag("extract").value_name("NAME=regex:PATTERN|NAME=json:PATH"),

@@ -14,7 +14,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::registry::{ArgHint, Command, CommandSpec, Example, NoArgs};
+use crate::registry::{ArgHint, Command, CommandSpec, Example, NoArgs, Redaction};
 
 /// One scope entry, as `scope list` shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -99,7 +99,8 @@ impl Command for ScopeAdd {
     .mutating()
     .offline()
     .args(&[
-        ArgHint::positional("target").value_name("HOST|ORIGIN|PATTERN"),
+        ArgHint::positional("target")
+                .redact(Redaction::Url).value_name("HOST|ORIGIN|PATTERN"),
         ArgHint::flag("path").value_name("GLOB"),
     ])
     .examples(&[
@@ -164,7 +165,8 @@ impl Command for ScopeRemove {
     .mutating()
     .offline()
     .args(&[
-        ArgHint::positional("target").value_name("ENTRY"),
+        ArgHint::positional("target")
+                .redact(Redaction::Url).value_name("ENTRY"),
         ArgHint::flag("path").value_name("GLOB"),
     ])
     .examples(&[

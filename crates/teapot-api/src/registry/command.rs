@@ -389,6 +389,40 @@ pub enum ValueHint {
     CommandName,
 }
 
+/// bn-37b2: how an argument that can carry part of a request is recorded.
+///
+/// The audit log (and every other record of the arguments) says what was
+/// sent where (method, host, path, names), never a value a person typed.
+/// Applied by [`CommandInfo::redact`](super::CommandInfo::redact); an
+/// argument declared [`Secret`] stays a secret whatever its class.
+///
+/// A *reference* is `{"sha256": "<hex>", "length": <bytes>}` (the form of
+/// bn-hnd4's digests): which text, never the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Redaction {
+    /// Decided: the value carries no part of a request (a flow or finding id,
+    /// a payload source, a file path, a filter). Recorded as given.
+    Kept,
+    /// `Name: value`: `{"name": "Name", "value": <reference>}`. The value is a
+    /// reference whatever the name: a value typed on a command line may be a
+    /// credential under any header name.
+    Header,
+    /// A body or a whole message: a reference. `-` (standard input) and
+    /// `@FILE` (a file) are kept: they are not the bytes.
+    Body,
+    /// `LOCATION:PATH=VALUE` or `NAME=VALUE`: `{"point": "LOCATION:PATH",
+    /// "value": <reference>}`. A value `@FILE` is kept.
+    Set,
+    /// A URL: scheme, host, port and path kept, user information removed,
+    /// query parameter names kept and their values through the export
+    /// redactor ([`teapot_core::redact::Redactor::url`]). Text that is not a
+    /// URL (a flow id, a host) passes through the same redactor.
+    Url,
+    /// `name=value; name2=value2`: `[{"name": "name", "value": <reference>}, ...]`.
+    Cookie,
+}
+
 /// CLI-only facts about one argument that cannot be derived from its type:
 /// whether it is positional, its short flag, its value name and value hint.
 ///
@@ -413,6 +447,10 @@ pub struct ArgHint {
     pub value_name: Option<&'static str>,
     /// Completion hint.
     pub hint: ValueHint,
+    /// bn-37b2: how the value is recorded; `None` records it as given. Not
+    /// part of `teapot schema`.
+    #[serde(skip)]
+    pub redact: Option<Redaction>,
 }
 
 impl ArgHint {
@@ -426,6 +464,7 @@ impl ArgHint {
             short: None,
             value_name: None,
             hint: ValueHint::Unknown,
+            redact: None,
         }
     }
 
@@ -467,6 +506,13 @@ impl ArgHint {
     #[must_use]
     pub const fn hint(mut self, hint: ValueHint) -> Self {
         self.hint = hint;
+        self
+    }
+
+    /// bn-37b2: sets how the value is recorded ([`Redaction`]).
+    #[must_use]
+    pub const fn redact(mut self, redact: Redaction) -> Self {
+        self.redact = Some(redact);
         self
     }
 }

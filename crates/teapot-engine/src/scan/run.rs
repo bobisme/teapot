@@ -664,6 +664,9 @@ pub fn end(engine: &EngineCtx, job: JobHandle, mut report: ScanReport) {
         .ending()
         .map_or_else(|| "completed".to_owned(), |s| s.as_str().to_owned());
     conclude(&mut report, &state);
+    // bn-37b2: the stored result holds the selection as the audit log
+    // records a URL.
+    report.selection.asked = teapot_api::registry::url_for_record(&report.selection.asked);
     let stored = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
     let _ = job.finish(stored);
     Live::unregister(id);

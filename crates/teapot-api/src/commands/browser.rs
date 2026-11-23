@@ -15,7 +15,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example, Streaming, ValueHint};
+use crate::registry::{
+    ArgHint, Command, CommandSpec, Destructive, Example, Redaction, Streaming, ValueHint,
+};
 
 /// The dotted name of `browser`.
 pub const NAME: &str = "browser";
@@ -188,7 +190,8 @@ impl Command for Browser {
     .mutating()
     .destructive(Destructive::HumanOnly)
     .args(&[
-        ArgHint::positional("url").hint(ValueHint::Url),
+        ArgHint::positional("url")
+                .redact(Redaction::Url).hint(ValueHint::Url),
         ArgHint::flag("timeout").value_name("SECS"),
     ])
     .examples(&[

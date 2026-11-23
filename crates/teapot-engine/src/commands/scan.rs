@@ -809,9 +809,14 @@ async fn prepare(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Prepared, Comm
         .requests
         .exact_if_silent
         .min(budget.max_requests);
+    // bn-37b2: the job row keeps the selection as the audit log records a
+    // URL (`scan start <url>`: no user information, no secret parameter
+    // value); the result of this command still shows what was typed.
+    let mut recorded = report.clone();
+    recorded.selection.asked = teapot_api::registry::url_for_record(&recorded.selection.asked);
     let mut spec = JobSpec::new(
         JOB_KIND,
-        serde_json::to_value(&report).unwrap_or_else(|_| json!({})),
+        serde_json::to_value(&recorded).unwrap_or_else(|_| json!({})),
     )
     .max_requests(budget.max_requests)
     .max_time(budget.max_time);

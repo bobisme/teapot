@@ -41,7 +41,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::registry::{ArgHint, Command, CommandError, CommandSpec, Example, NoArgs};
+use crate::registry::{ArgHint, Command, CommandError, CommandSpec, Example, NoArgs, Redaction};
 
 /// The dotted name of `intercept queue resume`.
 pub const QUEUE_RESUME: &str = "intercept.queue.resume";
@@ -622,11 +622,16 @@ impl Command for QueueResume {
     .mutating()
     .args(&[
         ArgHint::positional("id").value_name("ID"),
-        ArgHint::flag("set").value_name("LOCATION:PATH=VALUE"),
-        ArgHint::flag("header").value_name("'NAME: VALUE'"),
-        ArgHint::flag("body").value_name("TEXT|@FILE|-"),
-        ArgHint::flag("request").value_name("FILE|-"),
-        ArgHint::flag("response").value_name("FILE|-"),
+        ArgHint::flag("set")
+                .redact(Redaction::Set).value_name("LOCATION:PATH=VALUE"),
+        ArgHint::flag("header")
+                .redact(Redaction::Header).value_name("'NAME: VALUE'"),
+        ArgHint::flag("body")
+                .redact(Redaction::Body).value_name("TEXT|@FILE|-"),
+        ArgHint::flag("request")
+                .redact(Redaction::Body).value_name("FILE|-"),
+        ArgHint::flag("response")
+                .redact(Redaction::Body).value_name("FILE|-"),
     ])
     .columns(DECISION_COLUMNS)
     .examples(&[

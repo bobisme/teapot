@@ -1,6 +1,7 @@
 //! Tests of the `teapot` binary (`CARGO_BIN_EXE_teapot`). One test binary, one
 //! module per bone.
 
+mod audit_redaction;
 mod authz_compare;
 mod authz_matrix;
 mod browser;

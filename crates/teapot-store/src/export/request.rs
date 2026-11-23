@@ -10,6 +10,7 @@
 use teapot_core::flow::Flow;
 
 use super::msg::{Line, Msg, exchange};
+use super::redact::RedactMessage as _;
 use super::url::{NoUrl, Where, locate};
 use super::{ExportItem, ExportOptions, shell};
 

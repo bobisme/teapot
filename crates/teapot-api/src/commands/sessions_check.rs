@@ -35,7 +35,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::registry::{ArgHint, Command, CommandSpec, Example, ValueHint};
+use crate::registry::{ArgHint, Command, CommandSpec, Example, Redaction, ValueHint};
 
 /// The name of `sessions check` in the registry.
 pub const CHECK: &str = "sessions.check";
@@ -150,7 +150,8 @@ impl Command for SessionsCheck {
     // in `session_flag`'s EXEMPT list with this reason.
     .args(&[
         ArgHint::positional("name").value_name("NAME"),
-        ArgHint::flag("url").value_name("URL").hint(ValueHint::Url),
+        ArgHint::flag("url")
+                .redact(Redaction::Url).value_name("URL").hint(ValueHint::Url),
     ])
     .columns(&[
         "name",
