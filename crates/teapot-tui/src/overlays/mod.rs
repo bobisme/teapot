@@ -28,6 +28,7 @@ pub mod log_view;
 pub mod palette;
 pub mod request_editor;
 pub mod result;
+pub mod scan_dialog;
 pub mod scope;
 
 pub use crate::render_backend::{Confirm, Handled, Modal};

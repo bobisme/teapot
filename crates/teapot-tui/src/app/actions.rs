@@ -1279,7 +1279,41 @@ pub const ACTIONS: &[ActionDef] = &[
     )
     .hint("stop")
     .help("Stop the job the dialog asked about"),
-    // bn-294t: `s` on a flow opens the scan dialog.
+    // bn-294t: `a` on a flow opens the scan dialog (`s` is the scope's).
+    ActionDef::ui(crate::overlays::scan_dialog::OPEN, crate::overlays::scan_dialog::open)
+        .keys(&[(FLOWS, "a")])
+        .hint("scan")
+        .help("Scan the selected flow's endpoint: choose the profile, points and methods, see the estimate, then confirm"),
+    ActionDef::ui(
+        crate::overlays::scan_dialog::ESTIMATE,
+        crate::overlays::scan_dialog::estimate,
+    )
+    .hint("estimate")
+    .help("Read the scan dialog's dry-run estimate again"),
+    ActionDef::ui(
+        crate::overlays::scan_dialog::ARRIVED,
+        crate::overlays::scan_dialog::arrived,
+    )
+    .hint("scan")
+    .help("Take in what a scan dialog worker read or ran"),
+    ActionDef::ui(
+        crate::overlays::scan_dialog::START,
+        crate::overlays::scan_dialog::start,
+    )
+    .hint("scan")
+    .help("Ask the engine for the scan the dialog describes (it asks for a yes first)"),
+    ActionDef::ui(
+        crate::overlays::scan_dialog::START_CONFIRMED,
+        crate::overlays::scan_dialog::start_confirmed,
+    )
+    .hint("scan")
+    .help("Start the scan the confirm asked about"),
+    ActionDef::ui(
+        crate::shell::findings_count::REFRESHED,
+        crate::shell::findings_count::refreshed,
+    )
+    .hint("findings")
+    .help("Take in the findings count a worker read for the header"),
 
     // bn-1cq: quit behaviour.
     // bn-s1oc: a paused flow is a row of the table; Enter edits it. Last, so

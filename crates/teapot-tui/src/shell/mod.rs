@@ -29,6 +29,7 @@
 //!
 //! Owner: bn-2kd.
 
+pub mod findings_count;
 pub mod footer;
 pub mod header;
 pub mod pass_line;

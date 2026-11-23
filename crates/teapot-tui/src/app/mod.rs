@@ -126,6 +126,8 @@ pub struct App {
     // bn-20dy: the Jobs view.
     pub(crate) jobs: crate::views::jobs::JobsView,
     // bn-294t: the findings count for the header and the scan dialog.
+    pub(crate) findings_count: crate::shell::findings_count::CountHandle,
+    pub(crate) scan_dialog: crate::overlays::scan_dialog::ScanHandle,
 }
 
 impl App {
@@ -195,6 +197,8 @@ impl App {
             // bn-20dy.
             jobs: crate::views::jobs::JobsView::default(),
             // bn-294t.
+            findings_count: crate::shell::findings_count::CountHandle::default(),
+            scan_dialog: crate::overlays::scan_dialog::ScanHandle::default(),
         }
     }
 
@@ -306,6 +310,23 @@ impl App {
     #[must_use]
     pub const fn sessions_read(&self) -> &crate::shell::session_state::SessionsHandle {
         &self.session_state
+    }
+
+    /// Sets the findings count the header shows (bn-294t); `None` hides it.
+    pub const fn set_findings(&mut self, findings: Option<u64>) {
+        self.shell.header_mut().set_findings(findings);
+    }
+
+    /// The findings count's read (bn-294t); a test sets its period.
+    #[must_use]
+    pub const fn findings_read(&self) -> &crate::shell::findings_count::CountHandle {
+        &self.findings_count
+    }
+
+    /// The scan dialog's state (bn-294t); a test reads what it would start.
+    #[must_use]
+    pub const fn scan_dialog(&self) -> &crate::overlays::scan_dialog::ScanHandle {
+        &self.scan_dialog
     }
 
     /// Sets what the header says of the default session (bn-31vi).
@@ -520,7 +541,9 @@ impl App {
                 self.jobs.note_command(self.last_command.as_ref());
                 batch.push(crate::views::jobs::on_tick(self, dt));
 
-                // bn-294t: the findings count (from engine events).
+                // bn-294t: the findings count (read again when the engine
+                // said something changed: see `Event::Dirty`).
+                batch.push(crate::shell::findings_count::on_tick(self, dt));
 
                 return Cmd::Batch(batch);
             }
@@ -555,6 +578,10 @@ impl App {
 
                 // bn-20dy: the Jobs view (a flow Enter or `o` asked for).
                 batch.push(crate::views::jobs::on_dirty(self));
+
+                // bn-294t: a finding may have arrived: read the header's count
+                // on the next tick.
+                self.findings_count.stale();
 
                 return Cmd::Batch(batch);
             }
