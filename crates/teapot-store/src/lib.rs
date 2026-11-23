@@ -37,6 +37,8 @@ pub mod recovery;
 pub mod schema;
 pub mod script_store;
 pub mod selector;
+// bn-1gah: caller references of `requests send --ref`.
+pub mod send_refs;
 pub mod sessions;
 pub mod sitemap;
 pub mod verify;

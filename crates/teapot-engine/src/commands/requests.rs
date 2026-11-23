@@ -458,12 +458,114 @@ fn reply(
     out
 }
 
+/// `--dry-run`: the request as it would be written and scope's verdict;
+/// nothing is sent, counted or recorded (a reference is not used).
+fn dry_run(
+    ctx: &EngineCtx,
+    built: &Built,
+    chosen: &Chosen,
+    reference: Option<&str>,
+) -> Result<Reply<RequestSent>, CommandError> {
+    let bytes = dry_bytes(&built.message)?;
+    let would_refuse = scope_verdict(ctx, built);
+    let mut reply = Reply::new(RequestSent {
+        dry_run: true,
+        destination: show(&built.destination),
+        request: String::from_utf8_lossy(&bytes).into_owned(),
+        request_bytes: bytes.len() as u64,
+        flow: None,
+        status: None,
+        hops: Vec::new(),
+        would_refuse: would_refuse.clone(),
+        session_text: chosen.used.line(),
+        session: chosen.used.clone(),
+        withheld: None,
+        csrf: None,
+        relogin: None,
+    })
+    .advise(Advice::new(
+        AdviceLevel::Info,
+        "dry-run",
+        "nothing was sent or counted; only scope was checked, the pass and the request ceiling are consulted when it is sent",
+    ));
+    if let Some(r) = reference {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "ref-not-recorded",
+            format!("a dry run records nothing: reference `{r}` was not used"),
+        ));
+    }
+    if let Some(refusal) = would_refuse {
+        let mut advice = Advice::new(
+            AdviceLevel::Warn,
+            "would-refuse",
+            format!("scope would refuse this send: {}", refusal.message),
+        );
+        if let Some(fix) = refusal.fix {
+            advice = advice.with_command(fix);
+        }
+        reply = reply.advise(advice);
+    }
+    Ok(reply)
+}
+
+/// `SessionSend::send` in its two halves (`send` is exactly these), so a
+/// referenced send (bn-1gah) records its admission between them, before the
+/// dial; and each refusal (before admission, or a dial that wrote nothing)
+/// is recorded with its reason. With no ledger it is `send` as it was.
+async fn send_recorded(
+    cx: &Cx,
+    client: &crate::sessions::EngineSessionSend,
+    request: crate::sessions::SessionRequest,
+    ledger: Option<&super::requests_ref::Ledger>,
+) -> Result<crate::sessions::SessionSent, CommandError> {
+    let refused = |e: &crate::sessions::SessionSendError| {
+        let error = CommandError::from(e);
+        match ledger {
+            Some(ledger) => ledger.refused(error),
+            None => error,
+        }
+    };
+    let prepared = Box::pin(client.prepare(cx, request))
+        .await
+        .map_err(|e| refused(&e))?;
+    if let Some(ledger) = ledger {
+        // Not recorded: dropped unsent, its unit given back.
+        ledger.dispatching()?;
+    }
+    Box::pin(client.send_prepared(cx, prepared))
+        .await
+        .map_err(|e| match (ledger, wrote_before_error(&e)) {
+            (Some(ledger), true) => ledger.failed(CommandError::from(&e)),
+            _ => refused(&e),
+        })
+}
+
+/// True when `error` came after request bytes were written: only a raced
+/// request aborted part-written (`SendError::RaceAborted`, bn-ubh3), which
+/// `requests send` never makes. Every other error of `send_prepared` is
+/// returned before the first byte (`SessionSend::send_prepared` docs).
+const fn wrote_before_error(error: &crate::sessions::SessionSendError) -> bool {
+    matches!(
+        error,
+        crate::sessions::SessionSendError::Send(crate::replay::SendError::RaceAborted {
+            written: 1..,
+            ..
+        })
+    )
+}
+
 impl Handler<EngineCtx> for RequestsSend {
     fn run(
         ctx: &EngineCtx,
         args: RequestsSendArgs,
     ) -> impl Future<Output = Result<Reply<RequestSent>, CommandError>> + Send {
-        let built = build(ctx, &args);
+        // bn-1gah: a malformed reference is refused before anything else.
+        let reference = args.reference.clone();
+        let checked = reference
+            .as_deref()
+            .map_or(Ok(()), teapot_api::commands::requests::check_ref);
+        let built = checked.and_then(|()| build(ctx, &args));
         async move {
             let built = built?;
             // bn-2ife: `--session`, else the project default, else none; raw
@@ -474,40 +576,7 @@ impl Handler<EngineCtx> for RequestsSend {
                 matches!(built.message, Message::Raw(_)),
             )?;
             if args.dry_run {
-                let bytes = dry_bytes(&built.message)?;
-                let would_refuse = scope_verdict(ctx, &built);
-                let mut reply = Reply::new(RequestSent {
-                    dry_run: true,
-                    destination: show(&built.destination),
-                    request: String::from_utf8_lossy(&bytes).into_owned(),
-                    request_bytes: bytes.len() as u64,
-                    flow: None,
-                    status: None,
-                    hops: Vec::new(),
-                    would_refuse: would_refuse.clone(),
-                    session_text: chosen.used.line(),
-                    session: chosen.used.clone(),
-                    withheld: None,
-                    csrf: None,
-                    relogin: None,
-                })
-                .advise(Advice::new(
-                    AdviceLevel::Info,
-                    "dry-run",
-                    "nothing was sent or counted; only scope was checked, the pass and the request ceiling are consulted when it is sent",
-                ));
-                if let Some(refusal) = would_refuse {
-                    let mut advice = Advice::new(
-                        AdviceLevel::Warn,
-                        "would-refuse",
-                        format!("scope would refuse this send: {}", refusal.message),
-                    );
-                    if let Some(fix) = refusal.fix {
-                        advice = advice.with_command(fix);
-                    }
-                    reply = reply.advise(advice);
-                }
-                return Ok(reply);
+                return dry_run(ctx, &built, &chosen, reference.as_deref());
             }
             let cx = Cx::current().ok_or_else(|| {
                 CommandError::system(
@@ -527,27 +596,37 @@ impl Handler<EngineCtx> for RequestsSend {
             send.kind = WorkKind::Send;
             LABEL.clone_into(&mut send.label);
             send.follow = args.follow;
+            // bn-1gah: every flow of a referenced send carries its tag.
+            if let Some(r) = &reference {
+                send.tags.push(teapot_store::send_refs::tag_of(r));
+            }
             // The bytes as the command built them: a session's values are
             // never printed.
             let bytes = match &send.message {
                 Message::Raw(bytes) => bytes.clone(),
                 other @ Message::Request { .. } => dry_bytes(other)?,
             };
+            // bn-1gah: the reference is recorded before anything is
+            // admitted; a reference already recorded is refused here.
+            let ledger = reference
+                .as_deref()
+                .map(|r| super::requests_ref::Ledger::record(ctx, r))
+                .transpose()?;
             // bn-wef0: through `SessionSend`; raw bytes go as written.
-            let answered = client
-                .send(
-                    &cx,
-                    crate::sessions::SessionRequest::new(send, chosen.reference.clone()),
-                )
-                .await
-                .map_err(|e| CommandError::from(&e))?;
+            let request = crate::sessions::SessionRequest::new(send, chosen.reference.clone());
+            let answered = Box::pin(send_recorded(&cx, &client, request, ledger.as_ref())).await?;
             let withheld = answered.withheld.map(withheld_headers);
             let csrf = csrf_used(&answered.csrf);
             // bn-k64x: what the sender did about a logged-out answer.
             let relogin = answered.relogin;
             let replayed = answered.replayed;
             client.committed().await;
-            outcome_exit(&replayed)?;
+            // bn-1gah: the flows are committed, so their ids may be named.
+            let unrecorded = ledger.as_ref().and_then(|l| l.completed(&replayed));
+            outcome_exit(&replayed).map_err(|e| match &unrecorded {
+                Some(advice) => e.with_advice(advice.clone()),
+                None => e,
+            })?;
             let mut out = reply(
                 &built.destination,
                 &bytes,
@@ -566,6 +645,9 @@ impl Handler<EngineCtx> for RequestsSend {
                 }
             }
             out.value.relogin = relogin;
+            if let Some(advice) = unrecorded {
+                out = out.advise(advice);
+            }
             Ok(out)
         }
     }
@@ -587,6 +669,11 @@ pub fn localize(
     stdin: &mut dyn FnMut() -> std::io::Result<Vec<u8>>,
 ) -> Result<(), CommandError> {
     use serde_json::Value;
+    // bn-1gah: a malformed reference is refused at parse, in the CLI's own
+    // process, before the engine is asked.
+    if let Some(Value::String(reference)) = args.get("ref") {
+        teapot_api::commands::requests::check_ref(reference)?;
+    }
     let absolute = |path: &str| cwd.join(path).to_string_lossy().into_owned();
     // `@x` is a file, `@@x` the text `@x`; anything else is itself.
     let file_ref = |text: &str| -> Option<String> {

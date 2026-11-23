@@ -72,6 +72,7 @@ mod relative_paths;
 mod replay;
 mod replay_macro;
 mod requests;
+mod requests_ref;
 mod reverse;
 mod rules;
 mod scan;

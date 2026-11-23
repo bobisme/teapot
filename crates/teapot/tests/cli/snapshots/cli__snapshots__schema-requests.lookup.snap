@@ -1,0 +1,372 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "RequestsLookupArgs": {
+        "description": "Arguments of `teapot requests lookup`.",
+        "properties": {
+          "ref": {
+            "description": "The reference a `requests send --ref` was given.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/RequestsLookupArgs"
+  },
+  "command": "requests lookup",
+  "destructive": 1,
+  "effect": "read-only",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "requests.lookup",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "LookupEvidence": {
+        "description": "What the project holds about a referenced send.",
+        "properties": {
+          "dial": {
+            "description": "`not-started` (nothing was dialled), `may-have-started` (admitted,\nand no flow shows a connection), `started` (a connection was made or\ntried).",
+            "type": "string"
+          },
+          "dispatching_at": {
+            "description": "When it was admitted; null when it never was.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ended_at": {
+            "description": "When it was refused, completed or failed; null when none was\nrecorded.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "engine": {
+            "description": "The engine instance that held the send.",
+            "type": "string"
+          },
+          "engine_running": {
+            "description": "True when that engine instance is the one running for the project\nnow.",
+            "type": "boolean"
+          },
+          "last_recorded": {
+            "description": "The last transition recorded: `recorded` (before admission),\n`dispatching` (admitted; the dial may have started), `refused`,\n`completed` or `failed`.",
+            "type": "string"
+          },
+          "recorded_at": {
+            "description": "When the reference was recorded (RFC 3339).",
+            "type": "string"
+          },
+          "units_admitted": {
+            "description": "Units of the request ceiling it was admitted for (0 or 1).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "units_used": {
+            "description": "Units its requests used, one per flow (redirect hops and a retry\nafter a login included; a login's own steps are not counted here);\nnull until completed or failed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "last_recorded",
+          "recorded_at",
+          "units_admitted",
+          "dial",
+          "engine",
+          "engine_running"
+        ],
+        "type": "object"
+      },
+      "LookupFlow": {
+        "description": "One flow of a referenced send.",
+        "properties": {
+          "flow": {
+            "description": "The flow's ID.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "hop": {
+            "description": "Its place in the send: 0 for the first request, 1 for the first\nredirect hop, ...; null when the completed record does not name it\nand it is known only by its tag (a send cut short; or, when the\nanswer was logged-out and the request was sent once more after a\nlogin, the first try: the record names the retry's hops).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "outcome": {
+            "description": "What the send recorded for that hop: `complete`, `unknown` (bytes\nwere written and no complete response came) or `stopped`; null when\nthe send did not get as far as recording it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "present": {
+            "description": "False when the flow is no longer in the store (deleted).",
+            "type": "boolean"
+          },
+          "source": {
+            "description": "How it is known: `record` (the completed send named it) or `tag`\n(the flow carries `send-ref:REF`; what a send cut short left).",
+            "type": "string"
+          },
+          "state": {
+            "description": "The flow's state now (`complete`, `interrupted`, `live`); null when\nit is not present.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "Its response status; null when there is none.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "flow",
+          "source",
+          "present"
+        ],
+        "type": "object"
+      },
+      "SendLookup": {
+        "description": "`requests lookup`: what became of the send with this reference.",
+        "properties": {
+          "evidence": {
+            "$ref": "#/$defs/LookupEvidence",
+            "description": "Times, units, the dial and the engine."
+          },
+          "flows": {
+            "description": "The flows of the send, first first: the completed send's hops, then\nany other flow tagged `send-ref:REF`.",
+            "items": {
+              "$ref": "#/$defs/LookupFlow"
+            },
+            "type": "array"
+          },
+          "message": {
+            "description": "One sentence: what is known.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "The stable reason of a `refused` send (`out-of-scope`,\n`connect-failed`, ...) or a `failed` one (`outcome-unknown`,\n`stopped`); null otherwise.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ref": {
+            "description": "The reference, as given.",
+            "type": "string"
+          },
+          "state": {
+            "description": "`refused` (no byte of the request was written to the target; see\n`reason`), `completed` (every hop answered and is in `flows`),\n`failed` (admitted and dialled, and the exchange did not complete:\nbytes may have reached the target, so do not assume it was not\nprocessed; see `reason` and `flows`), `in-progress` (the running\nengine is sending it now) or `uncertain` (the send ended with no end\nrecorded: its engine stopped, or its caller went away: read\n`evidence` and `flows`; teapot does not guess). A reference never\nrecorded is the error `unknown-ref`, never a state. Every state\nexits 0: read this field, not the exit code.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref",
+          "state",
+          "message",
+          "flows",
+          "evidence"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "lookup": {
+        "$ref": "#/$defs/SendLookup"
+      }
+    },
+    "required": [
+      "lookup",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Look up a send by its reference"
+}

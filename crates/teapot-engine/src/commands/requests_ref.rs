@@ -1,0 +1,538 @@
+//! `requests send --ref` and `requests lookup` (bn-1gah): the caller's
+//! reference, written ahead of the send, and the read-only lookup by it.
+//!
+//! [`Ledger`] is what `requests send` (`super::requests`) holds for a
+//! referenced send. Each step is one write on the store writer's
+//! connection (`CaptureHandle::run_on_writer`, autocommit: committed when
+//! the call returns), in the order of the send:
+//!
+//! 1. [`Ledger::record`]: before `SessionSend::prepare`, so before anything
+//!    is admitted. A reference already recorded is refused here
+//!    (`ref-in-use`, exit 4) and nothing is admitted or spent.
+//! 2. [`Ledger::refused`]: `prepare` refused (scope, pass, stop, ceiling,
+//!    a paused session), or `send_prepared` failed before the first byte
+//!    of the request was written (the connection failed, a stop came
+//!    first). `send_prepared` returns an error only then, except a raced
+//!    request aborted part-written, which `requests send` never makes and
+//!    which is recorded `failed` ([`Ledger::failed`]). Once a byte is
+//!    written the result is the hops, whatever happened after.
+//! 3. [`Ledger::dispatching`]: `prepare` admitted it (one unit reserved);
+//!    before `send_prepared` dials. When it cannot be written the send is
+//!    dropped unsent (the unit goes back).
+//! 4. [`Ledger::completed`]: after `send_prepared` and the store committed
+//!    every flow, each hop's flow and outcome: `completed` when every hop
+//!    answered, `failed` (reason `outcome-unknown` or `stopped`) when one
+//!    did not: the peer closed, a timeout, a reset, a stop mid-exchange.
+//!    Bytes may have reached the target, so that is never `refused`.
+//!
+//! Every flow of the send carries the tag `send-ref:REF` (`Send::tags`), so
+//! a send cut short by a crash still names the flows the store committed.
+//!
+//! The ledger also holds an in-memory mark (engine instance, reference)
+//! from before step 1 until the handler ends however it ends, so the
+//! lookup tells `in-progress` (this engine is sending it now) from
+//! `uncertain` (the engine that held it is gone, or the handler ended
+//! without recording an end).
+//!
+//! [`lookup`] reads `send_refs` and the flows; it never sends and never
+//! replays, with the engine running or not.
+//!
+//! Owner: bn-1gah.
+
+use std::collections::HashSet;
+use std::future::{Future, ready};
+use std::sync::{LazyLock, Mutex, PoisonError};
+
+use teapot_api::commands::requests::{
+    LookupEvidence, LookupFlow, RequestsLookup, RequestsLookupArgs, SendLookup, check_ref,
+};
+use teapot_api::registry::{Advice, AdviceLevel, CommandError, ErrorClass, Handler, Reply};
+use teapot_store::annotate::Connection;
+use teapot_store::budget::{CaptureHandle, GcError};
+use teapot_store::lock::EngineLock;
+use teapot_store::send_refs::{self as store, RefError, RefHop, RefState};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+use super::Offline;
+use super::findings::reader;
+use super::projects::existing;
+use crate::clock::SharedClock;
+use crate::engine::EngineCtx;
+use crate::replay::{Outcome, Replayed};
+
+/// The referenced sends this process is running: (engine instance,
+/// reference).
+static IN_FLIGHT: LazyLock<Mutex<HashSet<(String, String)>>> = LazyLock::new(Mutex::default);
+
+fn in_flight() -> std::sync::MutexGuard<'static, HashSet<(String, String)>> {
+    IN_FLIGHT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether engine `instance` is running the send with `reference` now.
+fn is_in_flight(instance: &str, reference: &str) -> bool {
+    in_flight().contains(&(instance.to_owned(), reference.to_owned()))
+}
+
+/// The mark of one running referenced send; removed when dropped.
+#[derive(Debug)]
+struct Flight(String, String);
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        in_flight().remove(&(std::mem::take(&mut self.0), std::mem::take(&mut self.1)));
+    }
+}
+
+fn ns(at: OffsetDateTime) -> i64 {
+    i64::try_from(at.unix_timestamp_nanos()).unwrap_or(i64::MAX)
+}
+
+fn in_use(reference: &str) -> CommandError {
+    CommandError::new(
+        ErrorClass::Refused,
+        "ref-in-use",
+        format!(
+            "reference `{reference}` is already recorded for a send in this project; \
+             nothing was admitted or sent. Look up what became of that send instead of sending again"
+        ),
+    )
+    .with_fix(format!("teapot requests lookup {reference}"))
+}
+
+fn writer_error(error: &GcError, what: &str) -> CommandError {
+    match error {
+        GcError::WriterGone => CommandError::system(
+            "capture-not-running",
+            format!(
+                "the store writer is not running, so the reference cannot be {what}; nothing was sent"
+            ),
+        )
+        .with_fix("teapot proxy capture resume"),
+        GcError::Busy | GcError::Timeout => CommandError::system(
+            "writer-busy",
+            format!("the store writer did not take the reference in time, so it was not {what}"),
+        )
+        .with_fix("teapot proxy status"),
+        GcError::Blob(e) => CommandError::system("store-error", e.to_string()),
+    }
+}
+
+fn ref_error(error: &RefError) -> CommandError {
+    CommandError::system("store-error", error.to_string()).with_fix("teapot projects verify")
+}
+
+/// A referenced send's write-ahead record (module docs).
+#[derive(Debug)]
+pub(crate) struct Ledger {
+    capture: CaptureHandle,
+    clock: SharedClock,
+    reference: String,
+    _flight: Flight,
+}
+
+impl Ledger {
+    /// Step 1: records `reference` before anything is admitted.
+    ///
+    /// # Errors
+    ///
+    /// `ref-in-use` (exit 4) when it is recorded or being sent;
+    /// `capture-not-running` or `writer-busy` (exit 2) when the store
+    /// cannot take it. Nothing is sent in any of these.
+    pub(crate) fn record(ctx: &EngineCtx, reference: &str) -> Result<Self, CommandError> {
+        check_ref(reference)?;
+        let key = (ctx.instance.clone(), reference.to_owned());
+        if !in_flight().insert(key.clone()) {
+            return Err(in_use(reference));
+        }
+        let flight = Flight(key.0, key.1);
+        let (owned, engine, at) = (
+            reference.to_owned(),
+            ctx.instance.clone(),
+            ns(ctx.clock.now_utc()),
+        );
+        let written = ctx
+            .capture
+            .run_on_writer(move |conn, _, _, _| store::record(conn, &owned, &engine, at))
+            .map_err(|e| writer_error(&e, "recorded"))?;
+        match written {
+            Ok(()) => Ok(Self {
+                capture: ctx.capture.clone(),
+                clock: ctx.clock.clone(),
+                reference: reference.to_owned(),
+                _flight: flight,
+            }),
+            Err(RefError::InUse(_)) => Err(in_use(reference)),
+            Err(e) => Err(ref_error(&e)),
+        }
+    }
+
+    fn write(
+        &self,
+        what: &str,
+        job: impl FnOnce(&Connection, &str, i64) -> Result<(), RefError> + Send + 'static,
+    ) -> Result<(), CommandError> {
+        let reference = self.reference.clone();
+        let at = ns(self.clock.now_utc());
+        self.capture
+            .run_on_writer(move |conn, _, _, _| job(conn, &reference, at))
+            .map_err(|e| writer_error(&e, what))?
+            .map_err(|e| ref_error(&e))
+    }
+
+    /// An error of `send_prepared` after request bytes were written (a
+    /// raced request aborted part-written): `failed` with its reason, as
+    /// the error's advice when it cannot be written.
+    pub(crate) fn failed(&self, error: CommandError) -> CommandError {
+        let reason = error.reason().to_owned();
+        match self.write("recorded as failed", move |conn, r, at| {
+            store::fail(conn, r, &[], 1, &reason, at)
+        }) {
+            Ok(()) => error,
+            Err(e) => error.with_advice(not_recorded(&self.reference, "failure", &e)),
+        }
+    }
+
+    /// Step 2: no byte of the request was written to the target, for
+    /// `reason`. A failure to write it is an advice on the refusal, which
+    /// is returned anyway.
+    pub(crate) fn refused(&self, error: CommandError) -> CommandError {
+        let reason = error.reason().to_owned();
+        match self.write("refused", move |conn, r, at| {
+            store::refuse(conn, r, &reason, at)
+        }) {
+            Ok(()) => error,
+            Err(e) => error.with_advice(not_recorded(&self.reference, "refusal", &e)),
+        }
+    }
+
+    /// Step 3: admitted, before the dial.
+    ///
+    /// # Errors
+    ///
+    /// The store's error, as `ref-unrecorded`: the caller drops the send
+    /// unsent.
+    pub(crate) fn dispatching(&self) -> Result<(), CommandError> {
+        self.write("recorded as dispatching", |conn, r, at| {
+            store::dispatching(conn, r, 1, at)
+        })
+        .map_err(|e| {
+            CommandError::system(
+                "ref-unrecorded",
+                format!(
+                    "the send was admitted but its reference could not be recorded as dispatching ({}), so it was not sent",
+                    e.message()
+                ),
+            )
+            .with_fix(format!("teapot requests lookup {}", self.reference))
+        })
+    }
+
+    /// Step 4: every hop, once the store committed the flows. `None` when it
+    /// was written; otherwise the advice that says it was not (the send
+    /// happened, so its result is returned anyway).
+    pub(crate) fn completed(&self, replayed: &Replayed) -> Option<Advice> {
+        let hops: Vec<RefHop> = replayed
+            .hops
+            .iter()
+            .map(|h| RefHop {
+                flow: h.flow.map(|f| f.0),
+                outcome: match h.outcome {
+                    Outcome::Complete => "complete",
+                    Outcome::Unknown { .. } => "unknown",
+                    Outcome::Stopped { .. } => "stopped",
+                }
+                .to_owned(),
+            })
+            .collect();
+        let tag = store::tag_of(&self.reference);
+        self.write("recorded as completed", move |conn, r, at| {
+            // One unit per flow the send wrote: every hop, and the first
+            // send before a retry after a login (each carries the tag).
+            let tagged: i64 = conn.query_row(
+                "SELECT count(*) FROM flow_tags WHERE tag = ?1",
+                [&tag],
+                |row| row.get(0),
+            )?;
+            let used = u64::try_from(tagged).unwrap_or(0).max(hops.len() as u64);
+            // The first hop that did not answer says why it failed.
+            let failure = hops.iter().find(|h| h.outcome != "complete").map(|h| {
+                if h.outcome == "stopped" {
+                    "stopped"
+                } else {
+                    "outcome-unknown"
+                }
+            });
+            failure.map_or_else(
+                || store::complete(conn, r, &hops, used, at),
+                |reason| store::fail(conn, r, &hops, used, reason, at),
+            )
+        })
+        .err()
+        .map(|e| not_recorded(&self.reference, "completion", &e))
+    }
+}
+
+fn not_recorded(reference: &str, what: &str, error: &CommandError) -> Advice {
+    Advice::new(
+        AdviceLevel::Warn,
+        "ref-unrecorded",
+        format!(
+            "the {what} of reference `{reference}` was not recorded ({}): `requests lookup` will say uncertain and show what else is known",
+            error.message()
+        ),
+    )
+    .with_command(format!("teapot requests lookup {reference}"))
+}
+
+// ---- Lookup ----------------------------------------------------------------------
+
+/// Who may hold a send now: the running engine's instance, and whether a
+/// recorded send of `engine` is running in this process.
+struct Holder<'a> {
+    running: Option<String>,
+    in_flight: &'a dyn Fn(&str) -> bool,
+}
+
+fn time_text(at: i64) -> String {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(at))
+        .ok()
+        .and_then(|t| t.format(&Rfc3339).ok())
+        .unwrap_or_else(|| at.to_string())
+}
+
+fn unknown_ref(reference: &str) -> CommandError {
+    CommandError::usage(
+        "unknown-ref",
+        format!(
+            "no send with reference `{reference}` was recorded in this project: nothing was sent under it \
+             (a reference is recorded before anything is admitted)"
+        ),
+    )
+    .with_fix("teapot requests send --help")
+}
+
+fn flow_list(conn: &Connection, row: &store::SendRef) -> Result<Vec<LookupFlow>, RefError> {
+    let mut flows = Vec::new();
+    for (i, hop) in row.hops.iter().enumerate() {
+        let Some(id) = hop.flow else { continue };
+        let facts = store::flow(conn, id)?;
+        flows.push(LookupFlow {
+            flow: id,
+            hop: u32::try_from(i).ok(),
+            outcome: Some(hop.outcome.clone()),
+            source: "record".to_owned(),
+            present: facts.is_some(),
+            state: facts.as_ref().map(|f| f.state.clone()),
+            status: facts.and_then(|f| f.status),
+        });
+    }
+    for facts in store::tagged_flows(conn, &row.reference)? {
+        if flows.iter().any(|f| f.flow == facts.id) {
+            continue;
+        }
+        flows.push(LookupFlow {
+            flow: facts.id,
+            hop: None,
+            outcome: None,
+            source: "tag".to_owned(),
+            present: true,
+            state: Some(facts.state),
+            status: facts.status,
+        });
+    }
+    Ok(flows)
+}
+
+fn ids(flows: &[LookupFlow]) -> String {
+    flows
+        .iter()
+        .map(|f| f.flow.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The state word and the sentence for `row`: `in_flight` when the running
+/// engine is the one that holds it and is sending it now.
+fn verdict(
+    row: &store::SendRef,
+    flows: &[LookupFlow],
+    engine_running: bool,
+    in_flight: bool,
+) -> (&'static str, String) {
+    let since = |at: Option<i64>| at.map_or_default(time_text);
+    let reason = row.reason.as_deref().unwrap_or_default();
+    let ended = if engine_running {
+        "ended the send"
+    } else {
+        "stopped"
+    };
+    match row.state {
+        RefState::Refused if row.dispatching_at.is_none() => (
+            "refused",
+            format!("refused before it was admitted ({reason}): nothing was sent"),
+        ),
+        RefState::Refused => (
+            "refused",
+            format!(
+                "refused after it was admitted ({reason}): the connection failed or a stop came before the request was written; the connection may have reached the target, but no byte of the request was sent"
+            ),
+        ),
+        RefState::Failed => (
+            "failed",
+            format!(
+                "admitted and dialled, and the exchange did not complete ({reason}){}: bytes of the request may have reached the target, so do not assume it was not processed; read the flow before sending it again",
+                if flows.is_empty() {
+                    String::new()
+                } else {
+                    format!("; flow {}", ids(flows))
+                }
+            ),
+        ),
+        RefState::Completed => (
+            "completed",
+            format!(
+                "completed at {}: {} request{} (flow {})",
+                since(row.ended_at),
+                row.hops.len(),
+                if row.hops.len() == 1 { "" } else { "s" },
+                ids(flows)
+            ),
+        ),
+        RefState::Recorded | RefState::Dispatching if engine_running && in_flight => (
+            "in-progress",
+            format!(
+                "the running engine is sending it now (last recorded: {}); look it up again",
+                row.state.as_str()
+            ),
+        ),
+        RefState::Recorded => (
+            "uncertain",
+            format!(
+                "recorded at {} by engine {}, which {ended} before admitting it: it was never admitted, so the request itself was not dialled",
+                time_text(row.recorded_at),
+                row.engine,
+            ),
+        ),
+        RefState::Dispatching if flows.is_empty() => (
+            "uncertain",
+            format!(
+                "admitted at {} by engine {}, which {ended} before the send was completed; the dial may have started and no flow of it was stored, so the target may or may not have received it; teapot does not guess",
+                since(row.dispatching_at),
+                row.engine,
+            ),
+        ),
+        RefState::Dispatching => (
+            "uncertain",
+            format!(
+                "admitted at {} by engine {}, which {ended} before the send was completed; flow {} of it {} stored, and bytes may have reached the target: read the flow before doing anything; teapot does not guess",
+                since(row.dispatching_at),
+                row.engine,
+                ids(flows),
+                if flows.len() == 1 { "was" } else { "were" }
+            ),
+        ),
+    }
+}
+
+/// The answer for `reference` from `conn` (module docs).
+fn lookup(
+    conn: &Connection,
+    reference: &str,
+    holder: &Holder<'_>,
+) -> Result<Reply<SendLookup>, CommandError> {
+    check_ref(reference)?;
+    let row = store::get(conn, reference)
+        .map_err(|e| ref_error(&e))?
+        .ok_or_else(|| unknown_ref(reference))?;
+    let flows = flow_list(conn, &row).map_err(|e| ref_error(&e))?;
+    let engine_running = holder.running.as_deref() == Some(row.engine.as_str());
+    let dial = match row.state {
+        RefState::Recorded => "not-started",
+        RefState::Refused if row.dispatching_at.is_none() => "not-started",
+        RefState::Dispatching if flows.is_empty() => "may-have-started",
+        RefState::Refused | RefState::Dispatching | RefState::Completed | RefState::Failed => {
+            "started"
+        }
+    };
+    let (state, message) = verdict(
+        &row,
+        &flows,
+        engine_running,
+        (holder.in_flight)(&row.engine),
+    );
+    let next = flows
+        .first()
+        .map(|f| format!("teapot flows show {}", f.flow));
+    let mut reply = Reply::new(SendLookup {
+        reference: reference.to_owned(),
+        state: state.to_owned(),
+        reason: row
+            .reason
+            .clone()
+            .filter(|_| matches!(row.state, RefState::Refused | RefState::Failed)),
+        message,
+        flows,
+        evidence: LookupEvidence {
+            last_recorded: row.state.as_str().to_owned(),
+            recorded_at: time_text(row.recorded_at),
+            dispatching_at: row.dispatching_at.map(time_text),
+            ended_at: row.ended_at.map(time_text),
+            units_admitted: row.units_admitted,
+            units_used: row.units_used,
+            dial: dial.to_owned(),
+            engine: row.engine,
+            engine_running,
+        },
+    });
+    if state == "uncertain" {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            "outcome-uncertain",
+            "the outcome is not known: do not send it again to find out; read the flows and the target first",
+        ));
+    }
+    if let Some(next) = next {
+        reply = reply.next(next);
+    }
+    Ok(reply)
+}
+
+impl Handler<EngineCtx> for RequestsLookup {
+    fn run(
+        ctx: &EngineCtx,
+        args: RequestsLookupArgs,
+    ) -> impl Future<Output = Result<Reply<SendLookup>, CommandError>> + Send {
+        let reference = args.reference;
+        let instance = ctx.instance.clone();
+        let flying = |engine: &str| is_in_flight(engine, &reference);
+        let holder = Holder {
+            running: Some(instance),
+            in_flight: &flying,
+        };
+        ready(reader(ctx).and_then(|conn| lookup(&conn, &reference, &holder)))
+    }
+}
+
+impl Handler<Offline> for RequestsLookup {
+    fn run(
+        ctx: &Offline,
+        args: RequestsLookupArgs,
+    ) -> impl Future<Output = Result<Reply<SendLookup>, CommandError>> + Send {
+        // No engine runs in this process: a send recorded by the engine
+        // that holds the project now (one starting as this runs) is not
+        // known to be in flight, so it reads as uncertain with
+        // `engine_running` true.
+        let running = existing(ctx).ok().and_then(|dir| {
+            EngineLock::holder(&dir.lock_path())
+                .ok()
+                .flatten()
+                .map(|h| h.instance)
+        });
+        let holder = Holder {
+            running,
+            in_flight: &|_| false,
+        };
+        ready(reader(ctx).and_then(|conn| lookup(&conn, &args.reference, &holder)))
+    }
+}

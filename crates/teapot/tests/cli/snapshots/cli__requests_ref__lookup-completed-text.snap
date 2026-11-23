@@ -1,0 +1,20 @@
+---
+source: crates/teapot/tests/cli/requests_ref.rs
+expression: text
+---
+evidence.dial            started
+evidence.dispatching_at  <time>
+evidence.ended_at        <time>
+evidence.engine          <engine>
+evidence.engine_running  true
+evidence.last_recorded   completed
+evidence.recorded_at     <time>
+evidence.units_admitted  1
+evidence.units_used      1
+message                  completed at <time>: 1 request (flow 1)
+reason                   -
+ref                      probe-a
+state                    completed
+flow  hop  outcome   source  present  state     status
+1     0    complete  record  true     complete  200
+Next: teapot flows show 1 --project <root>/p

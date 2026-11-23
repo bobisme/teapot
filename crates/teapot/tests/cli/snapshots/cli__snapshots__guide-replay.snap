@@ -31,5 +31,11 @@ Replay with a change and compare
 9. Send it (scope and the pass still decide). Exit 2 `outcome-unknown` means bytes were written and no answer came: the server may have acted on it, so look at the target before sending it again (`teapot flows show` of the flow says so, with the `teapot flows replay` that sends it again); teapot does not send it again by itself
    teapot requests send POST https://app.example.test/api/items --body '{"qty":1}'
 
-10. Compare the two sends
+10. If you must be able to learn what happened when the reply is lost (a script, an agent), give the send a reference of your own; a second send with it is refused and sends nothing
+   teapot requests send POST https://app.example.test/api/items --body '{"qty":1}' --ref order-7
+
+11. Reply lost: recover with the lookup, never by sending again (refused, completed with its flows, in-progress, or uncertain with what is known)
+   teapot requests lookup order-7
+
+12. Compare the two sends
    teapot flows diff @-1 @last

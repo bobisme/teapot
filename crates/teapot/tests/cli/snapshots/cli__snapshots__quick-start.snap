@@ -112,6 +112,7 @@ Commands:
   teapot proxy start             Run the engine headless; returns the running one if there is one
   teapot proxy status            Show the running engine and its health counters
   teapot proxy stop              Stop the running engine gracefully and wait until it is gone
+  teapot requests lookup         Look up a send by its reference
   teapot requests send           Send a new request
   teapot resume                  Lift a pass stop once the pass file is valid again
   teapot rules add               Add a match-and-replace rule

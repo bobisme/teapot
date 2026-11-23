@@ -1,0 +1,22 @@
+---
+source: crates/teapot/tests/cli/requests_ref.rs
+expression: steady
+---
+{
+  "evidence": {
+    "dial": "may-have-started",
+    "dispatching_at": "<time>",
+    "ended_at": null,
+    "engine": "<engine>",
+    "engine_running": false,
+    "last_recorded": "dispatching",
+    "recorded_at": "<time>",
+    "units_admitted": 1,
+    "units_used": null
+  },
+  "flows": [],
+  "message": "admitted at <time> by engine <engine>, which stopped before the send was completed; the dial may have started and no flow of it was stored, so the target may or may not have received it; teapot does not guess",
+  "reason": null,
+  "ref": "dial",
+  "state": "uncertain"
+}

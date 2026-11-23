@@ -419,14 +419,14 @@ fn the_engine_classifies_a_project_from_before_noise_classes_once_at_start() {
     let (tmp, root) = project(mixed());
     // Make it a schema 3 project: no column, no class on any flow (and no
     // v5 `script_store` table, bn-1gbx; none of the v6 M4 objects,
-    // bn-1d7b; and none of the v8 M5 objects, bn-2qw2).
+    // bn-1d7b; and none of the v8 M5 objects, bn-2qw2 and bn-1gah).
     {
         let dir = ProjectDir::new(&root);
         let lock = dir.acquire("test").expect("acquire");
         let conn = teapot_store::open::open_write(&dir, &lock.lock).expect("open");
         conn.execute_batch(
-            "DROP TABLE fuzz_results; DROP TABLE endpoint_tests; DROP TABLE lead_dismissals; \
-             DROP TABLE lead_flows; DROP TABLE leads; DROP TABLE finding_evidence; \
+            "DROP TABLE send_refs; DROP TABLE fuzz_results; DROP TABLE endpoint_tests; \
+             DROP TABLE lead_dismissals; DROP TABLE lead_flows; DROP TABLE leads; DROP TABLE finding_evidence; \
              DROP TABLE findings; DROP TABLE passive_state; DROP INDEX flows_shape_key; \
              ALTER TABLE flows DROP COLUMN shape_key; \
              DROP TABLE authz_results; DROP TABLE params; DROP TABLE sitemap_nodes; \

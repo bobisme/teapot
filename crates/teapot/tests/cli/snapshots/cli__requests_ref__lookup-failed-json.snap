@@ -1,0 +1,32 @@
+---
+source: crates/teapot/tests/cli/requests_ref.rs
+expression: steady
+---
+{
+  "evidence": {
+    "dial": "started",
+    "dispatching_at": "<time>",
+    "ended_at": "<time>",
+    "engine": "<engine>",
+    "engine_running": true,
+    "last_recorded": "failed",
+    "recorded_at": "<time>",
+    "units_admitted": 1,
+    "units_used": 1
+  },
+  "flows": [
+    {
+      "flow": "<flow>",
+      "hop": 0,
+      "outcome": "unknown",
+      "present": true,
+      "source": "record",
+      "state": "interrupted",
+      "status": null
+    }
+  ],
+  "message": "admitted and dialled, and the exchange did not complete (outcome-unknown); flow <flow>: bytes of the request may have reached the target, so do not assume it was not processed; read the flow before sending it again",
+  "reason": "outcome-unknown",
+  "ref": "closed",
+  "state": "failed"
+}

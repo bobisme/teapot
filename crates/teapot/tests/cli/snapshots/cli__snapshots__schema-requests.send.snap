@@ -53,6 +53,14 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "ref": {
+            "default": null,
+            "description": "A reference of your own for this send, 1 to 128 bytes of\n`A-Z a-z 0-9 . _ : -`, unique in the project. Recorded before\nanything is admitted; a second send with it is refused\n(`ref-in-use`) and sends nothing. Recover a lost reply with\n`teapot requests lookup REF`. Not a secret: the audit log keeps it\nas typed. `--dry-run` records nothing and does not use it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "session": {
             "default": null,
             "description": "`NAME`: send as that session. `anon`: send with no credentials\n(Cookie, Authorization and every session's extra header names are\nremoved). `none`: no session, overriding the project default.\nWithout it the project default (`sessions use`) is used, else none.\nNot with `--raw-file` (raw bytes go as written).",

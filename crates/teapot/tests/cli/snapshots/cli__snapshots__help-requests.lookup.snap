@@ -1,0 +1,50 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Look up a send by its reference
+
+Usage: teapot requests lookup [OPTIONS] <REF>
+
+Arguments:
+  <REF>  The reference a `requests send --ref` was given.
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Says what became of the `requests send --ref REF` with this reference, from the project's store alone: it never sends, never replays, and works with the engine stopped and after a restart. This, not sending again, is how a caller whose reply was lost recovers. `state` is one of: `refused` (no byte of the request was written to the target; after admission the connection may have reached it; `reason` says why), `completed` (every hop answered; `flows` holds every hop's flow and outcome, first first), `failed` (admitted and dialled, and the exchange did not complete: the peer closed, a timeout, a reset or a stop; bytes of the request may have reached the target, so do not assume it was not processed; `reason` says why and `flows` has the flow), `in-progress` (the running engine is sending it now), `uncertain` (the send ended with no end recorded: its engine stopped, or its caller went away mid-send: `evidence` says what was recorded and when, whether it was admitted, whether the dial started, and `flows` lists every committed flow tagged `send-ref:REF`; bytes may have reached the target, and teapot does not guess). Every state the lookup finds exits 0 with the full result, `uncertain` and `failed` too: read `state`, not the exit code, to learn what happened. A reference that was never recorded exits 1 with reason `unknown-ref`: nothing was sent under it, because the reference is recorded before anything is admitted. A malformed reference exits 1 with reason `invalid-ref`.
+
+Examples:
+  # What became of the send with reference order-7
+  teapot requests lookup order-7
+
+Agent workflow:
+  # Send with a reference of your own
+  teapot requests send POST https://app.example.test/api/items --body '{"qty":1}' --ref order-7 --json
+
+  # The reply was lost: look it up (never send again to find out)
+  teapot requests lookup order-7 --json
+  {"lookup":{"ref":"order-7","state":"completed","reason":null,"message":"...","flows":[{"flow":431,"hop":0,"outcome":"complete","source":"record","present":true,"state":"complete","status":201}],"evidence":{"last_recorded":"completed",...}}}
+
+  # Read the flow it made
+  teapot flows show 431
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

@@ -257,3 +257,35 @@ ALTER TABLE sitemap_state ADD COLUMN shape_backfill INTEGER NOT NULL DEFAULT 0 C
 -- `params list` by name with no --host (bn-22fg): a covering index for the
 -- GROUP BY (location, name) with the count.
 CREATE INDEX params_group ON params (location, name, count);
+
+-- A caller's reference on `requests send --ref` (bn-1gah): one row per
+-- reference, written ahead of the send, so `requests lookup` can say what
+-- became of a submission whose reply was lost. The row holds no request
+-- content: the reference (the caller's own opaque key, not a secret), the
+-- last transition and its times, the engine instance that held it, the
+-- units, a refusal's reason word and, once completed, each hop's flow and
+-- outcome. Kept as long as the project (no collection in M5).
+CREATE TABLE send_refs (
+    ref            TEXT    PRIMARY KEY
+                   CHECK (length(ref) BETWEEN 1 AND 128 AND ref NOT GLOB '*[^A-Za-z0-9._:-]*'),
+    -- recorded: written before admission; dispatching: admitted, the dial
+    -- may have started; refused: no byte of the request was written;
+    -- completed: every hop answered and is in `hops`; failed: admitted and
+    -- dialled, the exchange did not complete (bytes may have reached the
+    -- target), the hops so far in `hops`.
+    state          TEXT    NOT NULL CHECK (state IN ('recorded', 'dispatching', 'refused', 'completed', 'failed')),
+    -- The engine instance id (the lock file and the handshake carry it).
+    engine         TEXT    NOT NULL CHECK (length(engine) BETWEEN 1 AND 64),
+    recorded_at    INTEGER NOT NULL,
+    dispatching_at INTEGER,
+    ended_at       INTEGER,
+    units_admitted INTEGER NOT NULL DEFAULT 0 CHECK (units_admitted >= 0),
+    units_used     INTEGER CHECK (units_used IS NULL OR units_used >= 0),
+    reason         TEXT    CHECK (reason IS NULL OR length(reason) BETWEEN 1 AND 64),
+    -- JSON array of {"flow": id|null, "outcome": word}, first hop first.
+    hops           TEXT    NOT NULL DEFAULT '[]' CHECK (json_valid(hops) AND json_type(hops) = 'array'),
+    CHECK ((state IN ('refused', 'failed')) = (reason IS NOT NULL)),
+    CHECK ((state IN ('refused', 'completed', 'failed')) = (ended_at IS NOT NULL)),
+    CHECK (state <> 'dispatching' OR dispatching_at IS NOT NULL),
+    CHECK (state NOT IN ('completed', 'failed') OR (dispatching_at IS NOT NULL AND units_used IS NOT NULL))
+) STRICT;

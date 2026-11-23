@@ -107,6 +107,7 @@ fn a_version_seven_project_migrates_keeps_its_data_and_verifies_clean() {
             "lead_dismissals",
             "endpoint_tests",
             "fuzz_results",
+            "send_refs",
         ] {
             assert_eq!(
                 count(&conn, &format!("SELECT count(*) FROM {table}")),
@@ -169,6 +170,14 @@ const M5_ROWS: &str = "
     INSERT INTO fuzz_results (job, seq, flow, payloads, status, length, time_ns,
                               similarity, matched, outcome, at)
         VALUES (9, 0, 2, '[\"a\"]', 200, 12, 1000, 0.5, 1, 'sent', 41);
+    INSERT INTO send_refs (ref, state, engine, recorded_at, dispatching_at, ended_at,
+                           units_admitted, units_used, hops)
+        VALUES ('scourge:run-1.step_2', 'completed', 'i-1', 60, 61, 62, 1, 1,
+                '[{\"flow\":1,\"outcome\":\"complete\"}]');
+    INSERT INTO send_refs (ref, state, engine, recorded_at, dispatching_at, ended_at,
+                           units_admitted, units_used, reason, hops)
+        VALUES ('scourge:run-1.step_3', 'failed', 'i-1', 63, 64, 65, 1, 1, 'outcome-unknown',
+                '[{\"flow\":2,\"outcome\":\"unknown\"}]');
 ";
 
 /// Statements each M5 key or check refuses, run after [`M5_ROWS`].
@@ -211,6 +220,25 @@ const REFUSED: &[&str] = &[
                  VALUES (9, 1, '[]', 1.5, 'sent', 1)",
     "INSERT INTO fuzz_results (job, seq, payloads, outcome, at)
                  VALUES (9, 2, 'not json', 'sent', 1)",
+    // bn-1gah: one row per reference; a reference is 1 to 128 bytes of
+    // [A-Za-z0-9._:-]; a refusal has its reason, a completed send its
+    // dispatch time and units; states are a fixed set.
+    "INSERT INTO send_refs (ref, state, engine, recorded_at)
+                 VALUES ('scourge:run-1.step_2', 'recorded', 'i-2', 1)",
+    "INSERT INTO send_refs (ref, state, engine, recorded_at) VALUES ('a b', 'recorded', 'i', 1)",
+    "INSERT INTO send_refs (ref, state, engine, recorded_at) VALUES ('', 'recorded', 'i', 1)",
+    "INSERT INTO send_refs (ref, state, engine, recorded_at) VALUES ('r', 'sent', 'i', 1)",
+    "INSERT INTO send_refs (ref, state, engine, recorded_at, ended_at)
+                 VALUES ('r', 'refused', 'i', 1, 2)",
+    "INSERT INTO send_refs (ref, state, engine, recorded_at, ended_at, units_used)
+                 VALUES ('r', 'completed', 'i', 1, 2, 1)",
+    "INSERT INTO send_refs (ref, state, engine, recorded_at, hops)
+                 VALUES ('r', 'recorded', 'i', 1, '{}')",
+    // A failed send has its reason, its dispatch time and its units.
+    "INSERT INTO send_refs (ref, state, engine, recorded_at, dispatching_at, ended_at, units_used)
+                 VALUES ('r', 'failed', 'i', 1, 2, 3, 1)",
+    "INSERT INTO send_refs (ref, state, engine, recorded_at, ended_at, units_used, reason)
+                 VALUES ('r', 'failed', 'i', 1, 3, 1, 'outcome-unknown')",
 ];
 
 #[test]
