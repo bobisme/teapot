@@ -21,7 +21,11 @@
 //!
 //! The check thread is a real OS thread. The scenario waits for the lab
 //! side with virtual sleeps and for the check thread with blocking std
-//! receives (30 s hang guards only, rule 11).
+//! receives (30 s hang guards only, rule 11). Every hand-off to the check
+//! thread (a job submitted, an operation completed) blocks the lab until
+//! the check thread has taken its step ([`Turns`]), so a seed's schedule,
+//! trace and virtual times do not depend on how fast that thread runs
+//! (bn-3j6h).
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -290,6 +294,70 @@ enum Queued {
     Cancel(JobId),
 }
 
+/// Whose move a job is waiting on (bn-3j6h).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    /// The real check thread is running the job's Lua: its next step (an
+    /// operation started, or the job's result) is not in the lab yet.
+    Check,
+    /// The job has an operation in the lab and waits for its completion.
+    Lab,
+    /// The job's result was delivered.
+    Done,
+}
+
+/// Every job's [`Turn`]. Each hand-off from the lab to the check thread (a
+/// job submitted, an operation completed) blocks the lab until the check
+/// thread has taken its step: the lab never starts an OS thread, so the
+/// virtual clock and the schedule stand still meanwhile. Without it the lab
+/// ran on while the check thread worked: the scenario's 10 ms virtual polls
+/// in [`Ctl::wait_ended`] (and the trace events each one pushes) counted
+/// how long the real thread took, so the trace of a fixed seed grew with
+/// machine load and build speed until it overflowed (bn-3j6h).
+#[derive(Default)]
+struct Turns {
+    jobs: Mutex<HashMap<JobId, Turn>>,
+    changed: Condvar,
+}
+
+impl Turns {
+    fn set(&self, job: JobId, turn: Turn) {
+        self.jobs.lock().expect("lock").insert(job, turn);
+        self.changed.notify_all();
+    }
+
+    /// An operation of `job` completed: the turn passes to the check thread,
+    /// unless the job already ended (cancelled; the check state ignores a
+    /// completion that comes later). Called before the completion is handed
+    /// over, so the check thread's next step cannot be overwritten.
+    fn to_check(&self, job: JobId) -> bool {
+        let mut jobs = self.jobs.lock().expect("lock");
+        match jobs.get_mut(&job) {
+            Some(turn @ Turn::Lab) => {
+                *turn = Turn::Check;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Blocks (holding the virtual clock) until the check thread has taken
+    /// `job`'s step.
+    fn wait_off_check(&self, job: JobId) {
+        let (guard, timeout) = self
+            .changed
+            .wait_timeout_while(self.jobs.lock().expect("lock"), HANG, |jobs| {
+                jobs.get(&job) == Some(&Turn::Check)
+            })
+            .expect("lock");
+        drop(guard);
+        assert!(
+            !timeout.timed_out(),
+            "the check thread never took job {job}'s step"
+        );
+    }
+}
+
 /// The check state's [`OpRunner`] for the lab: counts each start (so the
 /// scenario can wait for the check thread) and queues it to the lab task
 /// that runs it.
@@ -306,6 +374,7 @@ struct LabRunner {
     /// The jobs whose cancel reached the runner, in order.
     cancelled: Mutex<Vec<JobId>>,
     changed: Condvar,
+    turns: Arc<Turns>,
 }
 
 impl LabRunner {
@@ -346,6 +415,7 @@ impl OpRunner for LabRunner {
         );
         *self.started.lock().expect("lock") += 1;
         self.changed.notify_all();
+        self.turns.set(job, Turn::Lab);
     }
 
     fn cancel(&self, job: JobId) {
@@ -370,10 +440,14 @@ struct Ctl {
 }
 
 impl Ctl {
-    /// Queues `chunk` as a job of [`SCRIPT`].
+    /// Queues `chunk` as a job of [`SCRIPT`] and blocks (holding the virtual
+    /// clock) until the check thread has started its first operation or
+    /// ended it ([`Turns`]).
     fn submit(&self, id: u64, chunk: &str) {
         let results = self.results_tx.clone();
         let id = JobId(id);
+        let turns = Arc::clone(&self.runner.turns);
+        self.runner.turns.set(id, Turn::Check);
         self.host
             .submit(Job {
                 id,
@@ -386,9 +460,11 @@ impl Ctl {
                 },
                 done: Box::new(move |r| {
                     let _ = results.send((id, r));
+                    turns.set(id, Turn::Done);
                 }),
             })
             .expect("queued");
+        self.runner.turns.wait_off_check(id);
     }
 
     /// Waits in virtual time until `n` operations ended at the lab side.
@@ -516,6 +592,8 @@ where
                 let serve_ended = Arc::clone(&ended);
                 let serve_clock = clock.clone();
                 let serve_refusals = lab_refusals;
+                let turns = Arc::new(Turns::default());
+                let serve_turns = Arc::clone(&turns);
                 let mut serve = cx
                     .spawn(move |scx| async move {
                         // One region per job, as `lua::runner` keeps them.
@@ -543,6 +621,7 @@ where
                             let clock: SharedClock = serve_clock.clone();
                             let ended = Arc::clone(&serve_ended);
                             let refusals = Arc::clone(&serve_refusals);
+                            let turns = Arc::clone(&serve_turns);
                             let _ = region.cx().spawn(move |ocx| async move {
                                 // As the engine's arms: refusals recorded (bn-17me).
                                 let result = match request {
@@ -569,7 +648,13 @@ where
                                     reason: result.as_ref().err().map(|e| e.reason.clone()),
                                     at: ocx.now().as_nanos(),
                                 });
+                                // bn-3j6h: the lab waits for the check
+                                // thread's next step (`Turns`).
+                                let handed = turns.to_check(job);
                                 done(result);
+                                if handed {
+                                    turns.wait_off_check(job);
+                                }
                             });
                         }
                         for (_, region) in regions.drain() {
@@ -583,6 +668,7 @@ where
                     started: Mutex::new(0),
                     cancelled: Mutex::new(Vec::new()),
                     changed: Condvar::new(),
+                    turns,
                 });
                 let host = CheckHost::start(
                     Limits::default(),
