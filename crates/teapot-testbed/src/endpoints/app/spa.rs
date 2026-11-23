@@ -41,7 +41,7 @@
 //! | `GET /app/api/spa/items` | JSON: the five items |
 //! | `GET /app/api/spa/items/{id}` | JSON: one item, `404` for an id that is not 1 to 5 |
 //! | `GET /app/api/spa/summary` | JSON: the Summary tab's content |
-//! | `GET /app/api/spa/pulse` | JSON: `{"tick": n}`, what the polling view asks for |
+//! | `GET /app/api/spa/pulse` | JSON: `{"tick": n}`, what the polling view asks for; held `?wait=` ms (at most 1000) |
 //! | `GET /app/api/spa/lookup` | JSON: the items whose name contains `?q=` |
 //! | `POST /app/api/spa/feedback` | Form `message`; the POST form's call |
 //! | `POST /app/api/spa/delete-account` | The destructive button's call; nothing is really deleted |
@@ -88,6 +88,7 @@
 
 use std::io;
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -101,6 +102,24 @@ use crate::server::{Conn, Next, Request, Stream};
 
 /// The script served at `/app/spa/app.js`.
 pub const SCRIPT: &str = include_str!("spa.js");
+
+/// How long the live view asks the server to hold each pulse answer
+/// (`?wait=` in [`SCRIPT`]; a unit test keeps the two equal).
+///
+/// bn-m7gj: the view must be never-quiet to any quiet window, on any host. It
+/// asks again as soon as an answer is read, with no timer, and the server holds
+/// the answer this long, so a request is in flight all the time but for the
+/// few microtasks between an answer and the next ask. A slow or starved
+/// browser stalls inside a request in flight, which is busy, never idle. (The
+/// view used to pause 300 ms on a timer between answers: its gap was 301 to
+/// 374 ms on the browser's clock, quiet to a 300 ms window; a 100 ms pause
+/// still left 1.7 % of gaps over 300 ms on a starved 2-vCPU host.)
+pub const LIVE_HOLD_MS: u64 = 200;
+
+/// The longest hold a pulse grants (`?wait=` above it is cut to this).
+pub const MAX_PULSE_HOLD_MS: u64 = 1000;
+
+const _: () = assert!(LIVE_HOLD_MS > 0 && LIVE_HOLD_MS <= MAX_PULSE_HOLD_MS);
 
 /// The environment variable that names the off-scope host at start (read when
 /// [`set_offscope`] has not been called).
@@ -620,6 +639,16 @@ pub fn handle(call: &Call, req: &Request, body: &[u8]) -> Out {
     }
 }
 
+/// The hold a pulse asked for with `?wait=` (milliseconds), at most
+/// [`MAX_PULSE_HOLD_MS`]; none when it did not ask or the value is not a number.
+fn pulse_hold(req: &Request) -> Duration {
+    let ms = req
+        .param("wait")
+        .and_then(|w| w.parse::<u64>().ok())
+        .unwrap_or(0);
+    Duration::from_millis(ms.min(MAX_PULSE_HOLD_MS))
+}
+
 /// Serve the matched route of this group.
 ///
 /// # Errors
@@ -631,6 +660,10 @@ pub async fn serve<S: Stream>(conn: &mut Conn<S>, req: &Request, call: &Call) ->
         Vec::new()
     };
     let out = handle(call, req, &body);
+    if call.id == "pulse" && out.status == 200 {
+        // On the connection's timer: virtual in the lab, real elsewhere.
+        conn.pause(pulse_hold(req)).await;
+    }
     let headers: Vec<(&str, &str)> = out.headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
     conn.respond(req, out.status, &headers, &out.body).await
 }
@@ -722,6 +755,16 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// bn-m7gj: the live view has no timer between pulses (a pause on a
+    /// timer is a gap a slow browser stretches past any quiet window) and asks
+    /// for the hold [`LIVE_HOLD_MS`].
+    #[test]
+    fn the_live_view_always_has_a_pulse_in_flight() {
+        assert!(!SCRIPT.contains("setTimeout("), "a timer between pulses");
+        let ask = format!("query: '?wait={LIVE_HOLD_MS}'");
+        assert!(SCRIPT.contains(&ask), "{ask}");
     }
 
     #[test]

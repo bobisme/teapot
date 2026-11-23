@@ -294,6 +294,27 @@ fn the_api_logged_in_answers_and_counts_exactly() {
     assert_eq!(c["logged_out_responses"], 0);
 }
 
+/// bn-m7gj: the live view's pulse is held as long as it asks, so the view
+/// always has a request in flight. Only the lower bound is asserted: a slow
+/// host can make the answer later, never sooner.
+#[test]
+fn a_pulse_is_held_as_long_as_the_live_view_asks() {
+    let _g = turn();
+    let tb = Testbed::start().expect("start");
+    let addr = tb.http_addr();
+    let cookie = login(addr);
+    let target = format!("/app/api/spa/pulse?wait={}", spa::LIVE_HOLD_MS);
+    let began = std::time::Instant::now();
+    let p = call(addr, "GET", &target, &cookie, "");
+    let took = began.elapsed();
+    assert_eq!(p.status, 200);
+    assert_eq!(p.json()["tick"], 1);
+    assert!(
+        took >= Duration::from_millis(spa::LIVE_HOLD_MS),
+        "answered after {took:?}"
+    );
+}
+
 #[test]
 fn state_changing_calls_need_the_current_csrf_token() {
     let _g = turn();

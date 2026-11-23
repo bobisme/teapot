@@ -49,7 +49,7 @@
 //! Owner: bn-2x2x (M4, notes/m4-layout.md). Read by bn-1gy3 (exploration,
 //! through [`PageDriver`]) and bn-11yf (the browser crawl).
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
@@ -580,7 +580,8 @@ pub struct Driver {
     world: Option<i64>,
     navigated: bool,
     loads: u64,
-    in_flight: BTreeSet<String>,
+    /// Requests in flight: id -> the loader (document) that made them.
+    in_flight: BTreeMap<String, Option<String>>,
     saturated: bool,
     last_network: Duration,
     activity: Activity,
@@ -749,7 +750,7 @@ impl Driver {
             world: None,
             navigated: false,
             loads: 0,
-            in_flight: BTreeSet::new(),
+            in_flight: BTreeMap::new(),
             saturated: false,
             last_network: now,
             activity: Activity::default(),
@@ -1014,10 +1015,13 @@ impl Driver {
                     return;
                 }
                 if let Some(id) = short_str(params, "/requestId", MAX_ID) {
-                    if self.in_flight.len() >= MAX_IN_FLIGHT && !self.in_flight.contains(id) {
+                    if self.in_flight.len() >= MAX_IN_FLIGHT && !self.in_flight.contains_key(id) {
                         self.saturated = true;
                     } else {
-                        self.in_flight.insert(id.to_owned());
+                        let loader = short_str(params, "/loaderId", MAX_ID)
+                            .filter(|l| !l.is_empty())
+                            .map(str::to_owned);
+                        self.in_flight.insert(id.to_owned(), loader);
                     }
                 }
             }
@@ -1037,6 +1041,16 @@ impl Driver {
                     self.main_frame = Some(id.to_owned());
                 }
                 self.world = None;
+                // bn-m7gj: a new document replaced the old one and its
+                // frames. Their requests still in flight were cancelled, and
+                // the browser sends no loadingFailed for them: forget them,
+                // or every later page would be busy for ever.
+                if let Some(loader) =
+                    short_str(frame, "/loaderId", MAX_ID).filter(|l| !l.is_empty())
+                {
+                    self.in_flight
+                        .retain(|_, of| of.as_deref().is_none_or(|of| of == loader));
+                }
                 let mut url = frame
                     .get("url")
                     .and_then(Value::as_str)
@@ -1273,7 +1287,9 @@ impl PageDriver for Driver {
 
     /// Quiet is no request in flight for `idle`, counted from the later of
     /// the call and the last network event: a call always waits at least
-    /// `idle`. Streams (`EventSource`, `WebSocket`) are not counted. Past
+    /// `idle`. Streams (`EventSource`, `WebSocket`) are not counted, nor are
+    /// the requests of a document the main frame has replaced (the browser
+    /// cancels them without a `loadingFailed`; bn-m7gj). Past
     /// [`MAX_IN_FLIGHT`] tracked requests the page is not quiet again until
     /// the next navigation. `Quiet::quiet` is false when `max` ran out.
     fn wait_quiet(&mut self, idle: Duration, max: Duration) -> Result<Quiet, DriverError> {
