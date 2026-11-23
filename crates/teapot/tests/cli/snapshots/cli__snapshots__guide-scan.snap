@@ -10,7 +10,7 @@ Scan what you browsed
 2. What a scan of it would test and cost, beside what the pass has left (sends nothing)
    teapot scan start https://app.example.test/ --dry-run
 
-3. Read-only first: the passive checks over what was captured send nothing
+3. Recheck the captured flows without sending traffic. Enabled passive checks also run on capture, and their findings are in `teapot findings list`
    teapot scan start 'host:app.example.test' --passive --wait
 
 4. Run the active checks within a budget and wait; exit 3 on a high finding or an incomplete scan

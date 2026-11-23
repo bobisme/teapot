@@ -30,3 +30,6 @@ Set up a project and check the installation
 
 9. Any command's own help has examples and an agent workflow
    teapot flows list --help
+
+10. Scans use endpoints already in history. To record a POST form, submit it through the proxy, send the form with `teapot requests send`, or import a HAR with `teapot flows import`. Check history for the POST request
+   teapot flows list 'host:app.example.test method:POST'

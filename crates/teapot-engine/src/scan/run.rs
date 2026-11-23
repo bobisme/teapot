@@ -369,11 +369,23 @@ async fn run_passive(
         }
     };
     match replay(cx, engine, request, &cancel, progress).await {
-        Ok(r) => Some(ScanPassive {
-            checked: r.checked,
-            skipped: r.skipped,
-            limited: r.limited,
-        }),
+        Ok(r) => {
+            if !r.history.complete() && !r.cancelled {
+                tracing::warn!(
+                    job = job.id().0,
+                    unreadable = r.history.unreadable,
+                    stopped_pages = r.history.stopped_pages,
+                    exhausted = r.history.exhausted,
+                    "the scan's passive replay left history unchecked"
+                );
+            }
+            Some(ScanPassive {
+                checked: r.checked,
+                skipped: r.skipped,
+                limited: r.limited,
+                history: Some(r.history),
+            })
+        }
         Err(e) => {
             tracing::warn!(error = %e, job = job.id().0, "the scan's passive checks did not run");
             None
@@ -723,6 +735,17 @@ pub fn conclude(report: &mut ScanReport, state: &str) {
         "completed" if taken < planned && report.settings.active => Some("stopped".to_owned()),
         "completed" if blocked.saturating_mul(2) > planned && planned > 0 => {
             Some("blocked-endpoints".to_owned())
+        }
+        "completed" if report.settings.passive && report.passive.is_none() => {
+            Some("passive-unavailable".to_owned())
+        }
+        "completed"
+            if report
+                .passive
+                .and_then(|p| p.history)
+                .is_some_and(|h| !h.complete()) =>
+        {
+            Some("passive-history".to_owned())
         }
         "completed" => None,
         "running" | "ending" => Some("running".to_owned()),

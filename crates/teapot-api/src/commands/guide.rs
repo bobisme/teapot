@@ -86,6 +86,10 @@ pub const TOPICS: &[Topic] = &[
                 "Any command's own help has examples and an agent workflow",
                 "teapot flows list --help",
             ),
+            step(
+                "Scans use endpoints already in history. To record a POST form, submit it through the proxy, send the form with `teapot requests send`, or import a HAR with `teapot flows import`. Check history for the POST request",
+                "teapot flows list 'host:app.example.test method:POST'",
+            ),
         ],
     },
     Topic {
@@ -787,9 +791,9 @@ pub const TOPICS: &[Topic] = &[
         ],
     },
     Topic {
-        name: "discovery",
-        title: "What was found: the site map and parameters",
-        summary: "read the endpoints and parameters the proxy and the crawler saw",
+        name: "sitemap",
+        title: "Inspect captured endpoints and parameters",
+        summary: "see endpoints with sitemap show and parameters with params list",
         steps: &[
             step(
                 "Everything captured for the site, as flows",
@@ -828,7 +832,7 @@ pub const TOPICS: &[Topic] = &[
                 "teapot scan start https://app.example.test/ --dry-run",
             ),
             step(
-                "Read-only first: the passive checks over what was captured send nothing",
+                "Recheck the captured flows without sending traffic. Enabled passive checks also run on capture, and their findings are in `teapot findings list`",
                 "teapot scan start 'host:app.example.test' --passive --wait",
             ),
             step(
@@ -1109,6 +1113,10 @@ pub const TOPICS: &[Topic] = &[
 /// The topic named `name`.
 #[must_use]
 pub fn topic(name: &str) -> Option<&'static Topic> {
+    let name = match name {
+        "discovery" | "params" => "sitemap",
+        name => name,
+    };
     TOPICS.iter().find(|t| t.name == name)
 }
 

@@ -581,7 +581,7 @@ fn the_discovery_guide_walks_from_flows_to_the_map_and_the_parameters() {
     };
     let ran = walk(
         &w,
-        "discovery",
+        "sitemap",
         DISCOVERY_WALK,
         |_, _| vec![("s1-0123456789abcdef0123456789abcdef", key.clone())],
         |_, _, _| None,

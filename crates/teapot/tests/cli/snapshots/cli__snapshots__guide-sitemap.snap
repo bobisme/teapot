@@ -2,7 +2,7 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: text
 ---
-What was found: the site map and parameters
+Inspect captured endpoints and parameters
 
 1. Everything captured for the site, as flows
    teapot flows list 'host:app.example.test'

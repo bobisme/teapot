@@ -81,6 +81,7 @@ use asupersync::channel::oneshot;
 use asupersync::time::{sleep, timeout};
 use serde::Serialize;
 use serde_json::Value;
+use teapot_api::commands::scan::ScanPassiveHistory;
 use teapot_api::registry::Effect;
 use teapot_core::filter::Filter;
 use teapot_core::findings::{
@@ -1448,6 +1449,8 @@ pub struct ReplayReport {
     pub limited: bool,
     /// True when it was cancelled (the task's cx, or `cancel`).
     pub cancelled: bool,
+    /// Coverage of the history query.
+    pub history: ScanPassiveHistory,
 }
 
 /// Why [`replay`] could not run.
@@ -1470,7 +1473,7 @@ pub enum ReplayError {
 /// with the same budgets, snapshot and recorder as the follower. Sends
 /// nothing; leaves the watermark alone. The per-check counters of
 /// `ctx.passive` count its calls. `progress` gets the report so far after
-/// each flow.
+/// each checked flow and at each page boundary.
 ///
 /// # Errors
 ///
@@ -1490,6 +1493,10 @@ pub async fn replay(
     let mut after = None;
     let filter = Arc::new(request.filter);
     loop {
+        if cancel.load(Ordering::Acquire) || cx.is_cancel_requested() {
+            report.cancelled = true;
+            return Ok(report);
+        }
         let f = Arc::clone(&filter);
         let opts = ListOptions {
             sort: SortKey::Id,
@@ -1498,11 +1505,17 @@ pub async fn replay(
             limit: BATCH,
             ..ListOptions::default()
         };
+        let scope = ctx.scope.current();
         let page = reader
-            .with(cx, move |r| r.list(&f, &opts).map_err(|e| e.to_string()))
+            .with(cx, move |r| {
+                r.set_scope(scope);
+                r.list(&f, &opts).map_err(|e| e.to_string())
+            })
             .await
             .ok_or(ReplayError::Unavailable)?
             .map_err(ReplayError::Store)?;
+        report.history.unreadable += page.scan.unreadable;
+        report.history.stopped_pages += u64::from(page.scan.stopped.is_some());
         for summary in &page.flows {
             if cancel.load(Ordering::Acquire) || cx.is_cancel_requested() {
                 report.cancelled = true;
@@ -1538,9 +1551,13 @@ pub async fn replay(
             report.checked += 1;
             progress(&report);
         }
+        progress(&report);
         match page.next {
-            Some(next) => after = Some(next),
-            None => return Ok(report),
+            Some(next) if Some(next) != after => after = Some(next),
+            _ => {
+                report.history.exhausted = page.next.is_none() && page.scan.stopped.is_none();
+                return Ok(report);
+            }
         }
     }
 }

@@ -313,6 +313,14 @@ fn guide_topics_and_recipes() {
         .collect();
     assert!(missing.is_empty(), "no recipe mentions {missing:?}");
 
+    let sitemap = teapot(&["guide", "sitemap", "--json"]);
+    assert_eq!(code(&sitemap), 0, "{}", stderr(&sitemap));
+    for name in ["discovery", "params"] {
+        let alias = teapot(&["guide", name, "--json"]);
+        assert_eq!(code(&alias), 0, "{}", stderr(&alias));
+        assert_eq!(stdout(&alias), stdout(&sitemap));
+    }
+
     let out = teapot(&["guide", "nonesuch", "--json"]);
     assert_eq!(code(&out), 1);
     let error: Value = serde_json::from_str(stderr(&out).trim()).expect("error envelope");
