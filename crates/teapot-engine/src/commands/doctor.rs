@@ -235,13 +235,13 @@ impl System for RealSystem {
     }
 
     fn version_of(&self, exe: &Path) -> Result<String, String> {
-        let mut child = crate::spawn_retry::spawn(
+        let mut child = crate::spawn_retry::spawn(crate::plain_text::colour_off(
             Command::new(exe)
                 .arg("--version")
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
                 .stdout(Stdio::piped()),
-        )
+        ))
         .map_err(|e| e.to_string())?;
         let stdout = child.stdout.take();
         let (tx, rx) = mpsc::channel();
@@ -257,7 +257,7 @@ impl System for RealSystem {
             let _ = tx.send((status, text));
         });
         let result = match rx.recv_timeout(PLAYPEN_TIMEOUT) {
-            Ok((Ok(status), text)) if status.success() => text
+            Ok((Ok(status), text)) if status.success() => crate::plain_text::strip_escapes(&text)
                 .lines()
                 .next()
                 .map(|l| l.trim().to_owned())

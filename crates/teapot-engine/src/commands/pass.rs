@@ -483,11 +483,11 @@ pub(crate) fn playpen_doctor() -> Doctor {
     let spawned = std::thread::Builder::new()
         .name("teapot-doctor".to_owned())
         .spawn(move || {
-            let output = crate::spawn_retry::output(
+            let output = crate::spawn_retry::output(crate::plain_text::colour_off(
                 std::process::Command::new(program)
                     .args(["doctor", "--format", "json"])
                     .stdin(std::process::Stdio::null()),
-            );
+            ));
             let _ = tx.send(output);
         });
     if spawned.is_err() {
@@ -496,11 +496,13 @@ pub(crate) fn playpen_doctor() -> Doctor {
     match rx.recv_timeout(super::hosts::LOOKUP_GUARD) {
         Ok(Ok(out)) if out.status.success() => Doctor::Passed,
         Ok(Ok(out)) => {
-            let text = String::from_utf8_lossy(if out.stderr.is_empty() {
-                &out.stdout
-            } else {
-                &out.stderr
-            })
+            let text = crate::plain_text::strip_escapes(&String::from_utf8_lossy(
+                if out.stderr.is_empty() {
+                    &out.stdout
+                } else {
+                    &out.stderr
+                },
+            ))
             .lines()
             .next()
             .unwrap_or("it exited with an error")

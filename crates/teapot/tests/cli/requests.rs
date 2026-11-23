@@ -572,9 +572,10 @@ fn text_and_json_output_are_stable() {
     ];
     let clean = |text: String| {
         // bn-20av: printed commands carry `--project <root>/p`.
-        text.replace(w.tmp.path().to_string_lossy().as_ref(), "<root>")
-            .replace(&w.port.to_string(), "PORT")
-            .replace(VERSION, "VERSION")
+        let text = text
+            .replace(w.tmp.path().to_string_lossy().as_ref(), "<root>")
+            .replace(VERSION, "VERSION");
+        crate::port_text::unport(&text, w.port, "PORT")
     };
 
     let server = w.serve(1);

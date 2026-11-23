@@ -653,13 +653,12 @@ fn two_identical_sends_are_told_apart_by_their_references_and_a_lookup_sends_not
         "<digest>",
     ));
     let clean = |text: &str| {
-        let mut text = text
-            .replace(w.root().to_string_lossy().as_ref(), "<root>")
-            .replace(&w.origin.port.to_string(), "PORT");
+        let mut text = text.replace(w.root().to_string_lossy().as_ref(), "<root>");
+        // The ids first, then the port only where one stands (bn-kr1b).
         for (from, to) in &names {
             text = text.replace(from.as_str(), to);
         }
-        text
+        crate::port_text::unport(&text, w.origin.port, "PORT")
     };
     steady["message"] = clean(a["message"].as_str().unwrap_or_default()).into();
     w.steady_accounting(&mut steady);

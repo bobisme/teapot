@@ -55,6 +55,7 @@ pub mod rules;
 pub mod runtime;
 pub mod scan;
 // bn-1wd5: the scope suggestion.
+mod plain_text;
 pub mod scope_suggest;
 pub mod sessions;
 pub mod setup_page;

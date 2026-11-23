@@ -172,6 +172,7 @@ impl std::fmt::Display for Version {
 /// Reads `playpen 0.1.0` (the output of `playpen --version`).
 #[must_use]
 pub fn parse_version(text: &str) -> Option<Version> {
+    let text = crate::plain_text::strip_escapes(text);
     let rest = text.trim().strip_prefix("playpen ")?;
     let number = rest.split_whitespace().next()?;
     let number = number.split(['-', '+']).next()?;
@@ -188,11 +189,14 @@ pub fn parse_version(text: &str) -> Option<Version> {
 /// does not mention.
 #[must_use]
 pub fn missing_flags(help: &str) -> Vec<&'static str> {
+    // Colour escapes around a flag must not hide it (bn-3huj); a flag still
+    // has to be a whole word (`--only-this` is not `--only`).
+    let plain = crate::plain_text::strip_escapes(help);
     REQUIRED_RUN_FLAGS
         .iter()
         .copied()
         .filter(|flag| {
-            !help
+            !plain
                 .split(|c: char| c.is_whitespace() || c == ',')
                 .any(|word| word == *flag)
         })
@@ -307,13 +311,17 @@ pub fn find_playpen(env: &Env) -> Option<PathBuf> {
 }
 
 fn output_of(program: &Path, args: &[&str]) -> Result<String, String> {
-    let out = crate::spawn_retry::output(
+    // Colour off in the child (bn-3huj): `CLICOLOR_FORCE=1` makes playpen
+    // colour its help even into a pipe, and teapot reads that text.
+    let out = crate::spawn_retry::output(crate::plain_text::colour_off(
         Command::new(program)
             .args(args)
             .stdin(std::process::Stdio::null()),
-    )
+    ))
     .map_err(|e| format!("cannot run {} {}: {e}", program.display(), args.join(" ")))?;
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(crate::plain_text::strip_escapes(&String::from_utf8_lossy(
+        &out.stdout,
+    )))
 }
 
 impl Probe for SystemProbe {
@@ -1905,6 +1913,63 @@ mod tests {
         )
         .expect("ran");
         assert_eq!(odd.exit, Exit::System);
+    }
+
+    /// `playpen run --help` with colour forced on, as clap prints it under
+    /// `CLICOLOR_FORCE=1` (bn-3huj).
+    const COLOURED_HELP: &str = "Usage: playpen run [OPTIONS] -- <COMMAND>...\n      \u{1b}[1m--pass\u{1b}[0m <FILE>  x\n      \u{1b}[1m--only\u{1b}[0m <LABEL>  x\n      \u{1b}[1m--host\u{1b}[0m <NAME=ADDR>  x\n      \u{1b}[1m--expose\u{1b}[0m <PATH>  x\n      \u{1b}[1m--display\u{1b}[0m  x\n      \u{1b}[1m--report\u{1b}[0m <FILE>  x\n";
+
+    #[test]
+    fn coloured_help_still_has_its_flags_and_a_longer_flag_is_not_a_match() {
+        assert!(!COLOURED_HELP.contains(" --only "), "the input is coloured");
+        assert_eq!(missing_flags(COLOURED_HELP), Vec::<&str>::new());
+        assert_eq!(missing_flags(HELP), Vec::<&str>::new());
+        assert_eq!(
+            parse_version("\u{1b}[1mplaypen 0.1.0\u{1b}[0m\n"),
+            Some(MIN_VERSION)
+        );
+        // Whole words only, plain or coloured.
+        let near = "--pass --only-this --host --expose --report --display";
+        assert_eq!(missing_flags(near), ["--only"]);
+        let near = "--pass \u{1b}[1m--only-this\u{1b}[0m --host --expose --report --display";
+        assert_eq!(missing_flags(near), ["--only"]);
+    }
+
+    /// A playpen that colours its help when forced, and says what colour
+    /// variables it was started with.
+    fn colour_sensitive_playpen(dir: &Path) -> PathBuf {
+        let path = dir.join("playpen-colour");
+        let script = r#"#!/bin/sh
+b=''; e=''
+if [ -n "$CLICOLOR_FORCE" ] || [ -n "$CLICOLOR" ] || [ -n "$FORCE_COLOR" ] || [ -n "$CARGO_TERM_COLOR" ]; then
+  b="$(printf '\033[1m')"; e="$(printf '\033[0m')"
+fi
+case "$1" in
+  --version) echo "playpen 0.1.0" ;;
+  run) printf '      %s--pass%s <F>\n      %s--only%s <L>\n      %s--host%s <H>\n      %s--expose%s <P>\n      %s--display%s\n      %s--report%s <F>\n' "$b" "$e" "$b" "$e" "$b" "$e" "$b" "$e" "$b" "$e" "$b" "$e"
+       echo "NO_COLOR=$NO_COLOR" ;;
+  doctor) echo '{"ok":true,"checks":[]}' ;;
+esac
+"#;
+        std::fs::write(&path, script).expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        path
+    }
+
+    #[test]
+    fn the_probes_run_playpen_with_colour_off() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let program = colour_sensitive_playpen(tmp.path());
+        let probe = SystemProbe::new(Env::new());
+        assert_eq!(probe.version(&program).expect("version"), "playpen 0.1.0\n");
+        let help = probe.run_help(&program).expect("help");
+        assert!(
+            help.contains("NO_COLOR=1"),
+            "NO_COLOR reaches the child: {help}"
+        );
+        assert!(!help.contains('\u{1b}'), "no escapes: {help}");
+        assert_eq!(missing_flags(&help), Vec::<&str>::new());
+        assert!(probe.doctor(&program).expect("doctor").ok);
     }
 
     /// A stub playpen: a shell script that writes `report` to the file after

@@ -68,6 +68,7 @@ mod noise;
 mod params;
 mod pass_gate_m2;
 mod pass_hosts;
+mod port_text;
 mod projects_config;
 mod proxy;
 mod proxy_mode;
