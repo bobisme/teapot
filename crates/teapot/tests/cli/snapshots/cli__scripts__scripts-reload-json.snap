@@ -30,7 +30,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
     "failed": 1,
     "generation": 2,
     "hooks": 2,
-    "running": 19,
+    "running": 20,
     "scripts": [
       {
         "busy": 0,
@@ -681,6 +681,57 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
         "leads": [],
         "limit_hits": 0,
         "name": "active-xss",
+        "note": null,
+        "overridden_by": null,
+        "p95_us": null,
+        "previous_running": false,
+        "refused_sends": 0,
+        "signatures": [],
+        "source": "bundled",
+        "state": "running",
+        "timeouts": 0
+      },
+      {
+        "busy": 0,
+        "calls": 0,
+        "checks": [
+          {
+            "id": "sqli.error",
+            "kind": "active",
+            "line": 81,
+            "severity": "high",
+            "state": "enabled"
+          },
+          {
+            "id": "sqli.boolean",
+            "kind": "active",
+            "line": 142,
+            "severity": "high",
+            "state": "enabled"
+          },
+          {
+            "id": "sqli.time",
+            "kind": "active",
+            "line": 200,
+            "severity": "high",
+            "state": "enabled"
+          }
+        ],
+        "commands": [],
+        "consecutive_failures": 0,
+        "error": null,
+        "error_kind": null,
+        "error_line": null,
+        "errors": 0,
+        "file": null,
+        "fix": null,
+        "generation": 2,
+        "hooks": [],
+        "last_failure": null,
+        "last_refused_send": null,
+        "leads": [],
+        "limit_hits": 0,
+        "name": "active-sqli",
         "note": null,
         "overridden_by": null,
         "p95_us": null,

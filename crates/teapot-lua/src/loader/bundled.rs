@@ -76,7 +76,10 @@ pub const ALL: &[Bundled] = &[
         text: include_str!("../../bundled/active-xss.lua"),
     },
     // bn-3v0p: active SQL injection.
-
+    Bundled {
+        name: "active-sqli",
+        text: include_str!("../../bundled/active-sqli.lua"),
+    },
     // bn-1stm: active OS command injection.
     Bundled {
         name: "active-oscmd",

@@ -301,6 +301,19 @@ pub fn control_sqli_safe(req: &Request, body: &[u8]) -> Reply {
     Reply::new(Out::json(200, &product_json(&rows)))
 }
 
+/// Control: the ordinary response already contains a MySQL-style diagnostic.
+///
+/// Malformed values contain the same diagnostic, while a balanced quote is
+/// clean, so probe-only matching would be a false positive.
+#[must_use]
+pub fn control_sqli_preexisting(req: &Request, body: &[u8]) -> Reply {
+    let id = value(req, body, "id");
+    if id == "1" || id.matches('\'').count() % 2 == 1 {
+        return Reply::new(sql_error());
+    }
+    Reply::new(Out::json(200, &json!({ "ok": true })))
+}
+
 impl Reply {
     const fn with_status(mut self, status: u16) -> Self {
         self.out.status = status;

@@ -93,6 +93,7 @@
 //! | `GET /app/vuln/sqli/boolean` | PLANTED SQL injection, boolean differential (`category`) |
 //! | `GET /app/vuln/sqli/time` | PLANTED SQL injection, time-based (`id`) |
 //! | `GET /app/vuln/sqli/safe` | Control: numeric id, generic `500` |
+//! | `GET /app/vuln/sqli/preexisting` | Control: a database error already exists before probing |
 //! | `GET /app/vuln/sqli/param` | Control: bound parameter, no differential |
 //! | `GET /app/vuln/sqli/token` | Control: bound parameter, a one-time token varies each answer |
 //! | `GET /app/vuln/time/constant` | Control: slow by 400 ms whatever the input |
@@ -280,6 +281,12 @@ pub const ROUTES: &[AppRoute] = &[
         "/app/vuln/sqli/safe",
         "control_sqli_safe",
         "generic error",
+    ),
+    AppRoute::new(
+        "GET",
+        "/app/vuln/sqli/preexisting",
+        "control_sqli_preexisting",
+        "pre-existing database error",
     ),
     AppRoute::new(
         "GET",
@@ -1032,6 +1039,16 @@ pub const CONTROLS: &[Control] = &[
         Req::get("/app/vuln/sqli/safe?id=1%27")
     ),
     clean!(
+        "control-sqli-preexisting",
+        "sqli",
+        "GET",
+        "/app/vuln/sqli/preexisting",
+        "query:id",
+        "the original response already carries the same database signature as malformed values",
+        Req::get("/app/vuln/sqli/preexisting?id=1"),
+        Req::get("/app/vuln/sqli/preexisting?id=1%27")
+    ),
+    clean!(
         "control-sqli-param",
         "sqli",
         "GET",
@@ -1451,6 +1468,14 @@ pub const CLEAN: &[Clean] = &[
     )
     .status(500),
     Clean::new(
+        "control-sqli-preexisting",
+        "/app/vuln/sqli/preexisting?id=1%27",
+        "the malformed value answers with a database signature",
+        "You have an error in your SQL syntax",
+        "the same signature was already present before any probe",
+    )
+    .status(500),
+    Clean::new(
         "control-sqli-param",
         "/app/vuln/sqli/param?category=tea%27%20AND%20%271%27%3D%271",
         "the payload answers unlike the plain value",
@@ -1699,6 +1724,7 @@ fn route(id: &str, req: &Request, body: &[u8], fixed: bool) -> Reply {
         "sqli_boolean" => pages::sqli_boolean(req, body, fixed),
         "sqli_time" => pages::sqli_time(req, body, fixed),
         "control_sqli_safe" => pages::control_sqli_safe(req, body),
+        "control_sqli_preexisting" => pages::control_sqli_preexisting(req, body),
         "control_sqli_param" => pages::control_sqli_param(req, body),
         "control_sqli_token" => {
             let serial = state::with(|s| s.active.next_serial());

@@ -11,7 +11,7 @@ expression: body
     },
     {
       "level": "info",
-      "message": "nothing was sent; the scan sends at most 5776 request(s) to 1 endpoint(s) and spends a unit for each (an upper bound: 1232 if no probe reacts and nothing is found); the pass has no ceiling left",
+      "message": "nothing was sent; the scan sends at most 8216 request(s) to 1 endpoint(s) and spends a unit for each (an upper bound: 1392 if no probe reacts and nothing is found); the pass has no ceiling left",
       "type": "dry-run"
     },
     {
@@ -21,7 +21,7 @@ expression: body
     },
     {
       "level": "info",
-      "message": "macro checkout: steps 1 to 3 run before every request to step 4 (--macro-each request): 924 request(s) of them if nothing reacts, at most 4332",
+      "message": "macro checkout: steps 1 to 3 run before every request to step 4 (--macro-each request): 1044 request(s) of them if nothing reacts, at most 6162",
       "type": "macro-steps"
     }
   ],
@@ -39,7 +39,7 @@ expression: body
         "ran": 0,
         "state": "planned",
         "template": "/app/vuln/xss/html",
-        "work": 32
+        "work": 47
       }
     ],
     "errors": 0,
@@ -84,8 +84,8 @@ expression: body
       "notes": [],
       "points": 8,
       "requests": {
-        "at_most": 5776,
-        "exact_if_silent": 1232
+        "at_most": 8216,
+        "exact_if_silent": 1392
       },
       "skipped": [
         {
@@ -99,27 +99,27 @@ expression: body
       ],
       "stages": {
         "baselines": {
-          "at_most": 49,
+          "at_most": 79,
           "exact_if_silent": 3
         },
         "macro_steps": {
-          "at_most": 4332,
-          "exact_if_silent": 924
+          "at_most": 6162,
+          "exact_if_silent": 1044
         },
         "payloads": {
-          "at_most": 287,
-          "exact_if_silent": 281
+          "at_most": 327,
+          "exact_if_silent": 321
         },
         "probes": {
           "at_most": 24,
           "exact_if_silent": 24
         },
         "reproductions": {
-          "at_most": 1024,
+          "at_most": 1504,
           "exact_if_silent": 0
         },
         "timing": {
-          "at_most": 60,
+          "at_most": 120,
           "exact_if_silent": 0
         }
       },
@@ -127,9 +127,9 @@ expression: body
         "at_most": 0,
         "exact_if_silent": 0
       },
-      "units": 5776,
+      "units": 8216,
       "units_left": null,
-      "work": 32
+      "work": 47
     },
     "probe": {
       "blocked": 0,
@@ -182,6 +182,9 @@ expression: body
         "exposed.files",
         "host.header",
         "redirect.open",
+        "sqli.boolean",
+        "sqli.error",
+        "sqli.time",
         "ssti.arith",
         "traversal.file",
         "xss.reflected",
