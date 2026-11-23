@@ -116,11 +116,9 @@ fn world() -> World {
         .expect("fixture");
     });
     let bus = EventBus::new(BusConfig::default(), Counters::shared());
-    let recorder = Arc::new(Recorder::new(
-        handle,
-        LabClock::default().shared(),
-        bus.clone(),
-    ));
+    let recorder = Arc::new(
+        Recorder::new(handle, LabClock::default().shared(), bus.clone()).with_simulated_scheduler(),
+    );
     World {
         _tmp: tmp,
         dir,

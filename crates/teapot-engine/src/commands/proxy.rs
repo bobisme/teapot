@@ -556,27 +556,28 @@ fn resume_error(error: &ResumeError) -> CommandError {
 }
 
 impl Handler<EngineCtx> for ProxyCaptureResume {
-    fn run(
-        ctx: &EngineCtx,
-        _args: NoArgs,
-    ) -> impl Future<Output = Result<Reply<CaptureResumed>, CommandError>> + Send {
-        let result = ctx.control.upgrade().map_or_else(
-            || Err(resume_error(&ResumeError::NotFailed("stopped"))),
-            |control| control.resume().map_err(|e| resume_error(&e)),
-        );
-        ready(result.map(|report| {
-            ctx.bus.publish_engine(capture_event(&ctx.capture.state()));
-            tracing::info!(cleared = report.cleared.reason.code(), "capture resumed");
-            Reply::new(CaptureResumed {
-                cleared: report.cleared.reason.code().to_owned(),
-                cleared_text: report.cleared.reason.to_string(),
-                since: rfc3339(report.cleared.since),
-                store_bytes: report.usage.store_bytes,
-                free_bytes: report.usage.free_bytes,
-                last_flow_id: report.last_flow_id,
+    async fn run(ctx: &EngineCtx, _args: NoArgs) -> Result<Reply<CaptureResumed>, CommandError> {
+        let report = ctx
+            .run_mutation(|ctx| {
+                let control = ctx
+                    .control
+                    .upgrade()
+                    .ok_or_else(|| resume_error(&ResumeError::NotFailed("stopped")))?;
+                let report = control.resume().map_err(|e| resume_error(&e))?;
+                ctx.bus.publish_engine(capture_event(&ctx.capture.state()));
+                Ok(report)
             })
-            .next("teapot proxy status")
-        }))
+            .await?;
+        tracing::info!(cleared = report.cleared.reason.code(), "capture resumed");
+        Ok(Reply::new(CaptureResumed {
+            cleared: report.cleared.reason.code().to_owned(),
+            cleared_text: report.cleared.reason.to_string(),
+            since: rfc3339(report.cleared.since),
+            store_bytes: report.usage.store_bytes,
+            free_bytes: report.usage.free_bytes,
+            last_flow_id: report.last_flow_id,
+        })
+        .next("teapot proxy status"))
     }
 }
 

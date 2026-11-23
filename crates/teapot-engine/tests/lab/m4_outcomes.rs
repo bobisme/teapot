@@ -2127,7 +2127,7 @@ fn a_job_starts_once_its_row_is_written_and_not_at_all_when_it_never_is() {
                     }
                 };
                 let begun = cx.now().as_nanos();
-                let sink = StoreSink::new(ctl.capture.clone());
+                let sink = StoreSink::new(ctl.capture.clone()).with_simulated_scheduler();
                 // The failed start's id has no row either.
                 let job = handle.as_ref().map_or(u64::MAX >> 1, |h| h.id().0);
                 let written = sink

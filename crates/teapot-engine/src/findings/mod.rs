@@ -284,11 +284,11 @@ impl RecordError {
 
 /// The recorder. Cheap to share (`Arc<Recorder>`); one per engine.
 pub struct Recorder {
-    capture: CaptureHandle,
+    writer: crate::capture::EvidenceWriter,
     clock: SharedClock,
     bus: EventBus,
     cleaner: clean::Cleaner,
-    counts: Mutex<FindingCounts>,
+    counts: Arc<Mutex<FindingCounts>>,
 }
 
 impl std::fmt::Debug for Recorder {
@@ -380,12 +380,21 @@ impl Recorder {
     #[must_use]
     pub fn new(capture: CaptureHandle, clock: SharedClock, bus: EventBus) -> Self {
         Self {
-            capture,
+            writer: crate::capture::EvidenceWriter::new(capture),
             clock,
             bus,
             cleaner: clean::Cleaner::standard(),
-            counts: Mutex::new(FindingCounts::default()),
+            counts: Arc::default(),
         }
+    }
+
+    /// Completes real store I/O at the virtual lab's calling thread, preserving
+    /// the lab's timing for the retry policy.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn with_simulated_scheduler(mut self) -> Self {
+        self.writer.use_simulated_scheduler();
+        self
     }
 
     /// Open findings by severity, as of the last write or refresh.
@@ -406,10 +415,21 @@ impl Recorder {
     /// [`RecordError::WriterGone`] when capture is off, and the like.
     pub fn refresh_counts(&self) -> Result<FindingCounts, RecordError> {
         let counts = self
+            .writer
             .capture
             .run_on_writer(move |conn, _, _, _| open_counts(conn))
             .map_err(|e| writer_error(&e))?
             .map_err(store_error)?;
+        self.set_counts(counts);
+        Ok(counts)
+    }
+
+    /// Updates the live count on the writer, even if the caller goes away.
+    pub(crate) fn refresh_counts_from(
+        &self,
+        conn: &Connection,
+    ) -> Result<FindingCounts, RecordError> {
+        let counts = open_counts(conn).map_err(store_error)?;
         self.set_counts(counts);
         Ok(counts)
     }
@@ -430,26 +450,29 @@ impl Recorder {
         let built = self.build(check, report, at)?;
         let group = built.finding.group_key.clone();
         let finding = Arc::new(built.finding);
-        let tests = Arc::new(built.tests);
-        let (f, t) = (Arc::clone(&finding), tests);
+        let f = Arc::clone(&finding);
+        let tests = built.tests;
+        let live_counts = self.counts.clone();
+        let bus = self.bus.clone();
         let write = Arc::new(move |conn: &mut Connection| {
             let report = store::Report {
                 finding: &f,
                 job,
                 at,
             };
-            let recorded = store::record(conn, &report, &t)?;
+            let recorded = store::record(conn, &report, &tests)?;
             let raised = !recorded.new && store::raise_confidence(conn, recorded.id, f.confidence)?;
-            Ok((recorded, raised, open_counts(conn)?))
+            let counts = open_counts(conn)?;
+            *live_counts.lock().unwrap_or_else(PoisonError::into_inner) = counts;
+            bus.publish_engine(EngineEvent::FindingRecorded {
+                id: recorded.id,
+                new: recorded.new,
+                severity: f.severity,
+                counts,
+            });
+            Ok((recorded, raised))
         });
-        let ((recorded, raised, counts), attempts) = self.write(cx, job, write).await?;
-        self.set_counts(counts);
-        self.bus.publish_engine(EngineEvent::FindingRecorded {
-            id: recorded.id,
-            new: recorded.new,
-            severity: finding.severity,
-            counts,
-        });
+        let ((recorded, raised), attempts) = self.write(cx, job, write).await?;
         tracing::debug!(
             check = %finding.check_id,
             finding = recorded.id,
@@ -511,8 +534,9 @@ impl Recorder {
             attempt += 1;
             let w = Arc::clone(&write);
             let done = self
-                .capture
-                .run_on_writer(move |conn, _, _, _| w(conn))
+                .writer
+                .write(cx, move |conn| w(conn))
+                .await
                 .map_err(|e| writer_error(&e))?;
             match done {
                 Ok(r) => return Ok((r, attempt)),

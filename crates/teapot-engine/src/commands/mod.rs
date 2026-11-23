@@ -77,6 +77,7 @@ pub mod sessions_capture;
 pub mod sessions_check;
 pub mod sitemap;
 pub mod stop;
+pub(crate) mod writer;
 
 use std::path::PathBuf;
 use std::sync::Arc;

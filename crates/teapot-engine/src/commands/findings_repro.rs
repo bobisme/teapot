@@ -750,7 +750,7 @@ async fn send_once(
 }
 
 /// Stores the verdict and the state it leaves the finding in.
-fn record(
+async fn record(
     ctx: &EngineCtx,
     row: &FindingRow,
     word: &'static str,
@@ -758,7 +758,12 @@ fn record(
 ) -> Result<&'static str, CommandError> {
     let id = row.id;
     let before = row.state;
-    ctx.write(move |conn| -> Result<(), CommandError> {
+    let after = match (word, before) {
+        (verdicts::FIXED, FindingState::Open) => FindingState::Fixed,
+        (verdicts::REPRODUCES, FindingState::Fixed) => FindingState::Open,
+        _ => before,
+    };
+    ctx.write(move |conn| {
         store::set_verify(conn, id, word, at).map_err(|e| {
             CommandError::system("store-error", e.to_string()).with_fix("teapot projects verify")
         })?;
@@ -767,19 +772,14 @@ fn record(
             verdicts::REPRODUCES => store::set_fixed(conn, id, false),
             _ => Ok(false),
         };
-        changed.map(|_| ()).map_err(|e| {
-            CommandError::system("store-error", e.to_string()).with_fix("teapot projects verify")
-        })
-    })??;
-    let after = match (word, before) {
-        (verdicts::FIXED, FindingState::Open) => FindingState::Fixed,
-        (verdicts::REPRODUCES, FindingState::Fixed) => FindingState::Open,
-        _ => before,
-    };
-    if after != before {
-        ctx.changed();
-    }
-    Ok(after.as_str())
+        changed
+            .map(|changed| (after.as_str(), changed))
+            .map_err(|e| {
+                CommandError::system("store-error", e.to_string())
+                    .with_fix("teapot projects verify")
+            })
+    })
+    .await
 }
 
 async fn verify(
@@ -791,7 +791,7 @@ async fn verify(
         // bn-2gvy: replaying a flow that never showed the condition cannot
         // say `fixed`. Nothing is sent and the state does not change.
         let word = verdicts::CONDITION_NOT_IN_EVIDENCE;
-        let state_after = record(ctx, &l.row, word, ctx.clock.now_utc())?;
+        let state_after = record(ctx, &l.row, word, ctx.clock.now_utc()).await?;
         return Ok(ReproVerified {
             verdict: word.to_owned(),
             judged_by: "condition".to_owned(),
@@ -816,7 +816,7 @@ async fn verify(
         Ok(answer) => (judged(ctx, &judge, &answer), answer.flow, answer.status),
         Err(blocked) => (blocked, None, None),
     };
-    let state_after = record(ctx, &l.row, verdict.word, ctx.clock.now_utc())?;
+    let state_after = record(ctx, &l.row, verdict.word, ctx.clock.now_utc()).await?;
     Ok(ReproVerified {
         verdict: verdict.word.to_owned(),
         judged_by: verdict.judged_by.to_owned(),

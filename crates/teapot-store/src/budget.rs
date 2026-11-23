@@ -108,7 +108,7 @@ use std::fmt;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::task::{Poll, Waker};
 use std::thread::JoinHandle;
@@ -126,8 +126,8 @@ use crate::queue::Sender;
 use crate::recovery::{self, RecoveryError, RecoveryReport};
 use crate::writer::noise::NoiseSlot;
 use crate::writer::{
-    ShutdownReport, StartError, Supervision, WriteError, Writer, WriterConfig, WriterState,
-    WriterStats,
+    ControlGuard, ShutdownReport, StartError, Supervision, WriteError, Writer, WriterConfig,
+    WriterState, WriterStats,
 };
 
 /// Each committed byte is counted this many times by the guard: once in the
@@ -137,6 +137,21 @@ pub const WRITE_AMPLIFICATION: u64 = 2;
 /// How long [`CaptureSupervisor::collect_garbage_now`] waits for the writer.
 const GC_WAIT: Duration = Duration::from_secs(30);
 const JOB_SLOT_WAIT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy)]
+enum JobDeadline {
+    Return,
+    CompleteClaimed,
+}
+
+fn claimed_reply<R>(rx: &Receiver<R>, mut guard: ControlGuard) -> Result<R, GcError> {
+    if guard.withdraw() {
+        return Err(GcError::Timeout);
+    }
+    // A claimed writer job can still commit. A compound caller must know
+    // the result before it can complete or compensate for the write.
+    rx.recv().map_err(|_| GcError::WriterGone)
+}
 
 // Dropping an unrun writer job wakes its waiter, including on shutdown.
 struct AsyncReply<R> {
@@ -1148,7 +1163,24 @@ impl CaptureHandle {
         + Send
         + 'static,
     ) -> Result<R, GcError> {
-        self.run_on_writer_inner(job, false)
+        self.run_on_writer_inner(job, false, JobDeadline::Return)
+    }
+
+    /// Runs a compound operation's writer step on a dedicated OS thread.
+    /// A queued job can time out. Once the writer claims it, the caller
+    /// waits for its result so it can finish the remaining operation.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::run_on_writer`]. A claimed job waits for a reply or writer
+    /// disconnect instead of producing a timeout.
+    pub fn run_on_writer_to_completion<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut rusqlite::Connection, Option<&mut BlobStore>, &GcGate, u32) -> R
+        + Send
+        + 'static,
+    ) -> Result<R, GcError> {
+        self.run_on_writer_inner(job, false, JobDeadline::CompleteClaimed)
     }
 
     /// Runs a job-row write ahead of queued ordinary writer calls.
@@ -1162,7 +1194,7 @@ impl CaptureHandle {
         + Send
         + 'static,
     ) -> Result<R, GcError> {
-        self.run_on_writer_inner(job, true)
+        self.run_on_writer_inner(job, true, JobDeadline::Return)
     }
 
     fn run_on_writer_inner<R: Send + 'static>(
@@ -1171,6 +1203,7 @@ impl CaptureHandle {
         + Send
         + 'static,
         priority: bool,
+        deadline: JobDeadline,
     ) -> Result<R, GcError> {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let gate = self.inner.gate.clone();
@@ -1188,11 +1221,15 @@ impl CaptureHandle {
                 _ => return Err(GcError::WriterGone),
             }
         };
-        let _guard = admission.wait(JOB_SLOT_WAIT)?;
-        rx.recv_timeout(GC_WAIT).map_err(|e| match e {
-            std::sync::mpsc::RecvTimeoutError::Timeout => GcError::Timeout,
-            std::sync::mpsc::RecvTimeoutError::Disconnected => GcError::WriterGone,
-        })
+        let guard = admission.wait(JOB_SLOT_WAIT)?;
+        match rx.recv_timeout(GC_WAIT) {
+            Ok(out) => Ok(out),
+            Err(RecvTimeoutError::Timeout) if matches!(deadline, JobDeadline::CompleteClaimed) => {
+                claimed_reply(&rx, guard)
+            }
+            Err(RecvTimeoutError::Timeout) => Err(GcError::Timeout),
+            Err(RecvTimeoutError::Disconnected) => Err(GcError::WriterGone),
+        }
     }
 
     /// Queues a job and waits without blocking the calling thread. Callers

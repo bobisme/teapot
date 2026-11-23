@@ -985,7 +985,10 @@ impl Allocator {
             amount: 1,
             target: debited.target,
         };
-        units.log(&charge).map_err(AllocError::Unrecorded)?;
+        units
+            .log(cx, charge)
+            .await
+            .map_err(AllocError::Unrecorded)?;
         Ok(Units {
             left: 1,
             meter: Some(Arc::clone(meter)),

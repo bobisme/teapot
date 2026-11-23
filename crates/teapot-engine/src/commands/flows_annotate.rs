@@ -33,7 +33,7 @@
 //! another bone.
 
 use std::fmt::Write as _;
-use std::future::Future;
+use std::future::{Future, ready};
 
 use teapot_api::commands::flows_annotate::{
     FlowsDelete, FlowsDeleteArgs, FlowsDeleted, FlowsNote, FlowsNoteArgs, FlowsNoted, FlowsTag,
@@ -77,52 +77,61 @@ trait Writes: ProjectCtx {
     fn write<R: Send + 'static>(
         &self,
         job: impl FnOnce(&mut Connection, Option<&mut BlobStore>, &GcGate, u32) -> R + Send + 'static,
-    ) -> Result<R, CommandError>;
+    ) -> impl Future<Output = Result<R, CommandError>> + Send;
 
     /// Flows were deleted: tell whatever schedules collection.
-    fn deleted(&self) {}
+    fn after_delete(&self) -> impl FnOnce() + Send + 'static {
+        || {}
+    }
 }
 
 impl Writes for Offline {
     fn write<R: Send + 'static>(
         &self,
         job: impl FnOnce(&mut Connection, Option<&mut BlobStore>, &GcGate, u32) -> R + Send + 'static,
-    ) -> Result<R, CommandError> {
-        let dir = existing(self)?;
-        let lock = EngineLock::acquire(&dir.lock_path(), &format!("flows-{}", std::process::id()))
-            .map_err(|e| lock_error(&e))?;
-        let mut conn = open::open_write(&dir, &lock).map_err(|e| open_error(&e))?;
-        let mut store = BlobStore::open(&dir, BlobConfig::default()).map_err(|e| blob_error(&e))?;
-        Ok(job(
-            &mut conn,
-            Some(&mut store),
-            &GcGate::new(),
-            BudgetConfig::default().gc_rows,
-        ))
+    ) -> impl Future<Output = Result<R, CommandError>> + Send {
+        ready(existing(self).and_then(|dir| {
+            let lock =
+                EngineLock::acquire(&dir.lock_path(), &format!("flows-{}", std::process::id()))
+                    .map_err(|e| lock_error(&e))?;
+            let mut conn = open::open_write(&dir, &lock).map_err(|e| open_error(&e))?;
+            let mut store =
+                BlobStore::open(&dir, BlobConfig::default()).map_err(|e| blob_error(&e))?;
+            Ok(job(
+                &mut conn,
+                Some(&mut store),
+                &GcGate::new(),
+                BudgetConfig::default().gc_rows,
+            ))
+        }))
     }
 }
 
 impl Writes for EngineCtx {
-    fn write<R: Send + 'static>(
+    async fn write<R: Send + 'static>(
         &self,
         job: impl FnOnce(&mut Connection, Option<&mut BlobStore>, &GcGate, u32) -> R + Send + 'static,
     ) -> Result<R, CommandError> {
-        self.capture.run_on_writer(job).map_err(|e| match e {
-            GcError::WriterGone => CommandError::system(
-                "capture-not-running",
-                "the store writer is not running, so the engine cannot change flows",
-            )
-            .with_fix("teapot proxy capture resume"),
-            GcError::Busy | GcError::Timeout => CommandError::system(
-                "writer-busy",
-                "the store writer did not take the change in time; try again",
-            ),
-            GcError::Blob(e) => blob_error(&e),
-        })
+        let cx = super::writer::current_cx()?;
+        crate::capture::writer_wait(&cx, self.capture.run_on_writer_async(job))
+            .await
+            .map_err(|e| match e {
+                GcError::WriterGone => CommandError::system(
+                    "capture-not-running",
+                    "the store writer is not running, so the engine cannot change flows",
+                )
+                .with_fix("teapot proxy capture resume"),
+                GcError::Busy | GcError::Timeout => CommandError::system(
+                    "writer-busy",
+                    "the store writer did not take the change in time; try again",
+                ),
+                GcError::Blob(e) => blob_error(&e),
+            })
     }
 
-    fn deleted(&self) {
-        self.capture.note_deletions();
+    fn after_delete(&self) -> impl FnOnce() + Send + 'static {
+        let capture = self.capture.clone();
+        move || capture.note_deletions()
     }
 }
 
@@ -302,7 +311,7 @@ fn count(ids: &[FlowId]) -> u64 {
 
 // ---- tag ----------------------------------------------------------------------
 
-fn tag(
+async fn tag(
     ctx: &impl Writes,
     written: &Written,
     args: &FlowsTagArgs,
@@ -333,7 +342,8 @@ fn tag(
     };
     let job_ids = ids.clone();
     let report = ctx
-        .write(move |conn, _, _, _| annotate::tag(conn, &job_ids, &add, &remove))?
+        .write(move |conn, _, _, _| annotate::tag(conn, &job_ids, &add, &remove))
+        .await?
         .map_err(|e| annotate_error(&e))?;
     let (flows, truncated) = listed(&ids);
     let mut reply = Reply::new(FlowsTagged {
@@ -357,7 +367,7 @@ fn tag(
 
 // ---- note ---------------------------------------------------------------------
 
-fn note(
+async fn note(
     ctx: &impl Writes,
     written: &Written,
     args: &FlowsNoteArgs,
@@ -387,7 +397,8 @@ fn note(
     };
     let job_text = text.clone();
     let report = ctx
-        .write(move |conn, _, _, _| annotate::set_note(conn, id, job_text.as_deref()))?
+        .write(move |conn, _, _, _| annotate::set_note(conn, id, job_text.as_deref()))
+        .await?
         .map_err(|e| annotate_error(&e))?;
     Ok(Reply::new(FlowsNoted {
         flow: id.0,
@@ -409,7 +420,7 @@ const fn collection_name(collection: &Collection) -> &'static str {
     }
 }
 
-fn delete(
+async fn delete(
     ctx: &impl Writes,
     written: &Written,
     args: &FlowsDeleteArgs,
@@ -459,12 +470,17 @@ fn delete(
         return Ok(reply);
     }
     let job_ids = ids;
+    let after_delete = ctx.after_delete();
     let report: DeleteReport = ctx
         .write(move |conn, store, gate, rows| {
-            delete::delete_flows(conn, store, gate, &job_ids, rows)
-        })?
+            let result = delete::delete_flows(conn, store, gate, &job_ids, rows);
+            if result.is_ok() {
+                after_delete();
+            }
+            result
+        })
+        .await?
         .map_err(|e| delete_error(&e))?;
-    ctx.deleted();
     result.deleted = report.flows;
     collection_name(&report.collection).clone_into(&mut result.collection);
     let (gc, warning) = match &report.collection {
@@ -512,27 +528,27 @@ fn delete(
 macro_rules! annotate_handlers {
     ($ctx:ty) => {
         impl Handler<$ctx> for FlowsTag {
-            fn run(
+            async fn run(
                 ctx: &$ctx,
                 args: FlowsTagArgs,
-            ) -> impl Future<Output = Result<Reply<FlowsTagged>, CommandError>> + Send {
-                async move { tag(ctx, &written(ctx).await?, &args) }
+            ) -> Result<Reply<FlowsTagged>, CommandError> {
+                tag(ctx, &written(ctx).await?, &args).await
             }
         }
         impl Handler<$ctx> for FlowsNote {
-            fn run(
+            async fn run(
                 ctx: &$ctx,
                 args: FlowsNoteArgs,
-            ) -> impl Future<Output = Result<Reply<FlowsNoted>, CommandError>> + Send {
-                async move { note(ctx, &written(ctx).await?, &args) }
+            ) -> Result<Reply<FlowsNoted>, CommandError> {
+                note(ctx, &written(ctx).await?, &args).await
             }
         }
         impl Handler<$ctx> for FlowsDelete {
-            fn run(
+            async fn run(
                 ctx: &$ctx,
                 args: FlowsDeleteArgs,
-            ) -> impl Future<Output = Result<Reply<FlowsDeleted>, CommandError>> + Send {
-                async move { delete(ctx, &written(ctx).await?, &args) }
+            ) -> Result<Reply<FlowsDeleted>, CommandError> {
+                delete(ctx, &written(ctx).await?, &args).await
             }
         }
     };

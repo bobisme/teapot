@@ -519,26 +519,31 @@ async fn send_recorded(
     request: crate::sessions::SessionRequest,
     ledger: Option<&super::requests_ref::Ledger>,
 ) -> Result<crate::sessions::SessionSent, CommandError> {
-    let refused = |e: &crate::sessions::SessionSendError| {
-        let error = CommandError::from(e);
-        match ledger {
-            Some(ledger) => ledger.refused(error),
-            None => error,
+    let prepared = match Box::pin(client.prepare(cx, request)).await {
+        Ok(prepared) => prepared,
+        Err(e) => {
+            let error = CommandError::from(&e);
+            return Err(match ledger {
+                Some(ledger) => ledger.refused(cx, error).await,
+                None => error,
+            });
         }
     };
-    let prepared = Box::pin(client.prepare(cx, request))
-        .await
-        .map_err(|e| refused(&e))?;
     if let Some(ledger) = ledger {
         // Not recorded: dropped unsent, its unit given back.
-        ledger.dispatching()?;
+        ledger.dispatching(cx).await?;
     }
-    Box::pin(client.send_prepared(cx, prepared))
-        .await
-        .map_err(|e| match (ledger, wrote_before_error(&e)) {
-            (Some(ledger), true) => ledger.failed(CommandError::from(&e)),
-            _ => refused(&e),
-        })
+    match Box::pin(client.send_prepared(cx, prepared)).await {
+        Ok(sent) => Ok(sent),
+        Err(e) => {
+            let error = CommandError::from(&e);
+            Err(match (ledger, wrote_before_error(&e)) {
+                (Some(ledger), true) => ledger.failed(cx, error).await,
+                (Some(ledger), false) => ledger.refused(cx, error).await,
+                (None, _) => error,
+            })
+        }
+    }
 }
 
 /// True when `error` came after request bytes were written: only a raced
@@ -608,10 +613,10 @@ impl Handler<EngineCtx> for RequestsSend {
             };
             // bn-1gah: the reference is recorded before anything is
             // admitted; a reference already recorded is refused here.
-            let ledger = reference
-                .as_deref()
-                .map(|r| super::requests_ref::Ledger::record(ctx, r))
-                .transpose()?;
+            let ledger = match reference.as_deref() {
+                Some(r) => Some(super::requests_ref::Ledger::record(&cx, ctx, r).await?),
+                None => None,
+            };
             // bn-6e58: each request of a referenced send is its own debit.
             if let Some(ledger) = &ledger {
                 send.units = ledger.units();
@@ -626,7 +631,10 @@ impl Handler<EngineCtx> for RequestsSend {
             let replayed = answered.replayed;
             client.committed().await;
             // bn-1gah: the flows are committed, so their ids may be named.
-            let unrecorded = ledger.as_ref().and_then(|l| l.completed(&replayed));
+            let unrecorded = match &ledger {
+                Some(ledger) => ledger.completed(&cx, &replayed).await,
+                None => None,
+            };
             outcome_exit(&replayed).map_err(|e| match &unrecorded {
                 Some(advice) => e.with_advice(advice.clone()),
                 None => e,

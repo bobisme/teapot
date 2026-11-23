@@ -33,6 +33,48 @@ pub use bus::{
 pub use flow::FlowCapture;
 pub use notify::{Subscription, ThreadSubscription};
 
+use teapot_store::annotate::Connection;
+use teapot_store::budget::{CaptureHandle, GcError};
+
+/// Writer access for evidence stores with virtual-time integration tests.
+#[derive(Debug, Clone)]
+pub(crate) struct EvidenceWriter {
+    pub(crate) capture: CaptureHandle,
+    simulated_scheduler: bool,
+}
+
+impl EvidenceWriter {
+    pub(crate) const fn new(capture: CaptureHandle) -> Self {
+        Self {
+            capture,
+            simulated_scheduler: false,
+        }
+    }
+
+    pub(crate) const fn use_simulated_scheduler(&mut self) {
+        self.simulated_scheduler = true;
+    }
+
+    pub(crate) async fn write<R: Send + 'static>(
+        &self,
+        cx: &asupersync::Cx,
+        job: impl FnOnce(&mut Connection) -> R + Send + 'static,
+    ) -> Result<R, GcError> {
+        if self.simulated_scheduler {
+            // All virtual workers run on the test driver thread. Complete
+            // the external SQLite action before advancing virtual time.
+            self.capture.run_on_writer(move |conn, _, _, _| job(conn))
+        } else {
+            writer_wait(
+                cx,
+                self.capture
+                    .run_on_writer_async(move |conn, _, _, _| job(conn)),
+            )
+            .await
+        }
+    }
+}
+
 /// Wait for a writer reply without occupying an engine worker.
 ///
 /// # Errors

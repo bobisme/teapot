@@ -82,12 +82,12 @@ fn a_capture_failure_is_published_and_resume_is_refused_while_the_disk_is_short(
         Client::new(ClientKind::Cli),
         OffsetDateTime::UNIX_EPOCH,
     );
-    let err = asupersync_free_block_on(registry.invoke(
-        &started.engine,
-        &request,
-        &mut CollectItems::default(),
-    ))
-    .expect_err("still short of disk");
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .expect("command runtime");
+    let err = runtime
+        .block_on(registry.invoke(&started.engine, &request, &mut CollectItems::default()))
+        .expect_err("still short of disk");
     assert_eq!(err.reason(), "capture-still-exhausted");
     assert_eq!(started.engine.health().capture.state, "capture-failed");
 
@@ -98,26 +98,4 @@ fn a_capture_failure_is_published_and_resume_is_refused_while_the_disk_is_short(
         started.engine.control.upgrade().is_none(),
         "control outlived the engine"
     );
-}
-
-/// Polls a future that needs no reactor (the handler above completes at
-/// once) on this thread.
-fn asupersync_free_block_on<F: std::future::Future>(future: F) -> F::Output {
-    use std::sync::Arc;
-    use std::task::{Context, Poll, Wake, Waker};
-    struct Unpark(std::thread::Thread);
-    impl Wake for Unpark {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-    let mut future = std::pin::pin!(future);
-    let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
-    let mut cx = Context::from_waker(&waker);
-    loop {
-        if let Poll::Ready(out) = future.as_mut().poll(&mut cx) {
-            return out;
-        }
-        std::thread::park();
-    }
 }

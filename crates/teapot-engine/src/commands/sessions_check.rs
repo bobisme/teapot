@@ -32,23 +32,26 @@ fn config_error(error: &ConfigError) -> CommandError {
 
 /// Writes `rule` as `[sessions.<name>] logged-out` and has the engine read
 /// the session again.
-fn save(ctx: &EngineCtx, name: &str, rule: &str) -> Result<(), CommandError> {
+async fn save(ctx: &EngineCtx, name: &str, rule: String) -> Result<(), CommandError> {
     let name = SessionName::new(name).map_err(|e| {
         CommandError::usage("bad-session-name", e.to_string()).with_fix("teapot sessions list")
     })?;
-    let path = existing(ctx)?.config_path();
-    let mut config = Config::load_with(&path, SECTIONS).map_err(|e| config_error(&e))?;
-    let mut sessions: Sessions = config.section().map_err(|e| config_error(&e))?;
-    let mut table = sessions.get(&name).cloned().unwrap_or_default();
-    table.logged_out = Some(rule.to_owned());
-    sessions.named.insert(name.to_string(), table);
-    config
-        .set_section(&sessions)
-        .map_err(|e| config_error(&e))?;
-    config.validate().map_err(|e| config_error(&e))?;
-    config.save().map_err(|e| config_error(&e))?;
-    ctx.sessions.sessions().invalidate(Some(&name));
-    Ok(())
+    ctx.run_mutation(move |ctx| {
+        let path = existing(ctx)?.config_path();
+        let mut config = Config::load_with(&path, SECTIONS).map_err(|e| config_error(&e))?;
+        let mut sessions: Sessions = config.section().map_err(|e| config_error(&e))?;
+        let mut table = sessions.get(&name).cloned().unwrap_or_default();
+        table.logged_out = Some(rule);
+        sessions.named.insert(name.to_string(), table);
+        config
+            .set_section(&sessions)
+            .map_err(|e| config_error(&e))?;
+        config.validate().map_err(|e| config_error(&e))?;
+        config.save().map_err(|e| config_error(&e))?;
+        ctx.sessions.sessions().invalidate(Some(&name));
+        Ok(())
+    })
+    .await
 }
 
 fn advise(check: &SessionCheck, save_asked: bool) -> Vec<Advice> {
@@ -143,7 +146,7 @@ impl Handler<EngineCtx> for SessionsCheck {
         if args.save
             && let Some(rule) = check.proposed.clone()
         {
-            save(ctx, &check.name, &rule)?;
+            save(ctx, &check.name, rule).await?;
             check.saved = true;
         }
         let next = check

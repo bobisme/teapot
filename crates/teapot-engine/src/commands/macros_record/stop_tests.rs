@@ -196,7 +196,7 @@ fn stop_fills_the_session_through_the_host_and_says_it_changed() {
         .expect("write")
         .expect("create");
 
-    let recorder = Recorder::default();
+    let recorder = Arc::new(Recorder::default());
     recorder
         .start(Recording {
             name: "save".to_owned(),
@@ -213,7 +213,12 @@ fn stop_fills_the_session_through_the_host_and_says_it_changed() {
         dry_run: false,
         discard: false,
     };
-    let reply = stop(&host, &recorder, &args).expect("stop");
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .expect("runtime");
+    let reply = runtime
+        .block_on(stop(&host, &recorder, &args))
+        .expect("stop");
     let next: Vec<&str> = reply
         .advice
         .iter()
