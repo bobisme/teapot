@@ -132,6 +132,8 @@ struct Plant {
     check: &'static str,
     /// The flow of its evidence.
     flow: u64,
+    /// Evidence flows recorded before `flow`, in order.
+    earlier: Vec<u64>,
     /// The flow of its stored reproduction, if it has one.
     repro: Option<u64>,
     host: &'static str,
@@ -165,11 +167,16 @@ fn plant(conn: &mut Connection, p: &Plant, n: u64) -> i64 {
         detail: p.detail.clone(),
         group_key: None,
         session: p.session.map(str::to_owned),
-        evidence: vec![Evidence {
-            flow: Some(FlowId(p.flow)),
-            role: EvidenceRole::Evidence,
-            note: json!({}),
-        }],
+        evidence: p
+            .earlier
+            .iter()
+            .chain([&p.flow])
+            .map(|&flow| Evidence {
+                flow: Some(FlowId(flow)),
+                role: EvidenceRole::Evidence,
+                note: json!({}),
+            })
+            .collect(),
     };
     let id = record(
         conn,
@@ -297,6 +304,7 @@ impl Offline {
             let base = Plant {
                 check: "xss.reflected",
                 flow: 1,
+                earlier: Vec::new(),
                 repro: Some(1),
                 host: "api.example.com",
                 port: 443,
@@ -736,6 +744,7 @@ impl Bed {
         Plant {
             check,
             flow,
+            earlier: Vec::new(),
             repro,
             host: "127.0.0.1",
             port: self.port(),
@@ -764,6 +773,19 @@ impl Bed {
             .flat_map(|c| c.targets.iter())
             .filter(|t| t.starts_with(prefix))
             .count()
+    }
+
+    /// Sets how many requests of each client `/app/challenge` challenges
+    /// (when the request does not say) and forgets every client's count.
+    fn challenge_first(&self, n: u32) {
+        let at = self.testbed.http_addr();
+        let reply = exchange(
+            at,
+            &format!(
+                "POST /app/_challenge?first={n} HTTP/1.1\r\nHost: {at}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
     }
 
     /// Fixes (or breaks again) a planted issue through its fix switch.
@@ -953,6 +975,104 @@ fn a_planted_finding_reproduces_and_with_the_fix_switch_on_it_is_fixed() {
     assert_eq!(open["findings"]["total"], 2, "{open:#}");
 }
 
+/// bn-2gvy: the reproduction starts from the first evidence flow whose
+/// recorded answer meets the finding's condition, not from the first
+/// evidence flow. A finding recorded as [a probe that did not show the
+/// issue, the probe that did] prints, shows and verifies the second: it
+/// `reproduces` while the target still answers so and is `fixed` once it
+/// does not. A finding whose evidence never met its condition answers
+/// `condition-not-in-evidence`, sends nothing and is never `fixed`.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one engine for both findings, both switch positions and the state changes"
+)]
+fn the_reproduction_starts_from_the_evidence_flow_that_met_the_condition() {
+    let _guard = switches();
+    let w = Bed::new();
+    // The harmless probe first (its answer reflects `tea`, no script), then
+    // the one whose answer the condition matches.
+    let harmless = w.record("GET", "/app/vuln/xss/html?q=tea", &[]);
+    let flow = w.record("GET", XSS, &[]);
+    let condition = json!({"verify": "res.body:\"<script>alert(1)</script>\""});
+    let (met, unmet) = w.plant(|conn| {
+        let mut a = w.plant_on("xss.second", flow, None, condition.clone());
+        a.earlier = vec![harmless];
+        let mut b = w.plant_on("xss.never", harmless, None, condition.clone());
+        b.earlier = vec![harmless];
+        (plant(conn, &a, 1), plant(conn, &b, 2))
+    });
+    let script = "GET /app/vuln/xss/html?q=%3Cscript";
+    let plain = "GET /app/vuln/xss/html?q=tea";
+    assert_eq!((w.seen(script), w.seen(plain)), (1, 1), "the recordings");
+
+    // Printed and shown: the second evidence flow.
+    let (exit, value) = w.json(&["findings", "repro", &met.to_string()]);
+    assert_eq!(exit, 0, "{value:#}");
+    assert_eq!(value["repro"]["source"], "evidence", "{value:#}");
+    assert_eq!(value["repro"]["flow"], flow, "{value:#}");
+    assert!(
+        advice(&value, "condition-not-in-evidence").is_none(),
+        "{value:#}"
+    );
+    let (_, shown) = w.json(&["findings", "show", &met.to_string()]);
+    assert_eq!(
+        advice(&shown, "next").expect("next")["command"]
+            .as_str()
+            .map(|c| c.split(" --project ").next().unwrap_or(c)),
+        Some(format!("teapot flows show {flow}").as_str()),
+        "{shown:#}"
+    );
+
+    // Verified: the second is sent, and it reproduces.
+    let (exit, value) = w.verify(met, &[]);
+    assert_eq!(exit, 0, "{value:#}");
+    let v = &value["repro"]["verify"];
+    assert_eq!(v["verdict"], "reproduces", "{value:#}");
+    assert_eq!(v["judged_by"], "condition", "{value:#}");
+    assert_eq!((w.seen(script), w.seen(plain)), (2, 1), "the second, once");
+
+    // Never met: a warning on the lines, and --verify sends nothing.
+    let (exit, value) = w.json(&["findings", "repro", &unmet.to_string()]);
+    assert_eq!(exit, 0, "{value:#}");
+    assert_eq!(value["repro"]["flow"], harmless, "{value:#}");
+    assert!(
+        advice(&value, "condition-not-in-evidence").is_some(),
+        "{value:#}"
+    );
+    let left0 = w.units_left(flow);
+    let (exit, value) = w.verify(unmet, &[]);
+    assert_eq!(exit, 0, "{value:#}");
+    let v = &value["repro"]["verify"];
+    assert_eq!(v["verdict"], "condition-not-in-evidence", "{value:#}");
+    assert_eq!(v["flow"], Value::Null, "{value:#}");
+    assert_eq!(v["state_after"], "open", "{value:#}");
+    assert_eq!((w.seen(script), w.seen(plain)), (2, 1), "nothing sent");
+    assert_eq!(w.units_left(flow), left0, "no unit spent");
+
+    // The fix switch: the met finding is `fixed`; the unmet one is still
+    // not, whatever the target now answers.
+    w.fix("xss-html", true);
+    let (exit, value) = w.verify(met, &[]);
+    assert_eq!(exit, 0, "{value:#}");
+    assert_eq!(value["repro"]["verify"]["verdict"], "fixed", "{value:#}");
+    assert_eq!(
+        value["repro"]["verify"]["state_after"], "fixed",
+        "{value:#}"
+    );
+    let (exit, value) = w.verify(unmet, &[]);
+    assert_eq!(exit, 0, "{value:#}");
+    let v = &value["repro"]["verify"];
+    assert_eq!(v["verdict"], "condition-not-in-evidence", "{value:#}");
+    assert_eq!(v["state_after"], "open", "{value:#}");
+    let (_, shown) = w.json(&["findings", "show", &unmet.to_string()]);
+    assert_eq!(shown["finding"]["state"], "open", "{shown:#}");
+    assert_eq!(
+        shown["finding"]["reproduction"]["verify"], "condition-not-in-evidence",
+        "{shown:#}"
+    );
+}
+
 /// A page whose body changes on every request, with no fix applied: the
 /// baseline judge answers `changed`, never `fixed`, and the finding stays
 /// open.
@@ -984,9 +1104,13 @@ fn a_page_that_changes_by_itself_is_changed_never_fixed() {
 #[test]
 fn a_challenge_answers_blocked_and_the_finding_is_not_marked_fixed() {
     let w = Bed::new();
-    // `first=100`: this client's first hundred requests are challenged, so
-    // the recording and the verification both are.
-    let flow = w.record("GET", "/app/challenge?client=verify-cz&first=100", &[]);
+    // The recording is answered (`200`, so its answer meets the condition:
+    // bn-2gvy, a reproduction starts only from a flow that showed it); then
+    // every client's next hundred requests are challenged, so the
+    // verification is.
+    w.challenge_first(0);
+    let flow = w.record("GET", "/app/challenge?client=verify-cz", &[]);
+    w.challenge_first(100);
     let id = w.plant(|conn| {
         let p = w.plant_on("waf.probe", flow, None, json!({"verify": "status:200"}));
         plant(conn, &p, 1)

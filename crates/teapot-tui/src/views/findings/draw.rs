@@ -42,7 +42,8 @@ pub(super) fn links_of(detail: &FindingDetail) -> Vec<u64> {
 }
 
 /// What `findings repro --verify` answered, in a word: `verify.verdict` of
-/// its result (`reproduces`, `fixed` or `blocked`).
+/// its result (`reproduces`, `fixed`, `changed`, `blocked` or
+/// `condition-not-in-evidence`).
 pub(super) fn verify_word(value: &Value) -> String {
     match value.pointer("/verify/verdict") {
         Some(Value::String(s)) => words(s, 60),

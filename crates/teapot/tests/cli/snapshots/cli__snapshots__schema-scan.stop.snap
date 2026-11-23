@@ -868,7 +868,7 @@ expression: pretty(schema)
             "type": "integer"
           },
           "full_by_reason": {
-            "description": "Why the full request was kept, by reason: `method` (not GET or\nHEAD without `--methods all`), `no-condition`, `no-request`,\n`blocked`, `condition-not-met`, `nothing-to-remove`, `unsent`, `budget`,\n`stopped`, `stage-budget`, `repro-max-zero`, `not-run`.",
+            "description": "Why the full request was kept, by reason: `method` (not GET or\nHEAD without `--methods all`), `no-condition`, `no-request`,\n`condition-not-in-evidence` (no evidence flow's recorded answer meets\nthe condition), `blocked`, `condition-not-met`, `nothing-to-remove`,\n`unsent`, `budget`, `stopped`, `stage-budget`, `repro-max-zero`,\n`not-run`.",
             "items": {
               "$ref": "#/$defs/ReasonCount"
             },

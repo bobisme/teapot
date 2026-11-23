@@ -87,6 +87,7 @@ use crate::capture::bus::{EngineEvent, EventBus};
 use crate::clock::SharedClock;
 
 pub mod clean;
+pub mod source;
 
 /// Tries of one write when the job's row is not there yet.
 pub const ATTEMPTS: u32 = 8;
