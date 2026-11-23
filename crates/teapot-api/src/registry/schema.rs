@@ -7,6 +7,8 @@
 //! name and hint, help) is in [`ArgSpec`], so this crate does not depend on
 //! clap.
 
+use std::sync::OnceLock;
+
 use schemars::generate::SchemaSettings;
 use schemars::{JsonSchema, Schema};
 use serde::Serialize;
@@ -124,10 +126,74 @@ pub struct CommandSchema {
 pub struct CommandInfo {
     spec: CommandSpec,
     args: Vec<ArgSpec>,
-    schema: CommandSchema,
+    schema: LazySchema,
     streaming: bool,
     // bn-6keo: a command a script registered (not in `commands::ALL`).
     dynamic: bool,
+}
+
+/// bn-1ud0: a command's [`CommandSchema`], generated the first time it is
+/// read. Every `teapot` run describes every command (the CLI parses with
+/// the argument list, and the offline registry describes its commands
+/// again), but only `teapot schema` and the tests read these schemas;
+/// generating the argument, result and item schemas of every command was
+/// most of the CPU of a short `teapot` run (a debug `teapot version`: 20 ms
+/// before, 7 ms after, on the workstation; CI runs thousands). The
+/// declaration is still checked, and the argument list derived, when the
+/// info is built. Equality and `Debug` see the generated schema, as before.
+#[derive(Clone)]
+struct LazySchema {
+    made: OnceLock<CommandSchema>,
+    /// Generates the schema from the declaration; `None` when `made` was
+    /// set at construction (a script command's given schema).
+    make: Option<fn(&CommandSpec) -> CommandSchema>,
+    spec: CommandSpec,
+}
+
+impl LazySchema {
+    fn get(&self) -> &CommandSchema {
+        self.made.get_or_init(|| {
+            let make = self.make.expect("a schema given at construction is set");
+            make(&self.spec)
+        })
+    }
+}
+
+impl PartialEq for LazySchema {
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl Eq for LazySchema {}
+
+impl std::fmt::Debug for LazySchema {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
+/// The schema of `teapot schema` for a declared command; `item` for a
+/// streaming one.
+fn command_schema<K: Command>(spec: &CommandSpec, item: Option<Value>) -> CommandSchema {
+    CommandSchema {
+        command: spec.name,
+        summary: spec.summary,
+        effect: spec.effect,
+        destructive: spec.destructive,
+        arguments: generate(schemars::SchemaGenerator::subschema_for::<K::Args>),
+        result: result_schema::<K::Output>(spec.collection),
+        item,
+    }
+}
+
+fn plain_schema<K: Command>(spec: &CommandSpec) -> CommandSchema {
+    command_schema::<K>(spec, None)
+}
+
+fn streaming_schema<K: Streaming>(spec: &CommandSpec) -> CommandSchema {
+    let item = generate(schemars::SchemaGenerator::subschema_for::<K::Item>);
+    command_schema::<K>(spec, Some(item))
 }
 
 impl CommandInfo {
@@ -138,7 +204,7 @@ impl CommandInfo {
     /// [`RegistryError`] when the declaration breaks a rule: name, summary,
     /// collection key, examples, workflow, argument types, hints, secrets.
     pub fn of<K: Command>() -> Result<Self, RegistryError> {
-        Self::build::<K>(None)
+        Self::build::<K>(plain_schema::<K>, false)
     }
 
     /// Checks and describes a streaming command.
@@ -147,11 +213,13 @@ impl CommandInfo {
     ///
     /// As [`CommandInfo::of`].
     pub fn of_streaming<K: Streaming>() -> Result<Self, RegistryError> {
-        let item = generate(schemars::SchemaGenerator::subschema_for::<K::Item>);
-        Self::build::<K>(Some(item))
+        Self::build::<K>(streaming_schema::<K>, true)
     }
 
-    fn build<K: Command>(item: Option<Value>) -> Result<Self, RegistryError> {
+    fn build<K: Command>(
+        make: fn(&CommandSpec) -> CommandSchema,
+        streaming: bool,
+    ) -> Result<Self, RegistryError> {
         let spec = K::SPEC;
         check_spec(&spec)?;
         let inline = SchemaSettings::draft2020_12()
@@ -159,22 +227,14 @@ impl CommandInfo {
             .into_generator()
             .into_root_schema_for::<K::Args>();
         let args = derive_args(&spec, &inline)?;
-        let arguments = generate(schemars::SchemaGenerator::subschema_for::<K::Args>);
-        let result = result_schema::<K::Output>(spec.collection);
-        let streaming = item.is_some();
-        let schema = CommandSchema {
-            command: spec.name,
-            summary: spec.summary,
-            effect: spec.effect,
-            destructive: spec.destructive,
-            arguments,
-            result,
-            item,
-        };
         Ok(Self {
+            schema: LazySchema {
+                made: OnceLock::new(),
+                make: Some(make),
+                spec,
+            },
             spec,
             args,
-            schema,
             streaming,
             dynamic: false,
         })
@@ -205,9 +265,13 @@ impl CommandInfo {
             item: None,
         };
         Ok(Self {
+            schema: LazySchema {
+                made: OnceLock::from(schema),
+                make: None,
+                spec,
+            },
             spec,
             args,
-            schema,
             streaming: false,
             dynamic: true,
         })
@@ -246,8 +310,8 @@ impl CommandInfo {
 
     /// The schemas for `teapot schema`.
     #[must_use]
-    pub const fn schema(&self) -> &CommandSchema {
-        &self.schema
+    pub fn schema(&self) -> &CommandSchema {
+        self.schema.get()
     }
 
     /// Whether the command streams items.

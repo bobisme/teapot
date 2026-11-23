@@ -780,3 +780,138 @@ at: `teapot-store::durability crash::a_sigkill_at_any_moment_of_capture_loses_no
 - bn-3h1n: `lab scan_timing::a_stop_a_cancelled_scan_and_a_refusal_each_let_the_host_go`
   failed once under `just check`'s load (a visit overlapped the `!hang` timed
   visit); it passed alone 20 times. Not touched here.
+
+## CI slices at 4 cores (bn-1ud0)
+
+CI run 45159954259 (main 5fcb24d1): `tests 1/2` 390 s (nextest Summary,
+2,886 tests), `tests 2/2` 481 s (2,950 tests), after a 515 s build. bn-2358
+had cut many slow tests and the slices did not get shorter. Goal: the longer
+slice under 300 s without asserting less.
+
+### The runner is not 4 cores
+
+The method was to emulate the runner with `taskset -c 0-3` and the `ci`
+profile (8 test threads). That did NOT match: slice 1 72 s and slice 2 79 s
+here, 5.4 and 6.1 times less than CI, with per-test ratios from 1 to 23.
+`taskset -c 0,32` (one core and its SMT sibling: 2 vCPUs) did match: slice 1
+175 s, slice 2 179 s, and the CI/local ratio is a uniform 2.0 to 2.7 for every
+test binary (2.24 for slice 1, 2.69 for slice 2), which is what a slower
+core gives (an Azure EPYC vCPU against a Zen 5 core at 4.6 GHz). On CI the 8
+slots are full from start to end (from the JUnit timestamps), and at 2 vCPUs
+here the CPU is 85 % busy: the slices are CPU-bound. The repository is
+private, and GitHub's standard runner for a private repository is 2 vCPUs;
+"4 vCPU" in bn-1sxt above was never measured on the runner. No log shows the
+size, so the slice job now prints it (`runner size`: `nproc`, the CPU model,
+`free -h`). So: 8 test threads on 2 vCPUs, and the cost to cut is CPU, not
+wall time. Every number below is `taskset -c 0,32` unless it says otherwise.
+
+Measured with: the archive-free build (`cargo nextest run --no-run`), then
+`taskset -c 0,32 cargo nextest run --workspace --locked --profile ci
+--partition hash:N/2` (the two slices side by side on two core pairs, 0,32
+and 1,33), wall and CPU from `time`, per test from the JUnit file. Per-test
+CPU including detached engines: a nextest wrapper script (experimental
+`wrapper-scripts`, not committed) ran every test in a transient
+`systemd-run --user --scope` and read its cgroup's `cpu.stat`. Machine load 4
+to 28 (other workers).
+
+### Where the CPU went
+
+By cgroup at `0-3`, slice 2 used 239 CPU-s: lab `m5_false_positives` 40.7
+(17 %; two tests of 19 and 17), `snapshots::help_examples_run_offline` 17.3,
+and no other test over 4. Slice 1, 245 CPU-s: cli `m5_false_positives` 15.2,
+`lua_stuck` 11.0 (abandoned Lua threads spinning, by design), passive
+`checks_that_burn_their_budgets` 9.5 (`BURN_TIME_MS`, by design). The rest is
+spread over 2,900 tests. A wide test is worse than its slot time says: the
+lab false-positive tests were 9 % of slice 2's test-seconds and 17 % of its
+CPU.
+
+`help_examples_run_offline`: 89 % of its CPU (perf) was in its 769 `teapot`
+child processes, and each was mostly JSON-schema generation (schemars,
+serde_json maps). Every `teapot` run builds every command's `CommandInfo`
+(the CLI parses with the argument lists; the offline registry describes its
+commands again), and `CommandInfo` generated the argument, result and item
+schemas of each, which only `teapot schema` and the tests read. 305 of the
+769 runs were the lab's drop running `proxy stop` with no engine.
+
+### What changed
+
+1. Product: `CommandInfo` (`teapot-api/src/registry/schema.rs`) generates
+   its `CommandSchema` on the first `schema()` call (a `OnceLock`). The
+   declaration is still checked and the argument list still derived when the
+   info is built, so a bad declaration fails where it did; equality and
+   `Debug` see the generated schema. A debug `teapot version`: 20 ms of CPU
+   before, 7 ms after (200 runs: 3.97 s to 1.40 s user+sys); `teapot schema
+   flows list` 8.5 ms. Every CLI test that starts `teapot`, and every lab test
+   that starts an engine, pays less.
+2. `snapshots.rs`: the `Lab` drop runs `proxy stop` only when the lab's
+   XDG_RUNTIME_DIR holds anything (an engine's control socket lives there;
+   unreadable: stop as before). `Validated::case` looks commands up in one
+   registry per process (`infos_once`) instead of building it per line.
+   `par_map` and `help_examples_run_offline` run `width()` at once:
+   `available_parallelism()` (taskset and cgroup aware), at most 8, instead
+   of 8; results still sorted back into input order, so snapshots and
+   messages are in the same order.
+3. The false-positive suite (`m5_false_positives::`, lab and CLI) moved out
+   of the ordinary run into `just exit-tests` and CI's `exit tests` job, beside
+   `m5_exit` (`.config/nextest.toml` `default-filter`, the same 10-minute hang
+   guard as m5_exit). It is plan 14's M5 exit criteria, so exit-grade. **`just
+   check` no longer runs it** (said in the justfile, the nextest config and
+   notes/m5-exit.md): at 64 cores it was what bounded `just check`'s tests,
+   31.6 s for `the_vulnerable_section_reports_exactly_the_catalogue`, whose
+   floor is 30 s of real 400 ms waits on the timing lane (bn-1d92), against
+   15.8 s for the next test. Run `just exit-tests` before a commit that touches
+   a check, the scan runner, the testbed catalogue or the passive runner.
+4. `ci.yml`: the `runner size` step; the exit job's comment (it measured
+   3 min 47 s to 3 min 59 s with m5_exit alone).
+
+No `threads-required`: on a CPU-bound runner it only changes the order of
+the same CPU. No third slice.
+
+### Before and after, per test (seconds, 2 vCPUs; CI from run 45159954259)
+
+| Test | CI | before | after | Cause | Change |
+|---|---|---|---|---|---|
+| lab `m5_false_positives::the_vulnerable_section_reports_exactly_the_catalogue` | 191.5 | 64.6 | 64.6 (exit job) | all sub-directories' scans on one engine, one Lua check thread; a 30 s floor of real waits | moved to the exit job |
+| cli `m5_false_positives::a_thorough_scan_of_every_clean_control_…` | 125.2 | 50.2 | 53.6 (exit job) | 6 scans on one engine, one Lua thread: 15 CPU-s of scanning, by design | moved |
+| lab `m5_false_positives::every_clean_control_at_thorough_…` | 96.3 | 38.0 | 40.1 (exit job) | 19 CPU-s over 7 engines; 400 ms control floor | moved |
+| cli `snapshots::real_output_validates_against_the_published_schema` | 84.0 | 29.4 | 11.4 | registry built for each of ~100 lines; schemas in every `teapot` run | `infos_once`; lazy schemas |
+| cli `snapshots::help_examples_run_offline` | 73.4 | 25.9 | 17.2 | 769 `teapot` runs, 305 of them `proxy stop` with no engine; 8 threads | lazy schemas; stop only when an engine may run; `width()` |
+| lab `passive_checks::two_hundred_passive_sends_…` | 69.7 | 18.2 | 9.4 | 200 serial requests through the proxy: latency under contention, 1.8 CPU-s | none (its time fell with the slice's load) |
+| lab `m5_false_positives::a_challenge_switched_on_mid_scan_…` | 65.0 | 23.1 | 44.2 (exit job) | one scan of the section; 5.6 CPU-s | moved (slower beside m5_exit; the job is bounded by m5_exit) |
+| lab `m4_jobs::the_window_ending_during_a_browser_burst_…` | 50.2 | 23.4 | 8.8 | contention | none |
+| cli `authz_matrix::ten_thousand_shapes_page_in_one_order` | 47.3 | 18.8 | 15.9 | 10 pages of `authz matrix`, the scale is the test | none (lazy schemas) |
+| lab `m5_false_positives::rotating_tokens_…` | 45.2 | 20.2 | 23.5 (exit job) | three thorough scans | moved |
+| store `query::tests::random_filters_over_random_flows_…` | 43.5 | 14.4 | 12.4 | CPU, the property under test (fixed seed) | none |
+
+### The slices (2 vCPUs; CI projected with each slice's measured ratio)
+
+| | before | after | CI before | CI projected |
+|---|---|---|---|---|
+| slice 1 | 175 s, 282 CPU-s | 119 s, 197 CPU-s | 390 s | about 266 s |
+| slice 2 | 179 s, 316 CPU-s | 108 s, 183 CPU-s | 481 s | about 290 s |
+| exit tests | m5_exit alone: 147 s, 8 CPU-s | 191 s, 82 CPU-s (12 tests; bounded by m5_exit, 191 s) | 239 s job | about 4.5 to 5.5 min job |
+
+At `taskset -c 0-3` the two slices were 72 s and 79 s before. `just check`'s
+tests at 64 cores (`--profile ci --test-threads 64`, the default set): 39 s
+before, bounded by the false-positive suite; after 21 s (5,825 tests),
+bounded by `active_oscmd`'s real planted sleeps (15.8 s). Load 2 to 14.
+
+### What is inherent
+
+- The false-positive suite's CPU (about 60 CPU-s here, about 150 on the
+  runner) is the scanning it tests; and its two longest tests have floors of
+  real 400 ms waits (bn-1d92). Spread over more engines it would end sooner
+  but cost the same CPU: on a CPU-bound runner that is no gain.
+- What is left in the slices is spread: no test over 4 CPU-s but `lua_stuck`
+  (abandoned Lua threads spin by design) and the budget-burning passive test
+  (`BURN_TIME_MS`, bn-3mwa).
+- Latency-bound tests (serial requests through the proxy, `authz matrix`
+  paging) hold a slot while the CPU works for the others; on a CPU-bound
+  runner they cost little.
+- If the slices must go further: a third slice costs one more 1.5-minute
+  setup and divides the same CPU by three (about 180 to 190 s each,
+  projected); a 4-vCPU runner (a larger runner, billed) would roughly halve
+  them. Both are the lead's call; neither is done here.
+
+on the runner: to be filled by the lead after the next CI run (the `runner
+size` step's `nproc`, both slices' Summary, the exit job).

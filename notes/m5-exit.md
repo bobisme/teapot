@@ -36,10 +36,13 @@ part of an ordinary run: `.config/nextest.toml` leaves `m5_exit::` out of the
 default filter (so out of `just check` and the CI slices), `just exit-tests`
 runs it, and CI runs it in a job of its own (`exit tests`) on every code
 change, beside the slices and from the same archive. Every part of it has a
-fast test in the ordinary run: the vulnerable section against the catalogue
-exactly and every clean control (`m5_false_positives`), the passive packs
-against their catalogue rows (`passive_disclosure`, `passive_tokens`), the
-budget and ledger suites, `findings_repro`, the race and the export tests.
+faster test: the vulnerable section against the catalogue exactly and every
+clean control (`m5_false_positives`, which bn-1ud0 moved out of the ordinary
+run into `just exit-tests` and the same CI job: it set `just check`'s test
+time and was a sixth of a CI slice's CPU; notes/build-speed.md), and in the
+ordinary run the passive packs against their catalogue rows
+(`passive_disclosure`, `passive_tokens`), the budget and ledger suites,
+`findings_repro`, the race and the export tests.
 Run it before a milestone sign-off and after a change to the scan runner,
 the catalogue or a bundled check's identity.
 

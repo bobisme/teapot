@@ -9,7 +9,16 @@
 # own on every code change. Every part of it has a fast test in the ordinary
 # run (notes/m5-exit.md, "Wall time"). Back into the ordinary run when a scan
 # overlaps endpoints (bn-1b46).
-default-filter = 'not test(/^m5_exit::/)'
+#
+# bn-1ud0: THE FALSE-POSITIVE SUITE IS NOT IN THE ORDINARY RUN EITHER, so
+# `just check` does not run it before a commit. `m5_false_positives::` (the
+# lab's and the CLI's, plan 14's M5 exit criteria) is the longest part of an
+# ordinary run: 31.6 s for one test whose floor is 30 s of real 400 ms waits
+# (bn-1d92), against 15.8 s for the next test, so it set `just check`'s test
+# time (39 s), and it was 17 % of the CPU of CI's slice 2 (measured here).
+# `just exit-tests` runs it with m5_exit, and CI's "exit tests" job runs it on
+# every code change (notes/build-speed.md, "CI slices at 4 cores").
+default-filter = 'not (test(/^m5_exit::/) | test(/^m5_false_positives::/))'
 # A test running for 60 s is reported slow; at 5 periods (5 minutes) it is
 # killed and fails. That is the hang guard: no test needs a minute here, and the
 # CI runner is a few times slower than the 64-core workstation.
@@ -24,12 +33,20 @@ fail-fast = false
 # CI (`NEXTEST_PROFILE=ci`, bn-31ks). The hosted runner has 4 cores, and most
 # tests wait (on child processes, sockets, a timeout) more than they compute:
 # the first nextest run there took 1228 s on 4 test threads, about the sum of
-# the tests' times divided by 4. Twice as many threads as cores. A JUnit file
+# the tests' times divided by 4. Twice as many threads as cores (bn-1ud0: the
+# runner behaves as 2 vCPUs, not 4; notes/build-speed.md). A JUnit file
 # with every test's time, uploaded by the workflow, shows what to cut next.
 # The exit demonstration alone: 150 s on the workstation, more on a 4-core
 # runner; killed at 10 minutes instead of 5.
 [[profile.default.overrides]]
 filter = 'test(/^m5_exit::/)'
+slow-timeout = { period = "120s", terminate-after = 5 }
+
+# bn-1ud0: the false-positive suite took up to 191 s on the CI runner when it
+# shared a slice (lab `the_vulnerable_section_reports_exactly_the_catalogue`);
+# the same 10-minute hang guard as the exit demonstration it now runs beside.
+[[profile.default.overrides]]
+filter = 'test(/^m5_false_positives::/)'
 slow-timeout = { period = "120s", terminate-after = 5 }
 
 [profile.ci]
