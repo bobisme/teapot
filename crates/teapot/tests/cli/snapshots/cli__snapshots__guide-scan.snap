@@ -19,11 +19,14 @@ Scan what you browsed
 5. Stop it: nothing more is sent, and the result says what ran and what did not
    teapot scan stop
 
-6. What a standard scan runs: the active and passive checks of that profile
+6. Scan one step of a recorded macro: the steps before it run first, every request carries fresh tokens
+   teapot scan start --macro checkout --step 4 --macro-each request --methods all --dry-run
+
+7. What a standard scan runs: the active and passive checks of that profile
    teapot checks list --profile standard
 
-7. Race a one-time action: 20 copies at the same moment, a finding if more than one succeeds
+8. Race a one-time action: 20 copies at the same moment, a finding if more than one succeeds
    teapot flows race 412 --times 20 --once --yes
 
-8. Find which headers, cookies and parameters a request needs (the upper bound first)
+9. Find which headers, cookies and parameters a request needs (the upper bound first)
    teapot flows minimise 412 --dry-run

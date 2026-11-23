@@ -50,7 +50,10 @@
 //! Handlers: `teapot-engine::commands::scan`; the job is
 //! `teapot-engine::scan::run`.
 //!
-//! Owner: bn-8gw9 (M5, notes/m5-layout.md); bn-2ouu fills `--macro`.
+//! `--macro NAME --step N` (bn-3w0b) scans one endpoint, step N of a
+//! recorded macro, with the steps before it run inside the job.
+//!
+//! Owner: bn-8gw9 (M5, notes/m5-layout.md); bn-3w0b fills `--macro`.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -81,6 +84,10 @@ pub mod reasons {
     pub const FINDINGS: &str = "findings";
     /// `--wait`: the scan did not run its plan far enough to judge (exit 3).
     pub const INCOMPLETE: &str = "incomplete";
+    // bn-3w0b: `--macro NAME --step N`, the same words as `fuzz start`.
+    pub use crate::commands::fuzz::reasons::{
+        BAD_MACRO, BAD_STEP, EARLIER_STEP_FAILED, MACRO_STATE_CHANGING,
+    };
 }
 
 /// Arguments of `teapot scan start`.
@@ -125,13 +132,20 @@ pub struct ScanStartArgs {
     /// comma-separated.
     #[serde(default)]
     pub sessions: Option<String>,
-    /// Run the steps of this macro before each tested request (bn-2ouu;
-    /// not available yet).
+    /// Scan step N of this macro instead of flows of history: the steps
+    /// before it run first in the job (binding the values step N needs), and
+    /// every request the scan sends carries the current values. No target is
+    /// given with --macro.
     #[serde(default, rename = "macro")]
     pub macro_name: Option<String>,
-    /// With --macro: the step whose request is scanned.
+    /// With --macro: the step whose request is scanned (from 1).
     #[serde(default)]
     pub step: Option<u32>,
+    /// With --macro: `once` (default) runs the steps before step N once, and
+    /// again when an answer's class changes and an unmodified control shows
+    /// the values expired; `request` runs them before every request.
+    #[serde(default)]
+    pub macro_each: Option<String>,
     /// Requests a second to one host, at most `[jobs] rate`.
     #[serde(default)]
     pub rate: Option<u32>,
@@ -372,6 +386,35 @@ pub struct MethodSkips {
     pub command: Option<String>,
 }
 
+/// `--macro NAME --step N` (bn-3w0b): what the steps before step N did.
+/// Names and counts only, never a value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanMacro {
+    /// The macro.
+    pub name: String,
+    /// The step scanned (from 1).
+    pub step: u32,
+    /// `once` or `request` (`--macro-each`).
+    pub each: String,
+    /// Steps before step N (`step - 1`).
+    pub earlier_steps: u64,
+    /// Times the earlier steps ran.
+    pub runs: u64,
+    /// Requests they sent (in the scan's `sent`).
+    pub earlier_sent: u64,
+    /// Controls sent: step N unmodified after an answer whose class differed
+    /// from the first baseline's (each in `sent`).
+    pub controls: u64,
+    /// Controls that answered as recorded: the difference was the payload's.
+    pub matched: u64,
+    /// Controls that differed too: the values had expired, the earlier steps
+    /// ran again and the request was sent once more.
+    pub expired: u64,
+    /// Differing answers not confirmed by a control (one control per check
+    /// and point matched already).
+    pub unconfirmed: u64,
+}
+
 /// What `--passive` did over the selection.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ScanPassive {
@@ -446,6 +489,10 @@ pub struct ScanReport {
     pub reproductions: ScanRepros,
     /// What `--passive` did; null without it.
     pub passive: Option<ScanPassive>,
+    /// `--macro NAME --step N` (bn-3w0b): the steps before step N; absent
+    /// without `--macro`.
+    #[serde(default, rename = "macro", skip_serializing_if = "Option::is_none")]
+    pub macro_run: Option<ScanMacro>,
     /// When it started (RFC 3339); null with `--dry-run`.
     pub started: Option<String>,
     /// When it ended; null while it runs.
@@ -498,9 +545,17 @@ impl Command for ScanStart {
          when the scan is incomplete (stopped, a pass stop, the budget before the plan finished, \
          more than half the endpoints blocked) or, with --fail-on SEVERITY, when an open finding of \
          this scan is that severity or worse. --sessions names the sessions the authorization check \
-         compares; --macro and --step are reserved for running a macro's steps first (not available \
-         yet). A stopped scan is run again: findings are matched by fingerprint, so nothing is \
-         reported twice. Needs a running engine.",
+         compares. --macro NAME --step N scans step N of a recorded macro instead of flows of \
+         history (no target, --passive or --sessions with it): the steps before it run first in the \
+         job (an admission and a unit each, the same session and budget) and bind the values step N \
+         needs, and every request the scan sends (probe, check, reproduction) carries the current \
+         values. --macro-each once (default) runs them again only when an answer's class differs \
+         from the first baseline's and an unmodified control differs too (an expired value: then the \
+         request is sent once more); request runs them before every request (single-use tokens). The \
+         dry run counts them (stage macro_steps); an earlier step that changes state needs --methods \
+         all; one that does not complete stops the scan (earlier-step-failed), never retried. A \
+         stopped scan is run again: findings are matched by fingerprint, so nothing is reported \
+         twice. Needs a running engine.",
     )
     .mutating()
     .sends()
@@ -544,6 +599,7 @@ impl Command for ScanStart {
         ArgHint::flag("sessions").value_name("NAMES"),
         ArgHint::flag("macro").value_name("NAME"),
         ArgHint::flag("step").value_name("N"),
+        ArgHint::flag("macro_each").value_name("once|request"),
         ArgHint::flag("rate").value_name("PER_SEC"),
         ArgHint::flag("max_requests").value_name("N"),
         ArgHint::flag("max_time").value_name("SECS"),

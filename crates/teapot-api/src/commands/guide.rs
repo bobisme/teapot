@@ -833,6 +833,11 @@ pub const TOPICS: &[Topic] = &[
                 "Stop it: nothing more is sent, and the result says what ran and what did not",
                 "teapot scan stop",
             ),
+            // bn-3w0b: scan start --macro.
+            step(
+                "Scan one step of a recorded macro: the steps before it run first, every request carries fresh tokens",
+                "teapot scan start --macro checkout --step 4 --macro-each request --methods all --dry-run",
+            ),
             // bn-hga0: scan start --passive.
 
             // bn-2324: checks list (what a profile runs).

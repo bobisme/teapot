@@ -48,6 +48,7 @@ pub mod intercept;
 pub mod jobs;
 pub mod leads;
 pub mod lua_eval;
+pub mod macro_step;
 pub mod macros;
 pub mod macros_check;
 pub mod macros_record;

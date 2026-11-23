@@ -59,10 +59,8 @@ use teapot_core::fuzz::rules::{ExtractRule, MatchRule, Mode, Shape};
 use teapot_core::html::Url;
 use teapot_core::points::spec::{Spec, Template};
 use teapot_core::session::SessionRef;
-use teapot_store::export::redact::Redactor;
 use teapot_store::fuzz::{self as results, Query, Sort, Totals};
 use teapot_store::jobs::{self as store, ENGINE_CRASHED, JobFilter, JobRow, JobState};
-use teapot_store::macros::MacroDir;
 use teapot_store::open;
 use teapot_store::project::ProjectDir;
 use teapot_store::record::MessageKind;
@@ -84,7 +82,7 @@ use crate::fuzz::{
     run, run_macro,
 };
 use crate::jobs::{JobSpec, StartError};
-use crate::macros::run::{StoreSecrets, build_placeholder, check};
+use crate::macros::run::StoreSecrets;
 use crate::stop::JobId;
 
 /// How often `--wait` and `fuzz stop` look whether the job ended.
@@ -514,17 +512,7 @@ fn check_preset(args: &FuzzStartArgs, preset: &str) -> Result<(), CommandError> 
 
 /// `--macro-each once|request`; `once` by default.
 fn parse_macro_each(each: Option<&str>) -> Result<MacroEach, CommandError> {
-    match each {
-        None | Some("once") => Ok(MacroEach::Once),
-        Some("request") => Ok(MacroEach::Request),
-        Some(other) => Err(usage(
-            reasons::BAD_STEP,
-            format!(
-                "--macro-each takes `once` or `request`, not `{}`",
-                clip(other)
-            ),
-        )),
-    }
+    MacroEach::parse(each).map_err(|e| e.with_fix("teapot fuzz start --help"))
 }
 
 /// The options `--macro NAME --step N` needs (bn-2ouu): it fuzzes a macro
@@ -982,53 +970,16 @@ fn prepare_macro(
         .step
         .ok_or_else(|| usage(reasons::BAD_MACRO, "--macro NAME needs --step N (from 1)"))?;
     let each = parse_macro_each(args.macro_each.as_deref())?;
-    let mac = MacroDir::of(&ctx.project)
-        .load(name, &Redactor::standard())
-        .map_err(|e| super::macros::load_error(name, &e))?
-        .mac;
-    let n = mac.steps.len();
-    let step = step_no as usize;
-    if step < 1 || step > n {
-        return Err(CommandError::usage(
-            reasons::BAD_STEP,
-            format!("--step {step_no}: macro {name} has steps 1 to {n}"),
-        )
-        .with_fix(format!("teapot macros show {}", shell_word(name))));
-    }
     let chosen = choose(ctx.sessions.sessions(), args.session.as_deref(), false)?;
-    let secrets = StoreSecrets(ctx.project.clone());
-    let checked = check(
-        &mac,
-        chosen.reference.as_ref(),
-        ctx.sessions.sessions(),
-        &secrets,
-    )
-    .map_err(|f| f.error)?;
-
-    // The structure of step N (its insertion points), from a placeholder
-    // render: nothing of its real values is read here.
-    let now = ctx.clock.now_utc();
-    let step_index = step - 1;
-    let built = build_placeholder(step_index, &mac.steps[step_index], now).map_err(|e| {
-        CommandError::usage(
-            reasons::BAD_MACRO,
-            format!(
-                "step {step} of macro {name} has no request to fuzz: {}",
-                e.message()
-            ),
-        )
-        .with_fix(format!("teapot macros show {}", shell_word(name)))
-    })?;
+    let super::macro_step::Loaded {
+        mac,
+        step,
+        checked,
+        built,
+        method,
+        path,
+    } = super::macro_step::load(ctx, name, step_no, chosen.reference.as_ref(), "fuzz")?;
     let destination = built.url.destination.clone();
-    let (method, path) = built.request.line.as_ref().map_or_else(
-        || (mac.steps[step_index].request.method.clone(), String::new()),
-        |l| {
-            (
-                String::from_utf8_lossy(l.method.as_bytes()).into_owned(),
-                String::from_utf8_lossy(l.target.as_bytes()).into_owned(),
-            )
-        },
-    );
     let point_opts = point_options(&args.at);
     let mut set = PointSet::of(&built.request, built.body.as_deref(), point_opts.clone());
     set.choose(specs).map_err(|e| {
@@ -1039,9 +990,8 @@ fn prepare_macro(
 
     // A state-changing step before the fuzzed one runs again for every
     // request, so --methods all is needed (refused before any send).
-    let changing = mac.state_changing_steps();
-    let step_changing = changing.contains(&step) || !is_safe_method(&method);
-    let earlier_changing: Vec<usize> = changing.iter().copied().filter(|&s| s < step).collect();
+    let step_changing = mac.state_changing_steps().contains(&step) || !is_safe_method(&method);
+    let earlier_changing = crate::macros::step::earlier_changing(&mac, step);
     if args.methods == Methods::Get {
         if !earlier_changing.is_empty() {
             let numbers: Vec<String> = earlier_changing.iter().map(ToString::to_string).collect();

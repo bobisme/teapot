@@ -516,6 +516,12 @@ impl Bound {
             at_most: self.at_most.saturating_sub(other.at_most),
         }
     }
+
+    /// Nothing in either bound (a stage that does not run).
+    #[must_use]
+    pub const fn is_zero(&self) -> bool {
+        self.exact_if_silent == 0 && self.at_most == 0
+    }
 }
 
 /// Requests by stage (module doc, "The estimate").
@@ -531,6 +537,11 @@ pub struct Stages {
     pub timing: Bound,
     /// Reproductions at scan end.
     pub reproductions: Bound,
+    /// `scan start --macro NAME --step N` (bn-3w0b): the steps before step
+    /// N, and the controls and retries of an expired value
+    /// ([`ScanPlan::add_macro_steps`]). Absent (zero) for every other scan.
+    #[serde(default, skip_serializing_if = "Bound::is_zero")]
+    pub macro_steps: Bound,
 }
 
 impl Stages {
@@ -542,6 +553,7 @@ impl Stages {
             .add(self.payloads)
             .add(self.timing)
             .add(self.reproductions)
+            .add(self.macro_steps)
     }
 
     const fn add(self, o: Self) -> Self {
@@ -551,6 +563,7 @@ impl Stages {
             payloads: self.payloads.add(o.payloads),
             timing: self.timing.add(o.timing),
             reproductions: self.reproductions.add(o.reproductions),
+            macro_steps: self.macro_steps.add(o.macro_steps),
         }
     }
 }
@@ -818,6 +831,43 @@ impl ScanPlan {
         &self.estimate
     }
 
+    /// `scan start --macro NAME --step N` (bn-3w0b): adds the steps before
+    /// step N to the estimate as the stage [`Stages::macro_steps`]. `earlier`
+    /// is their number (`N - 1`); the scan's other requests all go to step N.
+    ///
+    /// - `each_request` (`--macro-each request`): the earlier steps run
+    ///   before every request, so `earlier` times each bound.
+    /// - otherwise (`once`): `earlier` once, exactly; and as an allowance in
+    ///   the upper bound, for every request to step N, one control (step N
+    ///   unmodified), the earlier steps again and one retry, which is what an
+    ///   expired value costs at most (`earlier + 2`).
+    ///
+    /// The bound of the whole plan and its units grow by the same amount;
+    /// the reproductions' share stays inside `repro_max` (the scan charges a
+    /// reproduction's earlier steps to it).
+    pub fn add_macro_steps(&mut self, earlier: u64, each_request: bool) {
+        let to_step = self.estimate.requests;
+        let stage = if each_request {
+            Bound {
+                exact_if_silent: earlier.saturating_mul(to_step.exact_if_silent),
+                at_most: earlier.saturating_mul(to_step.at_most),
+            }
+        } else {
+            Bound {
+                exact_if_silent: earlier,
+                at_most: earlier
+                    .saturating_add(to_step.at_most.saturating_mul(earlier.saturating_add(2))),
+            }
+        };
+        let e = &mut self.estimate;
+        e.stages.macro_steps = stage;
+        e.requests = e.stages.total();
+        e.units = e.requests.at_most;
+        if let Some(endpoint) = self.endpoints.first_mut() {
+            endpoint.requests.macro_steps = stage;
+        }
+    }
+
     /// Points skipped for their method.
     #[must_use]
     pub fn skipped_for_method(&self) -> u64 {
@@ -900,6 +950,7 @@ fn run_cost(check: &CheckSpec, options: &Options) -> Stages {
         payloads,
         timing: Bound::upper(u64::from(check.timing)),
         reproductions: Bound::upper(u64::from(options.repro_max)),
+        macro_steps: Bound::default(),
     }
 }
 

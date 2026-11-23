@@ -135,6 +135,16 @@ pub struct ActiveTarget {
     pub destination: Destination,
     /// The endpoint findings are recorded against.
     pub endpoint: Endpoint,
+    /// Every send's parent flow: the base flow's id; for a `--macro` scan
+    /// (bn-3w0b) the first baseline sample once there is one, else none.
+    pub parent: Option<FlowId>,
+    /// The names the request sets itself (a macro step's own headers and
+    /// cookies, `SendOptions::set_by_caller`); empty for a flow of history.
+    pub set_by_caller: BTreeSet<String>,
+    /// bn-3w0b: the macro step this endpoint is (`scan start --macro`): every
+    /// send builds the request with the current values first
+    /// (`crate::scan::fresh`). `None` for a flow of history.
+    pub macro_link: Option<Arc<crate::scan::fresh::MacroLink>>,
 }
 
 impl std::fmt::Debug for ActiveTarget {
@@ -186,6 +196,7 @@ impl ActiveTarget {
         let request = flow.flow.request.clone();
         let endpoint = endpoint_of(&destination, &request).ok_or(TargetError::NoShape)?;
         let points: Arc<[Point]> = points::points(&request, &body, options).into();
+        let parent = Some(flow.flow.id);
         Ok(Self {
             flow,
             request,
@@ -194,7 +205,66 @@ impl ActiveTarget {
             points,
             destination,
             endpoint,
+            parent,
+            set_by_caller: BTreeSet::new(),
+            macro_link: None,
         })
+    }
+
+    /// bn-3w0b: a macro step's request (built by the runner, nothing sent)
+    /// as a target: `flow` stands for it as `ctx.flow`; the parent and the
+    /// names the step sets are the caller's to fill.
+    ///
+    /// # Errors
+    ///
+    /// [`TargetError::NoShape`] when the request line does not parse.
+    pub fn of_macro_step(
+        request: Request,
+        body: Option<Vec<u8>>,
+        destination: Destination,
+        flow: Arc<FlowSnapshot>,
+        options: &points::Options,
+    ) -> Result<Self, TargetError> {
+        let body = body.unwrap_or_default();
+        let endpoint = endpoint_of(&destination, &request).ok_or(TargetError::NoShape)?;
+        let points: Arc<[Point]> = points::points(&request, &body, options).into();
+        Ok(Self {
+            flow,
+            request,
+            body,
+            raw_body: None,
+            points,
+            destination,
+            endpoint,
+            parent: None,
+            set_by_caller: BTreeSet::new(),
+            macro_link: None,
+        })
+    }
+
+    /// The point with `id` in this target (a fresh build of a macro step
+    /// has the planned points under the same ids).
+    #[must_use]
+    pub fn point(&self, id: &str) -> Option<&Point> {
+        self.points.iter().find(|p| p.id.as_str() == id)
+    }
+
+    /// bn-3w0b: the request with `value` written at the point `id` (a
+    /// reproduction's payload carried into a fresh build); `None` when there
+    /// is no such point or it cannot take the value.
+    #[must_use]
+    pub fn with_value(&self, id: &str, value: &[u8]) -> Option<(Request, Option<Vec<u8>>)> {
+        let point = self.point(id)?;
+        let edited = write::write(
+            &self.source(),
+            point,
+            value,
+            &write::Options::default(),
+            None,
+        )
+        .edited?;
+        let body = edited.body().map(<[u8]>::to_vec);
+        Some((edited.request, body))
     }
 
     fn source(&self) -> write::Source<'_> {
@@ -205,7 +275,8 @@ impl ActiveTarget {
     }
 
     /// The unmodified request as a message.
-    fn original(&self) -> Option<Message> {
+    #[must_use]
+    pub fn original(&self) -> Option<Message> {
         let supplied = self.raw_body.as_deref().or_else(|| {
             let coded = self.request.headers.contains(b"content-encoding");
             (!coded && !self.body.is_empty()).then_some(self.body.as_slice())
@@ -576,6 +647,29 @@ async fn send(cx: &Cx, engine: &EngineCtx, call: &Active, edit: &PointEdit) -> O
             ),
         ));
     }
+    let label = format!("scan {} at {}", run.check.id, point.id.as_str());
+    if let Some(link) = &run.target.macro_link {
+        // bn-3w0b: the request with the current values, the payload written
+        // at the point of the same id (it wins over a value there).
+        state(call).attempts += 1;
+        let key = format!("check:{}:{}", run.check.id, point.id.as_str());
+        let make = |target: &ActiveTarget| {
+            let at = target.point(point.id.as_str()).unwrap_or(point);
+            written(target, at, edit)
+        };
+        let answer = Box::pin(via_link(
+            cx,
+            engine,
+            call,
+            link,
+            &key,
+            &make,
+            label,
+            Kind::Payload,
+        ))
+        .await;
+        return answer.map(|r| OpValue::Check(CheckValue::Response(Box::new(r))));
+    }
     let message = match written(&run.target, point, edit) {
         Ok(message) => message,
         Err(refusal) => {
@@ -583,12 +677,12 @@ async fn send(cx: &Cx, engine: &EngineCtx, call: &Active, edit: &PointEdit) -> O
             return response(*refusal);
         }
     };
-    let label = format!("scan {} at {}", run.check.id, point.id.as_str());
     state(call).attempts += 1;
     let answer = Box::pin(send_message(
         cx,
         engine,
         call,
+        &run.target,
         message,
         label,
         Kind::Payload,
@@ -596,6 +690,105 @@ async fn send(cx: &Cx, engine: &EngineCtx, call: &Active, edit: &PointEdit) -> O
     ))
     .await;
     answer.map(|r| OpValue::Check(CheckValue::Response(Box::new(r))))
+}
+
+/// bn-3w0b: the reason of `ctx:timing` in a `--macro-each request` scan,
+/// and of a reproduction it keeps whole: a single-use value cannot be
+/// carried through the timing lane's repeated probes.
+pub const MACRO_SINGLE_USE: &str = "macro-single-use";
+
+/// bn-3w0b: one send to a `--macro` scan's endpoint through its link
+/// (`crate::scan::fresh`): the request with the current values (`make`
+/// writes the payload into it), and the expiry protocol: a control, and one
+/// retry after the earlier steps ran again. A refusal `make` returns is the
+/// answer (nothing sent).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "send_message's arguments, the link and the request's key"
+)]
+async fn via_link(
+    cx: &Cx,
+    engine: &EngineCtx,
+    call: &Active,
+    link: &crate::scan::fresh::MacroLink,
+    key: &str,
+    make: &(dyn Fn(&ActiveTarget) -> Result<Message, Box<CheckResponse>> + Sync),
+    label: String,
+    kind: Kind,
+) -> Result<CheckResponse, OpError> {
+    use crate::scan::fresh::{Next, Phase, class_of};
+    let run = &call.run;
+    let mut turn = link.turn(key);
+    let mut first: Option<CheckResponse> = None;
+    loop {
+        let target = match link
+            .target(cx, engine, &run.job, run.session.as_ref())
+            .await
+        {
+            Ok(target) => target,
+            Err(stop) => return Err(link_stopped(call, stop)),
+        };
+        let (message, kind) = match turn.phase() {
+            Phase::Send => match make(&target) {
+                Ok(message) => (message, kind),
+                Err(refusal) => {
+                    state(call).refused += 1;
+                    return Ok(*refusal);
+                }
+            },
+            Phase::Control => match target.original() {
+                Some(message) => (message, Kind::Baseline),
+                None => {
+                    return Ok(first.take().unwrap_or_else(|| {
+                        CheckResponse::refused(
+                            NO_BASELINE,
+                            "the endpoint's request cannot be rebuilt for a control",
+                        )
+                    }));
+                }
+            },
+        };
+        let r = Box::pin(send_message(
+            cx,
+            engine,
+            call,
+            &target,
+            message,
+            label.clone(),
+            kind,
+            None,
+        ))
+        .await?;
+        let class = match r.class {
+            ResponseClass::Answered => Some(class_of(r.status, false)),
+            ResponseClass::Blocked => Some(class_of(r.status, true)),
+            ResponseClass::Unknown | ResponseClass::Refused => None,
+        };
+        match turn.answered(class) {
+            Next::Done => return Ok(r),
+            Next::Control => first = Some(r),
+            Next::Retry => {}
+            Next::KeepFirst => return Ok(first.take().unwrap_or(r)),
+        }
+    }
+}
+
+/// bn-3w0b: the error a check sees when the macro link cannot give a
+/// request: the job's end, or an earlier step that failed (the scan stops).
+fn link_stopped(call: &Active, stop: crate::scan::fresh::LinkStop) -> OpError {
+    match stop {
+        crate::scan::fresh::LinkStop::Ended(ended) => {
+            let error = ended_error(&ended);
+            state(call).ended = Some(ended);
+            error
+        }
+        crate::scan::fresh::LinkStop::Failed(e) => OpError {
+            code: 4,
+            reason: e.reason().to_owned(),
+            message: e.message().to_owned(),
+            fix: None,
+        },
+    }
 }
 
 /// The request with `edit` written at `point` (always from the original);
@@ -655,7 +848,11 @@ struct TimingReady {
 /// bn-bgg0: every refusal a `ctx:timing` can meet before the lane (no
 /// point, undeclared, no allowance left, a payload the point cannot take),
 /// with nothing held and nothing sent.
-fn timing_ready(call: &Active, request: &TimingRequest) -> Result<TimingReady, OpResult> {
+fn timing_ready(
+    call: &Active,
+    target: &ActiveTarget,
+    request: &TimingRequest,
+) -> Result<TimingReady, OpResult> {
     let run = &call.run;
     let Some(point) = &run.point else {
         return Err(timing_refused(
@@ -690,8 +887,9 @@ fn timing_ready(call: &Active, request: &TimingRequest) -> Result<TimingReady, O
     // Every payload is written before the lane is taken: a point that
     // cannot take one refuses with nothing held and nothing sent.
     let mut messages = Vec::with_capacity(3);
+    let point = target.point(point.id.as_str()).unwrap_or(point);
     for edit in [&request.control, &request.delays[0].0, &request.delays[1].0] {
-        match written(&run.target, point, edit) {
+        match written(target, point, edit) {
             Ok(message) => messages.push(message),
             Err(refusal) => {
                 let word = refusal.refused.unwrap_or_default();
@@ -711,6 +909,31 @@ fn timing_ready(call: &Active, request: &TimingRequest) -> Result<TimingReady, O
     })
 }
 
+/// bn-3w0b: the target a `ctx:timing` measures: a macro step's values are
+/// bound once before the lane (no control inside a measurement); with
+/// `--macro-each request` a value is single-use and the lane's probes
+/// cannot each carry a fresh one (refused as data, nothing sent).
+async fn timing_target(
+    cx: &Cx,
+    engine: &EngineCtx,
+    call: &Active,
+) -> Result<Arc<ActiveTarget>, OpResult> {
+    let run = &call.run;
+    let Some(link) = &run.target.macro_link else {
+        return Ok(Arc::clone(&run.target));
+    };
+    if link.each() == crate::macros::step::MacroEach::Request {
+        return Err(timing_refused(
+            call,
+            MACRO_SINGLE_USE,
+            "ctx:timing measures on one held lane, and --macro-each request needs the macro's earlier steps before every request; nothing was sent".to_owned(),
+        ));
+    }
+    link.target(cx, engine, &run.job, run.session.as_ref())
+        .await
+        .map_err(|stop| Err(link_stopped(call, stop)))
+}
+
 /// bn-bgg0: `ctx:timing{...}` (module doc; the measurement is
 /// `crate::scan::timing`). `job` is the Lua job (the round orders' seed).
 async fn timing(
@@ -721,25 +944,29 @@ async fn timing(
     request: &TimingRequest,
 ) -> OpResult {
     let run = &call.run;
+    let target = match Box::pin(timing_target(cx, engine, call)).await {
+        Ok(target) => target,
+        Err(refused) => return refused,
+    };
     let TimingReady {
         before,
         left,
         messages,
         label,
-    } = match timing_ready(call, request) {
+    } = match timing_ready(call, &target, request) {
         Ok(ready) => ready,
         Err(refused) => return refused,
     };
     let delays = [request.delays[0].1, request.delays[1].1];
     let cap = engine.sessions.replay().settings().time.head;
-    let destination = &run.target.destination;
-    let target = RequestTarget::new(
+    let destination = &target.destination;
+    let at = RequestTarget::new(
         destination.scheme.as_str(),
         destination.host.clone(),
         destination.port,
     );
     let hold = timing::hold_for(delays, cap);
-    let lane = match run.job.timing_lane(cx, label.clone(), &target, hold).await {
+    let lane = match run.job.timing_lane(cx, label.clone(), &at, hold).await {
         Ok(lane) => lane,
         Err(AdmitError::Ended(ended)) => {
             let error = ended_error(&ended);
@@ -772,6 +999,7 @@ async fn timing(
             cx,
             engine,
             call,
+            &target,
             message,
             label.clone(),
             Kind::Timing,
@@ -915,10 +1143,15 @@ fn ending_of(job: &JobRef, message: &str) -> Option<JobEnded> {
     })
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the call, the target (bn-3w0b: a macro step's current build) and the send"
+)]
 async fn send_message(
     cx: &Cx,
     engine: &EngineCtx,
     call: &Active,
+    target: &ActiveTarget,
     message: Message,
     label: String,
     kind: Kind,
@@ -926,7 +1159,7 @@ async fn send_message(
 ) -> Result<CheckResponse, OpError> {
     let run = &call.run;
     let job = &run.job;
-    let destination = &run.target.destination;
+    let destination = &target.destination;
     let request_target = RequestTarget::new(
         destination.scheme.as_str(),
         destination.host.clone(),
@@ -943,7 +1176,7 @@ async fn send_message(
             Kind::Baseline => st.baselines += 1,
         }
     }
-    let mut send = Send::replay(message, destination.clone(), Some(run.target.flow.flow.id));
+    let mut send = Send::replay(message, destination.clone(), target.parent);
     send.origin = Origin::Scan;
     send.kind = WorkKind::Job;
     send.label = label;
@@ -951,7 +1184,10 @@ async fn send_message(
     send.keep_answer = true;
     send.tags = vec![TAG.to_owned(), format!("check:{}", run.check.id)];
     send.job = Some(job.id());
-    let options = SendOptions::default().in_job(job.clone());
+    let mut options = SendOptions::default().in_job(job.clone());
+    if !target.set_by_caller.is_empty() {
+        options = options.set_by_caller(target.set_by_caller.iter().cloned());
+    }
     let request = SessionRequest::new(send, run.session.clone()).with_options(options);
     let Some(delivered) = deliver(cx, engine, request, on_lane).await else {
         // bn-bgg0: a timing probe cut at its wait: written, no whole
@@ -1146,16 +1382,41 @@ async fn baseline(cx: &Cx, engine: &EngineCtx, call: &Active) -> OpResult {
     let mut samples = Vec::new();
     for _ in 0..wanted {
         let label = format!("scan {} baseline", run.check.id);
-        let r = Box::pin(send_message(
-            cx,
-            engine,
-            call,
-            message.clone(),
-            label,
-            Kind::Baseline,
-            None,
-        ))
-        .await?;
+        let r = if let Some(link) = &run.target.macro_link {
+            // bn-3w0b: the unmodified step with the current values.
+            let key = format!("baseline:{}", run.check.id);
+            let make = |target: &ActiveTarget| {
+                target.original().ok_or_else(|| {
+                    Box::new(CheckResponse::refused(
+                        NO_BASELINE,
+                        "the endpoint's request cannot be rebuilt for a baseline",
+                    ))
+                })
+            };
+            Box::pin(via_link(
+                cx,
+                engine,
+                call,
+                link,
+                &key,
+                &make,
+                label,
+                Kind::Baseline,
+            ))
+            .await?
+        } else {
+            Box::pin(send_message(
+                cx,
+                engine,
+                call,
+                &run.target,
+                message.clone(),
+                label,
+                Kind::Baseline,
+                None,
+            ))
+            .await?
+        };
         if matches!(r.class, ResponseClass::Answered | ResponseClass::Blocked) {
             samples.push(r);
         }

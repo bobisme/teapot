@@ -36,7 +36,15 @@ expression: pretty(schema)
           },
           "macro": {
             "default": null,
-            "description": "Run the steps of this macro before each tested request (bn-2ouu;\nnot available yet).",
+            "description": "Scan step N of this macro instead of flows of history: the steps\nbefore it run first in the job (binding the values step N needs), and\nevery request the scan sends carries the current values. No target is\ngiven with --macro.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "macro_each": {
+            "default": null,
+            "description": "With --macro: `once` (default) runs the steps before step N once, and\nagain when an answer's class changes and an unmodified control shows\nthe values expired; `request` runs them before every request.",
             "type": [
               "string",
               "null"
@@ -119,7 +127,7 @@ expression: pretty(schema)
           },
           "step": {
             "default": null,
-            "description": "With --macro: the step whose request is scanned.",
+            "description": "With --macro: the step whose request is scanned (from 1).",
             "format": "uint32",
             "minimum": 0,
             "type": [
@@ -465,6 +473,80 @@ expression: pretty(schema)
         ],
         "type": "object"
       },
+      "ScanMacro": {
+        "description": "`--macro NAME --step N` (bn-3w0b): what the steps before step N did.\nNames and counts only, never a value.",
+        "properties": {
+          "controls": {
+            "description": "Controls sent: step N unmodified after an answer whose class differed\nfrom the first baseline's (each in `sent`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "each": {
+            "description": "`once` or `request` (`--macro-each`).",
+            "type": "string"
+          },
+          "earlier_sent": {
+            "description": "Requests they sent (in the scan's `sent`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "earlier_steps": {
+            "description": "Steps before step N (`step - 1`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expired": {
+            "description": "Controls that differed too: the values had expired, the earlier steps\nran again and the request was sent once more.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "matched": {
+            "description": "Controls that answered as recorded: the difference was the payload's.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "description": "The macro.",
+            "type": "string"
+          },
+          "runs": {
+            "description": "Times the earlier steps ran.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "step": {
+            "description": "The step scanned (from 1).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unconfirmed": {
+            "description": "Differing answers not confirmed by a control (one control per check\nand point matched already).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "step",
+          "each",
+          "earlier_steps",
+          "runs",
+          "earlier_sent",
+          "controls",
+          "matched",
+          "expired",
+          "unconfirmed"
+        ],
+        "type": "object"
+      },
       "ScanPassive": {
         "description": "What `--passive` did over the selection.",
         "properties": {
@@ -740,6 +822,17 @@ expression: pretty(schema)
               "integer",
               "null"
             ]
+          },
+          "macro": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ScanMacro"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`--macro NAME --step N` (bn-3w0b): the steps before step N; absent\nwithout `--macro`."
           },
           "methods": {
             "$ref": "#/$defs/MethodSkips",
@@ -1158,6 +1251,10 @@ expression: pretty(schema)
           "baselines": {
             "$ref": "#/$defs/Bound",
             "description": "Baselines: the endpoints' and the checks' own."
+          },
+          "macro_steps": {
+            "$ref": "#/$defs/Bound",
+            "description": "`scan start --macro NAME --step N` (bn-3w0b): the steps before step\nN, and the controls and retries of an expired value\n([`ScanPlan::add_macro_steps`]). Absent (zero) for every other scan."
           },
           "payloads": {
             "$ref": "#/$defs/Bound",

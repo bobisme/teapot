@@ -72,6 +72,7 @@ mod requests;
 mod reverse;
 mod rules;
 mod scan;
+mod scan_macro;
 mod scope;
 mod scope_suggest;
 mod script_commands;
