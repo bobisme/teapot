@@ -46,7 +46,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::registry::{
-    ArgHint, Command, CommandError, CommandSpec, Destructive, Example, Secret, ValueHint,
+    ArgHint, Command, CommandError, CommandSpec, Destructive, Example, Redaction, Secret, ValueHint,
 };
 
 /// The name of `sessions create` in the registry.
@@ -489,7 +489,8 @@ impl Command for SessionsCreate {
     .offline()
     .args(&[
         ArgHint::positional("name").value_name("NAME"),
-        ArgHint::flag("origin").value_name("ORIGIN"),
+        ArgHint::flag("origin")
+                .redact(Redaction::Url).value_name("ORIGIN"),
         ArgHint::flag("domain")
             .value_name("HOST")
             .hint(ValueHint::Hostname),
@@ -671,9 +672,15 @@ impl Command for SessionsSet {
     .offline()
     .args(&[
         ArgHint::positional("name").value_name("NAME"),
-        ArgHint::flag("origin").value_name("ORIGIN"),
-        ArgHint::flag("add_origin").value_name("ORIGIN"),
-        ArgHint::flag("remove_origin").value_name("ORIGIN"),
+        ArgHint::flag("origin")
+            .redact(Redaction::Url)
+            .value_name("ORIGIN"),
+        ArgHint::flag("add_origin")
+            .redact(Redaction::Url)
+            .value_name("ORIGIN"),
+        ArgHint::flag("remove_origin")
+            .redact(Redaction::Url)
+            .value_name("ORIGIN"),
         ArgHint::flag("login").value_name("MACRO|none"),
         ArgHint::flag("logged_out").value_name("FILTER|none"),
     ])

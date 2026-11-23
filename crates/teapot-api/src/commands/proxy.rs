@@ -21,7 +21,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::registry::{ArgHint, Command, CommandSpec, Example, NoArgs, Streaming};
+use crate::registry::{ArgHint, Command, CommandSpec, Example, NoArgs, Redaction, Streaming};
 
 /// The dotted name of `proxy start`: the CLI runs it in its own process when
 /// no engine runs.
@@ -195,7 +195,8 @@ impl Command for ProxyStart {
     .mutating()
     .args(&[
         ArgHint::flag("listen").value_name("ADDR:PORT"),
-        ArgHint::flag("mode").value_name("MODE"),
+        ArgHint::flag("mode")
+                .redact(Redaction::Url).value_name("MODE"),
         ArgHint::flag("detach").short('d'),
     ])
     .examples(&[

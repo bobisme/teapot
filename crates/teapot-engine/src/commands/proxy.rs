@@ -60,8 +60,8 @@ use teapot_api::commands::proxy::{
 use teapot_api::commands::version::{AnsweredBy, Version, VersionInfo};
 use teapot_api::registry::{
     Advice, AdviceLevel, AuditRecord, AuditSink as _, Client, ClientKind, CommandError,
-    Confirmation, Destructive, Envelope, ErrorClass, Exit, Handler, Items, NoArgs, NoItems, Reply,
-    StreamHandler,
+    CommandInfo, Confirmation, Destructive, Envelope, ErrorClass, Exit, Handler, Items, NoArgs,
+    NoItems, Reply, StreamHandler,
 };
 use teapot_api::socket::client::Connection;
 use teapot_api::socket::dir::{ProjectKey, SocketPaths};
@@ -1082,7 +1082,11 @@ pub fn audit_start(started: &Started, args: &ProxyStartArgs, client: ClientKind)
         at: ctx.clock.now_utc(),
         command: teapot_api::commands::proxy::START.to_owned(),
         client: Client::new(client),
-        args: serde_json::to_value(args).unwrap_or(Value::Null),
+        // bn-37b2: through the registry's redaction like every other row
+        // (`--mode upstream:<url>` is recorded as a URL).
+        args: CommandInfo::of_streaming::<ProxyStart>().map_or(Value::Null, |info| {
+            info.redact(&serde_json::to_value(args).unwrap_or(Value::Null))
+        }),
         destructive: Destructive::Reversible,
         confirmation: Confirmation::None,
         pass: pass_in_force(&ctx.gate),

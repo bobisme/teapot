@@ -752,7 +752,12 @@ async fn step<R: Resolve + 'static, D: Dial, S: teapot_core::crawl::InScope>(
         destination.host.clone(),
         destination.port,
     );
-    let label = format!("crawl {}", clip(&shown));
+    // bn-37b2: the label can reach the audit row of a stop (the work it
+    // cancelled): a URL as the audit log records one.
+    let label = format!(
+        "crawl {}",
+        clip(&teapot_api::registry::url_for_record(&shown))
+    );
     // 1. One admission.
     let admission = match job.admit(cx, label.clone(), &target).await {
         Ok(admission) => admission,

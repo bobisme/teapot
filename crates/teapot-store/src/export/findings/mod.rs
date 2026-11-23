@@ -59,6 +59,7 @@ use time::format_description::well_known::Rfc3339;
 
 use super::Bodies;
 use super::msg::{self, Line, Msg};
+use super::redact::RedactMessage as _;
 use super::redact::Redactor;
 use super::url::{self, locate};
 use crate::findings::{self, EvidenceRow, FindingQuery, FindingRow};

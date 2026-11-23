@@ -64,7 +64,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::sessions::SessionUsed;
-use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example};
+use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example, Redaction};
 
 /// The dotted name.
 pub const NAME: &str = "flows.race";
@@ -266,7 +266,8 @@ impl Command for FlowsRace {
     .args(&[
         ArgHint::positional("flow").value_name("FLOW"),
         ArgHint::flag("times").value_name("N"),
-        ArgHint::flag("with").value_name("FLOW"),
+        ArgHint::flag("with")
+                .redact(Redaction::Kept).value_name("FLOW"),
         ArgHint::flag("macro").value_name("NAME"),
         ArgHint::flag("step").value_name("N"),
         ArgHint::flag("success").value_name("FILTER"),

@@ -156,41 +156,4 @@ pub fn query_pairs(url: &[u8]) -> Vec<(&[u8], Option<&[u8]>)> {
         .collect()
 }
 
-/// Percent-decodes `text` (and `+` as a space when `plus`), leniently: a bad
-/// escape stays as it is.
-#[must_use]
-pub fn percent_decode(text: &[u8], plus: bool) -> Vec<u8> {
-    let mut out = Vec::with_capacity(text.len());
-    let mut i = 0;
-    while i < text.len() {
-        match text[i] {
-            b'%' if i + 2 < text.len()
-                && hex(text[i + 1]).is_some()
-                && hex(text[i + 2]).is_some() =>
-            {
-                let high = hex(text[i + 1]).unwrap_or(0);
-                let low = hex(text[i + 2]).unwrap_or(0);
-                out.push(high << 4 | low);
-                i += 3;
-            }
-            b'+' if plus => {
-                out.push(b' ');
-                i += 1;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    out
-}
-
-const fn hex(digit: u8) -> Option<u8> {
-    match digit {
-        b'0'..=b'9' => Some(digit - b'0'),
-        b'a'..=b'f' => Some(digit - b'a' + 10),
-        b'A'..=b'F' => Some(digit - b'A' + 10),
-        _ => None,
-    }
-}
+pub use teapot_core::redact::percent_decode;

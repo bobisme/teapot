@@ -7,19 +7,17 @@
 //! name and hint, help) is in [`ArgSpec`], so this crate does not depend on
 //! clap.
 
-use std::fmt::Write as _;
-
 use schemars::generate::SchemaSettings;
 use schemars::{JsonSchema, Schema};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use sha2::{Digest as _, Sha256};
 
 use super::command::{
-    ArgHint, Command, CommandSpec, DIGEST_MARK, SECRET_MARK, Streaming, ValueHint,
+    ArgHint, Command, CommandSpec, DIGEST_MARK, Redaction, SECRET_MARK, Streaming, ValueHint,
 };
 use super::envelope::Advice;
 use super::error::{ErrorBody, RegistryError, is_kebab};
+use super::redaction;
 
 /// How an argument appears on the command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -91,6 +89,10 @@ pub struct ArgSpec {
     pub value_name: String,
     /// Completion hint.
     pub hint: ValueHint,
+    /// bn-37b2: how the value is recorded ([`Redaction`]); `None` records it
+    /// as given. Not part of `teapot schema`.
+    #[serde(skip)]
+    pub redaction: Option<Redaction>,
 }
 
 /// What `teapot schema <command>` prints for one command.
@@ -255,8 +257,11 @@ impl CommandInfo {
     }
 
     /// `arguments` with every secret argument replaced by a reference,
-    /// `{"secret": "<name>"}`, and every key the command does not declare
-    /// dropped. This is the only form of arguments that may be logged.
+    /// `{"secret": "<name>"}`, every argument with a [`Redaction`] class in
+    /// its recorded form (bn-37b2: header and cookie names, URL hosts, paths
+    /// and parameter names kept, values references), and every key the
+    /// command does not declare dropped. This is the only form of arguments
+    /// that may be logged or stored.
     #[must_use]
     pub fn redact(&self, arguments: &Value) -> Value {
         let mut out = Map::new();
@@ -268,13 +273,7 @@ impl CommandInfo {
                             Value::Null => {}
                             // bn-hnd4: which text, never the text.
                             Value::String(text) if arg.digest => {
-                                let sum: String = Sha256::digest(text.as_bytes()).iter().fold(
-                                    String::new(),
-                                    |mut hex, b| {
-                                        let _ = write!(hex, "{b:02x}");
-                                        hex
-                                    },
-                                );
+                                let sum = redaction::sha256_hex(text.as_bytes());
                                 out.insert(
                                     key.clone(),
                                     json!({ "secret": key, "sha256": sum, "length": text.len() }),
@@ -285,8 +284,11 @@ impl CommandInfo {
                             }
                         }
                     }
-                    Some(_) => {
-                        out.insert(key.clone(), value.clone());
+                    Some(arg) => {
+                        let recorded = arg
+                            .redaction
+                            .map_or_else(|| value.clone(), |class| redaction::apply(class, value));
+                        out.insert(key.clone(), recorded);
                     }
                     None => {}
                 }
@@ -384,7 +386,7 @@ const SECRET_WORDS: &[&str] = &[
     "apikey",
 ];
 
-fn looks_secret(name: &str) -> bool {
+pub(crate) fn looks_secret(name: &str) -> bool {
     let words: Vec<&str> = name.split('_').collect();
     words.iter().any(|w| SECRET_WORDS.contains(w))
         || words
@@ -453,6 +455,7 @@ fn apply_hint(arg: &mut ArgSpec, hint: &ArgHint) {
     arg.trailing = hint.trailing;
     arg.short = hint.short;
     arg.hint = hint.hint;
+    arg.redaction = hint.redact;
     if let Some(v) = hint.value_name {
         v.clone_into(&mut arg.value_name);
     }
@@ -558,6 +561,7 @@ fn derive_one(
         trailing: false,
         short: None,
         hint: ValueHint::Unknown,
+        redaction: None,
     })
 }
 

@@ -298,4 +298,88 @@ mod tests {
         names.dedup();
         assert_eq!(before, names.len(), "duplicate command names");
     }
+
+    /// bn-37b2: argument names that can carry a header, a cookie, a body, a
+    /// URL or a point value.
+    const CARRYING: &[&str] = &[
+        "header",
+        "headers",
+        "cookie",
+        "cookies",
+        "body",
+        "data",
+        "request",
+        "response",
+        "set",
+        "value",
+        "values",
+        "url",
+        "urls",
+        "target",
+        "targets",
+        "origin",
+        "add_origin",
+        "remove_origin",
+        "seed",
+        "seeds",
+        "payload",
+        "payloads",
+        "with",
+    ];
+
+    /// bn-37b2: every argument with a carrying name says how it is recorded
+    /// (a [`Redaction`](crate::registry::Redaction) class, `Kept` when it
+    /// holds an id or a source name) or is a secret, so a new command must
+    /// decide and the audit log never holds a typed credential by default.
+    #[test]
+    fn every_argument_that_can_carry_a_request_part_declares_how_it_is_recorded() {
+        let mut infos = all().expect("declarations are valid");
+        infos.extend(debug::all().expect("debug declarations are valid"));
+        let mut undecided = Vec::new();
+        let mut decided = 0;
+        for info in &infos {
+            for arg in info.args() {
+                if arg.kind == crate::registry::ArgKind::Switch
+                    || !CARRYING.contains(&arg.name.as_str())
+                {
+                    continue;
+                }
+                if arg.secret || arg.redaction.is_some() {
+                    decided += 1;
+                } else {
+                    undecided.push(format!("{} --{}", info.name(), arg.long));
+                }
+            }
+        }
+        assert!(
+            undecided.is_empty(),
+            "declare a Redaction class (ArgHint::redact) or Secret for: {undecided:?}"
+        );
+        // Not vacuous: the walk saw the arguments this test exists for.
+        assert!(decided >= 40, "only {decided} carrying arguments seen");
+    }
+
+    /// bn-37b2: the families with no inline header or body record their
+    /// sources and ids as given, and a URL target as a URL is recorded.
+    #[test]
+    fn fuzz_and_race_rows_keep_sources_and_ids_and_lose_url_credentials() {
+        use serde_json::json;
+        let fuzz = CommandInfo::of::<fuzz::FuzzStart>().expect("fuzz start");
+        let row = fuzz.redact(&json!({
+            "target": "https://u:pw9@app.example.test/a?token=T9&q=1",
+            "payloads": ["list:common-paths", "range:1-9", "./words.txt"],
+            "at": ["query:q"]
+        }));
+        assert_eq!(
+            row,
+            json!({
+                "target": "https://app.example.test/a?token=[REDACTED]&q=1",
+                "payloads": ["list:common-paths", "range:1-9", "./words.txt"],
+                "at": ["query:q"]
+            })
+        );
+        let race = CommandInfo::of::<flows_race::FlowsRace>().expect("flows race");
+        let row = race.redact(&json!({"flow": "412", "with": ["413", "414"]}));
+        assert_eq!(row, json!({"flow": "412", "with": ["413", "414"]}));
+    }
 }

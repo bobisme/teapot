@@ -72,7 +72,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::commands::sessions::{SessionUsed, WithheldHeaders};
-use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example};
+use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example, Redaction};
 
 /// The kind of a crawl's job (`jobs.kind`).
 pub const JOB_KIND: &str = "crawl";
@@ -721,7 +721,8 @@ impl Command for CrawlStart {
     ])
     .ascii_text()
     .args(&[
-        ArgHint::positional("url").value_name("URL"),
+        ArgHint::positional("url")
+                .redact(Redaction::Url).value_name("URL"),
         ArgHint::flag("from").value_name("FILTER"),
         ArgHint::flag("mode").value_name("http|browser"),
         ArgHint::flag("session").value_name("NAME|anon|none"),

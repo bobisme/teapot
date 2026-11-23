@@ -486,9 +486,20 @@ fn prepare(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Prepared, CommandEr
         mode_guess: auto.as_ref().map(|a| a.pending.clone()),
         auth: Some(authenticates),
     };
+    // bn-37b2: the job row keeps the seeds as the audit log records a URL
+    // (no user information, no secret parameter value); the result of this
+    // command still shows what was typed.
+    let recorded = Stored {
+        seeds: stored
+            .seeds
+            .iter()
+            .map(|u| teapot_api::registry::url_for_record(u))
+            .collect(),
+        ..stored.clone()
+    };
     let mut spec = JobSpec::new(
         JOB_KIND,
-        serde_json::to_value(&stored).unwrap_or_else(|_| json!({})),
+        serde_json::to_value(&recorded).unwrap_or_else(|_| json!({})),
     )
     .max_requests(budget.max_requests)
     .max_time(budget.max_time);
@@ -793,7 +804,13 @@ async fn spawn(ctx: &EngineCtx, prepared: Prepared, cx: &Cx) -> Result<u64, Comm
                 |s| s.as_str().to_owned(),
             );
             report.reason = failure.as_ref().map(|f| f.reason.clone());
-            let stored = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+            // bn-37b2: the stored result holds the seeds as the audit log
+            // records a URL.
+            let mut recorded = report.clone();
+            for seed in &mut recorded.seeds {
+                *seed = teapot_api::registry::url_for_record(seed);
+            }
+            let stored = serde_json::to_value(&recorded).unwrap_or_else(|_| json!({}));
             // The end row is written by `fail`/`finish`; the live report
             // goes after it, so `crawl status` always finds one of them.
             let _ = match &failure {

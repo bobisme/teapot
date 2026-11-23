@@ -266,6 +266,7 @@ impl ScriptCommand {
                 required.push(Value::String(a.name.clone()));
             }
             let switch = value == ValueType::Boolean;
+            let text = value == ValueType::String;
             args.push(ArgSpec {
                 name: a.name.clone(),
                 long: a.name.replace('_', "-"),
@@ -278,7 +279,11 @@ impl ScriptCommand {
                 value,
                 required: a.required,
                 default: switch.then_some(Value::Bool(false)),
-                secret: false,
+                // bn-37b2: a script declares no secret and no class, so the
+                // built-in name rules decide: a credential-like name is a
+                // secret, a carrying name (`header`, `url`, `body`, ...) gets
+                // that class.
+                secret: !switch && crate::registry::schema::looks_secret(&a.name),
                 digest: false,
                 position: (a.positional && !switch).then(|| {
                     position += 1;
@@ -288,6 +293,9 @@ impl ScriptCommand {
                 short: None,
                 value_name: a.name.to_ascii_uppercase(),
                 hint: ValueHint::Unknown,
+                redaction: text
+                    .then(|| crate::registry::class_by_name(&a.name))
+                    .flatten(),
             });
         }
         // As for built-ins: positional ones first in order, then flags by name.
@@ -437,6 +445,40 @@ mod tests {
         // The same description gives the same strings, not new ones.
         let again = dump().info().expect("valid");
         assert!(std::ptr::eq(info.name(), again.name()));
+    }
+
+    /// bn-37b2: a script declares no secret and no class; the audit row of
+    /// its command still holds no typed credential under a carrying or a
+    /// credential-like name, and every other argument as given.
+    #[test]
+    fn a_script_commands_audit_row_follows_the_built_in_name_rules() {
+        let text = |name: &str| ScriptArg {
+            name: name.into(),
+            kind: "string".into(),
+            required: false,
+            positional: false,
+            help: String::new(),
+        };
+        let mut c = dump();
+        c.args
+            .extend([text("header"), text("url"), text("api_token"), text("note")]);
+        let info = c.info().expect("valid");
+        let row = info.redact(&json!({
+            "limit": 5,
+            "header": "X-Api-Key: S1",
+            "url": "http://u:S2@h/p?api_key=S3",
+            "api_token": "S4",
+            "note": "plain"
+        }));
+        let printed = row.to_string();
+        for marker in ["S1", "S2", "S3", "S4"] {
+            assert!(!printed.contains(marker), "{marker} in {printed}");
+        }
+        assert_eq!(row["limit"], 5);
+        assert_eq!(row["header"]["name"], "X-Api-Key");
+        assert_eq!(row["url"], "http://h/p?api_key=[REDACTED]");
+        assert_eq!(row["api_token"], json!({"secret": "api_token"}));
+        assert_eq!(row["note"], "plain");
     }
 
     #[test]

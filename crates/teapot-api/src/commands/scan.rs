@@ -59,7 +59,7 @@ use teapot_core::scan::{Bound, Stages};
 use super::crawl::ReasonCount;
 use super::findings::SeverityCounts;
 use super::sessions::SessionUsed;
-use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example};
+use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example, Redaction};
 
 /// The kind of a scan's job (`jobs.kind`); `teapot_engine::scan::run`
 /// uses the same word.
@@ -534,7 +534,8 @@ impl Command for ScanStart {
     ])
     .ascii_text()
     .args(&[
-        ArgHint::positional("target").value_name("FILTER|URL|FLOW"),
+        ArgHint::positional("target")
+                .redact(Redaction::Url).value_name("FILTER|URL|FLOW"),
         ArgHint::flag("checks").value_name("IDS"),
         ArgHint::flag("profile").value_name("quick|standard|thorough"),
         ArgHint::flag("points").value_name("CLASSES"),

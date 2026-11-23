@@ -46,7 +46,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example};
+use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example, Redaction};
 
 /// Rows `leads list` returns when `--limit` is not given.
 pub const DEFAULT_LIMIT: u32 = 50;
@@ -341,7 +341,8 @@ impl Command for LeadsShow {
     )
     .document("text")
     .destructive(Destructive::Confirm)
-    .args(&[ArgHint::positional("target").value_name("ID")])
+    .args(&[ArgHint::positional("target")
+                .redact(Redaction::Kept).value_name("ID")])
     .examples(&[
         Example::new("Read a lead", "teapot leads show 3"),
         Example::new("As JSON for an agent", "teapot leads show 3 --json"),
@@ -432,7 +433,8 @@ impl Command for LeadsDismiss {
     .mutating()
     .offline()
     .args(&[
-        ArgHint::positional("target").value_name("ID"),
+        ArgHint::positional("target")
+                .redact(Redaction::Kept).value_name("ID"),
         ArgHint::flag("scope").value_name("lead|endpoint|rule"),
         ArgHint::flag("reason").value_name("TEXT"),
     ])
@@ -511,7 +513,8 @@ impl Command for LeadsPromote {
     )
     .mutating()
     .args(&[
-        ArgHint::positional("target").value_name("ID"),
+        ArgHint::positional("target")
+                .redact(Redaction::Kept).value_name("ID"),
         ArgHint::flag("note").value_name("TEXT"),
     ])
     .examples(&[

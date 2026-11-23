@@ -11,7 +11,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::registry::{ArgHint, Command, CommandSpec, Example};
+use crate::registry::{ArgHint, Command, CommandSpec, Example, Redaction};
 
 /// The dotted name of `scripts check`.
 pub const NAME: &str = "scripts.check";
@@ -109,7 +109,8 @@ impl Command for ScriptsCheck {
          The names it knows are the Lua API reference, `teapot guide lua-api`. \
          Read-only; works with no engine running.",
     )
-    .args(&[ArgHint::positional("targets").value_name("NAME|FILE")])
+    .args(&[ArgHint::positional("targets")
+                .redact(Redaction::Kept).value_name("NAME|FILE")])
     .rows_field("findings")
     .columns(&["file", "line", "severity", "code", "message", "detail", "fix"])
     .ascii_text()
