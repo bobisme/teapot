@@ -14,6 +14,9 @@
 # is reported as "cannot run here: <reason>" and the run exits 1, unless
 # BROWSER_TESTS_ALLOW_UNSUPPORTED=1. Nothing passes silently by skipping.
 #
+# The count and the verdict are scripts/browser-tests-verdict.sh (tested in
+# crates/teapot/tests/cli/browser_tests_verdict.rs on committed JUnit fixtures).
+#
 # Env: PLAYWRIGHT_BROWSERS_PATH (default ~/.cache/ms-playwright), TEAPOT_PLAYPEN
 # (default: `playpen` in PATH), BROWSER_TESTS_ALLOW_UNSUPPORTED=1.
 set -uo pipefail
@@ -83,35 +86,17 @@ export TEAPOT_BROWSER_TESTS=1
 
 mkdir -p target/browser-tests
 log="target/browser-tests/run-$(date -u +%Y%m%dT%H%M%SZ).log"
+# The result is read from the JUnit report of the `browser` profile
+# (.config/nextest.toml), not from the text below, which a CI runner colours (bn-2g45).
+junit=target/nextest/browser/junit.xml
+rm -f "$junit"
 echo "browser-tests: running tests named *$RULE* (ignored ones), one at a time; log: $log"
-cargo nextest run --workspace --locked --run-ignored only --test-threads 1 --no-fail-fast \
+cargo nextest run --workspace --locked --profile browser --run-ignored only --test-threads 1 --no-fail-fast \
     --status-level pass --final-status-level fail -E "$filter" 2>&1 | tee "$log"
 status=${PIPESTATUS[0]}
 
-echo
-echo "=== browser-tests summary ==="
-rows=$(grep -E '^ +[A-Z]+ +\[ *[0-9.]+s\] +\( *[0-9]+/[0-9]+\)' "$log" | sed 's/^ */  /' | sort -u -k5)
-printf '%s\n' "$rows"
-ran=$(printf '%s\n' "$rows" | grep -c '^  PASS' || true)
+cannot=()
 for u in "${unsupported[@]+"${unsupported[@]}"}"; do
-    echo "  cannot run here: ${u%%|*}: ${u#*|}"
+    cannot+=("${u%%|*}: ${u#*|}")
 done
-echo "  (nextest exit $status; $ran passed; ${#unsupported[@]} cannot run here)"
-
-if [ "$status" -eq 0 ] && [ "$ran" -eq 0 ]; then
-    echo "browser-tests: FAIL: no test matched *$RULE*; the rule and the tests have drifted apart" >&2
-    exit 1
-fi
-if [ "$status" -ne 0 ]; then
-    echo "browser-tests: FAIL: a test failed (see above; notes/browser-tests.md)" >&2
-    exit 1
-fi
-if [ "${#unsupported[@]}" -gt 0 ]; then
-    if [ "${BROWSER_TESTS_ALLOW_UNSUPPORTED:-}" = 1 ]; then
-        echo "browser-tests: ok, but ${#unsupported[@]} test(s) cannot run here (BROWSER_TESTS_ALLOW_UNSUPPORTED=1)"
-        exit 0
-    fi
-    echo "browser-tests: FAIL: ${#unsupported[@]} test(s) cannot run here; set BROWSER_TESTS_ALLOW_UNSUPPORTED=1 to accept that" >&2
-    exit 1
-fi
-echo "browser-tests: ok"
+scripts/browser-tests-verdict.sh "$junit" "$status" "${cannot[@]+"${cannot[@]}"}"
