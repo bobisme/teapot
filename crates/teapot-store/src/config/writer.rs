@@ -13,6 +13,12 @@
 //! stall-secs = 30             # a writer unable to commit this long fails
 //! ```
 //!
+//! `batch-ms` is an upper bound (bn-2ybe): a request someone waits on (a
+//! scan's or a script's send, a command that prints the new flow's id) is
+//! committed as soon as the writer has applied it, so raising or lowering
+//! `batch-ms` no longer changes how fast a scan sends. It still sets how
+//! long proxy capture is grouped into one commit.
+//!
 //! Every key is optional; [`Writer::resolve`] fills the defaults
 //! ([`WriterConfig::default`]) and checks the values.
 //!
@@ -78,7 +84,7 @@ impl Section for Writer {
             "integer",
             Some("50"),
             AtStart,
-            "Milliseconds a record waits at most for its commit",
+            "Milliseconds a record waits at most for its commit; a send someone waits on commits at once",
         )
         .min(1),
         KeyInfo::new(

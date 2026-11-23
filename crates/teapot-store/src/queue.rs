@@ -156,6 +156,9 @@ struct State {
     /// Number of the last item the writer has taken (items are numbered
     /// from 1 in acceptance order; bn-32s).
     taken: u64,
+    /// bn-2ybe: the highest mark someone waits on ([`CommitMark::hurry`]).
+    /// Once the writer has applied it, the open batch commits at once.
+    hurried: u64,
 }
 
 /// Counters the writer updates; read by [`crate::writer::WriterStats`].
@@ -218,6 +221,11 @@ pub(crate) enum Wait {
     /// between batches (no deadline), before records, so it waits for at
     /// most the batch being written.
     Control,
+    /// bn-2ybe: inside a batch (a deadline), a hurried mark
+    /// ([`CommitMark::hurry`]) is applied and not yet committed: the batch
+    /// commits now instead of at its deadline. Reported before records, so
+    /// a steady stream of records cannot hold the waiter to the window.
+    Hurried,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -238,6 +246,7 @@ impl Shared {
                 in_flight_since: None,
                 control: Vec::new(),
                 taken: 0,
+                hurried: 0,
             }),
             work: Condvar::new(),
             max_records,
@@ -325,12 +334,21 @@ impl Shared {
 
     /// Blocks the writer until there are records, `deadline` passes, or stop
     /// is asked with the queue empty. Records still queued when stop is asked
-    /// are reported as work, so they are drained.
+    /// are reported as work, so they are drained. With a deadline (a batch is
+    /// open), a hurried mark the writer has taken ends the wait first
+    /// ([`Wait::Hurried`]): everything taken is applied when the writer
+    /// waits, so committing now settles it.
     pub(crate) fn wait_for_work(&self, deadline: Option<Instant>) -> Wait {
         let mut state = lock(&self.state);
         loop {
             if deadline.is_none() && !state.control.is_empty() {
                 return Wait::Control;
+            }
+            if deadline.is_some()
+                && state.hurried <= state.taken
+                && state.hurried > self.committed_seq.load(Ordering::Acquire)
+            {
+                return Wait::Hurried;
             }
             if !state.items.is_empty() {
                 return Wait::Work;
@@ -384,6 +402,18 @@ impl Shared {
     pub(crate) fn take_control(&self) -> Option<Control> {
         let mut state = lock(&self.state);
         (!state.control.is_empty()).then(|| state.control.remove(0))
+    }
+
+    /// bn-2ybe: someone waits for the records up to `seq` to commit; wakes
+    /// the writer so an open batch commits as soon as they are applied.
+    fn hurry(&self, seq: u64) {
+        let mut state = lock(&self.state);
+        if seq <= state.hurried {
+            return;
+        }
+        state.hurried = seq;
+        drop(state);
+        self.work.notify_one();
     }
 
     /// The writer committed everything it had taken.
@@ -637,6 +667,18 @@ impl CommitMark {
             MarkState::Lost => self.shared.finished.load(Ordering::Acquire),
         }
     }
+
+    /// bn-2ybe: asks the writer to commit what this mark covers as soon as
+    /// it is applied, instead of when the batch window (`batch-ms`) ends: a
+    /// caller that waits for its own records calls it, so its wait is one
+    /// commit, not a window. The window stays the upper bound; with nobody
+    /// hurrying (proxy capture), batches are as before. A mark already
+    /// committed (or with nothing to cover) asks nothing.
+    pub fn hurry(&self) {
+        if self.state() == MarkState::Pending {
+            self.shared.hurry(self.seq);
+        }
+    }
 }
 
 /// Something the queue carries: a record, or a flow start (which gets an ID).
@@ -828,6 +870,51 @@ mod tests {
         let done = tx.mark();
         assert_eq!(done.state(), MarkState::Lost);
         assert!(done.settled());
+    }
+
+    /// bn-2ybe: a hurried mark ends an open batch's wait once the writer has
+    /// taken it, and not before; a committed mark asks nothing; between
+    /// batches (no deadline) it is never reported.
+    #[test]
+    fn a_hurried_mark_ends_the_batch_wait_once_taken_and_only_then() {
+        let tx = sender(10, usize::MAX);
+        // A hang guard: a hurried wait returns at once, a broken one at this.
+        let far = || Some(Instant::now() + Duration::from_secs(20));
+        tx.try_send(note(1, 0)).expect("a");
+        let a = tx.mark();
+        a.hurry();
+        assert_eq!(
+            tx.shared.wait_for_work(far()),
+            Wait::Work,
+            "queued, not taken: the records come first"
+        );
+        let mut out = Vec::new();
+        tx.shared.take(10, &mut out);
+        assert_eq!(tx.shared.wait_for_work(far()), Wait::Hurried);
+        // Another sender's record queued meanwhile does not hold the commit.
+        tx.try_send(note(1, 0)).expect("b");
+        assert_eq!(tx.shared.wait_for_work(far()), Wait::Hurried);
+        tx.shared.take(10, &mut out);
+        tx.shared.committed();
+        assert_eq!(a.state(), MarkState::Committed);
+        // Committed: the next batch waits for its window again.
+        let soon = Instant::now() + Duration::from_millis(5);
+        assert_eq!(tx.shared.wait_for_work(Some(soon)), Wait::Timeout);
+        a.hurry();
+        assert_eq!(
+            tx.shared
+                .wait_for_work(Some(Instant::now() + Duration::from_millis(5))),
+            Wait::Timeout,
+            "hurrying a committed mark asks nothing"
+        );
+        // An unhurried record waits for the window (proxy capture).
+        tx.try_send(note(1, 0)).expect("c");
+        tx.shared.take(10, &mut out);
+        assert_eq!(
+            tx.shared
+                .wait_for_work(Some(Instant::now() + Duration::from_millis(5))),
+            Wait::Timeout
+        );
     }
 
     #[test]

@@ -15,6 +15,13 @@
 //! record waits at most the window. Records taken off the queue free room at
 //! once, so senders resume while the batch is still being written.
 //!
+//! bn-2ybe: a caller that waits for its own records to commit (a command
+//! that returns a flow id, an active check's `ctx:send`) hurries its mark
+//! ([`crate::queue::CommitMark::hurry`]): the open batch commits as soon as
+//! that mark is applied, so the wait is one commit, not a window. The window
+//! is then the upper bound of a record's wait, not a fixed one. Nobody
+//! hurries proxy capture, so its batches are unchanged.
+//!
 //! Each record is applied inside its own savepoint. A record that does not
 //! fit (an unknown flow, a constraint) is rolled back alone, counted
 //! ([`WriterStats::rejected_records`], [`WriterStats::last_rejection`]) and
@@ -926,7 +933,8 @@ impl<S: BlobSink> Run<S> {
                     self.control();
                 }
                 Wait::Stopped => return Ok(()),
-                Wait::Timeout => {}
+                // `Hurried` is reported only inside a batch.
+                Wait::Timeout | Wait::Hurried => {}
             }
         }
     }
@@ -1103,7 +1111,8 @@ impl<S: BlobSink> Run<S> {
                 match run.shared.wait_for_work(deadline) {
                     Wait::Work => {}
                     // Control is reported only without a deadline.
-                    Wait::Timeout | Wait::Stopped | Wait::Control => break,
+                    // bn-2ybe: a hurried mark is applied: commit now.
+                    Wait::Timeout | Wait::Stopped | Wait::Control | Wait::Hurried => break,
                 }
             }
             run.keep_live_bodies()?;

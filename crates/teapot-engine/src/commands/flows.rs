@@ -2456,7 +2456,8 @@ async fn tail_live(
 
 /// Waits until every record `writer` has accepted so far is committed, or
 /// never will be: the writer calls back after each commit, failure and
-/// finish, so this waits at most one batch window. A writer that failed
+/// finish, so this waits at most one batch window, and (bn-2ybe: the mark is
+/// hurried) usually one commit. A writer that failed
 /// (capture paused by the budget) still commits the batch it was writing, so
 /// the wait ends when the writer thread has ended, not at the failure
 /// (bn-hg6e). Cancel-safe.
@@ -2467,6 +2468,9 @@ pub(crate) async fn committed_so_far(writer: &Sender) {
     });
     let as_watch: Arc<dyn CommitWatch> = watch.clone();
     writer.watch_commits(&as_watch);
+    // bn-2ybe: the open batch commits as soon as the mark is applied, not
+    // at the end of its window (`[writer] batch-ms` is the upper bound).
+    watch.mark.hurry();
     std::future::poll_fn(|cx| {
         if watch.settled() {
             return Poll::Ready(());

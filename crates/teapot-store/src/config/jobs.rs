@@ -18,6 +18,15 @@
 //! max-concurrency = 32     # requests at once, all hosts and jobs together
 //! ```
 //!
+//! `rate` is a ceiling, not a speed (bn-2ybe). A scan sends one request at
+//! a time (its endpoints and checks run in order; `concurrency` limits it
+//! but does not make it overlap), and each send returns once its flow is
+//! committed, so a scan goes at most one request per round trip: about 800 a
+//! second on loopback with the default `[writer] batch-ms` (its commit is
+//! prompt for a request someone waits on; batch-ms is only the upper bound).
+//! Below that, `rate` decides; the default 10 is a polite pace for a real
+//! host, so lift it for a lab or a test.
+//!
 //! The time key has the `-secs` unit suffix every duration key of
 //! `config.toml` has (`proxy.idle-timeout-secs`); the command flag stays
 //! `--max-time`. The engine reads the section at start-up.
@@ -200,7 +209,7 @@ impl Section for Jobs {
             "integer",
             Some("10"),
             AtStart,
-            "Requests a second to one host, every job together; a job may ask for less, never more",
+            "Requests a second to one host, every job together; a job may ask for less, never more. A ceiling: a scan sends one request at a time, so it also stops at one request per round trip",
         )
         .range(1, MAX_RATE),
         KeyInfo::new(
