@@ -329,6 +329,45 @@ fn a_payload_a_point_cannot_carry_is_skipped_with_its_reason() {
     assert_eq!(outcome.report.skip, Some(SkipReason::PayloadTooLarge));
 }
 
+/// bn-21ea: a `Content-Type` whose `boundary` parameter cannot be parsed
+/// (here its `b` is the byte 0x80) leaves the reader to take the boundary
+/// from the body. The writer checks the payload against that same boundary,
+/// so a payload holding it is refused, not written to end the body early.
+#[test]
+fn a_payload_holding_a_sniffed_boundary_is_refused_as_breaking_the_framing() {
+    let parts = "--B\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nv\r\n\
+                 --B\r\nContent-Disposition: form-data; name=\"g\"\r\n\r\nw\r\n--B--\r\n";
+    let mut raw = format!(
+        "POST /u HTTP/1.1\r\nHost: t.example\r\nContent-Length: {}\r\n\
+         Content-Type: multipart/form-data; ",
+        parts.len()
+    )
+    .into_bytes();
+    raw.extend_from_slice(b"\x80oundary=B\r\n\r\n");
+    raw.extend_from_slice(parts.as_bytes());
+
+    // The boundary in the payload ends the part; a NUL makes the sniffed
+    // body binary, so no part would be read at all.
+    for payload in [&b"--B--"[..], b"x\r\n--B\r\n", b"a\0b"] {
+        let (outcome, wire) = put(&raw, "p1:multipart:f", payload);
+        assert!(wire.is_none(), "{payload:?} was written");
+        assert_eq!(outcome.report.status, Status::Skipped);
+        assert_eq!(outcome.report.skip, Some(SkipReason::BreaksFraming));
+    }
+    // A payload without the boundary is still written, and the next part stays.
+    let (outcome, wire) = put(&raw, "p1:multipart:f", b"'\"><");
+    assert_eq!(outcome.report.status, Status::Written);
+    let wire = text(&wire.unwrap_or_default());
+    assert!(
+        wire.contains("name=\"f\"\r\n\r\n'\"><\r\n--B\r\n"),
+        "{wire}"
+    );
+    assert!(wire.contains("name=\"g\"\r\n\r\nw\r\n--B--"), "{wire}");
+    // Bytes that are not UTF-8 but leave the body reading as multipart go in.
+    let (outcome, _) = put(&raw, "p1:multipart:f", b"\xd2\xba\xbe\xfc");
+    assert_eq!(outcome.report.status, Status::Written);
+}
+
 #[test]
 fn an_absent_configured_header_is_added() {
     let raw = b"GET / HTTP/1.1\r\nHost: t.example\r\n\r\n";
