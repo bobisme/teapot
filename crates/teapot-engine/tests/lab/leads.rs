@@ -852,6 +852,46 @@ mod cross_rules {
         assert_eq!(cross_leads(&w).len(), 0);
     }
 
+    /// bn-46z5: the site map folds flows one by one, so the first session's
+    /// flow on an endpoint is walked while its node lists that session
+    /// only (the usual order: a tester browses as one user, later as
+    /// another). Its values are kept, and the second session's flow, folded
+    /// later, is compared with them.
+    #[test]
+    fn a_session_walked_before_the_endpoint_has_a_second_session_is_still_compared() {
+        let w = world();
+        let (key, template) = shape_of("/orders/1001");
+        let set_sessions = |sessions: &'static str| {
+            let (key, template) = (key.clone(), template.clone());
+            w.read(move |conn| {
+                conn.execute(
+                    "INSERT INTO sitemap_nodes (shape_key, scheme, host, port, method, template, \
+                     count, sessions) VALUES (?1, 'https', 'shop.example', 443, 'GET', ?2, 1, ?3) \
+                     ON CONFLICT (shape_key) DO UPDATE SET sessions = excluded.sessions",
+                    (&key, &template, sessions),
+                )
+                .expect("node");
+            });
+        };
+        set_sessions("[\"alice\"]");
+        plant(&w, 7, Some("alice"), "/orders/1001", None);
+        let cross = cross_for(&w);
+        let first = cross.run(&w.leads, scope()).expect("run");
+        assert_eq!((first.flows, first.raised), (1, 0), "{first:?}");
+        // Bob's flow is folded: the node now lists both sessions.
+        set_sessions("[\"alice\",\"bob\"]");
+        plant(&w, 8, Some("bob"), "/orders/1003", None);
+        let second = cross.run(&w.leads, scope()).expect("run");
+        assert_eq!((second.flows, second.raised), (1, 1), "{second:?}");
+        let rows = cross_leads(&w);
+        assert_eq!(points(&rows), BTreeSet::from(["path:id".to_owned()]));
+        assert_eq!(rows[0].rule, SESSION_RULE);
+        assert_eq!(
+            rows[0].follow_up.as_deref(),
+            Some("teapot authz compare host:shop.example path:/orders --sessions alice,bob")
+        );
+    }
+
     #[test]
     fn an_endpoint_with_many_parameters_keeps_the_cap_and_counts_the_rest() {
         let w = world();
@@ -1168,9 +1208,58 @@ end)
                 if done(&rows) {
                     return rows;
                 }
-                assert!(std::time::Instant::now() < deadline, "no {what}: {rows:?}");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no {what}: {rows:?}\n{}",
+                    self.state()
+                );
                 std::thread::sleep(Duration::from_millis(50));
             }
+        }
+
+        /// What decides a lead wait, for its failure message: the passive
+        /// follower's position, the site map's watermark and nodes (with
+        /// the sessions each was seen in), and the flows.
+        fn state(&self) -> String {
+            let s = self.started.engine.passive.status();
+            let conn = open_read(&ProjectDir::new(&self.project)).expect("reader");
+            let mark: i64 = conn
+                .query_row("SELECT watermark FROM sitemap_state", [], |r| r.get(0))
+                .expect("watermark");
+            let nodes: Vec<String> = conn
+                .prepare("SELECT template, sessions, count FROM sitemap_nodes ORDER BY id")
+                .expect("nodes")
+                .query_map([], |r| {
+                    Ok(format!(
+                        "{} sessions={} count={}",
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?
+                    ))
+                })
+                .expect("nodes")
+                .collect::<Result<_, _>>()
+                .expect("nodes");
+            let flows: Vec<String> = conn
+                .prepare("SELECT id, session, path, state, origin FROM flows ORDER BY id")
+                .expect("flows")
+                .query_map([], |r| {
+                    Ok(format!(
+                        "{} {:?} {:?} {} {}",
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?
+                    ))
+                })
+                .expect("flows")
+                .collect::<Result<_, _>>()
+                .expect("flows");
+            format!(
+                "passive: state={} decided={} newest={} watermark={}\nsite map watermark: {mark}\nnodes: {nodes:#?}\nflows: {flows:#?}",
+                s.state, s.decided, s.newest, s.watermark
+            )
         }
 
         /// Waits until the passive runner and the site map have both passed
