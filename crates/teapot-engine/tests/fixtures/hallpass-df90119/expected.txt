@@ -1,0 +1,14 @@
+load.digest = sha256:29f16c3a9edd99fb4b60e7a552421753cd1c6f235ffb48584ef3303039bfcad0
+tally.spent = 31
+gate.192.0.2.20:81 = allowed Some("sink")
+gate.192.0.2.21:81 = refused address-not-listed | 192.0.2.21 is not in any destination of this pass; do not touch it. If the owner approved it, they must add it to the pass in writing | if the owner approved it, they add it to the pass in writing; then start teapot again (`teapot pass check` explains a refusal)
+gate.192.0.2.20:82 = refused port-not-listed | 192.0.2.20 is listed only as sink (tcp 81), not for tcp port 82; do not touch it. If the owner approved it, they must add it to the pass in writing | if the owner approved it, they add it to the pass in writing; then start teapot again (`teapot pass check` explains a refusal)
+gate.192.0.2.30:443 = refused name-required | 192.0.2.30:443/tcp is approved only for named hosts: named (app.example.test). Ask again with the host name the request will carry, and send only that name | address the host by one of the destination's listed names, not by its IP address
+gate.expired.192.0.2.20:81 = refused expired | the approval window has ended (valid until 2030-01-02T00:00:00Z); ask the owner for a new written approval and record its window in the pass | the owner gives a new written approval; attach it with `teapot pass attach FILE` and start teapot again
+gate.invalid.192.0.2.20:81 = refused pass-invalid | the pass permits nothing until this is fixed: <path> is not a valid pass (1 problem(s)); fix each one, then run `hallpass check` | fix the pass (`hallpass check FILE` lists each problem), then `teapot resume`
+allocator.left = 69
+allocator.over = Refused | ceiling-reached | spending 70 requests would exceed the ceiling: 31 of 100 already spent, 69 left; stop, or ask the owner to raise the ceiling in writing. Nothing was recorded
+spend.over = ceiling-reached | spending 70 requests would exceed the ceiling: 31 of 100 already spent, 69 left; stop, or ask the owner to raise the ceiling in writing. Nothing was recorded | spent 31 of Some(100)
+spend.over.warning = the witness last saw this ledger at <path>; it was moved or copied. Spend from one copy only: the other will then be refused as changed
+allocator.after_draw.left = Some(69)
+tally.after_draw.spent = 37

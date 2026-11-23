@@ -40,6 +40,8 @@ mod dispatch;
 mod findings_recorder;
 mod fuzz;
 mod gate;
+// bn-rf42: a pass and ledger written under hallpass df90119 still read the same.
+mod hallpass_disk;
 mod intercept;
 mod job_lanes;
 mod job_listener;
