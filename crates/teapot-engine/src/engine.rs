@@ -1511,7 +1511,12 @@ pub fn run(
             cx.spawn(move |_wcx| watch_signals(int, term, shutdown, stop))
                 .ok()
         });
-        let self_stop = {
+        // bn-1528: only with a window. Without a pass the gate stays unbound
+        // for the engine's life and `self_stop` returns at its first poll;
+        // spawned anyway, it was the one engine task that ended by itself
+        // after `on_started`, so the live task count in health (`teapot
+        // doctor`, `proxy status`) fell by one shortly after start.
+        let self_stop = self_stop_window.self_stop_at().and_then(|_| {
             let stop = watcher_stop.receiver();
             cx.spawn(move |scx| async move {
                 let then = move |until| {
@@ -1522,7 +1527,7 @@ pub fn run(
                 self_stop_window.self_stop(&scx, then, stop).await
             })
             .ok()
-        };
+        });
         let control = {
             let mut stop = control_stop.receiver();
             cx.spawn(move |ccx| async move {
