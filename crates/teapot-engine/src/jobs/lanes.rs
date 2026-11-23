@@ -77,6 +77,16 @@
 //!    of the window: the lane's own ticket on the stop path), or at its
 //!    `hold`. A probe after that is refused with [`LaneLapsed`]
 //!    (`lane-stopped`, `lane-expired`) and sends nothing.
+//! 5. **The host opens only once its timed connections are closed**
+//!    (bn-3h1n). A probe still in flight when the lane ends (a stop lapses
+//!    it from the stopping thread at once, the hold's time runs out, the
+//!    holder lets go) keeps the host closed to every other request, and to
+//!    the next hold's drain, until the probe's turn is settled. Its sender
+//!    closes the connection before it settles (`replay::send` drops the
+//!    stream before the hop returns; a cancelled send drops it with the
+//!    send's future, before the admission), so no byte of another request
+//!    to the host is written while a timed connection to it is open. When
+//!    the peer reads that close is the peer's business.
 //!
 //! **Fairness, stated.** A request held by a lane waits for at most one
 //! hold (at most [`MAX_HOLD`]) plus the drain: when a hold ends, every
@@ -328,6 +338,9 @@ struct Host {
     /// bn-2umc: the waiters that were queued when the last hold ended: they
     /// go before the next hold starts (fairness, module docs).
     first: Vec<u64>,
+    /// bn-3h1n: slots of probes in flight (of any hold, held or ended).
+    /// While one is, nothing else goes to the host (module docs).
+    probes: u32,
 }
 
 impl Host {
@@ -468,6 +481,8 @@ struct Grant {
     job_set: Duration,
     /// bn-ubh3: the slots it holds ([`Waiter::weight`]).
     weight: u32,
+    /// bn-3h1n: a probe's turn (counted in [`Host::probes`]).
+    probe: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -721,6 +736,10 @@ impl State {
                 let until = self.holds.get(&h).and_then(|h| h.until);
                 return Err(until.map(|u| u.saturating_sub(now)));
             }
+            // bn-3h1n: a probe is still in flight to the host after its
+            // hold ended: its connection may still be open, so nothing
+            // else goes until it is settled (that frees it after the close).
+            (None, None) if host.probes > 0 => return Err(None),
             (None, None) => {
                 // First come first served among the waiters whose own lane
                 // allows (a probe left behind by its lane leaves at once).
@@ -813,6 +832,9 @@ impl State {
         };
         host.queue.retain(|w| *w != id);
         host.in_flight += weight;
+        if probe.is_some() {
+            host.probes += weight;
+        }
         let host_prev = host.next;
         host.next = now + period(limits.rate);
         let pj = host.jobs.entry(job).or_default();
@@ -825,6 +847,7 @@ impl State {
             job_prev,
             job_set: pj.next,
             weight,
+            probe: probe.is_some(),
         })
     }
 
@@ -834,6 +857,9 @@ impl State {
             return;
         };
         host.in_flight = host.in_flight.saturating_sub(grant.weight);
+        if grant.probe {
+            host.probes = host.probes.saturating_sub(grant.weight);
+        }
         // An unused turn is given back when nothing was granted since.
         if !used && host.next == grant.host_set {
             host.next = grant.host_prev;
