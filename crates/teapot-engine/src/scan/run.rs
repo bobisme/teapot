@@ -54,6 +54,7 @@ use teapot_core::scan::{BASELINE_REQUESTS, PlannedEndpoint, Profile, ScanPlan};
 use teapot_core::session::SessionRef;
 use teapot_lua::api::check::CheckReg;
 use teapot_lua::api::check_ctx::GivenBaseline;
+use teapot_lua::error::ErrorKind;
 use teapot_lua::ops::JobError;
 use teapot_store::findings::{self as store_findings, EndpointTest, FindingQuery};
 
@@ -622,8 +623,18 @@ pub async fn run_in_job(
             p.report.findings.reported = reported;
             if outcome.ended.is_some() {
                 p.over = true;
-            } else if matches!(outcome.result, Err(JobError::Script(_))) {
+            }
+            // bn-2evr: a run that ends on an uncaught error, a refusal
+            // (`not-in-check`) included, is a check error. The job's own end
+            // (`ended`, a stop of the engine's) is not.
+            let error = if outcome.ended.is_some() {
+                None
+            } else {
+                check_error_word(&outcome.result)
+            };
+            if let Some(word) = &error {
                 p.report.progress.check_errors += 1;
+                tracing::warn!(check = %item.check, reason = %word, "an active check's run ended on an error");
             }
             tests.push(EndpointTest {
                 shape_key: endpoint.shape.as_str().to_owned(),
@@ -636,6 +647,7 @@ pub async fn run_in_job(
                     "sent": outcome.sent,
                     "refused": outcome.refused,
                     "findings": outcome.findings.len(),
+                    "error": error,
                 }),
                 at: engine.clock.now_utc(),
             });
@@ -685,6 +697,20 @@ pub async fn run_in_job(
     findings_of(engine, job.id().0, &mut p.report);
     p.counters(job);
     p.report
+}
+
+/// bn-2evr: the reason word of a check run's uncaught error, `None` when the
+/// run did not end on one. A Lua error gives its kind (`error`, `timeout`,
+/// `instruction-limit`, ...), a refusal its reason (`not-in-check`). A
+/// cancel, a full queue and a stop are the job's or the engine's end.
+fn check_error_word(result: &teapot_lua::ops::JobResult) -> Option<String> {
+    match result {
+        Err(JobError::Script(e)) if e.kind != ErrorKind::Stopped => {
+            Some(e.kind.as_str().to_owned())
+        }
+        Err(JobError::Refused(e)) => Some(e.reason.clone()),
+        _ => None,
+    }
 }
 
 /// The end of a report: its state, whether it is complete, and why not.

@@ -1223,6 +1223,117 @@ fn an_active_check_that_sends_around_ctx_send_is_refused() {
     lab.stop();
 }
 
+/// bn-2evr: a check that calls `t.http.send` and does not catch the refusal
+/// ends its run on it; the scan counts that in `check_errors`, names the
+/// check and the reason in the endpoint test it writes, sends nothing, and
+/// runs the checks around it to their end. A check that catches the refusal
+/// with `pcall` is not an error.
+#[test]
+fn an_uncaught_refusal_ends_a_check_run_as_a_check_error() {
+    let lab = Lab::start(&Opts {
+        pass: true,
+        scripts: vec![("uncaught", UNCAUGHT_CHECKS.to_owned())],
+        ..Opts::default()
+    });
+    let flow = lab.get(PAGE);
+    let before = lab.requests();
+    let scanned = lab.ok(
+        "scan.start",
+        &json!({"target": flow.to_string(),
+                "checks": "lab.bare,lab.caught,lab.before,lab.after", "wait": true}),
+    );
+    let read = lab.requests() - before;
+    assert_eq!(
+        scanned["sent"].as_u64(),
+        Some(read),
+        "the scan counted every request the peer read, and the refused sends added none: {scanned}"
+    );
+    assert_eq!(scanned["state"], "completed", "{scanned}");
+    let errors = scanned["progress"]["check_errors"].as_u64();
+    assert!(
+        errors >= Some(1),
+        "the uncaught refusal is a check error: {scanned}"
+    );
+    let named = |check: &str, reason: &str| {
+        lab.query(&format!(
+            "SELECT count(*) FROM endpoint_tests WHERE kind = 'scanned' \
+             AND json_extract(detail, '$.check') = '{check}' \
+             AND json_extract(detail, '$.error') = '{reason}'"
+        ))
+    };
+    assert_eq!(named("lab.bare", "not-in-check"), 1, "named: {scanned}");
+    assert_eq!(errors, Some(1), "no other run is an error: {scanned}");
+    for ok in ["lab.caught", "lab.before", "lab.after"] {
+        let rows = |filter: &str| {
+            lab.query(&format!(
+                "SELECT count(*) FROM endpoint_tests WHERE kind = 'scanned' \
+                 AND json_extract(detail, '$.check') = '{ok}'{filter}"
+            ))
+        };
+        assert!(rows("") >= 1, "{ok} ran: {scanned}");
+        assert_eq!(
+            rows(" AND json_extract(detail, '$.error') IS NOT NULL"),
+            0,
+            "{ok} ran to its end, with no error: {scanned}"
+        );
+    }
+    assert_eq!(
+        lab.query("SELECT count(*) FROM findings WHERE check_id IN ('lab.caught', 'lab.after')"),
+        2,
+        "the caught refusal and the check after the broken one both reported: {scanned}"
+    );
+    lab.stop();
+}
+
+/// A scan stopped by `--max-requests` reports its budget, not a check error.
+#[test]
+fn a_scan_ended_by_its_budget_has_no_check_error() {
+    let lab = Lab::start(&Opts {
+        pass: true,
+        scripts: vec![("uncaught", UNCAUGHT_CHECKS.to_owned())],
+        ..Opts::default()
+    });
+    let flow = lab.get(PAGE);
+    let scanned = lab.ok(
+        "scan.start",
+        &json!({"target": flow.to_string(), "checks": "lab.after",
+                "max_requests": 2, "wait": true}),
+    );
+    assert_eq!(
+        scanned["progress"]["check_errors"].as_u64(),
+        Some(0),
+        "the budget ended the run, not an error in the check: {scanned}"
+    );
+    assert_eq!(scanned["state"], "budget", "{scanned}");
+    lab.stop();
+}
+
+const UNCAUGHT_CHECKS: &str = r#"local t = require("teapot")
+local function check(id, run)
+  t.check.active{
+    id = id, title = id, severity = "info", payloads = 1, points = { "query" },
+    run = run,
+  }
+end
+check("lab.bare", function(ctx)
+  ctx:send(ctx.point:with("b1"))
+  t.http.send{ method = "GET", url = "http://127.0.0.1:{PORT}/uncaught-send" }
+  ctx:report{ confidence = "firm", evidence = {}, detail = {} }
+end)
+check("lab.caught", function(ctx)
+  local ok, e = pcall(t.http.send, { method = "GET", url = "http://127.0.0.1:{PORT}/caught-send" })
+  ctx:send(ctx.point:with("c1"))
+  if not ok and e.reason == "not-in-check" then
+    ctx:report{ confidence = "firm", evidence = {}, detail = {} }
+  end
+end)
+check("lab.before", function(ctx) ctx:send(ctx.point:with("p1")) end)
+check("lab.after", function(ctx)
+  local r = ctx:send(ctx.point:with("a1"))
+  ctx:report{ confidence = "firm", evidence = { r }, detail = {} }
+end)
+"#;
+
 /// The active check of [`an_active_check_that_sends_around_ctx_send_is_refused`].
 const DIRECT_CHECK: &str = r#"local t = require("teapot")
 local function refused(ok, e)
