@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::registry::{
-    ArgKind, ArgSpec, Command, CommandInfo, CommandSpec, Destructive, Example, NoArgs,
+    ArgKind, ArgSpec, Command, CommandInfo, CommandSpec, Destructive, Example, NoArgs, Redaction,
     RegistryError, ValueHint, ValueType,
 };
 
@@ -76,6 +76,16 @@ pub struct ScriptArg {
     pub positional: bool,
     /// One line of help (may be empty).
     pub help: String,
+    /// `secret = true` or `secret = false` as the script wrote it; absent
+    /// when it wrote neither. A credential-like name is a secret unless this
+    /// is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<bool>,
+    /// The script's `redact` word (`header`, `body`, `set`, `url`, `cookie`
+    /// or `kept`) that says how the audit log records the value; absent when
+    /// it wrote none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redact: Option<String>,
 }
 
 /// One command a script registered with `t.command`, in a running engine.
@@ -119,6 +129,16 @@ pub enum DescribeError {
         arg: String,
         /// The type given.
         kind: String,
+    },
+    /// A `redact` word that is not one of the six.
+    #[error("script command {command}: argument {arg} has unknown redact {word:?}")]
+    BadRedact {
+        /// The command.
+        command: String,
+        /// The argument.
+        arg: String,
+        /// The word given.
+        word: String,
     },
     /// A level other than 1 or 2.
     #[error("script command {0}: level must be 1 or 2")]
@@ -234,6 +254,55 @@ impl ScriptCommand {
         Ok(CommandInfo::dynamic(spec, args, arguments)?)
     }
 
+    /// How argument `a` is recorded: whether it is a secret, and the class of
+    /// its value (bn-37b2, bn-f11l).
+    ///
+    /// The script's declaration wins over the name rules: `redact` gives the
+    /// class (`kept` included, which says the argument is no value), and
+    /// `secret = true` makes it a secret. The one limit is a credential-like
+    /// name (`token`, `password`, `api_key`, ...): it stays a secret unless
+    /// the script wrote `secret = false`, whatever `redact` says. Without a
+    /// declaration a carrying name (`header`, `url`, `body`, ...) gets its
+    /// class and a credential-like name is a secret. A secret has no class
+    /// (the record holds the name only); a switch has neither.
+    fn record_as(
+        &self,
+        a: &ScriptArg,
+        switch: bool,
+        text: bool,
+    ) -> Result<(bool, Option<Redaction>), DescribeError> {
+        let declared = match a.redact.as_deref() {
+            None => None,
+            Some("header") => Some(Redaction::Header),
+            Some("body") => Some(Redaction::Body),
+            Some("set") => Some(Redaction::Set),
+            Some("url") => Some(Redaction::Url),
+            Some("cookie") => Some(Redaction::Cookie),
+            Some("kept") => Some(Redaction::Kept),
+            Some(other) => {
+                return Err(DescribeError::BadRedact {
+                    command: self.name.clone(),
+                    arg: a.name.clone(),
+                    word: other.to_owned(),
+                });
+            }
+        };
+        if switch {
+            return Ok((false, None));
+        }
+        let secret = a.secret == Some(true)
+            || (a.secret != Some(false) && crate::registry::schema::looks_secret(&a.name));
+        if secret {
+            return Ok((true, None));
+        }
+        let redaction = if text {
+            declared.or_else(|| crate::registry::class_by_name(&a.name))
+        } else {
+            None
+        };
+        Ok((false, redaction))
+    }
+
     /// The argument list and the arguments' JSON schema.
     fn arguments(&self) -> Result<(Vec<ArgSpec>, Value), DescribeError> {
         let mut args = Vec::with_capacity(self.args.len());
@@ -256,6 +325,14 @@ impl ScriptCommand {
                 }
             };
             let mut schema = schema;
+            let switch = value == ValueType::Boolean;
+            let text = value == ValueType::String;
+            let (secret, redaction) = self.record_as(a, switch, text)?;
+            // As the schema of a built-in's secret argument says it (bn-f11l).
+            if secret && let Value::Object(m) = &mut schema {
+                m.insert("writeOnly".into(), Value::Bool(true));
+                m.insert("x-teapot-secret".into(), Value::Bool(true));
+            }
             if !a.help.is_empty()
                 && let Value::Object(m) = &mut schema
             {
@@ -265,8 +342,6 @@ impl ScriptCommand {
             if a.required {
                 required.push(Value::String(a.name.clone()));
             }
-            let switch = value == ValueType::Boolean;
-            let text = value == ValueType::String;
             args.push(ArgSpec {
                 name: a.name.clone(),
                 long: a.name.replace('_', "-"),
@@ -279,11 +354,7 @@ impl ScriptCommand {
                 value,
                 required: a.required,
                 default: switch.then_some(Value::Bool(false)),
-                // bn-37b2: a script declares no secret and no class, so the
-                // built-in name rules decide: a credential-like name is a
-                // secret, a carrying name (`header`, `url`, `body`, ...) gets
-                // that class.
-                secret: !switch && crate::registry::schema::looks_secret(&a.name),
+                secret,
                 digest: false,
                 position: (a.positional && !switch).then(|| {
                     position += 1;
@@ -293,9 +364,7 @@ impl ScriptCommand {
                 short: None,
                 value_name: a.name.to_ascii_uppercase(),
                 hint: ValueHint::Unknown,
-                redaction: text
-                    .then(|| crate::registry::class_by_name(&a.name))
-                    .flatten(),
+                redaction,
             });
         }
         // As for built-ins: positional ones first in order, then flags by name.
@@ -405,6 +474,8 @@ mod tests {
                     required: false,
                     positional: false,
                     help: "At most this many".into(),
+                    secret: None,
+                    redact: None,
                 },
                 ScriptArg {
                     name: "id".into(),
@@ -412,6 +483,8 @@ mod tests {
                     required: true,
                     positional: true,
                     help: String::new(),
+                    secret: None,
+                    redact: None,
                 },
                 ScriptArg {
                     name: "raw".into(),
@@ -419,6 +492,8 @@ mod tests {
                     required: false,
                     positional: false,
                     help: String::new(),
+                    secret: None,
+                    redact: None,
                 },
             ],
         }
@@ -458,6 +533,8 @@ mod tests {
             required: false,
             positional: false,
             help: String::new(),
+            secret: None,
+            redact: None,
         };
         let mut c = dump();
         c.args
@@ -479,6 +556,84 @@ mod tests {
         assert_eq!(row["url"], "http://h/p?api_key=[REDACTED]");
         assert_eq!(row["api_token"], json!({"secret": "api_token"}));
         assert_eq!(row["note"], "plain");
+    }
+
+    /// bn-f11l: a script's own declaration decides how an argument is
+    /// recorded, over the name rules; a credential-like name stays a secret
+    /// unless the script says `secret = false`.
+    #[test]
+    fn a_declared_secret_or_class_wins_over_the_name_rules() {
+        let arg = |name: &str, secret: Option<bool>, redact: Option<&str>| ScriptArg {
+            name: name.into(),
+            kind: "string".into(),
+            required: false,
+            positional: false,
+            help: String::new(),
+            secret,
+            redact: redact.map(str::to_owned),
+        };
+        let mut c = dump();
+        c.args = vec![
+            // Not credential-like by name, declared.
+            arg("key", Some(true), None),
+            arg("note", None, Some("body")),
+            arg("auth", None, Some("header")),
+            // A carrying name the author says holds no value.
+            arg("url", None, Some("kept")),
+            arg("header", Some(true), None),
+            // A credential-like name stays a secret under a class or `kept`.
+            arg("token", None, Some("kept")),
+            arg("api_key", None, Some("body")),
+            // ... unless the author says so.
+            arg("password", Some(false), None),
+            arg("secret_name", Some(false), Some("kept")),
+            // Not declared: the name rules, as before.
+            arg("origin", None, None),
+            arg("plain", None, None),
+        ];
+        let info = c.info().expect("valid");
+        let row = info.redact(&json!({
+            "key": "S1", "note": "S2", "auth": "X-Auth: S3", "url": "http://h/p?api_key=S4",
+            "header": "X-A: S5", "token": "S6", "api_key": "S7", "password": "plain-pw",
+            "secret_name": "kept-value", "origin": "http://u:S8@h/", "plain": "as given"
+        }));
+        let printed = row.to_string();
+        for marker in ["S1", "S2", "S3", "S5", "S6", "S7", "S8"] {
+            assert!(!printed.contains(marker), "{marker} in {printed}");
+        }
+        assert_eq!(row["key"], json!({"secret": "key"}));
+        assert_eq!(row["note"]["length"], 2, "a body is a reference: {row}");
+        assert_eq!(row["auth"]["name"], "X-Auth");
+        assert_eq!(row["url"], "http://h/p?api_key=S4", "kept: as given");
+        assert_eq!(
+            row["header"],
+            json!({"secret": "header"}),
+            "secret wins over the carrying name"
+        );
+        assert_eq!(row["token"], json!({"secret": "token"}));
+        assert_eq!(row["api_key"], json!({"secret": "api_key"}));
+        assert_eq!(row["password"], "plain-pw", "an explicit `secret = false`");
+        assert_eq!(row["secret_name"], "kept-value");
+        assert_eq!(row["origin"], "http://h/");
+        assert_eq!(row["plain"], "as given");
+        // The schema marks a secret as a built-in's schema does; a class stays out.
+        let props = &info.schema().arguments["properties"];
+        assert_eq!(props["key"]["x-teapot-secret"], true, "{props}");
+        assert_eq!(props["key"]["writeOnly"], true, "{props}");
+        assert_eq!(props["token"]["x-teapot-secret"], true, "{props}");
+        assert!(props["note"].get("x-teapot-secret").is_none(), "{props}");
+        assert!(
+            props["password"].get("x-teapot-secret").is_none(),
+            "{props}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_redact_word_is_not_described() {
+        let mut c = dump();
+        c.args[0].kind = "string".into();
+        c.args[0].redact = Some("bdy".into());
+        assert!(matches!(c.info(), Err(DescribeError::BadRedact { .. })));
     }
 
     #[test]

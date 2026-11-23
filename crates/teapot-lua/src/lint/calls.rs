@@ -657,6 +657,28 @@ fn check_command_args(toks: &[Token], open: usize, out: &mut Vec<Finding>) {
                 );
                 f.fix = suggestion.map(|n| format!("{{ {n} = ... }}"));
                 out.push(f);
+            } else if key == "redact" && fe - fs == 3 && toks[fs + 2].kind == Kind::Str {
+                // bn-f11l: the six words of the loader (the load fails on another).
+                let word = &toks[fs + 2].text;
+                if crate::registrations::Redact::parse(word).is_none() {
+                    let words =
+                        crate::registrations::Redact::ALL.map(crate::registrations::Redact::as_str);
+                    let suggestion = nearest(word, words);
+                    let mut f = finding(
+                        toks[fs + 2].line,
+                        Severity::Error,
+                        "bad-redact",
+                        format!(
+                            "t.command: `{}` is not a redact word.{} Fix: write redact = one of {}",
+                            shown(word),
+                            suggestion
+                                .map_or_else(String::new, |n| format!(" Did you mean `{n}`?")),
+                            words.map(|w| format!("\"{w}\"")).join(", ")
+                        ),
+                    );
+                    f.fix = suggestion.map(|n| format!("redact = \"{n}\""));
+                    out.push(f);
+                }
             } else if key == "type" && fe - fs == 3 && toks[fs + 2].kind == Kind::Str {
                 let kind = &toks[fs + 2].text;
                 if crate::registrations::ArgKind::parse(kind).is_none() {

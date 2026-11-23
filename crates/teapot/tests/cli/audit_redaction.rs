@@ -381,3 +381,83 @@ fn rule_arguments_and_run_words_never_reach_the_audit_log() {
     let jobs = job_table(&world);
     assert!(holds_rule_marker(&jobs).is_empty(), "{jobs}");
 }
+
+/// bn-f11l: a credential under a name the rules do not know.
+const D1: &str = "D1key-4b8e2a6c0d";
+/// A typed message body under a name the rules do not know.
+const D2: &str = "D2note-7a3c9e5b1f";
+/// The same two values given to the command that declares nothing.
+const D3: &str = "D3key-9c1e5a7b3d";
+const D4: &str = "D4note-2e6b8d0a4c";
+
+/// A script command that declares how its arguments are recorded, and one
+/// that does not.
+const ACME: &str = r#"local t = require("teapot")
+
+t.command("acme.login", {
+  summary = "Logs in",
+  mutates = true,
+  level = 1,
+  args = {
+    { name = "key", type = "string", secret = true, help = "The key" },
+    { name = "note", type = "string", redact = "body", help = "A message" },
+    { name = "label", type = "string", redact = "kept", help = "A name, no value" },
+  },
+}, function(args) return { ok = true } end)
+
+t.command("acme.plain", {
+  summary = "Declares nothing",
+  mutates = true,
+  level = 1,
+  args = {
+    { name = "key", type = "string" },
+    { name = "note", type = "string" },
+  },
+}, function(args) return { ok = true } end)
+"#;
+
+/// A script's `secret = true` and `redact = "body"` keep the typed values out
+/// of every audit row and the jobs table, and the row still has the shape the
+/// declaration promises. The control command, with the same arguments and no
+/// declaration, shows what the declarations prevent: its row holds them.
+#[test]
+fn a_script_commands_declared_secret_and_class_keep_typed_values_out_of_the_log() {
+    let world = World::with_scripts(&[], &[("acme", ACME)]);
+    let (exit, answer) = world.json(&[
+        "acme", "login", "--key", D1, "--note", D2, "--label", "primary",
+    ]);
+    assert_eq!(exit, 0, "{answer:#}");
+    let declared = rows(&world, "acme.login");
+    assert_eq!(declared.len(), 1, "{declared:#?}");
+    let row = &declared[0];
+    // The recorded structure.
+    assert_eq!(row["key"], serde_json::json!({"secret": "key"}), "{row:#}");
+    assert_eq!(row["note"]["length"], D2.len(), "{row:#}");
+    assert_eq!(
+        row["note"]["sha256"].as_str().map(str::len),
+        Some(64),
+        "{row:#}"
+    );
+    assert_eq!(row["label"], "primary", "kept: recorded as given: {row:#}");
+    println!("redacted audit row: {row}");
+
+    // Control: the same values under a command that declares nothing.
+    let (exit, answer) = world.json(&["acme", "plain", "--key", D3, "--note", D4]);
+    assert_eq!(exit, 0, "{answer:#}");
+    let plain = rows(&world, "acme.plain");
+    assert_eq!(
+        plain[0]["key"], D3,
+        "undeclared: stored as typed: {plain:#?}"
+    );
+
+    // Nothing the declared command was given is anywhere in the log or jobs.
+    let all = format!(
+        "{:?}",
+        teapot_store::audit::recent(&world.store(), 1000).expect("rows")
+    );
+    let jobs = job_table(&world);
+    for marker in [D1, D2] {
+        assert!(!all.contains(marker), "{marker} in the audit log: {all}");
+        assert!(!jobs.contains(marker), "{marker} in the jobs table: {jobs}");
+    }
+}

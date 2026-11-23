@@ -27,6 +27,11 @@ local t = require("teapot")
 -- name:    dotted lowercase words; it may not start with a built-in noun.
 -- args:    each { name = "snake_case", type = "string" | "integer" | "number"
 --          | "boolean" | "flow", required = false, positional = false, help = "..." }
+--          A string that can hold a credential (under a name like `key` or `auth`)
+--          adds secret = true, or redact = "header" | "body" | "set" | "url" |
+--          "cookie" so the audit log never holds its value; redact = "kept" says
+--          it is no value (an id, a filter). A name like token, password, header,
+--          body or url is recorded safely without either.
 -- mutates: false for a command that only reads (the default is true).
 -- level:   1 runs without asking; 2 (the default) needs --yes off a terminal.
 -- What the function returns is the command's JSON result.

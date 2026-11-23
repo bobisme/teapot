@@ -221,6 +221,20 @@ fn command_options_and_argument_declarations_match_the_loader() {
         report.findings[2].fix.as_deref(),
         Some("{ positional = ... }")
     );
+    // bn-f11l: `secret` and `redact` are keys, and a bad redact word is the
+    // load's error, with the nearest word.
+    let report = run(&script(
+        r#"t.command("orders.show", {
+  args = {
+    { name = "key", type = "string", secret = true },
+    { name = "note", type = "string", redact = "bdy" },
+    { name = "id", type = "string", redact = "kept" },
+  },
+}, function(args) return args.key end)
+"#,
+    ));
+    assert_eq!(codes(&report), ["bad-redact"], "{:?}", report.findings);
+    assert_eq!(report.findings[0].fix.as_deref(), Some("redact = \"body\""));
     // What the loader accepts, the check accepts.
     let clean = run(&script(
         r#"t.command("orders.show", { help = "x", mutates = false, level = 1, args = {

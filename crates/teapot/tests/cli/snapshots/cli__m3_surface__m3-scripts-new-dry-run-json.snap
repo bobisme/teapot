@@ -2,4 +2,4 @@
 source: crates/teapot/tests/cli/m3_surface.rs
 expression: lab.steady(&shown)
 ---
-{"script":{"bytes":3038,"dry_run":true,"file":"<root>/config/teapot/scripts/orders.lua","kind":"command","name":"orders","needs_trust":false,"source":"user"},"advice":[{"level":"info","type":"dry-run","message":"would write <root>/config/teapot/scripts/orders.lua; nothing was written"}]}
+{"script":{"bytes":3426,"dry_run":true,"file":"<root>/config/teapot/scripts/orders.lua","kind":"command","name":"orders","needs_trust":false,"source":"user"},"advice":[{"level":"info","type":"dry-run","message":"would write <root>/config/teapot/scripts/orders.lua; nothing was written"}]}
