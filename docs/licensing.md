@@ -4,7 +4,7 @@ teapot's own code is `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`, and
 `license = "MIT OR Apache-2.0"` in every `Cargo.toml`, inherited from the
 workspace). The decision and its reasons are in `notes/plan.md` section 1.1.
 
-`asupersync` and the `ftui-*` crates (17 rider crates in total; teapot uses the `ftui-*` crates directly and not the `ftui` facade, which would pull in crossterm) are `LicenseRef-MIT-OpenAI-Anthropic-Rider`:
+`asupersync` and the `ftui-*` crates (17 rider crates in M0; Cargo.lock now holds 18, 17 of them in the release build, the 18th being the dev-only `ftui-harness`; teapot uses the `ftui-*` crates directly and not the `ftui` facade, which would pull in crossterm) are `LicenseRef-MIT-OpenAI-Anthropic-Rider`:
 MIT plus a rider. The rider stays out of teapot's own licence and travels only in
 `THIRD-PARTY-NOTICES`, which ships with every binary.
 
