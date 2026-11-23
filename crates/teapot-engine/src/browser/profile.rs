@@ -370,29 +370,36 @@ mod tests {
         private_dirs(&dir).expect("dir");
         fs::write(dir.join(OWNER_FILE), "1 1 pid:[1]\n").expect("owner");
         fs::write(dir.join(LOCK_FILE), "").expect("lock");
-        // The shell locks fd 9 with flock(1) then becomes `sleep`, so the
-        // one process killed below is the only holder of the lock.
+        // The shell locks fd 9 with flock(1), says `ready` on its stdout
+        // pipe only after flock(1) has returned (so no child still shares
+        // the lock), then becomes `sleep`: the one process killed below is
+        // the only holder of the lock.
         let mut holder = std::process::Command::new("sh")
             .arg("-c")
-            .arg(r#"exec 9>>"$1"; flock --exclusive 9; exec sleep 600"#)
+            .arg(r#"exec 9>>"$1"; flock --exclusive 9; echo ready; exec sleep 600"#)
             .arg("sh")
             .arg(dir.join(LOCK_FILE))
+            .stdout(std::process::Stdio::piped())
             .spawn()
             .expect("sh, flock(1) and sleep are needed");
-        // Wait (bounded by steps, a 30 s hang guard) until the holder has it.
-        let mut steps = 0;
-        loop {
-            let probe = OpenOptions::new()
-                .write(true)
-                .open(dir.join(LOCK_FILE))
-                .expect("open");
-            if probe.try_lock().is_err() {
-                break;
-            }
-            drop(probe);
-            steps += 1;
-            assert!(steps < 3000, "the holder never took the lock");
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        // Wait (a 30 s hang guard) for that line; end of file means the
+        // shell exited without it.
+        let stdout = holder.stdout.take().expect("piped");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead as _;
+            let mut line = String::new();
+            let read = std::io::BufReader::new(stdout).read_line(&mut line);
+            let _ = tx.send((read.is_ok(), line));
+        });
+        let said = rx.recv_timeout(std::time::Duration::from_secs(30));
+        if !said
+            .as_ref()
+            .is_ok_and(|(ok, line)| *ok && line == "ready\n")
+        {
+            let _ = holder.kill();
+            let _ = holder.wait();
+            panic!("the holder did not take the lock and say ready: {said:?}");
         }
         assert_eq!(sweep(&cache), Vec::<PathBuf>::new());
         assert!(dir.exists());
