@@ -1,0 +1,19 @@
+[package]
+name = "teapot-spike-h2"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "M6 spike: asupersync sans-io HTTP/2 over caller-supplied streams"
+
+# Own workspace: this throwaway spike must not join the root teapot workspace.
+[workspace]
+
+[dependencies]
+asupersync = { version = "=0.6.2", features = ["tls"] }
+rcgen = "0.14"
+rustls = { version = "0.23.39", default-features = false, features = ["std", "tls12", "ring"] }
+teapot-spike-s1 = { path = "../s1" }
+
+[profile.release]
+debug = false
