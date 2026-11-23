@@ -44,3 +44,5 @@ mod stall;
 mod support;
 mod tick;
 mod values;
+// bn-f6h6: a command that waits never holds the rest of the TUI.
+mod waiting;

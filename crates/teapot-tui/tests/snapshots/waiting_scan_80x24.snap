@@ -1,0 +1,24 @@
+ teapot  proxy offline  intercept -
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
+             # Host       Path               St│ Request   Response   Timing   N
+                                               │No flow selected
+                                               │
+                                               │
+                                               │
+    ┌Waiting for a job─────────────────────────────────────────────────────┐
+    │ waiting for the scan to end                                          │
+    │ The scan runs as a job in the engine; its result opens when it ends. │
+    │ Esc: stop waiting; the scan goes on (Ctrl+x stops every job, x in    │
+    │ the Jobs view stops one).                                            │
+    │ Enter: keep waiting in the background; the answer opens when it      │
+    │ comes.                                                               │
+    │                                                                      │
+    │                                                                      │
+    └──────────────────────────────────────────────────────────────────────┘
+                                               │
+                                               │
+                                               │
+                    stopped waiting for a login as alice: no session was stored
+
+                                                     0 hidden (noise) · n shows
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

@@ -60,7 +60,7 @@ use teapot_api::socket::handshake::check_welcome;
 use teapot_api::socket::protocol::Hello;
 
 use super::App;
-use super::client::{Call, CommandClient};
+use super::client::{Call, Cancel, CommandClient};
 use crate::bridge::store::is_final;
 use crate::bridge::{Feed, Snapshot};
 
@@ -238,12 +238,10 @@ impl AttachedClient {
     }
 }
 
-impl CommandClient for AttachedClient {
-    fn invoke(
-        &mut self,
-        call: &Call,
-        items: &mut (dyn ItemSink + Send),
-    ) -> Result<Envelope, CommandError> {
+impl AttachedClient {
+    /// `call`'s arguments with `@sel` bound to this TUI, once the engine has
+    /// the latest selection.
+    fn bound(&self, call: &Call) -> Value {
         let mut args = call.args.clone();
         if clients_api::bind_selection(&mut args, &self.client) > 0
             && let Some(selection) = &self.selection
@@ -251,8 +249,38 @@ impl CommandClient for AttachedClient {
         {
             tracing::warn!("the selection did not reach the engine in time; sending anyway");
         }
+        args
+    }
+}
+
+impl CommandClient for AttachedClient {
+    fn invoke(
+        &mut self,
+        call: &Call,
+        items: &mut (dyn ItemSink + Send),
+    ) -> Result<Envelope, CommandError> {
+        let args = self.bound(call);
         self.endpoint
             .call(&call.command, &args, call.confirmation, items)
+            .map_err(plain)
+    }
+
+    /// bn-f6h6: each call dials its own connection already, so a call never
+    /// needs to wait for another.
+    fn independent(&self) -> Option<Box<dyn CommandClient>> {
+        Some(Box::new(self.clone()))
+    }
+
+    /// bn-f6h6: `cancel` shuts the call's connection down; the engine drops
+    /// a command whose caller has gone (a capture that waits stores
+    /// nothing; a job started with `--wait` goes on).
+    fn call_cancellable(&mut self, call: &Call, cancel: &Cancel) -> Result<Envelope, CommandError> {
+        let args = self.bound(call);
+        let (mut conn, handle) = self.endpoint.dial().map_err(plain)?;
+        cancel.on_cancel(move || {
+            let _ = handle.shutdown(std::net::Shutdown::Both);
+        });
+        conn.call(&call.command, &args, call.confirmation, &mut NoItems)
             .map_err(plain)
     }
 }

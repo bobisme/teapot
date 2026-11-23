@@ -24,13 +24,16 @@ use teapot_api::commands::sessions_capture::SessionsCaptureArgs;
 use teapot_api::registry::{
     Advice, AdviceLevel, CommandError, Confirmation, Envelope, Exit, WILL_DO, reason,
 };
-use teapot_tui::app::App;
 use teapot_tui::app::client::Call;
+use teapot_tui::app::{App, Msg};
 use teapot_tui::overlays::command_line::Request;
 use teapot_tui::overlays::result::waiting;
 use teapot_tui::render_backend::{Key, KeyCode, Screen, Simulator};
 
 use super::support::{FakeClient, LARGE, SMALL, app_with, assert_snapshot};
+
+/// A hang guard, not a performance bound (bn-f6h6: a wait's own thread).
+const GUARD: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Types `line` on a `:` line and presses Enter.
 fn run_line(sim: &mut Simulator<App>, line: &str) {
@@ -334,11 +337,10 @@ fn a_capture_that_waits_says_for_whom_and_for_how_long_and_esc_stops_the_waiting
         "sessions.capture",
         serde_json::to_value(&args).expect("args serialise"),
     );
-    // The simulator answers a call at once, so the note is opened here the
-    // way the line opens it, to look at it.
+    // bn-f6h6: the stand-in answers at once, on the wait's own thread; the
+    // answer is taken in on the next tick, so the note is up until then.
     let mut sim = app_with(&FakeClient::new());
-    sim.model_mut()
-        .open(waiting::for_call(&call).expect("a capture that waits has a note"));
+    sim.send(Msg::Line(Request::Run(call)));
     assert_eq!(sim.model().overlays().top(), Some("waiting"));
     for (w, h) in [SMALL, LARGE] {
         let text = flat(&sim.screen(w, h));
@@ -348,11 +350,13 @@ fn a_capture_that_waits_says_for_whom_and_for_how_long_and_esc_stops_the_waiting
     }
     assert_snapshot("small_capture_wait_80x24", &sim.screen(SMALL.0, SMALL.1));
     assert_snapshot("small_capture_wait_160x48", &sim.screen(LARGE.0, LARGE.1));
-    // Other keys do nothing; Esc stops the waiting here.
+    // Other keys do nothing; Esc ends the wait (bn-f6h6: and what that
+    // means is said once it has ended).
     sim.key(Key::char('x'));
     assert_eq!(sim.model().overlays().top(), Some("waiting"));
     sim.key(Key::new(KeyCode::Esc));
     assert_eq!(sim.model().overlays().top(), None);
+    assert!(sim.model().waits().settle(GUARD), "the wait ended");
 }
 
 #[test]
@@ -368,9 +372,9 @@ fn only_a_capture_that_waits_has_a_note() {
             serde_json::to_value(args).expect("args serialise"),
         )
     };
-    assert!(waiting::for_call(&call(&plain)).is_none());
+    assert!(waiting::describe(&call(&plain)).is_none());
     let other = Call::new("sessions.list", json!({"wait": true}));
-    assert!(waiting::for_call(&other).is_none());
+    assert!(waiting::describe(&other).is_none());
 }
 
 #[test]
@@ -383,7 +387,15 @@ fn the_note_ends_when_the_capture_answers_and_the_answer_is_shown() {
     .with_fix("teapot sessions capture alice --wait --timeout 240")));
     let mut sim = app_with(&client);
     run_line(&mut sim, "sessions capture alice --wait");
-    let calls = client.calls();
+    // bn-f6h6: the answer comes on the wait's own thread, in on the tick.
+    assert!(sim.model().waits().settle(GUARD), "the capture answered");
+    sim.advance(sim.tick_period().expect("the app ticks"));
+    // The tick's own reads (the status, the scope) are not the capture.
+    let calls: Vec<Call> = client
+        .calls()
+        .into_iter()
+        .filter(|c| c.command == "sessions.capture")
+        .collect();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].args["wait"], json!(true));
     // The answer is on top and the note is not left under it.
@@ -406,8 +418,8 @@ fn a_hostile_session_name_in_the_note_is_escaped_and_cut() {
         serde_json::to_value(&args).expect("args serialise"),
     );
     let mut sim = app_with(&FakeClient::new());
-    sim.model_mut()
-        .open(waiting::for_call(&call).expect("a note"));
+    sim.send(Msg::Line(Request::Run(call)));
+    assert_eq!(sim.model().overlays().top(), Some("waiting"));
     for (w, h) in [SMALL, LARGE] {
         let text = sim.screen(w, h).text();
         no_control(&text);
