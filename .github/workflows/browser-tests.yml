@@ -1,0 +1,84 @@
+name: Browser tests
+
+# bn-1z1b (notes/browser-tests.md): the ignored real-Chromium tests, nightly and
+# on demand. Never on a push or pull request, and a separate workflow from
+# ci.yml: its result is not in `CI ok`, so a red run here cannot turn the main
+# CI red.
+#
+# NOT VERIFIED when this was written (it cannot be run from a workstation):
+#   - that a hosted ubuntu-latest runner lets unprivileged user namespaces
+#     through. Recent Ubuntu images restrict them with AppArmor
+#     (kernel.apparmor_restrict_unprivileged_userns=1), and GitHub's own
+#     runner-images tracker has no promise either way. The "user namespaces"
+#     step probes, tries the one documented sysctl on this ephemeral VM, probes
+#     again, and fails with a clear message if they still do not work.
+#   - that the Playwright install below gives the revision the lab expects. It
+#     installs the latest Chromium on purpose: a nightly that meets a new Chromium
+#     before the engagement does is the point of it.
+# The first run by hand (Actions, "Browser tests", Run workflow) is the check.
+on:
+  schedule:
+    # 03:17 UTC, off the hour.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: browser-tests
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  browser-tests:
+    name: real-Chromium tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.100.0
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-nextest
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      # Playwright's Chromium and headless shell, with the system libraries
+      # they need, into ~/.cache/ms-playwright (where teapot looks). Downloaded
+      # by the job, not by the tests.
+      - name: Install Chromium
+        run: npx --yes playwright install --with-deps chromium chromium-headless-shell
+
+      # The private-network labs need unprivileged user namespaces. This lifts
+      # the AppArmor restriction on this runner VM only (it is thrown away after
+      # the job); the recipe itself never needs sudo.
+      - name: User namespaces
+        run: |
+          probe() { unshare -Urnpm --fork --mount-proc true; }
+          if ! probe; then
+            echo "unprivileged user namespaces are refused; lifting the AppArmor restriction on this runner"
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          fi
+          probe || { echo "::error::unprivileged user namespaces do not work on this runner, so the private-network lab cannot run (notes/browser-tests.md)"; exit 1; }
+
+      # No playpen on a hosted runner: that one test is reported "cannot run
+      # here" and accepted. Every other test must run and pass.
+      - run: just browser-tests
+        env:
+          BROWSER_TESTS_ALLOW_UNSUPPORTED: "1"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: browser-tests-log
+          path: target/browser-tests/
+          if-no-files-found: ignore
