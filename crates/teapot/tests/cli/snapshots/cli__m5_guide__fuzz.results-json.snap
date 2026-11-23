@@ -1,0 +1,833 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+{
+  "advice": [
+    {
+      "command": "teapot fuzz results 1 --offset 50 --sort similarity --project <root>/p",
+      "level": "info",
+      "message": "teapot fuzz results 1 --offset 50 --sort similarity --project <root>/p",
+      "type": "next"
+    }
+  ],
+  "results": {
+    "desc": false,
+    "job": 1,
+    "matched_only": false,
+    "more": true,
+    "offset": 0,
+    "positions": [
+      {
+        "at": "p1:query:id",
+        "index": 0,
+        "location": "query"
+      }
+    ],
+    "rows": [
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 10,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "6"
+        ],
+        "reason": null,
+        "seq": 5,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 11,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "7"
+        ],
+        "reason": null,
+        "seq": 6,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 12,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "8"
+        ],
+        "reason": null,
+        "seq": 7,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 13,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "9"
+        ],
+        "reason": null,
+        "seq": 8,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 14,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "10"
+        ],
+        "reason": null,
+        "seq": 9,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 15,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "11"
+        ],
+        "reason": null,
+        "seq": 10,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 16,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "12"
+        ],
+        "reason": null,
+        "seq": 11,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 17,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "13"
+        ],
+        "reason": null,
+        "seq": 12,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 18,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "14"
+        ],
+        "reason": null,
+        "seq": 13,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 19,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "15"
+        ],
+        "reason": null,
+        "seq": 14,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 20,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "16"
+        ],
+        "reason": null,
+        "seq": 15,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 21,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "17"
+        ],
+        "reason": null,
+        "seq": 16,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 22,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "18"
+        ],
+        "reason": null,
+        "seq": 17,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 23,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "19"
+        ],
+        "reason": null,
+        "seq": 18,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 24,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "20"
+        ],
+        "reason": null,
+        "seq": 19,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 25,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "21"
+        ],
+        "reason": null,
+        "seq": 20,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 26,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "22"
+        ],
+        "reason": null,
+        "seq": 21,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 27,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "23"
+        ],
+        "reason": null,
+        "seq": 22,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 28,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "24"
+        ],
+        "reason": null,
+        "seq": 23,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 29,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "25"
+        ],
+        "reason": null,
+        "seq": 24,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 30,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "26"
+        ],
+        "reason": null,
+        "seq": 25,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 31,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "27"
+        ],
+        "reason": null,
+        "seq": 26,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 32,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "28"
+        ],
+        "reason": null,
+        "seq": 27,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 33,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "29"
+        ],
+        "reason": null,
+        "seq": 28,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 34,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "30"
+        ],
+        "reason": null,
+        "seq": 29,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 35,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "31"
+        ],
+        "reason": null,
+        "seq": 30,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 36,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "32"
+        ],
+        "reason": null,
+        "seq": 31,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 37,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "33"
+        ],
+        "reason": null,
+        "seq": 32,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 38,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "34"
+        ],
+        "reason": null,
+        "seq": 33,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 39,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "35"
+        ],
+        "reason": null,
+        "seq": 34,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 40,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "36"
+        ],
+        "reason": null,
+        "seq": 35,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 41,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "37"
+        ],
+        "reason": null,
+        "seq": 36,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 42,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "38"
+        ],
+        "reason": null,
+        "seq": 37,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 43,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "39"
+        ],
+        "reason": null,
+        "seq": 38,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 44,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "40"
+        ],
+        "reason": null,
+        "seq": 39,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 45,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "41"
+        ],
+        "reason": null,
+        "seq": 40,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 46,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "42"
+        ],
+        "reason": null,
+        "seq": 41,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 47,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "43"
+        ],
+        "reason": null,
+        "seq": 42,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 48,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "44"
+        ],
+        "reason": null,
+        "seq": 43,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 49,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "45"
+        ],
+        "reason": null,
+        "seq": 44,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 50,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "46"
+        ],
+        "reason": null,
+        "seq": 45,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 51,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "47"
+        ],
+        "reason": null,
+        "seq": 46,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 52,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "48"
+        ],
+        "reason": null,
+        "seq": 47,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 53,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "49"
+        ],
+        "reason": null,
+        "seq": 48,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 54,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "50"
+        ],
+        "reason": null,
+        "seq": 49,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 55,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "51"
+        ],
+        "reason": null,
+        "seq": 50,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 56,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "52"
+        ],
+        "reason": null,
+        "seq": 51,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 57,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "53"
+        ],
+        "reason": null,
+        "seq": 52,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 58,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "54"
+        ],
+        "reason": null,
+        "seq": 53,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      },
+      {
+        "diff": "different",
+        "extracted": {},
+        "flow": 59,
+        "length": 25,
+        "matched": true,
+        "outcome": "sent",
+        "payloads": [
+          "55"
+        ],
+        "reason": null,
+        "seq": 54,
+        "similarity": 0.0,
+        "status": 200,
+        "time_ms": 0
+      }
+    ],
+    "sort": "similarity",
+    "state": "completed",
+    "total": 100
+  }
+}

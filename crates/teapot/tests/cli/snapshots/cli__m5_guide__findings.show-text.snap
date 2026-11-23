@@ -1,0 +1,47 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+Finding 7
+  Reflected cross-site scripting in HTML text
+
+  severity     medium (firm)
+  check        xss.reflected
+  state        open
+  endpoint     GET http://TESTBED/app/vuln/xss/html
+  point        q (query)
+  point id     p1:query:q
+  group        xss.reflected#q
+  seen         1 time(s), last <time>
+  jobs         2
+  fingerprint  f1-<hash>
+
+Description
+  A value sent in a request comes back in the page as markup or script, in the
+  place where the page wrote it, so a link that carries the value can run script
+  in a visitor's browser.
+
+Remediation
+  Encode the value for the place where it is written (HTML text, attribute,
+  script string or URL), and allow only http, https and relative links in a link
+  built from input. A Content-Security-Policy without 'unsafe-inline' limits the
+  harm.
+
+Detail
+  changes=3, confirmed=true, context=html-text, csp=true, differs=true,
+  location=query, name=q, payload=<tpxssa>, point=p1:query:q, proof=tag,
+  verify=res.body:": <tpxssa>"
+
+Reproduction
+  minimised, flow 170
+    complete=true, condition=res.body:": <tpxssa>", end=minimal, judgements=3,
+    kept=(query q), removed=(header connection), sent=4
+
+Evidence
+  flow 163  evidence  job 2
+  flow 164  evidence  job 2
+  flow 100  baseline  job 2
+  flow 101  baseline  job 2
+  flow 102  baseline  job 2
+--- standard error ---
+Next: teapot flows show 163 --project <root>/p

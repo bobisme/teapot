@@ -1,0 +1,13 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+{
+  "advice": [],
+  "error": {
+    "code": 1,
+    "fix": "teapot scan start --help --project <root>/p",
+    "message": "no scan is running",
+    "reason": "no-scan"
+  }
+}

@@ -203,8 +203,10 @@ pub struct FuzzStartArgs {
     #[serde(default)]
     pub preset: Option<String>,
     /// Where the payloads come from: a file (one per line), `range:A-B[:STEP]`,
-    /// `list:NAME` (a bundled list) or `cmd:NAME` (a Lua command). One for
-    /// sniper; for pitchfork and cluster one per position, or one for all.
+    /// `list:NAME` (a bundled list) or `cmd:NAME` (a Lua command that only
+    /// returns values and must not send: a send is refused with
+    /// `not-in-payload`). One for sniper; for pitchfork and cluster one per
+    /// position, or one for all.
     #[serde(default)]
     pub payloads: Vec<String>,
     /// `sniper` (default): one position at a time. `pitchfork`: one list per
@@ -528,7 +530,7 @@ impl Command for FuzzStart {
          and never touches `%` or `+`; or --raw-file FILE, a request template whose `§...§` pairs are the positions, written exactly as \
          the file has it (no escaping, no Content-Length correction: it is for requests the writer would not make; a position's \
          default is the text between the marks). Payloads: --payloads takes a file (one per line, at most 4096 bytes a line), \
-         range:A-B[:STEP], list:NAME (bundled) or cmd:NAME (a Lua command); at most 100,000 a source. --mode sniper (default) \
+         range:A-B[:STEP], list:NAME (bundled) or cmd:NAME (a Lua command that only returns values and must not send: a send is refused with not-in-payload); at most 100,000 a source. --mode sniper (default) \
          takes one list and tries every payload at each position in turn; pitchfork takes one list per position (or one for all) \
          and walks them together; cluster tries every combination. Before the first payload the original request is sent \
          3 times (--baseline N; 0 skips it) so what varies on its own is known; each answer then has a status, a body length, \

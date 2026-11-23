@@ -4,17 +4,20 @@ expression: text
 ---
 Follow the top lead
 
-1. Leads come from the endpoints seen: read the site map first
+1. Leads come from the endpoints seen: browse through the proxy, then read the site map
    teapot sitemap show app.example.test
 
-2. The leads, best first: the top one's follow-up command is the Next line
+2. The leads, best first; the Next line is the top lead's follow-up command: run it as printed
    teapot leads list
 
 3. Read one: where, why it ranks, the flows it was raised on
    teapot leads show 1
 
 4. Not worth a look: hide it, or its rule on this endpoint, or its rule everywhere
-   teapot leads dismiss 1 --scope endpoint --reason "static page"
+   teapot leads dismiss 2 --scope endpoint --reason "static page"
 
 5. Worth keeping: promote it to a finding with your note
    teapot leads promote 1 --note "reflects in an attribute"
+
+6. The finding it became
+   teapot findings list

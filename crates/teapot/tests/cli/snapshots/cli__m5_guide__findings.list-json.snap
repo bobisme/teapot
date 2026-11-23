@@ -1,0 +1,177 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+{
+  "advice": [
+    {
+      "command": "teapot findings show 1 --project <root>/p",
+      "level": "info",
+      "message": "teapot findings show 1 --project <root>/p",
+      "type": "next"
+    }
+  ],
+  "findings": {
+    "counts": {
+      "critical": 0,
+      "high": 1,
+      "info": 3,
+      "low": 2,
+      "medium": 1
+    },
+    "failing": null,
+    "grouped": true,
+    "groups": 7,
+    "more": false,
+    "rows": [
+      {
+        "check": "headers.content-type-options-missing",
+        "confidence": "firm",
+        "endpoints": 1,
+        "findings": 1,
+        "fingerprint": "f1-<hash>",
+        "group": "headers.content-type-options-missing",
+        "host": "127.0.0.1",
+        "id": 1,
+        "ids": [
+          1
+        ],
+        "last_seen": "<time>",
+        "method": "GET",
+        "path": "/",
+        "point": null,
+        "seen": 2,
+        "severity": "info",
+        "state": "open",
+        "title": "X-Content-Type-Options header is missing"
+      },
+      {
+        "check": "headers.csp-missing",
+        "confidence": "firm",
+        "endpoints": 1,
+        "findings": 1,
+        "fingerprint": "f1-<hash>",
+        "group": "headers.csp-missing",
+        "host": "127.0.0.1",
+        "id": 2,
+        "ids": [
+          2
+        ],
+        "last_seen": "<time>",
+        "method": "GET",
+        "path": "/",
+        "point": null,
+        "seen": 2,
+        "severity": "low",
+        "state": "open",
+        "title": "Content-Security-Policy header is missing"
+      },
+      {
+        "check": "headers.framing-missing",
+        "confidence": "firm",
+        "endpoints": 1,
+        "findings": 1,
+        "fingerprint": "f1-<hash>",
+        "group": "headers.framing-missing",
+        "host": "127.0.0.1",
+        "id": 3,
+        "ids": [
+          3
+        ],
+        "last_seen": "<time>",
+        "method": "GET",
+        "path": "/",
+        "point": null,
+        "seen": 2,
+        "severity": "low",
+        "state": "open",
+        "title": "No framing protection (X-Frame-Options or CSP frame-ancestors)"
+      },
+      {
+        "check": "headers.permissions-policy-missing",
+        "confidence": "firm",
+        "endpoints": 1,
+        "findings": 1,
+        "fingerprint": "f1-<hash>",
+        "group": "headers.permissions-policy-missing",
+        "host": "127.0.0.1",
+        "id": 4,
+        "ids": [
+          4
+        ],
+        "last_seen": "<time>",
+        "method": "GET",
+        "path": "/",
+        "point": null,
+        "seen": 2,
+        "severity": "info",
+        "state": "open",
+        "title": "Permissions-Policy header is missing"
+      },
+      {
+        "check": "headers.referrer-policy-missing",
+        "confidence": "firm",
+        "endpoints": 1,
+        "findings": 1,
+        "fingerprint": "f1-<hash>",
+        "group": "headers.referrer-policy-missing",
+        "host": "127.0.0.1",
+        "id": 5,
+        "ids": [
+          5
+        ],
+        "last_seen": "<time>",
+        "method": "GET",
+        "path": "/",
+        "point": null,
+        "seen": 2,
+        "severity": "info",
+        "state": "open",
+        "title": "Referrer-Policy header is missing"
+      },
+      {
+        "check": "traversal.file",
+        "confidence": "firm",
+        "endpoints": 1,
+        "findings": 1,
+        "fingerprint": "f1-<hash>",
+        "group": "traversal.file#name",
+        "host": "127.0.0.1",
+        "id": 6,
+        "ids": [
+          6
+        ],
+        "last_seen": "<time>",
+        "method": "GET",
+        "path": "/app/vuln/files/read",
+        "point": "name",
+        "seen": 1,
+        "severity": "high",
+        "state": "open",
+        "title": "Path traversal or local file inclusion"
+      },
+      {
+        "check": "xss.reflected",
+        "confidence": "firm",
+        "endpoints": 1,
+        "findings": 1,
+        "fingerprint": "f1-<hash>",
+        "group": "xss.reflected#q",
+        "host": "127.0.0.1",
+        "id": 7,
+        "ids": [
+          7
+        ],
+        "last_seen": "<time>",
+        "method": "GET",
+        "path": "/app/vuln/xss/html",
+        "point": "q",
+        "seen": 1,
+        "severity": "medium",
+        "state": "open",
+        "title": "Reflected cross-site scripting in HTML text"
+      }
+    ],
+    "total": 7
+  }
+}

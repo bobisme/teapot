@@ -1,0 +1,51 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+{
+  "advice": [
+    {
+      "command": "teapot fuzz start 1 --at query:name --payloads list:traversal --project <root>/p",
+      "level": "info",
+      "message": "teapot fuzz start 1 --at query:name --payloads list:traversal --project <root>/p",
+      "type": "next"
+    }
+  ],
+  "lead": {
+    "detail": {
+      "text": "query parameter name takes a file name or path. Path traversal, local file inclusion and arbitrary file reads are the questions; no value is shown here."
+    },
+    "dismissals": [],
+    "endpoint": {
+      "host": "127.0.0.1",
+      "method": "GET",
+      "path": "/app/vuln/xss/html",
+      "port": 0,
+      "shape": "s1-<hash>"
+    },
+    "finding": null,
+    "first_seen": "<time>",
+    "flows": [
+      1
+    ],
+    "follow_up": "teapot fuzz start 1 --at query:name --payloads list:traversal",
+    "id": 1,
+    "key": "l1-<hash>",
+    "last_seen": "<time>",
+    "point": {
+      "class": "query",
+      "id": "query:name",
+      "name": "name"
+    },
+    "rank": 7.0,
+    "rule": "lead.file-param",
+    "seen": 1,
+    "source": "lua",
+    "state": "open",
+    "tested": false,
+    "text": "Lead 1\n  A parameter takes a file name or path\n\n  rule         lead.file-param (lua)\n  state        open\n  rank         7 (weight 7, untested)\n  endpoint     GET TESTBED/app/vuln/xss/html\n  point        name (query)\n  seen         1 time(s), last <time>\n  flows        1\n  follow-up    teapot fuzz start 1 --at query:name --payloads list:traversal\n  key          l1-<hash>\n\nDetail\n  text=query parameter name takes a file name or path. Path traversal, local\n  file inclusion and arbitrary file reads are the questions; no value is shown\n  here.\n",
+    "title": "A parameter takes a file name or path",
+    "values_shown": false,
+    "weight": 7
+  }
+}

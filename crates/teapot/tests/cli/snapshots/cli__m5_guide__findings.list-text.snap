@@ -1,0 +1,69 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+counts   critical=0, high=1, info=3, low=2, medium=1
+failing  -
+grouped  true
+groups   7
+more     false
+total    7
+id  severity
+1   info
+  confidence  firm
+  check       headers.content-type-options-missing
+  host        127.0.0.1
+  path        /
+  findings    1
+  state       open
+
+2   low
+  confidence  firm
+  check       headers.csp-missing
+  host        127.0.0.1
+  path        /
+  findings    1
+  state       open
+
+3   low
+  confidence  firm
+  check       headers.framing-missing
+  host        127.0.0.1
+  path        /
+  findings    1
+  state       open
+
+4   info
+  confidence  firm
+  check       headers.permissions-policy-missing
+  host        127.0.0.1
+  path        /
+  findings    1
+  state       open
+
+5   info
+  confidence  firm
+  check       headers.referrer-policy-missing
+  host        127.0.0.1
+  path        /
+  findings    1
+  state       open
+
+6   high
+  confidence  firm
+  check       traversal.file
+  host        127.0.0.1
+  path        /app/vuln/files/read
+  point       name
+  findings    1
+  state       open
+
+7   medium
+  confidence  firm
+  check       xss.reflected
+  host        127.0.0.1
+  path        /app/vuln/xss/html
+  point       q
+  findings    1
+  state       open
+Next: teapot findings show 1 --project <root>/p

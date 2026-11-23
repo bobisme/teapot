@@ -2,7 +2,7 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: text
 ---
-Read, verify and report findings
+Export a report
 
 1. The flows behind any finding
    teapot flows list has:finding
@@ -13,26 +13,26 @@ Read, verify and report findings
 3. One finding: where, how sure, its evidence flows (the id is in the list)
    teapot findings show 1
 
-4. Not a problem: dismiss it with a reason; it stays dismissed when found again
-   teapot findings dismiss 1 --reason "accepted risk"
-
-5. Gate a run on what is left: exit 3 when an open high or worse remains
-   teapot findings list --fail-on high
-
-6. The smallest request that shows it, complete, as teapot and curl lines to run again
+4. The smallest request that shows it, complete, as teapot and curl lines to run again
    teapot findings repro 1
 
-7. After a fix, send it once: reproduces, fixed, changed or blocked
+5. After a fix, send it once: reproduces, fixed, changed or blocked
    teapot findings repro 1 --verify
 
-8. Judged fixed by reading the change: close it as fixed, with a reason
+6. Not a problem: dismiss it with a reason; it stays dismissed when found again
+   teapot findings dismiss 2 --reason "accepted risk"
+
+7. Judged fixed by reading the change: close it as fixed, with a reason
    teapot findings fix 1 --reason "escaped in release 1.8"
 
-9. Closed wrongly or the fix did not hold: open it again, with a reason
+8. Closed wrongly or the fix did not hold: open it again, with a reason
    teapot findings reopen 1 --reason "the fix did not hold"
 
-10. Export a redacted report for the people who approved the test
-   teapot findings export --as markdown --output report.md
+9. Gate a run on what is left: exit 3 when an open high or worse remains
+   teapot findings list --fail-on high
+
+10. Export a redacted report for the people who approved the test (give a full path: the engine writes the file)
+   teapot findings export --as markdown --output /tmp/report.md
 
 11. The same findings as SARIF, for a code-scanning upload
-   teapot findings export --as sarif --output findings.sarif
+   teapot findings export --as sarif --output /tmp/findings.sarif

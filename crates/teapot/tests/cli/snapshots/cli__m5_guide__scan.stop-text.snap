@@ -1,0 +1,7 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+--- standard error ---
+Error: no scan is running (no-scan)
+Fix: teapot scan start --help --project <root>/p

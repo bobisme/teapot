@@ -4,29 +4,35 @@ expression: text
 ---
 Scan what you browsed
 
-1. A scan starts from history: browse the site through the proxy first
+1. A scan starts from history: browse the site through the proxy, then see what was captured
    teapot flows list 'host:app.example.test'
 
 2. What a scan of it would test and cost, beside what the pass has left (sends nothing)
    teapot scan start https://app.example.test/ --dry-run
 
-3. Run it within a budget and wait; exit 3 on a high finding or an incomplete scan
+3. Read-only first: the passive checks over what was captured send nothing
+   teapot scan start 'host:app.example.test' --passive --wait
+
+4. Run the active checks within a budget and wait; exit 3 on a high finding or an incomplete scan
    teapot scan start https://app.example.test/ --max-requests 500 --wait --fail-on high --yes
 
-4. How far the latest scan got: endpoints done, requests sent, findings
+5. How far the latest scan got: endpoints done, requests sent, findings
    teapot scan status
 
-5. Stop it: nothing more is sent, and the result says what ran and what did not
+6. Stop a scan that is still running: nothing more is sent, and the result says what ran and what did not (when none is running it says so and exits 1)
    teapot scan stop
 
-6. Scan one step of a recorded macro: the steps before it run first, every request carries fresh tokens
+7. Scan one step of a recorded macro: the steps before it run first, every request carries fresh tokens
    teapot scan start --macro checkout --step 4 --macro-each request --methods all --dry-run
 
-7. What a standard scan runs: the active and passive checks of that profile
+8. What a standard scan runs: the active and passive checks of that profile
    teapot checks list --profile standard
 
-8. Race a one-time action: 20 copies at the same moment, a finding if more than one succeeds
-   teapot flows race 412 --times 20 --once --yes
+9. Read what it found (the findings topic goes on from here)
+   teapot findings list
 
-9. Find which headers, cookies and parameters a request needs (the upper bound first)
+10. Find which headers, cookies and parameters a request needs (the upper bound first)
    teapot flows minimise 412 --dry-run
+
+11. Send it with parts left out, once each, and read what is needed
+   teapot flows minimise 412 --yes

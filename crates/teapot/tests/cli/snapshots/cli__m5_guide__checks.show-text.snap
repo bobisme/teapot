@@ -1,0 +1,21 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+id           xss.reflected
+confidence   firm
+description  A value sent in a request comes back in the page as markup or script, in the place where the page wrote it, so a link that carries the value can run script in a visitor's browser.
+file         -
+kind         active
+line         288
+methods      -
+points       query; body
+profile      quick
+reason       -
+remediation  Encode the value for the place where it is written (HTML text, attribute, script string or URL), and allow only http, https and relative links in a link built from input. A Content-Security-Policy without 'unsafe-inline' limits the harm.
+script       active-xss
+severity     medium
+source       bundled
+state        enabled
+timing       false
+title        Reflected cross-site scripting

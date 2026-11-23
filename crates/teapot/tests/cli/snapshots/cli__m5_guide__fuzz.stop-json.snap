@@ -1,0 +1,13 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+{
+  "advice": [],
+  "error": {
+    "code": 1,
+    "fix": "teapot fuzz start --help --project <root>/p",
+    "message": "no fuzz run is running",
+    "reason": "no-fuzz"
+  }
+}

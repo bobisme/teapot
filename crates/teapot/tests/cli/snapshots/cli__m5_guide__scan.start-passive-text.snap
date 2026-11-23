@@ -1,0 +1,30 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+job                1
+state              completed
+reason             -
+stage              done
+complete           true
+incomplete         -
+session            name=-, source=none
+selection          asked=host:127.0.0.1, cut=false, flows=2, kind=filter
+settings           active=false, checks=(cors.reflect; crlf.header; exposed.files; host.header; redirect.open; ssti.arith; traversal.file; xss.reflected), classes=(query; body; path; cookie; header; ambient), fail_on=-, max_requests=10000, max_time_secs=3600, methods=get, passive=true, profile=standard, rate=-, sessions=-
+plan               endpoints=2, flows=2, methods_all_adds=(at_most=0, exact_if_silent=0), notes=-, points=0, requests=(at_most=0, exact_if_silent=0), skipped=((count=20, reason=no-check)), stages=(baselines=(at_most=0, exact_if_silent=0), payloads=(at_most=0, exact_if_silent=0), probes=(at_most=0, exact_if_silent=0), reproductions=(at_most=0, exact_if_silent=0), timing=(at_most=0, exact_if_silent=0)), state_changing=(at_most=0, exact_if_silent=0), units=0, units_left=-, work=0
+endpoints          (flow=2, method=GET, origin=http://TESTBED, points=0, ran=0, state=planned, template=/app/vuln/files/read, work=0); (flow=1, method=GET, origin=http://TESTBED, points=0, ran=0, state=planned, template=/app/vuln/xss/html, work=0)
+progress           check_errors=0, endpoints_blocked=0, endpoints_done=0, work_ran=0, work_skipped=-
+probe              blocked=0, incomplete=0, points=0, reacted=0, requests=0, silent=0, skipped_silent=0
+sent               0
+errors             0
+blocked            0
+refused_by_reason  -
+blocked_hosts      -
+units              0
+units_left         -
+methods            command=-, points=0
+findings           by_severity=(critical=0, high=0, info=0, low=0, medium=0), ids=-, new=0, reported=0
+passive            checked=2, limited=false, skipped=0
+started            <time>
+ended              <time>
+Next: teapot findings list --job 1 --project <root>/p

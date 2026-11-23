@@ -1,0 +1,38 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+job               -
+state             planned
+reason            -
+session           name=-, source=none
+flow              1
+method            GET
+path              http://TESTBED/app/vuln/sqli/error?id=1
+mode              sniper
+source            points
+macro_name        -
+step              -
+macro_each        -
+earlier_steps     0
+positions         (at=p1:query:id, index=0, location=query)
+planned           100
+baseline_samples  3
+max_requests      10000
+units             103
+units_left        -
+state_changing    0
+sent              0
+rows              0
+matched           0
+different         0
+refused           0
+unknown           0
+skipped           0
+statuses          -
+match             -
+extract           -
+started           -
+ended             -
+results           ""
+Note: nothing was sent; the run sends at most 103 request(s) (3 answers to the original, then 100 payload request(s)) and spends a unit for each; unmetered: no unit(s) left of the pass ceiling

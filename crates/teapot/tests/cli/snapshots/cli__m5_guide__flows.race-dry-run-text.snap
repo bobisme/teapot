@@ -1,0 +1,30 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+dry_run            true
+earlier_steps      0
+finding            -
+flow               1
+host               http://TESTBED
+job                -
+macro              -
+method             POST
+once               false
+path               /app/race/coupon/guide-text/redeem
+relayed_during     0
+release_spread_ns  -
+released           0
+requested          20
+session            name=-, source=none
+state              planned
+state_changing     20
+step               -
+success_class      2xx
+successes          0
+summary            would race 20 requests (20 change state)
+units              20
+units_left         -
+with               -
+within_ceiling     -
+Note: nothing was sent: the call needs 20 units (20 for the race); unmetered left of the pass ceiling

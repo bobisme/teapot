@@ -1,0 +1,68 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+{
+  "advice": [
+    {
+      "command": "teapot fuzz results 1 --project <root>/p",
+      "level": "info",
+      "message": "teapot fuzz results 1 --project <root>/p",
+      "type": "next"
+    }
+  ],
+  "fuzz": {
+    "baseline_samples": 3,
+    "different": 99,
+    "earlier_steps": 0,
+    "ended": "<time>",
+    "extract": [],
+    "flow": 1,
+    "job": 1,
+    "macro_each": null,
+    "macro_name": null,
+    "match": "status:200",
+    "matched": 100,
+    "max_requests": 10000,
+    "method": "GET",
+    "mode": "sniper",
+    "notes": [],
+    "path": "http://TESTBED/app/vuln/sqli/error?id=1",
+    "payloads": [
+      "range:1-100"
+    ],
+    "planned": 100,
+    "positions": [
+      {
+        "at": "p1:query:id",
+        "index": 0,
+        "location": "query"
+      }
+    ],
+    "reason": null,
+    "refused": 0,
+    "results": "teapot fuzz results 1",
+    "rows": 100,
+    "sent": 103,
+    "session": {
+      "name": null,
+      "source": "none"
+    },
+    "skipped": 0,
+    "source": "points",
+    "started": "<time>",
+    "state": "completed",
+    "state_changing": 0,
+    "statuses": [
+      {
+        "count": 100,
+        "status": 200
+      }
+    ],
+    "step": null,
+    "units": 103,
+    "units_left": null,
+    "unknown": 0,
+    "within_ceiling": null
+  }
+}
