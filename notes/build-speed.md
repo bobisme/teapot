@@ -1044,4 +1044,28 @@ row. `START_ROW_WAIT` stays 5 s: refusing is safe (nothing was sent; the end
 row `not-recorded` follows) and is the signal that the writer cannot keep
 up.
 
-**On the runner:** to be filled by the lead after the next CI run.
+**On the runner (the lead, 2026-11-23).** CI run 45241488528 (main
+`d8970634`, the first with this change): green, no `job-not-recorded`.
+
+| | Before (run 45239884428, `b578f81e`) | After |
+|---|---|---|
+| exit tests, job | 364 s | 312 s |
+| exit tests, nextest Summary | 330 s | 266 s |
+| `m5_exit` | 330 s | 266 s |
+| false-positive tests over 60 s | 3 (130 s, 154 s, 161 s) | none |
+| tests 1/2, 2/2, jobs | 243 s, 299 s | 319 s, 290 s |
+| build tests, job | 531 s | 628 s |
+
+- The job is bounded by `m5_exit` alone, as projected (5.2 to 6.4 min
+  projected; 5.2 min measured), and that test is faster with one
+  false-positive test beside it than with all of them.
+- One green run does not prove the refusal gone: the old layout failed two
+  runs of four (45205975206, 45209076421) and passed two (45171217225,
+  45239884428). The evidence is the measured start-row wait (under 0.5 s
+  of 5 s at the runner's speed) and that no false-positive test is slow on
+  the runner any more. If `job-not-recorded` appears again in this job, the
+  next step is bn-111t (the writer's one control slot).
+- Push to green in this run: the build (628 s) plus the longer slice
+  (319 s), about 16 min; the exit job is no longer the long one after the
+  build. The build job varied 444 to 628 s over the day's runs and is now
+  the part to cut.
