@@ -126,6 +126,17 @@ pub fn unavailable() -> Option<String> {
     (!ok).then(|| "unprivileged user, network, PID and mount namespaces are refused".to_owned())
 }
 
+/// A lab that cannot run here skips with a note, except under
+/// `just browser-tests` (`TEAPOT_BROWSER_TESTS` set), where a skip would pass
+/// for a run that checked nothing: there it fails.
+fn skip_or_fail(lab: &str, why: &str) {
+    assert!(
+        std::env::var_os("TEAPOT_BROWSER_TESTS").is_none(),
+        "{lab} cannot run here: {why}"
+    );
+    eprintln!("SKIP {lab}: {why}");
+}
+
 fn id_of(flag: &str) -> String {
     let out = Command::new("id").arg(flag).output().expect("id");
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
@@ -695,7 +706,7 @@ fn flows_where<'a>(result: &'a Value, f: impl Fn(&[Value]) -> bool + 'a) -> Vec<
 )]
 fn real_chromium_in_a_private_network() {
     if let Some(why) = unavailable() {
-        eprintln!("SKIP interop_lab: {why}");
+        skip_or_fail("interop_lab", &why);
         return;
     }
     let dir = run_lab(
@@ -1186,7 +1197,7 @@ fn playpen_unavailable() -> Option<String> {
 #[ignore = "drives a real Chromium under the real playpen"]
 fn real_chromium_under_playpen() {
     if let Some(why) = playpen_unavailable() {
-        eprintln!("SKIP interop_lab playpen: {why}");
+        skip_or_fail("interop_lab playpen", &why);
         return;
     }
     let dir = run_lab(

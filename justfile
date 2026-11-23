@@ -49,6 +49,15 @@ lua-bench:
 lua-faults-slow:
     cargo test -p teapot-engine --locked --test lab lua_faults -- --ignored
 
+# bn-1z1b (notes/browser-tests.md): the `#[ignore]`d real-Chromium tests, found by
+# the name rule `real_chromium_` (a guard test in `just check` keeps the rule
+# whole). Headless, sandbox on, loopback or a private network namespace; about
+# 5 minutes warm. Fails with no Chromium, on a failing test, and on a test this
+# machine cannot run (BROWSER_TESTS_ALLOW_UNSUPPORTED=1 accepts that). The M5
+# exit runs it. Not part of `check`.
+browser-tests:
+    scripts/browser-tests.sh
+
 # Build every fuzz target (stable toolchain, no sanitizer) so they cannot rot. Needs cargo-fuzz.
 fuzz-build:
     cd crates/teapot-core && cargo fuzz build -s none --target "$(rustc -vV | sed -n 's/^host: //p')"

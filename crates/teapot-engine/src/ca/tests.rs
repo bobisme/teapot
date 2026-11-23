@@ -1061,10 +1061,10 @@ fn many_ed25519_leaves_all_have_one_length() {
 /// Serves minted leaves on loopback to curl, and to Chromium when
 /// `TEAPOT_CHROME` names a `chrome-headless-shell` binary (it must support
 /// `--dump-dom` and exit; Chrome's own `--headless=new` does not). Run with
-/// `cargo test -p teapot-engine --lib ca::tests::real_clients -- --ignored`.
+/// `cargo test -p teapot-engine --lib ca::tests::real_chromium_and_curl -- --ignored`.
 #[test]
 #[ignore = "runs curl, and Chromium when TEAPOT_CHROME is set"]
-fn real_clients_accept_leaves_for_a_name_and_a_bare_ip() {
+fn real_chromium_and_curl_accept_leaves_for_a_name_and_a_bare_ip() {
     use std::io::{Read as _, Write as _};
     use std::process::Command;
 
