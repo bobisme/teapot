@@ -32,7 +32,13 @@ die() {
 }
 
 # --- A Chromium (hard failure: no browser, no run) -------------------------
-pw="${PLAYWRIGHT_BROWSERS_PATH:-${HOME:-}/.cache/ms-playwright}"
+if [[ ${PLAYWRIGHT_BROWSERS_PATH:-} == /* ]]; then
+    pw=$PLAYWRIGHT_BROWSERS_PATH
+elif [[ ${HOME:-} == /* ]]; then
+    pw=$HOME/.cache/ms-playwright
+else
+    pw=
+fi
 chromium_found=
 shopt -s nullglob
 if [ -n "${BROWSER_TESTS_CHROMIUM:-}" ]; then
@@ -47,22 +53,21 @@ if [ -n "${BROWSER_TESTS_CHROMIUM:-}" ]; then
     ln -sfn "$BROWSER_TESTS_CHROMIUM" "$PWD/target/browser-tests/bin/chromium"
     export PATH="$PWD/target/browser-tests/bin:$PATH"
 else
-    # The newest Playwright revision (as teapot's discovery picks it), unless one is on PATH.
-    for c in $(printf '%s\n' "$pw"/chromium-*/chrome-linux64/chrome "$pw"/chromium-*/chrome-linux/chrome | sort -V); do
-        [ -x "$c" ] && chromium_found=$c
-    done
-    for n in chromium chromium-browser google-chrome google-chrome-stable chrome brave-browser microsoft-edge; do
-        command -v "$n" >/dev/null 2>&1 && chromium_found=$(command -v "$n")
-    done
+    # Ask the engine's Rust discovery implementation using this process's environment.
+    if ! chromium_found=$(cargo run --quiet --locked -p teapot-engine --example browser-discover); then
+        die "teapot browser discovery failed (see cargo diagnostics above); nothing was run."
+    fi
 fi
-[ -n "$chromium_found" ] || die "no Chromium found. Install one: \`npx playwright install chromium chromium-headless-shell\` (into $pw), or put chromium on PATH. Nothing was run."
+[ -n "$chromium_found" ] || die "teapot browser discovery returned no path; nothing was run."
 echo "browser-tests: Chromium: $chromium_found"
 command -v cargo-nextest >/dev/null 2>&1 || die "needs cargo-nextest: cargo install cargo-nextest --locked"
 
 # The chrome-headless-shell the CA test also drives, when Playwright has one.
-for s in "$pw"/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell; do
-    [ -x "$s" ] && export TEAPOT_CHROME=$s
-done
+if [ -n "$pw" ]; then
+    for s in "$pw"/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell; do
+        [ -x "$s" ] && export TEAPOT_CHROME=$s
+    done
+fi
 
 # --- What this machine cannot run (reported, never skipped silently) -------
 unsupported=()   # "test-name-substring|reason"

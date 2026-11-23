@@ -153,3 +153,17 @@ fn the_name_rule_appears_in_the_recipe_and_the_notes() {
         "no browser-tests recipe"
     );
 }
+
+#[test]
+fn browser_test_preflight_uses_the_engine_discovery_example() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let script = fs::read_to_string(root.join("scripts/browser-tests.sh")).expect("recipe");
+    assert!(
+        script.contains("cargo run --quiet --locked -p teapot-engine --example browser-discover"),
+        "browser-tests.sh must ask teapot-engine's Rust discovery"
+    );
+    assert!(
+        !script.contains("browser-tests-discover.sh"),
+        "do not duplicate the engine's executable discovery in shell"
+    );
+}
