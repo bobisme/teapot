@@ -1107,8 +1107,45 @@ and body counts per hook 1 to 0, UTS46 passes 4 to 0, `sitemap show --filter`
 from more than 900 s to 0.5 s on the big corpus. Their timings were taken
 under load.
 
-**Quiet-machine `just lua-bench` (the lead, no workers running): PLACE FOR THE
-LEAD'S RUN.**
+**`just lua-bench` on a quieter machine (the lead, 2026-11-23, main at
+`fa03022d`, which is M5 complete; release build).** The load average was 5.5
+when it started; the benchmark's own 50 connections and load generator hold
+it at 10 to 13, and another build began during the last round (load 19 to
+29), so round 2 is disturbed. It is the quietest run this record has, not a
+silent machine.
+
+- Instruction limiter (`limiter_bench`): overhead 105 % at 10 loop
+  iterations, 120 % at 250, 150 % at 25,000 and 250,000 (bare 868 us against
+  limited 2,171 us for 250,000).
+- Hook round trip (empty hook, no flow), three rounds: back to back p50 3.0
+  to 3.3 us, p95 3.7 to 3.8 us, p99 4.6 to 4.7 us; paced at 1 ms p50 6.8 to
+  8.4 us, p95 16 to 21 us, p99 22 to 34 us. The M3 record had p95 4.0 to
+  7.6 us back to back.
+- Proxied requests (6 s a run, 3 rounds, 50 connections; added latency at one
+  connection):
+
+  | Scenario | Median req/s | Best req/s | CPU us/req | p50 / p95 us, best round |
+  |---|---|---|---|---|
+  | no-script | 7,649 | 8,688 | 285 | 34 / 87 |
+  | five-unmatched | 8,788 | 9,116 | 214 | 38 / 89 |
+  | empty-1 | 9,127 | 9,599 | 223 | 52 / 96 |
+  | reads-headers | 9,032 | 9,095 | 246 | 51 / 97 |
+  | edits-header | 6,848 | 7,920 | 288 | 62 / 155 |
+  | edits-body | 9,696 | 9,964 | 232 | 54 / 104 |
+  | five-empty | 9,120 | 9,632 | 238 | 50 / 96 |
+  | five-edit | 7,536 | 8,191 | 296 | 70 / 128 |
+
+  What it does and does not show: `no-script` spread 48 % between rounds
+  (its round 2 ran at 5,011 req/s under the other build), so its median is
+  the disturbed one and the "vs none" percentages of this run mean nothing;
+  compare absolute numbers instead. The scripted scenarios run at 7,500 to
+  9,700 req/s, the same band as the M3 record (no-script 9,213, five-edit
+  8,137 median) and the M4 pair of runs (no-script 8,066 to 9,188 median):
+  no regression is visible from M3 through M5 at this resolution. A matching
+  hook adds about 15 to 20 us at p50 over no script on one connection; an
+  edit that re-serialises the request adds about 30 us at p50 and 70 us at
+  p95. A figure finer than that needs a machine with nothing else on it,
+  which this workstation was not at any point of M4 or M5.
 
 ## 13. What the dry runs leave for phase 2
 
