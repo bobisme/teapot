@@ -363,10 +363,19 @@ fn a_thousand_flows_during_twenty_reloads_see_the_old_or_the_new_hooks() {
         let done = Arc::clone(&reloads_done);
         std::thread::spawn(move || {
             on_runtime(async |cx| {
+                // Each flow with whether the last reload had returned before
+                // it was matched. A flow matched before then may run the
+                // previous set's hooks (it runs "the set it was matched in,
+                // or the one that replaced it", teapot_lua::loader), so only
+                // a flow matched after it is bound to the last revision; the
+                // loop ends after at least one such flow (bn-3j6h).
                 let mut seen = Vec::new();
-                while ran.load(Ordering::Relaxed) < FLOWS || !done.load(Ordering::Acquire) {
-                    seen.push(trace(cx, &lua).await);
-                    ran.fetch_add(1, Ordering::Relaxed);
+                loop {
+                    let after_reloads = done.load(Ordering::Acquire);
+                    seen.push((after_reloads, trace(cx, &lua).await));
+                    if ran.fetch_add(1, Ordering::Relaxed) + 1 >= FLOWS && after_reloads {
+                        break;
+                    }
                 }
                 seen
             })
@@ -393,13 +402,21 @@ fn a_thousand_flows_during_twenty_reloads_see_the_old_or_the_new_hooks() {
     assert!(seen.len() as u64 >= FLOWS);
     let old = "old-a;old-b;";
     let new = "new-a;new-b;";
-    let bad: Vec<&String> = seen.iter().filter(|t| *t != old && *t != new).collect();
+    let bad: Vec<&String> = seen
+        .iter()
+        .map(|(_, t)| t)
+        .filter(|t| *t != old && *t != new)
+        .collect();
     assert!(bad.is_empty(), "flows saw neither or both: {bad:?}");
-    // Both revisions ran, and the last flows saw the last revision.
-    assert!(seen.iter().any(|t| t == old) && seen.iter().any(|t| t == new));
-    assert_eq!(
-        seen.last().map(String::as_str),
-        Some(if mark(RELOADS) == "old" { old } else { new })
+    // Both revisions ran, and every flow matched after the last reload
+    // returned saw the last revision (the loop ends with one: at least one).
+    assert!(seen.iter().any(|(_, t)| t == old) && seen.iter().any(|(_, t)| t == new));
+    let last = if mark(RELOADS) == "old" { old } else { new };
+    let after: Vec<&String> = seen.iter().filter(|(a, _)| *a).map(|(_, t)| t).collect();
+    assert!(!after.is_empty() && seen.last().is_some_and(|(a, _)| *a));
+    assert!(
+        after.iter().all(|t| *t == last),
+        "after the reloads: {after:?}"
     );
     // The reloads happened while the flows ran.
     let before_last = seen.len() as u64 - 1;
