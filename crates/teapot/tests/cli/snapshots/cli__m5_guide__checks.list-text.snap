@@ -53,4 +53,5 @@ transport.form-http                   passive  medium    bundled  enabled  stand
 transport.mixed-content               passive  medium    bundled  enabled  standard  passive-transport      -
 traversal.file                        active   high      bundled  enabled  standard  active-path-traversal  -
 xss.reflected                         active   medium    bundled  enabled  quick     active-xss             -
+xxe.inband                            active   high      bundled  enabled  standard  active-xxe             -
 Next: teapot checks show authz.idor --project <root>/p

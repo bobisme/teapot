@@ -184,7 +184,8 @@ expression: body
         "redirect.open",
         "ssti.arith",
         "traversal.file",
-        "xss.reflected"
+        "xss.reflected",
+        "xxe.inband"
       ],
       "classes": [
         "query",

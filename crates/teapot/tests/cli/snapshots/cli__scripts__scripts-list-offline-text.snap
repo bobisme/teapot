@@ -16,6 +16,7 @@ active-xss             bundled  not-loaded  -      0      0       -       no eng
 active-oscmd           bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
 active-ssti            bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
 active-path-traversal  bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
+active-xxe             bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
 active-redirect-crlf   bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
 active-host-cors       bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
 active-exposed         bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded

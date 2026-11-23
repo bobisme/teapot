@@ -9,6 +9,8 @@ mod active_redirect;
 mod active_oscmd;
 // bn-1yet: the bundled reflected-XSS check through a real scan.
 mod active_xss;
+// bn-3bdi: the bundled in-band XXE check through a real scan.
+mod active_xxe;
 // bn-3vn4: the bundled host-header and CORS checks through a real scan.
 mod active_host_cors;
 // bn-4xv0: the bundled SSTI arithmetic check through a real scan.
