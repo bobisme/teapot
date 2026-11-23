@@ -45,9 +45,21 @@ slow-timeout = { period = "120s", terminate-after = 5 }
 # bn-1ud0: the false-positive suite took up to 191 s on the CI runner when it
 # shared a slice (lab `the_vulnerable_section_reports_exactly_the_catalogue`);
 # the same 10-minute hang guard as the exit demonstration it now runs beside.
+#
+# bn-2mxs: AND HALF THE TEST THREADS EACH, so on the CI runner (the `ci`
+# profile: 8 threads on 2 vCPUs) one of them runs at a time beside m5_exit
+# (1 + 4 of 8; a second needs 4 more). Several are wide inside (the clean
+# controls start 7 engines and 48 scans at once; each jitter test 50 scans):
+# all of them at once on 2 vCPUs held job start rows up to 2.2 s at the
+# runner's speed (measured, notes/build-speed.md), and on the runner past
+# the engine's 5 s (`job-not-recorded`, CI runs 45205975206, 45209076421).
+# One at a time: 0.6 s, and the job is still bounded by m5_exit (a
+# latency-bound scan, 8 CPU-s). On the 64-thread workstation 16 fit at once:
+# no change. Nextest clamps it to the thread count on a smaller machine.
 [[profile.default.overrides]]
 filter = 'test(/^m5_false_positives::/)'
 slow-timeout = { period = "120s", terminate-after = 5 }
+threads-required = 4
 
 [profile.ci]
 test-threads = 8

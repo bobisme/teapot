@@ -2406,3 +2406,95 @@ fn measure_the_start_of_a_job_with_the_real_row_writer() {
         took[STARTS - 1]
     );
 }
+
+/// bn-2mxs: the job row thread (`WriterRecords`) takes every row write
+/// queued behind the one it is making in its next trip to the store writer,
+/// not a trip each. On a 2-vCPU CI runner a burst of scan starts waited a
+/// trip per row ahead of it, and start rows passed [`START_ROW_WAIT`]
+/// (`job-not-recorded`). Here the writer is held by a job of the test while
+/// 100 starts, a counters write and an end are queued: once it is released
+/// all of them are written, in order (the end lands after its start), in at
+/// most two trips (the one already waiting and one for the rest). One trip
+/// a row would be 102. No time is measured.
+#[test]
+fn queued_job_rows_go_to_the_store_writer_in_one_trip() {
+    const STARTS: u64 = 100;
+    let store = Store::start();
+    let capture = store.handle();
+    let records =
+        teapot_engine::jobs::WriterRecords::start(capture.clone()).expect("the jobs thread");
+    let (held_tx, held) = std::sync::mpsc::channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let capture = capture.clone();
+        std::thread::spawn(move || {
+            capture.run_on_writer(move |_, _, _, _| {
+                held_tx.send(()).expect("held");
+                released.recv().expect("released");
+            })
+        })
+    };
+    held.recv().expect("the writer runs the test's job");
+
+    let job = |id: u64| NewJob {
+        id,
+        kind: "scan".to_owned(),
+        instance: "rows-test".to_owned(),
+        started_at: fixed_time(),
+        session: None,
+        scope: json!([]),
+        settings: json!({}),
+        pass: None,
+        max_requests: None,
+        max_time: None,
+    };
+    let starts: Vec<RowAck> = (1..=STARTS)
+        .map(|id| records.write_acked(RecordOp::Start(Box::new(job(id)))))
+        .collect();
+    records.write(RecordOp::Counters {
+        id: 1,
+        counters: teapot_store::jobs::JobCounters::default(),
+    });
+    let end = records.write_acked(RecordOp::Finish {
+        id: 1,
+        end: Box::new(teapot_store::jobs::JobEnd {
+            state: teapot_store::jobs::JobState::Completed,
+            ended_at: fixed_time(),
+            reason: None,
+            result: json!({}),
+            counters: teapot_store::jobs::JobCounters::default(),
+        }),
+    });
+    assert!(
+        starts.iter().chain([&end]).all(|a| a.result().is_none()),
+        "nothing is written while the writer is held"
+    );
+
+    release.send(()).expect("release");
+    holder.join().expect("holder").expect("the test's job ran");
+    assert!(records.flush(Duration::from_secs(30)), "every row applied");
+    for (id, ack) in (1..).zip(starts.iter().chain([&end])) {
+        assert_eq!(ack.result(), Some(Ok(())), "row {id}");
+    }
+    assert_eq!(records.failures(), 0);
+    assert!(
+        records.trips() <= 2,
+        "{} trips for {} queued rows",
+        records.trips(),
+        STARTS + 2
+    );
+    let states = capture
+        .run_on_writer(|conn, _, _, _| {
+            (1..=STARTS)
+                .map(|id| {
+                    teapot_store::jobs::get(conn, id)
+                        .expect("read")
+                        .expect("a row")
+                        .state
+                })
+                .collect::<Vec<_>>()
+        })
+        .expect("read on the writer");
+    assert_eq!(states[0], "completed");
+    assert!(states[1..].iter().all(|s| s == "running"), "{states:?}");
+}

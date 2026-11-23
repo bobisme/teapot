@@ -16,6 +16,14 @@
 //! what is queued: engine teardown calls it after it ended every job.
 //! [`MemoryRecords`] keeps rows in memory with the same rules, for tests.
 //!
+//! bn-2mxs: the thread applies every write queued at the time (at most
+//! [`OPS_PER_TRIP`]) in ONE trip to the store writer, in order, each write
+//! on its own as before. A trip waits for the writer's one slot and for the
+//! batch in front of it; with a trip per write, a burst of starts (a scan of
+//! several hosts) waited one trip per row ahead of it, and on a 2-vCPU CI
+//! runner a start row passed [`crate::jobs::START_ROW_WAIT`] in that queue.
+//! Now a row waits for at most the trip being made and its own.
+//!
 //! # A row that must be readable: its acknowledgement
 //!
 //! [`JobRecords::write_acked`] queues like `write` and gives a [`RowAck`]
@@ -168,6 +176,10 @@ impl RowAck {
     }
 }
 
+/// Most row writes the `teapot-jobs` thread applies in one trip to the
+/// store writer (bn-2mxs, module docs).
+pub const OPS_PER_TRIP: usize = 256;
+
 enum Msg {
     Op(RecordOp, Option<RowAck>),
     Flush(SyncSender<()>),
@@ -178,12 +190,14 @@ pub struct WriterRecords {
     tx: Mutex<Sender<Msg>>,
     capture: CaptureHandle,
     failures: Arc<AtomicU64>,
+    trips: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for WriterRecords {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WriterRecords")
             .field("failures", &self.failures.load(Ordering::Relaxed))
+            .field("trips", &self.trips.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
 }
@@ -198,16 +212,26 @@ impl WriterRecords {
     pub fn start(capture: CaptureHandle) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::channel();
         let failures = Arc::new(AtomicU64::new(0));
+        let trips = Arc::new(AtomicU64::new(0));
         let thread_capture = capture.clone();
         let thread_failures = Arc::clone(&failures);
+        let thread_trips = Arc::clone(&trips);
         std::thread::Builder::new()
             .name("teapot-jobs".to_owned())
-            .spawn(move || apply_loop(&rx, &thread_capture, &thread_failures))?;
+            .spawn(move || apply_loop(&rx, &thread_capture, &thread_failures, &thread_trips))?;
         Ok(Self {
             tx: Mutex::new(tx),
             capture,
             failures,
+            trips,
         })
+    }
+
+    /// Trips made to the store writer so far: one for each run of queued
+    /// row writes, not one for each write (module docs).
+    #[must_use]
+    pub fn trips(&self) -> u64 {
+        self.trips.load(Ordering::Relaxed)
     }
 
     fn send(&self, msg: Msg) -> bool {
@@ -219,32 +243,74 @@ impl WriterRecords {
     }
 }
 
-fn apply_loop(rx: &Receiver<Msg>, capture: &CaptureHandle, failures: &AtomicU64) {
-    while let Ok(msg) = rx.recv() {
+fn apply_loop(
+    rx: &Receiver<Msg>,
+    capture: &CaptureHandle,
+    failures: &AtomicU64,
+    trips: &AtomicU64,
+) {
+    let mut next = None;
+    loop {
+        let msg = match next.take() {
+            Some(msg) => msg,
+            None => match rx.recv() {
+                Ok(msg) => msg,
+                Err(_) => return,
+            },
+        };
         match msg {
             Msg::Flush(done) => {
                 let _ = done.try_send(());
             }
             Msg::Op(op, ack) => {
-                let what = match &op {
-                    RecordOp::Start(_) => "start",
-                    RecordOp::Counters { .. } => "counters",
-                    RecordOp::Finish { .. } => "end",
-                };
-                let applied = capture.run_on_writer(move |conn, _, _, _| apply(conn, &op));
-                let error = match applied {
-                    Ok(Ok(())) => None,
-                    Ok(Err(e)) => Some(e.to_string()),
-                    Err(e) => Some(e.to_string()),
-                };
-                if let Some(error) = &error {
-                    failures.fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!(%error, what, "a job row was not written");
+                // bn-2mxs: every write queued behind this one goes in the
+                // same trip, in order, up to a flush or OPS_PER_TRIP.
+                let mut ops = vec![(op, ack)];
+                while ops.len() < OPS_PER_TRIP {
+                    match rx.try_recv() {
+                        Ok(Msg::Op(op, ack)) => ops.push((op, ack)),
+                        Ok(flush) => {
+                            next = Some(flush);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
                 }
-                if let Some(ack) = ack {
-                    ack.settle(error.map_or(Ok(()), Err));
-                }
+                apply_trip(ops, capture, failures);
+                trips.fetch_add(1, Ordering::Relaxed);
             }
+        }
+    }
+}
+
+/// Applies `ops` in order in one trip to the store writer, each on its own
+/// (one failing does not stop the next), and settles their acknowledgements.
+fn apply_trip(ops: Vec<(RecordOp, Option<RowAck>)>, capture: &CaptureHandle, failures: &AtomicU64) {
+    let (ops, acks): (Vec<RecordOp>, Vec<Option<RowAck>>) = ops.into_iter().unzip();
+    let whats: Vec<&'static str> = ops
+        .iter()
+        .map(|op| match op {
+            RecordOp::Start(_) => "start",
+            RecordOp::Counters { .. } => "counters",
+            RecordOp::Finish { .. } => "end",
+        })
+        .collect();
+    let applied = capture.run_on_writer(move |conn, _, _, _| {
+        ops.iter()
+            .map(|op| apply(conn, op).map_err(|e| e.to_string()))
+            .collect::<Vec<_>>()
+    });
+    let results = match applied {
+        Ok(results) => results,
+        Err(e) => vec![Err(e.to_string()); whats.len()],
+    };
+    for ((what, result), ack) in whats.into_iter().zip(results).zip(acks) {
+        if let Err(error) = &result {
+            failures.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(%error, what, "a job row was not written");
+        }
+        if let Some(ack) = ack {
+            ack.settle(result);
         }
     }
 }
