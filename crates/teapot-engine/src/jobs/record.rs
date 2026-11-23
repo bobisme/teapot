@@ -295,7 +295,7 @@ fn apply_trip(ops: Vec<(RecordOp, Option<RowAck>)>, capture: &CaptureHandle, fai
             RecordOp::Finish { .. } => "end",
         })
         .collect();
-    let applied = capture.run_on_writer(move |conn, _, _, _| {
+    let applied = capture.run_priority_on_writer(move |conn, _, _, _| {
         ops.iter()
             .map(|op| apply(conn, op).map_err(|e| e.to_string()))
             .collect::<Vec<_>>()

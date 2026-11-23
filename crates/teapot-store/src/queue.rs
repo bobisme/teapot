@@ -151,14 +151,27 @@ struct State {
     /// committed.
     in_flight_since: Option<Instant>,
     /// Control calls waiting to run between batches (bn-ndu: garbage
-    /// collection; bn-2r0: an index batch). At most one of each kind.
-    control: Vec<Control>,
+    /// collection; bn-2r0: an index batch). Jobs are FIFO, except job-row
+    /// writes are served before ordinary jobs. Other kinds have one slot.
+    control: VecDeque<QueuedControl>,
+    next_control: u64,
+    job_waiters: VecDeque<(u64, Waker)>,
+    priority_waiters: VecDeque<(u64, Waker)>,
+    /// Give queued capture a batch after an ordinary control trip.
+    last_was_control: bool,
+    priority_streak: usize,
     /// Number of the last item the writer has taken (items are numbered
     /// from 1 in acceptance order; bn-32s).
     taken: u64,
     /// bn-2ybe: the highest mark someone waits on ([`CommitMark::hurry`]).
     /// Once the writer has applied it, the open batch commits at once.
     hurried: u64,
+}
+
+#[derive(Debug)]
+struct QueuedControl {
+    id: u64,
+    control: Control,
 }
 
 /// Counters the writer updates; read by [`crate::writer::WriterStats`].
@@ -200,12 +213,20 @@ pub(crate) struct Shared {
     watchers: Mutex<Vec<Weak<dyn CommitWatch>>>,
 }
 
+/// Bound queued closures independently of capture records. Priority has its
+/// own reservation so a full ordinary queue cannot delay job-row admission.
+pub(crate) const MAX_CONTROL_JOBS: usize = 1024;
+const MAX_PRIORITY_JOBS: usize = 32;
+
 /// A snapshot of the queue for status.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Depth {
     pub(crate) records: usize,
     pub(crate) bytes: usize,
     pub(crate) oldest: Option<Duration>,
+    pub(crate) control_jobs: usize,
+    pub(crate) priority_jobs: usize,
+    pub(crate) waiting_jobs: usize,
 }
 
 /// What [`Shared::wait_for_work`] saw.
@@ -244,7 +265,12 @@ impl Shared {
                 intake: Intake::Open,
                 room_waiters: Vec::new(),
                 in_flight_since: None,
-                control: Vec::new(),
+                control: VecDeque::new(),
+                next_control: 0,
+                job_waiters: VecDeque::new(),
+                priority_waiters: VecDeque::new(),
+                last_was_control: false,
+                priority_streak: 0,
                 taken: 0,
                 hurried: 0,
             }),
@@ -316,6 +342,7 @@ impl Shared {
         if n == 0 {
             return 0;
         }
+        state.last_was_control = false;
         if state.in_flight_since.is_none() {
             state.in_flight_since = state.items.front().map(|q| q.at);
         }
@@ -341,7 +368,10 @@ impl Shared {
     pub(crate) fn wait_for_work(&self, deadline: Option<Instant>) -> Wait {
         let mut state = lock(&self.state);
         loop {
-            if deadline.is_none() && !state.control.is_empty() {
+            if deadline.is_none()
+                && !state.control.is_empty()
+                && (state.items.is_empty() || !state.last_was_control)
+            {
                 return Wait::Control;
             }
             if deadline.is_some()
@@ -379,29 +409,237 @@ impl Shared {
     }
 
     /// Leaves `control` for the writer to run between batches. Refused (and
-    /// handed back) when the writer is not accepting records or a control
-    /// call of the same kind is still waiting.
+    /// handed back) when the writer is not accepting records or a non-job
+    /// control call of the same kind is still waiting.
     pub(crate) fn request(&self, control: Control) -> Result<(), Control> {
+        self.request_identified(control).map(|_| ())
+    }
+
+    pub(crate) fn request_identified(&self, control: Control) -> Result<u64, Control> {
         let mut state = lock(&self.state);
         let kind = std::mem::discriminant(&control);
+        let job_limit = match &control {
+            Control::Job(_) => Some((MAX_CONTROL_JOBS, false)),
+            Control::PriorityJob(_) => Some((MAX_PRIORITY_JOBS, true)),
+            _ => None,
+        };
         if !matches!(state.intake, Intake::Open)
-            || state
-                .control
-                .iter()
-                .any(|c| std::mem::discriminant(c) == kind)
+            || (matches!(control, Control::Job(_)) && !state.job_waiters.is_empty())
+            || (matches!(control, Control::PriorityJob(_)) && !state.priority_waiters.is_empty())
+            || job_limit.is_some_and(|(limit, priority)| {
+                state
+                    .control
+                    .iter()
+                    .filter(|c| {
+                        if priority {
+                            matches!(c.control, Control::PriorityJob(_))
+                        } else {
+                            matches!(c.control, Control::Job(_))
+                        }
+                    })
+                    .count()
+                    >= limit
+            })
+            || (!matches!(control, Control::Job(_) | Control::PriorityJob(_))
+                && state
+                    .control
+                    .iter()
+                    .any(|c| std::mem::discriminant(&c.control) == kind))
         {
             return Err(control);
         }
-        state.control.push(control);
+        let priority = matches!(control, Control::PriorityJob(_));
+        let id = state.next_control;
+        let Some(next) = id.checked_add(1) else {
+            return Err(control);
+        };
+        state.next_control = next;
+        let queued = QueuedControl { id, control };
+        if priority {
+            let after_priority = state
+                .control
+                .iter()
+                .take_while(|c| matches!(c.control, Control::PriorityJob(_)))
+                .count();
+            state.control.insert(after_priority, queued);
+        } else {
+            state.control.push_back(queued);
+        }
         drop(state);
         self.work.notify_all();
-        Ok(())
+        Ok(id)
+    }
+
+    /// FIFO admission within each class. `ticket` is retained
+    /// across polls, and must be cancelled if the future is dropped.
+    pub(crate) fn poll_job_admission(
+        &self,
+        ticket: &mut Option<u64>,
+        job: &mut Option<Control>,
+        waker: &Waker,
+    ) -> Poll<Result<u64, Control>> {
+        let mut state = lock(&self.state);
+        if !matches!(state.intake, Intake::Open) {
+            return Poll::Ready(Err(job.take().expect("job awaiting admission")));
+        }
+        let priority = matches!(job, Some(Control::PriorityJob(_)));
+        let id = if let Some(id) = *ticket {
+            id
+        } else {
+            let id = state.next_control;
+            let Some(next) = id.checked_add(1) else {
+                return Poll::Ready(Err(job.take().expect("job awaiting admission")));
+            };
+            state.next_control = next;
+            if priority {
+                &mut state.priority_waiters
+            } else {
+                &mut state.job_waiters
+            }
+            .push_back((id, waker.clone()));
+            *ticket = Some(id);
+            id
+        };
+        let waiters = if priority {
+            &mut state.priority_waiters
+        } else {
+            &mut state.job_waiters
+        };
+        let position = waiters
+            .iter()
+            .position(|(waiting, _)| *waiting == id)
+            .expect("admission ticket");
+        waiters[position].1.clone_from(waker);
+        let jobs = state
+            .control
+            .iter()
+            .filter(|item| {
+                if priority {
+                    matches!(item.control, Control::PriorityJob(_))
+                } else {
+                    matches!(item.control, Control::Job(_))
+                }
+            })
+            .count();
+        let limit = if priority {
+            MAX_PRIORITY_JOBS
+        } else {
+            MAX_CONTROL_JOBS
+        };
+        if position != 0 || jobs >= limit {
+            return Poll::Pending;
+        }
+        if priority {
+            &mut state.priority_waiters
+        } else {
+            &mut state.job_waiters
+        }
+        .pop_front();
+        *ticket = None;
+        let queued = QueuedControl {
+            id,
+            control: job.take().expect("job awaiting admission"),
+        };
+        if priority {
+            let position = state
+                .control
+                .iter()
+                .take_while(|q| matches!(q.control, Control::PriorityJob(_)))
+                .count();
+            state.control.insert(position, queued);
+        } else {
+            state.control.push_back(queued);
+        }
+        let waiters = if priority {
+            &state.priority_waiters
+        } else {
+            &state.job_waiters
+        };
+        let next = (jobs + 1 < limit)
+            .then(|| waiters.front().map(|(_, w)| w.clone()))
+            .flatten();
+        drop(state);
+        self.work.notify_one();
+        if let Some(waker) = next {
+            waker.wake();
+        }
+        Poll::Ready(Ok(id))
+    }
+
+    pub(crate) fn cancel_job_waiter(&self, id: u64, priority: bool) {
+        let wake = {
+            let mut state = lock(&self.state);
+            let waiters = if priority {
+                &mut state.priority_waiters
+            } else {
+                &mut state.job_waiters
+            };
+            if let Some(position) = waiters.iter().position(|(waiting, _)| *waiting == id) {
+                waiters.remove(position);
+            }
+            waiters.front().map(|(_, w)| w.clone())
+        };
+        if let Some(waker) = wake {
+            waker.wake();
+        }
+    }
+
+    /// Remove a still-queued call; an already-taken call continues.
+    pub(crate) fn cancel_control(&self, id: u64) {
+        let (removed, wake, priority_wake) = {
+            let mut state = lock(&self.state);
+            let removed = state
+                .control
+                .iter()
+                .position(|item| item.id == id)
+                .and_then(|index| state.control.remove(index));
+            (
+                removed,
+                state.job_waiters.front().map(|(_, w)| w.clone()),
+                state.priority_waiters.front().map(|(_, w)| w.clone()),
+            )
+        };
+        drop(removed);
+        if let Some(waker) = wake {
+            waker.wake();
+        }
+        if let Some(waker) = priority_wake {
+            waker.wake();
+        }
     }
 
     /// The waiting control call, if any.
     pub(crate) fn take_control(&self) -> Option<Control> {
         let mut state = lock(&self.state);
-        (!state.control.is_empty()).then(|| state.control.remove(0))
+        // Bound consecutive row trips when ordinary controls are waiting.
+        let next = if state.priority_streak >= 4 {
+            state
+                .control
+                .iter()
+                .position(|c| !matches!(c.control, Control::PriorityJob(_)))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let control = state.control.remove(next);
+        if let Some(queued) = &control {
+            state.last_was_control = true;
+            if matches!(queued.control, Control::PriorityJob(_)) {
+                state.priority_streak = state.priority_streak.saturating_add(1);
+            } else {
+                state.priority_streak = 0;
+            }
+        }
+        let wake = state.job_waiters.front().map(|(_, w)| w.clone());
+        let priority_wake = state.priority_waiters.front().map(|(_, w)| w.clone());
+        drop(state);
+        if let Some(waker) = wake {
+            waker.wake();
+        }
+        if let Some(waker) = priority_wake {
+            waker.wake();
+        }
+        control.map(|queued| queued.control)
     }
 
     /// bn-2ybe: someone waits for the records up to `seq` to commit; wakes
@@ -446,7 +684,9 @@ impl Shared {
         if matches!(state.intake, Intake::Open) {
             state.intake = Intake::Stopping;
         }
-        let waiters = std::mem::take(&mut state.room_waiters);
+        let mut waiters = std::mem::take(&mut state.room_waiters);
+        waiters.extend(state.job_waiters.iter().map(|(_, w)| w.clone()));
+        waiters.extend(state.priority_waiters.iter().map(|(_, w)| w.clone()));
         // Dropping a control call tells its caller the writer is gone.
         let control = std::mem::take(&mut state.control);
         drop(state);
@@ -466,7 +706,9 @@ impl Shared {
         state.items.clear();
         state.bytes = 0;
         state.in_flight_since = None;
-        let waiters = std::mem::take(&mut state.room_waiters);
+        let mut waiters = std::mem::take(&mut state.room_waiters);
+        waiters.extend(state.job_waiters.iter().map(|(_, w)| w.clone()));
+        waiters.extend(state.priority_waiters.iter().map(|(_, w)| w.clone()));
         let control = std::mem::take(&mut state.control);
         drop(state);
         drop(control);
@@ -495,6 +737,13 @@ impl Shared {
             records: state.items.len(),
             bytes: state.bytes,
             oldest: oldest.map(|at| at.elapsed()),
+            control_jobs: state.control.len(),
+            priority_jobs: state
+                .control
+                .iter()
+                .filter(|q| matches!(q.control, Control::PriorityJob(_)))
+                .count(),
+            waiting_jobs: state.job_waiters.len(),
         }
     }
 
@@ -805,6 +1054,159 @@ mod tests {
             destination: None,
             connection: Box::default(),
         }
+    }
+
+    #[test]
+    fn controls_are_bounded_and_capture_gets_a_batch() {
+        let tx = sender(8, usize::MAX);
+        let job = || crate::writer::WriterJob::new(|_, _| {});
+        for _ in 0..MAX_CONTROL_JOBS {
+            tx.shared.request(Control::Job(job())).expect("room");
+        }
+        assert!(tx.shared.request(Control::Job(job())).is_err());
+        tx.try_send(note(1, 0)).expect("capture");
+        assert_eq!(tx.shared.wait_for_work(None), Wait::Control);
+        tx.shared.take_control().expect("first job");
+        assert_eq!(tx.shared.wait_for_work(None), Wait::Work);
+        tx.shared
+            .request(Control::PriorityJob(job()))
+            .expect("row reservation");
+        assert_eq!(tx.shared.wait_for_work(None), Wait::Work);
+        let mut batch = Vec::new();
+        tx.shared.take(1, &mut batch);
+        assert_eq!(tx.shared.wait_for_work(None), Wait::Control);
+        assert!(matches!(
+            tx.shared.take_control(),
+            Some(Control::PriorityJob(_))
+        ));
+    }
+
+    #[test]
+    fn cancellation_removes_only_a_pending_control() {
+        let tx = sender(8, usize::MAX);
+        let job = || crate::writer::WriterJob::new(|_, _| {});
+        let first = tx
+            .shared
+            .request_identified(Control::Job(job()))
+            .expect("first");
+        let second = tx
+            .shared
+            .request_identified(Control::Job(job()))
+            .expect("second");
+        tx.shared.cancel_control(first);
+        assert!(matches!(tx.shared.take_control(), Some(Control::Job(_))));
+        tx.shared.cancel_control(second); // already taken
+        assert!(tx.shared.take_control().is_none());
+    }
+
+    #[test]
+    fn full_queue_admits_waiters_in_order_and_removes_cancelled_tickets() {
+        #[derive(Default)]
+        struct WakeCount(std::sync::atomic::AtomicUsize);
+        impl Wake for WakeCount {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let tx = sender(8, usize::MAX);
+        let job = || Control::Job(crate::writer::WriterJob::new(|_, _| {}));
+        for _ in 0..MAX_CONTROL_JOBS {
+            tx.shared.request(job()).expect("room");
+        }
+        let mut first_ticket = None;
+        let mut second_ticket = None;
+        let mut first = Some(job());
+        let mut second = Some(job());
+        let count = Arc::new(WakeCount::default());
+        let wake = Waker::from(Arc::clone(&count));
+        assert!(
+            tx.shared
+                .poll_job_admission(&mut first_ticket, &mut first, &wake)
+                .is_pending()
+        );
+        assert!(
+            tx.shared
+                .poll_job_admission(&mut second_ticket, &mut second, &wake)
+                .is_pending()
+        );
+        tx.shared.take_control().expect("one slot");
+        assert!(
+            count.0.load(Ordering::Relaxed) > 0,
+            "freeing a slot wakes the waiter"
+        );
+        assert!(
+            tx.shared
+                .poll_job_admission(&mut second_ticket, &mut second, &wake)
+                .is_pending()
+        );
+        assert!(matches!(
+            tx.shared
+                .poll_job_admission(&mut first_ticket, &mut first, &wake),
+            Poll::Ready(Ok(_))
+        ));
+        tx.shared
+            .cancel_job_waiter(second_ticket.expect("still waiting"), false);
+        assert!(lock(&tx.shared.state).job_waiters.is_empty());
+    }
+
+    #[test]
+    fn a_priority_flood_cannot_starve_an_ordinary_call() {
+        let tx = sender(8, usize::MAX);
+        let job = || crate::writer::WriterJob::new(|_, _| {});
+        for _ in 0..8 {
+            tx.shared
+                .request(Control::PriorityJob(job()))
+                .expect("priority");
+        }
+        tx.shared.request(Control::Job(job())).expect("ordinary");
+        for _ in 0..4 {
+            assert!(matches!(
+                tx.shared.take_control(),
+                Some(Control::PriorityJob(_))
+            ));
+        }
+        assert!(matches!(tx.shared.take_control(), Some(Control::Job(_))));
+    }
+
+    #[test]
+    fn priority_waiters_also_enter_in_fifo_order() {
+        let tx = sender(8, usize::MAX);
+        let job = || Control::PriorityJob(crate::writer::WriterJob::new(|_, _| {}));
+        for _ in 0..MAX_PRIORITY_JOBS {
+            tx.shared.request(job()).expect("fill priority");
+        }
+        let mut first = Some(job());
+        let mut second = Some(job());
+        let mut first_ticket = None;
+        let mut second_ticket = None;
+        let wake = Waker::noop();
+        assert!(
+            tx.shared
+                .poll_job_admission(&mut first_ticket, &mut first, wake)
+                .is_pending()
+        );
+        assert!(
+            tx.shared
+                .poll_job_admission(&mut second_ticket, &mut second, wake)
+                .is_pending()
+        );
+        tx.shared.take_control().expect("free slot");
+        assert!(
+            tx.shared
+                .poll_job_admission(&mut second_ticket, &mut second, wake)
+                .is_pending()
+        );
+        assert!(matches!(
+            tx.shared
+                .poll_job_admission(&mut first_ticket, &mut first, wake),
+            Poll::Ready(Ok(_))
+        ));
+        tx.shared
+            .cancel_job_waiter(second_ticket.expect("waiting"), true);
+        assert!(lock(&tx.shared.state).priority_waiters.is_empty());
     }
 
     #[test]

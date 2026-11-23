@@ -799,6 +799,7 @@ impl Jobs {
                 "job {}'s row was not written ({why}), so it did not start; nothing was sent",
                 shared.id.0
             ))),
+            Err(_) if matches!(ack.result(), Some(Ok(()))) => Ok(()),
             Err(_) => {
                 let message = format!(
                     "job {}'s row was not written within {} s, so it did not start; nothing was sent",

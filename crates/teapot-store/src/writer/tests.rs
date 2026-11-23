@@ -45,6 +45,93 @@ fn config() -> WriterConfig {
     }
 }
 
+#[test]
+fn job_rows_precede_fifo_control_jobs() {
+    let shared = crate::queue::Shared::new(8, 1024, 0);
+    let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    for n in 0..20 {
+        let order = std::sync::Arc::clone(&order);
+        shared
+            .request(Control::Job(WriterJob::new(move |_, _| {
+                order.lock().expect("order").push(n);
+            })))
+            .expect("queue job");
+    }
+    let priority_order = std::sync::Arc::clone(&order);
+    shared
+        .request(Control::PriorityJob(WriterJob::new(move |_, _| {
+            priority_order.lock().expect("order").push(20);
+        })))
+        .expect("queue row job");
+    let mut conn = Connection::open_in_memory().expect("connection");
+    for _ in 0..21 {
+        let control = shared.take_control().expect("queued control");
+        let (Control::Job(job) | Control::PriorityJob(job)) = control else {
+            panic!("unexpected control");
+        };
+        (job.0)(&mut conn, None);
+    }
+    let mut expected = vec![20];
+    expected.extend(0..20);
+    assert_eq!(*order.lock().expect("order"), expected);
+}
+
+#[test]
+fn synchronous_and_async_callers_share_fifo_admission() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+    let shared = std::sync::Arc::new(crate::queue::Shared::new(8, 1024, 0));
+    let job = || WriterJob::new(|_, _| {});
+    for _ in 0..crate::queue::MAX_CONTROL_JOBS {
+        shared.request(Control::Job(job())).expect("fill queue");
+    }
+    let make = || JobAdmission {
+        shared: std::sync::Arc::clone(&shared),
+        ticket: None,
+        job: Some(Control::Job(job())),
+        priority: false,
+    };
+    let mut first = make();
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(Pin::new(&mut first).poll(&mut cx).is_pending());
+    let second = make();
+    let (sent, received) = std::sync::mpsc::channel();
+    let sync = std::thread::spawn(move || {
+        sent.send(second.wait(Duration::from_secs(5)))
+            .expect("send");
+    });
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while shared.stats().waiting_control_jobs != 2 {
+        assert!(
+            Instant::now() < deadline,
+            "sync caller did not join admission"
+        );
+        std::thread::yield_now();
+    }
+    let mut third = make();
+    assert!(Pin::new(&mut third).poll(&mut cx).is_pending());
+    shared.take_control().expect("first slot");
+    assert!(
+        Pin::new(&mut third).poll(&mut cx).is_pending(),
+        "later caller cannot overtake"
+    );
+    let Poll::Ready(Ok(first_guard)) = Pin::new(&mut first).poll(&mut cx) else {
+        panic!("first caller gets the slot");
+    };
+    shared.take_control().expect("second slot");
+    let second_guard = received
+        .recv_timeout(Duration::from_secs(4))
+        .expect("sync woke")
+        .expect("sync admitted");
+    shared.take_control().expect("third slot");
+    let Poll::Ready(Ok(third_guard)) = Pin::new(&mut third).poll(&mut cx) else {
+        panic!("third caller gets the slot");
+    };
+    sync.join().expect("sync thread");
+    drop((first_guard, second_guard, third_guard));
+}
+
 fn at(ms: i64) -> OffsetDateTime {
     OffsetDateTime::UNIX_EPOCH + time::Duration::milliseconds(1_763_500_000_000 + ms)
 }

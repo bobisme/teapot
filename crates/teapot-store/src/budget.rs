@@ -110,6 +110,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::task::{Poll, Waker};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -135,8 +136,50 @@ pub const WRITE_AMPLIFICATION: u64 = 2;
 
 /// How long [`CaptureSupervisor::collect_garbage_now`] waits for the writer.
 const GC_WAIT: Duration = Duration::from_secs(30);
-/// How long `CaptureHandle::run_on_writer` waits for the writer's job slot.
 const JOB_SLOT_WAIT: Duration = Duration::from_secs(5);
+
+// Dropping an unrun writer job wakes its waiter, including on shutdown.
+struct AsyncReply<R> {
+    state: Arc<Mutex<AsyncReplyState<R>>>,
+}
+
+struct AsyncReplyState<R> {
+    result: Option<Result<R, GcError>>,
+    waker: Option<Waker>,
+}
+
+struct AsyncWaiter<R>(Arc<Mutex<AsyncReplyState<R>>>);
+
+impl<R> Drop for AsyncWaiter<R> {
+    fn drop(&mut self) {
+        let waker = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .waker
+            .take();
+        drop(waker);
+    }
+}
+
+impl<R> AsyncReply<R> {
+    fn send(&self, result: Result<R, GcError>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.result.is_none() {
+            state.result = Some(result);
+            if let Some(waker) = state.waker.take() {
+                drop(state);
+                waker.wake();
+            }
+        }
+    }
+}
+
+impl<R> Drop for AsyncReply<R> {
+    fn drop(&mut self) {
+        self.send(Err(GcError::WriterGone));
+    }
+}
 
 /// How often the monitor polls for a collection's answer between ticks.
 const GC_POLL: Duration = Duration::from_millis(20);
@@ -1091,53 +1134,112 @@ impl CaptureHandle {
     /// returns what it returns (bn-pfv: deleting and annotating flows go
     /// through the one writer). The job gets the writer's blob store, the
     /// engine's backup gate and the collection batch size. Waits at most 30 s
-    /// for the writer to get to it, and a few seconds for a job of another
-    /// caller that is waiting.
+    /// for the writer to get to it. This blocks the calling thread; async
+    /// callers should use [`Self::run_on_writer_async`].
     ///
     /// # Errors
     ///
     /// [`GcError::WriterGone`] when capture is not running (resume it first),
-    /// [`GcError::Busy`] when other jobs kept the slot, [`GcError::Timeout`].
+    /// [`GcError::Busy`] if admission takes over 5 seconds, or
+    /// [`GcError::Timeout`] when the writer does not answer in time.
     pub fn run_on_writer<R: Send + 'static>(
         &self,
         job: impl FnOnce(&mut rusqlite::Connection, Option<&mut BlobStore>, &GcGate, u32) -> R
         + Send
         + 'static,
     ) -> Result<R, GcError> {
+        self.run_on_writer_inner(job, false)
+    }
+
+    /// Runs a job-row write ahead of queued ordinary writer calls.
+    ///
+    /// # Errors
+    ///
+    /// Returns a writer error if the writer is unavailable or times out.
+    pub fn run_priority_on_writer<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut rusqlite::Connection, Option<&mut BlobStore>, &GcGate, u32) -> R
+        + Send
+        + 'static,
+    ) -> Result<R, GcError> {
+        self.run_on_writer_inner(job, true)
+    }
+
+    fn run_on_writer_inner<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut rusqlite::Connection, Option<&mut BlobStore>, &GcGate, u32) -> R
+        + Send
+        + 'static,
+        priority: bool,
+    ) -> Result<R, GcError> {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let gate = self.inner.gate.clone();
         let rows = self.inner.budget.gc_rows;
-        let mut job = Some(crate::writer::WriterJob::new(
+        let job = crate::writer::WriterJob::new(
             move |conn: &mut rusqlite::Connection, store: Option<&mut BlobStore>| {
                 let _ = tx.try_send(job(conn, store, &gate, rows));
             },
-        ));
-        let started = Instant::now();
-        loop {
-            let requested = {
-                let mut core = self.inner.core();
-                self.inner.observe_writer(&mut core);
-                match (&core.state, &core.writer, job.take()) {
-                    (CaptureState::Capturing, Some(writer), Some(f)) => writer.request_job(f),
-                    _ => Err((
-                        GcError::WriterGone,
-                        crate::writer::WriterJob::new(|_, _| {}),
-                    )),
-                }
-            };
-            match requested {
-                Ok(()) => break,
-                Err((GcError::Busy, back)) if started.elapsed() < JOB_SLOT_WAIT => {
-                    job = Some(back);
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err((e, _)) => return Err(e),
+        );
+        let admission = {
+            let mut core = self.inner.core();
+            self.inner.observe_writer(&mut core);
+            match (&core.state, &core.writer) {
+                (CaptureState::Capturing, Some(writer)) => writer.job_admission(job, priority),
+                _ => return Err(GcError::WriterGone),
             }
-        }
+        };
+        let _guard = admission.wait(JOB_SLOT_WAIT)?;
         rx.recv_timeout(GC_WAIT).map_err(|e| match e {
             std::sync::mpsc::RecvTimeoutError::Timeout => GcError::Timeout,
             std::sync::mpsc::RecvTimeoutError::Disconnected => GcError::WriterGone,
         })
+    }
+
+    /// Queues a job and waits without blocking the calling thread. Callers
+    /// must bound the wait with their runtime's clock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GcError::WriterGone`] when the writer is unavailable.
+    pub async fn run_on_writer_async<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut rusqlite::Connection, Option<&mut BlobStore>, &GcGate, u32) -> R
+        + Send
+        + 'static,
+    ) -> Result<R, GcError> {
+        let state = Arc::new(Mutex::new(AsyncReplyState {
+            result: None,
+            waker: None,
+        }));
+        let reply = AsyncReply {
+            state: Arc::clone(&state),
+        };
+        let gate = self.inner.gate.clone();
+        let rows = self.inner.budget.gc_rows;
+        let job = crate::writer::WriterJob::new(move |conn, store| {
+            reply.send(Ok(job(conn, store, &gate, rows)));
+        });
+        let admission = {
+            let mut core = self.inner.core();
+            self.inner.observe_writer(&mut core);
+            match (&core.state, &core.writer) {
+                (CaptureState::Capturing, Some(writer)) => writer.job_admission(job, false),
+                _ => return Err(GcError::WriterGone),
+            }
+        };
+        let _guard = admission.await?;
+        let _waiter = AsyncWaiter(Arc::clone(&state));
+        std::future::poll_fn(|cx| {
+            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.result.take().map_or_else(
+                || {
+                    state.waker = Some(cx.waker().clone());
+                    Poll::Pending
+                },
+                Poll::Ready,
+            )
+        })
+        .await
     }
 
     /// Everything status shows.
