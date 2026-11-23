@@ -57,6 +57,11 @@ pub async fn run(cx: &Cx, engine: Option<&EngineCtx>, job: JobId, request: OpReq
     {
         return Err(crate::macros::run::compute_send_refused(name(&request)));
     }
+    // bn-200o: a fuzz payload command (`cmd:NAME`) only reads
+    // (`crate::lua::payload`).
+    if let Some(error) = crate::lua::payload::refusal(job, &request) {
+        return Err(error);
+    }
     match request {
         // bn-1qnr: the fake op of the scheduler's tests.
         OpRequest::Sleep(wait) => {

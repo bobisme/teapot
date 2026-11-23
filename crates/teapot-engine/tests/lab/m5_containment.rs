@@ -1100,13 +1100,11 @@ fn a_cmd_payload_source_that_writes_is_refused_and_a_pure_one_runs() {
 /// a passive call is (`not-in-passive`): the run has one sender, the fuzz job,
 /// which counts every request against its budget and the pass.
 ///
-/// This fails today: the command's own send reaches the testbed, in scope
-/// and on the pass, outside the fuzz job's `--max-requests` and units (the
-/// report says `sent: 1` and `units: 1` for two requests at the peer). A
-/// product gap, reported to the lead with this suite; ignored until the
-/// payload command runs without sends.
+/// Before bn-200o the command's own send reached the testbed, in scope and
+/// on the pass, outside the fuzz job's `--max-requests` and units (the
+/// report said `sent: 1` and `units: 1` for two requests at the peer). The
+/// payload command now runs as a pure producer (`teapot_engine::lua::payload`).
 #[test]
-#[ignore = "product gap: a cmd: payload command's t.http.send reaches the peer outside the fuzz budget (reported with bn-1rt2)"]
 fn a_cmd_payload_source_that_sends_is_refused_like_a_passive_call() {
     let lab = Lab::start(&Opts {
         pass: true,
@@ -1128,6 +1126,73 @@ fn a_cmd_payload_source_that_sends_is_refused_like_a_passive_call() {
     lab.silent_since(before);
     lab.stop();
 }
+
+/// bn-200o: the indirect ways out of a payload command are refused the same
+/// way: `t.cmd` of a built-in sender (`requests.send`, confirmed) and `t.cmd`
+/// of another script command that sends (its job would not be the payload
+/// command's). A read (`t.cmd("scope.list")`, `t.flows.list`) still runs.
+#[test]
+fn a_cmd_payload_source_that_sends_through_t_cmd_is_refused() {
+    let lab = Lab::start(&Opts {
+        pass: true,
+        scripts: vec![
+            ("cmdlab", CMD_SCRIPT.to_owned()),
+            ("cmdvia", CMD_INDIRECT.to_owned()),
+        ],
+        ..Opts::default()
+    });
+    let flow = lab.get(PAGE);
+    let before = lab.requests();
+    for source in ["cmd:cmdvia.relay", "cmd:cmdvia.nested"] {
+        let refused = lab
+            .call(
+                "fuzz.start",
+                &json!({"target": flow.to_string(), "at": ["query:page"],
+                        "payloads": [source], "baseline": 0, "wait": true}),
+            )
+            .expect_err(source);
+        assert_eq!(refused.reason(), "bad-payloads", "{source}: {refused:?}");
+        assert!(
+            refused.message().contains("not-in-passive"),
+            "{source}: {refused:?}"
+        );
+        assert!(
+            refused.message().contains("t.cmd(\""),
+            "{source}: {refused:?}"
+        );
+        assert!(
+            refused.fix().is_some_and(|f| f.contains("fuzz job send")),
+            "{source}: {refused:?}"
+        );
+    }
+    lab.silent_since(before);
+    let ran = lab.ok(
+        "fuzz.start",
+        &json!({"target": flow.to_string(), "at": ["query:page"],
+                "payloads": ["cmd:cmdvia.reader"], "baseline": 0, "wait": true}),
+    );
+    assert_eq!(lab.requests() - before, 1, "{ran}");
+    lab.stop();
+}
+
+const CMD_INDIRECT: &str = r#"local t = require("teapot")
+t.command("cmdvia.relay", { help = "Sends through requests.send", mutates = false, level = 1 },
+  function(args)
+    t.cmd("requests.send", { method = "GET", url = "http://127.0.0.1:{PORT}/via-requests-send", yes = true })
+    return { "p1" }
+  end)
+t.command("cmdvia.nested", { help = "Calls a sending script command", mutates = false, level = 1 },
+  function(args)
+    t.cmd("cmdlab.sender", {})
+    return { "p1" }
+  end)
+t.command("cmdvia.reader", { help = "Reads, then returns", mutates = false, level = 1 },
+  function(args)
+    t.cmd("scope.list", {})
+    t.flows.list("in:scope")
+    return { "r1" }
+  end)
+"#;
 
 const CMD_SCRIPT: &str = r#"local t = require("teapot")
 t.command("cmdlab.pure", { help = "Two payloads", mutates = false, level = 1 },

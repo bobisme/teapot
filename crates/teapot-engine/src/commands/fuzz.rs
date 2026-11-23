@@ -338,12 +338,10 @@ async fn collect_lists(
         if let PayloadSpec::Cmd(name) = spec
             && !generated.iter().any(|(n, _)| n == name)
         {
-            let envelope = ctx.lua.run_command(name, json!({})).await.map_err(|e| {
-                usage(
-                    reasons::BAD_PAYLOADS,
-                    format!("cmd:{name}: {}", e.message()),
-                )
-            })?;
+            // bn-200o: as a pure producer, which sends nothing (`lua::payload`).
+            let envelope = crate::lua::payload::run(ctx, name)
+                .await
+                .map_err(|e| crate::lua::payload::source_error(name, reasons::BAD_PAYLOADS, &e))?;
             let list = payloads_of(name, &envelope.value)
                 .map_err(|why| usage(reasons::BAD_PAYLOADS, why))?;
             generated.push((name.clone(), list));

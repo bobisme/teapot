@@ -43,6 +43,8 @@ pub mod follow;
 pub mod health;
 pub mod loader;
 pub mod ops;
+// bn-200o: a fuzz `cmd:` payload command only reads.
+pub mod payload;
 pub mod refusals;
 pub mod runner;
 pub mod stage;
