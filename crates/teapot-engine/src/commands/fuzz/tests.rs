@@ -91,6 +91,11 @@ fn a_url_is_a_destination_and_nothing_else_is() {
     assert!(url_destination("http://").is_err());
 }
 
+/// `shown` with the counters the row holds (no engine account to read).
+fn shown_row(row: &JobRow, totals: &Totals, engine: bool, units_left: Option<u64>) -> FuzzReport {
+    super::shown(row, totals, engine, row.counters, units_left)
+}
+
 fn row(state: &str, reason: Option<&str>) -> JobRow {
     JobRow {
         id: 9,
@@ -141,7 +146,7 @@ fn a_report_reads_the_row_and_the_counts_and_says_interrupted_without_an_engine(
         statuses: vec![(404, 49), (200, 1)],
         ..Totals::default()
     };
-    let live = shown(&row("running", None), &totals, true, Some(900));
+    let live = shown_row(&row("running", None), &totals, true, Some(900));
     assert_eq!(live.state, "running");
     assert_eq!(
         (live.job, live.flow, live.planned),
@@ -161,16 +166,16 @@ fn a_report_reads_the_row_and_the_counts_and_says_interrupted_without_an_engine(
             count: 49
         }
     );
-    let gone = shown(&row("running", None), &totals, false, None);
+    let gone = shown_row(&row("running", None), &totals, false, None);
     assert_eq!(gone.state, "interrupted");
     assert_eq!(gone.reason.as_deref(), Some(ENGINE_CRASHED));
-    let done = shown(&row("completed", None), &totals, true, None);
+    let done = shown_row(&row("completed", None), &totals, true, None);
     assert_eq!(done.state, "completed");
     assert!(done.ended.is_some());
     // A row of another version still reads.
     let mut odd = row("completed", None);
     odd.settings = json!({"unrelated": true});
-    let read = shown(&odd, &totals, true, None);
+    let read = shown_row(&odd, &totals, true, None);
     assert_eq!((read.job, read.max_requests), (Some(9), 1000));
     assert_eq!(read.session.source, SessionSource::None);
 }
@@ -179,7 +184,7 @@ fn a_report_reads_the_row_and_the_counts_and_says_interrupted_without_an_engine(
 fn a_wait_fails_with_the_class_of_how_the_run_ended() {
     let totals = Totals::default();
     let fail = |state: &str, reason: Option<&str>| {
-        failure(&shown(&row(state, reason), &totals, true, None))
+        failure(&shown_row(&row(state, reason), &totals, true, None))
             .map(|e| (e.class(), e.reason().to_owned()))
     };
     assert_eq!(fail("completed", None), None);

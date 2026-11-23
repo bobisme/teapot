@@ -359,6 +359,45 @@ fn a_started_scan_answers_its_job_and_status_follows_it() {
     assert_eq!(status["scan"]["job"], id);
 }
 
+/// bn-2i7m: a running scan's `sent` and `units` are the job's live account,
+/// not the last periodic write of its row (every 100 sends) and not the
+/// report kept between tests: after the peer has read a few requests
+/// `scan status` shows sends, and never fewer than before.
+#[test]
+fn scan_status_of_a_running_scan_counts_sends_as_they_happen() {
+    let w = World::new(1_000);
+    let flow = w.import("/slow?chunk=64&delay_ms=100&x=1").to_string();
+    let (exit, started) = w.scan(&["start", &flow, "--checks", "lab.gated", "--yes"]);
+    assert_eq!(exit, 0, "{started:#}");
+    let id = started["scan"]["job"].as_u64().expect("a job");
+    // The peer has read three requests (counted, not timed); the scan has
+    // 4 requests of its check still to send at 250 ms each.
+    for _ in 0..200 {
+        if w.requests() >= 3 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(w.requests() >= 3, "the scan never got going");
+    let mut last = 0;
+    for _ in 0..3 {
+        let (exit, status) = w.scan(&["status", &id.to_string()]);
+        assert_eq!(exit, 0, "{status:#}");
+        let report = &status["scan"];
+        assert_eq!(report["state"], "running", "{status:#}");
+        let (sent, units) = (
+            report["sent"].as_u64().unwrap_or(0),
+            report["units"].as_u64().unwrap_or(0),
+        );
+        assert!((1..100).contains(&sent), "sent {sent}: {status:#}");
+        assert_eq!(units, sent, "{status:#}");
+        assert!(sent >= last, "sent went back from {last} to {sent}");
+        last = sent;
+    }
+    let (exit, stopped) = w.scan(&["stop", &id.to_string()]);
+    assert_eq!(exit, 0, "{stopped:#}");
+}
+
 #[test]
 fn a_scan_without_yes_off_a_terminal_is_refused_and_a_dry_run_is_not() {
     let w = World::new(1_000);

@@ -56,7 +56,7 @@ use super::flows::shell_word;
 use super::projects::{ProjectCtx, existing};
 use crate::clock::{Clock as _, SharedClock};
 use crate::engine::EngineCtx;
-use crate::jobs::{ActiveJob, Jobs};
+use crate::jobs::{ActiveJob, JobCounters, Jobs};
 use crate::stop::{JobId, StopController, StopReason};
 
 /// How often `jobs stop` looks whether the job ended.
@@ -147,6 +147,21 @@ fn store_error(error: &store::JobsError) -> CommandError {
     CommandError::system("store-unreadable", error.to_string()).with_fix("teapot projects verify")
 }
 
+/// The counters to show for the job of `row` (bn-2i7m): every status and
+/// list output takes a job's numbers from here.
+///
+/// A job the engine knows (running, or ended and its row not known read)
+/// shows its live account, never the last periodic write of its row (every
+/// [`crate::jobs::COUNTERS_EVERY`] counted events), so `sent` moves with
+/// the work and never lags the rows a report counts. The stored row is the
+/// source for a job that has ended and for no engine (`live` is `None`): an
+/// ended job's account and its end row are the same counters.
+pub(super) fn counters_shown(row: &JobRow, live: Option<&Live<'_>>) -> JobCounters {
+    live.filter(|_| row.state == RUNNING)
+        .and_then(|l| l.jobs.counters_of(row.id))
+        .unwrap_or(row.counters)
+}
+
 /// The live jobs by id.
 fn active_of(live: Option<&Live<'_>>) -> BTreeMap<u64, ActiveJob> {
     live.map_or_else(BTreeMap::new, |l| {
@@ -163,6 +178,7 @@ fn active_of(live: Option<&Live<'_>>) -> BTreeMap<u64, ActiveJob> {
 /// is live or `ending`; with none it was left by an engine that died.
 fn listed(row: &JobRow, live: Option<&Live<'_>>, active: &BTreeMap<u64, ActiveJob>) -> JobListed {
     let started = at(row.started_at_ns);
+    let counters = counters_shown(row, live);
     let mut out = JobListed {
         id: row.id,
         kind: row.kind.clone(),
@@ -170,13 +186,13 @@ fn listed(row: &JobRow, live: Option<&Live<'_>>, active: &BTreeMap<u64, ActiveJo
         started: stamp(started),
         ended: row.ended_at_ns.map(|ns| stamp(at(ns))),
         elapsed_secs: row.ended_at_ns.map(|ns| secs_between(started, at(ns))),
-        sent: row.counters.sent,
+        sent: counters.sent,
         max_requests: row.max_requests,
         max_time_secs: row.max_time_ns.map(|ns| ns / 1_000_000_000),
-        refused: row.counters.refused,
-        blocked: row.counters.blocked,
-        errors: row.counters.errors,
-        units: row.counters.units,
+        refused: counters.refused,
+        blocked: counters.blocked,
+        errors: counters.errors,
+        units: counters.units,
         waiting: 0,
         session: row.session.clone(),
         reason: row.end_reason.clone(),
@@ -187,11 +203,6 @@ fn listed(row: &JobRow, live: Option<&Live<'_>>, active: &BTreeMap<u64, ActiveJo
     }
     if let (Some(job), Some(live)) = (active.get(&row.id), live) {
         out.elapsed_secs = Some(secs_between(started, live.clock.now_utc()));
-        out.sent = job.counters.sent;
-        out.refused = job.counters.refused;
-        out.blocked = job.counters.blocked;
-        out.errors = job.counters.errors;
-        out.units = job.counters.units;
         out.waiting = job.in_flight;
         out.max_requests = Some(job.budget.max_requests);
         out.max_time_secs = Some(job.budget.max_time.as_secs());
