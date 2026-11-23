@@ -156,6 +156,7 @@ expression: body
     "settings": {
       "active": false,
       "checks": [
+        "cmdi.time",
         "cors.reflect",
         "crlf.header",
         "exposed.files",

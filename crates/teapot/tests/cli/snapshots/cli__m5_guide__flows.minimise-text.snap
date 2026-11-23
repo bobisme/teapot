@@ -2,9 +2,9 @@
 source: crates/teapot/tests/cli/m5_guide.rs
 expression: body
 ---
-job        56
+job        66
 state      completed
-minimised  314
+minimised  374
 summary    needed: query q; not needed: 1 other
-Note: job 56 ended completed: 6 requests sent, 3 candidates judged
-Next: teapot flows show 314 --project <root>/p
+Note: job 66 ended completed: 6 requests sent, 3 candidates judged
+Next: teapot flows show 374 --project <root>/p

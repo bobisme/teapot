@@ -4,6 +4,7 @@ expression: body
 ---
 id                                    kind     severity  source   state    profile   script                 reason
 authz.idor                            active   high      builtin  enabled  quick     -                      -
+cmdi.time                             active   high      bundled  enabled  standard  active-oscmd           -
 cookies.host-prefix                   passive  low       bundled  enabled  standard  passive-cookies        -
 cookies.no-httponly                   passive  low       bundled  enabled  standard  passive-cookies        -
 cookies.no-samesite                   passive  info      bundled  enabled  standard  passive-cookies        -
