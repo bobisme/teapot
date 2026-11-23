@@ -128,6 +128,8 @@ pub struct App {
     // bn-294t: the findings count for the header and the scan dialog.
     pub(crate) findings_count: crate::shell::findings_count::CountHandle,
     pub(crate) scan_dialog: crate::overlays::scan_dialog::ScanHandle,
+    // bn-f6h6: the commands that wait, each on its own thread.
+    pub(crate) waits: crate::overlays::result::waiting::Waits,
 }
 
 impl App {
@@ -199,6 +201,7 @@ impl App {
             // bn-294t.
             findings_count: crate::shell::findings_count::CountHandle::default(),
             scan_dialog: crate::overlays::scan_dialog::ScanHandle::default(),
+            waits: crate::overlays::result::waiting::Waits::default(),
         }
     }
 
@@ -545,6 +548,9 @@ impl App {
                 // said something changed: see `Event::Dirty`).
                 batch.push(crate::shell::findings_count::on_tick(self, dt));
 
+                // bn-f6h6: the answers of commands that waited.
+                batch.push(crate::overlays::result::waiting::on_tick(self));
+
                 return Cmd::Batch(batch);
             }
 
@@ -611,7 +617,11 @@ impl Model for App {
         let cmd = match msg {
             // bn-381: tick bookkeeping around every event.
             Msg::Event(event) => tick::around(self, event, Self::on_event),
-            Msg::Quit => Cmd::Quit,
+            // bn-f6h6: no wait outlives the TUI.
+            Msg::Quit => {
+                self.waits.end_all();
+                Cmd::Quit
+            }
             // bn-1cq: the quit question and its answer.
             Msg::QuitActive(active) => quit::on_active(self, &active),
             Msg::QuitChoice(choice) => quit::on_choice(self, choice),

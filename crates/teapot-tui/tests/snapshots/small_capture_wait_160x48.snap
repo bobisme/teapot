@@ -17,16 +17,16 @@
                                                                                                │
                                                                                                │
                                                                                                │
-                                                                                               │
                                             ┌Waiting for a login───────────────────────────────────────────────────┐
                                             │ waiting for a login as alice                                         │
                                             │ Log in through the proxy now: the first login seen is captured. The  │
                                             │ wait ends after 90 s.                                                │
-                                            │ Esc: stop waiting here (the engine's wait runs to its end).          │
+                                            │ Esc: stop waiting; no session is stored.                             │
+                                            │ Enter: keep waiting in the background; the answer opens when it      │
+                                            │ comes.                                                               │
                                             │                                                                      │
                                             │                                                                      │
                                             └──────────────────────────────────────────────────────────────────────┘
-                                                                                               │
                                                                                                │
                                                                                                │
                                                                                                │

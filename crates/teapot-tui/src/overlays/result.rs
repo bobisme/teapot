@@ -18,7 +18,8 @@
 //! bn-29ty: the result of `crawl start`, `crawl status` and `crawl stop` is
 //! shown as one summary line first ([`crawl_line`]); Enter then shows the
 //! whole result, and the next step is `n` (or Enter again once it is shown).
-//! A `sessions capture --wait` shows a [`waiting`] note until it answers. An
+//! A command sent with `--wait` shows a [`waiting`] note until it answers
+//! (bn-f6h6: the wait takes in its own answer and closes its note). An
 //! advice whose message is its own command (a `next`) is printed once.
 //!
 //! Owner: bn-fh0.
@@ -50,8 +51,6 @@ const WIDTH: u16 = 100;
 /// Handles a reply to the `:` line. True when it asked for a yes instead of
 /// showing the result (the caller then does nothing more with it).
 pub(crate) fn on_done(app: &mut App, done: &CommandDone) -> bool {
-    // bn-29ty: the answer ends the waiting note, if one is up.
-    app.close_overlay(waiting::NAME);
     if let Err(error) = &done.result
         && error.reason() == reason::CONFIRMATION_REQUIRED
         && done.call.confirmation == Confirmation::None

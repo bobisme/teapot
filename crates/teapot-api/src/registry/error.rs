@@ -392,6 +392,10 @@ pub mod reason {
     pub const HUMAN_CONFIRMATION_REQUIRED: &str = "human-confirmation-required";
     /// A bug inside the registry or a handler's result (exit 2).
     pub const INTERNAL: &str = "internal";
+    /// bn-f6h6: the command was dropped before it ended because its caller
+    /// went away (exit 2). Only the audit log sees it: there is no one left
+    /// to answer.
+    pub const CANCELLED: &str = "cancelled";
 }
 
 /// A command declaration the registry refuses. These are programming errors

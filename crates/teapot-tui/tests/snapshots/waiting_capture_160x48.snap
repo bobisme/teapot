@@ -1,0 +1,48 @@
+ teapot  proxy ?  intercept -
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
+             # Method  Host              Path                         St    Size Type      Time│ Request   Response   Timing   Notes
+                                                                                               │No flow selected
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                            ┌Waiting for a login───────────────────────────────────────────────────┐
+                                            │ waiting for a login as alice                                         │
+                                            │ Log in through the proxy now: the first login seen is captured. The  │
+                                            │ wait ends after 90 s.                                                │
+                                            │ Esc: stop waiting; no session is stored.                             │
+                                            │ Enter: keep waiting in the background; the answer opens when it      │
+                                            │ comes.                                                               │
+                                            │                                                                      │
+                                            │                                                                      │
+                                            └──────────────────────────────────────────────────────────────────────┘
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort

@@ -20,6 +20,14 @@
 //! and the other selectors go through in `args` as text; the engine resolves
 //! them (bn-1nb adds `@sel`).
 //!
+//! bn-f6h6: calls do not take turns when the client can make an
+//! [independent](CommandClient::independent) one for each call (an attached
+//! client dials a connection per call): a slow command (a replay to a slow
+//! host, a capture that waits for a login) never holds the stop key or a
+//! view's read behind it. A [`Cancel`] ends a call from another thread: the
+//! attached client hangs up its connection, and the engine drops a command
+//! whose caller has gone.
+//!
 //! Owner: bn-1vd.
 
 use std::future::Future;
@@ -65,6 +73,67 @@ impl Call {
     }
 }
 
+/// Ends a call from another thread (bn-f6h6). Cloning gives another handle
+/// to the same switch.
+#[derive(Clone, Default)]
+pub struct Cancel(Arc<Mutex<CancelState>>);
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: bool,
+    hangups: Vec<Box<dyn FnOnce() + Send>>,
+}
+
+impl Cancel {
+    /// A switch that is not thrown.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ends the call: runs every hang-up registered (and any registered
+    /// later, at once).
+    pub fn cancel(&self) {
+        let hangups = {
+            let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            state.cancelled = true;
+            std::mem::take(&mut state.hangups)
+        };
+        for hangup in hangups {
+            hangup();
+        }
+    }
+
+    /// Whether [`Cancel::cancel`] was called.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .cancelled
+    }
+
+    /// What a client does to end its call: run at once when the switch is
+    /// already thrown, else when it is.
+    pub fn on_cancel(&self, hangup: impl FnOnce() + Send + 'static) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.cancelled {
+            drop(state);
+            hangup();
+        } else {
+            state.hangups.push(Box::new(hangup));
+        }
+    }
+}
+
+impl std::fmt::Debug for Cancel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cancel")
+            .field("cancelled", &self.is_cancelled())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Something that runs registry commands.
 pub trait CommandClient: Send {
     /// Runs one call. Items of a streaming command go to `items`.
@@ -87,10 +156,32 @@ pub trait CommandClient: Send {
     fn call(&mut self, call: &Call) -> Result<Envelope, CommandError> {
         self.invoke(call, &mut NoItems)
     }
+
+    /// bn-f6h6: a client for one call that shares nothing with this one, so
+    /// the call waits for no other call in flight. `None` (the default) when
+    /// calls must take turns on this client.
+    fn independent(&self) -> Option<Box<dyn CommandClient>> {
+        None
+    }
+
+    /// Runs one call that does not stream and that `cancel` can end from
+    /// another thread. The default cannot end a call early: it runs it to
+    /// its end (the caller still drops the answer).
+    ///
+    /// # Errors
+    ///
+    /// As [`CommandClient::invoke`]; a call ended by `cancel` fails as a
+    /// lost connection.
+    fn call_cancellable(&mut self, call: &Call, cancel: &Cancel) -> Result<Envelope, CommandError> {
+        let _ = cancel;
+        self.call(call)
+    }
 }
 
-/// A shared handle to the client: the app and its worker tasks both use it,
-/// one call at a time.
+/// A shared handle to the client: the app and its worker tasks both use it.
+/// Calls run side by side when the client gives an
+/// [independent](CommandClient::independent) client per call, else one at a
+/// time.
 #[derive(Clone)]
 pub struct SharedClient(Arc<Mutex<Box<dyn CommandClient>>>);
 
@@ -101,15 +192,38 @@ impl SharedClient {
         Self(Arc::new(Mutex::new(Box::new(client))))
     }
 
-    /// Runs one call, waiting for any call in flight to finish first.
+    /// Runs one call: on its own client when there is one, else after any
+    /// call in flight.
     ///
     /// # Errors
     ///
     /// As [`CommandClient::call`].
     pub fn call(&self, call: &Call) -> Result<Envelope, CommandError> {
+        self.with(|client| client.call(call))
+    }
+
+    /// Runs one call that `cancel` can end from another thread (bn-f6h6).
+    ///
+    /// # Errors
+    ///
+    /// As [`CommandClient::call_cancellable`].
+    pub fn call_cancellable(&self, call: &Call, cancel: &Cancel) -> Result<Envelope, CommandError> {
+        self.with(|client| client.call_cancellable(call, cancel))
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut dyn CommandClient) -> R) -> R {
         // A call that panicked must not take the TUI's commands down with it.
-        let mut client = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        client.call(call)
+        // The lock is held only to make the independent client, never across
+        // a call that has one.
+        let own = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .independent();
+        match own {
+            Some(mut client) => f(&mut *client),
+            None => f(&mut **self.0.lock().unwrap_or_else(PoisonError::into_inner)),
+        }
     }
 }
 

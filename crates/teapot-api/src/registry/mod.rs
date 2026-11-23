@@ -385,6 +385,7 @@ impl<C: Sync + 'static> Registry<C> {
             .middleware
             .iter()
             .try_for_each(|m| m.before(&invocation));
+        let mut unfinished = Unfinished::new(&self.middleware, invocation);
         let result = match before.and_then(|()| confirm(&entry.info, destructive, request)) {
             Ok(()) => (entry.run)(ctx, parsed, items).await,
             Err(e) if e.reason() == reason::CONFIRMATION_REQUIRED => {
@@ -392,13 +393,7 @@ impl<C: Sync + 'static> Registry<C> {
             }
             Err(e) => Err(e),
         };
-        let outcome = match &result {
-            Ok(envelope) => Outcome::Done(envelope),
-            Err(error) => Outcome::Failed(error),
-        };
-        for m in self.middleware.iter().rev() {
-            m.after(&invocation, outcome);
-        }
+        unfinished.finished(&result);
         result
     }
 }
@@ -455,17 +450,12 @@ impl<C: Sync + 'static> Registry<C> {
             .middleware
             .iter()
             .try_for_each(|m| m.before(&invocation));
+        let mut unfinished = Unfinished::new(&self.middleware, invocation);
         let result = match before.and_then(|()| confirm(info, destructive, request)) {
             Ok(()) => dynamic.run(ctx, info, request, args).await,
             Err(e) => Err(e),
         };
-        let outcome = match &result {
-            Ok(envelope) => Outcome::Done(envelope),
-            Err(error) => Outcome::Failed(error),
-        };
-        for m in self.middleware.iter().rev() {
-            m.after(&invocation, outcome);
-        }
+        unfinished.finished(&result);
         result
     }
 }
@@ -771,4 +761,52 @@ fn run_streaming<'a, C: Sync + 'static, K: StreamHandler<C>>(
         let args = downcast::<K>(parsed)?;
         finish::<K>(K::run(ctx, args, Items::new(items)).await?)
     })
+}
+
+/// bn-f6h6: runs the middleware's `after` for one invocation exactly once:
+/// with its result when it ends, or, when its future is dropped first (the
+/// caller went away: Ctrl-C on a `--wait`, Esc in the TUI), with a
+/// [`reason::CANCELLED`] failure. So an audited command whose caller left
+/// (a scan started with `--wait`, whose job goes on sending) still has its
+/// audit row.
+struct Unfinished<'a> {
+    middleware: &'a [Box<dyn Middleware>],
+    invocation: Invocation<'a>,
+    done: bool,
+}
+
+impl<'a> Unfinished<'a> {
+    const fn new(middleware: &'a [Box<dyn Middleware>], invocation: Invocation<'a>) -> Self {
+        Self {
+            middleware,
+            invocation,
+            done: false,
+        }
+    }
+
+    fn after(&self, outcome: Outcome<'_>) {
+        for m in self.middleware.iter().rev() {
+            m.after(&self.invocation, outcome);
+        }
+    }
+
+    fn finished(&mut self, result: &Result<Envelope, CommandError>) {
+        self.done = true;
+        self.after(match result {
+            Ok(envelope) => Outcome::Done(envelope),
+            Err(error) => Outcome::Failed(error),
+        });
+    }
+}
+
+impl Drop for Unfinished<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            let error = CommandError::system(
+                reason::CANCELLED,
+                "the caller went away before the command ended; it was cancelled",
+            );
+            self.after(Outcome::Failed(&error));
+        }
+    }
 }

@@ -1059,3 +1059,86 @@ fn capture_names_the_login_identity_and_points_a_wrong_flow_at_the_login() {
     world.stop(&engine);
     testbed.shutdown();
 }
+
+/// bn-f6h6: a capture whose caller hangs up while it waits (Ctrl-C, or Esc
+/// on the TUI's note) ends at once on the engine and stores nothing. The
+/// caller is a raw socket client whose own read timeout hangs it up after
+/// the request is sent. The engine drops the command: its audit row says
+/// `cancelled` and its log says the client went away; a login that comes
+/// afterwards is not captured: no session, no login macro, `config.toml` as
+/// it was.
+#[test]
+fn a_capture_whose_caller_hangs_up_ends_at_once_and_stores_nothing() {
+    use teapot_api::registry::{ClientKind, Confirmation, NoItems};
+    use teapot_api::socket::client::{ClientConfig, Connection};
+    use teapot_api::socket::protocol::Hello;
+
+    let world = World::new();
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let origin = testbed.http_addr();
+    let engine = world.start();
+    let listener = engine["listener"].as_str().expect("listener").to_owned();
+    let socket = PathBuf::from(engine["control_socket"].as_str().expect("socket"));
+    let store = world.project().join(".teapot");
+    let config_before = fs::read_to_string(store.join("config.toml")).expect("config");
+
+    let config = ClientConfig {
+        request_timeout: Some(Duration::from_millis(500)),
+        ..ClientConfig::default()
+    };
+    let mut conn = Connection::connect(&socket, &Hello::new(ClientKind::Cli, None), &config)
+        .expect("the engine answers");
+    let ended = conn.invoke(
+        "sessions.capture",
+        &serde_json::json!({"name": "ghost", "wait": true, "timeout": 300}),
+        Confirmation::None,
+        &mut NoItems,
+    );
+    assert!(ended.is_err(), "the caller hung up: {ended:?}");
+    drop(conn);
+
+    // The engine dropped the command: one audit row, `cancelled`.
+    let cancelled = || {
+        let dir = ProjectDir::new(world.project());
+        let conn = teapot_store::open::open_read(&dir).expect("reader");
+        conn.prepare("SELECT reason FROM events WHERE command = 'sessions.capture'")
+            .expect("prepare")
+            .query_map([], |r| r.get::<_, Option<String>>(0))
+            .expect("query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("rows")
+    };
+    wait_for("the capture's audit row", || !cancelled().is_empty());
+    assert_eq!(cancelled(), [Some("cancelled".to_owned())]);
+    let (status, _) = world.json(&["proxy", "status"], 0);
+    let log = status["proxy"]["health"]["log"]["file"]["path"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the log's path: {status:#}"))
+        .to_owned();
+    wait_for("the engine's log to say so", || {
+        fs::read_to_string(&log).is_ok_and(|t| {
+            t.contains("the client went away; its command was cancelled")
+                && t.contains("sessions.capture")
+        })
+    });
+
+    // A login now is not captured: nothing waits for it.
+    log_in(&listener, origin, "alice", PASSWORD);
+    wait_for("two flows in the store", || world.flow_count() == 2);
+    let (sessions, _) = world.json(&["sessions", "list"], 0);
+    assert!(!sessions.to_string().contains("ghost"), "{sessions}");
+    assert_eq!(
+        fs::read_to_string(store.join("config.toml")).expect("config"),
+        config_before,
+        "config.toml is as it was"
+    );
+    for (path, text) in files(&store) {
+        let name = path.to_string_lossy();
+        assert!(!name.contains("login-ghost"), "a login macro: {name}");
+        if name.ends_with(".toml") {
+            assert!(!text.contains("ghost"), "{name}:\n{text}");
+        }
+    }
+    world.stop(&engine);
+    testbed.shutdown();
+}

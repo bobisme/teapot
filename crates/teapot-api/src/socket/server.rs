@@ -55,7 +55,8 @@
 //! The runtime does not notice a client that goes away (spike 1), so while a
 //! command runs the connection task keeps reading from the client. End of
 //! stream, a read error, or a frame bound broken mid-command drops the
-//! command's future, which cancels it.
+//! command's future, which cancels it. A client that went away is logged at
+//! `info` with the command's name (bn-f6h6).
 
 use std::collections::VecDeque;
 use std::fs;
@@ -1024,6 +1025,16 @@ where
             Err(end) => {
                 // Dropping `command` here cancels it.
                 outbox.lock().unwrap_or_else(PoisonError::into_inner).closed = true;
+                // bn-f6h6: said in the engine's log, so a wait ended by its
+                // caller (Ctrl-C, Esc in the TUI) is seen to have ended. The
+                // command name only: never its arguments.
+                if matches!(end, RunEnd::Gone) {
+                    tracing::info!(
+                        command = %request.command,
+                        request = id,
+                        "the client went away; its command was cancelled"
+                    );
+                }
                 return end;
             }
         }

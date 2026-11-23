@@ -1093,3 +1093,58 @@ fn invoke_future_is_send() {
     assert_send(&future);
     drop(future);
 }
+
+// bn-f6h6: a command whose caller goes away keeps its audit row.
+
+const HOLD_EX: &[Example] = &[Example::new("Hold", "teapot waits hold")];
+
+sample!(
+    WaitsHold,
+    NoArgs,
+    CommandSpec::new("waits.hold", "Wait until the caller goes", "wait")
+        .mutating()
+        .examples(HOLD_EX)
+        .workflow(HOLD_EX)
+);
+
+impl Handler<Ctx> for WaitsHold {
+    async fn run(ctx: &Ctx, _args: NoArgs) -> Result<Reply<()>, CommandError> {
+        ctx.runs.fetch_add(1, Ordering::SeqCst);
+        std::future::pending().await
+    }
+}
+
+/// The socket server drops a command's future when its client goes (a
+/// `--wait` ended by Ctrl-C, or by Esc in the TUI). The audit row is still
+/// written, once, with the reason `cancelled`; a command that ends writes
+/// its own row and no second one.
+#[test]
+fn a_command_dropped_before_it_ends_is_audited_as_cancelled() {
+    let sink = Arc::new(MemorySink::new());
+    let mut r = registry();
+    r.register::<WaitsHold>().expect("waits.hold");
+    r.add_middleware(AuditLog::new(sink.clone()));
+    let ctx = Ctx::default();
+    let req = request("waits.hold", json!({}));
+    let mut items = NoItems;
+    {
+        let mut future = pin!(r.invoke(&ctx, &req, &mut items));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(future.as_mut().poll(&mut cx).is_pending(), "it waits");
+        assert_eq!(ctx.runs.load(Ordering::SeqCst), 1, "the handler runs");
+        assert!(
+            sink.records().is_empty(),
+            "nothing is written while it runs"
+        );
+    }
+    let records = sink.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].command, "waits.hold");
+    assert_eq!(records[0].exit, Exit::System);
+    assert_eq!(records[0].reason.as_deref(), Some(reason::CANCELLED));
+
+    // A command that ends is recorded once, as before.
+    invoke(&r, &request("sessions.create", json!({"name": "admin"}))).expect("runs");
+    assert_eq!(sink.records().len(), 2);
+    assert_eq!(sink.records()[1].reason, None);
+}
