@@ -1,0 +1,24 @@
+ teapot shop  proxy :8080  intercept -
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
+ 0 leads · open · tested or not · best first
+Lead rules are still running on 12 flows. Leads appear here as the rules raise
+them.
+
+
+
+
+
+
+ Detail
+ No lead selected
+
+
+
+
+
+
+
+Enter follow-up to : · d dismiss · o flow · s state · t tested
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  Enter follow up  o flow  ? help

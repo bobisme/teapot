@@ -8,7 +8,9 @@ use std::fmt::Write as _;
 use serde_json::Value;
 use teapot_api::commands::leads::{LeadDetail, LeadListRow};
 
-use super::{LIST_PANE, LIST_ROW, LeadsView, ListLine, MAX_LINKS, MAX_TEXT_CHARS, MAX_TEXT_LINES};
+use super::{
+    LIST_PANE, LIST_ROW, LeadsView, ListLine, MAX_LINKS, MAX_TEXT_CHARS, MAX_TEXT_LINES, RulesKind,
+};
 use crate::app::App;
 use crate::render_backend::grid::fit;
 use crate::render_backend::{Line, Rect, Role, Span, Surface};
@@ -310,7 +312,31 @@ impl LeadsView {
             self.state.as_str(),
             self.tested.as_str()
         );
+        // The rules are behind (or not running): the list may be short, and
+        // the header says so in the advice's own words, cut to the width. An
+        // empty list says it in full in its body, so not twice.
+        let text = match &self.rules {
+            Some(r) if !self.rows.is_empty() => format!("{text} · {}", r.message),
+            _ => text,
+        };
         muted(surface, row, &text, Role::Header);
+    }
+
+    /// The empty list's words when the answer carried lead-rules advice:
+    /// its message, then the fix command, or what happens next.
+    fn rules_empty(&self) -> String {
+        let Some(r) = &self.rules else {
+            return String::new();
+        };
+        let mut chars = r.message.chars();
+        let head: String = chars
+            .next()
+            .map_or_default(|c| c.to_uppercase().chain(chars).collect());
+        match (r.kind, &r.command) {
+            (RulesKind::NotRunning, Some(fix)) => format!(" {head}. Fix: {fix}"),
+            (RulesKind::NotRunning, None) => format!(" {head}."),
+            _ => format!(" {head}. Leads appear here as the rules raise them."),
+        }
     }
 
     fn draw_list(&self, surface: &mut Surface<'_, '_>, area: Rect) {
@@ -326,6 +352,9 @@ impl LeadsView {
             let (text, role) = match (&self.problem, self.read) {
                 (Some(why), _) => (format!(" Leads could not be read: {why}"), Role::Error),
                 (None, false) => (" Reading the leads…".to_owned(), Role::Muted),
+                // A list taken while the rules are behind, or when none can
+                // run, is not "no leads": the advice says why, with its fix.
+                (None, true) if self.rules.is_some() => (self.rules_empty(), Role::Warning),
                 (None, true) => (
                     format!(
                         " No {} leads. They come from scans and lead rules; s shows dismissed, \

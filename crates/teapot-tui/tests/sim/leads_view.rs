@@ -27,7 +27,7 @@ use teapot_api::commands::flows::FlowRow;
 use teapot_api::commands::leads::{
     LeadDetail, LeadDismissal, LeadDismissed, LeadEndpoint, LeadListRow, LeadPoint, LeadsListed,
 };
-use teapot_api::registry::{CommandError, Envelope, ItemSink};
+use teapot_api::registry::{Advice, AdviceLevel, CommandError, Envelope, ItemSink};
 use teapot_tui::app::App;
 use teapot_tui::app::client::{Call, CommandClient, SharedClient};
 use teapot_tui::bridge::{Bridge, Feed};
@@ -52,6 +52,8 @@ struct Engine {
     /// A detail to answer instead of the one built from the row.
     details: std::collections::BTreeMap<i64, LeadDetail>,
     refuse: std::collections::BTreeMap<String, CommandError>,
+    /// The advice `leads list` carries (the lead-rules advice of bn-3li3).
+    list_advice: Vec<Advice>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -142,11 +144,14 @@ impl Engine {
         }
         let more = matching.len() > limit;
         let page: Vec<LeadListRow> = matching.into_iter().take(limit).cloned().collect();
-        envelope(to_value!(&LeadsListed {
-            count: page.len() as u64,
-            more,
-            rows: page,
-        }))
+        Envelope {
+            advice: self.list_advice.clone(),
+            ..envelope(to_value!(&LeadsListed {
+                count: page.len() as u64,
+                more,
+                rows: page,
+            }))
+        }
     }
 
     fn detail_of(&self, row: &LeadListRow) -> LeadDetail {
@@ -1180,4 +1185,205 @@ fn a_click_selects_a_lead() {
         fake.calls("leads.show").pop().expect("a read").args["target"],
         "4"
     );
+}
+
+// ---- the lead rules are behind, or not running (bn-2ijf) --------------------------
+
+/// The advice as the engine words it (`teapot_engine::leads::progress::advice`).
+fn rules_running(n: u64) -> Advice {
+    Advice::new(
+        AdviceLevel::Warn,
+        "lead-rules-running",
+        format!("lead rules are still running on {n} flows"),
+    )
+    .with_command("teapot leads list --wait")
+}
+
+fn rules_not_running() -> Advice {
+    Advice::new(
+        AdviceLevel::Warn,
+        "lead-rules-not-running",
+        "no engine is running, so no lead rule is running: the lead rules have not run on 3 flows; they run when an engine starts",
+    )
+    .with_command("teapot proxy start")
+}
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+#[test]
+fn the_advice_types_are_the_engines() {
+    use teapot_engine::leads::progress::{RULES_BEHIND, RULES_NOT_RUNNING, RULES_RUNNING};
+    assert_eq!(RULES_RUNNING, "lead-rules-running");
+    assert_eq!(RULES_BEHIND, "lead-rules-behind");
+    assert_eq!(RULES_NOT_RUNNING, "lead-rules-not-running");
+}
+
+#[test]
+fn rules_running_shows_the_message_and_reads_again_on_the_short_tick_until_caught_up() {
+    let fake = Fake::default();
+    fake.with(|e| e.list_advice = vec![rules_running(3)]);
+    let (mut sim, _feed) = opened(&fake);
+    // The normal period is out of reach: only the short tick can read.
+    sim.model_mut().leads_mut().set_refresh(HOUR);
+    sim.model_mut().leads_mut().set_behind(Duration::ZERO, HOUR);
+    let text = flat(&sim.screen(SMALL.0, SMALL.1));
+    assert!(
+        text.contains("Lead rules are still running on 3 flows"),
+        "{text}"
+    );
+    assert!(!text.contains("No open leads"), "{text}");
+    assert_eq!(fake.calls("leads.list").len(), 1);
+    sim.event(&Event::Tick);
+    assert_eq!(fake.calls("leads.list").len(), 2);
+    // No `--wait`: a waiting command must not hold the view.
+    assert!(
+        fake.calls("leads.list")
+            .iter()
+            .all(|c| c.args["wait"] != json!(true))
+    );
+    // The rules catch up: the leads are listed, the message is gone.
+    shop(&fake);
+    fake.with(|e| e.list_advice.clear());
+    sim.event(&Event::Tick);
+    assert_eq!(fake.calls("leads.list").len(), 3);
+    assert_eq!(sim.model().leads().ids(), vec![2, 1, 3, 4]);
+    assert_eq!(sim.model().leads().rules_note(), None);
+    let text = flat(&sim.screen(SMALL.0, SMALL.1));
+    assert!(!text.contains("still running"), "{text}");
+    // Back to the normal cadence: the short tick no longer reads.
+    sim.event(&Event::Tick);
+    sim.event(&Event::Tick);
+    assert_eq!(fake.calls("leads.list").len(), 3);
+}
+
+#[test]
+fn the_header_says_so_while_leads_are_held_and_the_rules_are_behind() {
+    let fake = Fake::default();
+    shop(&fake);
+    fake.with(|e| e.list_advice = vec![rules_running(2)]);
+    let (mut sim, _feed) = opened(&fake);
+    let text = flat(&sim.screen(LARGE.0, LARGE.1));
+    assert!(
+        text.contains(
+            "4 leads · open · tested or not · best first · lead rules are still running on 2 flows"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn thirty_seconds_of_behind_falls_back_to_the_normal_cadence_and_keeps_the_message() {
+    let fake = Fake::default();
+    fake.with(|e| e.list_advice = vec![rules_running(3)]);
+    let (mut sim, _feed) = opened(&fake);
+    sim.model_mut().leads_mut().set_refresh(HOUR);
+    sim.model_mut().leads_mut().set_behind(Duration::ZERO, HOUR);
+    sim.event(&Event::Tick);
+    sim.event(&Event::Tick);
+    assert_eq!(fake.calls("leads.list").len(), 3);
+    // The bound is reached (the test's tick time is real, so the bound is
+    // set to what has run).
+    sim.model_mut()
+        .leads_mut()
+        .set_behind(Duration::ZERO, Duration::ZERO);
+    sim.event(&Event::Tick);
+    sim.event(&Event::Tick);
+    assert_eq!(fake.calls("leads.list").len(), 3);
+    let text = flat(&sim.screen(SMALL.0, SMALL.1));
+    assert!(
+        text.contains("Lead rules are still running on 3 flows"),
+        "{text}"
+    );
+    // The normal period still reads.
+    sim.model_mut().leads_mut().set_refresh(Duration::ZERO);
+    sim.event(&Event::Tick);
+    assert_eq!(fake.calls("leads.list").len(), 4);
+}
+
+#[test]
+fn the_default_short_tick_is_one_second_for_thirty() {
+    use teapot_tui::views::leads::{BEHIND_BOUND, REFRESH, REFRESH_BEHIND};
+    assert_eq!(REFRESH_BEHIND, Duration::from_secs(1));
+    assert_eq!(BEHIND_BOUND, Duration::from_secs(30));
+    assert!(REFRESH_BEHIND < REFRESH);
+}
+
+#[test]
+fn rules_not_running_shows_the_message_and_the_fix_and_does_not_read_faster() {
+    let fake = Fake::default();
+    fake.with(|e| e.list_advice = vec![rules_not_running()]);
+    let (mut sim, _feed) = opened(&fake);
+    sim.model_mut().leads_mut().set_refresh(HOUR);
+    sim.model_mut().leads_mut().set_behind(Duration::ZERO, HOUR);
+    let text = flat(&sim.screen(SMALL.0, SMALL.1));
+    assert!(
+        text.contains("No engine is running, so no lead rule is running"),
+        "{text}"
+    );
+    assert!(text.contains("Fix: teapot proxy start"), "{text}");
+    assert!(!text.contains("No open leads"), "{text}");
+    sim.event(&Event::Tick);
+    sim.event(&Event::Tick);
+    assert_eq!(fake.calls("leads.list").len(), 1);
+}
+
+#[test]
+fn paged_deep_there_is_no_refresh_and_the_message_stays() {
+    let fake = Fake::default();
+    fake.with(|e| {
+        e.rows = (1..=i64::from(PAGE) + 5)
+            .map(|i| {
+                lead(
+                    i,
+                    "lead.reflection",
+                    8,
+                    100.0 - f64::from(i32::try_from(i).expect("small")) / 10.0,
+                    "GET",
+                    "/a",
+                    None,
+                    None,
+                )
+            })
+            .collect();
+        e.list_advice = vec![rules_running(7)];
+    });
+    let (mut sim, _feed) = opened(&fake);
+    sim.model_mut().leads_mut().set_refresh(Duration::ZERO);
+    for _ in 0..PAGE {
+        sim.key(Key::char('j'));
+    }
+    assert!(sim.model().leads().rows_held() > PAGE as usize);
+    let reads = fake.calls("leads.list").len();
+    sim.event(&Event::Tick);
+    assert_eq!(fake.calls("leads.list").len(), reads);
+    assert!(sim.model().leads().rules_note().is_some());
+    let text = flat(&sim.screen(LARGE.0, LARGE.1));
+    assert!(
+        text.contains("lead rules are still running on 7 flows"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_empty_state_with_the_message_at_80_columns() {
+    let fake = Fake::default();
+    fake.with(|e| e.list_advice = vec![rules_running(12)]);
+    let (mut sim, _feed) = opened(&fake);
+    let running = sim.screen(SMALL.0, SMALL.1);
+    assert!(
+        running.text().contains("Enter follow-up to :"),
+        "the hint line stays"
+    );
+    assert_snapshot("leads_rules_running_80x24", &running);
+    fake.with(|e| e.list_advice = vec![rules_not_running()]);
+    sim.key(Key::char('s'));
+    sim.key(Key::char('s'));
+    sim.key(Key::char('s'));
+    sim.key(Key::char('s'));
+    let not_running = sim.screen(SMALL.0, SMALL.1);
+    assert!(
+        not_running.text().contains("Enter follow-up to :"),
+        "the hint line stays"
+    );
+    assert_snapshot("leads_rules_not_running_80x24", &not_running);
 }
