@@ -31,6 +31,7 @@ use teapot_engine::ca::authority::{CaStore, CertificateAuthority};
 use teapot_engine::ca::mint::LeafName;
 use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
 use teapot_engine::obs::log::LogOptions;
+use teapot_engine::obs::status::HealthSnapshot;
 use teapot_store::lock::EngineLock;
 use teapot_store::project::ProjectDir;
 
@@ -564,6 +565,25 @@ fn child_process_numbers() {
     let scratch = Scratch::at(&dir, "[proxy]\nport = 0\nworkers = 2\n");
     let running = Running::start(scratch.options(None));
     let engine = Arc::clone(&running.started.engine);
+    let fds = |h: &HealthSnapshot| h.process.open_fds.expect("fds");
+    let tasks = |h: &HealthSnapshot| h.process.tasks.expect("tasks").total;
+    let say = |h: &HealthSnapshot| {
+        let t = h.process.tasks.expect("tasks");
+        format!(
+            "{} tasks ({} running, {} cancelling), {} fds, {} connections active",
+            t.total,
+            t.running,
+            t.cancelling,
+            fds(h),
+            h.connections.active
+        )
+    };
+    // bn-1528: `before` may be taken while `engine::run` is still spawning
+    // its serve tasks (5 to 9 tasks, measured), so it is at most the
+    // engine's own count. That holds only because no engine task ends by
+    // itself before shutdown; the self-stop task did (at its first poll,
+    // without a pass) and a `before` that counted it was one task too high
+    // for good, so the old wait for `before + 20` could never end.
     let before = engine.health();
     let parked: Vec<TcpStream> = (0..20)
         .map(|_| TcpStream::connect(running.started.listener).expect("connect"))
@@ -571,31 +591,60 @@ fn child_process_numbers() {
     wait_for("20 active connections", || {
         engine.health().connections.active == 20
     });
-    let fds = |h: &teapot_engine::obs::status::HealthSnapshot| h.process.open_fds.expect("fds");
-    let tasks =
-        |h: &teapot_engine::obs::status::HealthSnapshot| h.process.tasks.expect("tasks").total;
-    // The runtime's task count trails the connection counter: wait for it.
-    wait_for("20 more tasks", || {
-        tasks(&engine.health()) >= tasks(&before) + 20
+    // The accept loop takes a connection's slot (`active`) and spawns its
+    // task with no await between, one connection after the other: once a
+    // 21st connection is active, the 20 parked ones have their tasks. This
+    // waits for that event, not for a task count that depends on what else
+    // runs.
+    let fence = TcpStream::connect(running.started.listener).expect("connect");
+    wait_for("the fence connection", || {
+        engine.health().connections.active == 21
     });
     let during = engine.health();
     // 20 client ends and 20 accepted ends; 20 connection tasks.
     assert!(
         fds(&during) >= fds(&before) + 40,
         "{} -> {}",
-        fds(&before),
-        fds(&during)
+        say(&before),
+        say(&during)
     );
     assert!(
         tasks(&during) >= tasks(&before) + 20,
         "{} -> {}",
-        tasks(&before),
-        tasks(&during)
+        say(&before),
+        say(&during)
     );
     drop(parked);
+    drop(fence);
     wait_for("the connections to end", || {
         engine.health().connections.active == 0
     });
+    // A connection's task leaves the count a moment after it gives its slot
+    // back: the count falls by the 20 parked ones (the fence's own task may
+    // or may not have been counted in `during`). The bound is a hang guard.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let after = loop {
+        let now = engine.health();
+        if tasks(&now) + 20 <= tasks(&during) {
+            break now;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the task count did not fall by 20 after the connections ended: {} -> {} -> {}",
+            say(&before),
+            say(&during),
+            say(&now)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // And no task the engine had at `before` ended by itself.
+    assert!(
+        tasks(&after) >= tasks(&before),
+        "an engine task ended after start: {} -> {} -> {}",
+        say(&before),
+        say(&during),
+        say(&after)
+    );
     running.stop();
     println!("CHILD DONE");
 }

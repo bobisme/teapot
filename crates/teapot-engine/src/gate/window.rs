@@ -26,7 +26,9 @@
 //!
 //! # The self-stop
 //!
-//! [`Window::self_stop`] runs for the engine's life, enforced or not. At
+//! [`Window::self_stop`] runs for the engine's life, enforced or not, when
+//! the engine has a pass (without one there is no window, and the engine
+//! does not start it: bn-1528). At
 //! `valid_until - 2 s` (the earliest `valid_until` of the start and the
 //! current pass, [`Gate::window_end`]) it issues the stop path's one-shot
 //! `window-ending` stop ([`StopController::stop`]): every ticket of
