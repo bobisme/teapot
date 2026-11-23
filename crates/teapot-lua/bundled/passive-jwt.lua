@@ -17,8 +17,19 @@
 --     list is not a field of this site and is skipped;
 --   * the value of a Set-Cookie of a response;
 --   * a `Bearer` token in a request's Authorization header.
--- Judged once per HOST, check and place (scope = "host"): a token the site
--- issues on every login is one finding, not one per login.
+-- Where a finding is reported (bn-3v5w):
+--   * a token ISSUED in a response BODY is judged per PATH that issued it
+--     (scope = "path": method and path, no query or form): that is what the
+--     reader fixes, so `/login` and `/login?next=...`, or one token endpoint
+--     with a password form and a refresh form, are one issuer, while a
+--     separate refresh endpoint is its own finding;
+--   * a token set by a Set-Cookie is judged once per HOST and cookie name
+--     (scope = "host", point = response-cookie:<name>), as the cookies.*
+--     checks are: a sliding session cookie re-set on every response is one
+--     thing to fix, not one per page;
+--   * a token only CARRIED on a request (a Bearer Authorization header) says
+--     nothing about the page it is sent to: judged once per HOST, check and
+--     place (scope = "host").
 --
 -- When a check does NOT fire:
 --   * a token alone is not a finding: an HS256 token that expires within a
@@ -146,7 +157,9 @@ local function report(tok, problem, extra)
   if extra then
     for k, v in pairs(extra) do detail[k] = v end
   end
-  return { scope = "host", point = tok.where, detail = detail }
+  -- Only a body token belongs to the page that issued it (see the header).
+  local in_body = tok.where:sub(1, 14) == "response-body:"
+  return { scope = in_body and "path" or "host", point = tok.where, detail = detail }
 end
 
 -- Runs `judge(tok)` over the flow's tokens; its non-nil results are reports.

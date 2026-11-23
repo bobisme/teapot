@@ -26,6 +26,8 @@
 --   * a directory listing needs the server's "Index of /path" title together
 --     with a parent link or a column header; a page that merely starts with
 --     "Index of" is not a listing.
+--   * a directory listing is judged once per PATH (scope = "path"): the
+--     listing and its own sort links (`?C=N;O=D`, ...) are one finding.
 
 local t = require("teapot")
 local re = t.util.re
@@ -365,6 +367,8 @@ t.check.passive{
     end
     if not server then return nil end
     return {
+      -- A property of the directory, not of the query (bn-1hr5).
+      scope = "path",
       point = "response-body:directory-listing",
       detail = {
         server = server,

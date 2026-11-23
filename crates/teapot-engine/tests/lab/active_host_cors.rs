@@ -25,6 +25,9 @@
 //!   the value, while `cors.reflect` (no foreign Host) still runs there.
 //! - `the_planted_cors_page_is_found_firm_and_high`, and the allow-list and
 //!   the wildcard twins give nothing.
+//! - `the_passive_sections_reflecting_page_is_the_catalogues_active_row`: the
+//!   passive section's echoing page is a true positive of the active check
+//!   too, and its finding is exactly the catalogue's row for it (bn-ldf6).
 
 use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
@@ -44,8 +47,10 @@ use teapot_core::flow::FlowId;
 use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
 use teapot_engine::lua::ops::flows;
 use teapot_lua::ops::OpValue;
+use teapot_store::findings::{self, FindingQuery};
 use teapot_store::open::open_read;
 use teapot_store::project::ProjectDir;
+use teapot_testbed::catalogue;
 use teapot_testbed::server::Testbed;
 
 /// A hang guard for every wait in this file, not a performance bound.
@@ -490,6 +495,54 @@ fn a_fixed_allow_list_and_a_public_wildcard_are_not_reported() {
         lab.query("SELECT count(*) FROM flow_tags WHERE tag = 'check:cors.reflect'"),
         2
     );
+    assert_eq!(lab.foreign_connections(), 0);
+    lab.stop();
+}
+
+#[test]
+fn the_passive_sections_reflecting_page_is_the_catalogues_active_row() {
+    const PAGE: &str = "/app/passive/cors/reflect";
+    let lab = Lab::start(Pass::Unrestricted, &["Origin"]);
+    let flow = lab.capture("127.0.0.1", PAGE);
+    let (report, sent) = scan_one(&lab, "cors.reflect", flow);
+    assert_eq!(report["state"], "completed", "{report}");
+    assert_eq!(report["sent"], json!(sent), "{report}");
+    // (check, method, path, point) of every finding, the stored header point
+    // written as the catalogue writes it (`p1:header:origin` is
+    // `request-header:origin`).
+    let conn = open_read(&ProjectDir::new(&lab.project)).expect("reader");
+    let mut found: Vec<(String, String, String, String)> =
+        findings::list(&conn, &FindingQuery::default())
+            .expect("findings")
+            .into_iter()
+            // The bundled passive checks judge the captured page too; this
+            // test is about the active check.
+            .filter(|f| f.check_id == "cors.reflect")
+            .map(|f| {
+                let point = f.point.map_or_default(|p| p.id);
+                let point = point.strip_prefix("p1:header:").map_or_else(
+                    || point.clone(),
+                    |name| format!("request-header:{}", name.to_lowercase()),
+                );
+                (f.check_id, f.endpoint.method, f.endpoint.template, point)
+            })
+            .collect();
+    found.sort();
+    let mut want: Vec<(String, String, String, String)> = catalogue::expected()
+        .into_iter()
+        .filter(|p| p.check == "cors.reflect" && p.path == PAGE)
+        .map(|p| {
+            (
+                p.check.to_owned(),
+                p.method.to_owned(),
+                p.path.to_owned(),
+                p.point.to_owned(),
+            )
+        })
+        .collect();
+    want.sort();
+    assert_eq!(want.len(), 1, "the catalogue has the active row");
+    assert_eq!(found, want, "{report}");
     assert_eq!(lab.foreign_connections(), 0);
     lab.stop();
 }

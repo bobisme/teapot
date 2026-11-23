@@ -264,49 +264,49 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
         {
           "id": "disclosure.server-banner",
           "kind": "passive",
-          "line": 104,
+          "line": 106,
           "severity": "low",
           "state": "enabled"
         },
         {
           "id": "disclosure.x-powered-by",
           "kind": "passive",
-          "line": 116,
+          "line": 118,
           "severity": "low",
           "state": "enabled"
         },
         {
           "id": "disclosure.aspnet-version",
           "kind": "passive",
-          "line": 128,
+          "line": 130,
           "severity": "low",
           "state": "enabled"
         },
         {
           "id": "disclosure.stack-trace",
           "kind": "passive",
-          "line": 164,
+          "line": 166,
           "severity": "low",
           "state": "enabled"
         },
         {
           "id": "disclosure.internal-ip",
           "kind": "passive",
-          "line": 230,
+          "line": 232,
           "severity": "low",
           "state": "enabled"
         },
         {
           "id": "disclosure.source-map",
           "kind": "passive",
-          "line": 283,
+          "line": 285,
           "severity": "low",
           "state": "enabled"
         },
         {
           "id": "disclosure.directory-listing",
           "kind": "passive",
-          "line": 345,
+          "line": 347,
           "severity": "low",
           "state": "enabled"
         }
@@ -459,28 +459,28 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
         {
           "id": "jwt.alg-none",
           "kind": "passive",
-          "line": 165,
+          "line": 178,
           "severity": "medium",
           "state": "enabled"
         },
         {
           "id": "jwt.long-expiry",
           "kind": "passive",
-          "line": 185,
+          "line": 198,
           "severity": "low",
           "state": "enabled"
         },
         {
           "id": "jwt.no-expiry",
           "kind": "passive",
-          "line": 209,
+          "line": 222,
           "severity": "low",
           "state": "enabled"
         },
         {
           "id": "jwt.sensitive-claims",
           "kind": "passive",
-          "line": 253,
+          "line": 266,
           "severity": "medium",
           "state": "enabled"
         }

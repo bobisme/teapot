@@ -624,10 +624,12 @@ fn a_server_generated_listing_is_found_and_an_ordinary_index_page_is_not() {
     let apache = html(
         "<html><head><title>Index of /files</title></head><body><h1>Index of /files</h1><pre><a href=\"?C=N\">Name</a> <a href=\"?C=M\">Last modified</a><hr><a href=\"/\">Parent Directory</a>\n<a href=\"a.pdf\">a.pdf</a></pre></body></html>",
     );
-    assert_eq!(
-        one(&judge(&apache), "disclosure.directory-listing")["detail"]["server"],
-        "apache-or-nginx"
-    );
+    let reports = judge(&apache);
+    let listing = one(&reports, "disclosure.directory-listing");
+    assert_eq!(listing["detail"]["server"], "apache-or-nginx");
+    // A property of the directory: the query (its own sort links) is not
+    // part of the identity (bn-1hr5).
+    assert_eq!(listing["scope"], "path");
     let nginx = html(
         "<html><head><title>Index of /x/</title></head><body><h1>Index of /x/</h1><hr><pre><a href=\"../\">../</a>\n<a href=\"b.txt\">b.txt</a></pre><hr></body></html>",
     );

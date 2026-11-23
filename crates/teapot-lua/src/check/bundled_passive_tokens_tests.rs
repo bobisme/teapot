@@ -346,7 +346,9 @@ fn an_unsigned_token_is_found_with_its_algorithm_and_not_the_token() {
     let reports = judge(in_json(&tok));
     assert_eq!(ids(&reports), ["jwt.alg-none"]);
     let r = report(&reports, "jwt.alg-none");
-    assert_eq!(r["scope"], "host");
+    // Issued in this page's body: the page's path is what the reader fixes
+    // (bn-3v5w), whatever its query.
+    assert_eq!(r["scope"], "path");
     assert_eq!(r["point"], "response-body:access_token");
     assert_eq!(r["detail"]["algorithm"], "none");
     assert_eq!(r["detail"]["signature_bytes"], 0);
@@ -502,20 +504,48 @@ fn a_token_is_found_in_a_cookie_and_in_a_bearer_header() {
     c.response
         .push(("Set-Cookie", format!("Auth={tok}; Path=/")));
     let reports = judge(c);
-    assert_eq!(
-        report(&reports, "jwt.alg-none")["point"],
-        "response-cookie:auth"
-    );
+    let r = report(&reports, "jwt.alg-none");
+    assert_eq!(r["point"], "response-cookie:auth");
+    // Set by a Set-Cookie: once per host and cookie name, as cookies.* are.
+    assert_eq!(r["scope"], "host");
     assert_no_secret(&reports, &tok);
 
     let mut c = html("<p>ok</p>");
     c.request.push(("Authorization", format!("Bearer {tok}")));
     let reports = judge(c);
-    assert_eq!(
-        report(&reports, "jwt.alg-none")["point"],
-        "request-header:authorization"
-    );
+    let r = report(&reports, "jwt.alg-none");
+    assert_eq!(r["point"], "request-header:authorization");
+    // Only carried to this page: not evidence about it, one per host.
+    assert_eq!(r["scope"], "host");
     assert_no_secret(&reports, &tok);
+}
+
+/// bn-3v5w: a session cookie re-set by every page (a sliding session) is one
+/// thing to fix. Two pages that set the same JWT cookie report the same
+/// identity: host scope (the engine reports it at the host's `GET /`) and the
+/// cookie's point, so the engine records one finding per check. The testbed
+/// has no page that sets a JWT cookie, so this is pinned here only.
+#[test]
+fn the_same_jwt_cookie_set_by_two_pages_is_one_identity() {
+    let tok = token(r#"{"alg":"none"}"#, r#"{"sub":"a","iat":1}"#, b"");
+    let mut seen = Vec::new();
+    for target in ["/account", "/orders?page=2"] {
+        let mut c = html("<p>ok</p>");
+        c.target = target.to_owned();
+        c.response
+            .push(("Set-Cookie", format!("session={tok}; Path=/")));
+        let reports = judge(c);
+        assert_eq!(ids(&reports), ["jwt.alg-none", "jwt.no-expiry"], "{target}");
+        for (id, r) in &reports {
+            assert_eq!(r["scope"], "host", "{target} {id}");
+            assert_eq!(r["point"], "response-cookie:session", "{target} {id}");
+            seen.push((id.clone(), r["scope"].clone(), r["point"].clone()));
+        }
+        assert_no_secret(&reports, &tok);
+    }
+    seen.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(seen[0], seen[1]);
+    assert_eq!(seen[2], seen[3]);
 }
 
 #[test]
