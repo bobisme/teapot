@@ -969,7 +969,7 @@ async fn run_leads(
     if rules.is_empty() {
         return Ok(());
     }
-    let Some(endpoint) = endpoint_of(&snapshot.flow, false) else {
+    let Some(endpoint) = endpoint_of(&snapshot.flow, Reach::Endpoint) else {
         return Ok(());
     };
     let commands = read_only_commands(ctx);
@@ -1228,8 +1228,10 @@ async fn call(
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PassiveReport {
-    /// `endpoint` (default: the flow's endpoint shape) or `host` (the
-    /// host's root shape, `GET /`: one finding per host).
+    /// `endpoint` (default: the flow's endpoint shape), `path` (the method
+    /// and path alone, no query, headers or body: one finding per path, so
+    /// `/files/` and its own `?C=N;O=D` sort links are one; bn-1hr5) or
+    /// `host` (the host's root shape, `GET /`: one finding per host).
     #[serde(default)]
     pub scope: Option<String>,
     /// The point: its id (`p1:query:id`), or a table with `id` and more
@@ -1267,8 +1269,8 @@ pub fn parse_reports(value: &Value) -> Result<Vec<PassiveReport>, String> {
     let one = |v: &Value| -> Result<PassiveReport, String> {
         let r: PassiveReport = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
         match r.scope.as_deref() {
-            None | Some("endpoint" | "host") => {}
-            Some(_) => return Err("scope must be endpoint or host".to_owned()),
+            None | Some("endpoint" | "path" | "host") => {}
+            Some(_) => return Err("scope must be endpoint, path or host".to_owned()),
         }
         match &r.point {
             None | Some(Value::String(_)) => {}
@@ -1298,21 +1300,43 @@ fn info_of(check: &CheckReg) -> CheckInfo {
     }
 }
 
-/// The endpoint of `flow` (its shape), or of its host (the root shape).
-fn endpoint_of(flow: &Flow, host_wide: bool) -> Option<Endpoint> {
+/// Which endpoint a passive report is about (its `scope`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// The flow's endpoint shape.
+    Endpoint,
+    /// The flow's method and path, no query, headers or body.
+    Path,
+    /// The host's root shape, `GET /`.
+    Host,
+}
+
+/// The endpoint of `flow` as `reach` says.
+fn endpoint_of(flow: &Flow, reach: Reach) -> Option<Endpoint> {
     let dest = flow.destination.as_ref()?;
-    let shape = if host_wide {
-        Shape::of(&Input::new(
+    let shape = match reach {
+        Reach::Host => Shape::of(&Input::new(
             b"GET",
             dest.scheme.as_str(),
             &dest.host,
             dest.port,
             b"/",
-        ))
-    } else {
+        )),
+        Reach::Path => {
+            // The request line's path with nothing else: a plain GET of the
+            // path has the same shape, so its findings keep their identity.
+            let request = Input::from_request(dest, &flow.request, &[])?;
+            Shape::of(&Input::new(
+                request.method,
+                dest.scheme.as_str(),
+                &dest.host,
+                dest.port,
+                request.path,
+            ))
+        }
         // The shape from the request line and headers; body-derived names
         // are the site map's business.
-        Shape::of(&Input::from_request(dest, &flow.request, &[])?)
+        Reach::Endpoint => Shape::of(&Input::from_request(dest, &flow.request, &[])?),
     };
     Some(Endpoint {
         shape_key: shape.key().as_str().to_owned(),
@@ -1325,7 +1349,12 @@ fn endpoint_of(flow: &Flow, host_wide: bool) -> Option<Endpoint> {
 }
 
 fn build_report(report: &PassiveReport, flow: &Flow, job: Option<u64>) -> Option<CheckReport> {
-    let endpoint = endpoint_of(flow, report.scope.as_deref() == Some("host"))?;
+    let reach = match report.scope.as_deref() {
+        Some("host") => Reach::Host,
+        Some("path") => Reach::Path,
+        _ => Reach::Endpoint,
+    };
+    let endpoint = endpoint_of(flow, reach)?;
     let point = report.point.as_ref().map(|p| match p {
         Value::String(id) => PointRef {
             id: id.clone(),
@@ -1497,6 +1526,10 @@ mod tests {
             .expect("one");
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].severity, Some(Severity::High));
+        for scope in ["endpoint", "path", "host"] {
+            let r = parse_reports(&json!({"scope": scope})).expect(scope);
+            assert_eq!(r[0].scope.as_deref(), Some(scope));
+        }
         let list = parse_reports(
             &json!([{"point": "p1:query:id"}, {"point": {"id": "p1:cookie:s", "name": "s"}}]),
         )

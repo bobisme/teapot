@@ -5,17 +5,24 @@
 //!
 //! A real engine with NO user scripts: the checks come from the binary's
 //! bundled list and run on in-scope flows; their findings are read from the
-//! project's store. Two phases on one host (the findings are judged once per
-//! host, and the CSRF check remembers the `SameSite` state of the host's
-//! cookies in `t.store`):
+//! project's store. Three phases on one host (the CSRF check remembers the
+//! `SameSite` state of the host's cookies in `t.store`):
 //!
 //! 1. every hardened page of this group is fetched first (a good token,
 //!    a page that only talks about `alg: none`, a form with a token, a form
 //!    whose cookie is SameSite=Lax): nothing may be reported;
-//! 2. then every planted page: the findings must be exactly the planted set,
-//!    and none may hold a token, its signature or a claim value.
+//! 2. then every planted page: the findings must be exactly the catalogue's
+//!    rows of this pack, (check, point, endpoint), as often: a token ISSUED
+//!    in a response body is the finding of the path that issued it
+//!    (bn-3v5w), and the same page fetched again with a query adds nothing;
+//!    none may hold a token, its signature or a claim value. (A token set
+//!    by Set-Cookie is host-wide per cookie name; the testbed has no page
+//!    that sets one, so `teapot-lua`'s unit tests pin that case);
+//! 3. then the unsigned token only CARRIED, as a Bearer header, to two
+//!    pages that issue nothing: one finding for the host, at `/`.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -33,6 +40,8 @@ use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
 use teapot_store::findings::{self, FindingQuery, FindingRow};
 use teapot_store::open::open_read;
 use teapot_store::project::ProjectDir;
+use teapot_testbed::catalogue::Scheme;
+use teapot_testbed::endpoints::app::passive;
 use teapot_testbed::server::Testbed;
 
 /// A hang guard for every wait in this file, not a performance bound.
@@ -130,11 +139,16 @@ impl Running {
 
 /// One GET through the proxy to `host`; the status code and the body.
 fn get(listener: SocketAddr, host: &str, path: &str) -> (u16, String) {
+    get_with(listener, host, path, "")
+}
+
+/// [`get`] with `extra` request header lines (each ending `\r\n`).
+fn get_with(listener: SocketAddr, host: &str, path: &str, extra: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(listener).expect("connect");
     stream.set_read_timeout(Some(GUARD)).expect("hang guard");
     write!(
         stream,
-        "GET http://{host}{path} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n\r\n"
+        "GET http://{host}{path} HTTP/1.1\r\nhost: {host}\r\n{extra}connection: close\r\n\r\n"
     )
     .expect("write");
     let mut reply = Vec::new();
@@ -160,15 +174,42 @@ fn pack_findings(project: &Path) -> Vec<FindingRow> {
         .collect()
 }
 
-fn found(rows: &[FindingRow]) -> BTreeSet<(String, String)> {
-    rows.iter()
+/// `(check, point, endpoint template)` of every finding, sorted (a multiset).
+fn found(rows: &[FindingRow]) -> Vec<(String, String, String)> {
+    let mut out: Vec<_> = rows
+        .iter()
         .map(|f| {
             (
                 f.check_id.clone(),
                 f.point.as_ref().map_or_default(|p| p.id.clone()),
+                f.endpoint.template.clone(),
             )
         })
-        .collect()
+        .collect();
+    out.sort();
+    out
+}
+
+/// The catalogue's rows of this pack as [`found`] writes a finding: a
+/// `host_wide` row at `/`, a path as its shape gives it (no query, no
+/// trailing slash).
+fn catalogued() -> Vec<(String, String, String)> {
+    let mut out: Vec<_> = passive::EXPECTED
+        .iter()
+        .filter(|p| p.scheme == Scheme::Any)
+        .filter(|p| FAMILIES.iter().any(|f| p.check.starts_with(f)))
+        .map(|p| {
+            let path = p.path.split('?').next().unwrap_or(p.path);
+            let at = if p.host_wide {
+                "/".to_owned()
+            } else {
+                path.trim_end_matches('/').to_owned()
+            };
+            (p.check.to_owned(), p.point.to_owned(), at)
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 /// Every pack finding, its evidence and its detail as one text.
@@ -193,6 +234,37 @@ fn token_of(body: &str) -> String {
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         .collect()
+}
+
+/// Fetches every planted GET page of the section once (per path and request
+/// headers), in the catalogue's order, with the headers its row gives; adds
+/// each request to `count`. The token each JWT page shows, by path.
+fn fetch_planted(
+    listener: SocketAddr,
+    origin: &str,
+    count: &mut u64,
+) -> Vec<(&'static str, String)> {
+    let mut tokens = Vec::new();
+    let mut fetched = BTreeSet::new();
+    for p in passive::EXPECTED
+        .iter()
+        .filter(|p| p.scheme == Scheme::Any && p.method == "GET")
+    {
+        if !fetched.insert((p.path, p.request)) {
+            continue;
+        }
+        let mut extra = String::new();
+        for (n, v) in p.request {
+            let _ = write!(extra, "{n}: {v}\r\n");
+        }
+        *count += 1;
+        let (status, body) = get_with(listener, origin, p.path, &extra);
+        assert_eq!(status, p.status, "{}", p.key);
+        if p.path.contains("/jwt/") {
+            tokens.push((p.path, token_of(&body)));
+        }
+    }
+    tokens
 }
 
 #[test]
@@ -246,47 +318,76 @@ fn the_pack_is_silent_on_hardened_pages_and_finds_exactly_the_planted_ones() {
         found(&clean)
     );
 
-    // Phase 2: the planted pages.
-    let mut tokens = Vec::new();
-    for path in [
-        "/app/passive/jwt/alg-none",
-        "/app/passive/jwt/long-expiry",
-        "/app/passive/jwt/no-expiry",
-        "/app/passive/jwt/sensitive-claims",
-        "/app/passive/csrf/transfer",
-    ] {
-        count += 1;
-        let (status, body) = get(listener, &origin, path);
-        assert_eq!(status, 200, "{path}");
-        if path.contains("/jwt/") {
-            tokens.push(token_of(&body));
-        }
-    }
+    // Phase 2: every planted page of the section, as the catalogue gives it
+    // (its request headers too), in the catalogue's order: some rows of this
+    // pack need an earlier page of another group (a cookie set before the
+    // form, bn-nrr8).
+    let tokens = fetch_planted(listener, &origin, &mut count);
     engine.settle(count);
     let rows = pack_findings(&project);
-    let field = "response-body:access_token";
-    let expected: BTreeSet<(String, String)> = [
-        ("jwt.alg-none", field),
-        ("jwt.long-expiry", field),
-        ("jwt.no-expiry", field),
-        ("jwt.sensitive-claims", field),
-        ("csrf.form-no-token", "response-body:form"),
-    ]
-    .iter()
-    .map(|(c, p)| ((*c).to_owned(), (*p).to_owned()))
-    .collect();
-    assert_eq!(found(&rows), expected);
+    let want = catalogued();
+    // Four tokens, each at the page that issued it.
+    let jwt_pages: BTreeSet<&str> = want
+        .iter()
+        .filter(|(c, _, _)| c.starts_with("jwt."))
+        .map(|(_, _, at)| at.as_str())
+        .collect();
+    assert_eq!(jwt_pages.len(), 4, "{want:?}");
+    assert_eq!(found(&rows), want);
+    // The same body-token page with a query is the same issuer: a body token
+    // is judged per path (method and path), so nothing new.
+    count += 1;
+    let (status, _) = get(listener, &origin, "/app/passive/jwt/alg-none?next=%2Fhome");
+    assert_eq!(status, 200);
+    engine.settle(count);
+    let again = pack_findings(&project);
+    assert_eq!(found(&again), want, "a query made a second issuer");
+    let ids = |rows: &[FindingRow]| rows.iter().map(|f| f.id).collect::<BTreeSet<_>>();
+    assert_eq!(ids(&again), ids(&rows));
 
     // Nothing the findings hold is a token, a segment of one, or a secret.
     let text = everything(&project, &rows);
     for secret in SECRETS {
         assert!(!text.contains(secret), "{secret} leaked into a finding");
     }
-    for token in &tokens {
+    for (_, token) in &tokens {
         for part in token.split('.').filter(|p| p.len() > 8) {
             assert!(!text.contains(part), "a token segment leaked: {part}");
         }
     }
+
+    // Phase 3: the unsigned token only carried, to two pages that issue no
+    // token. That is not evidence about either page: one finding for the
+    // host, at `/`, at the Authorization header.
+    let unsigned = &tokens
+        .iter()
+        .find(|(path, _)| path.ends_with("/alg-none"))
+        .expect("the alg-none page's token")
+        .1;
+    let bearer = format!("authorization: Bearer {unsigned}\r\n");
+    for path in ["/app/passive/clean/headers", "/app/passive/clean/banner"] {
+        count += 1;
+        let (status, _) = get_with(listener, &origin, path, &bearer);
+        assert_eq!(status, 200, "{path}");
+    }
+    engine.settle(count);
+    let rows = pack_findings(&project);
+    let mut want = catalogued();
+    want.push((
+        "jwt.alg-none".to_owned(),
+        "request-header:authorization".to_owned(),
+        "/".to_owned(),
+    ));
+    want.sort();
+    assert_eq!(found(&rows), want);
+    let text = everything(&project, &rows);
+    for part in unsigned.split('.').filter(|p| p.len() > 8) {
+        assert!(
+            !text.contains(part),
+            "a carried token segment leaked: {part}"
+        );
+    }
+
     // Passive: the checks sent nothing (the testbed saw only our requests).
     assert_eq!(testbed.recorder().request_count(), count);
     engine.stop();

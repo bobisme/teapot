@@ -643,6 +643,20 @@ pub const EXPECTED: &[Planted] = &[
     )
     .present("Access-Control-Allow-Origin: https://evil-one.teapot.test")
     .request(&[("Origin", "https://evil-one.teapot.test")]),
+    // The same page as the ACTIVE check `cors.reflect` sees it: the scan
+    // sends its own Origin and the page echoes it with credentials. The
+    // active check confirming the passive one is the product working
+    // (bn-ldf6); the active section's table is tied to its fix switches, so
+    // the row is here, beside the page.
+    Planted::new(
+        "cors-reflect-passive-page",
+        super::active::check::CORS,
+        "/app/passive/cors/reflect",
+        "request-header:origin",
+        "any Origin is echoed with Allow-Credentials true (the active check sends its own)",
+    )
+    .present("Access-Control-Allow-Origin: https://evil-one.teapot.test")
+    .request(&[("Origin", "https://evil-one.teapot.test")]),
     Planted::new(
         "cors-broad-policy",
         "cors.broad-policy",
@@ -651,7 +665,8 @@ pub const EXPECTED: &[Planted] = &[
         "PUT, DELETE and PATCH allowed to any origin",
     )
     .present("Access-Control-Allow-Methods: GET, PUT, DELETE, PATCH"),
-    // --- disclosure (bn-3cr6).
+    // --- disclosure (bn-3cr6). A version banner is a property of the
+    // host: judged once per host, reported at `/` (bn-1w1t).
     Planted::new(
         "banner-server",
         "disclosure.server-banner",
@@ -659,7 +674,8 @@ pub const EXPECTED: &[Planted] = &[
         "response-header:server",
         "Server names a product and its version",
     )
-    .present("Server: Apache/2.4.29 (Ubuntu)"),
+    .present("Server: Apache/2.4.29 (Ubuntu)")
+    .host_wide(),
     Planted::new(
         "banner-x-powered-by",
         "disclosure.x-powered-by",
@@ -667,7 +683,8 @@ pub const EXPECTED: &[Planted] = &[
         "response-header:x-powered-by",
         "X-Powered-By names the language and its version",
     )
-    .present("X-Powered-By: PHP/5.6.40"),
+    .present("X-Powered-By: PHP/5.6.40")
+    .host_wide(),
     Planted::new(
         "banner-aspnet",
         "disclosure.aspnet-version",
@@ -675,7 +692,8 @@ pub const EXPECTED: &[Planted] = &[
         "response-header:x-aspnet-version",
         "X-AspNet-Version names the framework version",
     )
-    .present("X-AspNet-Version: 4.0.30319"),
+    .present("X-AspNet-Version: 4.0.30319")
+    .host_wide(),
     Planted::new(
         "stack-trace-java",
         "disclosure.stack-trace",

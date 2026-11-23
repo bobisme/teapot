@@ -11,7 +11,11 @@
 //!    headers it needs) is fetched first and this pack must report nothing;
 //! 2. then every planted page of the section, and this pack's findings must
 //!    be exactly the planted set, none of them holding a fake key, a token
-//!    or a cookie value.
+//!    or a cookie value; and the (check, endpoint) of every finding must be
+//!    the catalogue's rows of this pack, as often (a host-wide row at `/`:
+//!    the banners, bn-1w1t);
+//! 3. then the directory listing's own sort links (`?C=N;O=D`, ...), as a
+//!    crawl follows them: still one listing finding (bn-1hr5).
 //!
 //! The testbed is plain http, so mixed content (https only) is proven by
 //! `teapot-lua`'s `check::bundled_disclosure_tests`; here it must stay silent
@@ -37,6 +41,7 @@ use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
 use teapot_store::findings::{self, FindingQuery, FindingRow};
 use teapot_store::open::open_read;
 use teapot_store::project::ProjectDir;
+use teapot_testbed::catalogue::Scheme;
 use teapot_testbed::endpoints::app::passive;
 use teapot_testbed::server::Testbed;
 
@@ -263,10 +268,84 @@ fn the_pack_is_silent_on_every_control_and_finds_exactly_the_planted_pages() {
     engine.settle(flows);
     let rows = pack_findings(&project);
     assert_eq!(found(&rows), planted());
+    assert_eq!(
+        endpoints_of(&rows),
+        catalogued(),
+        "findings vs the catalogue"
+    );
     details(&project, &rows, &markers);
+
+    // Phase 3: the listing's sort links, as a crawl follows them. A listing
+    // is a property of the directory: the query is not its identity.
+    let listing = |rows: &[FindingRow]| {
+        rows.iter()
+            .filter(|f| f.check_id == "disclosure.directory-listing")
+            .map(|f| f.id)
+            .collect::<Vec<_>>()
+    };
+    let before = listing(&rows);
+    assert_eq!(before.len(), 1);
+    for link in ["?C=N;O=D", "?C=M;O=A", "?C=S;O=A"] {
+        assert_eq!(fetch(&format!("/app/passive/files/{link}"), &[]), 200);
+    }
+    let flows = count.get();
+    engine.settle(flows);
+    let rows = pack_findings(&project);
+    assert_eq!(
+        listing(&rows),
+        before,
+        "the sort links made a second listing"
+    );
+    assert_eq!(endpoints_of(&rows), catalogued());
+    // The one finding now cites the page and its three sort links.
+    let conn = open_read(&ProjectDir::new(&project)).expect("reader");
+    let evidence = findings::evidence(&conn, before[0], 100).expect("evidence");
+    assert_eq!(evidence.len(), 4, "{evidence:?}");
+
     // Passive: the checks sent nothing (the testbed saw only our requests).
     assert_eq!(testbed.recorder().request_count(), flows);
     engine.stop();
+}
+
+/// The path a shape gives a catalogue path: no query, no trailing slash.
+fn shaped(path: &str) -> String {
+    let path = path.split('?').next().unwrap_or(path);
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// `(check, endpoint template)` of every finding, sorted (a multiset).
+fn endpoints_of(rows: &[FindingRow]) -> Vec<(String, String)> {
+    let mut out: Vec<_> = rows
+        .iter()
+        .map(|f| (f.check_id.clone(), f.endpoint.template.clone()))
+        .collect();
+    out.sort();
+    out
+}
+
+/// The catalogue's rows of this pack over plain http as `(check, endpoint)`,
+/// sorted: a `host_wide` row is reported at the host's root.
+fn catalogued() -> Vec<(String, String)> {
+    let mut out: Vec<_> = passive::EXPECTED
+        .iter()
+        .filter(|p| p.scheme == Scheme::Any)
+        .filter(|p| FAMILIES.iter().any(|f| p.check.starts_with(f)))
+        .map(|p| {
+            let at = if p.host_wide {
+                "/".to_owned()
+            } else {
+                shaped(p.path)
+            };
+            (p.check.to_owned(), at)
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 /// The `(check, point, template)` triples the planted pages must produce.
