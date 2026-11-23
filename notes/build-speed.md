@@ -694,3 +694,89 @@ bn-9ipr is the cold, incremental-off build of CI).
 Nothing here changes what CI runs: it calls `lint`, `test-archive`,
 `test-slice`, `soak`, `doctests`, `deny`, `fuzz-build` and `fuzz-smoke`, all
 unchanged, and not `check` or the seed recipes.
+
+## Slow tests (bn-2358)
+
+The bone's list is CI run 45110244426 (4-core runner, 8 test threads): 5,776
+tests, 4,656 test-seconds, 245 tests over 5 s. Every change below keeps the
+test's assertions, scale and case counts; none is `#[ignore]`d, retried or
+given a sleep. No snapshot file changed.
+
+### How it was measured
+
+`NEXTEST_PROFILE=ci cargo nextest run --workspace --locked` (8 test threads,
+as on CI) on the workstation (64 cores), JUnit at
+`target/nextest/ci/junit.xml`. "Local before" is one run on main ee76da0d
+with the four first commits of the bone on it (load 9 to 10); for those four
+the before is the one their commits give (same profile, load 35 to 65).
+"Local after" is the same run on the bone's last commit (load 15 to 31).
+CI-bound tests are about 10 times slower on the runner than here when they
+are CPU-bound (the sitemap fixture: 2.75 s here, 27.4 s there), less when
+they wait.
+
+### Tests changed
+
+| Test | CI before | Local before | Local after | Cause | Change |
+|---|---|---|---|---|---|
+| `cli snapshots::schema_of_every_command` | 53.1 | 4.4 | 0.7 | one teapot process per command, serial | `par_map`: 8 at a time, outputs checked and snapshotted in order on the test thread |
+| `cli snapshots::help_of_every_command` | 20.6 | 2.6 | 0.4 | the same | the same |
+| `cli snapshots::text_and_json_of_the_remaining_m2_commands` | 26.9 | 3.1 | 1.7 | a fresh lab and its runs per case, serial | the same |
+| `cli m3_surface::text_and_json_of_the_m3_commands_without_an_engine` | 20.0 | 1.9 | 1.1 | the same | the same |
+| `lab active_exposed::*` (two) | 28.6, 27.9 | 28.7, 28.0 | 0.6, 0.5 | the default 10 requests a second (no `[jobs]` in the lab config) | `[jobs] rate = 1000` written before the engine starts; the same for the active_redirect, xss, sqli, ssti, xxe, oscmd and path-traversal labs (with bn-2ybe's writer fix since) |
+| `cli leakage_m5::*` (two) | 41.1, 40.3 | 23.6, 23.5 | 4.0, 3.9 | the same | `jobs.rate` set before the engine starts (`World::with_log_and_config`) |
+| `cli browser::no_browser_found_is_exit_2_with_the_fix` | 19.3 | - | 0.1 | PATH `/usr/bin:/bin` found the runner's Chrome: 19 s of a real browser, and the assertions were skipped | PATH is the world's empty `bin`: no browser anywhere, and the test now always asserts (stronger) |
+| `teapot-api registry::argv::tests::any_line_parses_or_fails_without_panicking` | 28.1 | 3.3 | 0.0 | `catalog()` (every command and its schemas) built in each of 256 cases | one `LazyLock` catalog; the same 256 cases |
+| `cli fuzz::teapot_stop_in_the_middle_of_a_run_leaves_the_peer_with_no_more_bytes` | - | 12.7 | 2.6 | waited for `fuzz status` to say `sent >= 2`; a running job's `sent` is its last counters write, every 100 sends (bn-2i7m, filed) | waits until the testbed has read the recording and two payloads; each poll still asks `fuzz status` (exit 0, `running`). The 2 s left is the test's own 40-poll "no bytes after the stop" window |
+| `cli fuzz::fuzz_stop_ends_one_run_and_keeps_its_rows` | - | 4.3 | 1.2 | waited for `rows >= 1`; rows reach the store 32 at a time | the same peer wait |
+| `cli sitemap::a_huge_map_is_printed_in_a_bounded_number_of_rows` | 27.4 | 3.0 | 0.2 | 30,000 `INSERT` texts in one batch: SQLite parsed each | one prepared statement in one transaction; the same 30,000 rows |
+| `cli trust_suite::the_digest_tells_apart_every_split_of_the_same_bytes_property` | 26.1 | 2.5 | 1.1 | 6 teapot runs per case, 16 cases, serial | a case's three comparisons run at once, each pair in a World of its own (a digest is only compared with one from the same project); the same 16 cases |
+| `teapot-store query::tests::shape::every_host_against_every_node_host` | about 20 | 0.8 | 0.6 | `load` committed every row on its own (about 17,000 commits) with a fresh prepare | one transaction per load, cached statements |
+| `teapot-store query::tests::shape::shape_sets_equal_the_per_row_condition` | about 20 | 1.3 | 1.1 | the same, up to 60 rows in each of 300 cases | the same. The rest is the queries the test is about (300 cases at a fixed seed, so the soak's fresh seeds do not reach it: not cut). Here the project is on tmpfs, where a commit is cheap; CI's disk should gain more, which only CI can show |
+| `cli help_engine::a_word_that_is_no_built_in_is_never_called_unknown_because_the_engine_was_slow` | - | 10.3 | 3.1 | 8 runs in sequence, each waiting the client's real bound: 2 s start grace for a stale socket, 3 s handshake for a silent engine (deliberate, bn-mn8z; the table above calls it a 5 s hello timeout) | every World made first, every run started (`World::start`), then each output checked in the old order. 3 s, one handshake bound, is the floor |
+| `cli help_engine::built_in_help_never_depends_on_the_engine` | - | 6.8 | 3.1 | 30 runs in sequence, the same bounds | the same |
+| `lab scan::a_budget_of_100_stops_at_100_at_the_peer_and_waits_to_exit_3` | - | 10.0 | 0.2 | 100 sends at the default 10 a second | `[jobs] rate = 1000` for this test only (`Lab::start_with`); stopping at exactly 100 is harder at that rate. The stop and time tests of the file keep the default |
+| `cli leakage::every_marker_stays_in_the_project` | - | 10.4 | 0.4 | the TLS-name exchange sent a ClientHello and read to the end: the proxy held the stalled handshake for its 10 s client-handshake timeout (`DEFAULT_HANDSHAKE_TIMEOUT`, not configurable). The table above calls this "many CLI processes" | the client half-closes after the ClientHello; the proxy sends the same server flight (about 1,280 bytes, measured both ways) and closes. The SNI is still stored and the reply still scanned |
+| `teapot-lua check::budget::tests::stop_joins_with_a_job_that_catches_the_stop` | - | 8.0 | 1.0 | `stats()` of a busy thread answers `None` after `STOP_WITHIN` (1 s, the contract the test checks), for 8 chunks in sequence | each chunk (its own host) on a thread of its own in one scope. It runs 5 times in each soak, too |
+
+### Totals (local, ci profile)
+
+| | Before (load 9 to 10) | After (load 15 to 31) |
+|---|---|---|
+| Wall time | 113 s | 108 s |
+| Test-seconds | 887 | 846 |
+| Tests over 5 s | 34 (292 s) | 28 (235 s) |
+| `teapot::cli` | 417 s | 386 s |
+| `teapot-engine::lab` | 326 s | 320 s |
+| `teapot-lua` | 17.2 s | 9.9 s |
+| `teapot-store` | 22.4 s | 21.9 s |
+
+The wall time hardly moves: it is set by the longest tests, which this bone
+left alone (`m5_false_positives`, 32 and 27 s, bn-nrr8) and by how the binaries
+pack. The test-seconds are what CI pays, at about 4 to 10 times these.
+
+### Kept, and why
+
+| Test | Local | Why |
+|---|---|---|
+| `lab active_oscmd::planted_sleep_is_found_and_clean_and_jitter_controls_are_silent` | 15.8 s | the testbed's planted sleeps, measured by the timing technique: real time |
+| `lab active_sqli::all_three_planted_sql_injections_are_found_and_name_their_technique` | 12.4 s | `sqli.time`: 9 timed sends |
+| `lab passive_checks::checks_that_burn_their_budgets_fail_alone_and_capture_writes_the_same` | 11.1 s | 30 flows at `BURN_TIME_MS = 250` (deliberate, bn-3mwa); the `quiet` run beside it is small |
+| `lua_stuck a_stuck_hook_state_is_replaced_three_times_then_lua_is_off` | 6.3 s (CI 20.9) | 4 stuck states at `hook_bound` (2 x deadline + 1 s `STOP_BOUND`), real; abandoned threads spin while the child runs (4 cores on CI) |
+| `cli authz_matrix::ten_thousand_shapes_page_in_one_order` | 3.4 s (CI 17.4) | 10 pages of `authz matrix` at about 0.3 s each; the setup is small. The scale is the test |
+| `lab leads::cross_rules::a_site_with_100000_endpoints_is_cut_at_the_caps_and_says_what_it_dropped` | 2.6 s (CI 27.5) | the setup was tuned in bn-3mwa; the rest is the walk over 100,000 flows |
+| `teapot-store query::tests::shape::shape_queries_answer_as_before` | 1.7 s | CPU: the queries under test |
+| `lab proxy_behaviour::*` | 1.2 s at most (CI 22 and 18) | no longer slow here; CPU under CI's load |
+| `lab m4_jobs::the_window_ending_during_an_http_crawl_sends_nothing_new_and_names_it` | 1.6 s (CI 17.9) | the same |
+
+The real-time rows are bn-1d92 (M6): each could move to the lab clock only
+by changing how the product measures time, out of proportion here. Not looked
+at: `teapot-store::durability crash::a_sigkill_at_any_moment_of_capture_loses_nothing_committed`
+(8.8 s), the `kill::*` tests (about 6 s) and `crawl_browser::*` (about 5 s).
+
+### Bugs filed
+
+- bn-2i7m: `fuzz status` of a running run shows `sent` and `units` up to 99
+  sends behind the rows it shows (`sent 0` beside `rows 96`).
+- bn-3h1n: `lab scan_timing::a_stop_a_cancelled_scan_and_a_refusal_each_let_the_host_go`
+  failed once under `just check`'s load (a visit overlapped the `!hang` timed
+  visit); it passed alone 20 times. Not touched here.

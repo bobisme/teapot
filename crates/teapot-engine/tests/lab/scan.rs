@@ -351,7 +351,10 @@ fn a_silent_endpoint_gets_exactly_the_estimate_and_skips_the_gated_check() {
 
 #[test]
 fn a_budget_of_100_stops_at_100_at_the_peer_and_waits_to_exit_3() {
-    let lab = Lab::start(&[("lab", CHECKS)]);
+    // bn-2358: the job rate is lifted from the default 10 requests a second
+    // (100 sends took 10 s); the budget, not the pacing, is under test, and
+    // a fast scan is the harder case for stopping at exactly 100.
+    let lab = Lab::start_with(&[("lab", CHECKS)], "\n[jobs]\nrate = 1000\n");
     let flow = lab.base("/app/vuln/xss/html?page=1");
     let before = lab.requests();
     let envelope = lab

@@ -341,31 +341,38 @@ fn text_and_json_of_the_m3_commands_without_an_engine() {
         ),
         ("commands-list-no-engine", &["commands", "list"], 0),
     ];
-    for (name, args, want) in cases {
-        for format in ["text", "json"] {
-            let lab = Lab::new();
-            std::fs::write(
-                lab.project_scripts().join("hello.lua"),
-                "local t = require('teapot')\nt.on('request', function() end)\n",
-            )
-            .expect("script");
-            let out = lab.run_as(args, Some(format));
-            assert_eq!(
-                code(&out),
-                *want,
-                "{name} {format}: {}{}",
-                stdout(&out),
-                stderr(&out)
-            );
-            let shown = if *want == 0 {
-                stdout(&out)
-            } else {
-                stderr(&out)
-            };
-            // The digest of the one script is the same in every run; the
-            // scratch directory is not.
-            insta::assert_snapshot!(format!("m3-{name}-{format}"), lab.steady(&shown));
-        }
+    // bn-2358: each run has a fresh lab of its own; 8 run at a time, then
+    // each is checked and snapshotted in order.
+    let runs: Vec<(&Case, &str)> = cases
+        .iter()
+        .flat_map(|case| ["text", "json"].map(|format| (case, format)))
+        .collect();
+    let done = crate::snapshots::par_map(&runs, |&(&(_, args, _), format)| {
+        let lab = Lab::new();
+        std::fs::write(
+            lab.project_scripts().join("hello.lua"),
+            "local t = require('teapot')\nt.on('request', function() end)\n",
+        )
+        .expect("script");
+        let out = lab.run_as(args, Some(format));
+        (lab, out)
+    });
+    for (&(&(name, _, want), format), (lab, out)) in runs.iter().zip(done) {
+        assert_eq!(
+            code(&out),
+            want,
+            "{name} {format}: {}{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let shown = if want == 0 {
+            stdout(&out)
+        } else {
+            stderr(&out)
+        };
+        // The digest of the one script is the same in every run; the
+        // scratch directory is not.
+        insta::assert_snapshot!(format!("m3-{name}-{format}"), lab.steady(&shown));
     }
 }
 

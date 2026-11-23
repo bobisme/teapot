@@ -196,6 +196,16 @@ impl World {
         Self::build(alice_origins, None, &[], config)
     }
 
+    /// [`World::with_log`] and [`World::with_config`] together (bn-2358: the
+    /// leakage suite scans at `trace` with `jobs.rate` lifted).
+    pub(crate) fn with_log_and_config(
+        alice_origins: &[&str],
+        level: Option<&str>,
+        config: &[(&str, &str)],
+    ) -> Self {
+        Self::build(alice_origins, level, &[], config)
+    }
+
     fn build(
         alice_origins: &[&str],
         level: Option<&str>,

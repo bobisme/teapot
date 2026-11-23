@@ -16,7 +16,6 @@
 //! raw string in JSON, a long segment clipped in text and whole in JSON);
 //! the follower's backlog in the output.
 
-use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
@@ -62,43 +61,9 @@ fn n(host: &'static str, method: &'static str, template: &str) -> N {
     }
 }
 
-fn quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
-}
-
 /// A valid, distinct shape key for node number `i`.
 fn key(i: usize) -> String {
     format!("s1-{i:032x}")
-}
-
-fn insert(sql: &mut String, i: usize, node: &N) {
-    let operation = node
-        .operation
-        .as_deref()
-        .map_or_else(|| "NULL".to_owned(), quote);
-    let scope = node
-        .in_scope
-        .map_or_else(|| "NULL".to_owned(), |s| s.to_string());
-    let _ = writeln!(
-        sql,
-        "INSERT INTO sitemap_nodes (shape_key, scheme, host, port, method, template, operation, \
-         first_at, last_at, count, refused, blocked, statuses, content_types, origins, sessions, \
-         in_scope) VALUES ({}, {}, {}, {}, {}, {}, {operation}, 1763719200000000000, \
-         1763722800000000000, {}, {}, {}, {}, {}, {}, {}, {scope});",
-        quote(&key(i)),
-        quote(node.scheme),
-        quote(node.host),
-        node.port,
-        quote(node.method),
-        quote(&node.template),
-        node.count,
-        node.refused,
-        node.blocked,
-        quote(node.statuses),
-        quote(&node.content_types),
-        quote(node.origins),
-        quote(node.sessions),
-    );
 }
 
 struct Fixture {
@@ -130,13 +95,43 @@ impl Fixture {
     fn put(&self, nodes: &[N]) {
         let dir = ProjectDir::new(&self.root);
         let acquired = dir.acquire("test").expect("acquire");
-        let conn = teapot_store::open::open_write(&dir, &acquired.lock).expect("open");
-        let mut sql = String::from("BEGIN;\n");
-        for (i, node) in nodes.iter().enumerate() {
-            insert(&mut sql, i, node);
+        let mut conn = teapot_store::open::open_write(&dir, &acquired.lock).expect("open");
+        // bn-2358: one transaction and one prepared statement; 30,000 rows
+        // written as 30,000 SQL texts to parse took 2.7 s here.
+        let tx = conn.transaction().expect("tx");
+        {
+            let mut insert = tx
+                .prepare(
+                    "INSERT INTO sitemap_nodes (shape_key, scheme, host, port, method, template, \
+                     operation, first_at, last_at, count, refused, blocked, statuses, \
+                     content_types, origins, sessions, in_scope) VALUES (?1, ?2, ?3, ?4, ?5, \
+                     ?6, ?7, 1763719200000000000, 1763722800000000000, ?8, ?9, ?10, ?11, ?12, \
+                     ?13, ?14, ?15)",
+                )
+                .expect("statement");
+            for (i, node) in nodes.iter().enumerate() {
+                insert
+                    .execute((
+                        key(i),
+                        node.scheme,
+                        node.host,
+                        node.port,
+                        node.method,
+                        &node.template,
+                        node.operation.as_deref(),
+                        node.count,
+                        node.refused,
+                        node.blocked,
+                        node.statuses,
+                        &node.content_types,
+                        node.origins,
+                        node.sessions,
+                        node.in_scope,
+                    ))
+                    .expect("node");
+            }
         }
-        sql.push_str("COMMIT;\n");
-        conn.execute_batch(&sql).expect("nodes");
+        tx.commit().expect("nodes");
     }
 
     fn run(&self, args: &[&str]) -> Output {

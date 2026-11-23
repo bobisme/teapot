@@ -326,7 +326,10 @@ fn hostile_lines_do_not_panic() {
 proptest::proptest! {
     #[test]
     fn any_line_parses_or_fails_without_panicking(line in "\\PC{0,40}") {
-        let c = catalog();
+        // bn-2358: one catalog for every case (it is plain data, parsing
+        // only reads it); built per case it was most of the test's time.
+        static CATALOG: std::sync::LazyLock<Catalog> = std::sync::LazyLock::new(catalog);
+        let c = &*CATALOG;
         if let Err(e) = c.parse_line(&line) {
             proptest::prop_assert!(e.span.start <= e.span.end && e.span.end <= line.len(), "{e:?}");
         }

@@ -1698,9 +1698,16 @@ fn the_digest_tells_apart_every_split_of_the_same_bytes_property() {
     // The digest covers the script and each module, length-prefixed: the
     // same bytes split differently between the script and a module, or
     // between a module's name and its text, never share a digest.
-    let w = World::new();
-    fs::create_dir_all(w.scripts().join("lib")).expect("lib");
-    let digest = |script: &[u8], modules: &[(&str, &[u8])]| {
+    //
+    // bn-2358: each case makes three comparisons, each between two digests
+    // of its own; the three run at once, each in a world of its own (a
+    // digest is only ever compared with one made in the same world). One
+    // after another they were 96 serial runs of teapot (26 s on CI).
+    let worlds = [World::new(), World::new(), World::new()];
+    for w in &worlds {
+        fs::create_dir_all(w.scripts().join("lib")).expect("lib");
+    }
+    let digest = |w: &World, script: &[u8], modules: &[(&str, &[u8])]| {
         let lib = w.scripts().join("lib");
         for e in fs::read_dir(&lib).expect("ls").flatten() {
             fs::remove_file(e.path()).expect("rm");
@@ -1709,7 +1716,7 @@ fn the_digest_tells_apart_every_split_of_the_same_bytes_property() {
         for (name, text) in modules {
             fs::write(lib.join(name), text).expect("write");
         }
-        digest_of(&w, "hook")
+        digest_of(w, "hook")
     };
     let config = ProptestConfig {
         cases: 16,
@@ -1718,16 +1725,34 @@ fn the_digest_tells_apart_every_split_of_the_same_bytes_property() {
     };
     proptest!(config, |(bytes in proptest::collection::vec(any::<u8>(), 2..24), cut in 0usize..24, other in 0usize..24)| {
         let (at, other_at) = (cut % (bytes.len() + 1), other % (bytes.len() + 1));
-        let one = digest(&bytes[..at], &[("m.lua", &bytes[at..])]);
-        let two = digest(&bytes[..other_at], &[("m.lua", &bytes[other_at..])]);
+        let b = bytes.as_slice();
+        let [splits, alone_empty, boundaries] = &worlds;
+        let ((one, two), (alone, empty), (first, second)) = std::thread::scope(|scope| {
+            let splits = scope.spawn(|| {
+                (
+                    digest(splits, &b[..at], &[("m.lua", &b[at..])]),
+                    digest(splits, &b[..other_at], &[("m.lua", &b[other_at..])]),
+                )
+            });
+            let alone_empty = scope.spawn(|| {
+                (
+                    digest(alone_empty, b, &[]),
+                    digest(alone_empty, b, &[("m.lua", b"")]),
+                )
+            });
+            let boundaries = (
+                digest(boundaries, b"", &[("a.lua", &b[..at]), ("b.lua", &b[at..])]),
+                digest(boundaries, b"", &[("a.lua", &b[..other_at]), ("b.lua", &b[other_at..])]),
+            );
+            let join = |t: std::thread::ScopedJoinHandle<'_, (String, String)>| {
+                t.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            };
+            (join(splits), join(alone_empty), boundaries)
+        });
         prop_assert_eq!(one == two, at == other_at, "{:?} split at {} and {}", bytes, at, other_at);
         // No module, the whole text in the script, is not an empty module.
-        let alone = digest(&bytes, &[]);
-        let empty = digest(&bytes, &[("m.lua", b"")]);
         prop_assert_ne!(alone, empty);
         // The boundary between two modules.
-        let first = digest(b"", &[("a.lua", &bytes[..at]), ("b.lua", &bytes[at..])]);
-        let second = digest(b"", &[("a.lua", &bytes[..other_at]), ("b.lua", &bytes[other_at..])]);
         prop_assert_eq!(first == second, at == other_at);
     });
 }

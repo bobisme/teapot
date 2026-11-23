@@ -124,7 +124,16 @@ fn case_strategy() -> impl Strategy<Value = Case> {
 }
 
 /// Replaces the project's flows and nodes with `case`'s.
+///
+/// bn-2358: in one transaction, each statement prepared once; a commit per
+/// row was most of these tests' time (thousands of commits per test).
 fn load(conn: &Connection, case: &Case) {
+    let tx = conn.unchecked_transaction().expect("tx");
+    load_rows(&tx, case);
+    tx.commit().expect("commit");
+}
+
+fn load_rows(conn: &Connection, case: &Case) {
     conn.execute_batch("DELETE FROM sitemap_nodes; DELETE FROM flows;")
         .expect("clear");
     let hosts = row_hosts();
@@ -136,10 +145,12 @@ fn load(conn: &Connection, case: &Case) {
         } else {
             (None, None)
         };
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO flows (state, origin, provenance, started_at, scheme, host, host_rev, port, method) \
              VALUES ('complete', 'proxy', 'relayed', 0, ?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![
+        )
+        .expect("flow statement")
+        .execute(rusqlite::params![
                 scheme,
                 host,
                 host.as_deref().map(crate::filter_sql::host_key),
@@ -151,11 +162,18 @@ fn load(conn: &Connection, case: &Case) {
     }
     let hosts = node_hosts();
     for (i, &(h, s, p, m)) in case.nodes.iter().enumerate() {
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO sitemap_nodes (shape_key, scheme, host, port, method, template) \
              VALUES (?1, ?2, ?3, ?4, ?5, '/')",
-            rusqlite::params![key_of(i), SCHEMES[s], hosts[h], PORTS[p], NODE_METHODS[m]],
         )
+        .expect("node statement")
+        .execute(rusqlite::params![
+            key_of(i),
+            SCHEMES[s],
+            hosts[h],
+            PORTS[p],
+            NODE_METHODS[m]
+        ])
         .expect("node");
     }
 }

@@ -51,6 +51,43 @@ fn words(info: &CommandInfo) -> Vec<&'static str> {
     info.name().split('.').collect()
 }
 
+/// bn-2358: `f` of each item, 8 at a time, the results in the order of
+/// `items`. For runs that are independent of each other (no shared project
+/// or engine): the callers check and snapshot the results one after another
+/// on the test's own thread, as when the runs were serial.
+pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { break mine };
+                        mine.push((i, f(item)));
+                    }
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .flat_map(|t| {
+                t.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    });
+    done.sort_by_key(|(i, _)| *i);
+    assert_eq!(done.len(), items.len());
+    done.into_iter().map(|(_, r)| r).collect()
+}
+
+/// `teapot` with each of `lines` ([`par_map`]).
+fn outputs(lines: &[Vec<&str>]) -> Vec<Output> {
+    par_map(lines, |args| teapot(args))
+}
+
 fn pretty(value: &Value) -> String {
     let mut text = serde_json::to_string_pretty(value).expect("serializes");
     text.push('\n');
@@ -64,10 +101,15 @@ fn help_of_every_command() {
     let infos = infos();
     assert!(infos.len() >= 30, "{} commands", infos.len());
     let mut nouns = BTreeSet::new();
-    for info in &infos {
-        let mut args = words(info);
-        args.push("--help");
-        let out = teapot(&args);
+    let lines: Vec<Vec<&str>> = infos
+        .iter()
+        .map(|info| {
+            let mut args = words(info);
+            args.push("--help");
+            args
+        })
+        .collect();
+    for (info, out) in infos.iter().zip(outputs(&lines)) {
         assert_eq!(code(&out), 0, "{}: {}", info.name(), stderr(&out));
         let help = stdout(&out);
         assert!(
@@ -98,10 +140,15 @@ fn help_of_every_command() {
         }
     }
     // A noun alone lists its verbs.
-    for noun in nouns {
-        let mut args: Vec<&str> = noun.split(' ').collect();
-        args.push("--help");
-        let out = teapot(&args);
+    let lines: Vec<Vec<&str>> = nouns
+        .iter()
+        .map(|noun| {
+            let mut args: Vec<&str> = noun.split(' ').collect();
+            args.push("--help");
+            args
+        })
+        .collect();
+    for (noun, out) in nouns.iter().zip(outputs(&lines)) {
         assert_eq!(code(&out), 0, "{noun}: {}", stderr(&out));
         let help = stdout(&out);
         assert!(help.contains("--json"), "{noun}: help has no --json");
@@ -143,11 +190,16 @@ fn schema_of_every_command() {
     insta::assert_snapshot!("schema-list", pretty(&listing));
 
     let error = error_schema();
-    for info in &infos {
-        let mut args = vec!["schema"];
-        args.extend(words(info));
-        args.push("--json");
-        let out = teapot(&args);
+    let lines: Vec<Vec<&str>> = infos
+        .iter()
+        .map(|info| {
+            let mut args = vec!["schema"];
+            args.extend(words(info));
+            args.push("--json");
+            args
+        })
+        .collect();
+    for (info, out) in infos.iter().zip(outputs(&lines)) {
         assert_eq!(code(&out), 0, "{}: {}", info.name(), stderr(&out));
         let printed: Value = serde_json::from_str(stdout(&out).trim()).expect("JSON");
         let schema = &printed["schema"];
@@ -1094,30 +1146,37 @@ fn text_and_json_of_the_remaining_m2_commands() {
             2,
         ),
     ];
-    for (name, setup, args, want) in cases {
-        for format in ["text", "json"] {
-            let lab = Lab::new();
-            std::fs::write(lab.work().join("capture.har"), CAPTURE_HAR).expect("har");
-            for line in *setup {
-                let out = lab.run(line);
-                assert_eq!(code(&out), 0, "{name} setup {line:?}: {}", stderr(&out));
-            }
-            let out = lab.run_as(args, format);
-            assert_eq!(
-                code(&out),
-                *want,
-                "{name} {format}: {}{}",
-                stdout(&out),
-                stderr(&out)
-            );
-            // A success speaks on standard output, a failure on standard error.
-            let shown = if *want == 0 {
-                stdout(&out)
-            } else {
-                stderr(&out)
-            };
-            insta::assert_snapshot!(format!("m2-{name}-{format}"), steady(&lab, &shown));
+    // bn-2358: each run has a fresh lab of its own; 8 run at a time, then
+    // each is checked and snapshotted in order.
+    let runs: Vec<(&Case, &str)> = cases
+        .iter()
+        .flat_map(|case| ["text", "json"].map(|format| (case, format)))
+        .collect();
+    let done = par_map(&runs, |&(&(name, setup, args, _), format)| {
+        let lab = Lab::new();
+        std::fs::write(lab.work().join("capture.har"), CAPTURE_HAR).expect("har");
+        for line in setup {
+            let out = lab.run(line);
+            assert_eq!(code(&out), 0, "{name} setup {line:?}: {}", stderr(&out));
         }
+        let out = lab.run_as(args, format);
+        (lab, out)
+    });
+    for (&(&(name, _, _, want), format), (lab, out)) in runs.iter().zip(done) {
+        assert_eq!(
+            code(&out),
+            want,
+            "{name} {format}: {}{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        // A success speaks on standard output, a failure on standard error.
+        let shown = if want == 0 {
+            stdout(&out)
+        } else {
+            stderr(&out)
+        };
+        insta::assert_snapshot!(format!("m2-{name}-{format}"), steady(&lab, &shown));
     }
 }
 
