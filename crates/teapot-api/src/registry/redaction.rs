@@ -84,10 +84,100 @@ fn is_source(text: &str) -> bool {
     text == "-" || (text.starts_with('@') && !text.starts_with("@@"))
 }
 
+/// `value` as `class` records it, where the class needs the command's other
+/// arguments (`siblings`): [`Redaction::RuleArgs`] reads `kind` and
+/// `remove`. Every other class is [`apply`].
+#[must_use]
+pub fn apply_in(class: Redaction, value: &Value, siblings: &Map<String, Value>) -> Value {
+    match class {
+        Redaction::RuleArgs => rule_args(value, siblings),
+        _ => apply(class, value),
+    }
+}
+
+/// Each word of `value` a reference; null stays null.
+fn words(value: &Value) -> Value {
+    match value {
+        Value::Null => Value::Null,
+        Value::Array(items) => Value::Array(items.iter().map(word_reference).collect()),
+        other => word_reference(other),
+    }
+}
+
+fn word_reference(value: &Value) -> Value {
+    match value {
+        Value::String(text) => reference(text),
+        other => reference(&other.to_string()),
+    }
+}
+
+/// `run -- <program> <words…>`: the program kept, every later word a
+/// reference. Anything but a list is a reference.
+fn program(value: &Value) -> Value {
+    let Value::Array(items) = value else {
+        return words(value);
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        match item {
+            Value::String(name) if i == 0 && !name.chars().any(char::is_whitespace) => {
+                out.push(Value::String(name.clone()));
+            }
+            other => out.push(word_reference(other)),
+        }
+    }
+    Value::Array(out)
+}
+
+/// `rules add <kind> <filter> <args…>`: each kind's words as that kind
+/// takes them (see [`Redaction::RuleArgs`]). The stored rule keeps its
+/// values; this is only the record of the command.
+fn rule_args(value: &Value, siblings: &Map<String, Value>) -> Value {
+    let Value::Array(items) = value else {
+        return words(value);
+    };
+    let kind = siblings.get("kind").and_then(Value::as_str).unwrap_or("");
+    let remove = siblings.get("remove").and_then(Value::as_bool) == Some(true);
+    let first = |item: &Value| -> Value {
+        let Value::String(text) = item else {
+            return word_reference(item);
+        };
+        match kind {
+            "map-remote" => Value::String(url_for_record(text)),
+            "map-local" => Value::String(text.clone()),
+            "set-header" if text.contains(':') => text_form(Redaction::Header, text),
+            "set-header" if remove => json!({ "name": text.trim() }),
+            // block takes no words, replace's are a pattern and a
+            // replacement, an unknown kind says nothing: references.
+            _ => reference(text),
+        }
+    };
+    Value::Array(
+        items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                if i == 0 {
+                    first(item)
+                } else {
+                    word_reference(item)
+                }
+            })
+            .collect(),
+    )
+}
+
 /// `value` as `class` records it. A list is recorded element by element;
-/// null stays null.
+/// null stays null. [`Redaction::RuleArgs`] needs the command's other
+/// arguments ([`apply_in`]); with none, every word is a reference.
 #[must_use]
 pub fn apply(class: Redaction, value: &Value) -> Value {
+    match class {
+        Redaction::RuleArgs => return rule_args(value, &Map::new()),
+        Redaction::Program => return program(value),
+        Redaction::Words => return words(value),
+        _ => {}
+    }
     match value {
         Value::Null => Value::Null,
         Value::Array(items) => Value::Array(items.iter().map(|v| apply(class, v)).collect()),
@@ -110,7 +200,10 @@ fn text_form(class: Redaction, text: &str) -> Value {
         Redaction::Kept => Value::String(text.to_owned()),
         Redaction::Url => Value::String(url_for_record(text)),
         Redaction::Body if is_source(text) => Value::String(text.to_owned()),
-        Redaction::Body => reference(text),
+        // Word classes are handled whole by `apply`; never reached here.
+        Redaction::Body | Redaction::RuleArgs | Redaction::Program | Redaction::Words => {
+            reference(text)
+        }
         Redaction::Header => match text.split_once(':') {
             Some((name, value)) => {
                 json!({ "name": name.trim(), "value": reference(value.trim()) })
@@ -257,6 +350,95 @@ mod tests {
         assert_eq!(apply(Redaction::Url, &json!(412)), json!(412));
         assert_eq!(apply(Redaction::Kept, &json!(7)), json!(7));
         assert_eq!(apply(Redaction::Set, &Value::Null), Value::Null);
+    }
+
+    fn rule(kind: &str, args: &Value, remove: bool) -> Value {
+        let siblings = json!({"kind": kind, "remove": remove});
+        let Value::Object(siblings) = siblings else {
+            unreachable!()
+        };
+        apply_in(Redaction::RuleArgs, args, &siblings)
+    }
+
+    #[test]
+    fn rule_arguments_are_recorded_by_the_rules_kind() {
+        // set-header: the name kept, the value a reference whatever the name.
+        assert_eq!(
+            rule("set-header", &json!(["Authorization: Bearer S1"]), false),
+            json!([{"name": "Authorization", "value": r("Bearer S1")}])
+        );
+        // set-header --remove: a name alone, kept.
+        assert_eq!(
+            rule("set-header", &json!(["X-Debug"]), true),
+            json!([{"name": "X-Debug"}])
+        );
+        // A bare word without --remove is refused by the engine; recorded as
+        // a reference all the same.
+        assert_eq!(rule("set-header", &json!(["S2"]), false), json!([r("S2")]));
+        // replace: the pattern and the replacement are references.
+        assert_eq!(
+            rule("replace", &json!(["S3", "S4"]), false),
+            json!([r("S3"), r("S4")])
+        );
+        // map-remote: a URL as Url records it.
+        assert_eq!(
+            rule(
+                "map-remote",
+                &json!(["http://u:S5@h:8080/p?token=S6"]),
+                false
+            ),
+            json!(["http://h:8080/p?token=[REDACTED]"])
+        );
+        // map-local: the file kept.
+        assert_eq!(
+            rule("map-local", &json!(["fixtures/a.json"]), false),
+            json!(["fixtures/a.json"])
+        );
+        // block takes no words; a word given anyway is a reference, as is
+        // every word after the first of any kind and every word of a kind
+        // the record does not know.
+        assert_eq!(rule("block", &json!(["S7"]), false), json!([r("S7")]));
+        assert_eq!(
+            rule("map-local", &json!(["f", "S8"]), false),
+            json!(["f", r("S8")])
+        );
+        assert_eq!(rule("later-kind", &json!(["S9"]), false), json!([r("S9")]));
+        assert_eq!(
+            apply(Redaction::RuleArgs, &json!(["a: b"])),
+            json!([r("a: b")])
+        );
+        // Not a list: a reference; absent stays absent.
+        assert_eq!(rule("set-header", &json!("X: S1"), false), r("X: S1"));
+        assert_eq!(rule("replace", &Value::Null, false), Value::Null);
+    }
+
+    #[test]
+    fn a_command_line_keeps_the_program_and_references_every_later_word() {
+        assert_eq!(
+            apply(
+                Redaction::Program,
+                &json!(["curl", "-H", "Authorization: Bearer S1", "https://h/p"])
+            ),
+            json!([
+                "curl",
+                r("-H"),
+                r("Authorization: Bearer S1"),
+                r("https://h/p")
+            ])
+        );
+        // A first word with white space is not a program name.
+        assert_eq!(
+            apply(Redaction::Program, &json!(["curl -u bob:S2"])),
+            json!([r("curl -u bob:S2")])
+        );
+        assert_eq!(apply(Redaction::Program, &json!([])), json!([]));
+        assert_eq!(apply(Redaction::Program, &json!("curl S3")), r("curl S3"));
+        assert_eq!(apply(Redaction::Program, &json!([7])), json!([r("7")]));
+        // Free words: every one a reference.
+        assert_eq!(
+            apply(Redaction::Words, &json!(["https://h/p?token=S4", "x"])),
+            json!([r("https://h/p?token=S4"), r("x")])
+        );
     }
 
     #[test]

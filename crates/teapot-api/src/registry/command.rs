@@ -421,6 +421,21 @@ pub enum Redaction {
     Url,
     /// `name=value; name2=value2`: `[{"name": "name", "value": <reference>}, ...]`.
     Cookie,
+    /// bn-4j5i: the arguments of `rules add`, recorded by the rule's `kind`
+    /// (the sibling argument): `map-remote` a URL as [`Url`](Self::Url)
+    /// records it; `map-local` the file kept; `set-header` a
+    /// [`Header`](Self::Header) (`Name` alone, with `--remove`, is
+    /// `{"name": "Name"}`); `replace` the pattern and the replacement
+    /// references. A word a kind does not take, or any word of an unknown
+    /// kind, is a reference.
+    RuleArgs,
+    /// bn-4j5i: a program and its arguments (`run -- <cmd…>`): the first word
+    /// (the program) kept, every later word a reference. A first word with
+    /// white space in it is not a program name and is a reference too.
+    Program,
+    /// bn-4j5i: free words handed to something else (`scripts run FILE --
+    /// ARGS`): every word a reference.
+    Words,
 }
 
 /// CLI-only facts about one argument that cannot be derived from its type:

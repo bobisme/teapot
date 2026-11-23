@@ -325,6 +325,10 @@ mod tests {
         "payload",
         "payloads",
         "with",
+        // bn-4j5i: the words of a rule (`rules add`) and of a command line
+        // (`run --`, `scripts run FILE --`).
+        "args",
+        "command",
     ];
 
     /// bn-37b2: every argument with a carrying name says how it is recorded
@@ -339,8 +343,15 @@ mod tests {
         let mut decided = 0;
         for info in &infos {
             for arg in info.args() {
+                // bn-4j5i: words after `--` are free text, whatever the
+                // argument is called.
+                let trailing = info
+                    .spec()
+                    .args
+                    .iter()
+                    .any(|hint| hint.name == arg.name && hint.trailing);
                 if arg.kind == crate::registry::ArgKind::Switch
-                    || !CARRYING.contains(&arg.name.as_str())
+                    || !(trailing || CARRYING.contains(&arg.name.as_str()))
                 {
                     continue;
                 }
@@ -357,6 +368,55 @@ mod tests {
         );
         // Not vacuous: the walk saw the arguments this test exists for.
         assert!(decided >= 40, "only {decided} carrying arguments seen");
+    }
+
+    /// bn-4j5i: `rules add` records its words by the rule's kind and keeps
+    /// the kind, the filter, the name and the target; `run --` keeps the
+    /// program and references every later word; `scripts run` references
+    /// each word it hands the file. Only the record: the stored rule and
+    /// what the command runs keep the values.
+    #[test]
+    fn rule_and_command_line_rows_keep_names_and_reference_values() {
+        use crate::registry::reference;
+        use serde_json::json;
+        let add = CommandInfo::of::<rules::RulesAdd>().expect("rules add");
+        let row = add.redact(&json!({
+            "kind": "set-header",
+            "filter": "host:app.example.test",
+            "args": ["Authorization: Bearer T1"],
+            "name": "auth",
+        }));
+        assert_eq!(
+            row,
+            json!({
+                "kind": "set-header",
+                "filter": "host:app.example.test",
+                "args": [{"name": "Authorization", "value": reference("Bearer T1")}],
+                "name": "auth",
+            })
+        );
+        let row = add.redact(&json!({
+            "kind": "replace", "filter": "-", "args": ["T2", "T3"], "target": "headers"
+        }));
+        assert_eq!(
+            row,
+            json!({
+                "kind": "replace", "filter": "-",
+                "args": [reference("T2"), reference("T3")], "target": "headers"
+            })
+        );
+        let run = CommandInfo::of::<run::Run>().expect("run");
+        let row = run.redact(&json!({"command": ["curl", "-u", "bob:T4"]}));
+        assert_eq!(
+            row,
+            json!({"command": ["curl", reference("-u"), reference("bob:T4")]})
+        );
+        let scripts = CommandInfo::of::<scripts::ScriptsRun>().expect("scripts run");
+        let row = scripts.redact(&json!({"file": "/w/probe.lua", "args": ["T5"]}));
+        assert_eq!(
+            row,
+            json!({"file": "/w/probe.lua", "args": [reference("T5")]})
+        );
     }
 
     /// bn-37b2: the families with no inline header or body record their

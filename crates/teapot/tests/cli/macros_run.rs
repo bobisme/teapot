@@ -317,11 +317,16 @@ impl World {
         fs::write(dir.join(format!("{name}.toml")), self.expand(text)).expect("macro");
     }
 
+    /// `teapot <args> --project <the project>`. With a `--` in `args`
+    /// (`run -- <cmd…>`), `--project` goes before it: after it, it would be
+    /// two more words of the command (bn-4j5i).
     pub(crate) fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_teapot"));
-        cmd.args(args)
+        let end = args.iter().position(|a| *a == "--").unwrap_or(args.len());
+        cmd.args(&args[..end])
             .arg("--project")
             .arg(self.project())
+            .args(&args[end..])
             .env("HOME", self.root())
             .env("PATH", self.root().join("bin"))
             .env("XDG_RUNTIME_DIR", self.root().join("run"))
