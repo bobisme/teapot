@@ -106,6 +106,7 @@ use teapot_lua::script::Source;
 
 use crate::engine::EngineCtx;
 use crate::findings::{CheckInfo, CheckReport, RecordError};
+use crate::leads::progress::RulesProgress;
 use crate::leads::{LeadOrigin, LeadSource, LeadsError, RaiseInput};
 use crate::lua::loader::ScriptStatus;
 
@@ -243,6 +244,8 @@ struct Shared {
     stop: AtomicBool,
     status: Mutex<PassiveStatus>,
     health: Mutex<Option<Arc<dyn PassiveHealth>>>,
+    /// bn-3li3: the lead rules' positions, for `leads list --wait`.
+    rules: RulesProgress,
 }
 
 impl Shared {
@@ -322,7 +325,15 @@ impl Passive {
         }) {
             tracing::warn!(error = ?e, "the passive check runner did not start: no passive checks run");
             self.shared.set_state("failed");
+            self.shared.rules.end();
         }
+    }
+
+    /// bn-3li3: the lead rules' positions (the per-flow rules' and the
+    /// cross-flow rules'), which `leads list --wait` waits on.
+    #[must_use]
+    pub fn rules(&self) -> RulesProgress {
+        self.shared.rules.clone()
     }
 
     /// The runner's numbers.
@@ -364,6 +375,7 @@ impl Passive {
     pub fn shutdown(&self) {
         self.shared.stop.store(true, Ordering::Release);
         self.shared.set_state("stopped");
+        self.shared.rules.end();
     }
 }
 
@@ -594,6 +606,14 @@ async fn follow(
     limits: PassiveLimits,
     project: ProjectDir,
 ) {
+    // bn-3li3: however the follower ends, a wait on its positions ends too.
+    struct Ended(RulesProgress);
+    impl Drop for Ended {
+        fn drop(&mut self) {
+            self.0.end();
+        }
+    }
+    let _ended = Ended(shared.rules.clone());
     let reader = match Reader::open(&project) {
         Ok(r) => r,
         Err(e) => {
@@ -619,6 +639,7 @@ async fn follow(
         }
         if ctx.capture.state() != CaptureState::Capturing {
             shared.set_state("waiting");
+            shared.rules.set_paused(true);
             drop(ctx);
             sleep(cx.now(), RETRY).await;
             continue;
@@ -674,6 +695,7 @@ async fn follow(
         // cross-flow lead rules (`crate::leads::cross`): two indexed reads
         // when nothing is new.
         cross_pass(&ctx, &cross);
+        shared.rules.cross_reached(cross.settled());
         let idle = retry || rows.is_empty() || done == at;
         drop(ctx);
         if idle {
@@ -694,6 +716,12 @@ fn cross_pass(ctx: &EngineCtx, cross: &crate::leads::cross::Cross) {
 }
 
 fn publish(shared: &Shared, stored: u64, decided: u64, newest: u64, warned: &mut bool) {
+    publish_status(shared, stored, decided, newest, warned);
+    // bn-3li3: after the status lock is let go.
+    shared.rules.passive_reached(decided);
+}
+
+fn publish_status(shared: &Shared, stored: u64, decided: u64, newest: u64, warned: &mut bool) {
     let mut s = shared.status();
     s.watermark = stored;
     s.decided = decided;

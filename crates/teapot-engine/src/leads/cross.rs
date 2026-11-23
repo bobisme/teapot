@@ -268,6 +268,10 @@ struct State {
     reader: Option<FlowReader>,
     /// Flows at or below this id have been walked.
     cursor: u64,
+    /// bn-3li3: flows at or below this id have had both rules' pass: walked,
+    /// every changed parameter judged (and its lead raised), and no script
+    /// of theirs still waiting to be judged ([`Cross::settled`]).
+    settled: u64,
     endpoints: HashMap<String, Tracked>,
     /// `(shape key, location, name)` whose values changed since they were
     /// last judged.
@@ -420,6 +424,16 @@ impl Cross {
         }
     }
 
+    /// bn-3li3: every flow at or below this id has had both rules' pass:
+    /// it was walked, the parameters it changed were judged and their leads
+    /// raised, and a script it held has been judged. Never past the site
+    /// map's watermark (the walk is not). `leads list --wait` waits on it
+    /// (`super::progress`).
+    #[must_use]
+    pub fn settled(&self) -> u64 {
+        self.lock().settled
+    }
+
     /// What the bounds have dropped since the start, all runs together.
     #[must_use]
     pub fn dropped(&self) -> Dropped {
@@ -473,7 +487,24 @@ fn step(state: &mut State, reader: &FlowReader, leads: &Leads) -> Result<Outcome
     let caught_up = state.cursor >= bound && bound >= newest;
     raise_sessions(state, reader, leads, &mut out)?;
     judge_bundles(state, reader, leads, caught_up, &mut out)?;
+    settle(state);
     Ok(out)
+}
+
+/// bn-3li3: moves [`State::settled`] after a run that raised what it could.
+/// A parameter left dirty (past [`MAX_RAISE`]) holds it where it was; a
+/// script still waiting to be judged holds it below that script's flow.
+fn settle(state: &mut State) {
+    if !state.dirty.is_empty() {
+        return;
+    }
+    let waiting = state
+        .pending
+        .iter()
+        .map(|b| b.flow.0.saturating_sub(1))
+        .min();
+    let to = waiting.map_or(state.cursor, |w| w.min(state.cursor));
+    state.settled = state.settled.max(to);
 }
 
 const ROWS_SQL: &str = "SELECT f.id, f.session, f.res_content_type, f.scheme, f.host, f.port, \

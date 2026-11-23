@@ -15,6 +15,18 @@
 //! the `next-page` advice and a `Next:` line carry it). The `Next:` line is
 //! the top lead's own follow-up command, as the rule wrote it.
 //!
+//! Lead rules run on a follower after a flow is stored (bn-3li3), so a list
+//! made just after browsing can come before them. `--wait` answers once
+//! every stage a lead depends on (the store writer, the per-flow lead rules,
+//! the site map, the cross-flow rules) has passed every flow stored when the
+//! command arrived, at most `--wait-timeout` seconds (default
+//! [`WAIT_DEFAULT_SECS`]); past it, the list is what is there and the
+//! `lead-rules-behind` advice says how many flows the rules were behind.
+//! Without `--wait`, a list made while they are behind says so
+//! (`lead-rules-running`, and the `Next:` line is `leads list --wait`); when
+//! nothing runs them (no engine, capture paused) `lead-rules-not-running`
+//! says why and the wait answers at once. Exit 0 in every case.
+//!
 //! # show
 //!
 //! One lead: where, why it ranks where it does, its rule detail, the flows it
@@ -53,6 +65,13 @@ pub const DEFAULT_LIMIT: u32 = 50;
 
 /// Most rows one `leads list` call returns.
 pub const MAX_LIMIT: u32 = 1_000;
+
+/// How long `leads list --wait` waits when `--wait-timeout` is not given,
+/// in seconds.
+pub const WAIT_DEFAULT_SECS: u64 = 30;
+
+/// The longest `--wait-timeout`, in seconds.
+pub const WAIT_MAX_SECS: u64 = 3600;
 
 /// Longest `--reason` or `--note`, in bytes.
 pub const MAX_TEXT: usize = 4 * 1024;
@@ -97,6 +116,15 @@ pub struct LeadsListArgs {
     /// the call before (same filters).
     #[serde(default)]
     pub after: Option<u64>,
+    /// Answer once the lead rules have run on every flow stored when the
+    /// command arrived (needs a running engine to wait for; without one it
+    /// answers at once and says so).
+    #[serde(default)]
+    pub wait: bool,
+    /// With `--wait`: answer with what is there after this many seconds
+    /// (default 30, 1 to 3600), with the `lead-rules-behind` advice.
+    #[serde(default)]
+    pub wait_timeout: Option<u64>,
 }
 
 impl Default for LeadsListArgs {
@@ -109,6 +137,8 @@ impl Default for LeadsListArgs {
             state: Vec::new(),
             limit: DEFAULT_LIMIT,
             after: None,
+            wait: false,
+            wait_timeout: None,
         }
     }
 }
@@ -183,8 +213,16 @@ impl Command for LeadsList {
          bounds the page (default 50, at most 1000); `--after` continues it, and the \
          `next-page` advice carries the command. The `Next:` line is the top lead's \
          follow-up command, ready to run; with `--json` every row has its `follow_up`. \
-         Titles and names come from targets and rules and are escaped in text. Read-only; \
-         works with or without a running engine.",
+         Titles and names come from targets and rules and are escaped in text. Lead rules \
+         run after a flow is stored: `--wait` answers once they have run on every flow \
+         stored when the command arrived (the per-flow rules, the site map and the \
+         cross-flow rules), at most `--wait-timeout` seconds (default 30); past it the list \
+         is what is there and the `lead-rules-behind` advice says how many flows the rules \
+         were behind. Without `--wait`, a list made while they are behind says so \
+         (`lead-rules-running`, and the `Next:` line is `teapot leads list --wait`). When \
+         nothing runs them (no engine, capture paused) `lead-rules-not-running` says why and \
+         `--wait` answers at once. Exit 0 in every case. Read-only; works with or without a \
+         running engine.",
     )
     .args(&[
         ArgHint::flag("rule").value_name("RULE"),
@@ -192,6 +230,7 @@ impl Command for LeadsList {
         ArgHint::flag("state").value_name("open|dismissed|promoted|all"),
         ArgHint::flag("limit").short('n'),
         ArgHint::flag("after").value_name("ID"),
+        ArgHint::flag("wait_timeout").value_name("SECS"),
     ])
     .rows_field("rows")
     .columns(LIST_COLUMNS)
@@ -200,6 +239,10 @@ impl Command for LeadsList {
     .wide_as_blocks()
     .examples(&[
         Example::new("The open leads, best first", "teapot leads list"),
+        Example::new(
+            "Just after browsing: once the lead rules have run on what was stored",
+            "teapot leads list --wait",
+        ),
         Example::new(
             "What nobody has tested yet",
             "teapot leads list --untested",

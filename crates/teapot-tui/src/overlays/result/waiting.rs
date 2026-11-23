@@ -6,8 +6,8 @@
 //! bn-f6h6: a command that waits never holds the rest of the TUI, and the
 //! person can end the wait. The commands the `:` line (and the palette) can
 //! send with `--wait` are [`describe`]d here: `sessions capture`, `intercept
-//! queue list`, `scan start`, `crawl start`, `fuzz start` and `authz
-//! compare`. Such a call is not a `Cmd::task`: it runs on its own thread
+//! queue list`, `scan start`, `crawl start`, `fuzz start`, `authz
+//! compare` and `leads list` (bn-3li3). Such a call is not a `Cmd::task`: it runs on its own thread
 //! ([`start`]) through an independent client (its own connection), with a
 //! [`Cancel`], and its answer waits in [`Waits`] until the next tick hands it
 //! to the app ([`on_tick`]). So the stop key, the views' reads and any other
@@ -28,7 +28,8 @@
 //! captured); `intercept queue list` changes nothing; a scan, crawl or fuzz
 //! run goes on (it runs as a job in its own region, and only the wait
 //! ends); a fuzz run with `--macro` and `authz compare` run inside the wait,
-//! so their job ends with it (as `abandoned`).
+//! so their job ends with it (as `abandoned`); `leads list --wait` only
+//! reads, so ending it changes nothing (the rules go on).
 //!
 //! Owner: bn-29ty, bn-f6h6.
 
@@ -37,6 +38,7 @@ use std::thread;
 use std::time::Duration;
 
 use teapot_api::commands::intercept::WAIT_DEFAULT_SECS as PAUSE_WAIT_DEFAULT_SECS;
+use teapot_api::commands::leads::WAIT_DEFAULT_SECS as LEADS_WAIT_DEFAULT_SECS;
 use teapot_api::commands::sessions_capture::WAIT_DEFAULT_SECS;
 use teapot_api::registry::CommandError;
 
@@ -125,6 +127,21 @@ pub fn describe(call: &Call) -> Option<Wait> {
         "fuzz.start" if call.args["macro"].is_string() => Some(inline_wait("fuzz run")),
         "fuzz.start" => Some(job_wait("fuzz run")),
         "authz.compare" => Some(inline_wait("comparison")),
+        "leads.list" => {
+            let seconds = call.args["wait_timeout"]
+                .as_u64()
+                .unwrap_or(LEADS_WAIT_DEFAULT_SECS);
+            Some(Wait {
+                title: "Waiting for the lead rules",
+                what: "waiting for the lead rules to run on every stored flow".to_owned(),
+                how: format!(
+                    "The leads open once the rules have run on what was stored. \
+                     The wait ends after {seconds} s."
+                ),
+                esc: "Esc: stop waiting; nothing changes, and the rules go on.".to_owned(),
+                ended: "stopped waiting for the lead rules".to_owned(),
+            })
+        }
         _ => None,
     }
 }

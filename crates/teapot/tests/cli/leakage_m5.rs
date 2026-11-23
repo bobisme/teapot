@@ -534,20 +534,24 @@ impl Lab {
                         .filter_map(|i| i.as_u64())
                         .collect()
                 });
-        // The lead is raised after the scan answers: wait for it.
-        let began = std::time::Instant::now();
-        loop {
-            let (_, leads) = self.json(&["leads", "list", "--state", "all", "--limit", "500"]);
-            if leads["leads"]["rows"]
-                .as_array()
-                .is_some_and(|r| !r.is_empty())
-                || began.elapsed() > GUARD
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        let (_, leads) = self.read(&["leads", "list", "--state", "all", "--limit", "500"]);
+        // The lead is raised after its flow is stored: `--wait` answers once
+        // the lead rules have run on every flow stored (bn-3li3).
+        let (_, leads) = self.read(&[
+            "leads", "list", "--state", "all", "--limit", "500", "--wait",
+        ]);
+        let behind: Vec<&Value> = leads["advice"].as_array().map_or_else(Vec::new, |a| {
+            a.iter()
+                .filter(|a| {
+                    a["type"]
+                        .as_str()
+                        .is_some_and(|t| t.starts_with("lead-rules-"))
+                })
+                .collect()
+        });
+        assert!(
+            behind.is_empty(),
+            "the lead rules did not catch up: {leads:#}"
+        );
         let leads: Vec<u64> = leads["leads"]["rows"]
             .as_array()
             .map_or_else(Vec::new, |a| {

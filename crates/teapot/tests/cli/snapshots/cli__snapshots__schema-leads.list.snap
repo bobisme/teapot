@@ -58,6 +58,21 @@ expression: pretty(schema)
             "default": false,
             "description": "Only leads whose endpoint no scan, fuzz, race or minimise has tested.",
             "type": "boolean"
+          },
+          "wait": {
+            "default": false,
+            "description": "Answer once the lead rules have run on every flow stored when the\ncommand arrived (needs a running engine to wait for; without one it\nanswers at once and says so).",
+            "type": "boolean"
+          },
+          "wait_timeout": {
+            "default": null,
+            "description": "With `--wait`: answer with what is there after this many seconds\n(default 30, 1 to 3600), with the `lead-rules-behind` advice.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "type": "object"

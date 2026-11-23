@@ -941,8 +941,8 @@ pub const TOPICS: &[Topic] = &[
                 "teapot sitemap show app.example.test",
             ),
             step(
-                "The leads, best first; the Next line is the top lead's follow-up command: run it as printed",
-                "teapot leads list",
+                "The leads, best first, once the lead rules have run on what you browsed; the Next line is the top lead's follow-up command: run it as printed",
+                "teapot leads list --wait",
             ),
             step(
                 "Read one: where, why it ranks, the flows it was raised on",

@@ -114,8 +114,14 @@ pub const SURFACE: Surface = Surface {
         ("teapot leads list", 0),
         ("teapot projects verify", 0),
         ("teapot proxy capture resume", 0),
+        // bn-3li3: the Next line while the lead rules are behind, and the
+        // fix when their follower stopped or the site map has none.
+        ("teapot leads list --wait", 0),
+        ("teapot doctor", 0),
     ],
     printed_templates: &[
+        // bn-3li3: offline, the lead rules run once an engine starts.
+        ("teapot proxy start", "teapot/tests/cli/findings_repro.rs"),
         ("teapot leads show {}", "teapot/tests/cli/leads.rs"),
         ("teapot flows show {}", "teapot/tests/cli/leads.rs"),
         ("teapot findings show {}", "teapot/tests/cli/leads.rs"),
@@ -959,7 +965,9 @@ fn an_agent_lists_then_runs_the_first_leads_follow_up() {
         if engine {
             w.start();
         }
-        let (exit, listed) = w.checked(&["leads", "list"]);
+        // bn-3li3: just after the engine starts its lead rules may not have
+        // run on the flows yet; the agent waits for them.
+        let (exit, listed) = w.checked(&["leads", "list", "--wait"]);
         assert_eq!(exit, 0, "{listed:#}");
         // The first lead's own follow-up, from the row and from the Next line.
         let follow_up = rows(&listed)[0]["follow_up"]
@@ -984,4 +992,305 @@ fn an_agent_lists_then_runs_the_first_leads_follow_up() {
         let (_, after) = w.json(&["leads", "list"]);
         assert!(!ids(&after).contains(&2), "{after:#}");
     }
+}
+
+// ---- waiting for the lead rules (bn-3li3) -----------------------------------------
+
+/// The advice of `v` whose type starts `lead-rules-`.
+fn rules_advice(v: &Value) -> Vec<&Value> {
+    v["advice"]
+        .as_array()
+        .expect("advice")
+        .iter()
+        .filter(|a| {
+            a["type"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("lead-rules-"))
+        })
+        .collect()
+}
+
+/// Sets the lead rules' recorded positions (no engine running).
+fn rules_at(w: &World, passive: i64, map: i64) {
+    w.seed(|conn| {
+        conn.execute("UPDATE passive_state SET watermark = ?1", [passive])
+            .expect("passive watermark");
+        conn.execute("UPDATE sitemap_state SET watermark = ?1", [map])
+            .expect("site map watermark");
+    });
+}
+
+/// With no engine nothing runs the lead rules: a list of a store whose
+/// flows are newer than the rules' recorded positions says so, `--wait`
+/// answers at once with the same advice (nothing could move them), and the
+/// Next line is still the top lead's follow-up. Once the positions are at
+/// the newest flow, the list is what it always was.
+#[test]
+fn offline_the_list_says_no_rule_is_running_and_wait_answers_at_once() {
+    let w = World::new();
+    seed_four(&w);
+    rules_at(&w, 1, 2);
+    for args in [&["leads", "list"][..], &["leads", "list", "--wait"]] {
+        let began = std::time::Instant::now();
+        let (exit, v) = w.checked(args);
+        assert_eq!(exit, 0, "{args:?}: {v:#}");
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(20),
+            "{args:?} waited"
+        );
+        let behind = rules_advice(&v);
+        assert_eq!(behind.len(), 1, "{args:?}: {v:#}");
+        assert_eq!(behind[0]["type"], "lead-rules-not-running");
+        assert_eq!(behind[0]["level"], "warn");
+        assert_eq!(
+            behind[0]["message"],
+            "no engine is running, so no lead rule is running: the lead rules have not run on 1 flow; they run when an engine starts"
+        );
+        assert!(
+            behind[0]["command"]
+                .as_str()
+                .is_some_and(|c| c.starts_with("teapot proxy start")),
+            "{v:#}"
+        );
+        assert_eq!(
+            command_of(&v, "next").as_deref(),
+            Some("teapot flows show 1")
+        );
+        assert_eq!(ids(&v), [1, 2, 3, 4]);
+    }
+    let text = stdout(&w.run(&["leads", "list", "--wait", "--format", "text"]));
+    assert!(
+        text.contains("Next: teapot flows show 1")
+            && text.contains(
+                "Warn: no engine is running, so no lead rule is running: the lead rules have not run on 1 flow; they run when an engine starts  teapot proxy start"
+            ),
+        "{text}"
+    );
+    // Caught up: no advice, and the text is the list it was.
+    rules_at(&w, 2, 2);
+    let (exit, v) = w.checked(&["leads", "list", "--wait"]);
+    assert_eq!(exit, 0, "{v:#}");
+    assert!(rules_advice(&v).is_empty(), "{v:#}");
+    let plain = stdout(&w.run(&["leads", "list", "--format", "text"]));
+    let waited = stdout(&w.run(&["leads", "list", "--wait", "--format", "text"]));
+    assert_eq!(plain, waited);
+    assert!(!plain.contains("Warn:"), "{plain}");
+}
+
+#[test]
+fn wait_timeout_needs_wait_and_a_bound_of_1_to_3600_seconds() {
+    let w = World::new();
+    for (args, reason) in [
+        (
+            &["leads", "list", "--wait-timeout", "5"][..],
+            "wait-timeout-without-wait",
+        ),
+        (
+            &["leads", "list", "--wait", "--wait-timeout", "0"],
+            "bad-wait-timeout",
+        ),
+        (
+            &["leads", "list", "--wait", "--wait-timeout", "3601"],
+            "bad-wait-timeout",
+        ),
+    ] {
+        let (exit, v) = w.checked(args);
+        assert_eq!(
+            (exit, &v["error"]["reason"]),
+            (1, &json!(reason)),
+            "{args:?}: {v:#}"
+        );
+    }
+}
+
+/// An upstream that reads one request and answers it only when told to.
+struct Held {
+    addr: std::net::SocketAddr,
+    release: std::sync::mpsc::Sender<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Held {
+    /// Starts it; returns once nothing has asked yet.
+    fn start() -> (Self, std::sync::mpsc::Receiver<()>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (asked_tx, asked) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(60)));
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
+                head.push(byte[0]);
+            }
+            let _ = asked_tx.send(());
+            // A hang guard, not a bound.
+            let _ = released.recv_timeout(std::time::Duration::from_secs(120));
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+            );
+        });
+        (
+            Self {
+                addr,
+                release,
+                thread: Some(thread),
+            },
+            asked,
+        )
+    }
+
+    fn release(&mut self) {
+        let _ = self.release.send(());
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// A GET through the engine to a [`Held`] upstream, sent from a thread;
+/// returns once the upstream has the request.
+fn hold_a_flow(w: &World) -> (Held, std::thread::JoinHandle<()>) {
+    use std::io::Write as _;
+    let (held, asked) = Held::start();
+    let (_, status) = w.json(&["proxy", "status"]);
+    let listener = status["proxy"]["engine"]["listener"]
+        .as_str()
+        .expect("listener")
+        .to_owned();
+    let client = std::thread::spawn({
+        let target = format!("http://{}/held", held.addr);
+        let host = held.addr.to_string();
+        move || {
+            let mut stream = std::net::TcpStream::connect(listener).expect("connect");
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(120)))
+                .expect("hang guard");
+            write!(
+                stream,
+                "GET {target} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n\r\n"
+            )
+            .expect("write");
+            let mut reply = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut stream, &mut reply);
+        }
+    });
+    asked
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the request reached the upstream");
+    (held, client)
+}
+
+/// With an engine: a list made once the rules are current is the list it
+/// was; one made while a flow waits for its answer (the rules wait on it)
+/// says the rules are still running on it, its Next line is `leads list
+/// --wait`, and `--wait` answers at its bound with what is there and the
+/// count behind, exit 0. Once the flow has its answer, `--wait` answers
+/// with no advice. Text and JSON.
+#[test]
+fn with_an_engine_wait_returns_once_the_rules_ran_and_says_how_far_behind_they_were() {
+    let w = World::new();
+    seed_four(&w);
+    w.start();
+    // Current: the rules ran on flows 1 and 2.
+    let (exit, v) = w.checked(&["leads", "list", "--wait"]);
+    assert_eq!(exit, 0, "{v:#}");
+    assert!(rules_advice(&v).is_empty(), "{v:#}");
+    assert_eq!(
+        command_of(&v, "next").as_deref(),
+        Some("teapot flows show 1")
+    );
+    let current = stdout(&w.run(&["leads", "list", "--format", "text"]));
+    assert!(
+        !current.contains("Warn:") && current.contains("Next: teapot flows show 1"),
+        "{current}"
+    );
+
+    // A flow whose upstream has not answered: no rule can run on it yet.
+    let (mut held, client) = hold_a_flow(&w);
+    // `flows list` waits for the writer: the flow is stored, still live.
+    let (_, flows) = w.json(&["flows", "list", "--limit", "1"]);
+    assert_eq!(flows["flows"][0]["id"], 3, "{flows:#}");
+    assert_eq!(flows["flows"][0]["state"], "live", "{flows:#}");
+
+    // Behind, no --wait: the advice and the Next line say so.
+    let (exit, v) = w.checked(&["leads", "list"]);
+    assert_eq!(exit, 0, "{v:#}");
+    let behind = rules_advice(&v);
+    assert_eq!(behind.len(), 1, "{v:#}");
+    assert_eq!(behind[0]["type"], "lead-rules-running");
+    assert_eq!(
+        behind[0]["message"],
+        "lead rules are still running on 1 flow"
+    );
+    assert_eq!(
+        command_of(&v, "next").as_deref(),
+        Some("teapot leads list --wait")
+    );
+    assert_eq!(ids(&v), [1, 2, 3, 4], "the list is what is there");
+    let (exit, followed) = run_printed(&w, "teapot leads list --wait --wait-timeout 1");
+    assert_eq!(exit, 0, "{followed:#}");
+    let text = stdout(&w.run(&["leads", "list", "--format", "text"]));
+    assert!(
+        text.contains("Next: teapot leads list --wait")
+            && text
+                .contains("Warn: lead rules are still running on 1 flow  teapot leads list --wait"),
+        "{text}"
+    );
+
+    // --wait reaches its bound: what is there, how far behind, exit 0.
+    let began = std::time::Instant::now();
+    let (exit, v) = w.checked(&["leads", "list", "--wait", "--wait-timeout", "1"]);
+    assert_eq!(exit, 0, "{v:#}");
+    assert!(began.elapsed() >= std::time::Duration::from_secs(1));
+    let behind = rules_advice(&v);
+    assert_eq!(behind.len(), 1, "{v:#}");
+    assert_eq!(behind[0]["type"], "lead-rules-behind");
+    assert_eq!(
+        behind[0]["message"],
+        "the lead rules were still 1 flow behind after 1 s (the per-flow lead rules had not reached flow 3): the list holds the leads raised so far"
+    );
+    assert_eq!(
+        command_of(&v, "next").as_deref(),
+        Some("teapot leads list --wait --wait-timeout 1")
+    );
+    assert_eq!(ids(&v), [1, 2, 3, 4]);
+    let text = stdout(&w.run(&[
+        "leads",
+        "list",
+        "--wait",
+        "--wait-timeout",
+        "1",
+        "--format",
+        "text",
+    ]));
+    assert!(
+        text.contains("Warn: the lead rules were still 1 flow behind after 1 s")
+            && text.contains("Next: teapot leads list --wait --wait-timeout 1"),
+        "{text}"
+    );
+
+    // The answer comes: --wait returns once the rules ran on it.
+    held.release();
+    client.join().expect("client");
+    let (exit, v) = w.checked(&["leads", "list", "--wait"]);
+    assert_eq!(exit, 0, "{v:#}");
+    assert!(rules_advice(&v).is_empty(), "{v:#}");
+    assert_eq!(
+        command_of(&v, "next").as_deref(),
+        Some("teapot flows show 1")
+    );
+    let after = stdout(&w.run(&["leads", "list", "--wait", "--format", "text"]));
+    assert_eq!(after, current, "caught up, the list is what it was");
 }

@@ -28,6 +28,18 @@
 //! the same scope is `already dismissed`. `promote` needs the engine (the
 //! findings recorder and the header counts live there): `ctx.leads.promote`.
 //!
+//! # Waiting for the lead rules (bn-3li3)
+//!
+//! Leads are raised by followers after a flow is stored, so `list` looks at
+//! how far they are (`crate::leads::progress`): with `--wait` it waits for
+//! them, within its bound, before it reads; without it, a list made while
+//! they are behind carries `lead-rules-running` and its `Next:` line is
+//! `leads list --wait` with the same filters. Offline there is no follower:
+//! the positions are the watermarks the store recorded, nothing can move
+//! them, so `--wait` answers at once and `lead-rules-not-running` says that
+//! no engine runs the rules. A list made while the rules are current is
+//! the list it always was.
+//!
 //! # The follow-up
 //!
 //! A lead's follow-up is a `teapot ...` line a rule wrote. It is printed as the
@@ -37,11 +49,13 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::future::{Future, ready};
+use std::time::Duration;
 
 use teapot_api::commands::leads::{
     DEFAULT_LIMIT, LeadDetail, LeadDismissal, LeadDismissed, LeadEndpoint, LeadListRow, LeadPoint,
     LeadPromoted, LeadsDismiss, LeadsDismissArgs, LeadsList, LeadsListArgs, LeadsListed,
     LeadsPromote, LeadsPromoteArgs, LeadsShow, LeadsShowArgs, MAX_FLOWS, MAX_LIMIT, MAX_TEXT,
+    WAIT_DEFAULT_SECS, WAIT_MAX_SECS,
 };
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply};
 use teapot_core::filter::error::nearest;
@@ -56,9 +70,10 @@ use super::Offline;
 use super::findings::{
     FindingsHost, Mask, WIDTH, compact, fact, plain, reader, section, sql_error, time_text, wrap,
 };
-use super::flows::shell_word;
+use super::flows::{Settle as _, shell_word};
 use crate::engine::EngineCtx;
 use crate::leads::LeadsError;
+use crate::leads::progress::{self, Caught};
 
 /// Leads a filtered list reads at most to fill its page.
 pub const MAX_SCANNED: usize = 50_000;
@@ -260,6 +275,23 @@ fn list_row(row: &LeadRow, tested: bool, mask: &Mask) -> LeadListRow {
 
 /// The command for the page after lead `after`, with the filters of `args`.
 fn page_command(args: &LeadsListArgs, after: i64) -> String {
+    let mut cmd = filtered_command(args);
+    let _ = write!(cmd, " --after {after}");
+    cmd
+}
+
+/// bn-3li3: the list of `args` that waits for the lead rules.
+fn wait_command(args: &LeadsListArgs) -> String {
+    let mut cmd = filtered_command(args);
+    cmd.push_str(" --wait");
+    if let Some(secs) = args.wait_timeout.filter(|s| *s != WAIT_DEFAULT_SECS) {
+        let _ = write!(cmd, " --wait-timeout {secs}");
+    }
+    cmd
+}
+
+/// `teapot leads list` with the filters and the limit of `args`.
+fn filtered_command(args: &LeadsListArgs) -> String {
     let mut cmd = String::from("teapot leads list");
     for (flag, value) in [("--rule", &args.rule), ("--host", &args.host)] {
         if let Some(v) = value {
@@ -278,8 +310,59 @@ fn page_command(args: &LeadsListArgs, after: i64) -> String {
     if args.limit != DEFAULT_LIMIT {
         let _ = write!(cmd, " --limit {}", args.limit);
     }
-    let _ = write!(cmd, " --after {after}");
     cmd
+}
+
+/// bn-3li3: how long `--wait` waits. `--wait-timeout` without `--wait`, or
+/// out of 1 to [`WAIT_MAX_SECS`], is a usage error.
+fn wait_bound(args: &LeadsListArgs) -> Result<Duration, CommandError> {
+    match args.wait_timeout {
+        Some(_) if !args.wait => Err(CommandError::usage(
+            "wait-timeout-without-wait",
+            "--wait-timeout bounds --wait; give --wait too",
+        )
+        .with_fix("teapot leads list --wait")),
+        Some(secs) if secs == 0 || secs > WAIT_MAX_SECS => Err(CommandError::usage(
+            "bad-wait-timeout",
+            format!("--wait-timeout is 1 to {WAIT_MAX_SECS} seconds, not {secs}"),
+        )),
+        secs => Ok(Duration::from_secs(secs.unwrap_or(WAIT_DEFAULT_SECS))),
+    }
+}
+
+/// The newest flow id the store holds; `None` when it cannot be read.
+fn newest_flow(conn: &Connection) -> Option<u64> {
+    conn.query_row("SELECT coalesce(max(id), 0) FROM flows", [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .ok()
+    .and_then(|id| u64::try_from(id).ok())
+}
+
+/// With no engine: the lead rules as far as the store recorded them (the
+/// passive follower's and the site map's watermarks); current when they
+/// cannot be read.
+fn offline_rules(conn: &Connection) -> Caught {
+    let marks = conn.query_row(
+        "SELECT (SELECT watermark FROM passive_state WHERE singleton = 1), \
+                (SELECT watermark FROM sitemap_state WHERE singleton = 1), \
+                (SELECT coalesce(max(id), 0) FROM flows)",
+        [],
+        |r| {
+            Ok((
+                r.get::<_, Option<i64>>(0)?,
+                r.get::<_, Option<i64>>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        },
+    );
+    let word = |v: i64| u64::try_from(v).unwrap_or(0);
+    match marks {
+        Ok((Some(passive), Some(map), newest)) => {
+            progress::offline(word(passive), word(map), word(newest))
+        }
+        _ => Caught::Current,
+    }
 }
 
 /// The ranked rows after `cursor`, at most `limit + 1`, and the filtered
@@ -356,7 +439,8 @@ fn page(
     }
 }
 
-/// The page of `args` over `conn`.
+/// The page of `args` over `conn`, with what `rules` says of the lead rules
+/// (bn-3li3: nothing when they are current).
 ///
 /// # Errors
 ///
@@ -365,7 +449,9 @@ fn page(
 pub fn list_reply(
     conn: &Connection,
     args: &LeadsListArgs,
+    rules: Caught,
 ) -> Result<Reply<LeadsListed>, CommandError> {
+    wait_bound(args)?;
     if args.limit == 0 || args.limit > MAX_LIMIT {
         return Err(CommandError::usage(
             "bad-limit",
@@ -398,7 +484,18 @@ pub fn list_reply(
                 .with_command(page_command(args, cursor)),
         );
     }
+    // bn-3li3: while the rules may still raise leads, the next thing to do
+    // is to wait for them.
+    let behind = match rules {
+        Caught::Current => None,
+        Caught::Behind(b) => Some(b),
+    };
+    let wait_next = behind.as_ref().is_some_and(progress::may_catch_up);
+    if wait_next {
+        reply = reply.next(wait_command(args));
+    }
     match first {
+        Some(_) if wait_next => {}
         Some(top) => {
             reply = match top.follow_up.as_deref() {
                 Some(line) if runnable(line) => reply.next(line.to_owned()),
@@ -416,6 +513,9 @@ pub fn list_reply(
                 },
             ));
         }
+    }
+    if let Some(b) = behind {
+        reply = reply.advise(progress::advice(&b, &wait_command(args)));
     }
     Ok(reply)
 }
@@ -744,16 +844,31 @@ impl Handler<Offline> for LeadsList {
         ctx: &Offline,
         args: LeadsListArgs,
     ) -> impl Future<Output = Result<Reply<LeadsListed>, CommandError>> + Send {
-        ready(reader(ctx).and_then(|conn| list_reply(&conn, &args)))
+        // bn-3li3: no follower runs, so there is nothing to wait for:
+        // `--wait` answers at once, with what the store recorded.
+        ready(reader(ctx).and_then(|conn| {
+            let rules = offline_rules(&conn);
+            list_reply(&conn, &args, rules)
+        }))
     }
 }
 
 impl Handler<EngineCtx> for LeadsList {
-    fn run(
-        ctx: &EngineCtx,
-        args: LeadsListArgs,
-    ) -> impl Future<Output = Result<Reply<LeadsListed>, CommandError>> + Send {
-        ready(reader(ctx).and_then(|conn| list_reply(&conn, &args)))
+    async fn run(ctx: &EngineCtx, args: LeadsListArgs) -> Result<Reply<LeadsListed>, CommandError> {
+        let bound = wait_bound(&args)?;
+        let rules = ctx.passive.rules();
+        let map = ctx.discovery.progress();
+        // bn-3li3: no connection is held across the wait.
+        let newest = || reader(ctx).ok().as_ref().and_then(newest_flow);
+        let caught = if args.wait {
+            progress::caught_up(ctx.settled(), newest, &rules, map.as_ref(), bound).await
+        } else {
+            newest().map_or(Caught::Current, |target| {
+                progress::look(&rules, map.as_ref(), target)
+            })
+        };
+        let conn = reader(ctx)?;
+        list_reply(&conn, &args, caught)
     }
 }
 

@@ -7,8 +7,8 @@ Follow the top lead
 1. Leads come from the endpoints seen: browse through the proxy, then read the site map
    teapot sitemap show app.example.test
 
-2. The leads, best first; the Next line is the top lead's follow-up command: run it as printed
-   teapot leads list
+2. The leads, best first, once the lead rules have run on what you browsed; the Next line is the top lead's follow-up command: run it as printed
+   teapot leads list --wait
 
 3. Read one: where, why it ranks, the flows it was raised on
    teapot leads show 1

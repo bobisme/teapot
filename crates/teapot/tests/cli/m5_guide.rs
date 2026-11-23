@@ -807,7 +807,7 @@ fn the_findings_guide_walks_from_the_list_to_the_exported_report() {
 
 const LEADS_WALK: &[Row] = &[
     ("teapot sitemap show app.example.test", 0, ""),
-    ("teapot leads list", 0, "leads.list"),
+    ("teapot leads list --wait", 0, "leads.list"),
     ("teapot leads show 1", 0, "leads.show"),
     (
         "teapot leads dismiss 2 --scope endpoint --reason \"static page\"",
@@ -829,19 +829,21 @@ const LEADS_WALK: &[Row] = &[
 const LEAD_PAGES: &[&str] =
     &["/app/vuln/xss/html?q=hello&name=notes.txt&id=1001&next=%2Fapp%2Faccount"];
 
-/// `leads list` once the engine has raised `count` leads. They are raised by
-/// a task after the flow is stored, and no command waits for it (bn-3li3), so
-/// this waits on what `leads list` shows, with a hang guard.
+/// `leads list --wait`: the leads once the lead rules have run on every
+/// flow stored (bn-3li3), with `count` of them and no advice that the rules
+/// were behind.
 fn leads_raised(w: &World, count: usize) -> Value {
-    let began = Instant::now();
-    loop {
-        let listed = read(w, &["leads", "list"]);
-        let have = listed["leads"]["rows"].as_array().map_or(0, Vec::len);
-        if have >= count || began.elapsed() > GUARD {
-            return listed;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let listed = read(w, &["leads", "list", "--wait"]);
+    let have = listed["leads"]["rows"].as_array().map_or(0, Vec::len);
+    let behind = listed["advice"].as_array().is_some_and(|a| {
+        a.iter().any(|a| {
+            a["type"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("lead-rules-"))
+        })
+    });
+    assert!(have >= count && !behind, "{listed:#}");
+    listed
 }
 
 fn leads_recipe(mode: Mode) {
@@ -859,7 +861,7 @@ fn leads_recipe(mode: Mode) {
             vec![("1", top.clone())]
         }
     });
-    let shown = &output_of(&ran, "teapot leads list").out;
+    let shown = &output_of(&ran, "teapot leads list --wait").out;
     assert!(shown.contains("lead.file-param"), "{shown}");
 
     // The top lead's follow-up is the Next line of the list.
