@@ -947,3 +947,101 @@ vCPUs; the emulation was right and "4 vCPU" was wrong.
   in two (m5_exit alone; the false-positive suite alone) for one more
   1.5-minute setup, or bn-1b46 (the scan overlaps endpoints), which cuts
   m5_exit itself; and the build (notes above, "CI").
+
+## Job rows on a busy writer: the exit job (bn-2mxs)
+
+CI runs 45205975206 and 45209076421 (2 of the first 3 runs of bn-1ud0's
+layout): `exit tests` failed in lab
+`m5_false_positives::every_clean_control_at_thorough_…` (79.6 s, 100.2 s):
+scans refused with `job-not-recorded` ("job N's row was not written within
+5 s, so it did not start; nothing was sent"). The test starts 7 engines and
+48 thorough scans at once.
+
+### Not reproduced; the margin measured instead
+
+0 failures in 13 runs of the exit filter at 2 vCPUs: 5 at `taskset -c 0,32`
+(212 to 218 s, the stores on tmpfs), 3 with the stores on ext4 and
+`MemoryMax=7.7G` (223 to 254 s), 2 also slowed to the runner's speed
+(`systemd-run --user --scope -p AllowedCPUs=0,32 -p CPUQuota=80% -p
+IOWriteIOPSMax=… 1000 -p IOWriteBandwidthMax=… 60M`; 391 and 405 s, m5_exit
+390 s against 346 s on the runner). The lab's stores are under `TMPDIR`
+(tmpfs here, the runner's disk on CI); a `TMPDIR` inside `target/` makes the
+control socket path too long (131 bytes, at most 107), so a short symlink
+pointed there. So temporary `eprintln!` lines (not committed) timed every
+start row and every `CaptureHandle::run_on_writer`, at the runner's speed:
+
+- The worst start row waited 1.6 s (the suite beside m5_exit) and 2.2 s (the
+  suite ALONE): m5_exit is not the load. It is a latency-bound scan, 8 CPU-s
+  in 150 s; the load is the suite's own wide tests at once (the clean
+  controls, both jitter tests with 50 scans each, the vulnerable section,
+  the challenge test, the CLI's thorough scan).
+- Where the wait went. A start row is a writer CONTROL call, not a capture
+  record: `wait_for_work` answers a waiting control before queued capture,
+  so it waits for at most the batch being written, and a "hurry" (bn-2ybe)
+  is not what is missing. It waited in front of the writer: (1) in the
+  `teapot-jobs` thread's queue, which made one `run_on_writer` trip per row
+  write, so a burst of starts and counters waited a trip per row ahead
+  (up to 1.1 s); (2) in the trip (up to 0.8 s): the writer has ONE control
+  slot, and the findings recorder, the passive watermark, leads, authz and
+  fuzz take it with synchronous `run_on_writer` calls made on the engine's
+  2 runtime workers, retrying `Busy` every 10 ms (one call: 98 retries,
+  1.05 s).
+- What the runner adds: a core 2.0 to 2.7 times slower and a slower disk.
+  Measured here 2.2 s of a 5 s bound; on the runner it passed 5 s.
+
+### What changed
+
+1. `.config/nextest.toml`: `threads-required = 4` for
+   `m5_false_positives::` (default profile, so `ci` too). With 8 threads one
+   runs at a time beside m5_exit (1 + 4 of 8). On the 64-thread workstation
+   16 fit at once (no change); nextest clamps it to the thread count on a
+   smaller machine. No `threads-required` for m5_exit: it is not the load.
+2. Product, `teapot-engine` `jobs/record.rs`: the `teapot-jobs` thread
+   applies every row write queued at the time (at most `OPS_PER_TRIP`, 256)
+   in ONE trip to the writer, in order, each write on its own as before
+   (its own result and acknowledgement; a flush still waits for all before
+   it). Test: lab `m4_outcomes::queued_job_rows_go_to_the_store_writer_in_one_trip`
+   holds the writer while 102 row writes queue, then sees all written in
+   order in at most 2 trips (102 with a trip a row: checked, it fails).
+3. No split of the job. Splitting puts m5_exit alone (140 to 150 s on the
+   runner) and the suite alone on two runners for one more 1.5-minute
+   setup, and the suite alone held start rows LONGER (2.2 s) than beside
+   m5_exit: the overlap inside the suite is the cause, not m5_exit.
+
+Worst start row at the runner's speed (one run each):
+
+| code | layout | worst start row | run |
+|---|---|---|---|
+| main | all at once, beside m5_exit | 1.60 s | 405 s |
+| main | the suite alone | 2.17 s | 169 s |
+| main | `threads-required = 4` | 0.63 s | 358 s |
+| rows in one trip | all at once, beside m5_exit | 0.80 s | 436 s |
+| rows in one trip | `threads-required = 4` | under 0.5 s | 355 s |
+
+### Numbers (2 vCPUs; `ci` profile; the `just exit-tests` filter)
+
+- Before: 5 of 5 passed, 212.5 to 217.8 s (`taskset -c 0,32`).
+- After: 10 of 10 passed, 159.9 to 165.2 s (`taskset -c 6,38`: another
+  worker's CPU burners were pinned to 0,32 during a first series of 10,
+  which had two 10-minute kills and is not counted). The suite runs one
+  test at a time, 108 s in all; m5_exit, 165 s, bounds the run.
+- Projected on the runner: before, this job's runner/emulation ratio was
+  about 1.3 (364 to 374 s jobs, less 90 s of setup, against 215 s), not the
+  slices' 2.0 to 2.7, because m5_exit is latency-bound. After, m5_exit runs
+  nearly alone (140 to 150 s on the runner) and the serial suite is
+  CPU-bound: 108 s × 2.0 to 2.7 = 216 to 292 s. The job: about 5.2 to 6.4
+  minutes with setup (6.1 to 6.2 now).
+- Workstation, unpinned (load about 24): `just exit-tests` 144.1 s before,
+  144.6 s after (nextest Summary); `just check`'s tests 21.4 s before
+  (5,840), 21.3 s after (5,841: the new test); 28 s for the whole check
+  after (the before run rebuilt after a stash, 60 s).
+
+What is left is a design question, bn-111t: `run_on_writer` blocks async
+runtime workers and has one slot and no fairness; asupersync's `Timeout`
+reads `Elapsed` when first polled after its deadline without polling the
+row's acknowledgement, so a late-polled start would be refused over a written
+row. `START_ROW_WAIT` stays 5 s: refusing is safe (nothing was sent; the end
+row `not-recorded` follows) and is the signal that the writer cannot keep
+up.
+
+**On the runner:** to be filled by the lead after the next CI run.
