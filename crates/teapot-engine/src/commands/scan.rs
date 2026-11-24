@@ -998,6 +998,8 @@ fn finish(
             })
             .collect(),
         progress: ScanProgress::default(),
+        check_error_details: Vec::new(),
+        check_errors_omitted: 0,
         probe: teapot_api::commands::scan::ScanProbe::default(),
         sent: 0,
         errors: 0,
@@ -1091,6 +1093,16 @@ fn method_advice(report: &ScanReport) -> Option<Advice> {
                  includes them (state-changing requests are repeated)",
                 report.methods.points
             ),
+        )
+    })
+}
+
+fn check_error_advice(report: &ScanReport) -> Option<Advice> {
+    (report.progress.check_errors > 0).then(|| {
+        Advice::new(
+            AdviceLevel::Warn,
+            "check-errors",
+            "See the engine log for check errors. To lint a user check, run `teapot scripts check <file>`.",
         )
     })
 }
@@ -1440,6 +1452,9 @@ async fn start(ctx: &EngineCtx, args: ScanStartArgs) -> Result<Reply<ScanReport>
     if let Some(note) = passive_advice(&report) {
         notes.push(note);
     }
+    if let Some(note) = check_error_advice(&report) {
+        notes.push(note);
+    }
     if !args.wait {
         notes.push(Advice::new(
             AdviceLevel::Info,
@@ -1528,6 +1543,8 @@ fn empty(row: &JobRow) -> ScanReport {
         plan: ScanPlanned::default(),
         endpoints: Vec::new(),
         progress: ScanProgress::default(),
+        check_error_details: Vec::new(),
+        check_errors_omitted: 0,
         probe: teapot_api::commands::scan::ScanProbe::default(),
         sent: row.counters.sent,
         errors: row.counters.errors,
@@ -1611,6 +1628,9 @@ fn status(ctx: &impl JobsCtx, args: &ScanStatusArgs) -> Result<Reply<ScanReport>
         reply = reply.advise(note);
     }
     if let Some(note) = passive_advice(&report) {
+        reply = reply.advise(note);
+    }
+    if let Some(note) = check_error_advice(&report) {
         reply = reply.advise(note);
     }
     Ok(reply.next(format!("teapot findings list --job {id}")))

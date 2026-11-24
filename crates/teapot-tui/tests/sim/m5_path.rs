@@ -249,6 +249,8 @@ fn scan_report(job: Option<u64>, methods_all: bool) -> ScanReport {
         },
         endpoints: Vec::new(),
         progress: ScanProgress::default(),
+        check_error_details: Vec::new(),
+        check_errors_omitted: 0,
         probe: ScanProbe::default(),
         sent: 0,
         errors: 0,

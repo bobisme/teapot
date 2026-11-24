@@ -9,7 +9,11 @@
  #4     macro-run     failed        [#.......]     12/50 ref 0 blk 0  1m05s  step-failed│
                                                                                         │ Scan
                                                                                         │ stage checking · incomplete: running
-                                                                                        │ endpoints 2/6 done · 1 blocked · work run 17/40 · check errors 0
+                                                                                        │ endpoints 2/6 done · 1 blocked · work run 17/40 · check errors 6
+                                                                                        │ lab.broken · error · 2 runs
+                                                                                        │ lab.direct · not-in-check · 1 run
+                                                                                        │ 3 failed runs omitted
+                                                                                        │ See the engine log or run teapot scripts check <file>
                                                                                         │ work not run: silent 5
                                                                                         │ probe: 12 points · 3 reacted · 8 silent · 1 blocked
                                                                                         │ 8 skipped as silent
@@ -23,10 +27,6 @@
                                                                                         │ Endpoints (2 of 6)
                                                                                         │ done     GET    https://shop.test:443/api/orders/{id} 8/8 work
                                                                                         │ running  GET    https://shop.test:443/search 1/4 work
-                                                                                        │
-                                                                                        │
-                                                                                        │
-                                                                                        │
                                                                                         │
                                                                                         │
                                                                                         │

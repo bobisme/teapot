@@ -251,6 +251,31 @@ expression: pretty(schema)
         ],
         "type": "object"
       },
+      "ScanCheckError": {
+        "description": "Active check runs that ended on the same uncaught error.",
+        "properties": {
+          "check": {
+            "description": "Registered check id.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Script error kind or refusal code (for example, `error` or `not-in-check`).",
+            "type": "string"
+          },
+          "runs": {
+            "description": "Failed runs of this check with this reason.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "check",
+          "reason",
+          "runs"
+        ],
+        "type": "object"
+      },
       "ScanEndpoint": {
         "description": "One planned endpoint and how far the scan got with it (the first\n[`LISTED`]).",
         "properties": {
@@ -646,7 +671,7 @@ expression: pretty(schema)
         "description": "What the scan did with its work items.",
         "properties": {
           "check_errors": {
-            "description": "Check runs that ended with a script error (the scan goes on).",
+            "description": "Active check runs that ended with an uncaught error or refusal (the scan goes on).",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -701,6 +726,20 @@ expression: pretty(schema)
               "type": "string"
             },
             "type": "array"
+          },
+          "check_error_details": {
+            "description": "Uncaught active check errors, grouped by check id and reason. First 20\ndistinct pairs in scan order. Omitted when no details were recorded.",
+            "items": {
+              "$ref": "#/$defs/ScanCheckError"
+            },
+            "maxItems": 20,
+            "type": "array"
+          },
+          "check_errors_omitted": {
+            "description": "Failed runs outside the listed check and reason pairs. Omitted when zero.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "complete": {
             "description": "True when the plan ran to its end: every endpoint taken and no stop,\nbudget or pass ended it, at most half the endpoints blocked, and no\npassive check expired in the queue.",

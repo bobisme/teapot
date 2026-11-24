@@ -17,9 +17,10 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use teapot_api::commands::all;
 use teapot_api::commands::guide::command_of;
+use teapot_api::commands::scan::CHECK_ERRORS_LISTED;
 use teapot_api::registry::error_schema;
 use teapot_testbed::server::Testbed;
 use time::OffsetDateTime;
@@ -116,6 +117,25 @@ t.check.active{
 }
 "#;
 
+const BROKEN_CHECKS: &str = r#"local t = require("teapot")
+local function add_check(id, run)
+  t.check.active{
+    id = id, title = id, severity = "info", payloads = 1, points = { "query" },
+    run = run,
+  }
+end
+local function fail()
+  error("private-lua-message")
+end
+add_check("lab.broken", fail)
+add_check("lab.direct", function()
+  t.http.send{ method = "GET", url = "http://127.0.0.1:1/private-refused-url" }
+end)
+for i = 1, {count} do
+  add_check(string.format("overflow.check-%02d", i), fail)
+end
+"#;
+
 struct World {
     tmp: tempfile::TempDir,
     testbed: Testbed,
@@ -125,13 +145,17 @@ impl World {
     /// A project, the lab check, and an engine under a pass for the
     /// testbed with a requests ceiling of `ceiling`, the testbed in scope.
     fn new(ceiling: u64) -> Self {
+        Self::with_script(ceiling, CHECK)
+    }
+
+    fn with_script(ceiling: u64, script: &str) -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         for dir in ["bin", "run", "config/teapot/scripts"] {
             fs::create_dir_all(tmp.path().join(dir)).expect("dir");
         }
         fs::set_permissions(tmp.path().join("run"), fs::Permissions::from_mode(0o700))
             .expect("chmod");
-        fs::write(tmp.path().join("config/teapot/scripts/lab.lua"), CHECK).expect("script");
+        fs::write(tmp.path().join("config/teapot/scripts/lab.lua"), script).expect("script");
         let testbed = Testbed::start().expect("testbed");
         let w = Self { tmp, testbed };
         let out = w.run(&["projects", "init"]);
@@ -300,6 +324,9 @@ fn a_silent_endpoint_scan_reports_skipped_silent_in_json_and_status_reads_it() {
     let scan = &done["scan"];
     assert_eq!(scan["probe"]["skipped_silent"], 1, "{done:#}");
     assert_eq!(scan["state"], "completed", "{done:#}");
+    assert!(scan.get("check_error_details").is_none(), "{done:#}");
+    assert!(scan.get("check_errors_omitted").is_none(), "{done:#}");
+    assert!(!advice_types(&done).iter().any(|a| a == "check-errors"));
     assert_eq!(w.requests() - before, 6, "the peer's count: {done:#}");
     let id = scan["job"].as_u64().expect("a job");
     // The Next: line runs as printed.
@@ -308,6 +335,16 @@ fn a_silent_endpoint_scan_reports_skipped_silent_in_json_and_status_reads_it() {
     let (exit, status) = w.scan(&["status", &id.to_string()]);
     assert_eq!(exit, 0, "{status:#}");
     assert_eq!(status["scan"]["probe"], scan["probe"]);
+    assert!(status["scan"].get("check_error_details").is_none());
+    let status_text = stdout(&w.run(&["scan", "status", &id.to_string(), "--format", "text"]));
+    assert!(
+        !status_text.contains("check_error_details"),
+        "{status_text}"
+    );
+    assert!(
+        !status_text.contains("teapot scripts check"),
+        "{status_text}"
+    );
     // Stopping an ended scan is a no-op that says how it ended.
     let (exit, stopped) = w.scan(&["stop", &id.to_string()]);
     assert_eq!(exit, 0, "{stopped:#}");
@@ -330,6 +367,69 @@ fn a_silent_endpoint_scan_reports_skipped_silent_in_json_and_status_reads_it() {
     let (exit, none) = w.scan(&["stop", "9999"]);
     assert_eq!(exit, 1, "{none:#}");
     assert_eq!(none["error"]["reason"], "no-such-job");
+}
+
+#[test]
+fn scan_reports_the_checks_that_errored_in_json_and_text() {
+    let script = BROKEN_CHECKS.replace("{count}", &(CHECK_ERRORS_LISTED + 1).to_string());
+    let w = World::with_script(1_000, &script);
+    let flow = w.import("/app/vuln/xss/html?page=1&other=2").to_string();
+    let start = [
+        "start",
+        &flow,
+        "--checks",
+        "lab.broken,lab.direct",
+        "--wait",
+        "--yes",
+    ];
+    let (exit, done) = w.scan(&start);
+    assert_eq!(exit, 0, "{done:#}");
+    let check_errors = json!([
+        {"check": "lab.broken", "reason": "error", "runs": 2},
+        {"check": "lab.direct", "reason": "not-in-check", "runs": 2}
+    ]);
+    let id = done["scan"]["job"].as_u64().expect("a job").to_string();
+    let (exit, status) = w.scan(&["status", &id]);
+    assert_eq!(exit, 0, "{status:#}");
+    for reply in [done, status] {
+        let scan = &reply["scan"];
+        assert_eq!(scan["progress"]["check_errors"], 4, "{reply:#}");
+        assert_eq!(scan["check_error_details"], check_errors, "{reply:#}");
+        assert!(scan.get("check_errors_omitted").is_none(), "{reply:#}");
+        assert!(advice_types(&reply).iter().any(|a| a == "check-errors"));
+        assert!(!reply.to_string().contains("private-lua-message"));
+        assert!(!reply.to_string().contains("private-refused-url"));
+    }
+    for args in [start.as_slice(), &["status", &id]] {
+        let out = w.run(&[&["scan"], args, &["--format", "text"]].concat());
+        assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+        let text = stdout(&out);
+        assert!(
+            text.contains("check=lab.broken, reason=error, runs=2"),
+            "{text}"
+        );
+        assert!(
+            text.contains("check=lab.direct, reason=not-in-check, runs=2"),
+            "{text}"
+        );
+        assert!(format!("{text}{}", stderr(&out)).contains("teapot scripts check <file>"));
+        assert!(!text.contains("private-lua-message"), "{text}");
+        assert!(!text.contains("private-refused-url"), "{text}");
+    }
+
+    let (exit, overflow) = w.scan(&["start", &flow, "--checks", "overflow", "--wait", "--yes"]);
+    assert_eq!(exit, 0, "{overflow:#}");
+    let scan = &overflow["scan"];
+    let listed = scan["check_error_details"]
+        .as_array()
+        .expect("error details");
+    assert_eq!(listed.len(), CHECK_ERRORS_LISTED, "{overflow:#}");
+    assert!(listed.iter().all(|row| row["runs"] == 2), "{overflow:#}");
+    assert_eq!(scan["check_errors_omitted"], 2, "{overflow:#}");
+    assert_eq!(
+        scan["progress"]["check_errors"],
+        2 * (CHECK_ERRORS_LISTED + 1)
+    );
 }
 
 /// bn-3mhv: a project that never ran a scan has nothing to stop: `no-scan`.

@@ -44,7 +44,9 @@ use asupersync::Cx;
 use hallpass::stamp;
 use serde_json::json;
 use teapot_api::commands::crawl::ReasonCount;
-use teapot_api::commands::scan::{LISTED, ScanEndpoint, ScanPassive, ScanProbe, ScanReport};
+use teapot_api::commands::scan::{
+    CHECK_ERRORS_LISTED, LISTED, ScanCheckError, ScanEndpoint, ScanPassive, ScanProbe, ScanReport,
+};
 use teapot_core::filter::Filter;
 use teapot_core::findings::{FindingState, Severity, TestKind};
 use teapot_core::flow::FlowId;
@@ -648,7 +650,7 @@ pub async fn run_in_job(
                 check_error_word(&outcome.result)
             };
             if let Some(word) = &error {
-                p.report.progress.check_errors += 1;
+                record_check_error(&mut p.report, &item.check, word);
                 tracing::warn!(check = %item.check, reason = %word, "an active check's run ended on an error");
             }
             tests.push(EndpointTest {
@@ -712,6 +714,25 @@ pub async fn run_in_job(
     findings_of(engine, job.id().0, &mut p.report);
     p.counters(job);
     p.report
+}
+
+fn record_check_error(report: &mut ScanReport, check: &str, reason: &str) {
+    report.progress.check_errors += 1;
+    let details = &mut report.check_error_details;
+    if let Some(row) = details
+        .iter_mut()
+        .find(|r| r.check == check && r.reason == reason)
+    {
+        row.runs += 1;
+    } else if details.len() < CHECK_ERRORS_LISTED {
+        details.push(ScanCheckError {
+            check: check.to_owned(),
+            reason: reason.to_owned(),
+            runs: 1,
+        });
+    } else {
+        report.check_errors_omitted += 1;
+    }
 }
 
 /// bn-2evr: the reason word of a check run's uncaught error, `None` when the

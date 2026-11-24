@@ -285,6 +285,20 @@ pub struct ScanEndpoint {
     pub state: String,
 }
 
+/// Most distinct check and reason pairs recorded in a scan report.
+pub const CHECK_ERRORS_LISTED: usize = 20;
+
+/// Active check runs that ended on the same uncaught error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanCheckError {
+    /// Registered check id.
+    pub check: String,
+    /// Script error kind or refusal code (for example, `error` or `not-in-check`).
+    pub reason: String,
+    /// Failed runs of this check with this reason.
+    pub runs: u64,
+}
+
 /// What the scan did with its work items.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ScanProgress {
@@ -298,7 +312,7 @@ pub struct ScanProgress {
     /// and the check needs one), `blocked`, `check-method` (the check does
     /// not take the endpoint's method), `ended` (the job ended first).
     pub work_skipped: Vec<ReasonCount>,
-    /// Check runs that ended with a script error (the scan goes on).
+    /// Active check runs that ended with an uncaught error or refusal (the scan goes on).
     pub check_errors: u64,
 }
 
@@ -494,6 +508,14 @@ pub struct ScanReport {
     pub endpoints: Vec<ScanEndpoint>,
     /// Progress through the work.
     pub progress: ScanProgress,
+    /// Uncaught active check errors, grouped by check id and reason. First 20
+    /// distinct pairs in scan order. Omitted when no details were recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = CHECK_ERRORS_LISTED))]
+    pub check_error_details: Vec<ScanCheckError>,
+    /// Failed runs outside the listed check and reason pairs. Omitted when zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub check_errors_omitted: u64,
     /// The probe stage.
     pub probe: ScanProbe,
     /// Requests the scan sent (its request budget counts these).
@@ -530,6 +552,14 @@ pub struct ScanReport {
     pub started: Option<String>,
     /// When it ended; null while it runs.
     pub ended: Option<String>,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if calls the predicate with a reference"
+)]
+const fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// `teapot scan start`.
@@ -611,6 +641,8 @@ impl Command for ScanStart {
         "plan",
         "endpoints",
         "progress",
+        "check_error_details",
+        "check_errors_omitted",
         "probe",
         "sent",
         "errors",
@@ -730,6 +762,8 @@ impl Command for ScanStatus {
         "plan",
         "endpoints",
         "progress",
+        "check_error_details",
+        "check_errors_omitted",
         "probe",
         "sent",
         "blocked",
@@ -790,6 +824,8 @@ impl Command for ScanStop {
         "complete",
         "incomplete",
         "progress",
+        "check_error_details",
+        "check_errors_omitted",
         "sent",
         "units",
         "findings",
