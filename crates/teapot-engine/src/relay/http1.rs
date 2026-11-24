@@ -2240,6 +2240,27 @@ where
                 upgrade,
             )
         });
+        let injection = match (&switch, upgrade.as_ref()) {
+            (websocket::handshake::Switch::WebSocket { .. }, Some(upgrade)) => upgrade
+                .id
+                .zip(upgrade.destination)
+                .map(|(flow, destination)| {
+                    self.ctx
+                        .websocket_inject
+                        .register(crate::websocket::inject::ConnectionSpec {
+                            flow,
+                            request: upgrade.request.clone(),
+                            destination: destination.clone(),
+                            facts: upgrade.facts.clone(),
+                            gate: Arc::clone(&self.ctx.gate),
+                            lease: leg.lease.guard(),
+                            allocator: self.ctx.allocator.clone(),
+                            stop: self.ctx.stop.clone(),
+                            job: self.ctx.job.as_ref().map(|job| job.job().clone()),
+                        })
+                }),
+            _ => None,
+        };
         let report = Box::pin(websocket::relay(
             self.cx,
             &mut self.client,
@@ -2256,6 +2277,7 @@ where
                 give_up: self.ctx.relay.capture_give_up,
                 hooks,
                 intercept,
+                injection,
             },
             &leg.lease,
         ))
@@ -2272,7 +2294,7 @@ where
         match report.end {
             // bn-2iq: a revoked lease closes on purpose; the flow carries the
             // reason tag.
-            WsEnd::Closed | WsEnd::Revoked(_) => Ended::Clean,
+            WsEnd::Closed | WsEnd::Revoked(_) | WsEnd::OriginatedStopped(_) => Ended::Clean,
             WsEnd::ClientFailed(_) => Ended::ClientGone,
             WsEnd::ServerFailed(kind) => Ended::Failed(Failure::Upstream(format!(
                 "the upgraded connection to the server failed: {kind}"
