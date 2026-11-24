@@ -366,6 +366,20 @@ where
                 first: Vec::new(),
                 inside_tunnel: false,
             };
+            if let Some(limits) = ctx.interception.http2()
+                && done.stream.alpn_protocol() == Some(crate::tls::intercept::HTTP_2)
+            {
+                return Box::pin(crate::relay::h2::serve(
+                    cx,
+                    ctx,
+                    done.stream,
+                    info.facts,
+                    info.role,
+                    Vec::new(),
+                    limits,
+                ))
+                .await;
+            }
             // Boxed: the TLS loop is a large future.
             Box::pin(serve_http1(cx, ctx, done.stream, info)).await
         }

@@ -8,12 +8,16 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::future::{Future, pending, poll_fn};
 use std::io;
+use std::pin::{Pin, pin};
+use std::task::Poll;
 use std::time::Duration;
 
 use asupersync::Cx;
 use asupersync::bytes::Bytes;
 use asupersync::http::h2::connection::{CLIENT_PREFACE, ReceivedFrame, RstStreamRateLimit};
+use asupersync::http::h2::frame::ContinuationFrame;
 use asupersync::http::h2::{
     Connection, ConnectionState, ErrorCode, Frame, H2Error, Header, Settings,
 };
@@ -24,7 +28,9 @@ use teapot_store::config::proxy::ProxySettings;
 use crate::clock::SharedClock;
 use crate::stream::{Position, ReadVerdict, classify_read_error, read_some};
 
+use super::field_bytes::{FieldDecoder, literal_fields};
 use super::raw::{self, DecodedFrame, FrameReadError, RawFrame, ReadFailure};
+use teapot_core::flow::Headers;
 
 const MAX_GOAWAY_DEBUG: usize = 256;
 const MAX_HEADER_BLOCK_BYTES: usize = 256 * 1024;
@@ -200,11 +206,18 @@ impl StreamGate for AllowAll {
 /// Exact frames making one HPACK field block, in receive order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeaderBlock {
+    opaque_values: BTreeMap<usize, Vec<u8>>,
     frames: Vec<RawFrame>,
     bytes: usize,
 }
 
 impl HeaderBlock {
+    pub(crate) fn field_value<'a>(&'a self, index: usize, header: &'a Header) -> &'a [u8] {
+        self.opaque_values
+            .get(&index)
+            .map_or(header.value.as_bytes(), Vec::as_slice)
+    }
+
     /// HEADERS followed by its zero or more CONTINUATION frames.
     #[must_use]
     pub fn frames(&self) -> &[RawFrame] {
@@ -323,6 +336,9 @@ pub enum Event {
         /// Completion classification.
         outcome: StreamEnd,
     },
+    /// Peer flow-control settings changed; retry blocked stream producers.
+    /// Emitted only after opting in to bounded streaming.
+    SendCapacityChanged,
     /// The peer started connection shutdown.
     GoAway {
         /// Highest stream the peer may have processed.
@@ -394,6 +410,7 @@ struct StreamMeta {
 
 #[derive(Debug)]
 struct HeaderBuilder {
+    opaque_values: BTreeMap<usize, Vec<u8>>,
     stream_id: u32,
     continuations: u32,
     bytes: usize,
@@ -403,6 +420,7 @@ struct HeaderBuilder {
 impl HeaderBuilder {
     fn new(frame: RawFrame) -> Self {
         Self {
+            opaque_values: BTreeMap::new(),
             stream_id: frame.stream_id(),
             continuations: 0,
             bytes: frame.bytes().len(),
@@ -418,8 +436,36 @@ impl HeaderBuilder {
 
     fn finish(self) -> HeaderBlock {
         HeaderBlock {
+            opaque_values: self.opaque_values,
             frames: self.frames,
             bytes: self.bytes,
+        }
+    }
+}
+
+struct BoundedStreaming {
+    sent_connection_credit: u64,
+    sent_stream_credit: BTreeMap<u32, u64>,
+    recently_closed: VecDeque<u32>,
+    write_timeout: Option<Duration>,
+}
+
+impl BoundedStreaming {
+    fn reset(&mut self, id: u32) {
+        self.sent_stream_credit.remove(&id);
+    }
+
+    fn ended(&mut self, id: u32, limit: u32) {
+        if !self.sent_stream_credit.contains_key(&id) {
+            return;
+        }
+        // A peer can update a stream after we have sent its END_STREAM.
+        // Keep only a bounded history, separate from the active streams.
+        self.recently_closed.push_back(id);
+        if self.recently_closed.len() > limit as usize
+            && let Some(old) = self.recently_closed.pop_front()
+        {
+            self.reset(old);
         }
     }
 }
@@ -437,8 +483,14 @@ pub struct Driver<S, R = NoopRecorder, G = AllowAll> {
     streams: BTreeMap<u32, StreamMeta>,
     pending: VecDeque<Event>,
     header_block: Option<HeaderBuilder>,
+    field_decoder: Option<FieldDecoder>,
+    literal_output: Option<(u32, Bytes)>,
+    continuations: VecDeque<Frame>,
     overhead_frames: u32,
+    reset_window: Time,
+    peer_resets: u32,
     settings_acked: bool,
+    bounded_streaming: Option<BoundedStreaming>,
     started: bool,
     terminated: bool,
     terminal: Option<ConnectionEnd>,
@@ -495,7 +547,8 @@ where
             Role::Client => Connection::client_with_time_getter(settings.clone(), runtime_now),
         }
         .rst_stream_rate_limit(RstStreamRateLimit {
-            max_rst_streams: limits.max_resets_per_second,
+            // The driver charges resets from both the core and the relay.
+            max_rst_streams: u32::MAX,
             rst_window_ms: 1_000,
         });
         connection.set_malformed_header_isolation(true);
@@ -514,8 +567,14 @@ where
             streams: BTreeMap::new(),
             pending: VecDeque::new(),
             header_block: None,
+            field_decoder: None,
+            literal_output: None,
+            continuations: VecDeque::new(),
             overhead_frames: 0,
+            reset_window: runtime_now(),
+            peer_resets: 0,
             settings_acked: false,
+            bounded_streaming: None,
             started: false,
             terminated: false,
             terminal: None,
@@ -611,6 +670,100 @@ where
         }
     }
 
+    /// Wait for either application work or the next frame event after startup.
+    /// Only the raw read can be interrupted by work. The reader retains a
+    /// partial frame, and frame processing and its writes always finish.
+    pub(crate) async fn next_event_or<T>(
+        &mut self,
+        deadline: Option<(Duration, DeadlineKind)>,
+        mut work: Pin<&mut impl Future<Output = T>>,
+    ) -> Result<Result<Option<Event>, T>, DriverError> {
+        debug_assert!(self.started);
+        let deadline = deadline.map(|(after, kind)| OperationDeadline {
+            at: runtime_now() + after,
+            kind,
+        });
+        loop {
+            if let Some(event) = self.pending.pop_front() {
+                return Ok(Ok(Some(event)));
+            }
+            if self.terminated {
+                return Ok(Ok(None));
+            }
+            match self.read_one_or(deadline, work.as_mut()).await? {
+                Ok(None) => {}
+                result => return Ok(result),
+            }
+        }
+    }
+
+    /// Opt in to bounded streaming. The adapter must defer receive credit on
+    /// each incoming stream before reading its first DATA frame and release
+    /// credit only after consuming those bytes. Capacity-change events allow it
+    /// to resume output after peer `WINDOW_UPDATE` or SETTINGS frames.
+    pub fn enable_bounded_streaming(&mut self) {
+        if self.bounded_streaming.is_none() {
+            self.bounded_streaming = Some(BoundedStreaming {
+                sent_connection_credit: 0,
+                sent_stream_credit: BTreeMap::new(),
+                recently_closed: VecDeque::new(),
+                write_timeout: None,
+            });
+        }
+    }
+
+    pub(crate) fn preserve_field_bytes(&mut self) {
+        self.field_decoder = Some(FieldDecoder::new(
+            self.connection.local_settings().header_table_size,
+        ));
+    }
+
+    /// Bound writes when a peer stops reading the HTTP/2 transport.
+    pub(crate) const fn set_bounded_write_timeout(&mut self, timeout: Duration) {
+        if let Some(streaming) = &mut self.bounded_streaming {
+            streaming.write_timeout = Some(timeout);
+        }
+    }
+
+    /// Hold automatic stream receive-window updates until DATA is consumed.
+    /// Must be called after the initial head and before reading DATA.
+    ///
+    /// # Errors
+    /// The connection or stream is no longer open, or DATA arrived already.
+    pub fn defer_receive_capacity(&mut self, stream_id: u32) -> Result<(), DriverError> {
+        self.ensure_open()?;
+        self.connection
+            .defer_stream_receive_window(stream_id)
+            .map_err(local_protocol)
+    }
+
+    /// Release consumed application DATA, flushing any resulting `WINDOW_UPDATE`.
+    ///
+    /// # Errors
+    /// Credit was not deferred, the count is invalid, or writing fails.
+    pub async fn release_receive_capacity(
+        &mut self,
+        stream_id: u32,
+        bytes: u32,
+    ) -> Result<(), DriverError> {
+        self.ensure_open()?;
+        self.connection
+            .release_stream_receive_capacity(stream_id, bytes)
+            .map_err(local_protocol)?;
+        self.flush_with(None, None).await?;
+        self.ensure_open()
+    }
+
+    /// DATA bytes that can be sent now without building a flow-controlled queue.
+    #[must_use]
+    pub fn available_send_capacity(&self, stream_id: u32) -> usize {
+        if self.terminated {
+            0
+        } else {
+            self.connection.available_send_capacity(stream_id)
+        }
+    }
+
     /// Open a locally initiated request stream. Server push is disabled.
     ///
     /// # Errors
@@ -655,7 +808,49 @@ where
         self.connection
             .send_headers(stream_id, headers, end_stream)
             .map_err(local_protocol)?;
-        self.flush_with(None, None).await
+        if end_stream && let Some(streaming) = &mut self.bounded_streaming {
+            streaming.ended(stream_id, self.limits.max_concurrent_streams);
+        }
+        self.flush_with(None, None).await?;
+        self.ensure_open()
+    }
+
+    /// Emit translated fields with their original octets. When a value cannot
+    /// fit the native text API, let the core emit the status and any pending
+    /// table-size update, then append a never-indexed literal section.
+    pub(crate) async fn send_fields(
+        &mut self,
+        id: u32,
+        status: Option<u16>,
+        fields: &Headers,
+        end: bool,
+    ) -> Result<(), DriverError> {
+        let mut text: Vec<_> = status
+            .into_iter()
+            .map(|s| Header::new(":status", s.to_string()))
+            .collect();
+        let size = fields
+            .into_iter()
+            .fold(text.iter().map(Header::size).sum::<usize>(), |n, f| {
+                n.saturating_add(32 + f.name().len() + f.value().len())
+            });
+        self.check_outbound_size(size)?;
+        if fields
+            .into_iter()
+            .any(|f| std::str::from_utf8(f.value()).is_err())
+        {
+            self.literal_output = Some((id, literal_fields(fields)));
+        } else {
+            for field in fields {
+                text.push(Header::new(
+                    std::str::from_utf8(field.name()).expect("validated ASCII name"),
+                    std::str::from_utf8(field.value()).expect("validated UTF-8 value"),
+                ));
+            }
+        }
+        let result = self.send_headers(id, text, end).await;
+        self.literal_output = None;
+        result
     }
 
     /// Send one bounded DATA chunk.
@@ -679,10 +874,30 @@ where
                 limit,
             });
         }
+        if self.bounded_streaming.is_some() && bytes.len() > self.available_send_capacity(stream_id)
+        {
+            return Err(DriverError::OutputTooLarge {
+                got: bytes.len(),
+                limit: self.available_send_capacity(stream_id),
+            });
+        }
+        let len = bytes.len() as u64;
         self.connection
             .send_data(stream_id, bytes, end_stream)
             .map_err(local_protocol)?;
-        self.flush_with(None, None).await
+        if let Some(streaming) = &mut self.bounded_streaming {
+            if len > 0 {
+                streaming.sent_connection_credit =
+                    streaming.sent_connection_credit.saturating_add(len);
+                let stream = streaming.sent_stream_credit.entry(stream_id).or_default();
+                *stream = stream.saturating_add(len);
+            }
+            if end_stream {
+                streaming.ended(stream_id, self.limits.max_concurrent_streams);
+            }
+        }
+        self.flush_with(None, None).await?;
+        self.ensure_open()
     }
 
     /// Send trailing headers and `END_STREAM`.
@@ -698,6 +913,41 @@ where
         self.send_headers(stream_id, headers, true).await
     }
 
+    async fn allow_peer_reset(
+        &mut self,
+        deadline: Option<OperationDeadline>,
+    ) -> Result<bool, DriverError> {
+        let now = runtime_now();
+        if now >= self.reset_window + Duration::from_secs(1) {
+            self.reset_window = now;
+            self.peer_resets = 0;
+        }
+        if self.peer_resets >= self.limits.max_resets_per_second {
+            self.protocol_failure(
+                ErrorCode::EnhanceYourCalm,
+                "peer reset or stream-error flood detected",
+                deadline,
+            )
+            .await?;
+            return Ok(false);
+        }
+        self.peer_resets += 1;
+        Ok(true)
+    }
+
+    /// Charge an adapter-detected peer error to the same window as `RST_STREAM`
+    /// and stream errors detected during frame processing.
+    pub(crate) async fn reset_peer_error(
+        &mut self,
+        stream_id: u32,
+        code: ErrorCode,
+    ) -> Result<(), DriverError> {
+        if self.allow_peer_reset(None).await? {
+            self.reset_stream(stream_id, code).await?;
+        }
+        Ok(())
+    }
+
     /// Reset one stream without consuming the peer reset-rate budget.
     ///
     /// # Errors
@@ -710,8 +960,12 @@ where
     ) -> Result<(), DriverError> {
         self.ensure_open()?;
         self.connection.reset_stream(stream_id, code);
+        if let Some(streaming) = &mut self.bounded_streaming {
+            streaming.reset(stream_id);
+        }
         self.streams.remove(&stream_id);
-        self.flush_with(None, None).await
+        self.flush_with(None, None).await?;
+        self.ensure_open()
     }
 
     /// Gracefully end the connection and classify it as local shutdown.
@@ -743,6 +997,11 @@ where
     #[must_use]
     pub const fn recorder(&self) -> &R {
         &self.recorder
+    }
+
+    /// Access the outbound recorder while writing a header block.
+    pub(crate) const fn recorder_mut(&mut self) -> &mut R {
+        &mut self.recorder
     }
 
     /// Consume the driver and return its stream, recorder and gate.
@@ -944,18 +1203,48 @@ where
         &mut self,
         deadline: Option<OperationDeadline>,
     ) -> Result<Option<Event>, DriverError> {
+        match self
+            .read_one_or(deadline, pin!(pending::<std::convert::Infallible>()))
+            .await?
+        {
+            Ok(event) => Ok(event),
+            Err(never) => match never {},
+        }
+    }
+
+    async fn read_one_or<T>(
+        &mut self,
+        deadline: Option<OperationDeadline>,
+        mut work: Pin<&mut impl Future<Output = T>>,
+    ) -> Result<Result<Option<Event>, T>, DriverError> {
         let armed = earlier_deadline(
             runtime_now(),
             self.connection.continuation_timeout_remaining(),
             deadline,
         );
 
-        let read = self.reader.read_from(&mut self.stream);
-        let result = if let Some((at, deadline_kind)) = armed {
-            if let Ok(result) = asupersync::time::timeout_at(at, read).await {
-                result
-            } else {
-                if let Some(kind) = deadline_kind {
+        let result = {
+            let mut read = pin!(async {
+                let read = self.reader.read_from(&mut self.stream);
+                if let Some((at, _)) = armed {
+                    asupersync::time::timeout_at(at, read).await.map_err(|_| ())
+                } else {
+                    Ok(read.await)
+                }
+            });
+            poll_fn(|task| {
+                if let Poll::Ready(work) = work.as_mut().poll(task) {
+                    return Poll::Ready(Err(work));
+                }
+                read.as_mut().poll(task).map(Ok)
+            })
+            .await
+        };
+        let result = match result {
+            Err(work) => return Ok(Err(work)),
+            Ok(Ok(result)) => result,
+            Ok(Err(())) => {
+                if let Some((_, Some(kind))) = armed {
                     self.terminate(&ConnectionEnd::Deadline(kind))?;
                 } else {
                     let reason = self
@@ -969,12 +1258,18 @@ where
                     self.protocol_failure(ErrorCode::ProtocolError, &reason, deadline)
                         .await?;
                 }
-                return Ok(self.pending.pop_front());
+                return Ok(Ok(self.pending.pop_front()));
             }
-        } else {
-            read.await
         };
 
+        self.process_read(result, deadline).await.map(Ok)
+    }
+
+    async fn process_read(
+        &mut self,
+        result: Result<Option<DecodedFrame>, FrameReadError>,
+        deadline: Option<OperationDeadline>,
+    ) -> Result<Option<Event>, DriverError> {
         let decoded = match result {
             Ok(Some(decoded)) => decoded,
             Ok(None) => {
@@ -1007,7 +1302,18 @@ where
             return Ok(self.pending.pop_front());
         }
         self.track_header_raw(&decoded.raw);
-        let received = match self.connection.process_frame(decoded.frame) {
+        let capacity_changed = self.bounded_streaming.is_some()
+            && matches!(&decoded.frame, Frame::WindowUpdate(_) | Frame::Settings(_));
+        let result = self.process_frame(decoded.frame);
+        if (matches!(result, Ok(Some(ReceivedFrame::Reset { .. })))
+            || result.as_ref().is_err_and(|error| {
+                error.stream_id.is_some() && error.code != ErrorCode::FlowControlError
+            }))
+            && !self.allow_peer_reset(deadline).await?
+        {
+            return Ok(self.pending.pop_front());
+        }
+        let received = match result {
             Ok(received) => received,
             // Exceeding the configured receive window is a connection-level
             // resource violation for teapot even when the sans-I/O core can
@@ -1022,6 +1328,9 @@ where
             Err(error) if error.stream_id.is_some() => {
                 let stream_id = error.stream_id.unwrap_or_default();
                 self.connection.reset_stream(stream_id, error.code);
+                if let Some(streaming) = &mut self.bounded_streaming {
+                    streaming.reset(stream_id);
+                }
                 self.flush_with(deadline, None).await?;
                 self.streams.remove(&stream_id);
                 return Ok(Some(Event::End {
@@ -1042,7 +1351,41 @@ where
         if self.terminated {
             return Ok(self.pending.pop_front());
         }
-        self.event_of(received, deadline).await
+        let event = self.event_of(received, deadline).await?;
+        if capacity_changed {
+            if event.is_some() {
+                self.pending.push_back(Event::SendCapacityChanged);
+            } else {
+                return Ok(Some(Event::SendCapacityChanged));
+            }
+        }
+        Ok(event)
+    }
+
+    fn process_frame(&mut self, frame: Frame) -> Result<Option<ReceivedFrame>, H2Error> {
+        let Some(decoder) = &mut self.field_decoder else {
+            return self.connection.process_frame(frame);
+        };
+        let end_fields = decoder.collect(&frame);
+        let result = self.connection.process_frame(frame);
+        if end_fields
+            && result
+                .as_ref()
+                .err()
+                .is_none_or(|error| error.stream_id.is_some())
+        {
+            let fields = match &result {
+                Ok(Some(ReceivedFrame::Headers { headers, .. })) => Some(headers.as_slice()),
+                _ => None,
+            };
+            let opaque = decoder
+                .finish(fields, self.limits.max_header_list_bytes)
+                .map_err(|()| H2Error::compression("could not retain exact field bytes"))?;
+            if let Some(block) = &mut self.header_block {
+                block.opaque_values = opaque;
+            }
+        }
+        result
     }
 
     fn classify_io_end(&self, kind: io::ErrorKind, error: &FrameReadError) -> ConnectionEnd {
@@ -1132,10 +1475,25 @@ where
 
     fn is_overhead(&mut self, frame: &Frame) -> bool {
         match frame {
-            Frame::Ping(_)
-            | Frame::Priority(_)
-            | Frame::WindowUpdate(_)
-            | Frame::Unknown { .. } => true,
+            Frame::WindowUpdate(update) => {
+                let Some(streaming) = &mut self.bounded_streaming else {
+                    return true;
+                };
+                // Valid transfers repay consumed output as they go. Keep
+                // the lifetime overhead limit for unsolicited credit.
+                let credit = if update.stream_id == 0 {
+                    Some(&mut streaming.sent_connection_credit)
+                } else {
+                    streaming.sent_stream_credit.get_mut(&update.stream_id)
+                };
+                let increment = u64::from(update.increment);
+                credit.is_none_or(|credit| {
+                    let excess = increment > *credit;
+                    *credit = credit.saturating_sub(increment);
+                    excess
+                })
+            }
+            Frame::Ping(_) | Frame::Priority(_) | Frame::Unknown { .. } => true,
             Frame::Settings(settings) if settings.ack => {
                 std::mem::replace(&mut self.settings_acked, true)
             }
@@ -1191,6 +1549,9 @@ where
                 stream_id,
                 error_code,
             } => {
+                if let Some(streaming) = &mut self.bounded_streaming {
+                    streaming.reset(stream_id);
+                }
                 self.streams.remove(&stream_id);
                 Ok(Some(Event::End {
                     stream_id,
@@ -1229,7 +1590,12 @@ where
                     code: error_code,
                     debug_data: debug_data.clone(),
                 });
-                if self.streams.is_empty() {
+                let active = if self.bounded_streaming.is_some() && self.role == Role::Server {
+                    self.connection.active_stream_count() != 0
+                } else {
+                    !self.streams.is_empty()
+                };
+                if !active {
                     self.terminate(&ConnectionEnd::PeerGoAway {
                         last_stream_id,
                         code: error_code,
@@ -1259,6 +1625,7 @@ where
     ) -> Result<Option<Event>, DriverError> {
         let raw = self.header_block.take().map_or_else(
             || HeaderBlock {
+                opaque_values: BTreeMap::new(),
                 frames: Vec::new(),
                 bytes: 0,
             },
@@ -1380,12 +1747,58 @@ where
         Ok(())
     }
 
+    fn write_deadline(&self, deadline: Option<OperationDeadline>) -> Option<OperationDeadline> {
+        self.bounded_streaming
+            .as_ref()
+            .and_then(|streaming| streaming.write_timeout)
+            .map(|timeout| OperationDeadline {
+                at: runtime_now() + timeout,
+                kind: DeadlineKind::Idle,
+            })
+            .filter(|write| deadline.is_none_or(|read| write.at < read.at))
+            .or(deadline)
+    }
+
+    fn next_outbound_frame(&mut self) -> Option<Frame> {
+        if let Some(frame) = self.continuations.pop_front() {
+            return Some(frame);
+        }
+        let mut frame = self.connection.next_frame()?;
+        if let Frame::Headers(head) = &mut frame
+            && self
+                .literal_output
+                .as_ref()
+                .is_some_and(|(id, _)| *id == head.stream_id)
+        {
+            let (_, extra) = self.literal_output.take().expect("pending literal section");
+            // The native block contains at most the status and table-size updates.
+            debug_assert!(head.end_headers);
+            let mut full = head.header_block.to_vec();
+            full.extend_from_slice(&extra);
+            let mut remaining = Bytes::from(full);
+            let max = self.connection.remote_settings().max_frame_size as usize;
+            head.header_block = remaining.split_to(max.min(remaining.len()));
+            head.end_headers = remaining.is_empty();
+            while !remaining.is_empty() {
+                let part = remaining.split_to(max.min(remaining.len()));
+                self.continuations
+                    .push_back(Frame::Continuation(ContinuationFrame {
+                        stream_id: head.stream_id,
+                        header_block: part,
+                        end_headers: remaining.is_empty(),
+                    }));
+            }
+        }
+        Some(frame)
+    }
+
     async fn flush_with(
         &mut self,
         deadline: Option<OperationDeadline>,
         failure_outcome: Option<ConnectionEnd>,
     ) -> Result<(), DriverError> {
-        while let Some(frame) = self.connection.next_frame() {
+        let deadline = self.write_deadline(deadline);
+        while let Some(frame) = self.next_outbound_frame() {
             let raw = raw::encode(&frame).map_err(local_protocol)?;
             if let Err(error) = self.recorder.record(Evidence::FrameAttempt(&raw)) {
                 let outcome =
@@ -1531,6 +1944,10 @@ where
             .map(Header::size)
             .try_fold(0_usize, usize::checked_add)
             .unwrap_or(usize::MAX);
+        self.check_outbound_size(total)
+    }
+
+    fn check_outbound_size(&self, total: usize) -> Result<(), DriverError> {
         let limit = usize::try_from(self.limits.max_header_list_bytes).unwrap_or(usize::MAX);
         if total > limit {
             return Err(DriverError::OutputTooLarge { got: total, limit });

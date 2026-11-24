@@ -441,6 +441,7 @@ pub struct Exchange {
     /// bn-arg6: reverse mode's route (`crate::modes::reverse`): where every
     /// request goes, in place of what it names.
     reverse: Option<Arc<crate::modes::reverse::ReverseRoute>>,
+    h2_stream: Option<u32>,
 }
 
 impl Exchange {
@@ -452,6 +453,13 @@ impl Exchange {
         self.reverse = route;
         self
     }
+    /// The incoming leg is an HTTP/2 stream.
+    #[must_use]
+    pub(crate) const fn with_h2_stream(mut self, stream_id: Option<u32>) -> Self {
+        self.h2_stream = stream_id;
+        self
+    }
+
     /// A new exchange, waiting for the request head.
     #[must_use]
     pub const fn new(parts: ExchangeParts) -> Self {
@@ -495,6 +503,7 @@ impl Exchange {
             response_prefix: None,
             queued: VecDeque::new(),
             reverse: None,
+            h2_stream: None,
         }
     }
 
@@ -533,12 +542,7 @@ impl Exchange {
     /// How the HTTP/1 adapter will write the working request head.
     pub(crate) fn upstream_forwarding(&self, request: &Request) -> Forwarding {
         let framing = match &self.phase {
-            Phase::AwaitConnect(OnConnect::SendBuffered) => self.working_body.as_ref().map_or(
-                OutFraming::NoBody {
-                    advertised_length: None,
-                },
-                |body| OutFraming::Length(body.len() as u64),
-            ),
+            Phase::AwaitConnect(OnConnect::SendBuffered) => self.buffered_request_framing(request),
             _ => self.stream_request_framing(),
         };
         Forwarding {
@@ -548,8 +552,23 @@ impl Exchange {
         }
     }
 
+    fn buffered_request_framing(&self, request: &Request) -> OutFraming {
+        if self.h2_stream.is_some() && request.trailers.as_ref().is_some_and(|t| !t.is_empty()) {
+            return OutFraming::Chunked;
+        }
+        self.working_body.as_ref().map_or(
+            OutFraming::NoBody {
+                advertised_length: None,
+            },
+            |body| OutFraming::Length(body.len() as u64),
+        )
+    }
+
     const fn stream_request_framing(&self) -> OutFraming {
         match self.request_framing {
+            // An H2 Content-Length constrains DATA octets but permits trailing
+            // fields. Keep that length for admission and inbound validation.
+            Some(Framing::FixedLength(_)) if self.h2_stream.is_some() => OutFraming::Chunked,
             Some(Framing::FixedLength(n)) => OutFraming::Length(n),
             Some(Framing::Chunked) => OutFraming::Chunked,
             _ => OutFraming::NoBody {
@@ -783,8 +802,10 @@ impl Exchange {
 
     fn emit_start(&mut self, request: &Request) {
         let start = FlowStart {
-            http_version: None,
-            h2_stream: None,
+            http_version: self
+                .h2_stream
+                .map(|_| teapot_core::flow::FlowHttpVersion::Http2),
+            h2_stream: self.h2_stream,
             origin: self.parts.provenance.origin(),
             provenance: self.parts.provenance.policy(),
             parent: self.parts.provenance.parent(),
@@ -806,7 +827,8 @@ impl Exchange {
             return;
         }
         // bn-2g9 (lead decision): only HTTP/1.0 and HTTP/1.1 are forwarded.
-        if let Some(line) = self.received.as_ref().and_then(|r| r.line.as_ref())
+        if self.h2_stream.is_none()
+            && let Some(line) = self.received.as_ref().and_then(|r| r.line.as_ref())
             && !matches!(line.version, HttpVersion::Http10 | HttpVersion::Http11)
         {
             let text = format!(
@@ -1568,6 +1590,11 @@ impl Exchange {
         };
         // bn-qap: forwarding normalisation, not an edit (plan 6.3).
         crate::websocket::handshake::strip_extension_offer(&mut working.headers);
+        if self.h2_stream.is_some()
+            && let Some(line) = &mut working.line
+        {
+            line.version = HttpVersion::Http11;
+        }
         let persistence = request_persistence(&working);
         let Ok(message) = Message::of_request(&working) else {
             return self.unsendable_request("the request line did not parse");
@@ -1577,19 +1604,32 @@ impl Exchange {
         match next {
             OnConnect::SendBuffered => {
                 let body = self.working_body.clone();
-                let written = match write_buffered(
-                    &message,
-                    body.as_deref(),
-                    self.parts.next_hop,
+                let trailers = working
+                    .trailers
+                    .as_ref()
+                    .filter(|t| self.h2_stream.is_some() && !t.is_empty());
+                let framing = self.buffered_request_framing(&working);
+                let forwarding = Forwarding {
+                    next_hop: self.parts.next_hop,
                     persistence,
-                    &mut bytes,
-                ) {
+                    framing,
+                };
+                let written = match write_head(&message, &forwarding, &mut bytes) {
                     Ok(written) => written,
                     Err(e) => return self.unsendable_request(&e.to_string()),
                 };
-                let head_len = written.bytes - body.as_ref().map_or(0, Vec::len);
+                let head_len = bytes.len();
+                let body_bytes = body.as_deref().unwrap_or_default();
+                let mut writer = BodyWriter::new(framing);
+                let appended = match writer.write(body_bytes, &mut bytes) {
+                    Ok(len) => len,
+                    Err(e) => return self.unsendable_request(&e.to_string()),
+                };
+                if let Err(e) = writer.finish(trailers, &mut bytes) {
+                    return self.unsendable_request(&e.to_string());
+                }
                 let sent = sent_request(&working, &written, &bytes[..head_len], now, true);
-                self.write_upstream(bytes, head_len..written.bytes);
+                self.write_upstream(bytes, data_span(head_len, appended, body_bytes.len()));
                 self.capture(CaptureEvent::RequestHead(
                     MessageKind::RequestSent,
                     Box::new(sent.clone()),
@@ -1599,7 +1639,7 @@ impl Exchange {
                         MessageKind::RequestSent,
                         body,
                         Completeness::Complete,
-                        None,
+                        trailers.cloned(),
                     );
                     self.capture(CaptureEvent::Body(Box::new(record)));
                 }

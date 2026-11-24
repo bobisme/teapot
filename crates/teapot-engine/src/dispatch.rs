@@ -318,6 +318,20 @@ impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
             .map_or(ListenerRole::Main, |job| job.role())
     }
 
+    pub(crate) fn tunnel_role(&self, provenance: teapot_core::flow::Provenance) -> ListenerRole {
+        use teapot_core::flow::Provenance;
+        match provenance {
+            Provenance::Relayed => ListenerRole::Main,
+            Provenance::Originated | Provenance::Clearance | Provenance::ClearanceSent => {
+                if self.job.is_some() {
+                    self.role()
+                } else {
+                    ListenerRole::Unknown
+                }
+            }
+        }
+    }
+
     /// A sender to the store writer for one new flow; take one per flow,
     /// never per connection. `None` (no store, or capture is off: budget
     /// reached, writer failed) means relay the flow uncaptured; a sender

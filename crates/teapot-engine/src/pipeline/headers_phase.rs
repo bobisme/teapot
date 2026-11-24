@@ -237,7 +237,9 @@ pub fn destination_of(
         return Err(NoDestination::Connect);
     }
     let target = line.target.as_bytes();
-    if let Some(at) = find(target, b"://") {
+    if !target.starts_with(b"/")
+        && let Some(at) = find(target, b"://")
+    {
         let scheme = match &target[..at] {
             s if s.eq_ignore_ascii_case(b"http") => Scheme::Http,
             s if s.eq_ignore_ascii_case(b"https") => Scheme::Https,
@@ -267,7 +269,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// `host`, `host:port`, `[v6]` or `[v6]:port`, with the scheme's default port.
-fn authority(raw: &[u8], scheme: Scheme) -> Result<Destination, NoDestination> {
+pub(crate) fn authority(raw: &[u8], scheme: Scheme) -> Result<Destination, NoDestination> {
     if raw.is_empty() {
         return Err(NoDestination::NoHost);
     }

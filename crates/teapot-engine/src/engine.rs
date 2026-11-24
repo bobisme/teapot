@@ -885,6 +885,11 @@ pub fn run(
     // bn-1v0: `ignore-hosts`, shared by every connection's interception.
     let interception = Arc::new(
         Interception::default()
+            .with_http2(
+                proxy
+                    .http2
+                    .then(|| crate::h2::driver::Limits::from_proxy(&proxy)),
+            )
             .with_passthrough(Passthrough::from_config(&config.section::<IgnoreHosts>()?)?),
     );
     // bn-3p1: the pass this run names, its gate, and the policy lock.
