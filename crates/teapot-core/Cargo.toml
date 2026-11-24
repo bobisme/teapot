@@ -23,6 +23,7 @@ html5ever.workspace = true
 httparse.workspace = true
 idna.workspace = true
 memchr.workspace = true
+publicsuffix.workspace = true
 regex.workspace = true
 schemars.workspace = true
 # bn-1d7b (M4): HTML (core/html, bn-4914) and URL joining (html, discover, crawl).

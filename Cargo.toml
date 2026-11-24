@@ -26,7 +26,8 @@ unnecessary_wraps = "allow"
 # notes/m1-layout.md ("Dependencies").
 [workspace.dependencies]
 # M6 (notes/m6-layout.md): workspace dependency rows.
-# bn-2z5j: `publicsuffix` and its audited version.
+# bn-2z5j: parser for the bundled Public Suffix List (docs/licensing.md).
+publicsuffix = "=2.3.0"
 # bn-e95q: Optional backend crate and private dependencies, pending the product decision.
 # bn-2pp: Approved replacement for the vendored hallpass source at the existing hallpass row.
 # Workspace crates.

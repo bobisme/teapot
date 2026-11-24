@@ -45,6 +45,23 @@ allows MPL-2.0 for those four crates by name only, so any other MPL-2.0 crate
 still fails the check. A version bump of `scraper` that brings another MPL-2.0
 crate needs that crate added there, after the same review.
 
+## Public Suffix List (M6)
+
+`publicsuffix` 2.3.0 and `psl-types` 2.0.11 are dual-licensed under MIT or
+Apache-2.0, both allowed by `cargo deny check`. The Public Suffix List data
+is separately licensed under MPL-2.0. The unmodified file lives at
+`crates/teapot-core/src/names/public_suffix_list.dat` with its upstream notice.
+Section 4 of `THIRD-PARTY-NOTICES` identifies the data and where to obtain its
+source. The Rust crate's licence is listed in section 2.
+
+The upstream snapshot is `2026-11-23_11-59-57_UTC`, commit
+`763a4c200052f4cbc42fc123d2a80ff9437103c7` (SHA-256
+`bfddd30f5dfe9c267ef732e3862ace9f1765e77582c2211c2667c933dbe18bde`). Refresh
+it from the official download and update this record and the snapshot date
+assertion. The build embeds the checked-in copy for offline use.
+`teapot version --json` reports `public_suffix_list_date` from its header.
+[Official Public Suffix List download](https://publicsuffix.org/list/public_suffix_list.dat)
+
 ## Checks
 
 `cargo deny check` (config: `deny.toml`) fails if any crate has a licence that is

@@ -72,10 +72,17 @@ Sessions and discovery (M4):
 - A site map and a parameter inventory built from captured traffic:
   `teapot sitemap show`, `teapot params list` (sensitive values masked unless
   `--values`), and a Sitemap view in the TUI.
-- Sessions: `teapot sessions create|capture|check|use|list|show|set|remove`. A
-  session holds cookies and credentials for one identity and may be sent only
-  to the origins it names. `--session NAME|anon|none` on every command that
-  sends. Logged-out detection and CSRF token refresh.
+- `teapot sessions create|capture|check|use|list|show|set|remove` manages the
+  cookies and credentials for one identity. Cookies follow cookie matching
+  rules. Extra headers, CSRF tokens, and macro secrets go to the origins the
+  session names. Commands that send accept `--session NAME|anon|none`.
+  Sessions support logged-out detection and CSRF token refresh.
+  The bundled Public Suffix List limits domain cookies and wildcard origins
+  to one registrable domain. Unlisted suffixes require exact hosts, with
+  `.test` and `.example` reserved for local fixtures. On upgrade, sessions
+  keep valid origins and cookies, and drop broad wildcards and domain cookies
+  whose older records cannot establish a safe scope. To restore access,
+  set specific session origins and sign in again.
 - Macros: multi-step sequences in TOML that refer to credentials by name and
   never contain them. `teapot macros record|stop|create|check|run|verify`, and
   `flows replay --macro NAME --step N` to test one step with fresh values in

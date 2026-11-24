@@ -142,6 +142,71 @@ fn a_session_round_trips_through_the_store_and_the_config() {
 }
 
 #[test]
+fn loading_an_old_session_drops_only_unsafe_cookie_scopes_and_wildcards() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (_dir, _lock, mut conn) = project(tmp.path());
+    let mut session = Session::new(name("alice"), T0);
+    for (cookie, host) in [
+        ("host=1", "co.uk"),
+        ("safe=1; Domain=example.com", "app.example.com"),
+        ("parent=1; Domain=amazonaws.com", "service.amazonaws.com"),
+    ] {
+        let request = CookieRequest::new("https", host.as_bytes(), b"/").expect("request");
+        session
+            .jar
+            .set_cookie(cookie.as_bytes(), &request, T0)
+            .expect("cookie");
+    }
+    create(&mut conn, &session).expect("create");
+
+    let mut rows: Vec<CookieRow> =
+        serde_json::from_str(&encode(&session).expect("encode").jar).expect("decode jar rows");
+    rows[1].setting_host = None;
+    for (name, domain, setting_host) in [
+        ("icann", "co.uk", None),
+        ("private", "github.io", None),
+        ("unknown", "site.unlisted", None),
+        ("ambiguous", "amazonaws.com", None),
+        (
+            "untrusted",
+            "amazonaws.com",
+            Some("tenant.s3.amazonaws.com"),
+        ),
+    ] {
+        rows.push(CookieRow {
+            name: name.to_owned(),
+            domain: domain.to_owned(),
+            setting_host: setting_host.map(str::to_owned),
+            ..rows[1].clone()
+        });
+    }
+    let origins = r#"["https://*.co.uk","https://*.github.io","https://*.site.unlisted","https://co.uk","https://host.site.unlisted","https://*.example.com"]"#;
+    conn.execute(
+        "UPDATE sessions SET jar = ?1, origins = ?2",
+        [json(&rows).expect("legacy jar").as_str(), origins],
+    )
+    .expect("store legacy session");
+
+    let back = load(&conn, &session.name).expect("load").expect("row");
+    let cookies: Vec<_> = back.jar.iter().map(|cookie| cookie.name.as_str()).collect();
+    assert_eq!(cookies, ["host", "safe", "parent"]);
+    let origins: Vec<_> = back.origins().iter().map(ToString::to_string).collect();
+    assert_eq!(
+        origins,
+        [
+            "https://co.uk",
+            "https://host.site.unlisted",
+            "https://*.example.com"
+        ]
+    );
+    assert!(!back.sends_credentials_to("https", "sibling.co.uk", 443));
+
+    save(&mut conn, &back).expect("save filtered session");
+    let reloaded = load(&conn, &session.name).expect("reload").expect("row");
+    assert_eq!(back, reloaded);
+}
+
+#[test]
 fn config_toml_never_holds_a_value_and_project_db_files_are_owner_only() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let (dir, _lock, mut conn) = project(tmp.path());

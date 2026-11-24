@@ -604,6 +604,8 @@ fn start_twice_returns_the_same_engine_and_status_shows_its_health() {
     assert_eq!(version["version"]["answered_by"], "engine");
     assert_eq!(version["version"]["engine"]["instance"], instance.as_str());
     assert_eq!(version["version"]["protocol"], 1);
+    let list_date = teapot_core::names::public_suffix::snapshot_date().expect("bundled list date");
+    assert_eq!(version["version"]["public_suffix_list_date"], list_date);
 
     // Nothing to resume while capturing: a usage error.
     let (exit, resume) = world.json(&["proxy", "capture", "resume"]);
@@ -621,6 +623,7 @@ fn start_twice_returns_the_same_engine_and_status_shows_its_health() {
     assert_eq!(again["was_running"], false);
     let (_, version) = world.json(&["version"]);
     assert_eq!(version["version"]["answered_by"], "cli");
+    assert_eq!(version["version"]["public_suffix_list_date"], list_date);
     world.assert_no_leftovers();
 }
 

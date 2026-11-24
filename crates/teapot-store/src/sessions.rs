@@ -110,13 +110,15 @@ pub struct SessionSummary {
 
 // ---- Row encoding --------------------------------------------------------
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CookieRow {
     name: String,
     value: String,
     domain: String,
     host_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    setting_host: Option<String>,
     path: String,
     expires: Option<i64>,
     secure: bool,
@@ -182,6 +184,7 @@ fn encode(session: &Session) -> Result<Encoded> {
                 value: c.value.expose_secret().to_owned(),
                 domain: c.domain.clone(),
                 host_only: c.host_only,
+                setting_host: c.setting_host.clone(),
                 path: c.path.clone(),
                 expires: c.expires.map(to_ns).transpose()?,
                 secure: c.secure,
@@ -323,6 +326,7 @@ impl Raw {
                 value: Secret::new(row.value),
                 domain: row.domain,
                 host_only: row.host_only,
+                setting_host: row.setting_host,
                 path: row.path,
                 expires: row.expires.map(|ns| self.time("jar", ns)).transpose()?,
                 secure: row.secure,
@@ -360,9 +364,16 @@ impl Raw {
         }
         session.csrf = state;
 
-        // Each pattern is parsed again (OriginPattern's Deserialize checks
-        // it), so a hand-edited row cannot widen where credentials go.
-        let origins: Vec<OriginPattern> = self.parse("origins", &self.origins)?;
+        // Older releases permitted broad wildcards. Drop only patterns that
+        // the suffix policy now refuses so valid origins survive the upgrade.
+        let mut origins = Vec::new();
+        for text in self.parse::<Vec<String>>("origins", &self.origins)? {
+            match OriginPattern::parse(&text) {
+                Ok(origin) => origins.push(origin),
+                Err(err) if err.is_legacy_unsafe_wildcard() => {}
+                Err(_) => return Err(self.corrupt("origins", "invalid origin pattern")),
+            }
+        }
         session
             .set_origins(origins)
             .map_err(|e| self.corrupt("origins", e.to_string()))?;
