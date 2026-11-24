@@ -13,10 +13,10 @@
 //!
 //! Owner: bn-3tf.
 
-use super::br::decode_brotli;
-use super::flate::{decode_deflate, decode_gzip};
+use super::br::decode_brotli_prefix;
+use super::flate::{decode_deflate, decode_gzip_prefix};
 use super::limits::{Coding, Decoded, Limits, Status, TruncationReason};
-use super::zstd_coding::decode_zstd;
+use super::zstd_coding::decode_zstd_prefix;
 
 /// Why a `Content-Encoding` value cannot be decoded at all. The body is then
 /// shown as received; nothing is guessed.
@@ -115,6 +115,22 @@ pub fn decode_chain(
     input: &[u8],
     limits: &Limits,
 ) -> Result<Decoded, ChainError> {
+    decode_chain_preview(codings, input, limits, usize::MAX)
+}
+
+/// Decode a preview through the first read that supplies more than `prefix`.
+///
+/// The preview applies to single gzip, Brotli and zstd codings. It returns
+/// up to one read beyond the prefix so the caller can tell whether more
+/// bytes follow. Nested codings and deflate decode to the ordinary limits.
+/// # Errors
+/// [`ChainError::TooDeep`] when `codings` is longer than `limits.max_depth`.
+pub fn decode_chain_preview(
+    codings: &[Coding],
+    input: &[u8],
+    limits: &Limits,
+    prefix: usize,
+) -> Result<Decoded, ChainError> {
     if codings.len() > limits.max_depth {
         return Err(ChainError::TooDeep {
             found: codings.len(),
@@ -132,15 +148,31 @@ pub fn decode_chain(
         _ => input,
     };
     let (allowed, reason) = limits.allowance(input.len());
+    let prefix = if codings.len() == 1 {
+        prefix.min(allowed)
+    } else {
+        allowed
+    };
+    let prefix_reason = if prefix < allowed {
+        TruncationReason::OutputLimit
+    } else {
+        reason
+    };
     let mut order = Vec::with_capacity(codings.len());
     let mut data: Option<Vec<u8>> = None;
     for &coding in codings.iter().rev() {
         let stage_input = data.as_deref().unwrap_or(input);
         let (out, status) = match coding {
-            Coding::Gzip => decode_gzip(stage_input, allowed, reason),
+            Coding::Gzip => decode_gzip_prefix(stage_input, allowed, prefix_reason, prefix),
             Coding::Deflate => decode_deflate(stage_input, allowed, reason),
-            Coding::Brotli => decode_brotli(stage_input, allowed, reason),
-            Coding::Zstd => decode_zstd(stage_input, allowed, reason, limits.zstd_window_log_max),
+            Coding::Brotli => decode_brotli_prefix(stage_input, allowed, prefix_reason, prefix),
+            Coding::Zstd => decode_zstd_prefix(
+                stage_input,
+                allowed,
+                prefix_reason,
+                limits.zstd_window_log_max,
+                prefix,
+            ),
         };
         order.push(coding);
         if status != Status::Complete && first_stop.is_none() {

@@ -9,13 +9,22 @@
 
 use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 
-use super::limits::{Coding, Fault, Status, TruncationReason, drain, status_of};
+use super::limits::{Coding, Fault, Status, TruncationReason, drain, drain_prefix, status_of};
 
 /// Decode gzip (every member, as `gzip` allows several) into at most
 /// `allowed` bytes.
 #[must_use]
 pub fn decode_gzip(input: &[u8], allowed: usize, reason: TruncationReason) -> (Vec<u8>, Status) {
-    let (data, end) = drain(MultiGzDecoder::new(input), allowed);
+    decode_gzip_prefix(input, allowed, reason, allowed)
+}
+
+pub(super) fn decode_gzip_prefix(
+    input: &[u8],
+    allowed: usize,
+    reason: TruncationReason,
+    prefix: usize,
+) -> (Vec<u8>, Status) {
+    let (data, end) = drain_prefix(MultiGzDecoder::new(input), allowed, prefix);
     (data, status_of(end, Coding::Gzip, reason))
 }
 

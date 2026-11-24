@@ -82,9 +82,11 @@
 //! call and the WAL is never pinned across an idle wait (plan 5.4). In WAL
 //! mode readers do not block the writer.
 
+mod decoded_cache;
 mod load;
 mod origins;
 mod values;
+pub use decoded_cache::DecodedBodyCache;
 pub use origins::{MAX_ORIGINS, OriginTraffic, Traffic};
 pub use values::{DistinctField, MAX_DISTINCT};
 #[cfg(test)]
@@ -117,6 +119,7 @@ use crate::filter_sql::{self, CompiledFilter};
 use crate::open::{self, OpenError};
 use crate::project::ProjectDir;
 use crate::record::MessageKind;
+use decoded_cache::{CacheKey, CachedBody};
 
 /// Rows a [`ListOptions`] gets when it does not say.
 pub const DEFAULT_LIMIT: usize = 100;
@@ -571,6 +574,7 @@ pub struct BodyBytes {
 pub struct FlowReader {
     conn: Connection,
     blobs: BlobStore,
+    decoded_body_cache: Option<Arc<DecodedBodyCache>>,
     /// The scope `in:scope` is answered from (bn-1dh); none: nothing is in
     /// scope, as the evaluator's default context answers.
     scope: Option<Arc<Scope>>,
@@ -607,10 +611,19 @@ impl FlowReader {
         Self {
             conn,
             blobs,
+            decoded_body_cache: None,
             scope: None,
             odd: RefCell::new(None),
             shape_lookup: true,
         }
+    }
+
+    /// Reuse decoded stored bodies across reads. Offset-zero reads can
+    /// decode only a prefix when the coding permits it.
+    #[must_use]
+    pub fn with_decoded_body_cache(mut self, cache: Option<Arc<DecodedBodyCache>>) -> Self {
+        self.decoded_body_cache = cache;
+        self
     }
 
     /// This reader with `shape:` read per row (the form before bn-2epn), the
@@ -900,8 +913,8 @@ impl FlowReader {
     /// stored body, or of the decoded output) are skipped, and `cut` says
     /// whether more follow the bytes returned (bn-1ti reads long bodies a
     /// window at a time). An uncoded body is skipped on disk; a coded one is
-    /// decoded from its start, at most `offset + max_bytes` bytes of output
-    /// (the decoders' own cap still applies), and only the window kept.
+    /// decoded from its start and only the window returned. Readers with a
+    /// cache reuse the bounded decoded prefix of a stored body across seeks.
     ///
     /// # Errors
     ///
@@ -951,15 +964,36 @@ impl FlowReader {
         // disk, a live one as its pieces are joined); coded: decoded from the
         // start and windowed after.
         let skip = if coded { 0 } else { offset };
+        let mut cache_entry = None;
         let (raw, skipped, stored_len, completeness) = if let Some(hash) = hash {
-            self.read_stored(
-                &tx,
-                id,
-                &hash,
-                (captured, completeness.as_deref()),
-                skip,
-                want,
-            )?
+            let hash = <[u8; 32]>::try_from(hash)
+                .map(BodyHash)
+                .map_err(|_| unreadable("a body hash is not 32 bytes"))?;
+            let completeness: Completeness = completeness
+                .as_deref()
+                .unwrap_or("")
+                .parse()
+                .map_err(|_| unreadable("unknown completeness"))?;
+            let stored_len = u64::try_from(captured.unwrap_or(0)).unwrap_or(0);
+            let blob = self.blobs.open_blob(&tx, &hash, Verify::Length)?;
+            // A cache lookup requires hashing the whole stored body. Keep
+            // oversized blobs on the bounded, uncached path.
+            if coded
+                && blob.len() <= want as u64
+                && let Some(cache) = &self.decoded_body_cache
+                && let Ok(codings) = decode::parse_header_values(
+                    headers.get_all(b"content-encoding"),
+                    Limits::default().max_depth,
+                )
+                && !codings.is_empty()
+            {
+                cache_entry = Some((cache.as_ref(), CacheKey { hash, codings }));
+            }
+            let (raw, skipped) = read_blob(blob, skip, want).map_err(|source| BlobError::Io {
+                path: self.blobs.path_of(&hash),
+                source,
+            })?;
+            (raw, skipped, stored_len, completeness)
         } else {
             // A body still arriving (bn-2xer): its committed pieces.
             let skip = usize::try_from(skip).unwrap_or(usize::MAX);
@@ -974,7 +1008,15 @@ impl FlowReader {
         };
         tx.commit()?;
         let body = if coded {
-            decoded_window(&headers, raw, read, offset, stored_len, completeness)
+            decoded_window(
+                &headers,
+                raw,
+                read,
+                offset,
+                stored_len,
+                completeness,
+                cache_entry,
+            )?
         } else {
             BodyBytes {
                 cut: skipped.saturating_add(raw.len() as u64) < stored_len,
@@ -989,8 +1031,8 @@ impl FlowReader {
 }
 
 /// The window `offset..offset + max_bytes` of a coded body's decoded output
-/// (`raw` is all of its stored bytes): decoded from the start, at most to the
-/// window's end, the rest dropped (bn-1ti).
+/// A cache fill decodes up to the usual limits once. A cache-eligible offset
+/// zero read can decode a prefix when that gives the same window as a fill.
 fn decoded_window(
     headers: &Headers,
     mut raw: Vec<u8>,
@@ -998,17 +1040,55 @@ fn decoded_window(
     offset: u64,
     stored_len: u64,
     completeness: Completeness,
-) -> BodyBytes {
+    cache_entry: Option<(&DecodedBodyCache, CacheKey)>,
+) -> Result<BodyBytes, BlobError> {
     let window = usize::try_from(offset).unwrap_or(usize::MAX);
-    let limits = Limits {
-        // The decoders' output cap (the bomb guard) still holds.
-        max_output: read
-            .max_bytes
-            .saturating_add(window)
-            .min(Limits::default().max_output.max(read.max_bytes)),
-        ..Limits::default()
+    let end = window.saturating_add(read.max_bytes);
+    let mut limits = Limits::default();
+    let cache_eligible = cache_entry.is_some();
+    let (decoded, fill_cache) = if let Some((cache, key)) = cache_entry {
+        key.verify(&raw)?;
+        if let Some(body) = cache.window(&key, read, offset, stored_len, completeness) {
+            return Ok(body);
+        }
+        if offset == 0
+            && matches!(
+                key.codings.as_slice(),
+                [Coding::Gzip | Coding::Brotli | Coding::Zstd]
+            )
+        {
+            (
+                decode::decode_chain_preview(&key.codings, &raw, &limits, end),
+                None,
+            )
+        } else {
+            // A chain shares one allowance across its stages. Deflate can
+            // also pick a different reader if the raw fallback completes.
+            (
+                decode::decode_chain(&key.codings, &raw, &limits),
+                Some((cache, key)),
+            )
+        }
+    } else {
+        limits.max_output = limits.max_output.min(end);
+        (decode::decode_body(headers, &raw, &limits), None)
     };
-    match decode::decode_body(headers, &raw, &limits) {
+    #[cfg(test)]
+    if let Ok(d) = &decoded {
+        tests::record_decoded_bytes(d.data.len());
+    }
+    Ok(match decoded {
+        Ok(d) if cache_eligible => {
+            let cached = CachedBody {
+                decoded: d,
+                raw_len: raw.len() as u64,
+            };
+            let body = cached.window(read, offset, stored_len, completeness);
+            if let Some((cache, key)) = fill_cache {
+                cache.insert(key, cached);
+            }
+            body
+        }
         Ok(mut d) => BodyBytes {
             cut: !d.is_complete() || (raw.len() as u64) < stored_len,
             bytes: {
@@ -1040,52 +1120,23 @@ fn decoded_window(
                 },
             }
         }
-    }
+    })
 }
 
-impl FlowReader {
-    /// Up to `want` bytes of a stored body after its first `skip` (skipped
-    /// on disk, never read into memory), how many were skipped, its captured
-    /// length and its completeness (`meta`: the row's `body_captured` and
-    /// `body_completeness`), for [`Self::read_body_at`].
-    fn read_stored(
-        &self,
-        tx: &Connection,
-        id: FlowId,
-        hash: &[u8],
-        meta: (Option<i64>, Option<&str>),
-        skip: u64,
-        want: usize,
-    ) -> Result<(Vec<u8>, u64, u64, Completeness), QueryError> {
-        let (captured, completeness) = meta;
-        let unreadable = |what: &str| QueryError::Unreadable {
-            id,
-            what: what.to_owned(),
-        };
-        let hash = <[u8; 32]>::try_from(hash)
-            .map(BodyHash)
-            .map_err(|_| unreadable("a body hash is not 32 bytes"))?;
-        let completeness: Completeness = completeness
-            .unwrap_or("")
-            .parse()
-            .map_err(|_| unreadable("unknown completeness"))?;
-        let stored_len = u64::try_from(captured.unwrap_or(0)).unwrap_or(0);
-        let io_error = |e| BlobError::Io {
-            path: self.blobs.path_of(&hash),
-            source: e,
-        };
-        let mut raw = Vec::new();
-        let mut blob = self.blobs.open_blob(tx, &hash, Verify::Length)?;
-        let skipped = if skip == 0 {
-            0
-        } else {
-            std::io::copy(&mut (&mut blob).take(skip), &mut std::io::sink()).map_err(io_error)?
-        };
-        blob.take(want as u64)
-            .read_to_end(&mut raw)
-            .map_err(io_error)?;
-        Ok((raw, skipped, stored_len, completeness))
-    }
+/// Read at most `want` bytes of a validated blob after discarding `skip`.
+fn read_blob(
+    mut blob: crate::blob::BlobReader,
+    skip: u64,
+    want: usize,
+) -> std::io::Result<(Vec<u8>, u64)> {
+    let skipped = if skip == 0 {
+        0
+    } else {
+        std::io::copy(&mut (&mut blob).take(skip), &mut std::io::sink())?
+    };
+    let mut raw = Vec::new();
+    blob.take(want as u64).read_to_end(&mut raw)?;
+    Ok((raw, skipped))
 }
 
 /// A message's headers, body hash, captured length, completeness and row id.

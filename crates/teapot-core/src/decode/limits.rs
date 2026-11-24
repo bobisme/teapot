@@ -199,7 +199,7 @@ impl Decoded {
 pub enum End {
     /// The reader reported a clean end.
     Eof,
-    /// The allowance was used up with more output still to come.
+    /// The decoder produced output past the allowance or requested prefix.
     Truncated,
     /// The reader failed.
     Error(Fault),
@@ -208,7 +208,19 @@ pub enum End {
 /// Read `reader` to the end or to `allowed` bytes, whichever is first. The
 /// buffer grows to at most `allowed` bytes: never more than that is
 /// allocated for output.
-pub fn drain<R: Read>(mut reader: R, allowed: usize) -> (Vec<u8>, End) {
+pub fn drain<R: Read>(reader: R, allowed: usize) -> (Vec<u8>, End) {
+    drain_prefix(reader, allowed, allowed)
+}
+
+/// Read through the first successful call that crosses `prefix`. Keep its
+/// output up to the hard allowance. The preview never changes the buffer
+/// size supplied to `Read`, even after a short read. A decoder can report a
+/// fault differently for different buffer sizes, so this must match `drain`.
+pub(super) fn drain_prefix<R: Read>(
+    mut reader: R,
+    allowed: usize,
+    prefix: usize,
+) -> (Vec<u8>, End) {
     let mut data = Vec::new();
     let mut buf = [0u8; CHUNK];
     loop {
@@ -222,7 +234,7 @@ pub fn drain<R: Read>(mut reader: R, allowed: usize) -> (Vec<u8>, End) {
                 let take = n.min(room);
                 grow(&mut data, take, allowed);
                 data.extend_from_slice(&buf[..take]);
-                if n > room {
+                if n > room || data.len() > prefix {
                     return (data, End::Truncated);
                 }
             }

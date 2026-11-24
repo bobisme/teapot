@@ -18,7 +18,8 @@ pub mod limits;
 pub mod zstd_coding;
 
 pub use chain::{
-    ChainError, decode_chain, decode_content_encoding, parse_codings, parse_header_values,
+    ChainError, decode_chain, decode_chain_preview, decode_content_encoding, parse_codings,
+    parse_header_values,
 };
 pub use limits::{Coding, DEFAULT_MAX_OUTPUT, Decoded, Fault, Limits, Status, TruncationReason};
 
