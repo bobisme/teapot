@@ -3,16 +3,13 @@
 //! A pattern is `scheme://host[:port]`: scheme `http` or `https`, the port
 //! defaulting by scheme (80, 443), the host a name in canonical form
 //! (`crate::names`: lower case, no trailing dot, `xn--` labels) or an IP
-//! literal (IPv6 in brackets). A name may start with `*.` to mean its
-//! subdomains only: `https://*.example.test` matches `a.example.test` and
-//! `a.b.example.test`, not `example.test`.
+//! literal (IPv6 in brackets). A name may start with `*.` to match its
+//! subdomains in the same registrable domain: `https://*.example.test`
+//! matches `a.example.test` and `a.b.example.test`, excluding the base itself.
 //!
 //! Refused: a bare `*`, a wildcard over an IP literal, a `*` anywhere but a
 //! whole first label, a path, query, fragment or user information, port 0,
-//! and a wildcard whose base is a single label (`https://*.com`,
-//! `https://*.localhost`). Without a public suffix list the rule is "at
-//! least two labels after `*.`"; it does not catch `*.co.uk` (see
-//! `crate::cookie` for the same limit on cookies).
+//! and a wildcard whose base is a public suffix or under an unlisted suffix.
 //!
 //! Matching canonicalizes the destination with the same rules, so case and
 //! one trailing dot make no difference; an IP literal matches only itself
@@ -25,6 +22,7 @@ use std::net::IpAddr;
 use serde::{Deserialize, Serialize};
 
 use crate::names::canonical::{WireHost, canonicalize_authority};
+use crate::names::public_suffix::{NoSite, registrable_domain};
 
 /// Longest pattern text, in bytes.
 pub const MAX_ORIGIN_LEN: usize = 300;
@@ -37,6 +35,19 @@ pub struct OriginError {
     pub pattern: String,
     /// What is wrong.
     pub why: &'static str,
+}
+
+const WILDCARD_PUBLIC_SUFFIX: &str = "a wildcard cannot cover a public suffix";
+const WILDCARD_UNLISTED_SUFFIX: &str =
+    "a wildcard needs a registrable domain under a listed suffix";
+
+impl OriginError {
+    /// True when the bundled list refuses a wildcard that older versions
+    /// allowed. Such a wildcard is discarded on session load.
+    #[must_use]
+    pub fn is_legacy_unsafe_wildcard(&self) -> bool {
+        matches!(self.why, WILDCARD_PUBLIC_SUFFIX | WILDCARD_UNLISTED_SUFFIX)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -136,11 +147,16 @@ impl OriginPattern {
             Ok(WireHost::Name(name)) => {
                 let name = name.as_str().to_owned();
                 if wildcard {
-                    if !name.contains('.') {
-                        return Err(bad(
-                            "a wildcard needs at least two labels after `*.` (no public suffix list)",
-                        ));
-                    }
+                    registrable_domain(&name).map_err(|err| {
+                        // Single-label wildcards were already invalid in saved sessions.
+                        if !name.contains('.') {
+                            return bad("a wildcard needs a base with more than one label");
+                        }
+                        bad(match err {
+                            NoSite::PublicSuffix => WILDCARD_PUBLIC_SUFFIX,
+                            NoSite::UnlistedSuffix => WILDCARD_UNLISTED_SUFFIX,
+                        })
+                    })?;
                     Host::Subdomains(name)
                 } else {
                     Host::Name(name)
@@ -175,6 +191,8 @@ impl OriginPattern {
                 name.len() > base.len() + 1
                     && name.ends_with(base.as_str())
                     && name.as_bytes()[name.len() - base.len() - 1] == b'.'
+                    && registrable_domain(base)
+                        .is_ok_and(|site| registrable_domain(name) == Ok(site))
             }
             (Ok(WireHost::Address(ip)), Host::Address(want)) => ip.to_canonical() == *want,
             _ => false,
@@ -297,6 +315,39 @@ mod tests {
         assert!(!p("https://example.test").matches("https", "a b", 443));
     }
 
+    #[test]
+    fn wildcards_stop_at_icann_and_private_suffix_boundaries() {
+        for base in [
+            "Co.UK.",
+            "GiTHuB.IO",
+            "公司.cn",
+            "a.ck",
+            "r.cloud.int.apple",
+        ] {
+            let pattern = format!("https://*.{base}");
+            assert_eq!(
+                OriginPattern::parse(&pattern).expect_err(&pattern).why,
+                WILDCARD_PUBLIC_SUFFIX
+            );
+        }
+        for base in ["foo.unlisted", "app.localhost"] {
+            let pattern = format!("https://*.{base}");
+            assert_eq!(
+                OriginPattern::parse(&pattern).expect_err(&pattern).why,
+                WILDCARD_UNLISTED_SUFFIX
+            );
+            assert!(p(&format!("https://{base}")).matches("https", base, 443));
+        }
+        let parent = p("https://*.amazonaws.com");
+        assert!(parent.matches("https", "service.amazonaws.com", 443));
+        assert!(!parent.matches("https", "tenant.s3.amazonaws.com", 443));
+        let tenant = p("https://*.tenant.s3.amazonaws.com");
+        assert!(tenant.matches("https", "app.tenant.s3.amazonaws.com", 443));
+        assert!(!tenant.matches("https", "app.other.s3.amazonaws.com", 443));
+        assert!(p("https://*.www.ck").matches("https", "sub.www.ck", 443));
+        assert!(p("https://co.uk").matches("https", "co.uk", 443));
+    }
+
     fn name() -> impl Strategy<Value = String> {
         "[a-z][a-z0-9]{0,5}(\\.[a-z][a-z0-9]{0,5}){1,3}"
     }
@@ -322,9 +373,11 @@ mod tests {
             let sub = format!("x.{host}");
             prop_assert!(!pattern.matches(scheme, &sub, port));
             // The wildcard over it matches subdomains, never the name itself.
-            let wild = OriginPattern::parse(&format!("{scheme}://*.{host}:{port}")).expect("valid");
-            prop_assert!(wild.matches(scheme, &sub, port));
-            prop_assert!(!wild.matches(scheme, &host, port));
+            let base = format!("{host}.test");
+            let subdomain = format!("x.{base}");
+            let wild = OriginPattern::parse(&format!("{scheme}://*.{base}:{port}")).expect("valid");
+            prop_assert!(wild.matches(scheme, &subdomain, port));
+            prop_assert!(!wild.matches(scheme, &base, port));
         }
 
         #[test]

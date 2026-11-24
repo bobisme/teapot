@@ -309,6 +309,13 @@ expression: pretty(schema)
             "minimum": 0,
             "type": "integer"
           },
+          "public_suffix_list_date": {
+            "description": "Date of the bundled Public Suffix List (`YYYY-MM-DD`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "version": {
             "description": "The teapot version.",
             "type": "string"

@@ -326,6 +326,75 @@ fn domain_attribute_rules() {
 }
 
 #[test]
+fn public_suffix_domain_attributes_follow_the_exact_host_rule() {
+    for (attribute, canonical) in [
+        (".Co.UK.", "co.uk"),
+        ("GitHub.IO", "github.io"),
+        ("公司.cn", "xn--55qx5d.cn"),
+        ("a.ck", "a.ck"),
+        ("r.cloud.int.apple", "r.cloud.int.apple"),
+    ] {
+        let mut jar = Jar::new();
+        let line = format!("id=1; Domain={attribute}");
+        let child = format!("https://child.{canonical}/");
+        let apex = format!("https://{canonical}/");
+        assert_eq!(set(&mut jar, &child, &line), Err(Ignored::PublicSuffix));
+        assert!(jar.is_empty());
+        assert_eq!(set(&mut jar, &apex, &line), Ok(Stored::Added));
+        assert!(jar.iter().all(|cookie| cookie.host_only));
+        assert_eq!(header(&mut jar, &apex, T0).as_deref(), Some("id=1"));
+        assert_eq!(header(&mut jar, &child, T0), None);
+    }
+}
+
+#[test]
+fn unlisted_and_ip_domains_require_the_exact_host() {
+    for domain in ["example.unlisted", "app.localhost"] {
+        let mut jar = Jar::new();
+        let line = format!("id=1; Domain={domain}");
+        let child = format!("https://child.{domain}/");
+        let apex = format!("https://{domain}/");
+        assert_eq!(set(&mut jar, &child, &line), Err(Ignored::UnlistedSuffix));
+        assert_eq!(set(&mut jar, &apex, &line), Ok(Stored::Added));
+        assert!(jar.iter().all(|cookie| cookie.host_only));
+        assert_eq!(header(&mut jar, &child, T0), None);
+    }
+    let mut jar = Jar::new();
+    assert_eq!(
+        set(&mut jar, "http://[::1]:8080/", "id=1; Domain=[::1]:8080"),
+        Err(Ignored::BadDomain)
+    );
+    assert_eq!(
+        set(&mut jar, "http://[::1]:8080/", "id=1; Domain=[::1]"),
+        Ok(Stored::Added)
+    );
+    assert!(jar.iter().all(|cookie| cookie.host_only));
+    assert_eq!(header(&mut jar, "http://[::2]/", T0), None);
+}
+
+#[test]
+fn nested_private_suffixes_bound_both_setting_and_sending() {
+    let mut jar = Jar::new();
+    let parent_line = "id=parent; Domain=amazonaws.com";
+    let tenant = "https://tenant.s3.amazonaws.com/";
+    assert_eq!(
+        set(&mut jar, tenant, parent_line),
+        Err(Ignored::CrossSiteDomain)
+    );
+    assert!(jar.is_empty());
+    assert_eq!(
+        set(&mut jar, "https://amazonaws.com/", parent_line),
+        Ok(Stored::Added)
+    );
+    assert_eq!(
+        header(&mut jar, "https://service.amazonaws.com/", T0).as_deref(),
+        Some("id=parent")
+    );
+    assert_eq!(header(&mut jar, "https://s3.amazonaws.com/", T0), None);
+    assert_eq!(header(&mut jar, tenant, T0), None);
+}
+
+#[test]
 fn path_rules() {
     let mut jar = Jar::new();
     set(&mut jar, "https://h.example/", "a=1; Path=/foo").expect("stored");
@@ -611,6 +680,23 @@ proptest! {
     fn parser_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..10_000)) {
         let _ = parse_set_cookie(&bytes);
         let _ = date::parse(&bytes);
+    }
+
+    #[test]
+    fn a_tenant_cookie_never_reaches_a_sibling(label in "[a-z]{1,10}") {
+        for suffix in ["co.uk", "github.io", "s3.amazonaws.com"] {
+            let mut jar = Jar::new();
+            let owner = format!("a-{label}.{suffix}");
+            let setter = format!("https://app.{owner}/");
+            let sibling = format!("https://b-{label}.{suffix}/");
+            let public_cookie = format!("id=wide; Domain={suffix}");
+            prop_assert_eq!(set(&mut jar, &setter, &public_cookie), Err(Ignored::PublicSuffix));
+            let tenant_cookie = format!("id=tenant; Domain={owner}");
+            prop_assert_eq!(set(&mut jar, &setter, &tenant_cookie), Ok(Stored::Added));
+            let own_cookie = header(&mut jar, &setter, T0);
+            prop_assert_eq!(own_cookie.as_deref(), Some("id=tenant"));
+            prop_assert_eq!(header(&mut jar, &sibling, T0), None);
+        }
     }
 
     #[test]

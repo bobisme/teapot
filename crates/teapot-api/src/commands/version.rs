@@ -8,6 +8,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use teapot_core::names::public_suffix::snapshot_date;
 
 use super::proxy::EngineInfo;
 use crate::registry::{Command, CommandSpec, Example, NoArgs};
@@ -40,6 +41,9 @@ pub struct VersionInfo {
     /// build time).
     #[serde(default)]
     pub commit: Option<String>,
+    /// Date of the bundled Public Suffix List (`YYYY-MM-DD`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_suffix_list_date: Option<String>,
     /// Which process answered.
     pub answered_by: AnsweredBy,
     /// The engine, when it answered.
@@ -63,6 +67,7 @@ impl VersionInfo {
             }
             .to_owned(),
             commit: option_env!("TEAPOT_GIT_COMMIT").map(str::to_owned),
+            public_suffix_list_date: snapshot_date().map(str::to_owned),
             answered_by,
             engine: None,
         }

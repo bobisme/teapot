@@ -37,17 +37,13 @@
 //!
 //! # Public suffixes
 //!
-//! RFC 6265 asks a user agent to refuse a `Domain` attribute that is a
-//! public suffix (`com`, `co.uk`), using the public suffix list. No crate for
-//! that list is in the workspace (`publicsuffix` was left out on purpose,
-//! notes/m4-layout.md). What this module does instead: a `Domain` attribute
-//! that is a single label (`com`, `localhost`, `test`) is treated as a public
-//! suffix: the cookie becomes host-only when the request host is exactly that
-//! name, and is ignored otherwise. A multi-label suffix (`co.uk`,
-//! `github.io`) is not recognised, so a server could set a cookie for every
-//! site under it. teapot is one client acting for one person against hosts
-//! they chose, so the harm is a cookie sent to a sibling site of the target,
-//! which the pass and scope checks still gate.
+//! A `Domain` attribute that names a public suffix (`co.uk`, `github.io`)
+//! becomes host-only when it equals the request host, as in RFC 6265bis
+//! 5.7. Otherwise it is refused. The same exact-host rule applies to IP
+//! addresses and names under unlisted suffixes. Domain cookies can be set
+//! and sent only within one registrable domain, including under a nested
+//! private suffix. The reserved `.test` and `.example` namespaces support
+//! domain cookies for local fixtures.
 //!
 //! # Secure origins
 //!
@@ -78,6 +74,7 @@ use url::Url;
 
 use crate::flow::Headers;
 use crate::names::canonical::{WireHost, canonicalize_authority, canonicalize_server_name};
+use crate::names::public_suffix::{NoSite, legacy_domain_is_safe, registrable_domain};
 pub use crate::session::Secret;
 
 /// Longest `Set-Cookie` value read, in bytes; a longer one is ignored whole.
@@ -169,9 +166,15 @@ pub enum Ignored {
     /// The `Domain` attribute is not a host name.
     #[error("the Domain attribute is not a valid host name")]
     BadDomain,
-    /// The `Domain` attribute is a public suffix (here: a single label).
+    /// The `Domain` attribute is a public suffix.
     #[error("the Domain attribute is a public suffix")]
     PublicSuffix,
+    /// The `Domain` attribute is under an unlisted suffix.
+    #[error("the Domain attribute has an unlisted suffix")]
+    UnlistedSuffix,
+    /// The request host and the `Domain` attribute belong to different sites.
+    #[error("the Domain attribute crosses a registrable domain boundary")]
+    CrossSiteDomain,
     /// The request host does not domain-match the `Domain` attribute.
     #[error("the request host is not inside the Domain attribute")]
     DomainMismatch,
@@ -206,6 +209,8 @@ impl Ignored {
             Self::BadRequestHost => "bad-request-host",
             Self::BadDomain => "bad-domain",
             Self::PublicSuffix => "public-suffix",
+            Self::UnlistedSuffix => "unlisted-suffix",
+            Self::CrossSiteDomain => "cross-site-domain",
             Self::DomainMismatch => "domain-mismatch",
             Self::SecureFromInsecure => "secure-from-insecure",
             Self::SameSiteNoneInsecure => "same-site-none-insecure",
@@ -255,6 +260,9 @@ pub struct Cookie {
     pub domain: String,
     /// Sent only to exactly [`Self::domain`].
     pub host_only: bool,
+    /// The canonical request host that supplied a Domain cookie. Host-only
+    /// cookies and jars saved before this field was recorded have no value.
+    pub setting_host: Option<String>,
     /// The path; starts with `/`.
     pub path: String,
     /// When it expires; `None` for a session cookie (kept until the jar is
@@ -285,7 +293,7 @@ impl Cookie {
         let host_ok = if self.host_only {
             request.host == self.domain
         } else {
-            domain_match(&request.host, request.host_is_ip, &self.domain)
+            domain_cookie_matches(&request.host, request.host_is_ip, &self.domain)
         };
         host_ok
             && path_match(&request.path, &self.path)
@@ -306,6 +314,19 @@ impl Cookie {
             && !has_ctl(self.value.expose_secret().as_bytes())
             && !self.name.contains(['=', ';'])
             && !self.value.expose_secret().contains(';')
+    }
+
+    fn has_safe_scope(&self) -> bool {
+        if self.host_only {
+            return true;
+        }
+        if !is_canonical_dns_name(&self.domain) {
+            return false;
+        }
+        self.setting_host.as_deref().map_or_else(
+            || legacy_domain_is_safe(&self.domain),
+            |host| is_canonical_dns_name(host) && domain_cookie_matches(host, false, &self.domain),
+        )
     }
 }
 
@@ -413,6 +434,16 @@ pub fn domain_match(host: &str, host_is_ip: bool, domain: &str) -> bool {
     host.is_char_boundary(cut)
         && host[cut..].eq_ignore_ascii_case(domain)
         && host.as_bytes()[cut - 1] == b'.'
+}
+
+fn domain_cookie_matches(host: &str, host_is_ip: bool, domain: &str) -> bool {
+    !host_is_ip
+        && domain_match(host, false, domain)
+        && registrable_domain(domain).is_ok_and(|site| registrable_domain(host) == Ok(site))
+}
+
+fn is_canonical_dns_name(text: &str) -> bool {
+    matches!(canonicalize_server_name(text.as_bytes()), Ok(WireHost::Name(name)) if name.as_str() == text)
 }
 
 /// RFC 6265bis 5.1.4 path match.
@@ -628,13 +659,15 @@ impl Jar {
         }
     }
 
-    /// A jar holding `cookies` as they are (a jar read back from storage).
+    /// A jar read back from storage. Discards domain cookies whose scope
+    /// is unsafe under the bundled list, including legacy cookies whose
+    /// setting host could have been in a different registrable domain.
     ///
     /// # Errors
     ///
     /// [`JarError`] when a bound is broken, a cookie is malformed or two
     /// cookies have the same identity.
-    pub fn from_cookies(cookies: Vec<Cookie>) -> Result<Self, JarError> {
+    pub fn from_cookies(mut cookies: Vec<Cookie>) -> Result<Self, JarError> {
         if cookies.len() > MAX_COOKIES_PER_JAR {
             return Err(JarError::TooMany);
         }
@@ -650,6 +683,7 @@ impl Jar {
                 return Err(JarError::TooManyForDomain);
             }
         }
+        cookies.retain(Cookie::has_safe_scope);
         Ok(Self { cookies })
     }
 
@@ -755,6 +789,7 @@ impl Jar {
             value: parsed.value,
             domain,
             host_only,
+            setting_host: (!host_only).then(|| request.host.clone()),
             path,
             expires,
             secure: parsed.secure,
@@ -951,29 +986,37 @@ fn cookie_domain(
     let Some(attribute) = attribute else {
         return Ok((request.host.clone(), true));
     };
-    let wire = if attribute.starts_with('[') {
+    let wire = if attribute.starts_with('[') && attribute.ends_with(']') {
         canonicalize_authority(attribute.as_bytes())
     } else {
         canonicalize_server_name(attribute.as_bytes())
     };
-    let domain = match wire.map_err(|_| Ignored::BadDomain)? {
-        WireHost::Name(name) => name.as_str().to_owned(),
-        WireHost::Address(ip) => ip_text(ip),
+    let name = match wire.map_err(|_| Ignored::BadDomain)? {
+        WireHost::Name(name) => name,
+        WireHost::Address(ip) => {
+            let domain = ip_text(ip);
+            return if domain == request.host {
+                Ok((domain, true))
+            } else {
+                Err(Ignored::DomainMismatch)
+            };
+        }
     };
-    if !domain.contains('.') && !domain.starts_with('[') {
-        // A single label: treated as a public suffix.
-        return if domain == request.host {
-            Ok((domain, true))
-        } else {
-            Err(Ignored::PublicSuffix)
-        };
-    }
-    if !domain_match(&request.host, request.host_is_ip, &domain) {
+    let domain = name.as_str();
+    let site = match registrable_domain(domain) {
+        Ok(site) => site,
+        Err(NoSite::PublicSuffix) if domain != request.host => return Err(Ignored::PublicSuffix),
+        Err(_) if domain == request.host => return Ok((domain.to_owned(), true)),
+        Err(NoSite::UnlistedSuffix) if domain_match(&request.host, request.host_is_ip, domain) => {
+            return Err(Ignored::UnlistedSuffix);
+        }
+        Err(_) => return Err(Ignored::DomainMismatch),
+    };
+    if !domain_match(&request.host, request.host_is_ip, domain) {
         return Err(Ignored::DomainMismatch);
     }
-    if request.host_is_ip {
-        // An address matches only itself: a Domain equal to it is host-only.
-        return Ok((domain, true));
+    if registrable_domain(&request.host) != Ok(site) {
+        return Err(Ignored::CrossSiteDomain);
     }
-    Ok((domain, false))
+    Ok((domain.to_owned(), false))
 }

@@ -21,6 +21,7 @@ Section 2: all other licences:
   {{{name}}} ({{id}}): {{count}} crates
 {{/each}}
 Section 3: Lua 5.4.9, compiled into the binary (MIT, Lua.org, PUC-Rio)
+Section 4: Public Suffix List, bundled in the binary (MPL-2.0)
 
 ================================================================================
 SECTION 1: COMPONENTS UNDER "MIT LICENSE (WITH OPENAI/ANTHROPIC RIDER)"
@@ -160,3 +161,16 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
 TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 --------------------------------------------------------------------------------
+
+================================================================================
+SECTION 4: PUBLIC SUFFIX LIST (BUNDLED IN THE BINARY)
+================================================================================
+
+The Public Suffix List is distributed under the Mozilla Public License,
+v. 2.0 (MPL-2.0), reproduced in section 2 and available at
+https://mozilla.org/MPL/2.0/.
+
+The exact unmodified source file is crates/teapot-core/src/names/public_suffix_list.dat
+in the corresponding teapot source distribution. Its VERSION and COMMIT
+headers identify the snapshot from https://publicsuffix.org/list/public_suffix_list.dat.
+The Rust parser, publicsuffix, has its own licence in section 2.

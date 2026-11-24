@@ -5,3 +5,4 @@
 
 pub mod canonical;
 pub mod extract;
+pub mod public_suffix;
