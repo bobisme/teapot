@@ -294,6 +294,30 @@ impl Observer {
         self.spans.as_mut().map_or_else(Vec::new, std::mem::take)
     }
 
+    /// Starts frame-span tracking at a verified protocol boundary. Existing
+    /// tracked spans, if any, are preserved.
+    pub(crate) fn start_tracking(&mut self) {
+        self.spans.get_or_insert_with(Vec::new);
+    }
+
+    /// True only between frames and between data messages. A live operator
+    /// rule may begin holding at this point without capturing a suffix of a
+    /// frame or fragmented message whose prefix was already relayed.
+    #[must_use]
+    pub(crate) const fn at_message_boundary(&self) -> bool {
+        matches!(self.state, State::Header { have: 0, .. })
+            && self.data.is_none()
+            && self.control.is_none()
+            && !self.closed
+    }
+
+    /// Bytes already observed. A hold that starts at a protocol boundary
+    /// uses this as its first retained stream offset.
+    #[must_use]
+    pub(crate) const fn position(&self) -> u64 {
+        self.pos
+    }
+
     /// True once a violation stopped capture.
     #[must_use]
     pub const fn is_stopped(&self) -> bool {
