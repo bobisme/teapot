@@ -761,8 +761,8 @@ impl Meter {
 }
 
 enum Mode {
-    /// Nothing is metered.
-    Off,
+    /// Unmetered, with access to past receipts.
+    Off(Arc<dyn Spender>),
     /// Units come from the meter, spent on the thread or the caller.
     On {
         meter: Arc<Meter>,
@@ -789,8 +789,12 @@ impl Allocator {
     /// An allocator that meters nothing: no pass, or no `requests` ceiling.
     #[must_use]
     pub fn off() -> Self {
+        Self::off_with(Arc::new(HallpassSpender))
+    }
+
+    fn off_with(spender: Arc<dyn Spender>) -> Self {
         Self {
-            mode: Arc::new(Mode::Off),
+            mode: Arc::new(Mode::Off(spender)),
         }
     }
 
@@ -805,8 +809,8 @@ impl Allocator {
     }
 
     /// An allocator over `gate`'s start pass with a given spender, spending
-    /// where `on` says. [`Allocator::off`] when the start pass has no
-    /// `requests` ceiling or there is no pass.
+    /// where `on` says. Only receipt lookups use `spender` when there is
+    /// no start pass or it has no `requests` ceiling.
     #[must_use]
     pub fn with(
         gate: &Gate,
@@ -816,11 +820,11 @@ impl Allocator {
         on: SpendOn,
     ) -> Self {
         let Some(start) = gate.start_pass() else {
-            return Self::off();
+            return Self::off_with(spender);
         };
         let Some(&total) = start.pass.ceilings.get(COUNTER) else {
             tracing::info!("the pass sets no `requests` ceiling: no request units are spent");
-            return Self::off();
+            return Self::off_with(spender);
         };
         let spent = match hallpass::tally(&start) {
             Ok(tally) => Some(tally.spent(COUNTER)),
@@ -880,7 +884,7 @@ impl Allocator {
     pub async fn reserve(&self, cx: &Cx, draw: Draw) -> Result<Units, AllocError> {
         let n = draw.units;
         let (meter, thread) = match &*self.mode {
-            Mode::Off => {
+            Mode::Off(_) => {
                 return Ok(Units {
                     left: n,
                     meter: None,
@@ -996,14 +1000,13 @@ impl Allocator {
         })
     }
 
-    /// bn-6e58: what reads a dedicated debit's receipts back: the spender
-    /// of the metered allocator (its state directory), else hallpass with
-    /// the environment's.
+    /// bn-6e58: reads dedicated debit receipts from the state directory
+    /// configured at startup, even if the current run is unmetered.
     #[must_use]
     pub fn spender(&self) -> Arc<dyn Spender> {
         match &*self.mode {
             Mode::On { meter, .. } => Arc::clone(&meter.spender),
-            Mode::Off => Arc::new(HallpassSpender),
+            Mode::Off(spender) => Arc::clone(spender),
         }
     }
 
@@ -1072,7 +1075,7 @@ impl Allocator {
     #[must_use]
     pub fn status(&self) -> Option<RequestsStatus> {
         match &*self.mode {
-            Mode::Off => None,
+            Mode::Off(_) => None,
             Mode::On { meter, .. } => Some(meter.book().status()),
         }
     }

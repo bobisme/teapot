@@ -1,9 +1,8 @@
 //! The pass ceiling half of the M5 budget and containment suite. Owner:
 //! bn-1rt2 (M5, notes/m5-layout.md); the rest of the suite is
 //! `crates/teapot-engine/tests/lab/m5_containment.rs`, which runs the engine
-//! in the test process, where a pass ceiling would write hallpass's witness
-//! into the user's own state directory. Here the binary runs with a home of
-//! its own, so the pass's ceiling is real.
+//! in the test process with an explicit hallpass state directory. Here the
+//! binary uses hallpass's environment default with a private XDG tree.
 //!
 //! For `scan start`, `fuzz start`, `flows minimise` and `findings repro
 //! --verify` (and `flows race`, whose whole size must fit): the ceiling of

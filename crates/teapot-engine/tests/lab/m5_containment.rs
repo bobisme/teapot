@@ -35,8 +35,9 @@
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::net::{SocketAddr, TcpListener};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -61,6 +62,8 @@ const APP: &str = "app.example.test";
 const FOREIGN_NAME: &str = "tpt-foreign-5521.example.invalid";
 /// A page of the testbed with a query point and an HTML answer.
 const PAGE: &str = "/app/vuln/xss/html?page=1";
+const PASS_ID: &str = "m5-containment-lab";
+const GUARD_HOME_VAR: &str = "TEAPOT_HALLPASS_GUARD_HOME";
 
 /// The scan's lab checks: one sends 300 payloads, one reports a finding with
 /// a `verify` condition (so a reproduction exists to `--verify`), one sleeps
@@ -97,14 +100,12 @@ t.check.active{
 /// What a test asks of the engine.
 #[derive(Clone, Default)]
 struct Opts {
-    /// A pass lists the testbed's address (no ceiling: the engine runs in
-    /// this process, and a ceiling would write hallpass's witness into the
-    /// user's own state directory; the ceilings are held in the CLI suite,
-    /// `crates/teapot/tests/cli/m5_containment.rs`, which has a home of its
-    /// own).
+    /// A pass lists the testbed's address.
     pass: bool,
     /// The pass lists the name [`APP`] with the address.
     names: bool,
+    /// A pass with this many requests available.
+    ceiling: Option<u64>,
     /// Lua scripts of the user's config directory.
     scripts: Vec<(&'static str, String)>,
 }
@@ -158,7 +159,8 @@ impl Lab {
         let mut engine_opts = EngineOptions::new(ProjectDir::new(&project), env);
         engine_opts.handle_signals = false;
         engine_opts.log = None;
-        if opts.pass || opts.names {
+        engine_opts.hallpass_state_dir = Some(hallpass::StateDir::new(root.join("hallpass")));
+        if opts.pass || opts.names || opts.ceiling.is_some() {
             let path = root.join("engagement.pass.toml");
             write_pass(&path, port, opts, false);
             engine_opts.policy.pass = Some(path);
@@ -383,9 +385,9 @@ fn write_pass(path: &std::path::Path, port: u16, opts: &Opts, revoked: bool) {
     } else {
         String::new()
     };
-    let text = format!(
+    let mut text = format!(
         r#"format = 1
-id = "m5-containment-lab"
+id = "{PASS_ID}"
 name = "m5 containment lab"
 
 [approval]
@@ -403,8 +405,79 @@ protocol = "tcp"
 ports = [{port}]
 {names}"#
     );
+    if let Some(ceiling) = opts.ceiling {
+        let _ = write!(text, "\n[ceilings]\nrequests = {ceiling}\n");
+    }
     std::fs::write(path, text).expect("pass");
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+}
+
+#[test]
+fn a_metered_lab_uses_its_own_witness_and_leaves_home_empty() {
+    let home = tempfile::tempdir().expect("guard home");
+    let guard = home.path().join(".local/state/hallpass");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&guard)
+        .expect("guard directory");
+    let output = Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "m5_containment::metered_lab_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(GUARD_HOME_VAR, home.path())
+        .env("HOME", home.path())
+        .env_remove("XDG_STATE_HOME")
+        .output()
+        .expect("run guarded lab");
+    assert!(
+        guard.read_dir().expect("read guard").next().is_none(),
+        "the lab wrote accounting files to HOME"
+    );
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[ignore = "run by the home guard test in a child process"]
+fn metered_lab_child() {
+    let Some(guard_home) = std::env::var_os(GUARD_HOME_VAR) else {
+        return;
+    };
+    assert_eq!(std::env::var_os("HOME"), Some(guard_home));
+    assert!(std::env::var_os("XDG_STATE_HOME").is_none());
+    let lab = Lab::start(&Opts {
+        ceiling: Some(2),
+        ..Opts::default()
+    });
+    let url = format!(
+        "http://{}/app/passive/clean/headers",
+        lab.testbed.http_addr()
+    );
+    let args = json!({"method": "GET", "url": url});
+    lab.ok("requests.send", &args);
+    let mut referenced = args.clone();
+    referenced["ref"] = json!("lab-witness");
+    lab.ok("requests.send", &referenced);
+    let lookup = lab.ok("requests.lookup", &json!({"ref": "lab-witness"}));
+    assert_eq!(lookup["accounting"]["established"], true, "{lookup:#}");
+    assert_eq!(lookup["accounting"]["units"]["charged"], 1, "{lookup:#}");
+
+    let refused = lab.call("requests.send", &args).expect_err("at ceiling");
+    assert_eq!(refused.reason(), "ceiling-reached", "{refused:?}");
+    assert_eq!(lab.requests(), 2);
+    let state = lab.root.join("hallpass");
+    for extension in ["lock", "witness"] {
+        assert!(state.join(format!("{PASS_ID}.{extension}")).is_file());
+    }
+    lab.stop();
 }
 
 // ---- The five sending commands, one way to ask each ---------------------------------------

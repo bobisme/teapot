@@ -89,6 +89,7 @@ use teapot_store::project::{ProjectDir, ProjectError, ProjectId};
 use teapot_store::recovery::{self, RecoveryError, RecoveryReport};
 use time::OffsetDateTime;
 
+use crate::allocator::{Allocator, SpendOn, StateDirSpender};
 use crate::ca::authority::{CaError, CaStore, CaSubject, CertificateAuthority};
 use crate::ca::mint::RingKeys;
 use crate::ca::resolver::{Minter, MinterParts};
@@ -153,6 +154,10 @@ pub struct EngineOptions {
     /// `--pass`, `--enforce`, `--lock-policy` and `--allow-eval`: what the
     /// policy lock is set from (bn-3p1).
     pub policy: StartPolicy,
+    /// Directory for hallpass witness and lock files. `None` uses the
+    /// process's `XDG_STATE_HOME/hallpass` or `HOME/.local/state/hallpass`.
+    /// Embedders must use the same directory for all accounting on a pass.
+    pub hallpass_state_dir: Option<hallpass::StateDir>,
     /// Set when the engine runs under playpen (bn-wzw,
     /// `enforce::shutdown::Enforced::inside`): the socket must be in the
     /// exposed directory, the shutdown grace is capped, and the engine stops
@@ -194,6 +199,7 @@ impl EngineOptions {
                 lock_policy: false,
                 allow_eval: false,
             },
+            hallpass_state_dir: None,
             enforced: None,
             listen: None,
             insecure: false,
@@ -839,6 +845,7 @@ pub fn run(
         log_installer,
         linger_before_teardown,
         policy,
+        hallpass_state_dir,
         enforced,
         listen,
         insecure,
@@ -1071,7 +1078,18 @@ pub fn run(
     let scope = gate.scope().clone();
     scope.replace(config.section::<teapot_store::config::scope::Scope>()?.0);
     // bn-ppz: the request allocator (`crate::allocator`).
-    let allocator = crate::allocator::Allocator::start(&gate, &stop, &clock);
+    let allocator = hallpass_state_dir.map_or_else(
+        || Allocator::start(&gate, &stop, &clock),
+        |directory| {
+            Allocator::with(
+                &gate,
+                &stop,
+                &clock,
+                Arc::new(StateDirSpender(directory)),
+                SpendOn::Thread,
+            )
+        },
+    );
     // bn-3akz, bn-isq4: units earlier engines of this project drew for this
     // pass and never used are taken over, before anything can reserve: the
     // note is rewritten without them and synced, then they are in hand.
