@@ -9,6 +9,9 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-watchdog = ["teapot-lua/test-watchdog"]
+
 [dependencies]
 asupersync.workspace = true
 base64.workspace = true
@@ -45,6 +48,8 @@ x509-parser.workspace = true
 # allows it, but only integration tests (tests/) see one copy of the engine;
 # lab-runtime tests therefore live in tests/lab/, never in #[cfg(test)] modules.
 [dev-dependencies]
+# Enable the manual watchdog clock in this crate's integration tests only.
+teapot-engine = { path = ".", features = ["test-watchdog"] }
 insta.workspace = true
 proptest.workspace = true
 # bn-3h1n: the lab peers read a connection's end with poll(POLLRDHUP), the

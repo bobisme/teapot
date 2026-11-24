@@ -479,12 +479,11 @@ fn a_history_replay_is_bounded_cancellable_and_sends_nothing() {
 /// replaced as stuck, the script disabled, and the follower ran no lab
 /// check on the remaining flows.
 ///
-/// The time budget is [`BURN_TIME_MS`], not less: it is real time from the
-/// submit, so it also holds the wait for the Lua thread to be scheduled.
-/// bn-3mwa: at 50 ms, on one core shared with 20 busy processes, that wait
-/// alone ended some calls of `lab.c-send` (which returns at once) and of
-/// `lab.a-spin` (about 1 ms of CPU) as timeouts, and their counters fell
-/// short of the cause each one is there to show.
+/// Keep [`BURN_TIME_MS`] generous under CPU contention. The execution budget
+/// starts when the Lua thread admits the call; a separate queue deadline
+/// covers the wait before admission. Even after admission, descheduling can
+/// consume execution time. The earlier 50 ms budget caused unrelated checks
+/// to time out on a heavily loaded single core (bn-3mwa).
 fn burners(method: &str) -> String {
     format!(
         r#"local t = require("teapot")

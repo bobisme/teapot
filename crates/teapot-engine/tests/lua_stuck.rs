@@ -1,19 +1,20 @@
 //! bn-240q on a real engine and real loopback sockets: a Lua state stuck
-//! where no limit reaches (a `__close` handler that loops, set on the
+//! where no limit reaches (a `__close` handler blocked in a native call, set on the
 //! metatable after `setmetatable`, the one route the refusal does not
 //! close) is found by the watchdog, abandoned and replaced without the
 //! script that was running; after three replacements Lua is off; the proxy
 //! relays every flow throughout, and engine stop ends with the abandoned
-//! threads still spinning. A script health disabled before stays disabled
+//! threads still blocked. A script health disabled before stays disabled
 //! across a replacement, and both read the same (state `disabled`, reason,
 //! fix). A check-state job in a long native call (no limit trips) is stuck
 //! after `lua.check-stuck-after-ms`.
 //!
 //! A stuck thread cannot be ended, so every case runs in a child process of
 //! its own (this binary re-run with `--exact <name> --ignored`), which
-//! exits with the threads. Upstream and proxy bind 127.0.0.1. Waits are
-//! bounded by a 30 s hang guard only (WORKER rule 11); nothing asserts a
-//! duration.
+//! exits with the threads. Upstream and proxy bind 127.0.0.1. The hook test
+//! samples the watchdog on a manual clock after each FIFO hand-off. The
+//! check-job tests keep the real watchdog. Wall-time waits have a 30 s hang
+//! guard (WORKER rule 11).
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -23,12 +24,16 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use rustix::fd::OwnedFd;
 use serde_json::{Value, json};
 use teapot_api::registry::{ClientKind, CommandError, Confirmation, Envelope, NoItems};
 use teapot_api::socket::client::{ClientConfig, Connection};
 use teapot_api::socket::protocol::Hello;
 use teapot_core::dirs::Env;
 use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
+use teapot_engine::lua::watchdog::hook_bound;
+use teapot_lab::clock::{DEFAULT_BASE, ManualClock};
+use teapot_lua::watchdog::TICK;
 use teapot_store::project::ProjectDir;
 
 const CHILD_VAR: &str = "TEAPOT_LUA_STUCK_CHILD";
@@ -277,20 +282,71 @@ end)
 
 /// A request hook that gets stuck on `path`: its loop runs past the
 /// instruction budget, the limit's error closes `x`, and the `__close`
-/// handler (set after `setmetatable`, which refuses one in the table) loops
-/// with the hook off.
-fn sticky(path: &str) -> String {
+/// handler (set after `setmetatable`, which refuses one in the table)
+/// blocks reading from a FIFO with the hook off. The driver opens a writer
+/// to confirm the hook reached its native call, then holds it unwritten.
+fn sticky(path: &str, fifo: &Path) -> String {
+    let fifo = serde_json::to_string(&fifo.to_string_lossy()).expect("FIFO path");
     format!(
         r#"local t = require("teapot")
 t.on("request", {{ filter = "path:{path}" }}, function(flow)
   local mt = {{}}
   local o = setmetatable({{}}, mt)
-  mt.__close = function() while true do end end
+  mt.__close = function() local f = io.open({fifo}, "r"); if f then f:read(1); f:close() end end
   local x <close> = o
   while true do end
 end)
 "#
     )
+}
+
+fn install_stuck_hooks(scratch: &Scratch) -> [PathBuf; 4] {
+    std::array::from_fn(|index| {
+        let i = index + 1;
+        let fifo = scratch.dir.join(format!("blocked-hook-{i}.fifo"));
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .expect("create blocked-hook FIFO");
+        scratch.script(&format!("s{i}"), &sticky(&format!("/s{i}"), &fifo));
+        fifo
+    })
+}
+
+fn hold_hook(fifo: &Path) -> OwnedFd {
+    let path = fifo.to_owned();
+    let (opened, ready) = mpsc::channel();
+    // The kernel completes this open when the hook opens the read end.
+    std::thread::spawn(move || {
+        let _ = opened.send(rustix::fs::open(
+            path,
+            rustix::fs::OFlags::WRONLY,
+            rustix::fs::Mode::empty(),
+        ));
+    });
+    ready
+        .recv_timeout(HANG_GUARD)
+        .unwrap_or_else(|error| panic!("no reader on {}: {error}", fifo.display()))
+        .unwrap_or_else(|error| panic!("open {}: {error}", fifo.display()))
+}
+
+fn sample_stuck_hook(started: &Started, clock: &ManualClock) {
+    let lua = &started.engine.lua;
+    let bound = hook_bound(lua.limits());
+    assert_eq!(lua.sample_watchdog(), Some(0), "first observation");
+    assert_eq!(lua.sample_watchdog(), Some(0), "the clock did not advance");
+    let mut elapsed = Duration::ZERO;
+    while elapsed < bound {
+        clock.advance(TICK);
+        elapsed += TICK;
+        assert_eq!(
+            lua.sample_watchdog(),
+            Some(usize::from(elapsed >= bound)),
+            "{elapsed:?} since first observation (bound {bound:?})"
+        );
+    }
 }
 
 #[test]
@@ -302,10 +358,11 @@ fn child_stuck_hooks() {
     let scratch = Scratch::with_lua(&dir, "disable-after-failures = 3\n");
     scratch.script("a-mark", MARK);
     scratch.script("h-fail", FAILS);
-    for i in 1..=4 {
-        scratch.script(&format!("s{i}"), &sticky(&format!("/s{i}")));
-    }
-    let running = Running::start(scratch.options());
+    let fifos = install_stuck_hooks(&scratch);
+    let clock = ManualClock::new(DEFAULT_BASE);
+    let mut options = scratch.options();
+    options.lua_watchdog_clock = Some(clock.shared());
+    let running = Running::start(options);
     let started = running.started.clone();
     let up = upstream();
     let proxy = started.listener;
@@ -320,10 +377,14 @@ fn child_stuck_hooks() {
     let h_note = h["note"].as_str().unwrap_or_default().to_owned();
     assert!(h_note.contains("3 failures in a row"), "{h:#}");
 
-    for i in 1..=3_u32 {
+    let mut blocked = Vec::new();
+    for (index, fifo) in fifos.iter().take(3).enumerate() {
+        let i = index + 1;
         let name = format!("s{i}");
         // The flow that sticks the state is relayed all the same, unedited.
-        let _ = relayed(&get(proxy, up, &format!("/{name}")));
+        assert!(!relayed(&get(proxy, up, &format!("/{name}"))));
+        blocked.push(hold_hook(fifo));
+        sample_stuck_hook(&started, &clock);
         let r = wait_disabled(&started, &name);
         // It reads exactly like a script health disabled.
         assert_eq!(r["state"], "disabled", "{r:#}");
@@ -373,11 +434,13 @@ fn child_stuck_hooks() {
         let check = doctor_engine(&started);
         assert_eq!(check["status"], "warn", "{check:#}");
     }
-    // The abandoned threads spin on, detached.
+    // The abandoned threads remain blocked, detached.
     assert!(hook_threads() >= 4, "{} lua-hook threads", hook_threads());
 
     // The fourth: Lua is off. The proxy keeps relaying, unedited.
-    let _ = relayed(&get(proxy, up, "/s4"));
+    assert!(!relayed(&get(proxy, up, "/s4")));
+    blocked.push(hold_hook(&fifos[3]));
+    sample_stuck_hook(&started, &clock);
     wait_for("Lua off in scripts list", || {
         format!("{:?}", scripts_list(&started).advice).contains("Lua is off")
     });
@@ -395,6 +458,13 @@ fn child_stuck_hooks() {
     // Stop does not wait on the four stuck threads.
     let stopped = running.stop();
     assert!(stopped.proxy.quiescent);
+    assert_eq!(started.engine.lua.sample_watchdog(), None);
+    assert!(
+        hook_threads() >= 4,
+        "{} lua-hook threads after stop",
+        hook_threads()
+    );
+    drop(blocked);
     println!("CHILD DONE");
 }
 

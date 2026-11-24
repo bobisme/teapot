@@ -138,6 +138,23 @@ impl Lua {
     /// start-up, before the connections.
     #[must_use]
     pub fn start(config: &LuaConfig) -> Self {
+        Self::with_watchdog(config, watchdog::Supervisor::start)
+    }
+
+    #[cfg(feature = "test-watchdog")]
+    pub(crate) fn start_with_manual_watchdog(
+        config: &LuaConfig,
+        clock: crate::clock::SharedClock,
+    ) -> Self {
+        Self::with_watchdog(config, move |limits, bound| {
+            watchdog::Supervisor::manual(limits, bound, clock)
+        })
+    }
+
+    fn with_watchdog(
+        config: &LuaConfig,
+        start: impl FnOnce(&Limits, std::time::Duration) -> watchdog::Supervisor,
+    ) -> Self {
         let limits = limits(config);
         // M3 (notes/m3-layout.md): one step per bone, under its own slot.
         // bn-1gbx: the services both states are given (bound in `attach`).
@@ -207,7 +224,7 @@ impl Lua {
             // bn-2nel.
             events: Arc::default(),
             // bn-240q.
-            watch: watchdog::Supervisor::start(&limits, config.check_stuck_after),
+            watch: start(&limits, config.check_stuck_after),
             // bn-2f2m.
             rematched,
             // bn-17me: bound to the audit writer in `attach`.

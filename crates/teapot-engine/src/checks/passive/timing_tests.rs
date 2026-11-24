@@ -317,6 +317,40 @@ fn a_passive_call_that_runs_past_its_budget_still_times_out() {
     assert_eq!(host.stop(), Stopped::Joined);
 }
 
+#[test]
+fn a_passive_completion_is_classified_by_its_timestamp_before_the_timer_polls() {
+    for (elapsed, timed_out) in [(BUDGET, false), (BUDGET + Duration::from_nanos(1), true)] {
+        let mut lab = LabRuntime::new(LabConfig::new(7));
+        let (entered, running) = thread::channel();
+        let (release, blocked) = thread::channel();
+        let host = host(move || {
+            entered.send(()).expect("entered native call");
+            blocked.recv_timeout(GUARD).expect("released");
+        });
+        let mut task = launch(&mut lab, &host, SLOW, |_| {
+            panic!("Lua already published the result")
+        });
+        running
+            .recv_timeout(GUARD)
+            .expect("Lua started its native call");
+        lab.run_until_idle();
+        assert!(task.try_join().expect("task").is_none());
+
+        // Publish the result at this timestamp before the engine polls the timer.
+        lab.advance_time_to(Time::ZERO + elapsed);
+        release.send(()).expect("release native call");
+        fence(&host);
+        lab.run_until_idle();
+        let result = task.try_join().expect("task").expect("passive result");
+        if timed_out {
+            assert!(matches!(result, Called::TimedOut), "at {elapsed:?}");
+        } else {
+            assert!(matches!(result, Called::Done(Ok(_))), "at {elapsed:?}");
+        }
+        assert_eq!(host.stop(), Stopped::Joined);
+    }
+}
+
 struct ReplayLab {
     task: TaskHandle<(ReplayReport, BTreeMap<String, CheckCounters>)>,
     held: thread::Receiver<thread::Sender<()>>,

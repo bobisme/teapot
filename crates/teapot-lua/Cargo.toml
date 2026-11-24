@@ -9,6 +9,9 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-watchdog = []
+
 # Light on purpose (notes/m3-layout.md, "teapot-lua"): no asupersync, no
 # teapot-api, no teapot-store, no teapot-engine. The engine reaches in through
 # the types in `handoff`, `ops` and `access`, and implements their traits.

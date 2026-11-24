@@ -93,6 +93,15 @@ pub struct Watchdog {
     slots: Slots,
     stop: Mutex<Option<Sender<()>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(feature = "test-watchdog")]
+    manual: Mutex<Option<Manual>>,
+}
+
+#[cfg(feature = "test-watchdog")]
+struct Manual {
+    clock: Box<dyn Fn() -> Duration + Send>,
+    last: Duration,
+    report: Report,
 }
 
 impl std::fmt::Debug for Watchdog {
@@ -121,9 +130,7 @@ impl Watchdog {
             .spawn(move || {
                 // A message or a closed channel ends the loop.
                 while stopped.recv_timeout(tick) == Err(RecvTimeoutError::Timeout) {
-                    for stuck in look(&watched, tick) {
-                        report(stuck);
-                    }
+                    report_stuck(&watched, tick, &mut report);
                 }
             });
         let thread = match thread {
@@ -137,7 +144,43 @@ impl Watchdog {
             slots,
             stop: Mutex::new(Some(stop)),
             thread: Mutex::new(thread),
+            #[cfg(feature = "test-watchdog")]
+            manual: Mutex::new(None),
         }
+    }
+
+    /// A watchdog whose caller advances the monotonic clock and samples it in tests.
+    #[cfg(feature = "test-watchdog")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn manual(clock: Box<dyn Fn() -> Duration + Send>, report: Report) -> Self {
+        let last = clock();
+        Self {
+            slots: Arc::default(),
+            stop: Mutex::new(None),
+            thread: Mutex::new(None),
+            manual: Mutex::new(Some(Manual {
+                clock,
+                last,
+                report,
+            })),
+        }
+    }
+
+    /// Observe the watched states at the current manual time and report
+    /// anything newly stuck. `None` means manual sampling is unavailable.
+    #[cfg(feature = "test-watchdog")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn sample(&self) -> Option<usize> {
+        let mut guard = self.manual.lock().unwrap_or_else(PoisonError::into_inner);
+        let manual = guard.as_mut()?;
+        let now = (manual.clock)();
+        let elapsed = now.saturating_sub(manual.last);
+        manual.last = now;
+        let reported = report_stuck(&self.slots, elapsed, &mut manual.report);
+        drop(guard);
+        Some(reported)
     }
 
     /// Watches `gauge` under `slot` with `rule`, replacing what that slot
@@ -170,6 +213,13 @@ impl Watchdog {
     /// Ends the thread and joins it (it ends within one tick: it never
     /// waits on a Lua thread). Safe to call more than once.
     pub fn stop(&self) {
+        #[cfg(feature = "test-watchdog")]
+        drop(
+            self.manual
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
         drop(
             self.stop
                 .lock()
@@ -200,6 +250,13 @@ impl Drop for Watchdog {
                 .take(),
         );
     }
+}
+
+fn report_stuck(slots: &Slots, elapsed: Duration, report: &mut Report) -> usize {
+    let stuck = look(slots, elapsed);
+    let count = stuck.len();
+    stuck.into_iter().for_each(report);
+    count
 }
 
 /// One tick: what became stuck since the last.
@@ -295,6 +352,8 @@ mod tests {
             slots: Arc::clone(&slots),
             stop: Mutex::new(None),
             thread: Mutex::new(None),
+            #[cfg(feature = "test-watchdog")]
+            manual: Mutex::new(None),
         };
         dog.watch(1, limiter.gauge().clone(), rule(3, None));
         // Idle: nothing, however long.
@@ -344,6 +403,8 @@ mod tests {
             slots: Arc::clone(&slots),
             stop: Mutex::new(None),
             thread: Mutex::new(None),
+            #[cfg(feature = "test-watchdog")]
+            manual: Mutex::new(None),
         };
         dog.watch(0, limiter.gauge().clone(), rule(30, Some(2)));
         limiter.running(Some("crawl"));

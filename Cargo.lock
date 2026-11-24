@@ -3178,6 +3178,7 @@ dependencies = [
  "sha2 0.11.1",
  "teapot-api",
  "teapot-core",
+ "teapot-engine",
  "teapot-lab",
  "teapot-lua",
  "teapot-store",
