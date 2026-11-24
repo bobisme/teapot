@@ -128,6 +128,9 @@ pub struct App {
     // bn-294t: the findings count for the header and the scan dialog.
     pub(crate) findings_count: crate::shell::findings_count::CountHandle,
     pub(crate) scan_dialog: crate::overlays::scan_dialog::ScanHandle,
+    // M6 (notes/m6-layout.md): application state.
+    // bn-2tug: Tour overlay and progress.
+    // bn-q1xx: WebSocket message pane and editor.
     // bn-f6h6: the commands that wait, each on its own thread.
     pub(crate) waits: crate::overlays::result::waiting::Waits,
 }
@@ -201,6 +204,9 @@ impl App {
             // bn-294t.
             findings_count: crate::shell::findings_count::CountHandle::default(),
             scan_dialog: crate::overlays::scan_dialog::ScanHandle::default(),
+            // M6 (notes/m6-layout.md): initial application state.
+            // bn-2tug: Tour overlay and progress.
+            // bn-q1xx: WebSocket message pane and editor.
             waits: crate::overlays::result::waiting::Waits::default(),
         }
     }
@@ -459,6 +465,9 @@ impl App {
                     return crate::views::jobs::show(self);
                 }
 
+                // M6 (notes/m6-layout.md): mouse handling.
+                // bn-2tug: Tour overlay and progress.
+                // bn-q1xx: WebSocket message pane and editor.
                 // bn-3gx: the Flows view (divider drag, header, rows, wheel);
                 // bn-2un: the message pane fetches a flow a click selected.
                 if self.shell.view() == crate::views::View::Scripts {
@@ -548,6 +557,9 @@ impl App {
                 // said something changed: see `Event::Dirty`).
                 batch.push(crate::shell::findings_count::on_tick(self, dt));
 
+                // M6 (notes/m6-layout.md): tick handling.
+                // bn-2tug: Tour overlay and progress.
+                // bn-q1xx: WebSocket message pane and editor.
                 // bn-f6h6: the answers of commands that waited.
                 batch.push(crate::overlays::result::waiting::on_tick(self));
 
@@ -587,6 +599,9 @@ impl App {
 
                 // bn-294t: a finding may have arrived: read the header's count
                 // on the next tick.
+                // M6 (notes/m6-layout.md): dirty handling.
+                // bn-2tug: Tour overlay and progress.
+                // bn-q1xx: WebSocket message pane and editor.
                 self.findings_count.stale();
 
                 return Cmd::Batch(batch);
@@ -677,6 +692,9 @@ impl Model for App {
         // bn-13v: the filter line (the open bar draws itself as an overlay).
         self.filter.draw(surface, areas.filter);
 
+        // M6 (notes/m6-layout.md): drawing in and over the existing views.
+        // bn-2tug: Tour overlay and progress.
+        // bn-q1xx: WebSocket message pane and editor.
         // bn-3gx: the flow table and message pane draw in `areas.body`.
         match self.shell.view() {
             crate::views::View::Flows => self.draw_flows(surface, areas.body),

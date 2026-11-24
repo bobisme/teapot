@@ -400,6 +400,8 @@ impl Interception {
             names: minter.resolver(fallback),
             hello: Arc::clone(&hello),
         });
+        // M6 (notes/m6-layout.md): native ALPN selection.
+        // bn-ksw5: HTTP/2 and HTTP/1.1 offer on the eligible path.
         config.alpn_protocols = vec![HTTP_1_1.to_vec()];
         Ok((config, hello))
     }

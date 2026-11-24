@@ -358,6 +358,13 @@ pub static SECTIONS: &[SectionEntry] = &[
     entry::<budget::Budget>(),      // bn-ndu
     entry::<writer::Writer>(),      // bn-2m6
     entry::<log::Log>(),            // bn-1du
+
+                                    // M6 (notes/m6-layout.md): only sections newly required by the owning bone.
+                                    // bn-1ym2: Any separate native HTTP/2 limits section. Prefer the existing proxy section.
+                                    // bn-2f58: Any separate WebSocket section. Prefer the existing intercept section for its rules.
+                                    // bn-rii2: Any separate SOCKS listener section. Prefer the existing proxy section.
+                                    // bn-1mm4: Any separate protection section. Prefer the existing challenge section.
+                                    // bn-33km: Any separate job clearance section. Prefer the existing challenge section.
 ];
 
 /// `config.toml` could not be read, validated or written.

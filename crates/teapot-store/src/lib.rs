@@ -43,3 +43,6 @@ pub mod sessions;
 pub mod sitemap;
 pub mod verify;
 pub mod writer;
+
+// M6 (notes/m6-layout.md): ownership in each module.
+pub mod clearances;

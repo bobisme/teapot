@@ -675,3 +675,6 @@ mod tests {
         assert_eq!(req.framing().expect("ok"), BodyFraming::None);
     }
 }
+
+// M6 (notes/m6-layout.md): ownership in each module.
+pub mod h2;

@@ -1006,6 +1006,9 @@ where
     Some(outcome(Route::Refused(code), Ended::Clean))
 }
 
+// M6 (notes/m6-layout.md): shared checked tunnel and intercepted protocol handoff.
+// bn-rii2: `serve_target` enters after parsing a SOCKS target, sharing CONNECT admission and forwarding.
+// bn-ksw5: Keep post-handshake ALPN handoff shared with the SOCKS path.
 /// Serves a `CONNECT` (module docs) on `stream`, until the connection ends.
 pub async fn serve<S, R, D, T, H, C>(
     cx: &Cx,
@@ -1302,6 +1305,8 @@ where
         provenance: req.provenance,
         tags,
     };
+    // M6 (notes/m6-layout.md): post-handshake handoff, sequential after the CONNECT target seam.
+    // bn-ksw5: Dispatch native HTTP/2 on the selected ALPN.
     let ended = env.inner.serve_http1(cx, ctx, tls, conn).await;
     outcome(Route::Intercepted, ended)
 }

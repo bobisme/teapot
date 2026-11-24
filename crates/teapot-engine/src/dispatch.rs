@@ -414,6 +414,9 @@ impl Handler for Dispatcher {
             Ok(Err(e)) => return read_ended(&e, Position::Boundary),
         };
         first.truncate(n);
+        // M6 (notes/m6-layout.md): dispatch the preserved listener peek bytes.
+        // bn-rii2: Dispatch a supported SOCKS greeting only on the eligible listener.
+        // bn-ksw5: Keep cleartext HTTP/2 prior knowledge outside the negotiated TLS path.
         // bn-arg6: a reverse listener serves TLS and plain HTTP itself.
         if let Some(route) = &ctx.reverse {
             return crate::modes::reverse::serve(cx, ctx, route, stream, facts, first).await;

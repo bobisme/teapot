@@ -1108,6 +1108,12 @@ pub const TOPICS: &[Topic] = &[
             ),
         ],
     },
+    // M6 (notes/m6-layout.md): one topic under its owner’s slot.
+    // bn-2ytv: `http2`.
+    // bn-2je8: `websocket`.
+    // bn-lc16: `socks`.
+    // bn-yzb1: `bot-protection`.
+    // bn-1mdq: `demo`.
 ];
 
 /// The topic named `name`.

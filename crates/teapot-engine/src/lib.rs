@@ -66,3 +66,8 @@ pub mod tls;
 pub mod tunnel;
 pub mod upstream;
 pub mod websocket;
+
+// M6 (notes/m6-layout.md): ownership in each module.
+pub mod clearance;
+pub mod h2;
+pub mod socks;

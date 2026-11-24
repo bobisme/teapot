@@ -99,3 +99,20 @@ mod stop;
 mod trust_suite;
 mod tui_quit;
 mod upstream;
+
+// M6 (notes/m6-layout.md): one test module per feature or suite.
+mod leakage_m6;
+mod m6_demo;
+mod m6_doctor_target;
+mod m6_exit;
+mod m6_help;
+mod m6_http2_interop;
+mod m6_http2_protocol;
+mod m6_http2_race;
+mod m6_http2_replay;
+mod m6_limits;
+mod m6_release;
+mod m6_socks;
+mod m6_surface;
+mod m6_tui_detach;
+mod m6_websocket;

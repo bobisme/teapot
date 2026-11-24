@@ -116,6 +116,9 @@ pub const LEADS: &str = "leads";
 // bn-20dy: the Jobs view (`JOBS`).
 /// The Jobs view (bn-20dy).
 pub const JOBS: &str = "jobs";
+// M6 (notes/m6-layout.md): key contexts.
+// bn-2tug: Tour overlay and progress.
+// bn-q1xx: WebSocket message pane and editor.
 
 /// What an action does.
 #[derive(Debug, Clone, Copy)]
@@ -1337,6 +1340,12 @@ pub const ACTIONS: &[ActionDef] = &[
     )
     .hint("findings")
     .help("Take in the findings count a worker read for the header"),
+
+    // M6 (notes/m6-layout.md): TUI action registrations.
+    // bn-2tug: Tour overlay and progress.
+    // bn-q1xx: WebSocket message pane and editor.
+    // bn-3al9: Original/as-sent diff.
+    // bn-3gnn: Confirm keys and status actions.
 
     // bn-1cq: quit behaviour.
     // bn-s1oc: a paused flow is a row of the table; Enter edits it. Last, so

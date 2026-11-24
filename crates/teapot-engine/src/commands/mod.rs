@@ -287,6 +287,9 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::fuzz::FuzzResultsCommand>,
     // bn-31fz: flows race (needs an engine: no line).
     // bn-ouj1: flows minimise (needs an engine: no line).
+    // M6 (notes/m6-layout.md): register each command under its own slot.
+    // bn-2je8: WebSocket command declarations and handlers.
+    // bn-3pxi: Loopback demo.
 ];
 
 /// The handlers of a running engine, with [`EngineCtx`] as context. Add one
@@ -486,6 +489,9 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::flows_race::FlowsRace>,
     // bn-ouj1: flows minimise.
     Registry::register::<teapot_api::commands::flows_minimise::FlowsMinimise>,
+    // M6 (notes/m6-layout.md): register each command under its own slot.
+    // bn-2je8: WebSocket command declarations and handlers.
+    // bn-3pxi: Loopback demo.
 ];
 
 /// The registry a running engine serves on its control socket. Its audit rows
@@ -546,3 +552,9 @@ pub fn offline_registry(project: Option<PathBuf>) -> Result<Registry<Offline>, R
     );
     Ok(registry)
 }
+
+// M6 (notes/m6-layout.md): ownership in each module.
+pub mod demo;
+pub mod doctor_target;
+pub mod flows_ws;
+pub mod intercept_ws;

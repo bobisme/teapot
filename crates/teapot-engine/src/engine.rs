@@ -501,6 +501,13 @@ pub struct EngineCtx {
     /// The leads engine (bn-2l53): raises, ranks, dismisses and promotes
     /// leads over `capture`, through the findings recorder on a promote.
     pub leads: Arc<crate::leads::Leads>,
+    // M6 (notes/m6-layout.md): engine context fields.
+    // bn-x7lj: Shared backend choice and native backend.
+    // bn-1peh: Clearance store lifecycle.
+    // bn-2f58: WebSocket intercept queue lifecycle.
+    // bn-rii2: SOCKS listener lifecycle.
+    // bn-1nh4: Native upstream HTTP/2 pool lifecycle.
+    // bn-1mm9: Optional backend lifecycle, pending the product decision.
 }
 
 /// The runtime handle the task counts of `proxy status` come from.
@@ -622,6 +629,12 @@ impl EngineCtx {
 
         // bn-89xq: the findings count by severity, for the TUI header.
         health.findings = Some(self.findings.counts());
+        // M6 (notes/m6-layout.md): report live counts.
+        // bn-ksw5: Live downstream HTTP/2 connection and stream counts.
+        // bn-1nh4: Live upstream HTTP/2 connection and stream counts.
+        // bn-2f58: Paused WebSocket message count.
+        // bn-1peh: Clearance count, without values.
+        // bn-vqs4: Drawn and used request accounting.
         health
     }
 }
@@ -1207,6 +1220,13 @@ pub fn run(
 
     // bn-ouw4: the listener mode from `--mode` or `proxy.mode` (`crate::modes`).
     let listener_mode = proxy.mode.clone();
+    // M6 (notes/m6-layout.md): start-up before EngineCtx assembly.
+    // bn-x7lj: Shared backend choice and native backend.
+    // bn-1peh: Clearance store lifecycle.
+    // bn-2f58: WebSocket intercept queue lifecycle.
+    // bn-rii2: SOCKS listener lifecycle.
+    // bn-1nh4: Native upstream HTTP/2 pool lifecycle.
+    // bn-1mm9: Optional backend lifecycle, pending the product decision.
     // M5 start-up steps (notes/m5-layout.md): one call per bone under its slot.
     // bn-2324: build the check registry from the loaded scripts and the built-ins.
     // Nothing to do here: `EngineCtx::checks` builds it from each script set
@@ -1315,6 +1335,13 @@ pub fn run(
 
         // bn-ouw4: the listener mode.
         mode: listener_mode,
+        // M6 (notes/m6-layout.md): initialize the engine context.
+        // bn-x7lj: Shared backend choice and native backend.
+        // bn-1peh: Clearance store lifecycle.
+        // bn-2f58: WebSocket intercept queue lifecycle.
+        // bn-rii2: SOCKS listener lifecycle.
+        // bn-1nh4: Native upstream HTTP/2 pool lifecycle.
+        // bn-1mm9: Optional backend lifecycle, pending the product decision.
         // M5 fields (notes/m5-layout.md), as in the struct.
         // bn-2324: the check registry.
         checks: crate::checks::Checks::new(),
@@ -1365,6 +1392,13 @@ pub fn run(
             return Err(EngineError::ChallengeSignatures(e.to_string()));
         }
     }
+    // M6 (notes/m6-layout.md): start-up after context and registry assembly.
+    // bn-x7lj: Shared backend choice and native backend.
+    // bn-1peh: Clearance store lifecycle.
+    // bn-2f58: WebSocket intercept queue lifecycle.
+    // bn-rii2: SOCKS listener lifecycle.
+    // bn-1nh4: Native upstream HTTP/2 pool lifecycle.
+    // bn-1mm9: Optional backend lifecycle, pending the product decision.
     // M5 (notes/m5-layout.md): what needs the finished context or registry.
     // bn-2324: the check registry follows each script load (as bn-1jao's
     // signatures do above).
@@ -1640,6 +1674,13 @@ pub fn run(
 
                 // bn-2de1: stop the site-map follower (it resumes from its watermark).
                 stop_ctx.discovery.shutdown();
+                // M6 (notes/m6-layout.md): teardown before listener cancellation.
+                // bn-x7lj: Shared backend choice and native backend.
+                // bn-1peh: Clearance store lifecycle.
+                // bn-2f58: WebSocket intercept queue lifecycle.
+                // bn-rii2: SOCKS listener lifecycle.
+                // bn-1nh4: Native upstream HTTP/2 pool lifecycle.
+                // bn-1mm9: Optional backend lifecycle, pending the product decision.
                 // M5 (notes/m5-layout.md): teardown steps, one slot per bone.
                 // bn-hga0: stop the passive follower (it resumes from its watermark).
                 stop_ctx.passive.shutdown();

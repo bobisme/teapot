@@ -274,6 +274,9 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of::<flows_race::FlowsRace>,
     // bn-ouj1: flows minimise.
     CommandInfo::of::<flows_minimise::FlowsMinimise>,
+    // M6 (notes/m6-layout.md): register each command under its own slot.
+    // bn-2je8: WebSocket command declarations and handlers.
+    // bn-3pxi: Loopback demo.
 ];
 
 /// The descriptions of every public command.
@@ -541,3 +544,8 @@ mod tests {
         assert_eq!(row, json!({"flow": "412", "with": ["413", "414"]}));
     }
 }
+
+// M6 (notes/m6-layout.md): ownership in each module.
+pub mod demo;
+pub mod flows_ws;
+pub mod intercept_ws;

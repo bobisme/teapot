@@ -9,3 +9,6 @@ pub mod local_reply;
 pub mod loop_guard;
 pub mod streaming;
 pub mod timeouts;
+
+// M6 (notes/m6-layout.md): ownership in each module.
+pub mod h2;

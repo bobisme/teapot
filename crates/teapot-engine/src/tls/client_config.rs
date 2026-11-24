@@ -171,6 +171,8 @@ impl UpstreamTls {
             .dangerous()
             .with_custom_certificate_verifier(Arc::clone(&verifier))
             .with_no_client_auth();
+        // M6 (notes/m6-layout.md): native ALPN selection.
+        // bn-1nh4: HTTP/2 and HTTP/1.1 offer on the eligible path.
         base.alpn_protocols = vec![ALPN_HTTP1.to_vec()];
         base.resumption = Resumption::disabled();
         base.enable_sni = true;
@@ -270,6 +272,8 @@ mod tests {
         )
         .expect("config");
         let (config, slot) = tls.for_connection(false);
+        // M6 (notes/m6-layout.md): native ALPN coverage.
+        // bn-1nh4: Keep coverage for the HTTP/1-only default path.
         assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
         assert!(config.enable_sni);
         assert!(slot.take().is_none());

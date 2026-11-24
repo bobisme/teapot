@@ -29,3 +29,7 @@ pub mod race;
 pub mod router;
 pub mod spa;
 pub mod state;
+
+// M6 (notes/m6-layout.md): ownership in each module.
+pub mod challenge;
+pub mod demo;
