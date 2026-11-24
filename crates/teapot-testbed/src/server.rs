@@ -22,6 +22,8 @@ mod record;
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use asupersync::Cx;
@@ -48,6 +50,268 @@ pub const MAX_HEAD: usize = 64 * 1024;
 pub const MAX_BODY: usize = 1024 * 1024;
 const MAX_HEADERS: usize = 100;
 const READ_CHUNK: usize = 8192;
+
+/// The largest `ClientHello` handshake body the testbed fingerprint fixture
+/// inspects. Normal browser hellos are much smaller; this is a containment
+/// bound, not a protocol maximum.
+const MAX_CLIENT_HELLO: usize = 64 * 1024;
+/// TLS 1.3 permits records somewhat larger than the 16 KiB plaintext limit.
+const MAX_TLS_RECORD: usize = (1 << 14) + 2048;
+/// The most extension identifiers retained from a `ClientHello`.
+const MAX_CLIENT_EXTENSIONS: usize = 128;
+
+/// Normalized, identity-free facts from the first TLS `ClientHello` on a
+/// connection. The raw hello is discarded as soon as these facts are known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClientHelloFacts {
+    /// Extension identifiers in wire order, with GREASE values removed, and
+    /// the bounded ALPN list (protocol identifiers are not client identity).
+    Parsed {
+        /// Extension identifiers in wire order.
+        extensions: Vec<u16>,
+        /// ALPN protocols in offered order.
+        alpn: Vec<Vec<u8>>,
+    },
+    /// The hello was malformed, fragmented beyond the bound, or never became
+    /// complete. A fingerprint gate treats this fail-closed.
+    Malformed,
+}
+
+impl ClientHelloFacts {
+    /// Normalized extension identifiers, or `None` for a malformed hello.
+    #[must_use]
+    pub fn extensions(&self) -> Option<&[u16]> {
+        match self {
+            Self::Parsed { extensions, .. } => Some(extensions),
+            Self::Malformed => None,
+        }
+    }
+
+    /// Offered ALPN protocols, or `None` for a malformed hello.
+    #[must_use]
+    pub fn alpn(&self) -> Option<&[Vec<u8>]> {
+        match self {
+            Self::Parsed { alpn, .. } => Some(alpn),
+            Self::Malformed => None,
+        }
+    }
+}
+
+/// Capture only enough pre-TLS bytes to normalize the first `ClientHello`.
+/// Processing is incremental, bounded, and raw bytes are cleared immediately
+/// after success or failure.
+struct HelloCapture<S> {
+    inner: S,
+    wire: Vec<u8>,
+    wire_at: usize,
+    observed: usize,
+    handshake: Vec<u8>,
+    handshake_len: Option<usize>,
+    facts: Option<ClientHelloFacts>,
+}
+
+impl<S> HelloCapture<S> {
+    const fn new(inner: S) -> Self {
+        Self {
+            inner,
+            wire: Vec::new(),
+            wire_at: 0,
+            observed: 0,
+            handshake: Vec::new(),
+            handshake_len: None,
+            facts: None,
+        }
+    }
+
+    fn facts(&self) -> ClientHelloFacts {
+        self.facts.clone().unwrap_or(ClientHelloFacts::Malformed)
+    }
+
+    fn fail(&mut self) {
+        self.facts = Some(ClientHelloFacts::Malformed);
+        self.wire.clear();
+        self.wire_at = 0;
+        self.handshake.clear();
+    }
+
+    fn observe(&mut self, bytes: &[u8]) {
+        if self.facts.is_some() {
+            return;
+        }
+        if self.observed.saturating_add(bytes.len()) > MAX_CLIENT_HELLO + MAX_TLS_RECORD {
+            self.fail();
+            return;
+        }
+        self.observed += bytes.len();
+        if self.wire_at == self.wire.len() {
+            self.wire.clear();
+            self.wire_at = 0;
+        } else if self.wire_at >= READ_CHUNK {
+            self.wire.drain(..self.wire_at);
+            self.wire_at = 0;
+        }
+        self.wire.extend_from_slice(bytes);
+
+        loop {
+            let remaining = &self.wire[self.wire_at..];
+            if remaining.len() < 5 {
+                return;
+            }
+            let record_len = usize::from(u16::from_be_bytes([remaining[3], remaining[4]]));
+            if remaining[0] != 22 || record_len > MAX_TLS_RECORD {
+                self.fail();
+                return;
+            }
+            if remaining.len() < 5 + record_len {
+                return;
+            }
+            if self.handshake.len().saturating_add(record_len) > MAX_CLIENT_HELLO + 4 {
+                self.fail();
+                return;
+            }
+            self.handshake
+                .extend_from_slice(&remaining[5..5 + record_len]);
+            self.wire_at += 5 + record_len;
+
+            if self.handshake_len.is_none() && self.handshake.len() >= 4 {
+                if self.handshake[0] != 1 {
+                    self.fail();
+                    return;
+                }
+                let len = (usize::from(self.handshake[1]) << 16)
+                    | (usize::from(self.handshake[2]) << 8)
+                    | usize::from(self.handshake[3]);
+                if len > MAX_CLIENT_HELLO {
+                    self.fail();
+                    return;
+                }
+                self.handshake_len = Some(len);
+            }
+            let Some(len) = self.handshake_len else {
+                continue;
+            };
+            if self.handshake.len() < len + 4 {
+                continue;
+            }
+            self.facts = Some(
+                parse_client_hello(&self.handshake[4..4 + len])
+                    .unwrap_or(ClientHelloFacts::Malformed),
+            );
+            self.wire.clear();
+            self.wire_at = 0;
+            self.handshake.clear();
+            return;
+        }
+    }
+}
+
+fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+    let (head, tail) = bytes.split_at_checked(n)?;
+    *bytes = tail;
+    Some(head)
+}
+
+fn take_u8(bytes: &mut &[u8]) -> Option<usize> {
+    Some(usize::from(*take(bytes, 1)?.first()?))
+}
+
+fn take_u16(bytes: &mut &[u8]) -> Option<usize> {
+    let v: [u8; 2] = take(bytes, 2)?.try_into().ok()?;
+    Some(usize::from(u16::from_be_bytes(v)))
+}
+
+const fn is_grease(v: u16) -> bool {
+    let [hi, lo] = v.to_be_bytes();
+    hi == lo && (lo & 0x0f) == 0x0a
+}
+
+fn parse_alpn(mut bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let list_len = take_u16(&mut bytes)?;
+    if list_len != bytes.len() || list_len > 256 {
+        return None;
+    }
+    let mut out = Vec::new();
+    while !bytes.is_empty() {
+        let len = take_u8(&mut bytes)?;
+        if len == 0 || len > 32 || out.len() >= 8 {
+            return None;
+        }
+        out.push(take(&mut bytes, len)?.to_vec());
+    }
+    Some(out)
+}
+
+fn parse_client_hello(mut body: &[u8]) -> Option<ClientHelloFacts> {
+    take(&mut body, 2 + 32)?; // legacy version and random
+    let session = take_u8(&mut body)?;
+    take(&mut body, session)?;
+    let ciphers = take_u16(&mut body)?;
+    if ciphers == 0 || ciphers % 2 != 0 {
+        return None;
+    }
+    take(&mut body, ciphers)?;
+    let compression = take_u8(&mut body)?;
+    if compression == 0 {
+        return None;
+    }
+    take(&mut body, compression)?;
+    let extensions_len = take_u16(&mut body)?;
+    if extensions_len != body.len() {
+        return None;
+    }
+
+    let mut extensions = Vec::new();
+    let mut alpn = Vec::new();
+    while !body.is_empty() {
+        let typ = u16::try_from(take_u16(&mut body)?).ok()?;
+        let len = take_u16(&mut body)?;
+        let value = take(&mut body, len)?;
+        if typ == 16 {
+            alpn = parse_alpn(value)?;
+        }
+        if !is_grease(typ) {
+            if extensions.len() >= MAX_CLIENT_EXTENSIONS {
+                return None;
+            }
+            extensions.push(typ);
+        }
+    }
+    Some(ClientHelloFacts::Parsed { extensions, alpn })
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for HelloCapture<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut asupersync::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if matches!(&polled, Poll::Ready(Ok(()))) {
+            this.observe(&buf.filled()[before..]);
+        }
+        polled
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for HelloCapture<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
 
 /// Why a connection ended early.
 #[derive(Debug, thiserror::Error)]
@@ -250,6 +514,7 @@ pub struct Conn<S> {
     /// The stream.
     pub io: S,
     buf: Vec<u8>,
+    client_hello: Option<ClientHelloFacts>,
     /// The current request's body has not been read yet.
     body_pending: bool,
 }
@@ -261,8 +526,26 @@ impl<S: Stream> Conn<S> {
             cx,
             io,
             buf: Vec::new(),
+            client_hello: None,
             body_pending: false,
         }
+    }
+
+    const fn with_client_hello(cx: Cx, io: S, client_hello: ClientHelloFacts) -> Self {
+        Self {
+            cx,
+            io,
+            buf: Vec::new(),
+            client_hello: Some(client_hello),
+            body_pending: false,
+        }
+    }
+
+    /// Normalized facts from this TLS connection's `ClientHello`. Plain HTTP
+    /// returns `None`; raw handshake bytes and identity fields are never kept.
+    #[must_use]
+    pub const fn client_hello(&self) -> Option<&ClientHelloFacts> {
+        self.client_hello.as_ref()
     }
 
     /// Read the next request head. `Ok(None)` is a clean close between requests.
@@ -502,6 +785,20 @@ pub fn status_line(status: u16) -> String {
 /// hostile input.
 pub async fn serve_connection<S: Stream>(cx: Cx, io: S, record: &ConnHandle) {
     let mut conn = Conn::new(cx, io);
+    serve_requests(&mut conn, record).await;
+}
+
+async fn serve_tls_connection<S: Stream>(
+    cx: Cx,
+    io: S,
+    record: &ConnHandle,
+    client_hello: ClientHelloFacts,
+) {
+    let mut conn = Conn::with_client_hello(cx, io, client_hello);
+    serve_requests(&mut conn, record).await;
+}
+
+async fn serve_requests<S: Stream>(conn: &mut Conn<S>, record: &ConnHandle) {
     loop {
         if conn.cx.is_cancel_requested() {
             return;
@@ -517,7 +814,7 @@ pub async fn serve_connection<S: Stream>(cx: Cx, io: S, record: &ConnHandle) {
             Ok(None) | Err(_) => return,
         };
         record.request(&req);
-        match routes::dispatch(&mut conn, &req).await {
+        match routes::dispatch(conn, &req).await {
             Ok(Next::KeepAlive) => {
                 if conn.skip_body(&req).await.is_err() {
                     return;
@@ -558,9 +855,10 @@ where
         let spawned = cx.spawn(move |cx| async move {
             match tls {
                 Some(acceptor) => {
-                    if let Ok(stream) = acceptor.accept(io).await {
+                    if let Ok(stream) = acceptor.accept(HelloCapture::new(io)).await {
+                        let client_hello = stream.get_ref().facts();
                         handle.alpn(stream.alpn_protocol());
-                        serve_connection(cx, stream, &handle).await;
+                        serve_tls_connection(cx, stream, &handle, client_hello).await;
                     }
                 }
                 None => serve_connection(cx, io, &handle).await,
@@ -616,7 +914,155 @@ pub const LOOPBACKS: [IpAddr; 2] = [
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+
+    #[derive(Debug)]
+    struct SeedRandom {
+        calls: AtomicUsize,
+        seed: u16,
+    }
+
+    impl rustls::crypto::SecureRandom for SeedRandom {
+        fn fill(&self, bytes: &mut [u8]) -> Result<(), rustls::crypto::GetRandomFailed> {
+            let call = self.calls.fetch_add(1, Ordering::Relaxed);
+            bytes.fill(0x42);
+            if call == 1 && bytes.len() == 2 {
+                bytes.copy_from_slice(&self.seed.to_be_bytes());
+            }
+            Ok(())
+        }
+    }
+
+    fn rustls_hello(seed: u16, alpn: Vec<Vec<u8>>) -> ClientHelloFacts {
+        let random = Box::leak(Box::new(SeedRandom {
+            calls: AtomicUsize::new(0),
+            seed,
+        }));
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider.secure_random = random;
+        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        config.alpn_protocols = alpn;
+        let name = rustls_pki_types::ServerName::try_from("localhost".to_owned()).expect("name");
+        let mut client = rustls::ClientConnection::new(Arc::new(config), name).expect("client");
+        let mut wire = Vec::new();
+        client.write_tls(&mut wire).expect("write hello");
+        let mut capture = HelloCapture::new(());
+        capture.observe(&wire);
+        capture.facts()
+    }
+
+    fn hello(extensions: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut ext = Vec::new();
+        for (kind, value) in extensions {
+            ext.extend_from_slice(&kind.to_be_bytes());
+            ext.extend_from_slice(&u16::try_from(value.len()).expect("small").to_be_bytes());
+            ext.extend_from_slice(value);
+        }
+        let mut body = vec![0x03, 0x03];
+        body.extend([7; 32]);
+        body.push(0); // session id
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&0x1301u16.to_be_bytes());
+        body.extend_from_slice(&[1, 0]); // one null compression method
+        body.extend_from_slice(&u16::try_from(ext.len()).expect("small").to_be_bytes());
+        body.extend(ext);
+        let len = body.len();
+        let mut handshake = vec![
+            1,
+            u8::try_from((len >> 16) & 0xff).expect("byte"),
+            u8::try_from((len >> 8) & 0xff).expect("byte"),
+            u8::try_from(len & 0xff).expect("byte"),
+        ];
+        handshake.extend(body);
+        handshake
+    }
+
+    fn record(payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![22, 0x03, 0x01];
+        out.extend_from_slice(&u16::try_from(payload.len()).expect("small").to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn client_hello_capture_handles_fragmented_records_and_discards_raw_bytes() {
+        let alpn = b"\x00\x0c\x02h2\x08http/1.1";
+        let hello = hello(&[
+            (0x0a0a, b""),
+            (0, b"\0\0"),
+            (16, alpn),
+            (43, b"\x02\x03\x04"),
+        ]);
+        let cut = 17;
+        let wire = [record(&hello[..cut]), record(&hello[cut..])].concat();
+        let mut capture = HelloCapture::new(());
+        for chunk in wire.chunks(3) {
+            capture.observe(chunk);
+        }
+        assert_eq!(
+            capture.facts(),
+            ClientHelloFacts::Parsed {
+                extensions: vec![0, 16, 43],
+                alpn: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            }
+        );
+        assert_eq!(capture.wire, Vec::<u8>::new());
+        assert_eq!(capture.handshake, Vec::<u8>::new());
+    }
+
+    #[test]
+    fn malformed_and_over_bound_client_hellos_fail_closed() {
+        let mut bad = HelloCapture::new(());
+        bad.observe(&record(&[2, 0, 0, 0]));
+        assert_eq!(bad.facts(), ClientHelloFacts::Malformed);
+
+        let mut over = HelloCapture::new(());
+        let too_large = u16::try_from(MAX_TLS_RECORD + 1).expect("fits u16");
+        over.observe(&[
+            22,
+            3,
+            1,
+            too_large.to_be_bytes()[0],
+            too_large.to_be_bytes()[1],
+        ]);
+        assert_eq!(over.facts(), ClientHelloFacts::Malformed);
+
+        let mut bad_alpn = HelloCapture::new(());
+        let wire = record(&hello(&[(16, b"\x00\x04\x00bad")]));
+        bad_alpn.observe(&wire);
+        assert_eq!(bad_alpn.facts(), ClientHelloFacts::Malformed);
+    }
+
+    #[test]
+    fn real_rustls_client_hello_is_normalized() {
+        let facts = rustls_hello(4, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+        assert!(facts.extensions().is_some_and(|extensions| {
+            [0, 10, 13, 16, 43, 51]
+                .into_iter()
+                .all(|extension| extensions.contains(&extension))
+        }));
+        let extensions = facts.extensions().expect("parsed");
+        let position = |kind| {
+            extensions
+                .iter()
+                .position(|value| *value == kind)
+                .expect("extension")
+        };
+        assert!(position(0) < position(16));
+        assert!(position(16) < position(43));
+        assert!(position(43) < position(51));
+        assert_eq!(
+            facts.alpn(),
+            Some([b"h2".to_vec(), b"http/1.1".to_vec()].as_slice())
+        );
+    }
 
     fn ip(s: &str) -> IpAddr {
         s.parse().expect("test input is valid")
