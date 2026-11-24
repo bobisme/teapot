@@ -672,6 +672,8 @@ fn hostile_login() -> teapot_core::flow::Flow {
         b"sid=sess-hostile-1; Path=/".to_vec(),
     );
     Flow {
+        http_version: None,
+        h2_stream: None,
         id: FlowId(0),
         state: FlowState::Complete,
         origin: Origin::Proxy,

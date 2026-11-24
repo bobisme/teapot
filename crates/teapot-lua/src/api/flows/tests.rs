@@ -29,6 +29,8 @@ fn snapshot(id: u64, path: &str, body: BodyState) -> FlowSnapshot {
     .expect("timing");
     FlowSnapshot {
         flow: Flow {
+            http_version: None,
+            h2_stream: None,
             id: FlowId(id),
             state: FlowState::Complete,
             origin: Origin::Proxy,

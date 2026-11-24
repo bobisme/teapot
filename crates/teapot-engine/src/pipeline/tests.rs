@@ -1258,6 +1258,8 @@ fn a_full_queue_waits_only_until_give_up() {
     });
     let mut recorder = FlowRecorder::new(Some(sink), Arc::clone(&counters));
     let event = CaptureEvent::Start(Box::new(FlowStart {
+        http_version: None,
+        h2_stream: None,
         origin: Origin::Proxy,
         provenance: Provenance::Relayed,
         parent: None,

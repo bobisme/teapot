@@ -915,6 +915,7 @@ fn immutable_uri(path: &Path) -> String {
 fn flows_referring(conn: &Connection, hash: &BodyHash) -> Vec<i64> {
     let sql = "SELECT flow_id FROM messages WHERE body_hash = ?1 \
                UNION SELECT flow_id FROM ws_messages WHERE payload_hash = ?1 \
+               UNION SELECT flow_id FROM ws_messages WHERE received_hash = ?1 \
                UNION SELECT id FROM flows WHERE server_chain_hash = ?1 \
                ORDER BY 1 LIMIT ?2";
     let run = || -> rusqlite::Result<Vec<i64>> {

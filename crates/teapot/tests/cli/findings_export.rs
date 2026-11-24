@@ -261,6 +261,8 @@ fn flow(s: &Spec<'_>) -> Flow {
     let mut done = Timing::starting(T0);
     done.body_done = Some(T0 + time::Duration::milliseconds(83));
     Flow {
+        http_version: None,
+        h2_stream: None,
         id: FlowId(0),
         state: FlowState::Complete,
         origin: Origin::Proxy,

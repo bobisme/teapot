@@ -43,6 +43,8 @@ fn sample_flow() -> Flow {
         },
     };
     Flow {
+        http_version: None,
+        h2_stream: None,
         id: FlowId(431),
         state: FlowState::Complete,
         origin: Origin::Replay,
@@ -66,6 +68,44 @@ fn sample_flow() -> Flow {
         error: None,
         annotations: Annotations::default(),
     }
+}
+
+#[test]
+fn m6_flow_metadata_uses_stable_names_and_reads_old_records() {
+    let mut flow = sample_flow();
+    let old = serde_json::to_value(&flow).expect("old shape");
+    let loaded: Flow = serde_json::from_value(old).expect("legacy flow");
+    assert_eq!(loaded, flow);
+
+    flow.http_version = Some(FlowHttpVersion::Http2);
+    flow.h2_stream = Some(3);
+    flow.connection.upstream_backend = Some(UpstreamBackend::Native);
+    flow.websocket = Some(vec![WsMessage {
+        seq: 0,
+        direction: WsDirection::ClientToServer,
+        opcode: WsOpcode::Text,
+        payload: Body::complete_bytes(b"sent".to_vec()),
+        provenance: WsProvenance::Edited,
+        received_payload: Some(Body::complete_bytes(b"received".to_vec())),
+        at: datetime!(2026-11-19 10:00:00 UTC),
+    }]);
+    let value = serde_json::to_value(&flow).expect("encode");
+    assert_eq!(value["http_version"], "HTTP/2");
+    assert_eq!(value["request"]["line"]["version"], "HTTP/1.1");
+    assert_eq!(value["h2_stream"], 3);
+    assert_eq!(value["connection"]["upstream_backend"], "native");
+    assert_eq!(value["websocket"][0]["provenance"], "edited");
+    assert_eq!(
+        value["websocket"][0]["received_payload"]["content"]["bytes"],
+        "received"
+    );
+    assert_eq!(serde_json::from_value::<Flow>(value).expect("decode"), flow);
+
+    assert_eq!(RaceProtocol::default().as_str(), "http1-last-byte");
+    assert_eq!(
+        "http2-single-packet".parse(),
+        Ok(RaceProtocol::Http2SinglePacket)
+    );
 }
 
 /// The shape reviewed against plan 7.3: an object keyed by field, `id` and

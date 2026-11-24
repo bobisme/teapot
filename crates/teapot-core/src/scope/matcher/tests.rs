@@ -457,6 +457,8 @@ fn dot_segments() {
 fn flows_use_the_request_as_received() {
     let s = scope(&["good.example"]);
     let mut flow = Flow {
+        http_version: None,
+        h2_stream: None,
         id: FlowId(1),
         state: FlowState::Complete,
         origin: Origin::Proxy,

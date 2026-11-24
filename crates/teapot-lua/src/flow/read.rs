@@ -866,6 +866,8 @@ mod tests {
         annotations.note = Some("n".to_owned());
         FlowSnapshot {
             flow: Flow {
+                http_version: None,
+                h2_stream: None,
                 id: FlowId(7),
                 state: FlowState::Complete,
                 origin: Origin::Replay,

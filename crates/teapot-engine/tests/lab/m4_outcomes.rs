@@ -2499,6 +2499,8 @@ fn a_job_row_precedes_concurrent_writer_calls_after_a_capture_batch() {
         .sender()
         .expect("sender")
         .start_flow_blocking(teapot_store::record::FlowStart {
+            http_version: None,
+            h2_stream: None,
             origin: teapot_core::flow::Origin::Proxy,
             provenance: teapot_core::flow::Provenance::Relayed,
             parent: None,

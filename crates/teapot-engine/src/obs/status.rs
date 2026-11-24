@@ -117,6 +117,24 @@ pub struct HealthSnapshot {
     pub findings: Option<crate::findings::FindingCounts>,
     // M6 (notes/m6-layout.md): status fields.
     // bn-24ce: Shared status fields and serialization defaults.
+    /// Open downstream HTTP/2 connections.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub h2_downstream_connections: Option<u64>,
+    /// Open downstream HTTP/2 streams.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub h2_downstream_streams: Option<u64>,
+    /// Open upstream HTTP/2 connections.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub h2_upstream_connections: Option<u64>,
+    /// Open upstream HTTP/2 streams.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub h2_upstream_streams: Option<u64>,
+    /// WebSocket messages held for an operator decision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused_ws_messages: Option<u64>,
+    /// Cached clearances, counted without values.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clearances: Option<u64>,
     // bn-ksw5: Live downstream HTTP/2 connection and stream counts.
     // bn-1nh4: Live upstream HTTP/2 connection and stream counts.
     // bn-2f58: Paused WebSocket message count.
@@ -426,6 +444,12 @@ impl HealthSnapshot {
             findings: None,
             // M6 (notes/m6-layout.md): status defaults.
             // bn-24ce: Shared status fields and serialization defaults.
+            h2_downstream_connections: None,
+            h2_downstream_streams: None,
+            h2_upstream_connections: None,
+            h2_upstream_streams: None,
+            paused_ws_messages: None,
+            clearances: None,
             // bn-ksw5: Live downstream HTTP/2 connection and stream counts.
             // bn-1nh4: Live upstream HTTP/2 connection and stream counts.
             // bn-2f58: Paused WebSocket message count.

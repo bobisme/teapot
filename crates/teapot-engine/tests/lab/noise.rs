@@ -34,6 +34,8 @@ fn at() -> OffsetDateTime {
 fn capture(tx: &Sender, host: &str, method: &str, target: &str, content_type: &str) -> FlowId {
     let id = tx
         .start_flow_blocking(FlowStart {
+            http_version: None,
+            h2_stream: None,
             origin: Origin::Proxy,
             provenance: Provenance::Relayed,
             parent: None,

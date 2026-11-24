@@ -175,6 +175,8 @@ mod tests {
         let tx = writer.sender();
         let id = tx
             .start_flow_blocking(FlowStart {
+                http_version: None,
+                h2_stream: None,
                 origin: Origin::Proxy,
                 provenance: Provenance::Relayed,
                 parent: None,

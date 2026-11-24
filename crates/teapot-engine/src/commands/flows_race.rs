@@ -1072,7 +1072,7 @@ impl Handler<EngineCtx> for FlowsRace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::race::{RaceItem, RaceResult};
+    use crate::race::{RaceItem, RaceProtocol, RaceResult};
 
     fn item(index: usize, state: ItemState, status: Option<u16>, length: Option<u64>) -> RaceItem {
         RaceItem {
@@ -1093,6 +1093,7 @@ mod tests {
 
     fn result(items: Vec<RaceItem>) -> RaceResult {
         RaceResult {
+            protocol: RaceProtocol::default(),
             job: 1,
             host: "http://x:80".to_owned(),
             requested: items.len(),

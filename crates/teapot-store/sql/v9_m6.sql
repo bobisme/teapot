@@ -1,0 +1,42 @@
+-- The protocol of the recorded request leg. Old flows and tunnels lack it.
+ALTER TABLE flows ADD COLUMN http_version TEXT
+    CHECK (http_version IN ('HTTP/1.0', 'HTTP/1.1', 'HTTP/2'));
+ALTER TABLE flows ADD COLUMN h2_stream INTEGER
+    CHECK (h2_stream IS NULL OR (h2_stream BETWEEN 1 AND 2147483647 AND http_version IS 'HTTP/2'));
+
+-- Keep payload_* as the primary captured payload. An edit can retain its
+-- received payload separately as a second blob with its own capture facts.
+ALTER TABLE ws_messages ADD COLUMN provenance TEXT NOT NULL DEFAULT 'relayed'
+    CHECK (provenance IN ('relayed', 'edited', 'injected', 'dropped'));
+ALTER TABLE ws_messages ADD COLUMN received_hash BLOB
+    REFERENCES blobs (hash) DEFERRABLE INITIALLY DEFERRED;
+ALTER TABLE ws_messages ADD COLUMN received_captured INTEGER
+    CHECK (received_captured >= 0);
+ALTER TABLE ws_messages ADD COLUMN received_observed INTEGER
+    CHECK (received_observed >= 0);
+ALTER TABLE ws_messages ADD COLUMN received_completeness TEXT
+    CHECK (received_completeness IN ('complete', 'truncated', 'interrupted'));
+ALTER TABLE ws_messages ADD COLUMN received_delivery TEXT
+    CHECK (received_delivery IN ('buffered', 'streamed'));
+ALTER TABLE ws_messages ADD COLUMN received_stream_from INTEGER
+    CHECK (
+        (received_hash IS NOT NULL) = (received_captured IS NOT NULL)
+        AND (received_hash IS NOT NULL) = (received_completeness IS NOT NULL)
+        AND (received_hash IS NOT NULL) = (received_delivery IS NOT NULL)
+        AND (received_hash IS NOT NULL OR received_observed IS NULL)
+        AND (received_stream_from IS NOT NULL) = (received_delivery IS 'streamed')
+    );
+CREATE INDEX ws_messages_received_hash ON ws_messages (received_hash)
+    WHERE received_hash IS NOT NULL;
+
+-- Private credential state shared by sessions. Cookies and client hints
+-- are JSON objects keyed by cookie or header name. Times are Unix nanos.
+CREATE TABLE clearances (
+    host          TEXT PRIMARY KEY COLLATE NOCASE CHECK (length(host) > 0),
+    cookies       TEXT NOT NULL CHECK (json_valid(cookies) AND json_type(cookies) = 'object'),
+    user_agent    TEXT NOT NULL,
+    client_hints  TEXT NOT NULL CHECK (json_valid(client_hints) AND json_type(client_hints) = 'object'),
+    earned_at     INTEGER NOT NULL,
+    expires_at    INTEGER,
+    egress        TEXT NOT NULL CHECK (length(egress) > 0)
+) STRICT, WITHOUT ROWID;

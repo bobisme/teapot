@@ -263,6 +263,8 @@ fn check(expr: &Expr, source: &str, needs_body: &mut bool) -> Result<(), RuleErr
 fn view(response: &Response) -> Flow {
     let timing = Timing::starting(response.timing.start);
     Flow {
+        http_version: None,
+        h2_stream: None,
         id: FlowId(0),
         state: FlowState::Complete,
         origin: Origin::Replay,

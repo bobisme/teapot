@@ -104,6 +104,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 8,
         sql: &[include_str!("../sql/v8_m5.sql")],
     },
+    // M6 (notes/m6-layout.md, bn-24ce): its single schema migration.
+    Migration {
+        version: 9,
+        sql: &[include_str!("../sql/v9_m6.sql")],
+    },
 ];
 
 /// The schema version this build writes and reads.

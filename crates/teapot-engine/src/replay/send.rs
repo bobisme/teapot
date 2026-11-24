@@ -322,6 +322,8 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         rec.put(
             cx,
             CaptureEvent::Start(Box::new(FlowStart {
+                http_version: None,
+                h2_stream: None,
                 origin: provenance.origin(),
                 provenance: provenance.policy(),
                 parent: provenance.parent(),

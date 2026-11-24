@@ -498,6 +498,8 @@ impl<K: RecordSink> ConnectFlow<K> {
             };
         };
         let start = FlowStart {
+            http_version: None,
+            h2_stream: None,
             origin: teapot_core::flow::Origin::Proxy,
             provenance,
             parent: None,

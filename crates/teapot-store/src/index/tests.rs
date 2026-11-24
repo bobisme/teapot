@@ -118,6 +118,8 @@ fn response(list: &[(&str, &[u8])], body: Option<Vec<u8>>) -> Response {
 
 fn flow(request: Request, response: Option<Response>) -> Flow {
     Flow {
+        http_version: None,
+        h2_stream: None,
         id: FlowId(0),
         state: FlowState::Complete,
         origin: Origin::Proxy,

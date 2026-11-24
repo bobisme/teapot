@@ -232,6 +232,8 @@ fn flow(spec: Spec<'_>) -> Flow {
     let mut res_timing = Timing::starting(T0);
     res_timing.body_done = Some(T0 + time::Duration::milliseconds(83));
     Flow {
+        http_version: None,
+        h2_stream: None,
         id: FlowId(0),
         state: spec.state,
         origin: Origin::Proxy,

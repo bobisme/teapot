@@ -65,6 +65,8 @@ fn flow_with(
         timing: timing(83),
     };
     Flow {
+        http_version: None,
+        h2_stream: None,
         id: FlowId(1),
         state: FlowState::Complete,
         origin: Origin::Proxy,

@@ -6,7 +6,8 @@ use std::borrow::Cow;
 use rusqlite::OptionalExtension as _;
 
 use teapot_core::flow::{
-    BodyHash, Completeness, ConnectionFacts, Delivery, FlowId, FlowState, Headers, Provenance,
+    BodyHash, Completeness, ConnectionFacts, Delivery, FlowHttpVersion, FlowId, FlowState, Headers,
+    Provenance,
 };
 use teapot_core::noise::NoiseInput;
 use time::OffsetDateTime;
@@ -131,6 +132,15 @@ const fn delivery(d: Delivery) -> (&'static str, Option<u64>) {
     }
 }
 
+struct StoredWsPayload {
+    hash: BodyHash,
+    captured: i64,
+    observed: i64,
+    completeness: &'static str,
+    delivery: &'static str,
+    stream_from: Option<i64>,
+}
+
 impl<S: BlobSink> Run<S> {
     pub(super) fn apply(&mut self, item: Item) -> Result<(), Fault> {
         match item {
@@ -176,9 +186,10 @@ impl<S: BlobSink> Run<S> {
         self.conn
             .prepare_cached(
                 "INSERT INTO flows (id, state, origin, provenance, parent, started_at, \
-                 scheme, host, port, connection, server_chain_hash, host_rev, noise) \
+                 scheme, host, port, connection, server_chain_hash, host_rev, noise, \
+                 http_version, h2_stream) \
                  VALUES (?1, 'live', ?2, ?3, (SELECT id FROM flows WHERE id = ?4), ?5, \
-                 ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                 ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             )?
             .execute((
                 int(id.0)?,
@@ -199,6 +210,8 @@ impl<S: BlobSink> Run<S> {
                         ..NoiseInput::default()
                     })
                     .as_str(),
+                start.http_version.map(FlowHttpVersion::as_str),
+                start.h2_stream,
             ))?;
         Ok(())
     }
@@ -251,7 +264,9 @@ impl<S: BlobSink> Run<S> {
                  port = coalesce(?4, port), connection = coalesce(?5, connection), \
                  server_chain_hash = CASE WHEN ?5 IS NULL THEN server_chain_hash ELSE ?6 END, \
                  provenance = coalesce(?7, provenance), state = coalesce(?8, state), \
-                 host_rev = coalesce(?9, host_rev), websocket = websocket OR ?10 WHERE id = ?1 \
+                 host_rev = coalesce(?9, host_rev), websocket = websocket OR ?10, \
+                 http_version = coalesce(?11, http_version), h2_stream = coalesce(?12, h2_stream) \
+                 WHERE id = ?1 \
                  AND (?8 IS NULL OR state IN ('live', 'intercepted'))",
             )?
             .execute((
@@ -265,6 +280,8 @@ impl<S: BlobSink> Run<S> {
                 update.state.map(FlowState::as_str),
                 dest.map(|d| host_key(&d.host)),
                 update.websocket,
+                update.http_version.map(FlowHttpVersion::as_str),
+                update.h2_stream,
             ))?;
         if changed == 0 {
             if update.state.is_some() {
@@ -628,42 +645,79 @@ impl<S: BlobSink> Run<S> {
             .execute([flow])?)
     }
 
-    fn websocket(&mut self, ws: WsRecord) -> Result<(), Fault> {
-        let at = to_nanos(ws.at);
-        let stored = match ws.payload {
+    fn ws_payload(
+        &mut self,
+        content: BodyContent,
+        observed: Option<u64>,
+        completeness: Completeness,
+        mode: Delivery,
+    ) -> Result<StoredWsPayload, Fault> {
+        let stored = match content {
             BodyContent::Chunks => {
                 return Err(RecordError::BadContent("a WebSocket payload sent as chunks").into());
             }
             BodyContent::Bytes(bytes) => self.sink.put(&bytes)?,
             BodyContent::Stored { hash, len } => self.check_stored(hash, len)?,
         };
-        let (mode, from) = delivery(ws.delivery);
+        let (mode, from) = delivery(mode);
+        Ok(StoredWsPayload {
+            hash: stored.hash,
+            captured: int(stored.captured_len)?,
+            observed: int(observed.map_or(stored.observed_len, |o| o.max(stored.observed_len)))?,
+            completeness: if completeness == Completeness::Complete && stored.truncated {
+                Completeness::Truncated.as_str()
+            } else {
+                completeness.as_str()
+            },
+            delivery: mode,
+            stream_from: opt_int(from)?,
+        })
+    }
+
+    fn websocket(&mut self, ws: WsRecord) -> Result<(), Fault> {
+        let at = to_nanos(ws.at);
+        let stored = self.ws_payload(ws.payload, ws.observed_len, ws.completeness, ws.delivery)?;
+        let received = ws
+            .received_payload
+            .map(|payload| {
+                self.ws_payload(
+                    payload.content,
+                    payload.observed_len,
+                    payload.completeness,
+                    payload.delivery,
+                )
+            })
+            .transpose()?;
+        let received = received.as_ref();
         let flow = int(ws.flow.0)?;
         self.conn
             .prepare_cached(
                 "INSERT INTO ws_messages (flow_id, seq, direction, opcode, at, payload_hash, \
                  payload_captured, payload_observed, payload_completeness, payload_delivery, \
-                 payload_stream_from) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 payload_stream_from, provenance, received_hash, received_captured, \
+                 received_observed, received_completeness, received_delivery, received_stream_from) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             )?
-            .execute((
+            .execute(rusqlite::params![
                 flow,
                 int(ws.seq)?,
                 ws.direction.as_str(),
                 ws.opcode.as_str(),
                 at,
                 &stored.hash.0[..],
-                int(stored.captured_len)?,
-                int(ws
-                    .observed_len
-                    .map_or(stored.observed_len, |o| o.max(stored.observed_len)))?,
-                if ws.completeness == Completeness::Complete && stored.truncated {
-                    Completeness::Truncated.as_str()
-                } else {
-                    ws.completeness.as_str()
-                },
-                mode,
-                opt_int(from)?,
-            ))?;
+                stored.captured,
+                stored.observed,
+                stored.completeness,
+                stored.delivery,
+                stored.stream_from,
+                ws.provenance.as_str(),
+                received.map(|p| &p.hash.0[..]),
+                received.map(|p| p.captured),
+                received.map(|p| p.observed),
+                received.map(|p| p.completeness),
+                received.map(|p| p.delivery),
+                received.and_then(|p| p.stream_from),
+            ])?;
         self.conn
             .prepare_cached("UPDATE flows SET websocket = 1 WHERE id = ?1 AND websocket = 0")?
             .execute([flow])?;

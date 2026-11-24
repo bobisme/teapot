@@ -62,6 +62,15 @@ pub struct DoctorCheck {
     pub fix: Option<String>,
 }
 
+/// Arguments for target diagnostics, reserved for bn-yzb1.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DoctorArgs {
+    /// Optional target URL for diagnostics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
 /// `teapot doctor`.
 #[derive(Debug)]
 pub struct Doctor;

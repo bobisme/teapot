@@ -190,25 +190,23 @@ changes. No warning suppressions were added for the placeholders.
 
 ## Schema v9 and shared types
 
-`schema_m5.rs` asserts `LATEST == 8`, pins migration 8 in the catalog and
-exercises a v7 project migrating to the current schema. bn-24ce will add
-the shared types, backward-compatible defaults and migration 9. In the
-same commit it will transfer the current-version assertion to
+`schema_m5.rs` pins migration 8 in the catalog and exercises a v7 project
+migrating to the current schema. The current-version assertion lives in
 `version_nine_is_the_one_m6_migration` in `crates/teapot-store/tests/schema_m6.rs`.
-That test file will also cover the direct upgrade from a populated v8
-project and `projects verify`.
+That test file also covers the direct upgrade from a populated v8 project
+and the integrity checks used by `projects verify`.
 
 | Shared contract | Where and who fills it |
 |---|---|
 | `Mode::Socks5` and start/config parsing | bn-24ce defines the text and parsing; bn-rii2 serves it and bn-lc16 exposes it to tools. |
-| `HttpVersion::{Http1_0,Http1_1,Http2}`, optional stream id; `flows.http_version`, `flows.h2_stream` | bn-ksw5 and bn-1nh4 record the respective leg; bn-817c handles translation; bn-hty8 uses replay protocol; bn-2ytv exposes protocol and stream id. |
-| WebSocket provenance `relayed`, `edited`, `injected`, `dropped`; received bytes alongside sent bytes in `WsMessage` and `ws_messages` | bn-2f58 records relayed decisions; bn-cad7 records injection; bn-2je8 and bn-q1xx consume it. |
-| Clearance-solve `Origin` and job kind | Stable attribution on records if bn-33km proceeds. |
-| Redacted clearance record, canonical host and egress binding, UA/client hints, acquisition time, cookie names/values; `clearances` table | Defined by bn-24ce, managed by bn-1peh, manual write path in bn-2m4t, reserved job write path in bn-33km. |
-| Connection backend name `native`, `impersonate` | bn-x7lj records native; bn-1mm9 fills the optional variant if the product decision permits it. |
-| `RaceSpec` and `RaceResult` protocol `http1-last-byte`, `http2-single-packet` | bn-24ce preserves old defaults; bn-sp8v owns the native HTTP/2 behavior and accurate evidence. |
-| Optional `doctor` target argument | bn-24ce defines the optional field; bn-yzb1 owns behavior and diagnostics subject to the protocol decision. |
-| `HealthSnapshot` fields for H2 connections/streams, paused WebSocket messages, clearance count | bn-24ce sets serialization defaults; bn-ksw5, bn-1nh4, bn-2f58 and bn-1peh fill counts at their respective boundaries. |
+| `FlowHttpVersion::{Http1_0,Http1_1,Http2}` (`HTTP/1.0`, `HTTP/1.1`, `HTTP/2`), optional `h2_stream`; `flows.http_version`, `flows.h2_stream` | bn-ksw5 and bn-1nh4 record the respective leg; bn-817c handles translation; bn-hty8 uses replay protocol; bn-2ytv exposes protocol and stream id. The existing lossless start-line `HttpVersion` retains its wire representation. |
+| `WsMessage.provenance` (`WsProvenance` with `relayed`, `edited`, `injected`, `dropped`) and `received_payload` (`ws_messages.received_*`) | bn-2f58 records relayed decisions; bn-cad7 records injection; bn-2je8 and bn-q1xx consume them. `payload` is the captured sent body, or the received body for a drop. `received_payload` holds the distinct original body for an edit. |
+| `Origin::ClearanceSolve` and `jobs::CLEARANCE_SOLVE_KIND` (`clearance-solve`) | Stable attribution on records if bn-33km proceeds. |
+| `core::session::Clearance` and `clearances` table, keyed by canonical host, with egress address, User-Agent, client hints, acquisition and optional expiry times, and cookies by name | Defined by bn-24ce, managed by bn-1peh, manual write path in bn-2m4t, reserved job write path in bn-33km. Credential fields use `Secret`; persistence explicitly reads values. |
+| `ConnectionFacts.upstream_backend` (`UpstreamBackend` with `native`, `impersonate`) | bn-x7lj records native; bn-1mm9 fills the optional variant if the product decision permits it. |
+| `RaceSpec.protocol` and `RaceResult.protocol` (`RaceProtocol` with `http1-last-byte`, `http2-single-packet`) | bn-24ce defaults to `http1-last-byte`; bn-sp8v owns the native HTTP/2 behavior and accurate evidence. |
+| `DoctorArgs.target` | bn-24ce defines the optional field; bn-yzb1 registers the type on the command and owns behavior and diagnostics subject to the protocol decision. |
+| `HealthSnapshot.h2_downstream_connections`, `h2_downstream_streams`, `h2_upstream_connections`, `h2_upstream_streams`, `paused_ws_messages` and `clearances` | bn-24ce sets serialization defaults; bn-ksw5, bn-1nh4, bn-2f58 and bn-1peh fill counts at their respective boundaries. |
 
 ## Bones and files
 

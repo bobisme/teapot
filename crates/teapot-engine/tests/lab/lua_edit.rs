@@ -117,6 +117,8 @@ fn snapshot_of(
     request.body = request_body.map(|b| Body::complete_bytes(b.to_vec()));
     FlowSnapshot {
         flow: Flow {
+            http_version: None,
+            h2_stream: None,
             id: FlowId(1),
             state: FlowState::Live,
             origin: Origin::Proxy,

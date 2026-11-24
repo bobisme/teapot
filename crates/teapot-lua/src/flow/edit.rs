@@ -1715,6 +1715,8 @@ mod tests {
     fn snapshot() -> FlowSnapshot {
         FlowSnapshot {
             flow: Flow {
+                http_version: None,
+                h2_stream: None,
                 id: FlowId(9),
                 state: FlowState::Live,
                 origin: Origin::Proxy,

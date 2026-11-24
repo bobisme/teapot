@@ -10,8 +10,8 @@
 //! belongs to another bone is refused at start-up by [`require_built`], the
 //! one seam those bones replace: bn-arg6 turned the `Reverse` arm into
 //! `Ok(())` when its listener branch was built, bn-24i0 did the same for
-//! `Upstream`. Every mode is served now; the seam stays for the next one, so
-//! no listener ever runs in a mode that is not served.
+//! `Upstream`. A reserved listener mode stays refused until its owner
+//! implements it.
 //!
 //! Owner: bn-ouw4. `reverse.rs` is bn-arg6's; upstream mode's dial is
 //! `crate::upstream::proxy` (bn-24i0). M4, notes/m4-layout.md.
@@ -27,7 +27,7 @@ pub mod reverse;
     "{mode} mode is not available yet; use --mode regular, or leave --mode and [proxy] mode unset"
 )]
 pub struct ModeNotBuilt {
-    /// The mode's word: `reverse` or `upstream`.
+    /// The mode's word.
     pub mode: &'static str,
 }
 
@@ -37,12 +37,13 @@ pub struct ModeNotBuilt {
 ///
 /// # Errors
 ///
-/// [`ModeNotBuilt`] for a mode whose behaviour is not built (none today).
+/// [`ModeNotBuilt`] for a mode whose behaviour is not built.
 pub const fn require_built(mode: &Mode) -> Result<(), ModeNotBuilt> {
     match mode {
         // bn-arg6: reverse mode (`reverse`) is served.
         // bn-24i0: upstream proxy mode (`crate::upstream::proxy`) is served.
         Mode::Regular | Mode::Reverse { .. } | Mode::Upstream { .. } => Ok(()),
+        _ => Err(ModeNotBuilt { mode: mode.word() }),
     }
 }
 
@@ -51,7 +52,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_mode_is_served() {
+    fn served_modes_are_accepted_and_socks5_is_reserved() {
         for text in [
             "regular",
             "reverse:https://target",
@@ -60,8 +61,9 @@ mod tests {
             let mode: Mode = text.parse().expect("mode");
             assert_eq!(require_built(&mode), Ok(()), "{text}");
         }
-        // The refusal's text, for the next mode: plain words, no bone.
-        let message = ModeNotBuilt { mode: "next" }.to_string();
+        let refused = require_built(&Mode::Socks5).expect_err("reserved listener");
+        let message = refused.to_string();
+        assert!(message.contains("socks5"), "{message}");
         assert!(message.contains("not available yet"), "{message}");
         assert!(!message.contains("bn-"), "{message}");
     }

@@ -1216,6 +1216,8 @@ mod tests {
         });
         FlowSnapshot {
             flow: Flow {
+                http_version: None,
+                h2_stream: None,
                 id: FlowId(1),
                 state: FlowState::Complete,
                 origin: Origin::Proxy,
