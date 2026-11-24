@@ -165,6 +165,7 @@ fn never() -> Regex {
 pub struct Redactor {
     names: BTreeSet<String>,
     patterns: Vec<Regex>,
+    clearance_identity: bool,
 }
 
 fn normalise(name: &[u8]) -> String {
@@ -195,6 +196,16 @@ impl Redactor {
     {
         self.names
             .extend(names.into_iter().map(|n| normalise(n.as_ref().as_bytes())));
+        self
+    }
+
+    /// Masks the identity-bearing headers whose values came from a clearance:
+    /// `User-Agent` and the `Sec-CH-UA` family. This is intentionally opt-in
+    /// and is selected from flow provenance, so ordinary browser evidence
+    /// under these names remains visible.
+    #[must_use]
+    pub const fn with_clearance_identity(mut self) -> Self {
+        self.clearance_identity = true;
         self
     }
 
@@ -359,6 +370,12 @@ impl Redactor {
     pub fn header_value(&self, name: &[u8], value: &[u8]) -> Option<Vec<u8>> {
         let n = normalise(name);
         let new = match n.as_str() {
+            "user_agent" if self.clearance_identity => mask_if_new(value, || MASK.to_vec()),
+            hint if self.clearance_identity
+                && (hint == "sec_ch_ua" || hint.starts_with("sec_ch_ua_")) =>
+            {
+                mask_if_new(value, || MASK.to_vec())
+            }
             "cookie" => cookie_header(value),
             "set_cookie" => set_cookie_header(value),
             "authorization" | "proxy_authorization" => authorization(value),

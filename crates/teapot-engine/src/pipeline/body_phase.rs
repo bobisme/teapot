@@ -125,6 +125,7 @@ pub(crate) fn run_request_body(
             tags,
             stream: None,
             facts,
+            clearance: None,
         };
         let outcome = stage.request_body(&mut edit);
         if outcome != StageOutcome::Continue {
@@ -184,6 +185,7 @@ pub(crate) fn request_streamed_tags(
             tags: &mut scratch,
             stream: None,
             facts,
+            clearance: None,
         };
         tags.extend(stage.request_streamed(&edit));
     }

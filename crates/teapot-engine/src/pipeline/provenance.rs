@@ -90,6 +90,9 @@ pub struct FlowProvenance {
     origin: Origin,
     parent: Option<FlowId>,
     edit: EditScope,
+    /// True once a clearance supplied outgoing identity. Monotonic: later
+    /// stages and edits cannot make the captured credentials ordinary.
+    clearance: bool,
 }
 
 impl FlowProvenance {
@@ -107,6 +110,7 @@ impl FlowProvenance {
             origin,
             parent: None,
             edit: EditScope::None,
+            clearance: false,
         }
     }
 
@@ -119,6 +123,7 @@ impl FlowProvenance {
             origin,
             parent,
             edit: EditScope::None,
+            clearance: false,
         }
     }
 
@@ -132,6 +137,9 @@ impl FlowProvenance {
     /// entered relayed and no stage changed it.
     #[must_use]
     pub const fn policy(&self) -> Provenance {
+        if self.clearance {
+            return Provenance::ClearanceSent;
+        }
         match (self.entered, self.edit) {
             (Provenance::Relayed, EditScope::None) => Provenance::Relayed,
             _ => Provenance::Originated,
@@ -169,9 +177,17 @@ impl FlowProvenance {
     #[must_use]
     pub const fn spends_unit(&self) -> bool {
         match self.entered {
-            Provenance::Originated => true,
+            Provenance::Originated | Provenance::Clearance | Provenance::ClearanceSent => true,
             Provenance::Relayed => matches!(self.edit, EditScope::Destination),
         }
+    }
+
+    /// Records that a clearance supplied the outgoing identity. Returns true
+    /// only for the first transition, so capture writes one immutable update.
+    pub(crate) const fn note_clearance(&mut self) -> bool {
+        let changed = !self.clearance;
+        self.clearance = true;
+        changed
     }
 
     /// Records that a stage changed the request. Only widens: a smaller
@@ -229,5 +245,17 @@ mod tests {
         assert_eq!(p.policy(), Provenance::Originated);
         assert_eq!(EditScope::Content.tag(), Some(EDITED_CONTENT_TAG));
         assert_eq!(EditScope::None.tag(), None);
+    }
+
+    #[test]
+    fn clearance_is_monotonic_and_keeps_originated_policy() {
+        let mut p = FlowProvenance::originated(Origin::Replay, None);
+        assert!(p.note_clearance());
+        assert_eq!(p.policy(), Provenance::ClearanceSent);
+        assert!(!p.is_relayed());
+        assert!(p.spends_unit());
+        assert!(!p.note_clearance(), "a second mark changes nothing");
+        assert!(!p.note_edit(EditScope::Content));
+        assert_eq!(p.policy(), Provenance::ClearanceSent);
     }
 }

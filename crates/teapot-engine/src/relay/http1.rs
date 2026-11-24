@@ -193,8 +193,14 @@ impl InnerHttp for Http1Loop {
             role: match conn.provenance {
                 Provenance::Relayed => ListenerRole::Main,
                 // bn-241n: inside a tunnel on a job's listener, the job's.
-                Provenance::Originated if ctx.job.is_some() => ctx.role(),
-                Provenance::Originated => ListenerRole::Unknown,
+                Provenance::Originated | Provenance::Clearance | Provenance::ClearanceSent
+                    if ctx.job.is_some() =>
+                {
+                    ctx.role()
+                }
+                Provenance::Originated | Provenance::Clearance | Provenance::ClearanceSent => {
+                    ListenerRole::Unknown
+                }
             },
             first: Vec::new(),
             inside_tunnel: true,

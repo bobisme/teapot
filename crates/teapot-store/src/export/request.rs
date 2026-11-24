@@ -76,8 +76,9 @@ pub fn is_method(method: &[u8]) -> bool {
 pub fn prepare(item: &ExportItem<'_>, options: &ExportOptions) -> Prepared {
     let flow: &Flow = item.flow;
     let (mut msg, _) = exchange(flow, item.bodies, options.view);
-    let redacted = options.redactor.is_some();
-    if let Some(redactor) = &options.redactor {
+    let redactor = options.request_redactor(flow);
+    let redacted = redactor.is_some();
+    if let Some(redactor) = &redactor {
         redactor.message(&mut msg);
     }
     let mut notes: Vec<String> = msg.notes.clone();

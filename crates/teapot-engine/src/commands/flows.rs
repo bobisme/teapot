@@ -706,6 +706,48 @@ fn head_text(first: String, headers: &Headers, cut: &mut bool) -> String {
     out
 }
 
+/// Request headers as `flows show` may expose them. Clearance provenance is
+/// a per-flow fact: mask its cookie and browser-identity values while leaving
+/// ordinary User-Agent evidence on every untagged flow unchanged.
+fn shown_request_headers<'a>(flow: &Flow, headers: &'a Headers, sent: bool) -> Cow<'a, Headers> {
+    let clearance = if sent {
+        flow.provenance.clearance_on_sent()
+    } else {
+        flow.provenance.clearance_on_received()
+    };
+    if !flow.provenance.is_clearance() {
+        return Cow::Borrowed(headers);
+    }
+    let mut masked = headers.clone();
+    let redactor = teapot_store::export::Redactor::standard();
+    if clearance {
+        redactor.with_clearance_identity().headers(&mut masked);
+    } else {
+        redactor.headers(&mut masked);
+    }
+    Cow::Owned(masked)
+}
+
+fn request_head_text(
+    flow: &Flow,
+    first: String,
+    headers: &Headers,
+    sent: bool,
+    cut: &mut bool,
+) -> String {
+    head_text(first, &shown_request_headers(flow, headers, sent), cut)
+}
+
+fn recorded_request_head(flow: &Flow, cut: &mut bool) -> String {
+    request_head_text(
+        flow,
+        request_first_line(&flow.request),
+        &flow.request.headers,
+        false,
+        cut,
+    )
+}
+
 fn request_first_line(r: &Request) -> String {
     r.line.as_ref().map_or_else(
         || "(no request line)".to_owned(),
@@ -1228,7 +1270,13 @@ fn sent_forms(
     let mut head_cut = false;
     if want_request && let Some(sent) = &flow.request_sent {
         if heads {
-            let head = head_text(request_first_line(sent), &sent.headers, &mut head_cut);
+            let head = request_head_text(
+                flow,
+                request_first_line(sent),
+                &sent.headers,
+                true,
+                &mut head_cut,
+            );
             if detail.request_head.as_ref() != Some(&head) {
                 detail.request_sent_head = Some(head);
             }
@@ -1371,11 +1419,7 @@ fn show(
     let mut advice = super::sessions_capture::login_seen(&reader, &flow, &mut detail); // bn-17hn
     let mut head_cut = false;
     if want_request && heads {
-        detail.request_head = Some(head_text(
-            request_first_line(&flow.request),
-            &flow.request.headers,
-            &mut head_cut,
-        ));
+        detail.request_head = Some(recorded_request_head(&flow, &mut head_cut));
     }
     if want_request && bodies {
         let v = match &flow.request.body {
@@ -1691,7 +1735,7 @@ fn export_flows(
         ExportPart::Response => RawPart::Response,
         ExportPart::ResponseSent => RawPart::ResponseSent,
     };
-    let redacted = options.redactor.is_some();
+    let redacted = items.iter().any(|item| options.redacts(item.flow));
     let rendered = export::render(format, &items, &options).map_err(|e| export_error(&e))?;
     if redacted {
         let masked = count_masks(&rendered.bytes);
@@ -1699,7 +1743,7 @@ fn export_flows(
             AdviceLevel::Info,
             "redacted",
             format!(
-                "redacted: {masked} value(s) in the {} export of {} flow(s) are masked as [REDACTED] (the same value can be masked more than once); --no-redact keeps them",
+                "redacted: {masked} value(s) in the {} export of {} flow(s) are masked as [REDACTED] (the same value can be masked more than once); --no-redact keeps ordinary captured credentials, but clearance-bound identity stays masked",
                 format.as_str(),
                 ids.len()
             ),

@@ -263,7 +263,8 @@ impl<S: BlobSink> Run<S> {
                 "UPDATE flows SET scheme = coalesce(?2, scheme), host = coalesce(?3, host), \
                  port = coalesce(?4, port), connection = coalesce(?5, connection), \
                  server_chain_hash = CASE WHEN ?5 IS NULL THEN server_chain_hash ELSE ?6 END, \
-                 provenance = coalesce(?7, provenance), state = coalesce(?8, state), \
+                 provenance = CASE WHEN provenance IN ('clearance', 'clearance-sent') THEN provenance \
+                 ELSE coalesce(?7, provenance) END, state = coalesce(?8, state), \
                  host_rev = coalesce(?9, host_rev), websocket = websocket OR ?10, \
                  http_version = coalesce(?11, http_version), h2_stream = coalesce(?12, h2_stream) \
                  WHERE id = ?1 \
@@ -726,6 +727,15 @@ impl<S: BlobSink> Run<S> {
 
     fn annotate(&self, note: &Annotation) -> Result<(), Fault> {
         let flow = int(note.flow.0)?;
+        if matches!(
+            &note.change,
+            AnnotationChange::AddTag(tag) | AnnotationChange::RemoveTag(tag)
+                if tag.starts_with(teapot_core::session::CLEARANCE_TAG_PREFIX)
+        ) {
+            return Err(Fault::Reject(
+                "clearance provenance is immutable and cannot be changed as a flow tag".to_owned(),
+            ));
+        }
         let changed = match &note.change {
             AnnotationChange::AddTag(tag) => self
                 .conn

@@ -108,6 +108,11 @@ pub struct Hop {
     pub elapsed: Duration,
     /// The tags put on the flow.
     pub tags: Vec<String>,
+    /// Whether the hop's outgoing identity came from the clearance store.
+    /// Kept out of command serialization; the stored flow provenance is the
+    /// durable public record.
+    #[serde(skip)]
+    pub(crate) clearance: bool,
     /// bn-175c: the response was a challenge, not an answer to compare
     /// (`crate::challenge`); the flow is tagged `challenge` too. A job counts
     /// it per host (`challenge::HostBlocks`). An `egress-blocked` connect
@@ -221,6 +226,10 @@ pub enum SendError {
     /// The request cannot be written as one unambiguous HTTP/1 message.
     #[error("the request cannot be sent: {0}; nothing was sent")]
     Unsendable(String),
+    /// A per-hop request editor (session or clearance) refused before the
+    /// request was admitted or written.
+    #[error(transparent)]
+    Hook(#[from] super::HookRefusal),
     /// The destination's host is not a name or an address teapot can
     /// connect to.
     #[error("the destination host {0:?} cannot be connected to; nothing was sent")]
@@ -377,6 +386,7 @@ impl From<&SendError> for CommandError {
                     "edit the request (--set-body) or send a new one with teapot requests send",
                 )),
             SendError::Unsendable(_) => Self::usage("request-unsendable", error.to_string()),
+            SendError::Hook(refusal) => Self::refused(refusal.code, refusal.message.clone()),
             SendError::Destination(_) => Self::usage("destination-unusable", error.to_string()),
             SendError::Admission(refused) => refused.clone().into(),
             SendError::Gate(refusal) => Self::from(&**refusal),

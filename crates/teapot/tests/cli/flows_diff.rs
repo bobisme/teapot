@@ -13,7 +13,7 @@ use std::process::{Command, Output, Stdio};
 use serde_json::Value;
 
 use crate::exit_codes::{code, stderr, stdout};
-use crate::flows::{Spec, project, spec};
+use crate::flows::{Spec, flow, project, spec, store_flows};
 
 fn run(root: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_teapot"))
@@ -99,6 +99,137 @@ fn json_is_the_whole_structured_diff() {
     assert_eq!(changes[0]["after"], "-1");
     assert!(diff["request"]["headers"].is_object());
     insta::assert_json_snapshot!("replay_json", value);
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one matrix keeps every clearance provenance and diff view paired"
+)]
+fn clearance_bound_identity_is_masked_in_every_diff_mode_and_ordinary_ua_remains() {
+    const COOKIE_A: &str = "DIFF-clearance-cookie-a";
+    const COOKIE_B: &str = "DIFF-clearance-cookie-b";
+    const AGENT_A: &str = "DIFF-clearance-agent-a";
+    const AGENT_B: &str = "DIFF-clearance-agent-b";
+    const HINT_A: &str = "DIFF-clearance-hint-a";
+    const HINT_B: &str = "DIFF-clearance-hint-b";
+    const ORDINARY_A: &str = "DIFF-ordinary-client-a";
+    const ORDINARY_B: &str = "DIFF-ordinary-client-b";
+
+    let clearance = |cookie: &str, agent: &str, hint: &str| {
+        let mut flow = flow(Spec {
+            request_headers: vec![
+                (b"host".to_vec(), b"api.example.com".to_vec()),
+                (
+                    b"cookie".to_vec(),
+                    format!("cf_clearance={cookie}").into_bytes(),
+                ),
+                (b"user-agent".to_vec(), agent.as_bytes().to_vec()),
+                (b"sec-ch-ua".to_vec(), hint.as_bytes().to_vec()),
+            ],
+            ..spec("/clearance-diff")
+        });
+        flow.request_sent = Some(flow.request.clone());
+        flow.provenance = teapot_core::flow::Provenance::Clearance;
+        flow.annotations.tags.insert("edited-content".to_owned());
+        flow
+    };
+    let flows = [
+        clearance(COOKIE_A, AGENT_A, HINT_A),
+        clearance(COOKIE_B, AGENT_B, HINT_B),
+    ];
+    let (_tmp, root) = store_flows(&flows);
+    let clearance_markers = [COOKIE_A, COOKIE_B, AGENT_A, AGENT_B, HINT_A, HINT_B];
+
+    for args in [
+        &["flows", "diff", "1", "2"][..],
+        &["flows", "diff", "1", "2", "--json"],
+        &["flows", "diff", "1", "2", "--raw"],
+        &["flows", "diff", "1", "2", "--part", "headers"],
+    ] {
+        let out = run(&root, args);
+        assert_eq!(code(&out), 0, "{args:?}: {}", stderr(&out));
+        let shown = stdout(&out);
+        for marker in clearance_markers {
+            assert!(!shown.contains(marker), "{args:?}: {shown}");
+        }
+    }
+
+    for args in [
+        &["flows", "diff", "1", "2", "--original"][..],
+        &["flows", "diff", "1", "2", "--original", "--json"],
+    ] {
+        let out = run(&root, args);
+        assert_eq!(code(&out), 0, "{args:?}: {}", stderr(&out));
+        let shown = stdout(&out);
+        for marker in clearance_markers {
+            assert!(!shown.contains(marker), "{args:?}: {shown}");
+        }
+    }
+
+    let pipeline = |client: &str, cookie: &str, agent: &str, hint: &str| {
+        let mut flow = flow(Spec {
+            request_headers: vec![
+                (b"host".to_vec(), b"api.example.com".to_vec()),
+                (b"cookie".to_vec(), b"ordinary=value".to_vec()),
+                (b"user-agent".to_vec(), client.as_bytes().to_vec()),
+            ],
+            ..spec("/pipeline-clearance-diff")
+        });
+        let mut sent = flow.request.clone();
+        sent.headers
+            .set(b"cookie", format!("cf_clearance={cookie}").into_bytes());
+        sent.headers.set(b"user-agent", agent.as_bytes().to_vec());
+        sent.headers.set(b"sec-ch-ua", hint.as_bytes().to_vec());
+        flow.request_sent = Some(sent);
+        flow.provenance = teapot_core::flow::Provenance::ClearanceSent;
+        flow.annotations.tags.insert("edited-content".to_owned());
+        flow
+    };
+    let (_tmp, root) = store_flows(&[
+        pipeline(ORDINARY_A, COOKIE_A, AGENT_A, HINT_A),
+        pipeline(ORDINARY_B, COOKIE_B, AGENT_B, HINT_B),
+    ]);
+    for args in [
+        &["flows", "diff", "1", "2"][..],
+        &["flows", "diff", "1", "2", "--json"],
+    ] {
+        let shown = stdout(&run(&root, args));
+        for marker in clearance_markers {
+            assert!(!shown.contains(marker), "{args:?}: {shown}");
+        }
+    }
+    for args in [
+        &["flows", "diff", "1", "2", "--original"][..],
+        &["flows", "diff", "1", "2", "--original", "--json"],
+    ] {
+        let shown = stdout(&run(&root, args));
+        assert!(shown.contains(ORDINARY_A), "{args:?}: {shown}");
+        assert!(shown.contains(ORDINARY_B), "{args:?}: {shown}");
+        assert!(!shown.contains("ordinary=value"), "{args:?}: {shown}");
+    }
+
+    let ordinary = |agent: &str| {
+        let mut flow = flow(Spec {
+            request_headers: vec![
+                (b"host".to_vec(), b"api.example.com".to_vec()),
+                (b"user-agent".to_vec(), agent.as_bytes().to_vec()),
+            ],
+            ..spec("/ordinary-diff")
+        });
+        flow.request_sent = Some(flow.request.clone());
+        flow.annotations.tags.insert("edited-content".to_owned());
+        flow
+    };
+    let (_tmp, root) = store_flows(&[ordinary(ORDINARY_A), ordinary(ORDINARY_B)]);
+    for args in [
+        &["flows", "diff", "1", "2", "--original"][..],
+        &["flows", "diff", "1", "2", "--original", "--json"],
+    ] {
+        let shown = stdout(&run(&root, args));
+        assert!(shown.contains(ORDINARY_A), "{args:?}: {shown}");
+        assert!(shown.contains(ORDINARY_B), "{args:?}: {shown}");
+    }
 }
 
 #[test]

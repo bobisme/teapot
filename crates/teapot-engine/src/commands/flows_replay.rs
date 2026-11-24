@@ -261,6 +261,36 @@ pub(crate) fn destination(id: FlowId, flow: &Flow) -> Result<Destination, Comman
     })
 }
 
+const fn has_clearance_provenance(flow: &Flow) -> bool {
+    flow.provenance.is_clearance()
+}
+
+/// The parsed replay base. Clearance-tagged captures are credentials from a
+/// previous send, not input identity for a new send, so live managers rebuild
+/// them after edits.
+pub(crate) fn replay_source(flow: &Flow) -> teapot_core::flow::Request {
+    let mut source = flow.request.clone();
+    if has_clearance_provenance(flow) {
+        teapot_core::session::strip_clearance_identity(&mut source.headers);
+    }
+    source
+}
+
+/// Refuses exact stored bytes when they contain a prior clearance identity;
+/// parsed replay is the only path that can re-run current lifecycle checks.
+pub(crate) fn check_as_sent_clearance(id: FlowId, flow: &Flow) -> Result<(), CommandError> {
+    if !has_clearance_provenance(flow) {
+        return Ok(());
+    }
+    Err(CommandError::usage(
+        "clearance-as-sent",
+        format!(
+            "flow {id} is clearance-bound, so its stored bytes cannot be replayed without bypassing current expiry, revocation and egress checks"
+        ),
+    )
+    .with_fix(format!("teapot flows replay {id}")))
+}
+
 /// The stored request with the edits applied.
 fn edited(
     reader: &FlowReader,
@@ -298,8 +328,15 @@ fn edited(
         Some(BodyRef::Hash(_)) => stored_body(reader, id, MessageKind::Request)?,
         _ => None,
     };
+    // A clearance-tagged originated flow contains the identity that was
+    // applied on its old send. Never use those captured values as replay
+    // input: revocation, expiry, GC or a restart may mean there is no current
+    // record to overwrite them. Strip first, then let explicit command edits
+    // add ordinary values and let SessionSend re-resolve live session and
+    // clearance state immediately before every hop.
+    let source = replay_source(flow);
     let edited = list
-        .apply(&flow.request, stored.as_deref(), &ApplyOptions::default())
+        .apply(&source, stored.as_deref(), &ApplyOptions::default())
         .map_err(|e| match &e.kind {
             ApplyErrorKind::Incomplete(body) => incomplete(body.completeness),
             _ => invalid(&e),
@@ -307,7 +344,7 @@ fn edited(
     let notes = edited.notes.iter().map(ToString::to_string).collect();
     let destination = Destination::edited(
         &destination(id, flow)?,
-        &flow.request,
+        &source,
         &edited.request,
         HostEdit::HeaderOnly,
     );
@@ -347,6 +384,7 @@ pub(crate) fn build(
         });
     }
     if args.as_sent {
+        check_as_sent_clearance(id, flow)?;
         return raw_stored(reader, id, flow);
     }
     edited(reader, id, flow, args)

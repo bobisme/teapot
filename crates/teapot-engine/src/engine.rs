@@ -519,6 +519,9 @@ pub struct EngineCtx {
     /// Configured modes and live host overrides for outbound HTTP.
     pub backends: Arc<crate::upstream::backend::BackendChoice>,
     // bn-1peh: Clearance store lifecycle.
+    /// Project-wide exact-host clearances. Their credential and egress
+    /// values have no status or debug representation.
+    pub clearances: crate::clearance::Clearances,
     // bn-2f58: WebSocket intercept queue lifecycle.
     // bn-rii2: SOCKS listener lifecycle.
     // bn-1nh4: Native upstream HTTP/2 pool lifecycle.
@@ -651,6 +654,7 @@ impl EngineCtx {
         health.paused_ws_messages =
             Some(u64::try_from(self.intercept.queue().websocket_len()).unwrap_or(u64::MAX));
         // bn-1peh: Clearance count, without values.
+        health.clearances = Some(self.clearances.count());
         // bn-vqs4: Drawn and used request accounting.
         health
     }
@@ -1178,7 +1182,7 @@ pub fn run(
         })
     };
     let lua = start_lua();
-    let installed = crate::pipeline::installed::Installed {
+    let mut installed = crate::pipeline::installed::Installed {
         rules: crate::rules::stage::RulesStage::new(rules.clone(), gate.scope().clone())
             .with_noise(noise_source.clone()),
         // bn-1he: the intercept stage.
@@ -1270,6 +1274,8 @@ pub fn run(
     // M6 (notes/m6-layout.md): start-up before EngineCtx assembly.
     // bn-x7lj: Shared backend choice and native backend.
     // bn-1peh: Clearance store lifecycle.
+    let clearances = crate::clearance::start(&project, capture.clone(), clock.clone());
+    installed.session = installed.session.with_clearances(clearances.clone());
     // bn-2f58: WebSocket intercept queue lifecycle.
     // bn-rii2: SOCKS listener lifecycle.
     let socks_dispatch = match &listener_mode {
@@ -1378,7 +1384,8 @@ pub fn run(
         // bn-1woy: the jobs.
         jobs,
         // bn-wef0: the sessions.
-        sessions: crate::sessions::SessionSend::new(replay, sessions),
+        sessions: crate::sessions::SessionSend::new(replay, sessions)
+            .with_clearances(clearances.clone()),
 
         // bn-17hn: a waiting `sessions capture`.
 
@@ -1395,6 +1402,7 @@ pub fn run(
         // bn-x7lj: Shared backend choice and native backend.
         backends,
         // bn-1peh: Clearance store lifecycle.
+        clearances,
         // bn-2f58: WebSocket intercept queue lifecycle.
         // bn-rii2: SOCKS listener lifecycle.
         // bn-1nh4: Native upstream HTTP/2 pool lifecycle.

@@ -404,8 +404,10 @@ fn entry(item: &ExportItem<'_>, options: &ExportOptions) -> Result<Value, Export
     let resp_sizes = resp.as_ref().map(sizes);
     let mut notes = Vec::new();
     let mut error = flow.error.clone();
-    if let Some(redactor) = &options.redactor {
+    if let Some(redactor) = options.request_redactor(flow) {
         redactor.message(&mut req);
+    }
+    if let Some(redactor) = options.redactor_for_flow(flow) {
         if let Some(resp) = &mut resp {
             redactor.message(resp);
         }
@@ -457,7 +459,7 @@ fn entry(item: &ExportItem<'_>, options: &ExportOptions) -> Result<Value, Export
     teapot.insert("flow".into(), flow.id.0.into());
     teapot.insert("state".into(), flow.state.as_str().into());
     teapot.insert("origin".into(), flow.origin.as_str().into());
-    teapot.insert("redacted".into(), options.redactor.is_some().into());
+    teapot.insert("redacted".into(), options.redacts(flow).into());
     teapot.insert("error".into(), error.into());
     teapot.insert(
         "anomalies".into(),
@@ -511,7 +513,7 @@ pub fn render(items: &[ExportItem<'_>], options: &ExportOptions) -> Result<Rende
             );
         }
     }
-    let comment = if options.redactor.is_some() {
+    let comment = if items.iter().any(|item| options.redacts(item.flow)) {
         "redacted: cookies, authorization, sensitive fields and parameters, and secret formats are masked as [REDACTED]"
     } else {
         "complete: not redacted"

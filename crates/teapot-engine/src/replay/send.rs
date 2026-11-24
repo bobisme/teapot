@@ -27,8 +27,9 @@
 //!   that becomes a `GET` loses its body and the headers describing it.
 //! - the headers: the current request's, with `Host` set to the new
 //!   authority. To another origin (scheme, host or port), `Authorization`,
-//!   `Cookie` and `Proxy-Authorization` are removed, so credentials are not
-//!   carried to a host the operator did not name.
+//!   `Cookie` and `Proxy-Authorization` are removed. When the completed hop
+//!   was clearance-bound, its User-Agent and client hints are removed too;
+//!   the next hop may receive only the new destination's live clearance.
 //!
 //! Owner: bn-2gv.
 
@@ -43,8 +44,8 @@ use teapot_core::codec::event::Event;
 use teapot_core::codec::framing::Framing;
 use teapot_core::codec::reader::{MessageReader, Step};
 use teapot_core::flow::{
-    Completeness, ConnectionFacts, Delivery, Destination, FlowState, Headers, HttpVersion, Request,
-    RequestLine, Response, Scheme, Timing, WireBytes,
+    Completeness, ConnectionFacts, Delivery, Destination, FlowState, Headers, HttpVersion,
+    Provenance, Request, RequestLine, Response, Scheme, Timing, WireBytes,
 };
 use teapot_core::names::canonical::{WireHost, canonicalize_server_name};
 use teapot_store::budget::CaptureHandle;
@@ -245,6 +246,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             prepared,
             destination,
             provenance,
+            clearance,
             tags,
             keep,
             job,
@@ -339,7 +341,11 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 http_version: None,
                 h2_stream: None,
                 origin: provenance.origin(),
-                provenance: provenance.policy(),
+                provenance: if clearance {
+                    Provenance::Clearance
+                } else {
+                    provenance.policy()
+                },
                 parent: provenance.parent(),
                 started_at: now,
                 destination: Some(destination.clone()),
@@ -351,9 +357,10 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             rec.tag(cx, UNBOUND_TAG).await;
         }
         // bn-wef0: the session it was sent as and the job it was sent for.
-        if let Some(hook) = session {
-            rec.put(cx, CaptureEvent::Session(hook.0.name().to_owned()))
-                .await;
+        if let Some(hook) = session
+            && let Some(name) = hook.0.name()
+        {
+            rec.put(cx, CaptureEvent::Session(name.to_owned())).await;
         }
         if let Some(job) = job.filter(|j| j.0 > 0) {
             rec.put(cx, CaptureEvent::Job(job.0)).await;
@@ -623,6 +630,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             sent_bytes: written as u64,
             elapsed: Duration::from_nanos(cx.now().as_nanos().saturating_sub(started.as_nanos())),
             tags: rec.tags,
+            clearance,
             blocked: challenge.map(crate::challenge::Blocked::from),
             location,
             released_at,
@@ -853,7 +861,15 @@ pub(super) fn redirect(
         return None;
     }
     let location = last.location.as_deref()?;
-    Some(next_hop(status, location, current, destination, now))
+    let clearance_applied = last.clearance;
+    Some(next_hop(
+        status,
+        location,
+        current,
+        destination,
+        clearance_applied,
+        now,
+    ))
 }
 
 fn next_hop(
@@ -861,6 +877,7 @@ fn next_hop(
     location: &str,
     current: &Prepared,
     destination: &Destination,
+    clearance_applied: bool,
     now: OffsetDateTime,
 ) -> Result<Next, SendError> {
     let unreadable = || {
@@ -897,6 +914,9 @@ fn next_hop(
     {
         for name in [&b"authorization"[..], b"cookie", b"proxy-authorization"] {
             headers.remove_all(name);
+        }
+        if clearance_applied {
+            teapot_core::session::strip_clearance_identity(&mut headers);
         }
     }
     let authority = authority_of(&next);
@@ -1041,12 +1061,37 @@ fn split_authority(authority: &str) -> Option<(&str, Option<&str>)> {
 mod tests {
     use super::*;
 
+    const TEST_TIME: OffsetDateTime = time::macros::datetime!(2026-11-23 0:00 UTC);
+
     fn dest(scheme: Scheme, host: &str, port: u16) -> Destination {
         Destination {
             scheme,
             host: host.to_owned(),
             port,
         }
+    }
+
+    fn redirect_source() -> Prepared {
+        let mut headers = Headers::new();
+        headers.push("Host", "app.example.test");
+        headers.push("Cookie", "cf_clearance=redirect-cookie");
+        headers.push("User-Agent", "redirect-agent");
+        headers.push("Sec-CH-UA", "redirect-hint");
+        headers.push("Accept", "text/plain");
+        let request = Request {
+            line: Some(RequestLine {
+                method: WireBytes::from("GET"),
+                target: WireBytes::from("/start"),
+                version: HttpVersion::Http11,
+            }),
+            headers,
+            body: None,
+            trailers: None,
+            raw_head: WireBytes::default(),
+            anomalies: Vec::new(),
+            timing: Timing::starting(TEST_TIME),
+        };
+        prepare_request(&request, None, TEST_TIME).expect("prepare")
     }
 
     #[test]
@@ -1100,5 +1145,70 @@ mod tests {
         assert_eq!(authority_of(&dest(Scheme::Http, "h", 80)), "h");
         assert_eq!(authority_of(&dest(Scheme::Https, "h", 80)), "h:80");
         assert_eq!(authority_of(&dest(Scheme::Https, "::1", 443)), "[::1]");
+    }
+
+    #[test]
+    fn clearance_redirect_identity_stays_same_host_and_is_stripped_cross_host() {
+        let current = redirect_source();
+        let here = dest(Scheme::Https, "app.example.test", 443);
+        let same = next_hop(302, "/same", &current, &here, true, TEST_TIME).expect("same host");
+        for name in [b"cookie".as_slice(), b"user-agent", b"sec-ch-ua"] {
+            assert!(same.prepared.given.headers.contains(name), "{name:?}");
+        }
+
+        let cross = next_hop(
+            302,
+            "https://other.example.test/next",
+            &current,
+            &here,
+            true,
+            TEST_TIME,
+        )
+        .expect("cross host");
+        for name in [b"cookie".as_slice(), b"user-agent", b"sec-ch-ua"] {
+            assert!(!cross.prepared.given.headers.contains(name), "{name:?}");
+        }
+        assert_eq!(
+            cross.prepared.given.headers.get(b"accept"),
+            Some(&b"text/plain"[..])
+        );
+    }
+
+    #[test]
+    fn ordinary_redirect_identity_remains_visible_but_https_downgrade_is_scrubbed() {
+        let current = redirect_source();
+        let here = dest(Scheme::Https, "app.example.test", 443);
+        let ordinary = next_hop(
+            302,
+            "https://other.example.test/next",
+            &current,
+            &here,
+            false,
+            TEST_TIME,
+        )
+        .expect("ordinary cross host");
+        assert!(!ordinary.prepared.given.headers.contains(b"cookie"));
+        assert_eq!(
+            ordinary.prepared.given.headers.get(b"user-agent"),
+            Some(&b"redirect-agent"[..])
+        );
+        assert_eq!(
+            ordinary.prepared.given.headers.get(b"sec-ch-ua"),
+            Some(&b"redirect-hint"[..])
+        );
+
+        let downgrade = next_hop(
+            302,
+            "http://app.example.test/next",
+            &current,
+            &here,
+            true,
+            TEST_TIME,
+        )
+        .expect("downgrade parsed");
+        assert_eq!(downgrade.destination.scheme, Scheme::Http);
+        for name in [b"cookie".as_slice(), b"user-agent", b"sec-ch-ua"] {
+            assert!(!downgrade.prepared.given.headers.contains(name), "{name:?}");
+        }
     }
 }

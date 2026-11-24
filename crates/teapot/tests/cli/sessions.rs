@@ -27,6 +27,29 @@ use crate::flows::project;
 const COOKIE_MARK: &str = "MARK-cookie-7c1e9a";
 const HEADER_MARK: &str = "MARK-header-4d2b8f";
 const SECRET_MARK: &str = "MARK-secret-91a3c5";
+const CLEARANCE_MARK: &str = "MARK-clearance-a8e4d1";
+
+fn add_clearance(root: &Path) {
+    let dir = ProjectDir::new(root);
+    let acquired = dir.acquire("sessions-clearance-test").expect("project");
+    let conn = teapot_store::open::open_write(&dir, &acquired.lock).expect("write");
+    teapot_store::clearances::replace(
+        &conn,
+        teapot_core::session::Clearance {
+            host: "app.example.test".to_owned(),
+            cookies: std::collections::BTreeMap::from([(
+                "cf_clearance".to_owned(),
+                teapot_core::session::Secret::new(CLEARANCE_MARK),
+            )]),
+            user_agent: teapot_core::session::Secret::new("Clearance-Agent/1"),
+            client_hints: std::collections::BTreeMap::new(),
+            earned_at: time::OffsetDateTime::from_unix_timestamp(10).expect("time"),
+            expires_at: None,
+            egress: "192.0.2.44".parse().expect("egress"),
+        },
+    )
+    .expect("clearance");
+}
 
 /// Runs `args --project root` with `stdin` as standard input.
 fn run_with(root: &Path, args: &[&str], stdin: Option<&str>, json: bool) -> Output {
@@ -261,15 +284,14 @@ fn every_verb_in_text_and_json() {
         2,
         "{list}"
     );
-    insta::assert_snapshot!(
-        "show_text",
-        steady(&root, &text(&root, &["sessions", "show", "alice"], 0))
-    );
+    add_clearance(&root);
+    let show_text = steady(&root, &text(&root, &["sessions", "show", "alice"], 0));
+    assert!(!show_text.contains(CLEARANCE_MARK), "{show_text}");
+    insta::assert_snapshot!("show_text", show_text);
     let show = json(&root, &["sessions", "show", "alice"], 0);
-    insta::assert_snapshot!(
-        "show_json",
-        steady(&root, &serde_json::to_string_pretty(&show).expect("json"))
-    );
+    let show_json = steady(&root, &serde_json::to_string_pretty(&show).expect("json"));
+    assert!(!show_json.contains(CLEARANCE_MARK), "{show_json}");
+    insta::assert_snapshot!("show_json", show_json);
 
     // The edit path: origins and the login macro.
     let set = json(

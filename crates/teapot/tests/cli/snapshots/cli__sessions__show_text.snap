@@ -2,6 +2,7 @@
 source: crates/teapot/tests/cli/sessions.rs
 expression: "steady(&root, &text(&root, &[\"sessions\", \"show\", \"alice\"], 0))"
 ---
+clearances       app.example.test
 cookies          (domain=app.example.test, expires=-, host_only=true, http_only=false, name=sid, path=/, secure=false)
 created_at       <time>
 csrf_tokens      0

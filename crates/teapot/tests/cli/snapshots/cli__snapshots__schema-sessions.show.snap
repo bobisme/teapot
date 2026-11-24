@@ -278,6 +278,16 @@ expression: pretty(schema)
       "SessionInfo": {
         "description": "One session as `show` prints it: names, counts, origins and state.",
         "properties": {
+          "clearances": {
+            "description": "Exact hosts with a non-expired project clearance available to later\nsends. Host names only: cookie, client-hint and egress values are\nnever exposed. Absent in responses from older engines.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "cookies": {
             "description": "The cookies, with domain and expiry and never a value.",
             "items": {

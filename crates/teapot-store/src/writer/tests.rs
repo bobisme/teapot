@@ -582,6 +582,42 @@ fn a_record_that_does_not_fit_is_rejected_alone() {
 }
 
 #[test]
+fn annotation_protocol_cannot_spoof_or_remove_clearance_provenance() {
+    let (_tmp, dir, acquired) = project();
+    let writer =
+        Writer::start(&dir, &acquired.lock, config(), BlobConfig::default()).expect("start");
+    let tx = writer.sender();
+    let id = tx.start_flow_blocking(start()).expect("start");
+    for change in [
+        AnnotationChange::AddTag("clearance:api.example.test".to_owned()),
+        AnnotationChange::RemoveTag("clearance:api.example.test".to_owned()),
+    ] {
+        tx.send_blocking(Record::Annotate(Annotation { flow: id, change }))
+            .expect("queued");
+    }
+    wait_until("reserved tag rejections", || {
+        writer.stats().rejected_records == 2
+    });
+    let stats = writer.stats();
+    assert!(
+        stats
+            .last_rejection
+            .as_deref()
+            .is_some_and(|reason| reason.contains("immutable")),
+        "{stats:?}"
+    );
+    writer.shutdown().expect("shutdown");
+    let conn = open_read(&dir).expect("reader");
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT count(*) FROM flow_tags WHERE tag LIKE 'clearance:%'"
+        ),
+        0
+    );
+}
+
+#[test]
 fn records_of_each_flow_apply_in_order_across_many_senders() {
     let (_tmp, dir, acquired) = project();
     let writer = Writer::start(

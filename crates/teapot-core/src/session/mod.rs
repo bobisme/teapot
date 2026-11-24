@@ -85,7 +85,7 @@ use std::net::IpAddr;
 use time::OffsetDateTime;
 
 use crate::cookie::Jar;
-use crate::flow::FlowId;
+use crate::flow::{FlowId, Headers};
 
 /// Most sessions in one project (each has one jar).
 pub const MAX_SESSIONS: usize = 256;
@@ -186,6 +186,41 @@ pub struct Clearance {
     pub egress: IpAddr,
 }
 
+/// Legacy flow-tag prefix used before clearance provenance moved into the
+/// immutable flow record. The suffix is its canonical host.
+///
+/// New tags with this prefix are reserved and rejected. Readers recognize an
+/// old stored tag only to migrate the loaded flow fail-closed; no runtime
+/// authorization or redaction decision trusts an ordinary annotation.
+pub const CLEARANCE_TAG_PREFIX: &str = "clearance:";
+
+/// True when `tag` has the reserved legacy clearance-provenance spelling.
+#[must_use]
+pub fn is_clearance_tag(tag: &str) -> bool {
+    tag.strip_prefix(CLEARANCE_TAG_PREFIX)
+        .is_some_and(|host| !host.is_empty())
+}
+
+/// Removes identity values known to have come from a clearance before a
+/// stored request is replayed or redirected to another origin.
+///
+/// The whole `Cookie` field is removed because a revoked or expired record no
+/// longer provides the names needed to split an old clearance cookie from
+/// other captured cookies. The current session and clearance managers may
+/// then rebuild the request from their live state. Ordinary untagged requests
+/// never call this helper.
+pub fn strip_clearance_identity(headers: &mut Headers) {
+    headers.retain(|header| {
+        let name = header.name();
+        !header.is(b"cookie")
+            && !header.is(b"user-agent")
+            && !name.eq_ignore_ascii_case(b"sec-ch-ua")
+            && !name
+                .get(..b"sec-ch-ua-".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"sec-ch-ua-"))
+    });
+}
+
 impl fmt::Debug for Clearance {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Clearance")
@@ -219,6 +254,30 @@ fn clearance_debug_omits_all_identity_values() {
             assert!(!shown.contains(value), "{shown}");
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn clearance_identity_strip_is_narrow_and_case_insensitive() {
+    let mut headers = Headers::new();
+    headers.push("Cookie", "sid=one; cf_clearance=marker");
+    headers.push("USER-AGENT", "clearance-agent");
+    headers.push("Sec-CH-UA", "hint");
+    headers.push("sec-ch-ua-platform", "platform");
+    headers.push("Sec-CH-UA2", "not-a-client-hint-family-member");
+    headers.push("Accept", "text/plain");
+
+    strip_clearance_identity(&mut headers);
+
+    assert!(!headers.contains(b"cookie"));
+    assert!(!headers.contains(b"user-agent"));
+    assert!(!headers.contains(b"sec-ch-ua"));
+    assert!(!headers.contains(b"sec-ch-ua-platform"));
+    assert_eq!(
+        headers.get(b"sec-ch-ua2"),
+        Some(&b"not-a-client-hint-family-member"[..])
+    );
+    assert_eq!(headers.get(b"accept"), Some(&b"text/plain"[..]));
 }
 
 /// Why a session, or a part of one, was refused. Never carries a secret

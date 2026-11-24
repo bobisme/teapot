@@ -68,6 +68,25 @@ fn compared(flow: &Flow, original: bool) -> (Flow, bool) {
     if sent && let Some(request) = &flow.request_sent {
         out.request.clone_from(request);
     }
+    let clearance = if sent {
+        flow.provenance.clearance_on_sent()
+    } else {
+        flow.provenance.clearance_on_received()
+    };
+    if flow.provenance.is_clearance() {
+        // Diff has no credential-value opt-in. Mask the cookie on either
+        // request form. Real originated sends record both Request and
+        // RequestSent after hook application, while job-listener captures
+        // mark only RequestSent. Ordinary received User-Agent stays evidence.
+        let redactor = teapot_store::export::Redactor::standard();
+        if clearance {
+            redactor
+                .with_clearance_identity()
+                .headers(&mut out.request.headers);
+        } else {
+            redactor.headers(&mut out.request.headers);
+        }
+    }
     (out, sent)
 }
 

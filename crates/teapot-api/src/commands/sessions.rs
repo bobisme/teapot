@@ -311,6 +311,11 @@ pub struct SessionInfo {
     pub headers: Vec<String>,
     /// The names of its secrets.
     pub secrets: Vec<String>,
+    /// Exact hosts with a non-expired project clearance available to later
+    /// sends. Host names only: cookie, client-hint and egress values are
+    /// never exposed. Absent in responses from older engines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearances: Option<Vec<String>>,
     /// How many CSRF tokens it tracks.
     pub csrf_tokens: u64,
     /// The macro that logs it in.

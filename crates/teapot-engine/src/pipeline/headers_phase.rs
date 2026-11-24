@@ -316,7 +316,7 @@ pub(crate) fn run_request_headers(
     request: &mut Request,
     (destination, original): (&mut Destination, &Destination),
     tags: &mut Vec<String>,
-    stream: &mut bool,
+    (stream, clearance): (&mut bool, &mut bool),
     facts: &ConnectionFacts,
 ) -> (StageOutcome, usize) {
     for (at, stage) in stages.request_order().enumerate().skip(from) {
@@ -328,6 +328,7 @@ pub(crate) fn run_request_headers(
             tags,
             stream: Some(stream),
             facts,
+            clearance: Some(&mut *clearance),
         };
         let outcome = stage.request_headers(&mut edit);
         if outcome != StageOutcome::Continue {
