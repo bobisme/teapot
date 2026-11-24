@@ -633,10 +633,8 @@ const REPORT_TABLES: [&str; 13] = [
 ];
 
 impl Lab {
-    /// The report tables of the project database, dumped.
-    fn tables(&self) -> Vec<(String, String)> {
-        let conn = self.w.store();
-        let mut out = Vec::new();
+    /// Checks every cell in the report tables of the project database.
+    fn assert_clean_report_tables(conn: &teapot_store::annotate::Connection) {
         for table in REPORT_TABLES {
             let Ok(mut st) = conn.prepare(&format!("SELECT * FROM {table}")) else {
                 panic!("no table {table}: the report tables changed, update REPORT_TABLES");
@@ -647,17 +645,23 @@ impl Lab {
             while let Some(row) = rows.next().expect("row") {
                 for c in 0..columns {
                     let value = row.get_ref(c).expect("cell");
-                    let _ = write!(text, "{value:?}|");
-                    // A blob is searched as text too.
-                    if let Ok(b) = value.as_blob() {
+                    // SQLite's Debug output for text and blobs is a list of
+                    // byte values. Search their contents as text.
+                    if let Ok(b) = value.as_bytes() {
                         text.push_str(&String::from_utf8_lossy(b));
+                    } else {
+                        let _ = write!(text, "{value:?}");
                     }
+                    text.push('|');
                 }
                 text.push('\n');
             }
-            out.push((table.to_owned(), text));
+            let found = leaks(&text);
+            assert!(
+                found.is_empty(),
+                "the {table} table holds {found:?}:\n{text}"
+            );
         }
-        out
     }
 
     /// Everything the commands and the engine wrote, searched; the modes
@@ -720,15 +724,9 @@ impl Lab {
             "no database: {created:?}"
         );
         // The rows teapot reports from.
-        for (table, text) in self.tables() {
-            let found = leaks(&text);
-            assert!(
-                found.is_empty(),
-                "the {table} table holds {found:?}:\n{text}"
-            );
-        }
-        // The audit log, through the store's own reader.
         let conn = self.w.store();
+        Self::assert_clean_report_tables(&conn);
+        // The audit log, through the store's own reader.
         let audit = teapot_store::audit::recent(&conn, 10_000).expect("audit");
         assert!(audit.len() > 5, "the audit log is nearly empty");
         for row in audit {
@@ -813,6 +811,19 @@ fn read_everything(lab: &Lab, s: &Scanned) {
     let (exit, har, _) = lab.text(&["flows", "export", "--all", "--as", "har"]);
     assert_eq!(exit, 0);
     assert!(har.contains("entries"), "{har}");
+}
+
+#[test]
+#[should_panic(expected = "the events table holds")]
+fn the_report_table_check_catches_a_marker_in_queued_text() {
+    let world = World::with_config(&[], &[("writer.batch-ms", "60000")]);
+    let url = format!("{}/app/api/catalog", world.tb_origin());
+    let (exit, sent) = world.json(&["requests", "send", "GET", &url, "--session", "none"]);
+    assert_eq!(exit, 0, "{sent:#}");
+    // The note puts the marker in the engine's next audit record.
+    let out = world.run(&["flows", "note", "@last", BEARER]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    Lab::assert_clean_report_tables(&world.store());
 }
 
 #[test]

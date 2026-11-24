@@ -23,6 +23,7 @@ use serde_json::Value;
 use teapot_api::commands::all;
 use teapot_api::commands::guide::command_of;
 use teapot_api::registry::error_schema;
+use teapot_store::lock::EngineLock;
 use teapot_store::project::ProjectDir;
 use teapot_testbed::endpoints::app::state;
 use teapot_testbed::server::Testbed;
@@ -453,8 +454,18 @@ impl World {
         (exit, value)
     }
 
+    /// Open the store after the live engine has settled its writer's accepted
+    /// records. A direct SQLite read can see a batch before it commits.
     pub(crate) fn store(&self) -> teapot_store::annotate::Connection {
-        teapot_store::open::open_read(&ProjectDir::new(self.project())).expect("open")
+        let dir = ProjectDir::new(self.project());
+        if EngineLock::holder(&dir.lock_path())
+            .expect("lock readable")
+            .is_some()
+        {
+            let out = self.run(&["flows", "list", "--limit", "1", "--json"]);
+            assert_eq!(code(&out), 0, "wait for store: {}", stderr(&out));
+        }
+        teapot_store::open::open_read(&dir).expect("open")
     }
 
     /// Every job row, newest first, once no `macro-*` or `replay-macro` row
@@ -752,7 +763,7 @@ url = "http://TB/hello"
 
 /// bn-k64x: every flow of the project's store, with its tags.
 fn flow_rows(world: &World) -> Vec<(i64, String, Vec<String>)> {
-    let conn = teapot_store::open::open_read(&ProjectDir::new(world.project())).expect("store");
+    let conn = world.store();
     let rows: Vec<(i64, String)> = conn
         .prepare("SELECT id, COALESCE(path, '') FROM flows ORDER BY id")
         .expect("prepare")

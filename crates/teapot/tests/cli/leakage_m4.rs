@@ -523,7 +523,10 @@ struct Lab {
 
 impl Lab {
     fn new() -> Self {
-        let w = World::with_log(&["http://ORIGIN_A"], Some("trace"));
+        Self::with_world(World::with_log(&["http://ORIGIN_A"], Some("trace")))
+    }
+
+    fn with_world(w: World) -> Self {
         let app = Server::start(&w.a, true, &w.authority_b());
         let other = Server::start(&w.b, false, "");
         let inputs = w.root().join("inputs");
@@ -1311,6 +1314,32 @@ impl Lab {
             .map(|p| fs::read_to_string(p).unwrap_or_default())
             .collect()
     }
+
+    fn assert_no_lua_values_read(&self) {
+        let reads = self.w.audited("lua.sessions.values", 0);
+        assert!(
+            reads.iter().all(|e| e.command != "lua.sessions.values"),
+            "a values read was audited, so one succeeded: {reads:?}"
+        );
+    }
+}
+
+#[test]
+#[should_panic(expected = "a values read was audited, so one succeeded")]
+fn the_no_values_read_check_catches_a_queued_audit_row() {
+    let lab = Lab::with_world(World::with_log_and_config(
+        &["http://ORIGIN_A"],
+        Some("trace"),
+        &[("writer.batch-ms", "60000")],
+    ));
+    // Settle the setup audit before asking the writer to create the session.
+    lab.ok(&["flows", "list", "--limit", "1"]);
+    lab.sessions_up();
+    lab.lua_up();
+    // The trusted script asks for a value and queues the audit event.
+    let out = lab.w.run(&["leak", "read", "--name", "mark", "--json"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    lab.assert_no_lua_values_read();
 }
 
 /// The documented exception (bn-1vwh, lead 2026-11-21): a trusted script
@@ -1512,11 +1541,7 @@ fn a_hook_an_untrusted_script_and_lua_eval_can_never_obtain_a_value() {
         "--yes",
     ]);
     assert_ne!(exit, 0, "{text}");
-    let reads = lab.w.audited("lua.sessions.values", 0);
-    assert!(
-        reads.iter().all(|e| e.command != "lua.sessions.values"),
-        "a values read was audited, so one succeeded: {reads:?}"
-    );
+    lab.assert_no_lua_values_read();
 
     // An untrusted project script is not loaded: its top level never runs
     // and its command does not exist.

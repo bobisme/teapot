@@ -21,6 +21,7 @@ use serde_json::Value;
 use teapot_api::commands::all;
 use teapot_api::commands::guide::command_of;
 use teapot_api::registry::error_schema;
+use teapot_store::lock::EngineLock;
 use teapot_store::project::ProjectDir;
 use teapot_testbed::server::Testbed;
 use time::OffsetDateTime;
@@ -133,6 +134,10 @@ impl World {
     /// offline); an engine under a pass for the testbed, everything in
     /// scope.
     pub fn new() -> Self {
+        Self::with_config(&[])
+    }
+
+    fn with_config(config: &[(&str, &str)]) -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         for dir in ["bin", "run"] {
             fs::create_dir_all(tmp.path().join(dir)).expect("dir");
@@ -147,6 +152,10 @@ impl World {
         };
         let out = world.run(&["projects", "init"]);
         assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+        for (key, value) in config {
+            let out = world.run(&["config", "set", key, value]);
+            assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+        }
         let at = world.testbed.http_addr();
         for (user, password) in USERS {
             let sid = log_in(at, user, password);
@@ -339,8 +348,18 @@ impl World {
         self.checked(&all)
     }
 
+    /// Open the store after the live engine has settled its writer's accepted
+    /// records. A direct SQLite read can see a batch before it commits.
     pub fn store(&self) -> teapot_store::annotate::Connection {
-        teapot_store::open::open_read(&ProjectDir::new(self.project())).expect("open")
+        let dir = ProjectDir::new(self.project());
+        if EngineLock::holder(&dir.lock_path())
+            .expect("lock readable")
+            .is_some()
+        {
+            let out = self.run(&["flows", "list", "--limit", "1", "--json"]);
+            assert_eq!(code(&out), 0, "wait for store: {}", stderr(&out));
+        }
+        teapot_store::open::open_read(&dir).expect("open")
     }
 
     /// The job rows once no `authz-compare` job is `running` (hang guard).
@@ -364,6 +383,11 @@ impl World {
     /// Every stored result row of `job`.
     fn results(&self, job: u64) -> Vec<teapot_store::authz::ResultRow> {
         teapot_store::authz::by_job(&self.store(), job, 1000).expect("rows")
+    }
+
+    fn assert_audit_no_value(&self) {
+        let audit = teapot_store::audit::recent(&self.store(), 1000).expect("audit");
+        self.assert_no_value("audit", &format!("{audit:?}"));
     }
 
     /// No session value in `text`.
@@ -563,10 +587,22 @@ fn the_planted_idor_is_same_the_controls_denied_and_no_value_is_shown() {
     w.assert_no_value("json", &value.to_string());
     w.assert_no_value("dry run", &dry.to_string());
     w.assert_no_value("error", &unknown.to_string());
-    let audit = teapot_store::audit::recent(&w.store(), 1000).expect("audit");
-    w.assert_no_value("audit", &format!("{audit:?}"));
+    w.assert_audit_no_value();
     w.assert_no_value("jobs", &format!("{:?}", w.jobs()));
     w.assert_no_value("results", &format!("{stored:?}"));
+}
+
+#[test]
+#[should_panic(expected = "a header value in audit")]
+fn the_audit_check_catches_a_marker_queued_by_the_last_command() {
+    let w = World::with_config(&[("writer.batch-ms", "60000")]);
+    let flow = w.record("anon", "/app/api/catalog");
+    // The note is ordinary text in the audit arguments. Its audit row is
+    // queued after the note was written, so the writer's batch can still
+    // hold the row when the command answers.
+    let out = w.run(&["flows", "note", &flow.to_string(), HEADER_MARK]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    w.assert_audit_no_value();
 }
 
 /// bn-1ohf: browse as bob and compare at once: the site map folds behind
