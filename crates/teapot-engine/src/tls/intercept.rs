@@ -58,6 +58,8 @@ use crate::stream::ConnStream;
 
 /// The one ALPN protocol teapot offers to clients in M1.
 pub const HTTP_1_1: &[u8] = b"http/1.1";
+/// ALPN selected for an intercepted HTTP/2 connection.
+pub const HTTP_2: &[u8] = b"h2";
 
 /// Default handshake timeout: from the first byte of the `ClientHello` to
 /// the end of the handshake.
@@ -258,6 +260,7 @@ pub struct Interception {
     failures: ClientFailures,
     settings: InterceptSettings,
     passthrough: Passthrough,
+    http2: Option<crate::h2::driver::Limits>,
 }
 
 impl Default for Interception {
@@ -341,6 +344,7 @@ impl Interception {
             failures: ClientFailures::default(),
             settings,
             passthrough: Passthrough::default(),
+            http2: None,
         }
     }
 
@@ -350,6 +354,19 @@ impl Interception {
     pub fn with_passthrough(mut self, passthrough: Passthrough) -> Self {
         self.passthrough = passthrough;
         self
+    }
+
+    /// Enables native HTTP/2 on intercepted TLS when limits are supplied.
+    #[must_use]
+    pub const fn with_http2(mut self, http2: Option<crate::h2::driver::Limits>) -> Self {
+        self.http2 = http2;
+        self
+    }
+
+    /// The limits used after HTTP/2 is negotiated.
+    #[must_use]
+    pub const fn http2(&self) -> Option<crate::h2::driver::Limits> {
+        self.http2
     }
 
     /// What is never intercepted (bn-1v0).
@@ -402,7 +419,11 @@ impl Interception {
         });
         // M6 (notes/m6-layout.md): native ALPN selection.
         // bn-ksw5: HTTP/2 and HTTP/1.1 offer on the eligible path.
-        config.alpn_protocols = vec![HTTP_1_1.to_vec()];
+        config.alpn_protocols = if self.http2.is_some() {
+            vec![HTTP_2.to_vec(), HTTP_1_1.to_vec()]
+        } else {
+            vec![HTTP_1_1.to_vec()]
+        };
         Ok((config, hello))
     }
 

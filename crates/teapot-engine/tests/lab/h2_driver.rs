@@ -193,6 +193,108 @@ fn response_headers() -> Vec<Header> {
     vec![Header::new(":status", "200"), Header::new("x-h2", "ok")]
 }
 
+#[test]
+fn bounded_streaming_defers_receive_credit_and_wakes_on_send_credit() {
+    let frames = vec![
+        Frame::Headers(HeadersFrame::new(
+            1,
+            hpack(&headers("/bounded")),
+            false,
+            true,
+        )),
+        Frame::Data(DataFrame::new(1, Bytes::from_static(b"abcdefgh"), false)),
+        Frame::WindowUpdate(WindowUpdateFrame::new(0, 8)),
+        Frame::WindowUpdate(WindowUpdateFrame::new(1, 8)),
+        Frame::Ping(PingFrame::new([1; 8])),
+        Frame::Ping(PingFrame::new([2; 8])),
+    ];
+    let mut config = LabConfig::new(0xb001).worker_count(1).max_steps(100_000);
+    config.auto_advance_time = true;
+    let (run, report) = run_async_under_lab_with_config(config, move |_cx| async move {
+        let stream = FixedDuplex::new(server_input(frames), false);
+        let mut driver = Driver::server(
+            stream,
+            Limits {
+                max_overhead_frames: 1,
+                ..Limits::default()
+            },
+            LabClock::default().shared(),
+            TraceRecorder::default(),
+            AllowAll,
+        );
+        driver.enable_bounded_streaming();
+        while !matches!(
+            driver.next_event().await?,
+            Some(Event::Head { stream_id: 1, .. })
+        ) {}
+        driver.defer_receive_capacity(1)?;
+        driver.send_headers(1, response_headers(), false).await?;
+        let mut remaining = 65_535usize;
+        while remaining != 0 {
+            let size = remaining.min(driver.available_send_capacity(1));
+            assert!(size > 0);
+            driver
+                .send_data(1, Bytes::from(vec![0; size]), false)
+                .await?;
+            remaining -= size;
+        }
+        assert_eq!(driver.available_send_capacity(1), 0);
+        assert!(matches!(
+            driver.send_data(1, Bytes::from_static(b"x"), false).await,
+            Err(DriverError::OutputTooLarge { limit: 0, .. })
+        ));
+        assert!(matches!(
+            driver.next_event().await?,
+            Some(Event::BodyChunk { stream_id: 1, .. })
+        ));
+        assert!(
+            !driver
+                .recorder()
+                .frames
+                .iter()
+                .any(|f| f.direction == Direction::Sent && f.frame_type == 8 && f.stream_id == 1)
+        );
+        assert!(driver.release_receive_capacity(1, 9).await.is_err());
+        driver.release_receive_capacity(1, 8).await?;
+        assert!(
+            driver
+                .recorder()
+                .frames
+                .iter()
+                .any(|f| f.direction == Direction::Sent && f.frame_type == 8 && f.stream_id == 1)
+        );
+        assert!(matches!(
+            driver.next_event().await?,
+            Some(Event::SendCapacityChanged)
+        ));
+        assert_eq!(driver.available_send_capacity(1), 0);
+        assert!(matches!(
+            driver.next_event().await?,
+            Some(Event::SendCapacityChanged)
+        ));
+        assert_eq!(driver.available_send_capacity(1), 8);
+        driver
+            .send_data(1, Bytes::from_static(b"12345678"), false)
+            .await?;
+        let mut ended = None;
+        while let Some(event) = driver.next_event().await? {
+            if let Event::ConnectionEnd(outcome) = event {
+                ended = Some(outcome);
+            }
+        }
+        assert!(matches!(
+            ended,
+            Some(ConnectionEnd::Protocol {
+                code: ErrorCode::EnhanceYourCalm,
+                ..
+            })
+        ));
+        Ok::<_, BoxError>(())
+    });
+    assert!(report.quiescent, "{report:?}");
+    run.expect("bounded streaming run");
+}
+
 fn event_text(event: &Event) -> String {
     match event {
         Event::Head {
@@ -232,6 +334,7 @@ fn event_text(event: &Event) -> String {
             String::from_utf8_lossy(debug_data)
         ),
         Event::ConnectionEnd(end) => format!("connection:{end:?}"),
+        Event::SendCapacityChanged => "capacity".to_owned(),
     }
 }
 

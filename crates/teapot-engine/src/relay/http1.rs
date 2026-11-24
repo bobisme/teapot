@@ -190,18 +190,7 @@ impl InnerHttp for Http1Loop {
     {
         let info = ConnInfo {
             facts: conn.facts,
-            role: match conn.provenance {
-                Provenance::Relayed => ListenerRole::Main,
-                // bn-241n: inside a tunnel on a job's listener, the job's.
-                Provenance::Originated | Provenance::Clearance | Provenance::ClearanceSent
-                    if ctx.job.is_some() =>
-                {
-                    ctx.role()
-                }
-                Provenance::Originated | Provenance::Clearance | Provenance::ClearanceSent => {
-                    ListenerRole::Unknown
-                }
-            },
+            role: ctx.tunnel_role(conn.provenance),
             first: Vec::new(),
             inside_tunnel: true,
         };
@@ -382,6 +371,41 @@ where
     }
 }
 
+/// Runs one HTTP/2 stream through the same exchange, gate, and upstream relay.
+pub(super) async fn serve_h2_stream<R, D>(
+    cx: &Cx,
+    ctx: &ConnContext<R, D>,
+    facts: ConnectionFacts,
+    role: ListenerRole,
+    tags: Vec<String>,
+    stream: super::h2::StreamClient,
+    h2: super::h2::StreamExchange,
+) -> Ended
+where
+    R: Resolve + 'static,
+    D: Dial,
+{
+    let mut conn = Http1 {
+        cx,
+        ctx,
+        client: stream,
+        facts,
+        role,
+        reader: MessageReader::requests(Limits::default()),
+        pending: Vec::new(),
+        client_ended: false,
+        inside_tunnel: true,
+        shut: false,
+        tags,
+        h2: Some(h2),
+    };
+    match conn.exchange().await {
+        Next::End(ended) => ended,
+        Next::Again => Ended::Clean,
+        Next::Connect(_) => unreachable!("HTTP/2 requests cannot enter the HTTP/1 tunnel"),
+    }
+}
+
 /// How [`serve_requests`] ended.
 enum Served<S> {
     Ended(Ended),
@@ -425,6 +449,7 @@ where
         inside_tunnel: info.inside_tunnel,
         shut: false,
         tags,
+        h2: None,
     };
     match conn.run().await {
         RunEnd::Ended(Ended::Clean) if conn.shut => Served::Ended(Ended::Clean),
@@ -642,6 +667,7 @@ struct Http1<'a, S, R, D: Dial> {
     shut: bool,
     /// bn-2nel: tags for every flow of the connection (`serve_requests`).
     tags: Vec<String>,
+    h2: Option<super::h2::StreamExchange>,
 }
 
 impl<S, R, D> Http1<'_, S, R, D>
@@ -710,7 +736,9 @@ where
         };
         let mut fl = Flight {
             // bn-arg6: a reverse listener routes every request to its target.
-            ex: Exchange::new(parts).with_reverse(ctx.reverse.clone()),
+            ex: Exchange::new(parts)
+                .with_reverse(ctx.reverse.clone())
+                .with_h2_stream(self.h2.as_ref().map(super::h2::StreamExchange::id)),
             recorder: FlowCapture::new(
                 ctx.capture_sender(),
                 Arc::clone(&ctx.capture_counters),
@@ -773,6 +801,10 @@ where
             if fl.unsent.is_empty() && fl.sent.holds() && fl.sent.ready() {
                 Self::record_sent(self.cx, self.ctx.relay.capture_give_up, &mut fl).await;
             }
+            let receive_credit = match &input {
+                Input::Request(Event::BodyChunk(data)) => data.len(),
+                _ => 0,
+            };
             let mut actions = fl.ex.handle(input);
             loop {
                 match self.perform(&mut fl, actions).await {
@@ -782,6 +814,9 @@ where
                     }
                     Ok(_) => break,
                 }
+            }
+            if let Some(h2) = &self.h2 {
+                h2.release(receive_credit);
             }
         }
         self.finished(fl).await
@@ -818,7 +853,8 @@ where
             "exchange finished"
         );
         let leg = fl.leg.take();
-        if finish.client == After::Tunnel
+        if self.h2.is_none()
+            && finish.client == After::Tunnel
             && let Some(leg) = leg
         {
             return Next::End(self.tunnel(leg, &mut fl).await);
@@ -829,14 +865,20 @@ where
         {
             self.ctx.connector.release(leg.conn);
         }
-        if finish.client == After::Reuse
+        if self.h2.is_none()
+            && finish.client == After::Reuse
             && fl.cause == Cause::None
             && !fl.client_failed
             && self.reader.resume()
         {
             return Next::Again;
         }
-        if fl.upload_cut && fl.cause == Cause::None && !fl.client_failed && !self.client_ended {
+        if self.h2.is_none()
+            && fl.upload_cut
+            && fl.cause == Cause::None
+            && !fl.client_failed
+            && !self.client_ended
+        {
             // bn-22q: the client may still be sending the body the server
             // did not want; close in stages (RFC 9112 9.6). The upstream is
             // already closed.
@@ -900,6 +942,16 @@ where
 
     /// The next request event from the bytes already read, if any.
     fn feed_request(&mut self, fl: &mut Flight<D::Stream>) -> Option<Got> {
+        if let Some(h2) = &mut self.h2 {
+            self.pending.clear();
+            let event = h2.request_event()?;
+            fl.head_seen = true;
+            if let Event::BodyChunk(data) = &event {
+                fl.body_consumed += data.len() as u64;
+            }
+            return Some(Got::Input(Input::Request(event)));
+        }
+
         match self.reader.feed(&self.pending) {
             ReadStep::Event {
                 event, consumed, ..
@@ -1547,10 +1599,7 @@ where
         let mut cut = false;
         for action in actions {
             match action {
-                Action::Capture(event) => {
-                    let conn = (&self.facts, self.tags.as_slice());
-                    Self::capture_event(self.cx, self.ctx, conn, fl, event).await;
-                }
+                Action::Capture(event) => self.capture_event(fl, event).await,
                 Action::Dial(dial) => fl.dial = Some(*dial),
                 Action::WriteUpstream { bytes, body } => {
                     // bn-g4f: originated bytes only while no stop reached them.
@@ -1587,8 +1636,9 @@ where
                         continue;
                     }
                     let limit = self.settings().idle_timeout;
-                    let write = write_all(&mut self.client, &bytes);
-                    match asupersync::time::timeout(self.cx.now(), limit, write).await {
+                    let now = self.cx.now();
+                    let write = self.write_client(&bytes);
+                    match asupersync::time::timeout(now, limit, write).await {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) if is_cancelled(&e) => cancelled_write(fl, &mut cut)?,
                         Ok(Err(_)) => {
@@ -1641,6 +1691,14 @@ where
             return Err(());
         }
         Ok(follow)
+    }
+
+    async fn write_client(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if let Some(h2) = &mut self.h2 {
+            h2.write_response(bytes).await
+        } else {
+            write_all(&mut self.client, bytes).await
+        }
     }
 
     /// bn-39op: sends the Lua hook call the exchange asked for and waits for
@@ -1891,14 +1949,16 @@ where
     /// Records a capture event of the exchange; bn-2nel: sends `flow_error`
     /// for an error end, and puts the connection's `tls_connect` tags on the
     /// flow after its start.
-    async fn capture_event(
-        cx: &Cx,
-        ctx: &ConnContext<R, D>,
-        conn: (&ConnectionFacts, &[String]),
-        fl: &mut Flight<D::Stream>,
-        event: CaptureEvent,
-    ) {
-        let (facts, tags) = conn;
+    async fn capture_event(&mut self, fl: &mut Flight<D::Stream>, mut event: CaptureEvent) {
+        if let Some(h2) = &mut self.h2 {
+            if let CaptureEvent::End(end) = &event {
+                h2.finish(end.state).await;
+            }
+            if !h2.update_capture(&mut event) {
+                return;
+            }
+        }
+        let (cx, ctx, facts, tags) = (self.cx, self.ctx, &self.facts, self.tags.as_slice());
         let id = fl
             .recorder
             .flow()

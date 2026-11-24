@@ -41,6 +41,8 @@ thiserror.workspace = true
 toml_edit = "0.25.19"
 time.workspace = true
 tracing.workspace = true
+# Native HPACK exposes field values as text; preserve original opaque octets.
+veilway-hpack = "=0.3.1-veilway.1"
 tracing-subscriber.workspace = true
 x509-parser.workspace = true
 

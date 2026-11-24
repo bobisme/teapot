@@ -17,6 +17,7 @@
 //! buffer-limit-bytes = 8388608          # most body bytes held for the body stages
 //! stream-piece-bytes = 16384            # most bytes read and forwarded at once
 //! event-stream-idle-timeout-secs = 3600 # the same for text/event-stream; 0 = none
+//! http2 = true                        # offer HTTP/2 on intercepted client TLS
 //! h2-max-concurrent-streams = 100       # active streams accepted per connection
 //! h2-max-header-list-bytes = 65536      # decoded HPACK header-list bound
 //! h2-max-resets-per-second = 100        # peer resets/stream errors per second
@@ -30,6 +31,10 @@
 //! `mode` (bn-ouw4, plan 3.1) is the listener mode, parsed once by
 //! [`teapot_core::mode::Mode`]; `proxy start --mode` overrides it, and
 //! changing it needs a restart.
+//!
+//! HTTP/2 is negotiated on TLS intercepted by teapot, including TLS inside
+//! forward CONNECT and TLS directly to a reverse listener. Prior-knowledge
+//! h2c and h2c upgrades are unsupported. Passed-through tunnels are unchanged.
 //!
 //! The three body keys are bn-25s's (plan 6.5): a body past the buffer limit
 //! is streamed, and a streamed body moves in pieces of at most
@@ -176,6 +181,8 @@ pub struct Proxy {
     /// Seconds a `text/event-stream` response may be quiet; `0` for no limit
     /// (bn-25s).
     pub event_stream_idle_timeout_secs: Option<u64>,
+    /// Offer HTTP/2 to clients on intercepted TLS connections. Defaults to true.
+    pub http2: Option<bool>,
     /// Active peer streams accepted on one HTTP/2 connection.
     pub h2_max_concurrent_streams: Option<u32>,
     /// Decoded HTTP/2 header-list bytes accepted after HPACK expansion.
@@ -315,6 +322,13 @@ impl Section for Proxy {
         )
         .range(0, MAX_TIMEOUT_SECS),
         KeyInfo::new(
+            "proxy.http2",
+            "boolean",
+            Some("true"),
+            AtStart,
+            "Offer HTTP/2 on intercepted client TLS",
+        ),
+        KeyInfo::new(
             "proxy.h2-max-concurrent-streams",
             "integer",
             Some("100"),
@@ -425,6 +439,8 @@ pub struct ProxySettings {
     pub stream_piece: usize,
     /// Longest silence of an event stream; `None` for no limit.
     pub event_stream_idle_timeout: Option<Duration>,
+    /// Offer HTTP/2 to clients on intercepted TLS connections.
+    pub http2: bool,
     /// Active peer streams accepted on one HTTP/2 connection.
     pub h2_max_concurrent_streams: u32,
     /// Decoded HTTP/2 header-list bytes accepted after HPACK expansion.
@@ -460,6 +476,7 @@ impl Default for ProxySettings {
             buffer_limit: DEFAULT_BUFFER_LIMIT,
             stream_piece: DEFAULT_STREAM_PIECE,
             event_stream_idle_timeout: Some(DEFAULT_EVENT_STREAM_IDLE_TIMEOUT),
+            http2: true,
             h2_max_concurrent_streams: DEFAULT_H2_MAX_CONCURRENT_STREAMS,
             h2_max_header_list_bytes: DEFAULT_H2_MAX_HEADER_LIST_BYTES,
             h2_max_resets_per_second: DEFAULT_H2_MAX_RESETS_PER_SECOND,
@@ -624,6 +641,7 @@ impl Proxy {
             buffer_limit,
             stream_piece,
             event_stream_idle_timeout,
+            http2: self.http2.unwrap_or(defaults.http2),
             h2_max_concurrent_streams: h2.max_concurrent_streams,
             h2_max_header_list_bytes: h2.max_header_list_bytes,
             h2_max_resets_per_second: h2.max_resets_per_second,
@@ -793,6 +811,7 @@ upstream-idle-timeout-secs = 6
 buffer-limit-bytes = 65536
 stream-piece-bytes = 4096
 event-stream-idle-timeout-secs = 0
+http2 = false
 h2-max-concurrent-streams = 200
 h2-max-header-list-bytes = 32768
 h2-max-resets-per-second = 20
@@ -825,6 +844,7 @@ mode = \"reverse:https://target.example.test\"
                 buffer_limit: 65536,
                 stream_piece: 4096,
                 event_stream_idle_timeout: None,
+                http2: false,
                 h2_max_concurrent_streams: 200,
                 h2_max_header_list_bytes: 32768,
                 h2_max_resets_per_second: 20,

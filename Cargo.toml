@@ -47,7 +47,7 @@ teapot-lua = { path = "crates/teapot-lua" }
 hallpass = { path = "vendor/hallpass", default-features = false }
 
 # Approved versions (plan section 1.1): a change needs a new licence review.
-asupersync = { version = "=0.6.2", default-features = true, features = ["tls", "tls-native-roots", "compression"] }
+asupersync = { version = "=0.6.2", default-features = true, features = ["tls", "tls-native-roots", "compression", "http2-streaming"] }
 # frankentui: the ftui-* crates directly, never the `ftui` facade (its default
 # features pull in crossterm). Terminal I/O comes from ftui-runtime/native-backend.
 ftui-core = { version = "=0.7.0", features = ["serde"] }

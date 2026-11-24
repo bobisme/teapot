@@ -1335,12 +1335,20 @@ where
     ctx.counters.tls_handshake(TlsSide::Client, true);
     // bn-1v0: a client trusts the CA, so other hosts' rejections mean pinning.
     env.interception.passthrough().note_success(&target.host);
+    let http2 = env
+        .interception
+        .http2()
+        .filter(|_| done.stream.alpn_protocol() == Some(crate::tls::intercept::HTTP_2));
     facts.client_tls = Some(done.facts.clone());
     let mut tls = done.stream;
     if let Err(refusal) = recheck_names(env.gate, req, &facts, &target, &admitted) {
         let line = refusal.line();
         tracing::info!(connection = ?req.facts.id, code = refusal.code(), "intercepted CONNECT refused by the gate");
-        let ended = refuse_first_request(cx, ctx.settings.header_timeout, &mut tls, &line).await;
+        let ended = if http2.is_some() {
+            Ended::Failed(Failure::Unusable("intercepted-connect-refused"))
+        } else {
+            refuse_first_request(cx, ctx.settings.header_timeout, &mut tls, &line).await
+        };
         let flow = ConnectFlow::start(
             cx,
             env.capture.flow_sink(),
@@ -1366,9 +1374,15 @@ where
         provenance: req.provenance,
         tags,
     };
-    // M6 (notes/m6-layout.md): post-handshake handoff, sequential after the CONNECT target seam.
-    // bn-ksw5: Dispatch native HTTP/2 on the selected ALPN.
-    let ended = env.inner.serve_http1(cx, ctx, tls, conn).await;
+    let ended = if let Some(limits) = http2 {
+        let role = ctx.tunnel_role(conn.provenance);
+        Box::pin(crate::relay::h2::serve(
+            cx, ctx, tls, conn.facts, role, conn.tags, limits,
+        ))
+        .await
+    } else {
+        env.inner.serve_http1(cx, ctx, tls, conn).await
+    };
     outcome(Route::Intercepted, ended)
 }
 
