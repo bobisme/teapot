@@ -2135,10 +2135,9 @@ where
         }
     }
 
-    /// After a `101`: the WebSocket relay (`crate::websocket`), which relays
-    /// the bytes unchanged both ways and, for a valid WebSocket handshake,
-    /// records each message on the flow; any other `101` is relayed raw and
-    /// tagged.
+    /// After a `101`: the WebSocket relay (`crate::websocket`), which records
+    /// each message of a valid WebSocket handshake and applies Lua/operator
+    /// message decisions; any other `101` is relayed raw and tagged.
     async fn tunnel(&mut self, mut leg: Leg<D::Stream>, fl: &mut Flight<D::Stream>) -> Ended {
         let mut to_server = self.reader.take_read_ahead();
         to_server.append(&mut self.pending);
@@ -2150,24 +2149,32 @@ where
             }
             _ => websocket::handshake::Switch::OtherProtocol,
         };
-        // bn-2nel: the flow's `websocket_message` hooks, if a script has one.
-        let hooks = match (fl.ex.sent_request(), fl.ex.received_response()) {
-            (Some(request), Some(response)) => {
-                self.ctx.lua.websocket(&crate::lua::events::Upgrade {
-                    id: fl
-                        .recorder
-                        .flow()
-                        .and_then(crate::capture::bus::FlowRef::stored),
-                    request,
-                    response,
-                    destination: fl.ex.destination(),
-                    facts: &self.facts,
-                    tags: fl.ex.tags(),
-                })
-            }
+        // bn-2nel/bn-2f58: both message stages see the same upgrade facts;
+        // Lua runs first in websocket::relay, then operator interception.
+        let upgrade = match (fl.ex.sent_request(), fl.ex.received_response()) {
+            (Some(request), Some(response)) => Some(crate::lua::events::Upgrade {
+                id: fl
+                    .recorder
+                    .flow()
+                    .and_then(crate::capture::bus::FlowRef::stored),
+                request,
+                response,
+                destination: fl.ex.destination(),
+                facts: &self.facts,
+                tags: fl.ex.tags(),
+            }),
             _ => None,
         };
-        let report = websocket::relay(
+        let hooks = upgrade
+            .as_ref()
+            .and_then(|upgrade| self.ctx.lua.websocket(upgrade));
+        let intercept = upgrade.as_ref().map(|upgrade| {
+            crate::websocket::intercept::WebSocketIntercept::new(
+                self.ctx.intercept.clone(),
+                upgrade,
+            )
+        });
+        let report = Box::pin(websocket::relay(
             self.cx,
             &mut self.client,
             &mut leg.conn.stream,
@@ -2182,9 +2189,10 @@ where
                 clock: self.ctx.clock.clone(),
                 give_up: self.ctx.relay.capture_give_up,
                 hooks,
+                intercept,
             },
             &leg.lease,
-        )
+        ))
         .await;
         tracing::debug!(
             connection = ?self.facts.id,

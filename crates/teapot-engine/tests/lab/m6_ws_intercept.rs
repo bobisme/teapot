@@ -1,1 +1,1385 @@
-//! bn-2f58: Direction-local pauses, edit ordering and provenance.
+//! M6 WebSocket interception: direction-local decisions and exact evidence.
+//!
+//! These scenarios run the production listener and WebSocket relay on the
+//! deterministic virtual network. The peer parses the actual masked client
+//! frames; the store assertions read the two payload columns written by the
+//! production capture path.
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+use asupersync::Cx;
+use asupersync::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use asupersync::net::websocket::compute_accept_key;
+use asupersync::signal::ShutdownController;
+use asupersync::time::sleep;
+use teapot_core::flow::{WsDirection, WsOpcode};
+use teapot_core::scope::{Scope, ScopeEntry};
+use teapot_engine::dispatch::{ConnContext, ConnSettings, Dispatcher};
+use teapot_engine::engine::NoResolver;
+use teapot_engine::gate::scope::ScopeSnapshot;
+use teapot_engine::gate::{Gate, GateSettings};
+use teapot_engine::intercept::Intercept;
+use teapot_engine::listener::{self, ListenerStats, RegionMode, ServeConfig};
+use teapot_engine::lua::Lua;
+use teapot_engine::lua::call::HookRequest;
+use teapot_engine::lua::events::LuaEvents;
+use teapot_engine::lua::stage::{HookFuture, HookService};
+use teapot_engine::relay::http1::RelayParts;
+use teapot_engine::relay::timeouts::RelayTimeouts;
+use teapot_engine::websocket::WsLimits;
+use teapot_engine::websocket::intercept::{
+    BYTE_BUDGET_TAG, QUEUE_FULL_TAG, TIMED_OUT_TAG, WebSocketEditError,
+};
+use teapot_lab::clock::LabClock;
+use teapot_lab::driver::{Lab, Run as LabRun, name_task};
+use teapot_lab::peer::Peer;
+use teapot_lab::vnet::{NetStream, VirtualNet};
+use teapot_lua::handoff::{HookOutcome, HookReply};
+use teapot_store::backup::GcGate;
+use teapot_store::blob::BlobConfig;
+use teapot_store::budget::{CaptureHandle, CaptureSupervisor, SupervisorParts, SystemProbes};
+use teapot_store::config::budget::BudgetConfig;
+use teapot_store::config::intercept::{
+    Intercept as Section, OnTimeout, WebSocketDirection, WebSocketOpcode, WebSocketRule,
+};
+use teapot_store::open::open_read;
+use teapot_store::project::{Acquired, ProjectDir};
+use teapot_store::writer::WriterConfig;
+use teapot_testbed::endpoints::websocket::{encode_frame, parse_frame};
+use time::OffsetDateTime;
+
+use crate::lua_stage::{HANG_GUARD, ScriptHost};
+
+const PROXY: &str = "127.0.0.1:8080";
+const ORIGIN: &str = "192.0.2.10:80";
+const TIMEOUT: Duration = Duration::from_secs(30);
+const KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
+const ACCEPT: &str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+const MASK: [u8; 4] = [0x11, 0x22, 0x33, 0x44];
+
+fn addr(text: &str) -> SocketAddr {
+    text.parse().expect("socket address")
+}
+
+fn masked(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let plain = encode_frame(fin, opcode, payload);
+    let header = plain.len() - payload.len();
+    let mut out = plain[..header].to_vec();
+    out[1] |= 0x80;
+    out.extend_from_slice(&MASK);
+    out.extend(payload.iter().enumerate().map(|(i, b)| b ^ MASK[i % 4]));
+    out
+}
+
+fn upgrade() -> Vec<u8> {
+    format!(
+        "GET http://192.0.2.10/ws HTTP/1.1\r\nhost: 192.0.2.10\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: {KEY}\r\nsec-websocket-version: 13\r\nsec-websocket-extensions: permessage-deflate\r\n\r\n"
+    )
+    .into_bytes()
+}
+
+fn switching(extension: bool) -> Vec<u8> {
+    let extension = if extension {
+        "Sec-WebSocket-Extensions: permessage-deflate\r\n"
+    } else {
+        ""
+    };
+    format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {ACCEPT}\r\n{extension}\r\n"
+    )
+    .into_bytes()
+}
+
+async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> Option<Vec<u8>> {
+    let mut got = Vec::new();
+    let mut buf = [0_u8; 4096];
+    loop {
+        if got.windows(4).any(|window| window == b"\r\n\r\n") {
+            return Some(got);
+        }
+        match stream.read(&mut buf).await {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    }
+}
+
+fn key_of(head: &[u8]) -> String {
+    String::from_utf8_lossy(head)
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("sec-websocket-key")
+                .then(|| value.trim().to_owned())
+        })
+        .unwrap_or_default()
+}
+
+/// A frame echo that can also send one unsolicited server message. An
+/// extension response deliberately ignores teapot's stripped offer: that is
+/// the production handshake's compressed/opaque boundary.
+async fn origin<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    extension: bool,
+    initial: Option<Vec<u8>>,
+) {
+    let Some(mut head) = read_head(&mut stream).await else {
+        return;
+    };
+    let split = head
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|at| at + 4)
+        .expect("complete head");
+    let mut buf = head.split_off(split);
+    let accept = compute_accept_key(&key_of(&head));
+    let mut response = switching(extension);
+    assert_eq!(accept, ACCEPT);
+    if let Some(frame) = initial {
+        response.extend(frame);
+    }
+    if stream.write_all(&response).await.is_err() {
+        return;
+    }
+    let mut chunk = [0_u8; 4096];
+    loop {
+        match parse_frame(&buf) {
+            Ok(Some((frame, used))) => {
+                buf.drain(..used);
+                let reply = match frame.opcode {
+                    9 => encode_frame(true, 10, &frame.payload),
+                    10 => continue,
+                    opcode => encode_frame(frame.fin, opcode, &frame.payload),
+                };
+                if stream.write_all(&reply).await.is_err() {
+                    return;
+                }
+                if frame.opcode == 8 {
+                    let _ = stream.shutdown().await;
+                    return;
+                }
+            }
+            Ok(None) => match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            },
+            Err(_) => return,
+        }
+    }
+}
+
+fn echo_origin(net: &VirtualNet, extension: bool, initial: Option<Vec<u8>>) {
+    net.peer(
+        addr(ORIGIN),
+        Peer::handler(move |_cx, conn| origin(conn.stream, extension, initial.clone())),
+    );
+}
+
+/// Waits for the test to say the client-to-server message is visibly held,
+/// then pushes a server message and continues as an echo peer.
+fn pushing_origin(net: &VirtualNet, go: Arc<AtomicBool>) {
+    net.peer(
+        addr(ORIGIN),
+        Peer::handler(move |cx, conn| {
+            let go = Arc::clone(&go);
+            async move {
+                let mut stream = conn.stream;
+                let Some(mut head) = read_head(&mut stream).await else {
+                    return;
+                };
+                let split = head
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .map(|at| at + 4)
+                    .expect("complete head");
+                let mut buf = head.split_off(split);
+                assert_eq!(compute_accept_key(&key_of(&head)), ACCEPT);
+                if stream.write_all(&switching(false)).await.is_err() {
+                    return;
+                }
+                while !go.load(Ordering::Acquire) {
+                    sleep(cx.now(), Duration::from_millis(1)).await;
+                }
+                if stream
+                    .write_all(&encode_frame(true, 1, b"server push"))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let mut chunk = [0_u8; 4096];
+                loop {
+                    match parse_frame(&buf) {
+                        Ok(Some((frame, used))) => {
+                            buf.drain(..used);
+                            let opcode = if frame.opcode == 9 { 10 } else { frame.opcode };
+                            if frame.opcode != 10
+                                && stream
+                                    .write_all(&encode_frame(frame.fin, opcode, &frame.payload))
+                                    .await
+                                    .is_err()
+                            {
+                                return;
+                            }
+                            if frame.opcode == 8 {
+                                let _ = stream.shutdown().await;
+                                return;
+                            }
+                        }
+                        Ok(None) => match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        },
+                        Err(_) => return,
+                    }
+                }
+            }
+        }),
+    );
+}
+
+fn section(direction: WebSocketDirection, capacity: usize, timeout_secs: u64) -> Section {
+    Section {
+        on_timeout: OnTimeout::Forward,
+        websocket_timeout_secs: timeout_secs,
+        websocket_queue_capacity: capacity,
+        websocket_rules: vec![WebSocketRule {
+            name: "pause".to_owned(),
+            filter: Some("host:192.0.2.10".to_owned()),
+            direction,
+            opcode: WebSocketOpcode::Text,
+            payload_contains: Some("pause".to_owned()),
+            enabled: true,
+        }],
+        ..Section::default()
+    }
+}
+
+fn intercept(section: &Section) -> Intercept {
+    let mut scope = Scope::default();
+    assert_eq!(
+        scope.add(ScopeEntry::parse("192.0.2.10").expect("scope entry")),
+        Ok(true)
+    );
+    Intercept::load(
+        section,
+        ScopeSnapshot::new(scope),
+        LabClock::default().shared(),
+        None,
+    )
+}
+
+fn scope(entries: &[&str]) -> ScopeSnapshot {
+    let mut scope = Scope::default();
+    for entry in entries {
+        assert_eq!(
+            scope.add(ScopeEntry::parse(entry).expect("scope entry")),
+            Ok(true)
+        );
+    }
+    ScopeSnapshot::new(scope)
+}
+
+/// Hook calls cross to a real OS thread. Freeze virtual time while waiting,
+/// as the established Lua hook lab does, so the deterministic scheduler does
+/// not race the hook deadline.
+struct Frozen(Arc<Lua>);
+
+impl HookService for Frozen {
+    fn call<'a>(&'a self, cx: &'a Cx, request: HookRequest) -> HookFuture<'a> {
+        Box::pin(std::future::ready(wait_frozen(
+            self.0.hook().call(cx, request),
+        )))
+    }
+
+    fn notify(&self, request: HookRequest, done: Box<dyn FnOnce(HookOutcome) + Send>) {
+        let (tx, rx) = mpsc::channel();
+        self.0.hook().notify(
+            request,
+            Box::new(move |outcome| {
+                let _ = tx.send(outcome);
+            }),
+        );
+        done(
+            rx.recv_timeout(HANG_GUARD)
+                .expect("the hook thread never answered"),
+        );
+    }
+}
+
+fn wait_frozen(call: impl Future<Output = HookReply>) -> HookReply {
+    let mut call = pin!(call);
+    let mut task = Context::from_waker(Waker::noop());
+    let began = std::time::Instant::now();
+    loop {
+        if let Poll::Ready(reply) = call.as_mut().poll(&mut task) {
+            return reply;
+        }
+        assert!(began.elapsed() < HANG_GUARD, "hook thread did not answer");
+        std::thread::sleep(Duration::from_micros(20));
+    }
+}
+
+fn lua_events(host: &ScriptHost) -> LuaEvents {
+    host.lua
+        .events(scope(&["192.0.2.10"]))
+        .with_service(Arc::new(Frozen(Arc::clone(&host.lua))))
+}
+
+#[derive(Clone)]
+struct Opts {
+    capture: Option<CaptureHandle>,
+    intercept: Intercept,
+    gate: Option<Arc<Gate>>,
+    lua: LuaEvents,
+}
+
+fn run_lab<T, F, Fut>(seed: u64, net: &VirtualNet, opts: Opts, client: F) -> LabRun<T>
+where
+    T: Send + 'static,
+    F: FnOnce(Cx, VirtualNet) -> Fut + Send + 'static,
+    Fut: Future<Output = T> + Send + 'static,
+{
+    let net = net.clone();
+    Lab::new("m6-ws-intercept")
+        .workers(2)
+        .run(seed, move |cx| async move {
+            let peers = net.start(&cx).expect("peers");
+            let listener = net.listen(addr(PROXY));
+            let clock = LabClock::default().shared();
+            let gate = opts
+                .gate
+                .unwrap_or_else(|| Arc::new(Gate::unbound(GateSettings::default(), clock.clone())));
+            let ctx = ConnContext {
+                capture: opts.capture,
+                intercept: opts.intercept,
+                lua: opts.lua,
+                relay: RelayTimeouts {
+                    upstream_response: TIMEOUT,
+                    upstream_idle: TIMEOUT,
+                    capture_give_up: TIMEOUT,
+                },
+                websocket: WsLimits {
+                    message_cap: 1024 * 1024,
+                    idle: TIMEOUT,
+                },
+                ..ConnContext::new(
+                    clock,
+                    Arc::new(NoResolver),
+                    Arc::new(net.clone()),
+                    ConnSettings {
+                        upstream_timeout: TIMEOUT,
+                        ..ConnSettings::new(TIMEOUT, TIMEOUT)
+                    },
+                )
+            }
+            .with_relay(RelayParts::new(gate, vec![addr(PROXY)]));
+            let shutdown = Arc::new(ShutdownController::new());
+            let mut rx = shutdown.subscribe();
+            let mut serve = cx
+                .spawn(move |scx| async move {
+                    name_task(&scx, "serve");
+                    listener::serve(
+                        &scx,
+                        listener,
+                        Arc::new(Dispatcher),
+                        Arc::new(ctx),
+                        ServeConfig {
+                            max_connections: 16,
+                            shutdown_grace: Duration::from_secs(1),
+                            regions: RegionMode::Shared,
+                        },
+                        Arc::new(ListenerStats::default()),
+                        async move { rx.wait().await },
+                    )
+                    .await
+                })
+                .expect("spawn listener");
+            let output = client(cx.clone(), net.clone()).await;
+            sleep(cx.now(), Duration::from_millis(50)).await;
+            shutdown.shutdown();
+            let report = serve
+                .join(&cx)
+                .await
+                .expect("listener task")
+                .expect("serve");
+            assert!(report.quiescent, "{report:?}");
+            assert_eq!(report.stragglers, 0);
+            peers.stop(&cx).await;
+            output
+        })
+}
+
+fn run<T, F, Fut>(seed: u64, net: &VirtualNet, opts: Opts, client: F) -> T
+where
+    T: Send + 'static,
+    F: FnOnce(Cx, VirtualNet) -> Fut + Send + 'static,
+    Fut: Future<Output = T> + Send + 'static,
+{
+    run_lab(seed, net, opts, client).output
+}
+
+fn client(net: &VirtualNet) -> NetStream {
+    net.client(addr(PROXY)).expect("client")
+}
+
+async fn read_exact<S: AsyncRead + Unpin>(stream: &mut S, len: usize) -> Vec<u8> {
+    let mut got = vec![0_u8; len];
+    let mut at = 0;
+    while at < len {
+        match stream.read(&mut got[at..]).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => at += n,
+        }
+    }
+    got.truncate(at);
+    got
+}
+
+async fn handshake(stream: &mut NetStream, extension: bool) {
+    stream.write_all(&upgrade()).await.expect("write upgrade");
+    let expected = switching(extension);
+    assert_eq!(read_exact(stream, expected.len()).await, expected);
+}
+
+async fn exchange(stream: &mut NetStream, frame: &[u8], expected: &[u8]) {
+    stream.write_all(frame).await.expect("write frame");
+    assert_eq!(read_exact(stream, expected.len()).await, expected);
+}
+
+async fn wait_paused(
+    cx: &Cx,
+    intercept: &Intercept,
+) -> teapot_engine::intercept::queue::PausedWebSocket {
+    for _ in 0..200 {
+        if let Some(paused) = intercept.queue().websocket_list().into_iter().next() {
+            return paused;
+        }
+        sleep(cx.now(), Duration::from_millis(1)).await;
+    }
+    panic!("WebSocket message was not paused");
+}
+
+async fn wait_paused_count(cx: &Cx, intercept: &Intercept, count: usize) {
+    for _ in 0..200 {
+        if intercept.queue().websocket_len() == count {
+            return;
+        }
+        sleep(cx.now(), Duration::from_millis(1)).await;
+    }
+    panic!("expected {count} paused WebSocket messages");
+}
+
+async fn close(stream: &mut NetStream) {
+    exchange(stream, &masked(true, 8, &[]), &encode_frame(true, 8, &[])).await;
+    let _ = stream.shutdown().await;
+}
+
+fn frames_after_head(bytes: &[u8]) -> Vec<(bool, u8, Vec<u8>)> {
+    let at = bytes
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|at| at + 4)
+        .expect("request head");
+    let mut rest = &bytes[at..];
+    let mut frames = Vec::new();
+    while !rest.is_empty() {
+        let (frame, used) = parse_frame(rest)
+            .expect("valid client frame")
+            .expect("complete client frame");
+        frames.push((frame.fin, frame.opcode, frame.payload));
+        rest = &rest[used..];
+    }
+    frames
+}
+
+struct Store {
+    _tmp: tempfile::TempDir,
+    dir: ProjectDir,
+    _acquired: Acquired,
+    supervisor: Option<CaptureSupervisor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoredWs {
+    direction: String,
+    opcode: String,
+    sent: Vec<u8>,
+    provenance: String,
+    received: Option<Vec<u8>>,
+}
+
+impl Store {
+    fn start() -> Self {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path());
+        let acquired = dir.acquire("m6-ws-intercept").expect("acquire");
+        let supervisor = CaptureSupervisor::start(
+            SupervisorParts {
+                dir: dir.clone(),
+                writer: WriterConfig {
+                    batch_window: Duration::from_millis(5),
+                    ..WriterConfig::default()
+                },
+                blobs: BlobConfig::default(),
+                budget: BudgetConfig {
+                    max_store: 64 * 1024 * 1024,
+                    min_free: 16 * 1024 * 1024,
+                    check_interval: Duration::from_secs(600),
+                    ..BudgetConfig::default()
+                },
+                probes: Arc::new(SystemProbes),
+                clock: Arc::new(|| OffsetDateTime::UNIX_EPOCH + time::Duration::days(20_000)),
+                gate: GcGate::new(),
+            },
+            &acquired.lock,
+        )
+        .expect("capture supervisor");
+        Self {
+            _tmp: tmp,
+            dir,
+            _acquired: acquired,
+            supervisor: Some(supervisor),
+        }
+    }
+
+    fn handle(&self) -> CaptureHandle {
+        self.supervisor.as_ref().expect("running").handle()
+    }
+
+    fn stop(&mut self) {
+        if let Some(supervisor) = self.supervisor.take() {
+            supervisor.shutdown().expect("writer shutdown");
+        }
+    }
+
+    fn websocket(&mut self) -> Vec<StoredWs> {
+        self.stop();
+        let connection = open_read(&self.dir).expect("reader");
+        let mut query = connection
+            .prepare(
+                "SELECT w.direction, w.opcode, sent.inline, w.provenance, received.inline \
+                 FROM ws_messages AS w JOIN blobs AS sent ON sent.hash = w.payload_hash \
+                 LEFT JOIN blobs AS received ON received.hash = w.received_hash \
+                 ORDER BY w.seq",
+            )
+            .expect("query");
+        query
+            .query_map((), |row| {
+                Ok(StoredWs {
+                    direction: row.get(0)?,
+                    opcode: row.get(1)?,
+                    sent: row.get::<_, Option<Vec<u8>>>(2)?.unwrap_or_default(),
+                    provenance: row.get(3)?,
+                    received: row.get(4)?,
+                })
+            })
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("WebSocket rows")
+    }
+
+    fn tags(&mut self) -> Vec<String> {
+        self.stop();
+        let connection = open_read(&self.dir).expect("reader");
+        let mut query = connection
+            .prepare("SELECT tag FROM flow_tags ORDER BY tag")
+            .expect("query");
+        query
+            .query_map((), |row| row.get(0))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("tags")
+    }
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one ordered wire scenario proves fragment, control, decisions and evidence together"
+)]
+fn fragmented_edit_releases_control_first_and_store_keeps_both_payloads() {
+    let net = VirtualNet::new();
+    echo_origin(&net, false, None);
+    let mut store = Store::start();
+    let intercept = intercept(&section(WebSocketDirection::ClientToServer, 8, 10));
+    let opts = Opts {
+        capture: Some(store.handle()),
+        intercept: intercept.clone(),
+        gate: None,
+        lua: LuaEvents::off(),
+    };
+    run(201, &net, opts, move |cx, net| async move {
+        let mut stream = client(&net);
+        handshake(&mut stream, false).await;
+
+        let wire = [
+            masked(false, 1, b"pause "),
+            masked(true, 9, b"still-live"),
+            masked(true, 0, b"me"),
+        ]
+        .concat();
+        stream.write_all(&wire).await.expect("fragmented write");
+        let paused = wait_paused(&cx, &intercept).await;
+        assert_eq!(paused.direction, WsDirection::ClientToServer);
+        assert_eq!(paused.opcode, WsOpcode::Text);
+        assert_eq!(paused.payload_len, 8);
+        let summary = serde_json::to_string(&paused).expect("summary JSON");
+        assert!(!summary.contains("pause me"), "redacted summary: {summary}");
+        assert_eq!(
+            intercept
+                .queue()
+                .websocket_get(paused.id)
+                .expect("explicit show")
+                .snapshot
+                .payload,
+            b"pause me"
+        );
+
+        assert_eq!(
+            read_exact(&mut stream, encode_frame(true, 10, b"still-live").len()).await,
+            encode_frame(true, 10, b"still-live")
+        );
+        assert!(matches!(
+            intercept.websocket_edit(paused.id, vec![0xff]),
+            Err(WebSocketEditError::InvalidUtf8)
+        ));
+        assert_eq!(intercept.queue().websocket_len(), 1);
+        intercept
+            .websocket_edit(paused.id, b"edited".to_vec())
+            .expect("edit");
+        assert_eq!(
+            read_exact(&mut stream, encode_frame(true, 1, b"edited").len()).await,
+            encode_frame(true, 1, b"edited")
+        );
+
+        let forward_wire = [
+            masked(false, 1, b"pause "),
+            masked(true, 9, b"forward-control"),
+            masked(true, 0, b"forward"),
+        ]
+        .concat();
+        stream
+            .write_all(&forward_wire)
+            .await
+            .expect("fragmented forward candidate");
+        let paused = wait_paused(&cx, &intercept).await;
+        assert_eq!(
+            read_exact(
+                &mut stream,
+                encode_frame(true, 10, b"forward-control").len()
+            )
+            .await,
+            encode_frame(true, 10, b"forward-control")
+        );
+        intercept
+            .websocket_forward(paused.id)
+            .expect("forward unchanged");
+        assert_eq!(
+            read_exact(&mut stream, encode_frame(true, 1, b"pause forward").len()).await,
+            encode_frame(true, 1, b"pause forward")
+        );
+
+        stream
+            .write_all(&masked(true, 1, b"pause drop"))
+            .await
+            .expect("drop candidate");
+        let paused = wait_paused(&cx, &intercept).await;
+        intercept.websocket_drop(paused.id).expect("drop");
+        exchange(
+            &mut stream,
+            &masked(true, 1, b"after"),
+            &encode_frame(true, 1, b"after"),
+        )
+        .await;
+
+        let invalid = [0xff, b'p', b'a', b'u', b's', b'e'];
+        exchange(
+            &mut stream,
+            &masked(true, 1, &invalid),
+            &encode_frame(true, 1, &invalid),
+        )
+        .await;
+        exchange(
+            &mut stream,
+            &masked(true, 2, b"pause binary"),
+            &encode_frame(true, 2, b"pause binary"),
+        )
+        .await;
+
+        intercept
+            .replace(&Section {
+                websocket_queue_capacity: 8,
+                websocket_timeout_secs: 10,
+                websocket_rules: vec![WebSocketRule {
+                    name: "binary".to_owned(),
+                    filter: Some("host:192.0.2.10".to_owned()),
+                    direction: WebSocketDirection::ClientToServer,
+                    opcode: WebSocketOpcode::Binary,
+                    payload_contains: None,
+                    enabled: true,
+                }],
+                ..Section::default()
+            })
+            .expect("replace with binary rule");
+        let received_binary = [0xff, 0x00, 0x80];
+        stream
+            .write_all(&masked(true, 2, &received_binary))
+            .await
+            .expect("binary candidate");
+        let paused = wait_paused(&cx, &intercept).await;
+        let sent_binary = [0x00, 0xff, 0x01];
+        intercept
+            .websocket_edit(paused.id, sent_binary.to_vec())
+            .expect("binary edit accepts arbitrary bytes");
+        assert_eq!(
+            read_exact(&mut stream, encode_frame(true, 2, &sent_binary).len()).await,
+            encode_frame(true, 2, &sent_binary)
+        );
+        assert_eq!(intercept.queue().websocket_len(), 0);
+        close(&mut stream).await;
+    });
+
+    let origin = net.handle(addr(ORIGIN));
+    let frames = frames_after_head(&origin.connections()[0].far.received);
+    assert_eq!(frames[0], (true, 9, b"still-live".to_vec()));
+    assert_eq!(frames[1], (true, 1, b"edited".to_vec()));
+    assert!(
+        !frames
+            .iter()
+            .any(|(_, _, payload)| payload == b"pause drop")
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|(_, opcode, payload)| *opcode == 2 && payload == b"pause binary")
+    );
+    assert!(frames.contains(&(true, 1, b"pause forward".to_vec())));
+    assert!(frames.contains(&(true, 2, vec![0x00, 0xff, 0x01])));
+
+    let rows = store.websocket();
+    assert!(
+        rows.contains(&StoredWs {
+            direction: "client_to_server".to_owned(),
+            opcode: "text".to_owned(),
+            sent: b"edited".to_vec(),
+            provenance: "edited".to_owned(),
+            received: Some(b"pause me".to_vec()),
+        }),
+        "{rows:#?}"
+    );
+    assert!(
+        rows.contains(&StoredWs {
+            direction: "client_to_server".to_owned(),
+            opcode: "text".to_owned(),
+            sent: b"pause forward".to_vec(),
+            provenance: "relayed".to_owned(),
+            received: None,
+        }),
+        "{rows:#?}"
+    );
+    assert!(
+        rows.contains(&StoredWs {
+            direction: "client_to_server".to_owned(),
+            opcode: "text".to_owned(),
+            sent: b"pause drop".to_vec(),
+            provenance: "dropped".to_owned(),
+            received: None,
+        }),
+        "{rows:#?}"
+    );
+    assert!(
+        rows.contains(&StoredWs {
+            direction: "client_to_server".to_owned(),
+            opcode: "binary".to_owned(),
+            sent: vec![0x00, 0xff, 0x01],
+            provenance: "edited".to_owned(),
+            received: Some(vec![0xff, 0x00, 0x80]),
+        }),
+        "{rows:#?}"
+    );
+}
+
+#[test]
+fn server_to_client_edit_uses_the_right_direction_and_is_never_masked() {
+    let net = VirtualNet::new();
+    echo_origin(&net, false, Some(encode_frame(true, 1, b"server pause")));
+    let intercept = intercept(&section(WebSocketDirection::ServerToClient, 4, 10));
+    let opts = Opts {
+        capture: None,
+        intercept: intercept.clone(),
+        gate: None,
+        lua: LuaEvents::off(),
+    };
+    run(202, &net, opts, move |cx, net| async move {
+        let mut stream = client(&net);
+        handshake(&mut stream, false).await;
+        let paused = wait_paused(&cx, &intercept).await;
+        assert_eq!(paused.direction, WsDirection::ServerToClient);
+        intercept
+            .websocket_edit(paused.id, b"server edited".to_vec())
+            .expect("server edit");
+        let expected = encode_frame(true, 1, b"server edited");
+        let got = read_exact(&mut stream, expected.len()).await;
+        assert_eq!(got, expected);
+        assert_eq!(got[1] & 0x80, 0, "server frames are never masked");
+        close(&mut stream).await;
+    });
+}
+
+#[test]
+fn saturation_fails_open_without_blocking_the_existing_pause() {
+    let net = VirtualNet::new();
+    echo_origin(&net, false, None);
+    let intercept = intercept(&section(WebSocketDirection::ClientToServer, 1, 10));
+    let opts = Opts {
+        capture: None,
+        intercept: intercept.clone(),
+        gate: None,
+        lua: LuaEvents::off(),
+    };
+    run(203, &net, opts, move |cx, net| async move {
+        let mut first = client(&net);
+        handshake(&mut first, false).await;
+        first
+            .write_all(&masked(true, 1, b"pause one"))
+            .await
+            .expect("first");
+        let held = wait_paused(&cx, &intercept).await;
+
+        let mut second = client(&net);
+        handshake(&mut second, false).await;
+        exchange(
+            &mut second,
+            &masked(true, 1, b"pause two"),
+            &encode_frame(true, 1, b"pause two"),
+        )
+        .await;
+        assert_eq!(intercept.queue().websocket_len(), 1);
+
+        intercept
+            .websocket_edit(held.id, b"one".to_vec())
+            .expect("release first");
+        assert_eq!(
+            read_exact(&mut first, encode_frame(true, 1, b"one").len()).await,
+            encode_frame(true, 1, b"one")
+        );
+        close(&mut first).await;
+        close(&mut second).await;
+    });
+}
+
+#[test]
+fn one_read_keeps_later_messages_and_controls_behind_the_first_pause() {
+    let net = VirtualNet::new();
+    echo_origin(&net, false, None);
+    let intercept = intercept(&section(WebSocketDirection::ClientToServer, 8, 10));
+    run(
+        212,
+        &net,
+        Opts {
+            capture: None,
+            intercept: intercept.clone(),
+            gate: None,
+            lua: LuaEvents::off(),
+        },
+        move |cx, net| async move {
+            let mut stream = client(&net);
+            handshake(&mut stream, false).await;
+            let first_wire = masked(true, 1, b"pause one");
+            let second_wire = masked(true, 1, b"pause two");
+            let ping_wire = masked(true, 9, b"after-two");
+            stream
+                .write_all(&[first_wire, second_wire, ping_wire].concat())
+                .await
+                .expect("one coalesced write");
+
+            let first = wait_paused(&cx, &intercept).await;
+            assert_eq!(
+                intercept
+                    .queue()
+                    .websocket_get(first.id)
+                    .expect("first held")
+                    .snapshot
+                    .payload,
+                b"pause one"
+            );
+            sleep(cx.now(), Duration::from_millis(10)).await;
+            assert!(
+                frames_after_head(&net.handle(addr(ORIGIN)).connections()[0].far.received)
+                    .is_empty(),
+                "later data or ping bypassed the first decision"
+            );
+
+            intercept
+                .websocket_forward(first.id)
+                .expect("forward first");
+            let first_echo = encode_frame(true, 1, b"pause one");
+            assert_eq!(read_exact(&mut stream, first_echo.len()).await, first_echo);
+
+            let second = wait_paused(&cx, &intercept).await;
+            assert_eq!(
+                intercept
+                    .queue()
+                    .websocket_get(second.id)
+                    .expect("second held")
+                    .snapshot
+                    .payload,
+                b"pause two"
+            );
+            sleep(cx.now(), Duration::from_millis(10)).await;
+            assert_eq!(
+                frames_after_head(&net.handle(addr(ORIGIN)).connections()[0].far.received),
+                vec![(true, 1, b"pause one".to_vec())],
+                "the later ping must remain after the second data decision"
+            );
+
+            intercept
+                .websocket_edit(second.id, b"two edited".to_vec())
+                .expect("edit second");
+            let second_echo = encode_frame(true, 1, b"two edited");
+            assert_eq!(
+                read_exact(&mut stream, second_echo.len()).await,
+                second_echo
+            );
+            let pong = encode_frame(true, 10, b"after-two");
+            assert_eq!(read_exact(&mut stream, pong.len()).await, pong);
+            assert_eq!(intercept.queue().websocket_len(), 0);
+            close(&mut stream).await;
+        },
+    );
+
+    let frames = frames_after_head(&net.handle(addr(ORIGIN)).connections()[0].far.received);
+    assert_eq!(frames[0], (true, 1, b"pause one".to_vec()));
+    assert_eq!(frames[1], (true, 1, b"two edited".to_vec()));
+    assert_eq!(frames[2], (true, 9, b"after-two".to_vec()));
+}
+
+#[test]
+fn enabling_rules_after_upgrade_registers_the_existing_connection_safely() {
+    let net = VirtualNet::new();
+    echo_origin(&net, false, None);
+    let intercept = intercept(&Section::default());
+    run(
+        213,
+        &net,
+        Opts {
+            capture: None,
+            intercept: intercept.clone(),
+            gate: None,
+            lua: LuaEvents::off(),
+        },
+        move |cx, net| async move {
+            let mut stream = client(&net);
+            handshake(&mut stream, false).await;
+            exchange(
+                &mut stream,
+                &masked(true, 1, b"before activation"),
+                &encode_frame(true, 1, b"before activation"),
+            )
+            .await;
+
+            intercept
+                .replace(&section(WebSocketDirection::ClientToServer, 4, 10))
+                .expect("activate rules");
+            stream
+                .write_all(&masked(true, 1, b"pause existing"))
+                .await
+                .expect("post-activation candidate");
+            let paused = wait_paused(&cx, &intercept).await;
+            intercept
+                .websocket_edit(paused.id, b"activated".to_vec())
+                .expect("edit after activation");
+            let edited = encode_frame(true, 1, b"activated");
+            assert_eq!(read_exact(&mut stream, edited.len()).await, edited);
+            close(&mut stream).await;
+        },
+    );
+}
+
+#[test]
+fn aggregate_byte_saturation_fails_open_and_releases_accounting() {
+    const PAYLOAD_LEN: usize = 64 * 1024;
+    // A 64 KiB masked frame is 14 wire-header bytes. The conservative charge is
+    // the exact wire bytes plus four payload buffers.
+    const CHARGE: usize = PAYLOAD_LEN * 5 + 14;
+
+    let net = VirtualNet::new();
+    echo_origin(&net, false, None);
+    let mut store = Store::start();
+    let mut limited = section(WebSocketDirection::ClientToServer, 8, 10);
+    limited.websocket_message_retained_bytes = CHARGE;
+    limited.websocket_connection_retained_bytes = CHARGE;
+    limited.websocket_queue_retained_bytes = CHARGE;
+    let intercept = intercept(&limited);
+    run(
+        214,
+        &net,
+        Opts {
+            capture: Some(store.handle()),
+            intercept: intercept.clone(),
+            gate: None,
+            lua: LuaEvents::off(),
+        },
+        move |cx, net| async move {
+            let mut payload = vec![b'x'; PAYLOAD_LEN];
+            payload[..6].copy_from_slice(b"pause ");
+            let mut first = client(&net);
+            handshake(&mut first, false).await;
+            first
+                .write_all(&masked(true, 1, &payload))
+                .await
+                .expect("fill byte budget");
+            let held = wait_paused(&cx, &intercept).await;
+            assert_eq!(held.retained_bytes, CHARGE as u64);
+            assert_eq!(intercept.queue().websocket_retained_bytes(), CHARGE);
+
+            let mut second = client(&net);
+            handshake(&mut second, false).await;
+            exchange(
+                &mut second,
+                &masked(true, 1, b"pause overflow"),
+                &encode_frame(true, 1, b"pause overflow"),
+            )
+            .await;
+            assert_eq!(intercept.queue().websocket_len(), 1);
+            assert_eq!(intercept.queue().websocket_retained_bytes(), CHARGE);
+
+            intercept
+                .websocket_forward(held.id)
+                .expect("release reservation");
+            let echoed = encode_frame(true, 1, &payload);
+            assert_eq!(read_exact(&mut first, echoed.len()).await, echoed);
+            assert_eq!(intercept.queue().websocket_retained_bytes(), 0);
+            close(&mut first).await;
+            close(&mut second).await;
+        },
+    );
+    assert!(store.tags().contains(&BYTE_BUDGET_TAG.to_owned()));
+}
+
+#[test]
+fn a_client_pause_does_not_block_a_server_push() {
+    let net = VirtualNet::new();
+    let push = Arc::new(AtomicBool::new(false));
+    pushing_origin(&net, Arc::clone(&push));
+    let intercept = intercept(&section(WebSocketDirection::ClientToServer, 4, 10));
+    run(
+        208,
+        &net,
+        Opts {
+            capture: None,
+            intercept: intercept.clone(),
+            gate: None,
+            lua: LuaEvents::off(),
+        },
+        move |cx, net| async move {
+            let mut stream = client(&net);
+            handshake(&mut stream, false).await;
+            stream
+                .write_all(&masked(true, 1, b"pause client"))
+                .await
+                .expect("pause candidate");
+            let paused = wait_paused(&cx, &intercept).await;
+            push.store(true, Ordering::Release);
+            let server = encode_frame(true, 1, b"server push");
+            assert_eq!(read_exact(&mut stream, server.len()).await, server);
+            assert_eq!(intercept.queue().websocket_len(), 1);
+            intercept
+                .websocket_edit(paused.id, b"client edited".to_vec())
+                .expect("release client direction");
+            let echoed = encode_frame(true, 1, b"client edited");
+            assert_eq!(read_exact(&mut stream, echoed.len()).await, echoed);
+            close(&mut stream).await;
+        },
+    );
+}
+
+#[test]
+fn scope_refusal_keeps_the_original_held_until_explicit_forward() {
+    let net = VirtualNet::new();
+    echo_origin(&net, false, None);
+    let section = section(WebSocketDirection::ClientToServer, 4, 10);
+    let intercept = Intercept::load(
+        &section,
+        ScopeSnapshot::new(Scope::default()),
+        LabClock::default().shared(),
+        None,
+    );
+    run(
+        209,
+        &net,
+        Opts {
+            capture: None,
+            intercept: intercept.clone(),
+            gate: None,
+            lua: LuaEvents::off(),
+        },
+        move |cx, net| async move {
+            let mut stream = client(&net);
+            handshake(&mut stream, false).await;
+            stream
+                .write_all(&masked(true, 1, b"pause original"))
+                .await
+                .expect("pause candidate");
+            let paused = wait_paused(&cx, &intercept).await;
+            assert!(matches!(
+                intercept.websocket_edit(paused.id, b"edited".to_vec()),
+                Err(WebSocketEditError::Refused(_))
+            ));
+            assert_eq!(intercept.queue().websocket_len(), 1);
+            sleep(cx.now(), Duration::from_millis(10)).await;
+            let received = &net.handle(addr(ORIGIN)).connections()[0].far.received;
+            assert!(
+                frames_after_head(received).is_empty(),
+                "nothing sent on refusal"
+            );
+            intercept
+                .websocket_forward(paused.id)
+                .expect("operator explicitly forwards original");
+            let original = encode_frame(true, 1, b"pause original");
+            assert_eq!(read_exact(&mut stream, original.len()).await, original);
+            close(&mut stream).await;
+        },
+    );
+}
+
+#[test]
+fn shutdown_release_forwards_held_and_future_messages_unchanged() {
+    let net = VirtualNet::new();
+    echo_origin(
+        &net,
+        false,
+        Some(encode_frame(true, 1, b"server pause at stop")),
+    );
+    let intercept = intercept(&section(WebSocketDirection::Both, 4, 10));
+    run(
+        210,
+        &net,
+        Opts {
+            capture: None,
+            intercept: intercept.clone(),
+            gate: None,
+            lua: LuaEvents::off(),
+        },
+        move |cx, net| async move {
+            let mut stream = client(&net);
+            handshake(&mut stream, false).await;
+            stream
+                .write_all(&masked(true, 1, b"client pause at stop"))
+                .await
+                .expect("pause candidate");
+            wait_paused_count(&cx, &intercept, 2).await;
+            assert_eq!(intercept.queue().release_for_stop(), 2);
+            let server = encode_frame(true, 1, b"server pause at stop");
+            let client = encode_frame(true, 1, b"client pause at stop");
+            assert_eq!(
+                read_exact(&mut stream, server.len() + client.len()).await,
+                [server, client].concat()
+            );
+            exchange(
+                &mut stream,
+                &masked(true, 1, b"pause after stop"),
+                &encode_frame(true, 1, b"pause after stop"),
+            )
+            .await;
+            assert_eq!(intercept.queue().websocket_len(), 0);
+            close(&mut stream).await;
+        },
+    );
+}
+
+const LUA_FIRST: &str = r"local t = require('teapot')
+t.on('websocket_message', function(flow)
+  if flow.message.direction == 'client_to_server' and flow.message.text == 'raw' then
+    flow.message.text = 'pause from lua'
+  end
+end)
+";
+
+#[test]
+fn lua_edits_before_the_operator_rule_matches() {
+    let host = ScriptHost::load(&[("first", LUA_FIRST)]);
+    let net = VirtualNet::new();
+    echo_origin(&net, false, None);
+    let intercept = intercept(&section(WebSocketDirection::ClientToServer, 4, 10));
+    run(
+        211,
+        &net,
+        Opts {
+            capture: None,
+            intercept: intercept.clone(),
+            gate: None,
+            lua: lua_events(&host),
+        },
+        move |cx, net| async move {
+            let mut stream = client(&net);
+            handshake(&mut stream, false).await;
+            stream
+                .write_all(&masked(true, 1, b"raw"))
+                .await
+                .expect("raw message");
+            let paused = wait_paused(&cx, &intercept).await;
+            assert_eq!(
+                intercept
+                    .queue()
+                    .websocket_get(paused.id)
+                    .expect("post-hook snapshot")
+                    .snapshot
+                    .payload,
+                b"pause from lua"
+            );
+            intercept
+                .websocket_forward(paused.id)
+                .expect("forward post-hook message");
+            let hooked = encode_frame(true, 1, b"pause from lua");
+            assert_eq!(read_exact(&mut stream, hooked.len()).await, hooked);
+            close(&mut stream).await;
+        },
+    );
+    assert_eq!(host.lua.event_stats().ws_edited, 1);
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one lifecycle matrix shares the production harness and bound-pass fixture"
+)]
+fn timeout_compression_disconnect_and_revocation_leave_no_orphaned_holds() {
+    let net = VirtualNet::new();
+    echo_origin(&net, false, None);
+    let mut timeout_store = Store::start();
+    let timed = intercept(&section(WebSocketDirection::ClientToServer, 2, 1));
+    run(
+        204,
+        &net,
+        Opts {
+            capture: Some(timeout_store.handle()),
+            intercept: timed.clone(),
+            gate: None,
+            lua: LuaEvents::off(),
+        },
+        |_cx, net| async move {
+            let mut stream = client(&net);
+            handshake(&mut stream, false).await;
+            exchange(
+                &mut stream,
+                &masked(true, 1, b"pause timeout"),
+                &encode_frame(true, 1, b"pause timeout"),
+            )
+            .await;
+            close(&mut stream).await;
+        },
+    );
+    assert_eq!(timed.queue().websocket_len(), 0);
+    assert!(timeout_store.tags().contains(&TIMED_OUT_TAG.to_owned()));
+
+    let net = VirtualNet::new();
+    echo_origin(
+        &net,
+        true,
+        Some(encode_frame(true, 1, b"server pause compressed")),
+    );
+    let compressed = intercept(&section(WebSocketDirection::Both, 2, 10));
+    run(
+        205,
+        &net,
+        Opts {
+            capture: None,
+            intercept: compressed.clone(),
+            gate: None,
+            lua: LuaEvents::off(),
+        },
+        |_cx, net| async move {
+            let mut stream = client(&net);
+            handshake(&mut stream, true).await;
+            let initial = encode_frame(true, 1, b"server pause compressed");
+            assert_eq!(read_exact(&mut stream, initial.len()).await, initial);
+            exchange(
+                &mut stream,
+                &masked(true, 1, b"pause compressed"),
+                &encode_frame(true, 1, b"pause compressed"),
+            )
+            .await;
+            close(&mut stream).await;
+        },
+    );
+    assert_eq!(compressed.queue().websocket_len(), 0);
+
+    let net = VirtualNet::new();
+    echo_origin(&net, false, None);
+    let disconnected = intercept(&section(WebSocketDirection::ClientToServer, 2, 10));
+    let disconnected_for_client = disconnected.clone();
+    run(
+        206,
+        &net,
+        Opts {
+            capture: None,
+            intercept: disconnected.clone(),
+            gate: None,
+            lua: LuaEvents::off(),
+        },
+        move |cx, net| async move {
+            let mut stream = client(&net);
+            handshake(&mut stream, false).await;
+            stream
+                .write_all(&masked(true, 1, b"pause disconnect"))
+                .await
+                .expect("write");
+            let _ = wait_paused(&cx, &disconnected_for_client).await;
+            drop(stream);
+        },
+    );
+    assert_eq!(disconnected.queue().websocket_len(), 0);
+
+    let dir = tempfile::tempdir().expect("pass dir");
+    let path = dir.path().join("engagement.pass.toml");
+    let pass = "format = 1\nid = \"ws-lab\"\nname = \"ws lab\"\n\n[approval]\nowner = \"Owner\"\nreference = \"lab\"\noperator = \"tester\"\nvalid_from = \"2029-12-31T00:00:00Z\"\nvalid_until = \"2030-01-01T01:00:00Z\"\nrevoked = false\n\n[[destination]]\nlabel = \"origin\"\naddress = \"192.0.2.10\"\nprotocol = \"tcp\"\nports = \"80\"\n".to_owned();
+    std::fs::write(&path, &pass).expect("write pass");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("pass mode");
+    let gate = Arc::new(Gate::bound(
+        hallpass::load(&path).expect("load pass"),
+        GateSettings::default(),
+        LabClock::default().shared(),
+    ));
+    let net = VirtualNet::new();
+    echo_origin(&net, false, None);
+    let revoked = intercept(&section(WebSocketDirection::ClientToServer, 2, 10));
+    let gate_for_client = Arc::clone(&gate);
+    let revoked_for_client = revoked.clone();
+    run(
+        207,
+        &net,
+        Opts {
+            capture: None,
+            intercept: revoked.clone(),
+            gate: Some(gate),
+            lua: LuaEvents::off(),
+        },
+        move |cx, net| async move {
+            let mut stream = client(&net);
+            handshake(&mut stream, false).await;
+            stream
+                .write_all(&masked(true, 1, b"pause revoke"))
+                .await
+                .expect("write");
+            let _ = wait_paused(&cx, &revoked_for_client).await;
+            std::fs::write(&path, pass.replace("revoked = false", "revoked = true"))
+                .expect("revoke pass");
+            assert!(matches!(
+                gate_for_client.recheck(),
+                teapot_engine::gate::watch::Recheck::Stopped(_)
+            ));
+            assert_eq!(read_exact(&mut stream, 1).await, Vec::<u8>::new());
+        },
+    );
+    assert_eq!(revoked.queue().websocket_len(), 0);
+    assert_eq!(QUEUE_FULL_TAG, "intercept-ws-skipped:queue-full");
+}

@@ -135,8 +135,14 @@ pub(crate) struct Compiled {
 pub struct InterceptSet {
     pub(crate) request: Vec<Compiled>,
     pub(crate) response: Vec<Compiled>,
+    pub(crate) websocket: Vec<crate::websocket::intercept::CompiledRule>,
     pub(crate) timeout: Option<Duration>,
     pub(crate) on_timeout: OnTimeout,
+    pub(crate) websocket_timeout: Duration,
+    pub(crate) websocket_queue_capacity: usize,
+    pub(crate) websocket_message_retained_bytes: usize,
+    pub(crate) websocket_connection_retained_bytes: usize,
+    pub(crate) websocket_queue_retained_bytes: usize,
     section: Section,
 }
 
@@ -181,6 +187,21 @@ impl InterceptSet {
                 set.response.push(compiled);
             }
         }
+        for rule in section.active_websocket_rules() {
+            set.websocket.push(
+                crate::websocket::intercept::CompiledRule::compile(rule).map_err(|message| {
+                    CompileError {
+                        name: rule.name.clone(),
+                        message,
+                    }
+                })?,
+            );
+        }
+        set.websocket_timeout = Duration::from_secs(section.websocket_timeout_secs);
+        set.websocket_queue_capacity = section.websocket_queue_capacity;
+        set.websocket_message_retained_bytes = section.websocket_message_retained_bytes;
+        set.websocket_connection_retained_bytes = section.websocket_connection_retained_bytes;
+        set.websocket_queue_retained_bytes = section.websocket_queue_retained_bytes;
         Ok(set)
     }
 
@@ -193,7 +214,7 @@ impl InterceptSet {
     /// True when some rule can pause something.
     #[must_use]
     pub const fn is_active(&self) -> bool {
-        !self.request.is_empty() || !self.response.is_empty()
+        !self.request.is_empty() || !self.response.is_empty() || !self.websocket.is_empty()
     }
 }
 

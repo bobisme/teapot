@@ -641,6 +641,8 @@ impl EngineCtx {
         // bn-ksw5: Live downstream HTTP/2 connection and stream counts.
         // bn-1nh4: Live upstream HTTP/2 connection and stream counts.
         // bn-2f58: Paused WebSocket message count.
+        health.paused_ws_messages =
+            Some(u64::try_from(self.intercept.queue().websocket_len()).unwrap_or(u64::MAX));
         // bn-1peh: Clearance count, without values.
         // bn-vqs4: Drawn and used request accounting.
         health
@@ -1505,6 +1507,9 @@ pub fn run(
             bus: bus.clone(),
             relay: RelayTimeouts::from_settings(&proxy),
             interception,
+            // bn-2f58: the same live handle commands/config reload mutate;
+            // the WebSocket relay must not capture a start-up snapshot.
+            intercept: engine_ctx.intercept.clone(),
             // M2 (notes/m2-layout.md): the installed stages (`pipeline::installed`).
             // bn-g4f: stages, also carrying bn-1he's intercept stage.
             streaming: StreamSettings {

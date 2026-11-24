@@ -57,6 +57,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::poll_fn;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Poll, Waker};
 use std::time::Duration;
@@ -64,7 +65,8 @@ use std::time::Duration;
 use serde::Serialize;
 use teapot_core::edit::{ApplyError, ApplyOptions, EditList};
 use teapot_core::flow::{
-    Body, ConnectionFacts, Destination, FlowId, Request, Response, StatusLine,
+    Body, ConnectionFacts, Destination, FlowId, Request, Response, StatusLine, WsDirection,
+    WsOpcode,
 };
 use teapot_store::config::intercept::OnTimeout;
 use time::OffsetDateTime;
@@ -258,6 +260,169 @@ pub struct Paused {
     pub status: Option<u16>,
 }
 
+/// The upgrade-flow facts needed to re-check a client-to-server WebSocket
+/// content edit against the current scope. Payload bytes are deliberately not
+/// part of this guard: scope and the pass judge the connection, not secrets in
+/// the application message.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct WebSocketEditGuard {
+    /// The upgrade request as sent.
+    pub(crate) request: Request,
+    /// Where the WebSocket is connected.
+    pub(crate) destination: Destination,
+    /// Connection facts used by the ordinary scope gate.
+    pub(crate) facts: ConnectionFacts,
+}
+
+/// A WebSocket message as it stands after Lua and before operator intercept.
+#[derive(Clone, PartialEq, Eq)]
+pub struct WebSocketSnapshot {
+    /// Position in the flow's WebSocket message list.
+    pub seq: u64,
+    /// Explicit wire direction.
+    pub direction: WsDirection,
+    /// Data opcode. Queue construction never accepts a control opcode.
+    pub opcode: WsOpcode,
+    /// Complete unmasked payload the operator may forward, edit or drop.
+    pub payload: Vec<u8>,
+    /// The current-scope check for a client-to-server edit.
+    pub(crate) edit_guard: Option<WebSocketEditGuard>,
+}
+
+/// Charged retained bytes for both paused directions of one connection.
+#[derive(Debug, Default)]
+pub(crate) struct WebSocketConnectionBudget {
+    bytes: AtomicUsize,
+}
+
+/// Item and retained-byte admission limits read from one live config set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WebSocketQueueLimits {
+    pub(crate) items: usize,
+    pub(crate) message_bytes: usize,
+    pub(crate) connection_bytes: usize,
+    pub(crate) queue_bytes: usize,
+}
+
+/// One pause's conservative logical retention: the exact held wire suffix,
+/// plus the original capture, post-Lua payload, match candidate and queue
+/// snapshot. Admission charges this before cloning the queue snapshot.
+pub(crate) const fn websocket_retained_charge(payload_len: usize, held_wire_bytes: usize) -> usize {
+    held_wire_bytes.saturating_add(payload_len.saturating_mul(4))
+}
+
+impl fmt::Debug for WebSocketSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebSocketSnapshot")
+            .field("seq", &self.seq)
+            .field("direction", &self.direction)
+            .field("opcode", &self.opcode)
+            .field("payload_len", &self.payload.len())
+            .field("has_edit_guard", &self.edit_guard.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A paused WebSocket message, including its payload for the explicit editor
+/// path. List and status surfaces use [`PausedWebSocket`] and never expose it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldWebSocket {
+    /// Queue number, unique with HTTP holds for this engine's life.
+    pub id: HoldId,
+    /// Stored flow, when capture assigned one.
+    pub flow: Option<FlowId>,
+    /// Rule that paused it.
+    pub rule: String,
+    /// When it entered the queue.
+    pub held_at: OffsetDateTime,
+    /// Message and edit guard.
+    pub snapshot: WebSocketSnapshot,
+    /// Calibrated retained-memory charge reserved by this row.
+    pub retained_bytes: usize,
+}
+
+impl HeldWebSocket {
+    /// Redacted queue-list row: no payload or upgrade headers.
+    #[must_use]
+    pub fn summary(&self) -> PausedWebSocket {
+        PausedWebSocket {
+            id: self.id,
+            flow: self.flow,
+            seq: self.snapshot.seq,
+            direction: self.snapshot.direction,
+            opcode: self.snapshot.opcode,
+            rule: self.rule.clone(),
+            held_at: self.held_at,
+            payload_len: self.snapshot.payload.len() as u64,
+            retained_bytes: self.retained_bytes as u64,
+        }
+    }
+}
+
+/// A paused WebSocket message in brief. Payload contents and connection
+/// credentials are intentionally absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PausedWebSocket {
+    /// Queue number.
+    pub id: HoldId,
+    /// Stored flow, when capture assigned one.
+    pub flow: Option<FlowId>,
+    /// Message sequence within the flow.
+    pub seq: u64,
+    /// Explicit wire direction.
+    pub direction: WsDirection,
+    /// Text or binary.
+    pub opcode: WsOpcode,
+    /// Rule that paused it.
+    pub rule: String,
+    /// Time held.
+    #[serde(with = "time::serde::rfc3339")]
+    pub held_at: OffsetDateTime,
+    /// Unmasked payload length, without its contents.
+    pub payload_len: u64,
+    /// Calibrated retained-memory charge reserved by this pause.
+    pub retained_bytes: u64,
+}
+
+/// Final operator decision for one paused WebSocket message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WebSocketDecision {
+    /// Send the post-Lua message unchanged.
+    Forward,
+    /// Send this payload with the same opcode.
+    Edit(Vec<u8>),
+    /// Send no data frame for the message.
+    Drop,
+}
+
+/// Why a WebSocket message could not enter the bounded queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum WebSocketHoldError {
+    /// The configured cross-connection bound is already occupied.
+    #[error("the WebSocket intercept queue is full")]
+    Full,
+    /// This one message exceeds its retained-memory budget.
+    #[error("the WebSocket message exceeds the per-message retained-byte budget")]
+    MessageBytes,
+    /// This connection's two directions exceed their retained-memory budget.
+    #[error("the WebSocket connection exceeds its retained-byte budget")]
+    ConnectionBytes,
+    /// The cross-connection retained-memory budget is already occupied.
+    #[error("the WebSocket intercept queue exceeds its retained-byte budget")]
+    QueueBytes,
+    /// Engine shutdown has started; new messages go on unchanged.
+    #[error("the engine is stopping")]
+    Stopping,
+}
+
+/// A WebSocket queue decision that cannot be applied.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum WebSocketQueueError {
+    /// No WebSocket message has this queue number.
+    #[error("no paused WebSocket message {0} in the intercept queue")]
+    NotHeld(HoldId),
+}
+
 /// An edited request to send instead of the paused one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestChange {
@@ -418,13 +583,40 @@ struct Entry {
     slot: Arc<Mutex<Slot>>,
 }
 
+#[derive(Debug, Default)]
+struct WebSocketSlot {
+    decision: Option<WebSocketDecision>,
+    waker: Option<Waker>,
+}
+
+struct WebSocketEntry {
+    held: HeldWebSocket,
+    slot: Arc<Mutex<WebSocketSlot>>,
+    charge: usize,
+    connection: Arc<WebSocketConnectionBudget>,
+}
+
 #[derive(Default)]
 struct State {
     next: u64,
     entries: BTreeMap<HoldId, Entry>,
+    websocket: BTreeMap<HoldId, WebSocketEntry>,
+    websocket_bytes: usize,
     /// Set by [`InterceptQueue::release_for_stop`]: a hold from now on is
     /// decided at once.
     stopping: bool,
+}
+
+impl State {
+    fn remove_websocket(&mut self, id: HoldId) -> Option<WebSocketEntry> {
+        let entry = self.websocket.remove(&id)?;
+        self.websocket_bytes = self.websocket_bytes.saturating_sub(entry.charge);
+        entry
+            .connection
+            .bytes
+            .fetch_sub(entry.charge, Ordering::Relaxed);
+        Some(entry)
+    }
 }
 
 struct Inner {
@@ -442,7 +634,9 @@ pub struct InterceptQueue {
 impl fmt::Debug for InterceptQueue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("InterceptQueue")
-            .field("paused", &self.len())
+            .field("paused_http", &self.len())
+            .field("paused_websocket", &self.websocket_len())
+            .field("websocket_retained_bytes", &self.websocket_retained_bytes())
             .finish_non_exhaustive()
     }
 }
@@ -462,6 +656,8 @@ impl InterceptQueue {
                 state: Mutex::new(State {
                     next: 1,
                     entries: BTreeMap::new(),
+                    websocket: BTreeMap::new(),
+                    websocket_bytes: 0,
                     stopping: false,
                 }),
             }),
@@ -508,6 +704,98 @@ impl InterceptQueue {
         }
     }
 
+    /// Puts a WebSocket message in the bounded queue. The caller keeps its
+    /// direction stopped on the returned waiter while the opposite direction
+    /// continues to run.
+    ///
+    /// # Errors
+    ///
+    /// [`WebSocketHoldError::Full`] at `capacity`, or
+    /// [`WebSocketHoldError::Stopping`] once shutdown has released the queue.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "queue admission needs the immutable message metadata and all three independent byte limits"
+    )]
+    pub(crate) fn hold_websocket(
+        &self,
+        flow: Option<FlowId>,
+        rule: &str,
+        seq: u64,
+        direction: WsDirection,
+        opcode: WsOpcode,
+        payload: &[u8],
+        held_wire_bytes: usize,
+        edit_guard: Option<WebSocketEditGuard>,
+        connection: &Arc<WebSocketConnectionBudget>,
+        limits: WebSocketQueueLimits,
+    ) -> Result<WebSocketWaiter, WebSocketHoldError> {
+        let slot = Arc::new(Mutex::new(WebSocketSlot::default()));
+        let charge = websocket_retained_charge(payload.len(), held_wire_bytes);
+        if charge > limits.message_bytes {
+            return Err(WebSocketHoldError::MessageBytes);
+        }
+        let id = {
+            let mut state = lock(&self.inner.state);
+            if state.stopping {
+                return Err(WebSocketHoldError::Stopping);
+            }
+            if state.websocket.len() >= limits.items {
+                return Err(WebSocketHoldError::Full);
+            }
+            let connection_bytes = connection.bytes.load(Ordering::Relaxed);
+            let Some(next_connection_bytes) = connection_bytes.checked_add(charge) else {
+                return Err(WebSocketHoldError::ConnectionBytes);
+            };
+            if next_connection_bytes > limits.connection_bytes {
+                return Err(WebSocketHoldError::ConnectionBytes);
+            }
+            let Some(next_queue_bytes) = state.websocket_bytes.checked_add(charge) else {
+                return Err(WebSocketHoldError::QueueBytes);
+            };
+            if next_queue_bytes > limits.queue_bytes {
+                return Err(WebSocketHoldError::QueueBytes);
+            }
+            let id = HoldId(state.next);
+            state.next = state.next.saturating_add(1);
+            let held = HeldWebSocket {
+                id,
+                flow,
+                rule: rule.to_owned(),
+                held_at: self.inner.clock.now_utc(),
+                snapshot: WebSocketSnapshot {
+                    seq,
+                    direction,
+                    opcode,
+                    // The global and per-connection reservations are held
+                    // before this first queue-owned payload clone.
+                    payload: payload.to_vec(),
+                    edit_guard,
+                },
+                retained_bytes: charge,
+            };
+            state.websocket.insert(
+                id,
+                WebSocketEntry {
+                    held,
+                    slot: Arc::clone(&slot),
+                    charge,
+                    connection: Arc::clone(connection),
+                },
+            );
+            connection
+                .bytes
+                .store(next_connection_bytes, Ordering::Relaxed);
+            state.websocket_bytes = next_queue_bytes;
+            id
+        };
+        Ok(WebSocketWaiter {
+            queue: self.clone(),
+            id,
+            slot,
+            settled: false,
+        })
+    }
+
     /// The paused flows, oldest first.
     #[must_use]
     pub fn list(&self) -> Vec<Paused> {
@@ -527,6 +815,36 @@ impl InterceptQueue {
             .map(|e| e.held.clone())
     }
 
+    /// Paused WebSocket messages, oldest first, without payload contents.
+    #[must_use]
+    pub fn websocket_list(&self) -> Vec<PausedWebSocket> {
+        lock(&self.inner.state)
+            .websocket
+            .values()
+            .map(|entry| entry.held.summary())
+            .collect()
+    }
+
+    /// One paused WebSocket message, including its payload for an explicit
+    /// show/edit operation.
+    #[must_use]
+    pub fn websocket_get(&self, id: HoldId) -> Option<HeldWebSocket> {
+        lock(&self.inner.state)
+            .websocket
+            .get(&id)
+            .map(|entry| entry.held.clone())
+    }
+
+    /// Queue number for a stored flow and message sequence.
+    #[must_use]
+    pub fn websocket_by_flow(&self, flow: FlowId, seq: u64) -> Option<HoldId> {
+        lock(&self.inner.state)
+            .websocket
+            .values()
+            .find(|entry| entry.held.flow == Some(flow) && entry.held.snapshot.seq == seq)
+            .map(|entry| entry.held.id)
+    }
+
     /// The queue number of a stored flow that is paused.
     #[must_use]
     pub fn by_flow(&self, flow: FlowId) -> Option<HoldId> {
@@ -543,10 +861,23 @@ impl InterceptQueue {
         lock(&self.inner.state).entries.len()
     }
 
-    /// True when no flow is paused.
+    /// Number of paused WebSocket messages.
+    #[must_use]
+    pub fn websocket_len(&self) -> usize {
+        lock(&self.inner.state).websocket.len()
+    }
+
+    /// Calibrated retained-memory charge currently reserved by WebSocket
+    /// pauses across all connections.
+    #[must_use]
+    pub fn websocket_retained_bytes(&self) -> usize {
+        lock(&self.inner.state).websocket_bytes
+    }
+
+    /// True when no HTTP flow or WebSocket message is paused.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.len() == 0 && self.websocket_len() == 0
     }
 
     /// Lets paused flow `id` go on as `decision` says (module docs). It
@@ -596,6 +927,31 @@ impl InterceptQueue {
         self.resume(id, Decision::Drop)
     }
 
+    /// Decides one paused WebSocket message. Kept crate-private so every
+    /// operator edit goes through `Intercept`'s current-scope and UTF-8
+    /// checks; forward/drop helpers there use the same path.
+    pub(crate) fn resume_websocket(
+        &self,
+        id: HoldId,
+        decision: WebSocketDecision,
+    ) -> Result<(), WebSocketQueueError> {
+        let mut state = lock(&self.inner.state);
+        let entry = state
+            .remove_websocket(id)
+            .ok_or(WebSocketQueueError::NotHeld(id))?;
+        let mut slot = lock(&entry.slot);
+        slot.decision = Some(decision);
+        let waker = slot.waker.take();
+        drop(slot);
+        drop(state);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        // A dedicated WebSocket bus event belongs to the command/TUI bone;
+        // do not mislabel this as an HTTP request or response.
+        Ok(())
+    }
+
     /// Lets every paused flow go with `forward` (unchanged) or dropped
     /// (bn-1cq: quitting with paused flows). Returns how many there were.
     #[must_use = "the count says how many flows were let go"]
@@ -610,6 +966,16 @@ impl InterceptQueue {
         // the first entry (or finds it already gone), so this ends.
         while let Some(id) = self.first() {
             if self.resume(id, decision.clone()).is_ok() {
+                released += 1;
+            }
+        }
+        let ws = if forward {
+            WebSocketDecision::Forward
+        } else {
+            WebSocketDecision::Drop
+        };
+        while let Some(id) = self.first_websocket() {
+            if self.resume_websocket(id, ws.clone()).is_ok() {
                 released += 1;
             }
         }
@@ -638,6 +1004,17 @@ impl InterceptQueue {
                 released += 1;
             }
         }
+        // WebSocket shutdown is fail-open as required by the process model:
+        // the held post-Lua bytes go on unchanged before connection tasks are
+        // cancelled.
+        while let Some(id) = self.first_websocket() {
+            if self
+                .resume_websocket(id, WebSocketDecision::Forward)
+                .is_ok()
+            {
+                released += 1;
+            }
+        }
         released
     }
 
@@ -653,8 +1030,16 @@ impl InterceptQueue {
         lock(&self.inner.state).entries.keys().next().copied()
     }
 
+    fn first_websocket(&self) -> Option<HoldId> {
+        lock(&self.inner.state).websocket.keys().next().copied()
+    }
+
     fn take(&self, id: HoldId) -> Option<Entry> {
         lock(&self.inner.state).entries.remove(&id)
+    }
+
+    fn take_websocket(&self, id: HoldId) -> Option<WebSocketEntry> {
+        lock(&self.inner.state).remove_websocket(id)
     }
 
     fn publish(&self, hold: HoldId, flow: Option<FlowId>, change: InterceptChange) {
@@ -736,6 +1121,61 @@ impl Drop for Waiter {
                 self.flow,
                 InterceptChange::Released(Release::Ended),
             );
+        }
+    }
+}
+
+/// Relay-side waiter for one paused WebSocket message. It exposes a poll
+/// method so the relay can keep polling the opposite direction in the same
+/// task; no task or unbounded channel is spawned per pause.
+pub(crate) struct WebSocketWaiter {
+    queue: InterceptQueue,
+    id: HoldId,
+    slot: Arc<Mutex<WebSocketSlot>>,
+    settled: bool,
+}
+
+impl fmt::Debug for WebSocketWaiter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebSocketWaiter")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WebSocketWaiter {
+    /// Polls the operator decision while the relay continues its other pump.
+    pub fn poll_wait(&mut self, task: &std::task::Context<'_>) -> Poll<WebSocketDecision> {
+        let mut slot = lock(&self.slot);
+        slot.decision.take().map_or_else(
+            || {
+                slot.waker = Some(task.waker().clone());
+                Poll::Pending
+            },
+            |decision| {
+                self.settled = true;
+                Poll::Ready(decision)
+            },
+        )
+    }
+
+    /// Removes a still-paused message for timeout/disconnect. A decision that
+    /// won the queue lock first is returned and must be honored.
+    #[must_use = "a concurrent operator decision wins and must be acted on"]
+    pub fn give_up(mut self) -> Option<WebSocketDecision> {
+        self.settled = true;
+        if self.queue.take_websocket(self.id).is_some() {
+            None
+        } else {
+            lock(&self.slot).decision.take()
+        }
+    }
+}
+
+impl Drop for WebSocketWaiter {
+    fn drop(&mut self) {
+        if !self.settled {
+            let _ = self.queue.take_websocket(self.id);
         }
     }
 }
