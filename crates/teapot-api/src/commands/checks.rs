@@ -53,18 +53,22 @@ pub mod state {
 /// The passive-call health of a running check or lead rule (bn-gmw9).
 ///
 /// How its passive calls have gone and whether the quarantine has stopped
-/// it. Present on a `checks list`/`checks show` row once a passive call has
-/// run for the check that runs this id.
+/// it. Present on a `checks list`/`checks show` row after a passive outcome
+/// for this id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CheckHealthView {
     /// `running`, or `quarantined` (failed too often in a row; its row's
     /// `state` is then `disabled` and `reason` says why).
     pub state: String,
-    /// Passive calls the runner made for it (one per flow it applied to).
+    /// Passive calls that ran for it.
     pub calls: u64,
     /// Calls that failed: a runtime error, a bad result, or a budget limit
     /// (an instruction or time limit), all counted the same.
     pub failures: u64,
+    /// Calls skipped because the Lua check thread did not start them within
+    /// five seconds. These leave the check's failure streak unchanged.
+    #[serde(default)]
+    pub queue_skips: u64,
     /// Failures in a row up to the last call.
     pub consecutive_failures: u64,
     /// Times it has been quarantined since the last `scripts reload`.
@@ -127,9 +131,9 @@ pub struct CheckRow {
     pub replaces: Vec<CheckOrigin>,
     /// Its passive-call health (bn-gmw9).
     ///
-    /// Present once a passive call has run for the check that runs this id; a
+    /// Present after a passive outcome for the check that runs this id. A
     /// quarantined check's `state` is `disabled` and `reason` says why.
-    /// Absent for a check with no call and with no engine.
+    /// Absent before any passive outcome or with no engine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<CheckHealthView>,
 }
@@ -176,7 +180,9 @@ impl Command for ChecksList {
          scripts are not run by a read-only command, so their checks are \
          not shown, and every row is `not-loaded`. `--kind` keeps passive \
          or active checks, `--profile` the checks a scan of that profile \
-         runs. Read-only; it is not audited.",
+         runs. In JSON, `health.queue_skips` counts calls skipped after five \
+         seconds waiting for the Lua thread. `health.failures` includes \
+         execution timeouts. Read-only and unaudited.",
     )
     .columns(&[
         "id", "kind", "severity", "source", "state", "profile", "script", "reason",
@@ -250,9 +256,9 @@ pub struct CheckDetail {
     pub timing: bool,
     /// Its passive-call health (bn-gmw9).
     ///
-    /// Present once a passive call has run for it; a quarantined check's
-    /// `state` is `disabled` and `reason` says why. Absent for a check with
-    /// no call and with no engine.
+    /// Present after a passive outcome for this check. A quarantined check's
+    /// `state` is `disabled` and `reason` says why. Absent before any passive
+    /// outcome or with no engine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<CheckHealthView>,
     /// The other registrations of this id (replaced, or replacing it).

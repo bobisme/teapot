@@ -42,7 +42,9 @@ use asupersync::types::CancelReason;
 use teapot_lua::check::{CheckHost, EVAL_NAME};
 use teapot_lua::error::{ErrorKind, ScriptError};
 use teapot_lua::handoff::OpId;
-use teapot_lua::ops::{CompletionFn, Job, JobError, JobId, OpError, OpRequest, OpRunner};
+use teapot_lua::ops::{
+    CompletionFn, Job, JobError, JobId, JobStartFn, OpError, OpRequest, OpRunner,
+};
 
 use crate::engine::EngineCtx;
 use crate::stop::{Interruption, StopController, StopReason, StopRefused, Ticket, Work, WorkKind};
@@ -291,6 +293,15 @@ fn job_label(job: JobId, script: &str) -> String {
 /// The refusal, also given to `done`: the stop above, or the check state's
 /// own ([`JobError::Unavailable`]).
 pub fn submit(stop: &StopController, check: &CheckHost, job: Job) -> Result<(), JobError> {
+    submit_with_start(stop, check, job, None)
+}
+
+pub(crate) fn submit_with_start(
+    stop: &StopController,
+    check: &CheckHost,
+    job: Job,
+    before_start: Option<JobStartFn>,
+) -> Result<(), JobError> {
     let id = job.id;
     let script = job
         .caller
@@ -335,7 +346,7 @@ pub fn submit(stop: &StopController, check: &CheckHost, job: Job) -> Result<(), 
         ..job
     };
     // Queued first, so a stop's cancel always arrives behind the job.
-    check.submit(job)?;
+    check.submit_with_start(job, before_start)?;
     let canceller = check.canceller();
     let guard = held.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(ticket) = guard.as_ref() {

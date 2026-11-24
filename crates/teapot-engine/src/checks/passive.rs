@@ -49,11 +49,13 @@
 //!
 //! Each call (one check on one flow) gets `[checks] passive-instructions`
 //! Lua instructions across all its resumes and `[checks] passive-time-ms`
-//! of runtime time; past either it fails, the failure is counted for its
-//! check id ([`CheckCounters`]), and the next check and the next flow go
-//! on. The time bound is what covers native calls the instruction count
-//! sees as one (`t.html.parse` of the same body in a loop): the job is
-//! ended at its first instruction after the deadline.
+//! of runtime time starting when the check thread takes the job. Past either
+//! limit it fails, the failure counts for its check id ([`CheckCounters`]),
+//! and the next check and the next flow go on. The time bound covers native
+//! calls the instruction count sees as one (`t.html.parse` of the same body
+//! in a loop): the job is ended at its first instruction after the deadline.
+//! A job that waits five seconds to start is skipped as queue overload and
+//! does not affect the check's failure streak.
 //!
 //! # Restart
 //!
@@ -72,16 +74,18 @@
 //! Owner: bn-hga0 (M5, notes/m5-layout.md).
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use asupersync::Cx;
-use asupersync::channel::oneshot;
-use asupersync::time::{sleep, timeout};
+use asupersync::channel::{mpsc, oneshot};
+use asupersync::time::{sleep, timeout, timeout_at};
+use asupersync::types::Time;
 use serde::Serialize;
 use serde_json::Value;
-use teapot_api::commands::scan::ScanPassiveHistory;
+use teapot_api::commands::scan::{ScanPassive, ScanPassiveHistory};
 use teapot_api::registry::Effect;
 use teapot_core::filter::Filter;
 use teapot_core::findings::{
@@ -95,7 +99,7 @@ use teapot_lua::api::check::CheckReg;
 use teapot_lua::api::lead::{LeadOut, LeadReg, MAX_LEADS_PER_CALL};
 use teapot_lua::error::{ErrorKind, ScriptError};
 use teapot_lua::handoff::{BodyState, FlowSnapshot};
-use teapot_lua::ops::{Caller, Job, JobError, JobKind, JobResult, PassiveCall};
+use teapot_lua::ops::{Caller, Job, JobError, JobId, JobKind, JobResult, JobStartFn, PassiveCall};
 use teapot_store::budget::CaptureState;
 use teapot_store::config::checks::PassiveLimits;
 use teapot_store::index::{IndexSink as _, WriterLoad};
@@ -131,6 +135,9 @@ const IDLE: Duration = Duration::from_millis(50);
 /// taking work (a stop latched, capture paused).
 const RETRY: Duration = Duration::from_millis(250);
 
+/// How long a submitted call may wait for the check thread to start it.
+const QUEUE_WAIT: Duration = Duration::from_secs(5);
+
 /// How long a call ended by its time budget may take to hand back its
 /// result (a native call it is in finishes first).
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
@@ -146,7 +153,7 @@ const WRITER_DEFER: Duration = Duration::from_secs(2);
 /// Counters of one check id: the seam bn-gmw9's health reads.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct CheckCounters {
-    /// Calls made (one per flow the check applies to).
+    /// Calls that started.
     pub calls: u64,
     /// Calls that returned (with or without reports).
     pub ok: u64,
@@ -169,6 +176,8 @@ pub struct CheckCounters {
     pub reports_dropped: u64,
     /// Calls skipped because health said no ([`PassiveHealth::allow`]).
     pub skipped: u64,
+    /// Calls skipped because the check thread did not start them in time.
+    pub queue_skips: u64,
     /// The reason word of the last failure (`instruction-limit`,
     /// `timeout`, `not-in-passive`, `error`, ...): never a message.
     pub last_failure: Option<String>,
@@ -188,6 +197,8 @@ pub enum CallOutcome {
         /// `error`, or another reason or error kind word.
         reason: String,
     },
+    /// The check thread did not start the call within the queue wait limit.
+    QueueSkipped,
 }
 
 /// The health seam (bn-gmw9): asked before each call, told after it.
@@ -227,7 +238,7 @@ pub struct PassiveStatus {
     pub backlog: u64,
     /// True while the backlog is past [`BEHIND`].
     pub behind: bool,
-    /// Flows the checks ran on.
+    /// Flows processed without a passive check expiring in the queue.
     pub flows_checked: u64,
     /// Flows skipped: out of scope.
     pub skipped_out_of_scope: u64,
@@ -804,8 +815,8 @@ async fn decide(
         Loaded::Gone => shared.status().skipped_other += 1,
         Loaded::OutOfScope => shared.status().skipped_out_of_scope += 1,
         Loaded::Check(snapshot) => {
-            run_flow(cx, ctx, shared, limits, &snapshot, None).await?;
-            shared.status().flows_checked += 1;
+            let coverage = run_flow(cx, ctx, shared, limits, &snapshot, None).await?;
+            shared.status().flows_checked += u64::from(coverage.queue_skips == 0);
         }
     }
     Ok(())
@@ -898,8 +909,8 @@ fn method_of(flow: &Flow) -> String {
 }
 
 /// Runs every check and every lead rule on one flow and records what they
-/// report. `job`: the scan job a replay runs in; a replay runs the checks
-/// only (bn-1fcx: a lead is raised once per flow as it is captured, and a
+/// report. Returns the check coverage. `job` is the scan job a replay runs in.
+/// Replays run checks only (bn-1fcx: a lead is raised once per flow as it is captured, and a
 /// replay would count the same flow's lead as seen again).
 async fn run_flow(
     cx: &Cx,
@@ -908,12 +919,12 @@ async fn run_flow(
     limits: &PassiveLimits,
     snapshot: &Arc<FlowSnapshot>,
     job: Option<u64>,
-) -> Result<(), Retry> {
-    run_checks(cx, ctx, shared, limits, snapshot, job).await?;
+) -> Result<FlowCheckCoverage, Retry> {
+    let coverage = run_checks(cx, ctx, shared, limits, snapshot, job).await?;
     if job.is_none() {
         run_leads(cx, ctx, shared, limits, snapshot).await?;
     }
-    Ok(())
+    Ok(coverage)
 }
 
 // ---- Lead rules (bn-1fcx) ------------------------------------------------------------
@@ -985,6 +996,11 @@ fn note_failure(shared: &Shared, health: &dyn PassiveHealth, id: &str, reason: S
     health.observe(id, &CallOutcome::Failed { reason });
 }
 
+fn note_queue_skip(shared: &Shared, health: &dyn PassiveHealth, id: &str) {
+    shared.counted(id, |c| c.queue_skips += 1);
+    health.observe(id, &CallOutcome::QueueSkipped);
+}
+
 /// Runs every lead rule on one flow and raises what they return through the
 /// leads engine, which redacts, merges, ranks and applies dismissals.
 ///
@@ -1016,6 +1032,10 @@ async fn run_leads(
         let outcome = call(cx, ctx, limits, &script, &reg.id, snapshot, &commands).await;
         let result = match outcome {
             Called::Unavailable => return Err(Retry),
+            Called::QueueSkipped => {
+                note_queue_skip(shared, health.as_ref(), &reg.id);
+                continue;
+            }
             Called::TimedOut => Err("timeout".to_owned()),
             Called::Done(Ok(value)) => Ok(value),
             Called::Done(Err(e)) => match failure_reason(&e) {
@@ -1084,103 +1104,115 @@ async fn run_checks(
     limits: &PassiveLimits,
     snapshot: &Arc<FlowSnapshot>,
     job: Option<u64>,
-) -> Result<(), Retry> {
+) -> Result<FlowCheckCoverage, Retry> {
     let method = method_of(&snapshot.flow);
     let checks = checks_for(ctx, &method);
     if checks.is_empty() {
-        return Ok(());
+        return Ok(FlowCheckCoverage::default());
     }
     let commands = read_only_commands(ctx);
+    run_registered_checks(
+        shared,
+        snapshot.flow.id,
+        &checks,
+        |script, check| call(cx, ctx, limits, script, check, snapshot, &commands),
+        |check, reports| record_check_reports(cx, ctx, &snapshot.flow, job, check, reports),
+    )
+    .await
+}
+
+/// Applies the outcomes of running the registrations for a flow. The
+/// caller supplies the Lua runner and the finding recorder.
+async fn run_registered_checks<'checks, Call, Record>(
+    shared: &Shared,
+    flow: FlowId,
+    checks: &'checks [(String, CheckReg)],
+    mut call: impl FnMut(&'checks str, &'checks str) -> Call,
+    mut record: impl FnMut(&'checks CheckReg, Vec<PassiveReport>) -> Record,
+) -> Result<FlowCheckCoverage, Retry>
+where
+    Call: Future<Output = Called> + Send,
+    Record: Future<Output = Result<(u64, u64), Retry>> + Send,
+{
+    let mut coverage = FlowCheckCoverage::default();
     let health = shared.health();
     for (script, check) in checks {
         if !health.allow(&check.id) {
             shared.counted(&check.id, |c| c.skipped += 1);
             continue;
         }
-        let outcome = call(cx, ctx, limits, &script, &check.id, snapshot, &commands).await;
-        let result = match outcome {
+        let result = match call(script, &check.id).await {
             Called::Unavailable => return Err(Retry),
+            Called::QueueSkipped => {
+                coverage.queue_skips += 1;
+                note_queue_skip(shared, health.as_ref(), &check.id);
+                continue;
+            }
             Called::TimedOut => Err("timeout".to_owned()),
             Called::Done(Ok(value)) => Ok(value),
-            Called::Done(Err(e)) => match failure_reason(&e) {
-                Some(reason) => Err(reason),
-                None => return Err(Retry),
-            },
+            Called::Done(Err(error)) => Err(failure_reason(&error).ok_or(Retry)?),
         };
         match result {
             Err(reason) => {
-                shared.counted(&check.id, |c| {
-                    c.calls += 1;
-                    c.failures += 1;
-                    c.consecutive_failures += 1;
-                    match reason.as_str() {
-                        "instruction-limit" => c.instruction_limits += 1,
-                        "timeout" => c.timeouts += 1,
-                        "not-in-passive" => c.not_in_passive += 1,
-                        "bad-result" => c.bad_results += 1,
-                        _ => {}
-                    }
-                    c.last_failure = Some(reason.clone());
-                });
-                tracing::debug!(check = %check.id, flow = %snapshot.flow.id, reason = %reason, "a passive check failed");
-                health.observe(&check.id, &CallOutcome::Failed { reason });
+                tracing::debug!(check = %check.id, %flow, reason = %reason, "a passive check failed");
+                note_failure(shared, health.as_ref(), &check.id, reason);
             }
             Ok(value) => {
-                let Ok(reports) = parse_reports(&value) else {
-                    let reason = "bad-result".to_owned();
-                    shared.counted(&check.id, |c| {
-                        c.calls += 1;
-                        c.failures += 1;
-                        c.consecutive_failures += 1;
-                        c.bad_results += 1;
-                        c.last_failure = Some(reason.clone());
-                    });
-                    health.observe(&check.id, &CallOutcome::Failed { reason });
+                let Ok(mut reports) = parse_reports(&value) else {
+                    note_failure(shared, health.as_ref(), &check.id, "bad-result".to_owned());
                     continue;
                 };
-                let (kept, over) = if reports.len() > MAX_REPORTS_PER_CALL {
-                    (
-                        &reports[..MAX_REPORTS_PER_CALL],
-                        reports.len() - MAX_REPORTS_PER_CALL,
-                    )
-                } else {
-                    (&reports[..], 0)
-                };
-                let info = info_of(&check);
-                let mut recorded = 0u64;
-                let mut dropped = u64::try_from(over).unwrap_or(u64::MAX);
-                for report in kept {
-                    let Some(built) = build_report(report, &snapshot.flow, job) else {
-                        dropped += 1;
-                        continue;
-                    };
-                    defer_to_capture(cx, ctx).await;
-                    match ctx.findings.record(cx, &info, built).await {
-                        Ok(_) => recorded += 1,
-                        Err(RecordError::Invalid { .. }) => dropped += 1,
-                        Err(e) => {
-                            tracing::debug!(check = %check.id, reason = e.reason(), "a passive report waits for the writer");
-                            return Err(Retry);
-                        }
-                    }
-                }
+                let over = reports.len().saturating_sub(MAX_REPORTS_PER_CALL);
+                reports.truncate(MAX_REPORTS_PER_CALL);
+                let kept = reports.len();
+                let (recorded, dropped) = record(check, reports).await?;
                 shared.counted(&check.id, |c| {
                     c.calls += 1;
                     c.ok += 1;
                     c.consecutive_failures = 0;
                     c.reports += recorded;
-                    c.reports_dropped += dropped;
+                    c.reports_dropped += dropped + u64::try_from(over).unwrap_or(u64::MAX);
                 });
-                health.observe(
-                    &check.id,
-                    &CallOutcome::Ok {
-                        reports: kept.len(),
-                    },
-                );
+                health.observe(&check.id, &CallOutcome::Ok { reports: kept });
             }
         }
     }
-    Ok(())
+    Ok(coverage)
+}
+
+async fn record_check_reports(
+    cx: &Cx,
+    ctx: &EngineCtx,
+    flow: &Flow,
+    job: Option<u64>,
+    check: &CheckReg,
+    reports: Vec<PassiveReport>,
+) -> Result<(u64, u64), Retry> {
+    let info = info_of(check);
+    let mut recorded = 0;
+    let mut dropped = 0;
+    for report in reports {
+        let Some(built) = build_report(&report, flow, job) else {
+            dropped += 1;
+            continue;
+        };
+        defer_to_capture(cx, ctx).await;
+        match ctx.findings.record(cx, &info, built).await {
+            Ok(_) => recorded += 1,
+            Err(RecordError::Invalid { .. }) => dropped += 1,
+            Err(e) => {
+                tracing::debug!(check = %check.id, reason = e.reason(), "a passive report waits for the writer");
+                return Err(Retry);
+            }
+        }
+    }
+    Ok((recorded, dropped))
+}
+
+/// Queue coverage of the passive checks on one flow.
+#[derive(Clone, Copy, Default)]
+struct FlowCheckCoverage {
+    queue_skips: u64,
 }
 
 /// The reason word of a call's failure; `None` when the call did not run
@@ -1199,7 +1231,14 @@ fn failure_reason(error: &JobError) -> Option<String> {
 enum Called {
     Done(JobResult),
     TimedOut,
+    QueueSkipped,
     Unavailable,
+}
+
+enum CallEvent {
+    Started(Time),
+    QueueSkipped,
+    Finished(Time, JobResult),
 }
 
 /// One check on one flow, in the check state, with both budgets.
@@ -1212,48 +1251,129 @@ async fn call(
     snapshot: &Arc<FlowSnapshot>,
     commands: &Arc<[String]>,
 ) -> Called {
+    let passive = PassiveCall {
+        script: script.to_owned(),
+        check: check.to_owned(),
+        flow: Arc::clone(snapshot),
+        instructions: limits.instructions,
+        read_only_commands: Arc::clone(commands),
+    };
+    call_job(
+        cx,
+        limits.time,
+        passive,
+        |job, start| ctx.lua.submit_with_start(job, Some(start)),
+        |id, error| ctx.lua.cancel_job_with(id, error),
+    )
+    .await
+}
+
+async fn call_job(
+    cx: &Cx,
+    time: Duration,
+    passive: PassiveCall,
+    submit: impl FnOnce(Job, JobStartFn) -> Result<(), JobError>,
+    cancel: impl FnOnce(JobId, JobError),
+) -> Called {
     let id = crate::lua::next_call_id();
-    let (tx, mut rx) = oneshot::channel::<JobResult>();
+    let script = passive.script.clone();
+    let check = passive.check.clone();
+    let queue_deadline = cx.now() + QUEUE_WAIT;
+    let (tx, mut rx) = mpsc::channel::<CallEvent>(2);
+    // Serialize queue expiry with publishing a start or finish. Finishing
+    // before admission (for example on watchdog abandonment) also closes it.
+    let admission = Arc::new(Mutex::new(false));
+    let start_admission = Arc::clone(&admission);
+    let start_clock = cx.clone();
+    let start_tx = tx.clone();
+    let start: JobStartFn = Box::new(move || {
+        let closed = start_admission
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *closed {
+            return Err(JobError::Cancelled);
+        }
+        let now = start_clock.now();
+        if now >= queue_deadline {
+            let _ = start_tx.try_send(CallEvent::QueueSkipped);
+            return Err(JobError::Cancelled);
+        }
+        let published = start_tx
+            .try_send(CallEvent::Started(now))
+            .map_err(|_| JobError::Cancelled);
+        drop(closed);
+        published
+    });
+    let done_admission = Arc::clone(&admission);
+    let done_clock = cx.clone();
     let job = Job {
         id,
-        kind: JobKind::Passive(Box::new(PassiveCall {
-            script: script.to_owned(),
-            check: check.to_owned(),
-            flow: Arc::clone(snapshot),
-            instructions: limits.instructions,
-            read_only_commands: Arc::clone(commands),
-        })),
+        kind: JobKind::Passive(Box::new(passive)),
         caller: Caller {
-            script: Some(script.to_owned()),
+            script: Some(script.clone()),
             depth: 0,
         },
         done: Box::new(move |result| {
-            let _ = tx.send_blocking(result);
+            let mut closed = done_admission
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *closed = true;
+            let _ = tx.try_send(CallEvent::Finished(done_clock.now(), result));
+            drop(closed);
         }),
     };
-    if ctx.lua.submit(job).is_err() {
+    if submit(job, start).is_err() {
         return Called::Unavailable;
     }
-    match timeout(cx.now(), limits.time, rx.recv(cx)).await {
-        Ok(Ok(result)) => Called::Done(result),
-        Ok(Err(_)) => Called::Unavailable,
+    let first = match timeout_at(queue_deadline, rx.recv(cx)).await {
+        Ok(Ok(event)) => event,
+        Ok(Err(_)) => return Called::Unavailable,
         Err(_) => {
-            let ms = limits.time.as_millis();
-            ctx.lua.cancel_job_with(
-                id,
-                JobError::Script(ScriptError::new(
-                    script,
-                    ErrorKind::Timeout,
-                    format!(
-                        "passive check {check} ran more than {ms} ms on one flow (limit [checks] passive-time-ms)"
-                    ),
-                )),
-            );
-            // Its result, or nothing: either way the call is over.
-            let _ = timeout(cx.now(), CANCEL_GRACE, rx.recv(cx)).await;
-            Called::TimedOut
+            let mut closed = admission.lock().unwrap_or_else(PoisonError::into_inner);
+            let Ok(event) = rx.try_recv() else {
+                *closed = true;
+                drop(closed);
+                cancel(id, JobError::Cancelled);
+                return Called::QueueSkipped;
+            };
+            event
         }
+    };
+    let started = match first {
+        CallEvent::Started(at) => at,
+        CallEvent::QueueSkipped => return Called::QueueSkipped,
+        CallEvent::Finished(_, result) => return Called::Done(result),
+    };
+    let deadline = started + time;
+    let finished = match timeout_at(deadline, rx.recv(cx)).await {
+        Ok(Ok(event)) => Some(event),
+        Ok(Err(_)) => return Called::Unavailable,
+        Err(_) => {
+            let _guard = admission.lock().unwrap_or_else(PoisonError::into_inner);
+            rx.try_recv().ok()
+        }
+    };
+    if let Some(CallEvent::Finished(at, result)) = finished {
+        return if at <= deadline {
+            Called::Done(result)
+        } else {
+            Called::TimedOut
+        };
     }
+    let ms = time.as_millis();
+    cancel(
+        id,
+        JobError::Script(ScriptError::new(
+            script,
+            ErrorKind::Timeout,
+            format!(
+                "passive check {check} ran more than {ms} ms on one flow (limit [checks] passive-time-ms)"
+            ),
+        )),
+    );
+    // Native work may take a little longer to yield to the cancellation.
+    let _ = timeout(cx.now(), CANCEL_GRACE, rx.recv(cx)).await;
+    Called::TimedOut
 }
 
 // ---- Reports -------------------------------------------------------------------------
@@ -1431,7 +1551,7 @@ pub struct ReplayRequest {
     /// The flows (a `flows list` filter). In-scope only, whatever it says,
     /// and the origin rule of `[checks] passive-origins`.
     pub filter: Filter,
-    /// At most this many flows checked (at most [`MAX_REPLAY_FLOWS`]).
+    /// At most this many flows attempted (at most [`MAX_REPLAY_FLOWS`]).
     pub limit: u64,
     /// The scan job the findings belong to (`CheckReport::job`).
     pub job: Option<u64>,
@@ -1440,8 +1560,12 @@ pub struct ReplayRequest {
 /// What [`replay`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ReplayReport {
-    /// Flows the checks ran on.
+    /// Flows processed without a passive check expiring in the queue.
     pub checked: u64,
+    /// Flows with at least one check skipped before running due to queue expiry.
+    pub partial_flows: u64,
+    /// Individual passive check calls skipped before running due to queue expiry.
+    pub queue_skips: u64,
     /// Flows the filter matched that were skipped (out of scope, origin,
     /// nothing to check).
     pub skipped: u64,
@@ -1451,6 +1575,34 @@ pub struct ReplayReport {
     pub cancelled: bool,
     /// Coverage of the history query.
     pub history: ScanPassiveHistory,
+}
+
+impl ReplayReport {
+    const fn record_flow(&mut self, coverage: FlowCheckCoverage) {
+        if coverage.queue_skips == 0 {
+            self.checked += 1;
+        } else {
+            self.partial_flows += 1;
+            self.queue_skips += coverage.queue_skips;
+        }
+    }
+
+    const fn attempted(&self) -> u64 {
+        self.checked + self.partial_flows
+    }
+}
+
+impl From<ReplayReport> for ScanPassive {
+    fn from(report: ReplayReport) -> Self {
+        Self {
+            checked: report.checked,
+            partial_flows: report.partial_flows,
+            queue_skips: report.queue_skips,
+            skipped: report.skipped,
+            limited: report.limited,
+            history: Some(report.history),
+        }
+    }
 }
 
 /// Why [`replay`] could not run.
@@ -1473,7 +1625,7 @@ pub enum ReplayError {
 /// with the same budgets, snapshot and recorder as the follower. Sends
 /// nothing; leaves the watermark alone. The per-check counters of
 /// `ctx.passive` count its calls. `progress` gets the report so far after
-/// each checked flow and at each page boundary.
+/// each attempted flow and at each page boundary.
 ///
 /// # Errors
 ///
@@ -1521,7 +1673,7 @@ pub async fn replay(
                 report.cancelled = true;
                 return Ok(report);
             }
-            if report.checked >= limit {
+            if report.attempted() >= limit {
                 report.limited = true;
                 return Ok(report);
             }
@@ -1545,10 +1697,10 @@ pub async fn replay(
                 report.skipped += 1;
                 continue;
             }
-            run_flow(cx, ctx, &shared, &limits, &snapshot, request.job)
+            let coverage = run_flow(cx, ctx, &shared, &limits, &snapshot, request.job)
                 .await
                 .map_err(|Retry| ReplayError::Unavailable)?;
-            report.checked += 1;
+            report.record_flow(coverage);
             progress(&report);
         }
         progress(&report);
@@ -1561,6 +1713,9 @@ pub async fn replay(
         }
     }
 }
+
+#[cfg(test)]
+mod timing_tests;
 
 #[cfg(test)]
 mod tests {

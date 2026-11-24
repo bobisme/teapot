@@ -1001,11 +1001,13 @@ pub struct CheckHealthRow {
     pub id: String,
     /// `running` or [`QUARANTINED`].
     pub state: String,
-    /// Passive calls the runner made for it (one per flow it applied to).
+    /// Passive calls that ran for it.
     pub calls: u64,
     /// Calls that failed: a runtime error, a bad result, or a budget limit
     /// (instruction or time), all counted the same.
     pub failures: u64,
+    /// Calls skipped because the Lua check thread did not start them in time.
+    pub queue_skips: u64,
     /// Failures in a row up to the last call.
     pub consecutive_failures: u64,
     /// Times it has been quarantined since the last reload.
@@ -1027,7 +1029,7 @@ pub struct CheckHealthReport {
     pub quarantine_after: u32,
     /// Checks (and lead rules) quarantined now.
     pub quarantined: u64,
-    /// Each check (or lead rule) id a passive call has run for, in id order.
+    /// Each check or lead rule with a passive outcome, in id order.
     pub checks: Vec<CheckHealthRow>,
 }
 
@@ -1036,6 +1038,7 @@ pub struct CheckHealthReport {
 struct CheckEntry {
     calls: u64,
     failures: u64,
+    queue_skips: u64,
     consecutive: u64,
     quarantines: u64,
     last_failure: Option<String>,
@@ -1055,6 +1058,7 @@ impl CheckEntry {
             state: state.to_owned(),
             calls: self.calls,
             failures: self.failures,
+            queue_skips: self.queue_skips,
             consecutive_failures: self.consecutive,
             quarantines: self.quarantines,
             last_failure: self.last_failure.clone(),
@@ -1112,7 +1116,7 @@ impl CheckHealth {
         !self.quarantined(id)
     }
 
-    /// `id`'s health row, or `None` when no passive call has run for it.
+    /// `id`'s health row, or `None` before any passive outcome for it.
     #[must_use]
     pub fn row(&self, id: &str) -> Option<CheckHealthRow> {
         self.lock().get(id).map(|e| e.row(id))
@@ -1128,6 +1132,10 @@ impl CheckHealth {
     pub fn record(&self, id: &str, outcome: &CallOutcome) {
         let mut entries = self.lock();
         let entry = entries.entry(id.to_owned()).or_default();
+        if *outcome == CallOutcome::QueueSkipped {
+            entry.queue_skips += 1;
+            return;
+        }
         entry.calls += 1;
         let CallOutcome::Failed { reason } = outcome else {
             entry.consecutive = 0;
@@ -1169,8 +1177,8 @@ impl CheckHealth {
         self.any_quarantined.store(any, Ordering::Release);
     }
 
-    /// Check and lead-rule health for `proxy status`; `None` when no passive
-    /// call has run (nothing to show).
+    /// Check and lead-rule health for `proxy status`; `None` before any
+    /// passive outcome.
     #[must_use]
     pub fn report(&self) -> Option<CheckHealthReport> {
         let entries = self.lock();

@@ -379,12 +379,15 @@ async fn run_passive(
                     "the scan's passive replay left history unchecked"
                 );
             }
-            Some(ScanPassive {
-                checked: r.checked,
-                skipped: r.skipped,
-                limited: r.limited,
-                history: Some(r.history),
-            })
+            if r.queue_skips > 0 {
+                tracing::warn!(
+                    job = job.id().0,
+                    queue_skips = r.queue_skips,
+                    partial_flows = r.partial_flows,
+                    "the scan's passive replay skipped checks waiting for the Lua thread"
+                );
+            }
+            Some(r.into())
         }
         Err(e) => {
             tracing::warn!(error = %e, job = job.id().0, "the scan's passive checks did not run");
@@ -738,6 +741,9 @@ pub fn conclude(report: &mut ScanReport, state: &str) {
         }
         "completed" if report.settings.passive && report.passive.is_none() => {
             Some("passive-unavailable".to_owned())
+        }
+        "completed" if report.passive.is_some_and(|p| p.queue_skips > 0) => {
+            Some("passive-queue-overload".to_owned())
         }
         "completed"
             if report

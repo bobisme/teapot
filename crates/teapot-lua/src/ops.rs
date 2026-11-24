@@ -166,6 +166,10 @@ pub type JobResult = Result<Value, JobError>;
 /// Delivers a job's result to whoever started it. Called at most once.
 pub type JobDoneFn = Box<dyn FnOnce(JobResult) + Send>;
 
+/// Admits a dequeued job on the check thread before Lua work begins.
+/// An error finishes the job without running it.
+pub type JobStartFn = Box<dyn FnOnce() -> Result<(), JobError> + Send>;
+
 /// Why a job ended without a value.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
