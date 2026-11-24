@@ -421,7 +421,7 @@ expression: pretty(schema)
         "description": "What `--passive` did over the selection.",
         "properties": {
           "checked": {
-            "description": "Flows the passive checks ran on.",
+            "description": "Flows processed without a passive check expiring in the queue.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -441,6 +441,20 @@ expression: pretty(schema)
           "limited": {
             "description": "Its flow limit stopped it with flows left.",
             "type": "boolean"
+          },
+          "partial_flows": {
+            "default": 0,
+            "description": "Flows with at least one check skipped before running due to queue\nexpiry, including flows where every check was skipped.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "queue_skips": {
+            "default": 0,
+            "description": "Individual passive check calls skipped before running due to queue expiry.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "skipped": {
             "description": "Flows matched and skipped (out of scope, origin, nothing to check).",
@@ -689,7 +703,7 @@ expression: pretty(schema)
             "type": "array"
           },
           "complete": {
-            "description": "True when the plan ran to its end: every endpoint taken and no stop,\nbudget or pass ended it, and at most half the endpoints blocked.",
+            "description": "True when the plan ran to its end: every endpoint taken and no stop,\nbudget or pass ended it, at most half the endpoints blocked, and no\npassive check expired in the queue.",
             "type": "boolean"
           },
           "ended": {
@@ -717,7 +731,7 @@ expression: pretty(schema)
             "description": "The findings it reported."
           },
           "incomplete": {
-            "description": "Why it is not complete: `stopped`, `pass-stop`, `budget`,\n`refused-limit`, `failed`, `interrupted`, `blocked-endpoints`,\n`running`, `passive-history`, `passive-unavailable`; null when complete.",
+            "description": "Why it is not complete: `stopped`, `pass-stop`, `budget`,\n`refused-limit`, `failed`, `interrupted`, `blocked-endpoints`,\n`running`, `passive-history`, `passive-unavailable`,\n`passive-queue-overload`; null when complete.",
             "type": [
               "string",
               "null"

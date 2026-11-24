@@ -55,7 +55,7 @@ use std::sync::Arc;
 
 use teapot_lua::Limits;
 use teapot_lua::check::CheckHost;
-use teapot_lua::ops::{Job, JobError, JobId, OpRunner};
+use teapot_lua::ops::{Job, JobError, JobId, JobStartFn, OpRunner};
 use teapot_store::config::lua::LuaConfig;
 
 /// The engine's Lua host: both states and what the engine keeps about them.
@@ -419,6 +419,14 @@ impl Lua {
     /// pass stop is latched; [`JobError::Unavailable`] when the check
     /// state refuses it.
     pub fn submit(&self, job: Job) -> Result<(), JobError> {
+        self.submit_with_start(job, None)
+    }
+
+    pub(crate) fn submit_with_start(
+        &self,
+        job: Job,
+        before_start: Option<JobStartFn>,
+    ) -> Result<(), JobError> {
         // bn-240q: Lua is off after too many stuck states.
         if let Some(why) = self.lua_off() {
             let error = JobError::Unavailable(why);
@@ -428,9 +436,9 @@ impl Lua {
         if let Some(check) = self.check.current() {
             // bn-pba0: on the stop path once attached.
             if let Some(stop) = self.stop.get() {
-                return runner::submit(stop, &check, job);
+                return runner::submit_with_start(stop, &check, job, before_start);
             }
-            return check.submit(job);
+            return check.submit_with_start(job, before_start);
         }
         let error = JobError::Unavailable(
             "the check state is not running (it did not start, or a fresh one is starting after a stuck one)"

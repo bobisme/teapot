@@ -65,6 +65,8 @@ expression: body
         "unreadable": 0
       },
       "limited": false,
+      "partial_flows": 0,
+      "queue_skips": 0,
       "skipped": 0
     },
     "plan": {

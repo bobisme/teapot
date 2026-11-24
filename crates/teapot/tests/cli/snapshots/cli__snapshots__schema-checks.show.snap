@@ -214,7 +214,7 @@ expression: pretty(schema)
                 "type": "null"
               }
             ],
-            "description": "Its passive-call health (bn-gmw9).\n\nPresent once a passive call has run for it; a quarantined check's\n`state` is `disabled` and `reason` says why. Absent for a check with\nno call and with no engine."
+            "description": "Its passive-call health (bn-gmw9).\n\nPresent after a passive outcome for this check. A quarantined check's\n`state` is `disabled` and `reason` says why. Absent before any passive\noutcome or with no engine."
           },
           "id": {
             "description": "`<family>.<name>`.",
@@ -317,10 +317,10 @@ expression: pretty(schema)
         "type": "object"
       },
       "CheckHealthView": {
-        "description": "The passive-call health of a running check or lead rule (bn-gmw9).\n\nHow its passive calls have gone and whether the quarantine has stopped\nit. Present on a `checks list`/`checks show` row once a passive call has\nrun for the check that runs this id.",
+        "description": "The passive-call health of a running check or lead rule (bn-gmw9).\n\nHow its passive calls have gone and whether the quarantine has stopped\nit. Present on a `checks list`/`checks show` row after a passive outcome\nfor this id.",
         "properties": {
           "calls": {
-            "description": "Passive calls the runner made for it (one per flow it applied to).",
+            "description": "Passive calls that ran for it.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -346,6 +346,13 @@ expression: pretty(schema)
           },
           "quarantines": {
             "description": "Times it has been quarantined since the last `scripts reload`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "queue_skips": {
+            "default": 0,
+            "description": "Calls skipped because the Lua check thread did not start them within\nfive seconds. These leave the check's failure streak unchanged.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -423,7 +430,7 @@ expression: pretty(schema)
                 "type": "null"
               }
             ],
-            "description": "Its passive-call health (bn-gmw9).\n\nPresent once a passive call has run for the check that runs this id; a\nquarantined check's `state` is `disabled` and `reason` says why.\nAbsent for a check with no call and with no engine."
+            "description": "Its passive-call health (bn-gmw9).\n\nPresent after a passive outcome for the check that runs this id. A\nquarantined check's `state` is `disabled` and `reason` says why.\nAbsent before any passive outcome or with no engine."
           },
           "id": {
             "description": "`<family>.<name>`.",

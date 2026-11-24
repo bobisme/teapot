@@ -92,8 +92,8 @@ use crate::error::{ErrorKind, Reason, ScriptError, api_error, thrower_at};
 use crate::handoff::OpId;
 use crate::limits::{Gauge, Limiter, Limits, TopLevel};
 use crate::ops::{
-    Job, JobDoneFn, JobError, JobId, JobKind, OpError, OpRequest, OpResult, OpRunner, OpValue,
-    PassiveCall, SessionsOp,
+    Job, JobDoneFn, JobError, JobId, JobKind, JobStartFn, OpError, OpRequest, OpResult, OpRunner,
+    OpValue, PassiveCall, SessionsOp,
 };
 
 /// How long [`CheckHost::stop`] waits for the thread to end (plan 5.4).
@@ -176,6 +176,7 @@ pub struct StartError(#[from] std::io::Error);
 
 enum Msg {
     Job(Job),
+    JobWithStart(Box<(Job, JobStartFn)>),
     Completion {
         op: OpId,
         result: OpResult,
@@ -185,6 +186,16 @@ enum Msg {
     /// bn-3vtc: work on the state between two messages (a script load).
     Run(Work),
     Stop,
+}
+
+impl Msg {
+    fn into_job(self) -> Option<Job> {
+        match self {
+            Self::Job(job) => Some(job),
+            Self::JobWithStart(job) => Some(job.0),
+            _ => None,
+        }
+    }
 }
 
 /// Work that runs on the check thread between two messages (bn-3vtc).
@@ -404,6 +415,21 @@ impl CheckHost {
     ///
     /// [`JobError::Unavailable`] when refused.
     pub fn submit(&self, job: Job) -> Result<(), JobError> {
+        self.submit_with_start(job, None)
+    }
+
+    /// Queues `job` with an admission callback on the check thread after
+    /// dequeue and before any Lua work. A stop can finish the job before
+    /// calling it. If the callback refuses the job, `done` gets that error.
+    ///
+    /// # Errors
+    ///
+    /// [`JobError::Unavailable`] when the job cannot be queued.
+    pub fn submit_with_start(
+        &self,
+        job: Job,
+        before_start: Option<JobStartFn>,
+    ) -> Result<(), JobError> {
         let refuse = |job: Job, why: &str| {
             let error = JobError::Unavailable(why.to_owned());
             (job.done)(Err(error.clone()));
@@ -448,13 +474,15 @@ impl CheckHost {
         );
         outstanding.insert(id, done);
         drop(outstanding);
-        match self.send(Msg::Job(job)) {
-            Err(Msg::Job(job)) => {
-                self.queued.fetch_sub(1, Ordering::AcqRel);
-                refuse(job, "the check thread has ended")
-            }
-            Ok(()) | Err(_) => Ok(()),
+        let msg = match before_start {
+            Some(start) => Msg::JobWithStart(Box::new((job, start))),
+            None => Msg::Job(job),
+        };
+        if let Some(job) = self.send(msg).err().and_then(Msg::into_job) {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+            return refuse(job, "the check thread has ended");
         }
+        Ok(())
     }
 
     /// Cancels `job`: its coroutine is dropped, its operations are cancelled
@@ -697,7 +725,7 @@ impl Scheduler {
         // bn-3vtc: (re)loading scripts into this state arrives as `Msg::Run`.
         while let Ok(msg) = rx.recv() {
             if self.stopping.load(Ordering::Acquire) || matches!(msg, Msg::Stop) {
-                if let Msg::Job(job) = msg {
+                if let Some(job) = msg.into_job() {
                     self.refuse_queued(job);
                 }
                 break;
@@ -711,7 +739,12 @@ impl Scheduler {
         match msg {
             Msg::Job(job) => {
                 self.queued.fetch_sub(1, Ordering::AcqRel);
-                self.begin(lua, job);
+                self.begin(lua, job, None);
+            }
+            Msg::JobWithStart(job) => {
+                self.queued.fetch_sub(1, Ordering::AcqRel);
+                let (job, start) = *job;
+                self.begin(lua, job, Some(start));
             }
             Msg::Completion { op, result } => {
                 let Some(job) = self.pending.remove(&op) else {
@@ -770,7 +803,7 @@ impl Scheduler {
         }
     }
 
-    fn begin(&mut self, lua: &Lua, job: Job) {
+    fn begin(&mut self, lua: &Lua, job: Job, before_start: Option<JobStartFn>) {
         let Job {
             id,
             kind,
@@ -788,6 +821,13 @@ impl Scheduler {
         if let Some(error) = halted {
             self.stats.cancelled += 1;
             self.runner.cancel(id);
+            done(Err(error));
+            return;
+        }
+        if let Some(before_start) = before_start
+            && let Err(error) = before_start()
+        {
+            self.stats.cancelled += 1;
             done(Err(error));
             return;
         }
@@ -1115,7 +1155,7 @@ impl Scheduler {
             }
         }
         while let Ok(msg) = rx.try_recv() {
-            if let Msg::Job(job) = msg {
+            if let Some(job) = msg.into_job() {
                 self.refuse_queued(job);
             }
         }

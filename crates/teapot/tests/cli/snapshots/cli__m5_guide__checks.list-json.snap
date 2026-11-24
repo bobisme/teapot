@@ -53,6 +53,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "cookies.host-prefix",
@@ -77,6 +78,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "cookies.no-httponly",
@@ -101,6 +103,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "cookies.no-samesite",
@@ -125,6 +128,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "cookies.no-secure",
@@ -149,6 +153,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "cookies.secure-prefix",
@@ -173,6 +178,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "cookies.session-in-url",
@@ -197,6 +203,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "cors.broad-policy",
@@ -221,6 +228,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "cors.null-origin",
@@ -245,6 +253,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "cors.origin-reflection",
@@ -285,6 +294,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "cors.wildcard-credentials",
@@ -325,6 +335,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "csrf.form-no-token",
@@ -349,6 +360,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "disclosure.aspnet-version",
@@ -373,6 +385,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "disclosure.directory-listing",
@@ -397,6 +410,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "disclosure.internal-ip",
@@ -421,6 +435,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "disclosure.secret-aws-access-key",
@@ -445,6 +460,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "disclosure.secret-github-token",
@@ -469,6 +485,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "disclosure.secret-private-key",
@@ -493,6 +510,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "disclosure.secret-slack-token",
@@ -517,6 +535,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "disclosure.secret-stripe-key",
@@ -541,6 +560,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "disclosure.server-banner",
@@ -565,6 +585,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "disclosure.source-map",
@@ -589,6 +610,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "disclosure.stack-trace",
@@ -613,6 +635,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "disclosure.x-powered-by",
@@ -653,6 +676,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "headers.content-type-options-invalid",
@@ -677,6 +701,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "headers.content-type-options-missing",
@@ -701,6 +726,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "headers.csp-missing",
@@ -725,6 +751,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "headers.csp-weak",
@@ -749,6 +776,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "headers.framing-missing",
@@ -773,6 +801,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "headers.hsts-missing",
@@ -797,6 +826,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "headers.hsts-weak",
@@ -821,6 +851,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "headers.permissions-policy-missing",
@@ -845,6 +876,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "headers.referrer-policy-missing",
@@ -869,6 +901,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "headers.referrer-policy-weak",
@@ -909,6 +942,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "jwt.alg-none",
@@ -933,6 +967,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "jwt.long-expiry",
@@ -957,6 +992,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "jwt.no-expiry",
@@ -981,6 +1017,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "jwt.sensitive-claims",
@@ -1085,6 +1122,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "transport.cacheable-auth",
@@ -1109,6 +1147,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "transport.form-http",
@@ -1133,6 +1172,7 @@ expression: body
         "failures": 0,
         "last_failure": null,
         "quarantines": 0,
+        "queue_skips": 0,
         "state": "running"
       },
       "id": "transport.mixed-content",

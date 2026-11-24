@@ -1106,6 +1106,17 @@ fn passive_advice(report: &ScanReport) -> Option<Advice> {
             .with_command("teapot projects verify")
         });
     };
+    if passive.queue_skips > 0 {
+        return Some(Advice::new(
+            AdviceLevel::Warn,
+            "passive-queue-overload",
+            format!(
+                "Passive replay is incomplete. {} check call(s) across {} flow(s) expired \
+                 waiting for the Lua thread. Rerun the scan when the Lua thread is available.",
+                passive.queue_skips, passive.partial_flows
+            ),
+        ));
+    }
     let history = passive.history?;
     if history.unreadable > 0 {
         return Some(
@@ -1745,5 +1756,60 @@ mod tests {
         let out = clip(&text);
         assert!(!out.contains('\u{1b}'));
         assert_eq!(out.chars().count(), CLIP);
+    }
+
+    #[test]
+    fn passive_queue_overload_stays_incomplete_in_saved_scan_results() {
+        use serde_json::Value;
+        use teapot_api::commands::scan::{ScanPassive, ScanPassiveHistory};
+
+        let mut row = JobRow {
+            id: 1,
+            kind: "scan".to_owned(),
+            state: "completed".to_owned(),
+            instance: "test".to_owned(),
+            started_at_ns: 0,
+            ended_at_ns: Some(1),
+            session: None,
+            scope: Value::Null,
+            settings: Value::Null,
+            pass: None,
+            max_requests: None,
+            max_time_ns: None,
+            counters: teapot_store::jobs::JobCounters::default(),
+            end_reason: None,
+            result: None,
+        };
+        for checked in [0, 1] {
+            let mut report = empty(&row);
+            report.settings.passive = true;
+            report.passive = Some(ScanPassive {
+                checked,
+                partial_flows: 1,
+                queue_skips: 2,
+                history: Some(ScanPassiveHistory {
+                    exhausted: true,
+                    ..ScanPassiveHistory::default()
+                }),
+                ..ScanPassive::default()
+            });
+            conclude(&mut report, "completed");
+            row.result = Some(serde_json::to_value(&report).expect("persisted result"));
+            let shown = shown(&row, None);
+            let advice = passive_advice(&shown).expect("queue overload advice");
+            assert!(!report.complete && !shown.complete);
+            assert_eq!(shown.incomplete.as_deref(), Some("passive-queue-overload"));
+            assert_eq!(shown.passive, report.passive);
+            assert_eq!(advice.kind, "passive-queue-overload");
+            assert!(advice.message.contains("2 check call(s) across 1 flow(s)"));
+        }
+        let legacy: ScanPassive = serde_json::from_value(serde_json::json!({
+            "checked": 3, "skipped": 0, "limited": false,
+        }))
+        .expect("older scan report");
+        assert_eq!(
+            (legacy.checked, legacy.partial_flows, legacy.queue_skips),
+            (3, 0, 0)
+        );
     }
 }

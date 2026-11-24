@@ -4,7 +4,7 @@
 //! [checks]
 //! passive-instructions = 1000000   # Lua instructions per passive call
 //! passive-body = 1048576           # bytes of decoded body a passive check sees
-//! passive-time-ms = 1000           # engine-clock time per passive call
+//! passive-time-ms = 1000           # engine-clock time per started passive call
 //! passive-origins = false          # also check scan, fuzz, race and minimise flows
 //! ```
 //!
@@ -13,7 +13,8 @@
 //! see: native calls (`t.html.parse`, `t.re`, `t.util`) cost one
 //! instruction each however long they run, so a check that parses the same
 //! body in a loop is ended by time, at the first instruction after the
-//! deadline. A disabled check is a `scripts` matter (`Health::disabled`,
+//! deadline. The execution clock starts when the Lua thread takes the call.
+//! A disabled check is a `scripts` matter (`Health::disabled`,
 //! bn-gmw9), not a key.
 //!
 //! Owner: bn-hga0 (M5, notes/m5-layout.md). Registered in
@@ -38,7 +39,7 @@ pub const DEFAULT_PASSIVE_BODY: u64 = 1024 * 1024;
 pub const MIN_PASSIVE_BODY: u64 = 1024;
 /// The largest `passive-body` (16 MiB).
 pub const MAX_PASSIVE_BODY: u64 = 16 * 1024 * 1024;
-/// Default engine-clock milliseconds per passive call.
+/// Default engine-clock milliseconds per started passive call.
 pub const DEFAULT_PASSIVE_TIME_MS: u64 = 1_000;
 /// The least `passive-time-ms`.
 pub const MIN_PASSIVE_TIME_MS: u64 = 10;
@@ -56,7 +57,7 @@ pub struct Checks {
     /// Bytes of decoded body a passive check sees.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub passive_body: Option<u64>,
-    /// Engine-clock milliseconds per passive call.
+    /// Engine-clock milliseconds per started passive call.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub passive_time_ms: Option<u64>,
     /// Also check flows of origin scan, fuzz, race and minimise.
@@ -71,7 +72,7 @@ pub struct PassiveLimits {
     pub instructions: u64,
     /// Bytes of decoded body per message a check sees.
     pub body: usize,
-    /// Engine-clock time per passive call.
+    /// Engine-clock time per started passive call.
     pub time: Duration,
     /// Also check scan, fuzz, race and minimise flows.
     pub all_origins: bool,
@@ -158,7 +159,7 @@ impl Section for Checks {
             "integer",
             Some("1000"),
             AtStart,
-            "Milliseconds one passive check may take on one flow, native calls included; past it the call fails at its next instruction",
+            "Milliseconds a passive check may take after starting on the Lua thread, native calls included. A call waiting five seconds to start is skipped separately",
         )
         .range(MIN_PASSIVE_TIME_MS, MAX_PASSIVE_TIME_MS),
         KeyInfo::new(

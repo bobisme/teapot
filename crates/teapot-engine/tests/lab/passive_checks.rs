@@ -517,10 +517,8 @@ t.check.passive{{
     )
 }
 
-/// The time budget of the burners' runs: a quarter of a second, well above
-/// a scheduler's wait on a loaded machine (no call of `lab.a-spin`,
-/// `lab.c-send` or `lab.e-count` ended by it with 20 or 30 busy processes on
-/// the core) and below the CPU `lab.b-burn` needs to reach
+/// The execution budget is longer than the lightweight checks need after
+/// starting on the Lua thread and shorter than `lab.b-burn` needs to reach
 /// its instruction limit on a fast machine.
 const BURN_TIME_MS: u64 = 250;
 

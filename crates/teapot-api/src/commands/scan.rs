@@ -420,8 +420,15 @@ pub struct ScanMacro {
 /// What `--passive` did over the selection.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ScanPassive {
-    /// Flows the passive checks ran on.
+    /// Flows processed without a passive check expiring in the queue.
     pub checked: u64,
+    /// Flows with at least one check skipped before running due to queue
+    /// expiry, including flows where every check was skipped.
+    #[serde(default)]
+    pub partial_flows: u64,
+    /// Individual passive check calls skipped before running due to queue expiry.
+    #[serde(default)]
+    pub queue_skips: u64,
     /// Flows matched and skipped (out of scope, origin, nothing to check).
     pub skipped: u64,
     /// Its flow limit stopped it with flows left.
@@ -467,11 +474,13 @@ pub struct ScanReport {
     /// `reproducing` (minimised reproductions, bn-zjj3), `done`.
     pub stage: String,
     /// True when the plan ran to its end: every endpoint taken and no stop,
-    /// budget or pass ended it, and at most half the endpoints blocked.
+    /// budget or pass ended it, at most half the endpoints blocked, and no
+    /// passive check expired in the queue.
     pub complete: bool,
     /// Why it is not complete: `stopped`, `pass-stop`, `budget`,
     /// `refused-limit`, `failed`, `interrupted`, `blocked-endpoints`,
-    /// `running`, `passive-history`, `passive-unavailable`; null when complete.
+    /// `running`, `passive-history`, `passive-unavailable`,
+    /// `passive-queue-overload`; null when complete.
     pub incomplete: Option<String>,
     /// The session it sends as, and where the choice came from.
     pub session: SessionUsed,
