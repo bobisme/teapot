@@ -1,1 +1,824 @@
-//! bn-cad7: Scope-checked operator messages for live WebSocket connections.
+//! Bounded injection into a live WebSocket connection (bn-cad7).
+//!
+//! A server-bound message is originated traffic. Admission checks the
+//! upgrade request against the current scope and pass, re-checks the exact
+//! address held by the connection's gate lease, admits the engine/job stop
+//! ticket, and spends exactly [`SERVER_REQUEST_UNITS`] before the message is
+//! made visible to the relay. Client-bound messages do none of those things
+//! and spend no unit. Operator edits are not injection and continue to spend
+//! no unit in [`super::intercept`].
+//!
+//! Reservations are ordered but are not relay-visible. This lets concurrent
+//! callers wait on the allocator without reordering their messages, while a
+//! refusal still fails before enqueue. The queue counts reservations and
+//! active writes against both its message and retained-byte bounds. The relay
+//! takes only the oldest ready reservation, and only at a whole-message
+//! boundary in that direction.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::task::{Context, Poll, Waker};
+
+use asupersync::Cx;
+use asupersync::channel::oneshot;
+use teapot_core::flow::{
+    ConnectionFacts, Destination, FlowId, Origin, Request, WsDirection, WsOpcode,
+};
+
+use crate::allocator::{AllocError, Allocator, Draw};
+use crate::gate::{Gate, Permit, Refusal};
+use crate::jobs::{Admission, AdmitError, JobRef, RequestTarget};
+use crate::pipeline::gate::GateQuery;
+use crate::pipeline::provenance::FlowProvenance;
+use crate::stop::{Interruption, StopController, StopRefused, Ticket, Work, WorkKind};
+
+/// The adopted owner decision: one request unit per message injected toward
+/// the server. Kept as one named constant so a later policy change is local.
+pub const SERVER_REQUEST_UNITS: u64 = 1;
+/// Client-bound injection and content-only edits spend no request units.
+pub const NON_SERVER_REQUEST_UNITS: u64 = 0;
+
+/// Conservative defaults for one live connection's injection lane.
+pub const DEFAULT_LIMITS: Limits = Limits {
+    messages: 64,
+    message_bytes: 20 * 1024 * 1024,
+    retained_bytes: 48 * 1024 * 1024,
+};
+
+/// Bounds for one live connection's ordered injection lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Reservations plus messages being written.
+    pub messages: usize,
+    /// Largest unmasked payload accepted.
+    pub message_bytes: usize,
+    /// Sum of retained payload and framed bytes across reservations and
+    /// messages being written.
+    pub retained_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        DEFAULT_LIMITS
+    }
+}
+
+/// A completed injection, after its bytes and capture row were accepted by
+/// the relay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Receipt {
+    /// Flow that owned the connection.
+    pub flow: FlowId,
+    /// Position in the flow's ordered WebSocket message list.
+    pub seq: u64,
+    /// Direction written.
+    pub direction: WsDirection,
+    /// Payload bytes written, excluding framing and masking.
+    pub payload_bytes: u64,
+}
+
+/// Why an injection did not complete. Payload bytes are never included.
+#[derive(Debug, thiserror::Error)]
+pub enum InjectError {
+    /// No live WebSocket relay is registered for the flow.
+    #[error("WebSocket flow {0} is not live")]
+    NotLive(FlowId),
+    /// Only complete text and binary data messages can be injected.
+    #[error("only WebSocket text and binary messages can be injected")]
+    ControlOpcode,
+    /// Text messages must be UTF-8.
+    #[error("a WebSocket text message must be valid UTF-8")]
+    InvalidUtf8,
+    /// The one-message retained-byte bound was exceeded.
+    #[error("the WebSocket injection is larger than the per-message byte budget")]
+    MessageBytes,
+    /// The bounded lane has no message slot.
+    #[error("the WebSocket injection queue is full")]
+    QueueFull,
+    /// The bounded lane has no retained-byte room.
+    #[error("the WebSocket injection queue exceeds its retained-byte budget")]
+    QueueBytes,
+    /// Scope or pass refused the destination.
+    #[error("{0}")]
+    Refused(Box<Refusal>),
+    /// The request-unit allocator refused the message.
+    #[error(transparent)]
+    Allocator(#[from] AllocError),
+    /// The engine stop path refused admission.
+    #[error(transparent)]
+    Stopped(#[from] StopRefused),
+    /// A job connection's own budget, rate, or lifecycle refused admission.
+    #[error(transparent)]
+    Job(#[from] AdmitError),
+    /// A stop reached an admitted server-bound message before it was whole.
+    #[error("WebSocket injection stopped before completion: {0:?}")]
+    Interrupted(Box<Interruption>),
+    /// The relay ended after enqueue and before the whole message was sent.
+    #[error("the WebSocket connection ended before the injection completed")]
+    ConnectionEnded,
+    /// Internal acknowledgement channel ended with the connection.
+    #[error("the WebSocket connection ended without an injection result")]
+    AcknowledgementEnded,
+}
+
+impl InjectError {
+    /// Stable non-secret reason for command/API surfaces.
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::NotLive(_) | Self::ConnectionEnded | Self::AcknowledgementEnded => "not-live",
+            Self::ControlOpcode => "control-opcode",
+            Self::InvalidUtf8 => "invalid-utf8",
+            Self::MessageBytes => "message-bytes",
+            Self::QueueFull => "queue-full",
+            Self::QueueBytes => "queue-bytes",
+            Self::Refused(r) => r.code(),
+            Self::Allocator(e) => {
+                use teapot_api::registry::Failure as _;
+                e.reason()
+            }
+            Self::Stopped(e) => e.reason.as_str(),
+            Self::Job(_) => "job-ended",
+            Self::Interrupted(e) => e.reason.as_str(),
+        }
+    }
+}
+
+/// Live WebSocket connections addressable by stored flow id. Clone freely.
+#[derive(Clone)]
+pub struct Registry {
+    inner: Arc<RegistryInner>,
+}
+
+struct RegistryInner {
+    limits: Limits,
+    next: Mutex<u64>,
+    live: Mutex<BTreeMap<FlowId, (u64, Weak<Connection>)>>,
+}
+
+impl std::fmt::Debug for Registry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Registry")
+            .field("live", &self.list())
+            .field("limits", &self.inner.limits)
+            .finish()
+    }
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self::new(DEFAULT_LIMITS)
+    }
+}
+
+impl Registry {
+    /// An empty registry with per-connection `limits`.
+    #[must_use]
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            inner: Arc::new(RegistryInner {
+                limits,
+                next: Mutex::new(0),
+                live: Mutex::new(BTreeMap::new()),
+            }),
+        }
+    }
+
+    /// Registers one valid upgraded connection. Dropping the returned value
+    /// closes its lane, fails all waiters, and removes exactly this instance.
+    #[must_use]
+    pub fn register(&self, spec: ConnectionSpec) -> Registered {
+        let token = {
+            let mut next = locked(&self.inner.next);
+            *next = next.saturating_add(1);
+            *next
+        };
+        let flow = spec.flow;
+        let queue = Arc::new(Queue::new(self.inner.limits));
+        let connection = Arc::new(Connection { spec, queue });
+        locked(&self.inner.live).insert(flow, (token, Arc::downgrade(&connection)));
+        Registered {
+            registry: self.clone(),
+            flow,
+            token,
+            connection,
+        }
+    }
+
+    /// Live flow ids, in stable order.
+    #[must_use]
+    pub fn list(&self) -> Vec<FlowId> {
+        let mut live = locked(&self.inner.live);
+        live.retain(|_, (_, connection)| connection.strong_count() > 0);
+        live.keys().copied().collect()
+    }
+
+    /// Injects and waits until the relay wrote and recorded the whole
+    /// message. Every refusal before the commit point leaves no queue row.
+    ///
+    /// # Errors
+    ///
+    /// [`InjectError`] when the flow is not live, validation/bounds fail,
+    /// policy or accounting refuses, a stop intervenes, or delivery ends.
+    pub async fn inject(
+        &self,
+        cx: &Cx,
+        flow: FlowId,
+        direction: WsDirection,
+        opcode: WsOpcode,
+        payload: Vec<u8>,
+    ) -> Result<Receipt, InjectError> {
+        let connection = locked(&self.inner.live)
+            .get(&flow)
+            .and_then(|(_, connection)| connection.upgrade())
+            .ok_or(InjectError::NotLive(flow))?;
+        connection.inject(cx, direction, opcode, payload).await
+    }
+}
+
+/// Immutable policy and accounting context of one upgraded connection.
+#[derive(Clone)]
+pub struct ConnectionSpec {
+    /// Stored flow id used by commands.
+    pub flow: FlowId,
+    /// Upgrade request as sent.
+    pub request: Request,
+    /// Connected destination.
+    pub destination: Destination,
+    /// Client connection facts used by the ordinary gate.
+    pub facts: ConnectionFacts,
+    /// Current scope/pass gate.
+    pub gate: Arc<Gate>,
+    /// Exact connected address/name guard from the gate lease.
+    pub lease: crate::gate::lease::LeaseGuard,
+    /// Shared pass request allocator.
+    pub allocator: Allocator,
+    /// Engine-wide originated-work stop path. `None` only in focused tests.
+    pub stop: Option<StopController>,
+    /// A job browser connection keeps the job's budgets, rate and stop rules.
+    pub job: Option<JobRef>,
+}
+
+impl std::fmt::Debug for ConnectionSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionSpec")
+            .field("flow", &self.flow)
+            .field("destination", &self.destination)
+            .field("has_stop", &self.stop.is_some())
+            .field("job", &self.job.as_ref().map(JobRef::id))
+            .finish_non_exhaustive()
+    }
+}
+
+struct Connection {
+    spec: ConnectionSpec,
+    queue: Arc<Queue>,
+}
+
+impl Connection {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the ordered fail-before-enqueue admission sequence is kept together"
+    )]
+    async fn inject(
+        self: &Arc<Self>,
+        cx: &Cx,
+        direction: WsDirection,
+        opcode: WsOpcode,
+        payload: Vec<u8>,
+    ) -> Result<Receipt, InjectError> {
+        validate(opcode, &payload)?;
+        if payload.len() > self.queue.limits.message_bytes {
+            return Err(InjectError::MessageBytes);
+        }
+        // One payload clone and its framed copy. Reject before making the
+        // latter, so an over-budget command cannot transiently double memory.
+        if payload
+            .len()
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(14))
+            .is_none_or(|charge| charge > self.queue.limits.retained_bytes)
+        {
+            return Err(InjectError::QueueBytes);
+        }
+        let wire = super::relay::frame_bytes(direction, opcode, &payload)
+            .ok_or(InjectError::ControlOpcode)?;
+        let charge = payload.len().saturating_add(wire.len());
+        let reservation = self.queue.reserve(payload.len(), charge)?;
+        let (reply, mut rx) = oneshot::channel();
+
+        let mut ticket = None;
+        let mut admission = None;
+        let mut units = None;
+        if direction == WsDirection::ClientToServer {
+            let _ = self.check_gate()?;
+            let label = format!("WebSocket injection on flow {}", self.spec.flow.0);
+            if let Some(job) = &self.spec.job {
+                let target = RequestTarget::new(
+                    self.spec.destination.scheme.as_str(),
+                    self.spec.destination.host.clone(),
+                    self.spec.destination.port,
+                );
+                admission = Some(job.admit(cx, label, &target).await?);
+                units = Some(self.spec.allocator.reserve(cx, job.draw()).await?);
+            } else {
+                if let Some(stop) = &self.spec.stop {
+                    ticket = Some(stop.admit(Work::new(WorkKind::WebSocketInject, label))?);
+                }
+                units = Some(
+                    self.spec
+                        .allocator
+                        .reserve(cx, Draw::units(SERVER_REQUEST_UNITS))
+                        .await?,
+                );
+            }
+        }
+
+        let item = Queued {
+            flow: self.spec.flow,
+            direction,
+            opcode,
+            payload,
+            wire,
+            ticket,
+            admission,
+            reply: Some(reply),
+            charge: None,
+        };
+        reservation.commit(item, |item| {
+            if direction == WsDirection::ClientToServer {
+                // Scope/pass/address and stops are current at the atomic
+                // commit. Nothing after this closure can fail before enqueue.
+                let _ = self.check_gate()?;
+                item.check()
+                    .map_err(|e| InjectError::Interrupted(Box::new(e)))?;
+                let units = units.as_mut().ok_or(AllocError::Exhausted)?;
+                for _ in 0..SERVER_REQUEST_UNITS {
+                    units.use_one()?;
+                }
+            }
+            Ok(())
+        })?;
+
+        rx.recv(cx)
+            .await
+            .unwrap_or(Err(InjectError::AcknowledgementEnded))
+    }
+
+    fn check_gate(&self) -> Result<Permit, InjectError> {
+        let provenance = FlowProvenance::originated(Origin::Script, Some(self.spec.flow));
+        let query = GateQuery {
+            request: &self.spec.request,
+            destination: &self.spec.destination,
+            provenance: &provenance,
+            facts: &self.spec.facts,
+        };
+        let permit = self
+            .spec
+            .gate
+            .permit_checked(&query)
+            .map_err(|e| InjectError::Refused(Box::new(e)))?;
+        self.check_address(&permit)?;
+        Ok(permit)
+    }
+
+    fn check_address(&self, permit: &Permit) -> Result<(), InjectError> {
+        self.spec.lease.check(permit).map_err(|error| match error {
+            crate::gate::lease::LeaseCheckError::Closed => InjectError::NotLive(self.spec.flow),
+            crate::gate::lease::LeaseCheckError::Refused(refusal) => {
+                let refusal = self.spec.gate.count_refusal(refusal);
+                InjectError::Refused(Box::new(refusal))
+            }
+        })
+    }
+}
+
+fn validate(opcode: WsOpcode, payload: &[u8]) -> Result<(), InjectError> {
+    if !matches!(opcode, WsOpcode::Text | WsOpcode::Binary) {
+        return Err(InjectError::ControlOpcode);
+    }
+    if opcode == WsOpcode::Text && std::str::from_utf8(payload).is_err() {
+        return Err(InjectError::InvalidUtf8);
+    }
+    Ok(())
+}
+
+/// Relay-owned registration and receiver. Dropping it contains the lifetime.
+pub struct Registered {
+    registry: Registry,
+    flow: FlowId,
+    token: u64,
+    connection: Arc<Connection>,
+}
+
+impl std::fmt::Debug for Registered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Registered")
+            .field("flow", &self.flow)
+            .field("token", &self.token)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Registered {
+    /// Takes the oldest ready injection when its direction is at a whole
+    /// message boundary. Registers `waker` for a later commit otherwise.
+    pub(crate) fn poll_next(
+        &self,
+        waker: &Waker,
+        to_server_boundary: bool,
+        to_client_boundary: bool,
+    ) -> Poll<Queued> {
+        self.connection
+            .queue
+            .poll_next(waker, to_server_boundary, to_client_boundary)
+    }
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        self.connection.queue.close();
+        let mut live = locked(&self.registry.inner.live);
+        if live
+            .get(&self.flow)
+            .is_some_and(|(token, _)| *token == self.token)
+        {
+            live.remove(&self.flow);
+        }
+    }
+}
+
+/// One relay-ready injection. Kept crate-private so only the WebSocket relay
+/// can turn it into wire bytes and an audit row.
+pub(crate) struct Queued {
+    pub(crate) flow: FlowId,
+    pub(crate) direction: WsDirection,
+    pub(crate) opcode: WsOpcode,
+    pub(crate) payload: Vec<u8>,
+    pub(crate) wire: Vec<u8>,
+    pub(crate) ticket: Option<Ticket>,
+    pub(crate) admission: Option<Admission>,
+    pub(crate) reply: Option<oneshot::Sender<Result<Receipt, InjectError>>>,
+    charge: Option<Charge>,
+}
+
+impl std::fmt::Debug for Queued {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Queued")
+            .field("flow", &self.flow)
+            .field("direction", &self.direction)
+            .field("opcode", &self.opcode)
+            .field("payload_len", &self.payload.len())
+            .field("wire_len", &self.wire.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Queued {
+    pub(crate) fn check(&self) -> Result<(), Interruption> {
+        if let Some(admission) = &self.admission {
+            admission.ticket().check()?;
+        }
+        if let Some(ticket) = &self.ticket {
+            ticket.check()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn poll_interruption(
+        &self,
+        cx: &Cx,
+        task: &mut Context<'_>,
+    ) -> Option<Interruption> {
+        if let Some(admission) = &self.admission {
+            let mut interrupted = admission.ticket().interrupted(cx);
+            if let Poll::Ready(interruption) = Pin::new(&mut interrupted).poll(task) {
+                return Some(interruption);
+            }
+        }
+        if let Some(ticket) = &self.ticket {
+            let mut interrupted = ticket.interrupted(cx);
+            if let Poll::Ready(interruption) = Pin::new(&mut interrupted).poll(task) {
+                return Some(interruption);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn answer_refused(&mut self, cx: &Cx, interruption: Interruption) {
+        self.answer(cx, Err(InjectError::Interrupted(Box::new(interruption))));
+    }
+
+    pub(crate) fn sent(&self, bytes: u64) {
+        if let Some(admission) = &self.admission {
+            admission.ticket().sent(bytes);
+        }
+        if let Some(ticket) = &self.ticket {
+            ticket.sent(bytes);
+        }
+    }
+
+    pub(crate) fn began(&mut self) {
+        if let Some(admission) = &mut self.admission {
+            admission.connected();
+        }
+    }
+
+    pub(crate) fn settle_job(&mut self) {
+        if let Some(admission) = self.admission.take() {
+            admission.sent();
+        }
+    }
+
+    pub(crate) fn answer(&mut self, cx: &Cx, result: Result<Receipt, InjectError>) {
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(cx, result);
+        }
+    }
+}
+
+struct Queue {
+    limits: Limits,
+    state: Mutex<QueueState>,
+}
+
+struct QueueState {
+    next: u64,
+    order: VecDeque<u64>,
+    entries: BTreeMap<u64, Entry>,
+    messages: usize,
+    bytes: usize,
+    closed: bool,
+    waker: Option<Waker>,
+}
+
+struct Entry {
+    payload_bytes: usize,
+    charge: usize,
+    ready: Option<Queued>,
+}
+
+impl Queue {
+    const fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            state: Mutex::new(QueueState {
+                next: 0,
+                order: VecDeque::new(),
+                entries: BTreeMap::new(),
+                messages: 0,
+                bytes: 0,
+                closed: false,
+                waker: None,
+            }),
+        }
+    }
+
+    fn reserve(
+        self: &Arc<Self>,
+        payload_bytes: usize,
+        charge: usize,
+    ) -> Result<Reservation, InjectError> {
+        if payload_bytes > self.limits.message_bytes {
+            return Err(InjectError::MessageBytes);
+        }
+        let mut state = locked(&self.state);
+        if state.closed {
+            return Err(InjectError::ConnectionEnded);
+        }
+        if state.messages >= self.limits.messages {
+            return Err(InjectError::QueueFull);
+        }
+        let Some(bytes) = state.bytes.checked_add(charge) else {
+            return Err(InjectError::QueueBytes);
+        };
+        if bytes > self.limits.retained_bytes {
+            return Err(InjectError::QueueBytes);
+        }
+        state.next = state.next.saturating_add(1);
+        let id = state.next;
+        state.order.push_back(id);
+        state.entries.insert(
+            id,
+            Entry {
+                payload_bytes,
+                charge,
+                ready: None,
+            },
+        );
+        state.messages += 1;
+        state.bytes = bytes;
+        let reservation = Reservation {
+            queue: Arc::clone(self),
+            id,
+            committed: false,
+        };
+        drop(state);
+        Ok(reservation)
+    }
+
+    fn poll_next(
+        self: &Arc<Self>,
+        waker: &Waker,
+        to_server_boundary: bool,
+        to_client_boundary: bool,
+    ) -> Poll<Queued> {
+        let mut state = locked(&self.state);
+        loop {
+            let Some(id) = state.order.front().copied() else {
+                state.waker = Some(waker.clone());
+                return Poll::Pending;
+            };
+            let Some(entry) = state.entries.get_mut(&id) else {
+                state.order.pop_front();
+                continue;
+            };
+            let Some(queued) = entry.ready.as_ref() else {
+                state.waker = Some(waker.clone());
+                return Poll::Pending;
+            };
+            let boundary = match queued.direction {
+                WsDirection::ClientToServer => to_server_boundary,
+                WsDirection::ServerToClient => to_client_boundary,
+            };
+            if !boundary {
+                return Poll::Pending;
+            }
+            let mut entry = state.entries.remove(&id).expect("entry just read");
+            state.order.pop_front();
+            let mut queued = entry.ready.take().expect("ready entry");
+            queued.charge = Some(Charge {
+                queue: Arc::downgrade(self),
+                messages: 1,
+                bytes: entry.charge,
+            });
+            drop(state);
+            return Poll::Ready(queued);
+        }
+    }
+
+    fn release(&self, messages: usize, bytes: usize) {
+        let waker = {
+            let mut state = locked(&self.state);
+            state.messages = state.messages.saturating_sub(messages);
+            state.bytes = state.bytes.saturating_sub(bytes);
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn close(&self) {
+        let (entries, waker) = {
+            let mut state = locked(&self.state);
+            if state.closed {
+                return;
+            }
+            state.closed = true;
+            state.order.clear();
+            state.messages = 0;
+            state.bytes = 0;
+            (std::mem::take(&mut state.entries), state.waker.take())
+        };
+        drop(entries);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+struct Reservation {
+    queue: Arc<Queue>,
+    id: u64,
+    committed: bool,
+}
+
+impl Reservation {
+    fn commit(
+        mut self,
+        item: Queued,
+        finalize: impl FnOnce(&Queued) -> Result<(), InjectError>,
+    ) -> Result<(), InjectError> {
+        let waker = {
+            let mut state = locked(&self.queue.state);
+            if state.closed || !state.entries.contains_key(&self.id) {
+                return Err(InjectError::ConnectionEnded);
+            }
+            // The queue lock is the lifecycle boundary: close cannot race
+            // the last checks, spend, and visibility to the relay.
+            finalize(&item)?;
+            let entry = state.entries.get_mut(&self.id).expect("reserved entry");
+            debug_assert_eq!(entry.payload_bytes, item.payload.len());
+            entry.ready = Some(item);
+            self.committed = true;
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let (charge, waker) = {
+            let mut state = locked(&self.queue.state);
+            let charge = state.entries.remove(&self.id).map(|entry| entry.charge);
+            if let Some(charge) = charge {
+                state.order.retain(|id| *id != self.id);
+                state.messages = state.messages.saturating_sub(1);
+                state.bytes = state.bytes.saturating_sub(charge);
+            }
+            (charge, state.waker.take())
+        };
+        if charge.is_some()
+            && let Some(waker) = waker
+        {
+            waker.wake();
+        }
+    }
+}
+
+struct Charge {
+    queue: Weak<Queue>,
+    messages: usize,
+    bytes: usize,
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        if let Some(queue) = self.queue.upgrade() {
+            queue.release(self.messages, self.bytes);
+        }
+    }
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_owner_accounting_decision_is_explicit() {
+        assert_eq!(SERVER_REQUEST_UNITS, 1);
+        assert_eq!(NON_SERVER_REQUEST_UNITS, 0);
+        assert_eq!(crate::allocator::Origin::Generated.units(), 1);
+        assert_eq!(
+            crate::allocator::Origin::Relayed {
+                destination_changed: false
+            }
+            .units(),
+            0,
+            "a content-only intercept edit spends nothing"
+        );
+    }
+
+    #[test]
+    fn validation_and_bounds_fail_before_a_queue_row_is_ready() {
+        assert!(matches!(
+            validate(WsOpcode::Ping, b"x"),
+            Err(InjectError::ControlOpcode)
+        ));
+        assert!(matches!(
+            validate(WsOpcode::Text, &[0xff]),
+            Err(InjectError::InvalidUtf8)
+        ));
+
+        let queue = Arc::new(Queue::new(Limits {
+            messages: 1,
+            message_bytes: 2,
+            retained_bytes: 4,
+        }));
+        assert!(matches!(
+            queue.reserve(3, 3),
+            Err(InjectError::MessageBytes)
+        ));
+        let reservation = queue.reserve(2, 4).expect("one reservation");
+        assert!(matches!(queue.reserve(1, 1), Err(InjectError::QueueFull)));
+        drop(reservation);
+        assert!(
+            queue.reserve(1, 1).is_ok(),
+            "a failed admission releases its bounds"
+        );
+
+        let bytes = Arc::new(Queue::new(Limits {
+            messages: 2,
+            message_bytes: 4,
+            retained_bytes: 4,
+        }));
+        let reservation = bytes.reserve(2, 4).expect("fills retained bytes");
+        assert!(matches!(bytes.reserve(1, 1), Err(InjectError::QueueBytes)));
+        drop(reservation);
+        assert!(bytes.reserve(1, 1).is_ok());
+    }
+}

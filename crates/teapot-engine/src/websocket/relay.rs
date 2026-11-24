@@ -106,6 +106,9 @@ pub struct WsCapture<'a, S> {
     /// enter the whole-message hold path read this handle's current rules
     /// for every message rather than keeping a compiled snapshot.
     pub intercept: Option<super::intercept::WebSocketIntercept>,
+    /// bn-cad7: relay-owned injection lane registration. `None` when the
+    /// flow has no stored id/destination or this is not a valid WebSocket.
+    pub injection: Option<super::inject::Registered>,
 }
 
 /// How a WebSocket relay ended.
@@ -123,6 +126,9 @@ pub enum WsEnd {
     Cancelled,
     /// The pass gate revoked the connection's lease (bn-2iq).
     Revoked(RevokeReason),
+    /// An engine/job stop cut a partially written injected frame; the
+    /// connection closes because continuing would leave invalid framing.
+    OriginatedStopped(crate::stop::StopReason),
 }
 
 /// What a relay moved and recorded.
@@ -197,6 +203,19 @@ struct DecidedMessage {
     timed_out: bool,
 }
 
+#[derive(Debug)]
+struct ActiveInjection {
+    queued: super::inject::Queued,
+    written: usize,
+}
+
+#[derive(Debug)]
+struct FailedInjection {
+    queued: super::inject::Queued,
+    written: usize,
+    interruption: crate::stop::Interruption,
+}
+
 impl Hold {
     /// The held bytes of `span` (empty when they were released already).
     fn bytes(&self, span: &FrameSpan) -> &[u8] {
@@ -255,6 +274,12 @@ struct Pump {
     /// read, while the other pump continues.
     pending: Option<PendingMessage>,
     decided: Option<DecidedMessage>,
+    /// bn-cad7: one whole operator-created message, written only at a
+    /// direction-local message boundary.
+    injection: Option<ActiveInjection>,
+    injected: Vec<super::inject::Queued>,
+    failed_injections: Vec<FailedInjection>,
+    injection_end: Option<crate::stop::StopReason>,
 }
 
 impl Pump {
@@ -291,6 +316,10 @@ impl Pump {
             spans: Vec::new(),
             pending: None,
             decided: None,
+            injection: None,
+            injected: Vec::new(),
+            failed_injections: Vec::new(),
+            injection_end: None,
         };
         if let Some(observer) = &mut pump.observer {
             observer.feed(&pump.buf, &mut pump.found);
@@ -310,6 +339,9 @@ impl Pump {
     /// bn-2nel: true when the recorder must look at this direction before it
     /// reads more: messages found, frames to place, or held bytes to let go.
     fn needs_drain(&self) -> bool {
+        if !self.injected.is_empty() || !self.failed_injections.is_empty() {
+            return true;
+        }
         if self.decided.is_some() {
             return true;
         }
@@ -328,6 +360,31 @@ impl Pump {
 
     const fn paused(&self) -> bool {
         self.pending.is_some()
+    }
+
+    /// True only where a new data frame cannot split anything already read,
+    /// held, queued for output, or fragmented on this direction.
+    fn injection_boundary(&self) -> bool {
+        self.injection.is_none()
+            && self.out_at == self.out.len()
+            && self.written == self.filled
+            && !self.flush
+            && !self.eof
+            && !self.done
+            && self.pending.is_none()
+            && self.decided.is_none()
+            && self.found.is_empty()
+            && self.spans.is_empty()
+            && self
+                .observer
+                .as_ref()
+                .is_some_and(Observer::at_message_boundary)
+    }
+
+    fn start_injection(&mut self, queued: super::inject::Queued) {
+        debug_assert_eq!(queued.direction, self.direction);
+        debug_assert!(self.injection_boundary());
+        self.injection = Some(ActiveInjection { queued, written: 0 });
     }
 
     /// The stream ended or failed: an open message is captured as
@@ -397,6 +454,48 @@ impl Pump {
         loop {
             if self.done {
                 return Poll::Ready(Ok(()));
+            }
+            // bn-cad7: injected bytes are a distinct write so their ticket
+            // is checked and counted on every partial write. Nothing else on
+            // this direction can interleave with the frame.
+            if let Some(active) = &mut self.injection {
+                if let Some(interruption) = active.queued.poll_interruption(cx, task) {
+                    let mut active = self.injection.take().expect("active injection");
+                    active.queued.answer_refused(cx, interruption.clone());
+                    if active.written == 0 {
+                        continue;
+                    }
+                    self.injection_end = Some(interruption.reason);
+                    self.failed_injections.push(FailedInjection {
+                        queued: active.queued,
+                        written: active.written,
+                        interruption,
+                    });
+                    return Poll::Pending;
+                }
+                match Pin::new(&mut *to).poll_write(task, &active.queued.wire[active.written..]) {
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err((Side::To, io::ErrorKind::WriteZero.into())));
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        if active.written == 0 {
+                            active.queued.began();
+                        }
+                        active.written += n;
+                        active.queued.sent(n as u64);
+                        self.moved += n as u64;
+                        self.flush = true;
+                        *progressed = true;
+                        if active.written == active.queued.wire.len() {
+                            let active = self.injection.take().expect("active injection");
+                            self.injected.push(active.queued);
+                            return Poll::Pending;
+                        }
+                        continue;
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err((Side::To, e))),
+                    Poll::Pending => return Poll::Pending,
+                }
             }
             // bn-2nel: what the hold released goes first.
             if self.out_at < self.out.len() {
@@ -538,6 +637,7 @@ where
 {
     let hooks = capture.hooks.take();
     let intercept = capture.intercept.take();
+    let injection = capture.injection.take();
     let mut rec = Recorder {
         cx,
         capture,
@@ -589,6 +689,9 @@ where
     let end = loop {
         rec.drain(&mut up).await;
         rec.drain(&mut down).await;
+        if let Some(reason) = up.injection_end.or(down.injection_end) {
+            break WsEnd::OriginatedStopped(reason);
+        }
         timer.set(asupersync::time::sleep(cx.now(), idle));
         let step = poll_fn(|task| {
             // First, so that nothing moves once the lease is revoked.
@@ -601,7 +704,20 @@ where
             if cx.is_cancel_requested() {
                 return Poll::Ready(Some(WsEnd::Cancelled));
             }
-            let mut progressed = false;
+            let mut progressed = if let Some(injection) = &injection
+                && let Poll::Ready(queued) = injection.poll_next(
+                    task.waker(),
+                    up.injection_boundary(),
+                    down.injection_boundary(),
+                ) {
+                match queued.direction {
+                    WsDirection::ClientToServer => up.start_injection(queued),
+                    WsDirection::ServerToClient => down.start_injection(queued),
+                }
+                true
+            } else {
+                false
+            };
             let hold_limit = rec.hold_limit(plain, &limits);
             let up_state = up.poll(cx, task, client, server, &mut progressed, hold_limit);
             if let Poll::Ready(Err((side, e))) = up_state {
@@ -610,6 +726,24 @@ where
             let down_state = down.poll(cx, task, server, client, &mut progressed, hold_limit);
             if let Poll::Ready(Err((side, e))) = down_state {
                 return Poll::Ready(Some(failed(side, &e, false)));
+            }
+            // A pump may have cleared a local write/flush and reached a
+            // boundary without any peer event left to wake it. Check the
+            // lane again in this same poll; a newly started frame gets one
+            // explicit wake for its first write.
+            if let Some(injection) = &injection
+                && let Poll::Ready(queued) = injection.poll_next(
+                    task.waker(),
+                    up.injection_boundary(),
+                    down.injection_boundary(),
+                )
+            {
+                match queued.direction {
+                    WsDirection::ClientToServer => up.start_injection(queued),
+                    WsDirection::ServerToClient => down.start_injection(queued),
+                }
+                progressed = true;
+                task.waker().wake_by_ref();
             }
             if up.needs_drain() || down.needs_drain() {
                 return Poll::Ready(None);
@@ -723,6 +857,12 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
     /// hooks of each whole data message and releases what goes on (module
     /// docs).
     async fn drain(&mut self, pump: &mut Pump) {
+        for failed in std::mem::take(&mut pump.failed_injections) {
+            self.record_failed_injection(failed).await;
+        }
+        for queued in std::mem::take(&mut pump.injected) {
+            self.record_injection(queued).await;
+        }
         if let Some(decided) = pump.decided.take() {
             if decided.timed_out {
                 self.tag_once(super::intercept::TIMED_OUT_TAG.to_owned())
@@ -1039,6 +1179,86 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
             at: self.capture.clock.now_utc(),
         }
     }
+
+    async fn record_injection(&mut self, mut queued: super::inject::Queued) {
+        let seq = self.seq;
+        self.seq += 1;
+        let payload_bytes = queued.payload.len() as u64;
+        let message = injected_message(
+            seq,
+            queued.direction,
+            queued.opcode,
+            std::mem::take(&mut queued.payload),
+            Completeness::Complete,
+            payload_bytes,
+            self.capture.clock.now_utc(),
+        );
+        self.record(CaptureEvent::WebSocket(Box::new(message)))
+            .await;
+        queued.settle_job();
+        queued.answer(
+            self.cx,
+            Ok(super::inject::Receipt {
+                flow: queued.flow,
+                seq,
+                direction: queued.direction,
+                payload_bytes,
+            }),
+        );
+    }
+
+    async fn record_failed_injection(&mut self, mut failed: FailedInjection) {
+        let header = failed
+            .queued
+            .wire
+            .len()
+            .saturating_sub(failed.queued.payload.len());
+        let sent = failed
+            .written
+            .saturating_sub(header)
+            .min(failed.queued.payload.len());
+        let payload = failed.queued.payload[..sent].to_vec();
+        let seq = self.seq;
+        self.seq += 1;
+        let message = injected_message(
+            seq,
+            failed.queued.direction,
+            failed.queued.opcode,
+            payload,
+            Completeness::Interrupted,
+            sent as u64,
+            self.capture.clock.now_utc(),
+        );
+        self.record(CaptureEvent::WebSocket(Box::new(message)))
+            .await;
+        failed.queued.answer_refused(self.cx, failed.interruption);
+    }
+}
+
+const fn injected_message(
+    seq: u64,
+    direction: WsDirection,
+    opcode: WsOpcode,
+    payload: Vec<u8>,
+    completeness: Completeness,
+    observed_len: u64,
+    at: time::OffsetDateTime,
+) -> WsMessage {
+    WsMessage {
+        provenance: WsProvenance::Injected,
+        received_payload: None,
+        seq,
+        direction,
+        opcode,
+        payload: Body {
+            captured_len: payload.len() as u64,
+            content: BodyRef::Bytes(WireBytes(payload)),
+            observed_len: Some(observed_len),
+            completeness,
+            delivery: Delivery::Streamed { from: 0 },
+        },
+        at,
+    }
 }
 
 fn message_payload(message: &WsMessage) -> Option<&[u8]> {
@@ -1143,12 +1363,22 @@ const fn fragment(pump: &mut Pump, span: FrameSpan) {
 /// section 5.3). `None` when no key could be drawn (the message then goes
 /// on as it came).
 fn frame(message: &WsMessage, payload: &[u8]) -> Option<Vec<u8>> {
-    let opcode: u8 = match message.opcode {
+    frame_bytes(message.direction, message.opcode, payload)
+}
+
+/// One whole data frame for an edit or injection. Server-bound frames use a
+/// fresh mask; client-bound frames are unmasked (RFC 6455 section 5.3).
+pub(crate) fn frame_bytes(
+    direction: WsDirection,
+    opcode: WsOpcode,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    let opcode: u8 = match opcode {
         WsOpcode::Text => 1,
         WsOpcode::Binary => 2,
         _ => return None,
     };
-    let masked = message.direction == WsDirection::ClientToServer;
+    let masked = direction == WsDirection::ClientToServer;
     let mask_bit = if masked { 0x80 } else { 0 };
     let mut out = Vec::with_capacity(payload.len() + 14);
     out.push(0x80 | opcode);

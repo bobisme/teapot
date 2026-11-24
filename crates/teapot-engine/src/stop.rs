@@ -238,6 +238,8 @@ pub enum WorkKind {
     InterceptResume,
     /// A request a rule originated (bn-g4f).
     Rule,
+    /// A message injected toward a live WebSocket server (bn-cad7).
+    WebSocketInject,
     /// A job's request (scan, crawl: M4), or a whole Lua job of the check
     /// state, held from submit to its end (bn-pba0).
     Job,
@@ -252,6 +254,7 @@ impl WorkKind {
             Self::Send => "send",
             Self::InterceptResume => "intercept-resume",
             Self::Rule => "rule",
+            Self::WebSocketInject => "websocket-inject",
             Self::Job => "job",
         }
     }

@@ -217,6 +217,31 @@ pub struct Lease {
     held: Option<Held>,
 }
 
+/// A non-owning check of a live lease's exact address and resolved name.
+///
+/// It lets originated work on an existing connection ask the pass its own
+/// question without extending that connection's lifetime.
+#[derive(Debug, Clone)]
+pub struct LeaseGuard {
+    held: Option<Guarded>,
+}
+
+#[derive(Debug, Clone)]
+struct Guarded {
+    gate: Gate,
+    cell: std::sync::Weak<Cell>,
+}
+
+/// Why an exact live-connection check failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeaseCheckError {
+    /// The owning lease/connection has ended.
+    Closed,
+    /// The current pass refuses this originated permit at the connected
+    /// address or name.
+    Refused(Refusal),
+}
+
 #[derive(Debug)]
 struct Held {
     gate: Gate,
@@ -237,6 +262,19 @@ impl Lease {
     #[must_use]
     pub const fn never() -> Self {
         Self { held: None }
+    }
+
+    /// A non-owning exact-address guard for originated work reusing this
+    /// connection. An unbound lease always passes while the relay is live;
+    /// the relay's own registration contains that lifetime.
+    #[must_use]
+    pub fn guard(&self) -> LeaseGuard {
+        LeaseGuard {
+            held: self.held.as_ref().map(|held| Guarded {
+                gate: held.gate.clone(),
+                cell: Arc::downgrade(&held.cell),
+            }),
+        }
     }
 
     /// The revocation, if the gate has revoked this lease.
@@ -275,6 +313,27 @@ impl Lease {
             fut.as_mut().poll(task).map(Ok)
         })
         .await
+    }
+}
+
+impl LeaseGuard {
+    /// Checks the connected address and resolved name with `permit`'s
+    /// originated provenance against the current pass. This probes only; a
+    /// refusal of an injection does not revoke a relayed/off-pass connection.
+    ///
+    /// # Errors
+    ///
+    /// [`LeaseCheckError::Closed`] when the connection ended, or
+    /// [`LeaseCheckError::Refused`] when the current pass refuses it.
+    pub fn check(&self, permit: &Permit) -> Result<(), LeaseCheckError> {
+        let Some(held) = &self.held else {
+            return Ok(());
+        };
+        let cell = held.cell.upgrade().ok_or(LeaseCheckError::Closed)?;
+        held.gate
+            .probe_address(cell.addr, Some(permit), cell.name.as_ref())
+            .map(|_| ())
+            .map_err(LeaseCheckError::Refused)
     }
 }
 

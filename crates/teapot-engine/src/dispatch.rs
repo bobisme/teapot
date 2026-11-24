@@ -167,6 +167,9 @@ pub struct ConnContext<R, D: Dial> {
     /// WebSocket relay bounds: per-message capture cap, idle timeout
     /// (bn-qap).
     pub websocket: crate::websocket::WsLimits,
+    /// Live WebSocket injection lanes, keyed by the upgrade flow id
+    /// (bn-cad7). Shared by every listener of the engine.
+    pub websocket_inject: crate::websocket::inject::Registry,
     // bn-2f58: live WebSocket intercept rules and queue. Kept beside the
     // WebSocket limits rather than hidden in the type-erased HTTP stages.
     /// WebSocket interception handle used when an upgrade becomes a valid
@@ -252,6 +255,7 @@ impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
             capture_counters: Arc::default(),
             interception: Arc::default(),
             websocket: crate::websocket::WsLimits::default(),
+            websocket_inject: crate::websocket::inject::Registry::default(),
             // bn-2f58: off by default because the rule list is empty.
             intercept,
             streaming: crate::relay::streaming::StreamSettings::default(),
@@ -291,6 +295,7 @@ impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
             capture_counters: Arc::clone(&self.capture_counters),
             interception: Arc::clone(&self.interception),
             websocket: self.websocket,
+            websocket_inject: self.websocket_inject.clone(),
             // bn-2f58: clones share the live rule slot and bounded queue.
             intercept: self.intercept.clone(),
             streaming: self.streaming.clone(),
