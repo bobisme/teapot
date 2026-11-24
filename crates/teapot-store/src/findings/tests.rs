@@ -623,6 +623,8 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
 
 fn get_flow(target: &str, body: &[u8]) -> Flow {
     Flow {
+        http_version: None,
+        h2_stream: None,
         id: FlowId(0),
         state: FlowState::Complete,
         origin: Origin::Proxy,

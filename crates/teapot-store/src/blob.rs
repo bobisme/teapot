@@ -658,6 +658,7 @@ pub const UNREFERENCED_SQL: &str = "\
 SELECT b.hash, b.size, b.inline IS NULL FROM blobs AS b
 WHERE NOT EXISTS (SELECT 1 FROM messages AS m WHERE m.body_hash = b.hash)
   AND NOT EXISTS (SELECT 1 FROM ws_messages AS w WHERE w.payload_hash = b.hash)
+  AND NOT EXISTS (SELECT 1 FROM ws_messages AS w WHERE w.received_hash = b.hash)
   AND NOT EXISTS (SELECT 1 FROM flows AS f WHERE f.server_chain_hash = b.hash)
 LIMIT ?1";
 

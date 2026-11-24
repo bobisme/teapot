@@ -113,6 +113,8 @@ fn response(status: u16, content_type: &str) -> Response {
 
 fn flow(request: Request, response: Option<Response>) -> Flow {
     Flow {
+        http_version: None,
+        h2_stream: None,
         id: FlowId(0),
         state: FlowState::Complete,
         origin: Origin::Proxy,

@@ -240,6 +240,9 @@ pub struct JobsParts {
     pub challenge_host_limit: u32,
 }
 
+/// The job kind of a clearance solve.
+pub const CLEARANCE_SOLVE_KIND: &str = teapot_core::flow::Origin::ClearanceSolve.as_str();
+
 /// What a command asks for when it starts a job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobSpec {

@@ -1270,6 +1270,8 @@ fn streamed_flow_events() -> Vec<CaptureEvent> {
     let at = OffsetDateTime::UNIX_EPOCH + time::Duration::days(20_000);
     let piece = 16_384_u64;
     let mut events = vec![CaptureEvent::Start(Box::new(FlowStart {
+        http_version: None,
+        h2_stream: None,
         origin: Origin::Proxy,
         provenance: Provenance::Relayed,
         parent: None,

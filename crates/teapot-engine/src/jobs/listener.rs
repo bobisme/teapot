@@ -893,6 +893,8 @@ impl JobTraffic {
         };
         let record = async {
             let start = FlowStart {
+                http_version: None,
+                h2_stream: None,
                 origin: self.origin,
                 provenance: Provenance::Originated,
                 parent: None,

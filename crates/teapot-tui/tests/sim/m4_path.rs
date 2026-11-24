@@ -204,6 +204,8 @@ fn shop_flows() -> Vec<(String, FlowRow)> {
 fn stored(id: u64, path: &str, cookie: &str, status: u16, body: &str) -> Flow {
     let at = datetime!(2026-11-21 10:00:00 UTC);
     Flow {
+        http_version: None,
+        h2_stream: None,
         id: FlowId(id),
         state: FlowState::Complete,
         origin: Origin::Proxy,

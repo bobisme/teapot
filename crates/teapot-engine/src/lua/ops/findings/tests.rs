@@ -333,6 +333,8 @@ fn fixture_flow(id: u64, target: &str) -> teapot_lua::handoff::FlowSnapshot {
     .expect("timing");
     FlowSnapshot {
         flow: Flow {
+            http_version: None,
+            h2_stream: None,
             id: FlowId(id),
             state: FlowState::Complete,
             origin: Origin::Proxy,

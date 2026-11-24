@@ -32,6 +32,8 @@ use crate::support::{SMALL, assert_snapshot};
 fn flow(path: &str) -> Flow {
     let at = datetime!(2026-11-20 12:00 UTC);
     Flow {
+        http_version: None,
+        h2_stream: None,
         id: FlowId(0),
         state: FlowState::Complete,
         origin: Origin::Proxy,

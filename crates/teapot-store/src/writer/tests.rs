@@ -11,7 +11,7 @@ use rusqlite::Connection;
 use teapot_core::flow::{
     Anomaly, AnomalyKind, Completeness, Delivery, Destination, FlowId, FlowState, Headers,
     HttpVersion, Origin, Provenance, RequestLine, Scheme, StatusLine, TunnelSummary, WireBytes,
-    WsDirection, WsOpcode,
+    WsDirection, WsOpcode, WsProvenance,
 };
 use time::OffsetDateTime;
 
@@ -138,6 +138,8 @@ fn at(ms: i64) -> OffsetDateTime {
 
 fn start() -> FlowStart {
     FlowStart {
+        http_version: None,
+        h2_stream: None,
         origin: Origin::Proxy,
         provenance: Provenance::Relayed,
         parent: None,
@@ -786,6 +788,8 @@ fn websocket_messages_annotations_tunnels_and_audit_rows() {
     let id = tx.start_flow_blocking(start()).expect("start");
     for seq in 0..3 {
         tx.send_blocking(Record::WebSocket(Box::new(WsRecord {
+            provenance: WsProvenance::Relayed,
+            received_payload: None,
             flow: id,
             seq,
             direction: WsDirection::ClientToServer,
@@ -2069,6 +2073,8 @@ fn records_that_do_not_change_a_final_flow_still_apply_after_its_end() {
 fn harmless_after_end(id: FlowId) -> Vec<(&'static str, Vec<Record>, &'static str)> {
     let ws = |seq| {
         Record::WebSocket(Box::new(WsRecord {
+            provenance: WsProvenance::Relayed,
+            received_payload: None,
             flow: id,
             seq,
             direction: WsDirection::ServerToClient,

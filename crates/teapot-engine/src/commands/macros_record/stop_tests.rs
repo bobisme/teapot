@@ -67,6 +67,8 @@ fn save_flow() -> Flow {
     let mut res_timing = Timing::starting(T0);
     res_timing.body_done = Some(T0 + time::Duration::milliseconds(20));
     Flow {
+        http_version: None,
+        h2_stream: None,
         id: FlowId(0),
         state: FlowState::Complete,
         origin: Origin::Proxy,

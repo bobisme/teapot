@@ -493,6 +493,8 @@ fn synthetic(built: &Built, destination: &Destination) -> FlowSnapshot {
     let request: Request = built.request.clone();
     FlowSnapshot {
         flow: Flow {
+            http_version: None,
+            h2_stream: None,
             id: FlowId(0),
             state: FlowState::Complete,
             origin: Origin::Scan,

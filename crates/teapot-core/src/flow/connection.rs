@@ -207,6 +207,20 @@ pub struct ConnectionFacts {
     pub server_addr: Option<SocketAddr>,
     /// TLS between teapot and the server.
     pub server_tls: Option<ServerTls>,
+    /// The upstream backend, absent when unrecorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_backend: Option<UpstreamBackend>,
+}
+
+name_enum! {
+    /// Name of the backend that carried the upstream request.
+    #[non_exhaustive]
+    pub enum UpstreamBackend {
+        /// Teapot's own transport.
+        Native = "native",
+        /// The optional impersonating transport.
+        Impersonate = "impersonate",
+    }
 }
 
 /// One side's negotiated TLS parameters.

@@ -17,7 +17,7 @@ use teapot_core::filter::eval::{DefaultContext, Matcher, ScopedContext};
 use teapot_core::flow::{
     Annotations, Body, ConnectionFacts, Destination, Flow, FlowId, FlowState, Headers, HttpVersion,
     Origin, Provenance, Request, RequestLine, Response, Scheme, StatusLine, Timing, TlsFacts,
-    WireBytes, WsDirection, WsMessage, WsOpcode,
+    WireBytes, WsDirection, WsMessage, WsOpcode, WsProvenance,
 };
 use time::OffsetDateTime;
 
@@ -519,6 +519,8 @@ fn random_flow(rng: &mut Rng) -> Flow {
             return Vec::new();
         }
         vec![WsMessage {
+            provenance: WsProvenance::Relayed,
+            received_payload: None,
             seq: 0,
             direction: WsDirection::ClientToServer,
             opcode: WsOpcode::Text,
@@ -536,6 +538,8 @@ fn random_flow(rng: &mut Rng) -> Flow {
         });
     }
     Flow {
+        http_version: None,
+        h2_stream: None,
         id: FlowId(0),
         state,
         origin: *rng.pick(&[

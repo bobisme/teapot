@@ -184,6 +184,8 @@ fn snapshot(original: &str, captured_body: &str) -> FlowSnapshot {
     .expect("timing");
     FlowSnapshot {
         flow: Flow {
+            http_version: None,
+            h2_stream: None,
             id: FlowId(7),
             state: FlowState::Complete,
             origin: Origin::Proxy,

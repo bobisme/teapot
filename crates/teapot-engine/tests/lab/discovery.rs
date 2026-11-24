@@ -63,6 +63,8 @@ fn supervisor(dir: &ProjectDir, acquired: &Acquired) -> CaptureSupervisor {
 fn capture(tx: &Sender, host: &str, target: &str, status: u16) -> FlowId {
     let id = tx
         .start_flow_blocking(FlowStart {
+            http_version: None,
+            h2_stream: None,
             origin: Origin::Proxy,
             provenance: Provenance::Relayed,
             parent: None,

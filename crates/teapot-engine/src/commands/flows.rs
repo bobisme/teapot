@@ -1834,6 +1834,8 @@ fn scratch_flow(side: BodySide, headers: Headers, bytes: Vec<u8>) -> Flow {
         }),
     };
     Flow {
+        http_version: None,
+        h2_stream: None,
         id: FlowId(0),
         state: FlowState::Complete,
         origin: Origin::Proxy,

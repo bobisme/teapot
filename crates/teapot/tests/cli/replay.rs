@@ -192,6 +192,8 @@ fn order_flow(port: u16, body: &[u8]) -> Flow {
     response_headers.push("content-length", ORDER.len().to_string());
     response_headers.push("connection", "close");
     Flow {
+        http_version: None,
+        h2_stream: None,
         id: FlowId(0),
         state: FlowState::Complete,
         origin: Origin::Proxy,

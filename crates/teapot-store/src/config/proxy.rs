@@ -17,7 +17,7 @@
 //! buffer-limit-bytes = 8388608          # most body bytes held for the body stages
 //! stream-piece-bytes = 16384            # most bytes read and forwarded at once
 //! event-stream-idle-timeout-secs = 3600 # the same for text/event-stream; 0 = none
-//! mode = "regular"           # or "reverse:https://host", "upstream:http://host:3128"
+//! mode = "regular"           # or "reverse:https://host", "upstream:http://host:3128", "socks5"
 //! ```
 //!
 //! `mode` (bn-ouw4, plan 3.1) is the listener mode, parsed once by
@@ -601,6 +601,11 @@ mode = \"reverse:https://target.example.test\"
     #[test]
     fn mode_defaults_to_regular_and_a_bad_one_is_refused_with_the_form() {
         assert_eq!(Proxy::default().settings().expect("ok").mode, Mode::Regular);
+        let socks: Proxy = toml::from_str("mode = 'socks5'").expect("SOCKS5 config");
+        assert_eq!(
+            socks.settings().expect("valid SOCKS5 mode").mode,
+            Mode::Socks5
+        );
         let proxy = Proxy {
             mode: Some("sideways".to_owned()),
             ..Proxy::default()

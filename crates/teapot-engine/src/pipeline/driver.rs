@@ -744,6 +744,8 @@ impl Exchange {
 
     fn emit_start(&mut self, request: &Request) {
         let start = FlowStart {
+            http_version: None,
+            h2_stream: None,
             origin: self.parts.provenance.origin(),
             provenance: self.parts.provenance.policy(),
             parent: self.parts.provenance.parent(),

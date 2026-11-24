@@ -45,6 +45,8 @@ impl RecordSink for Full {
 
 fn start() -> CaptureEvent {
     CaptureEvent::Start(Box::new(FlowStart {
+        http_version: None,
+        h2_stream: None,
         origin: Origin::Proxy,
         provenance: Provenance::Relayed,
         parent: None,

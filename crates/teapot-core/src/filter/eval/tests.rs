@@ -71,6 +71,8 @@ fn flow() -> Flow {
         b"Internal error: Stack Trace follows".to_vec(),
     ));
     Flow {
+        http_version: None,
+        h2_stream: None,
         id: crate::flow::FlowId(1),
         state: FlowState::Complete,
         origin: Origin::Proxy,

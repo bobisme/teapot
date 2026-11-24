@@ -80,6 +80,7 @@ pub use origin::{MAX_ORIGIN_LEN, OriginError, OriginPattern};
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::net::IpAddr;
 
 use time::OffsetDateTime;
 
@@ -160,6 +161,63 @@ impl Secret {
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Secret(<redacted>)")
+    }
+}
+
+/// Per-host clearance credentials and the identity that earned them.
+///
+/// Credential-bearing fields use [`Secret`] so callers must explicitly expose
+/// their values for persistence or use on a request.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Clearance {
+    /// Canonical host the clearance belongs to.
+    pub host: String,
+    /// Cookies keyed by name.
+    pub cookies: BTreeMap<String, Secret>,
+    /// User-Agent that earned the clearance.
+    pub user_agent: Secret,
+    /// Client hint values keyed by header name.
+    pub client_hints: BTreeMap<String, Secret>,
+    /// When the clearance was earned.
+    pub earned_at: OffsetDateTime,
+    /// Earliest known expiry of the clearance credentials.
+    pub expires_at: Option<OffsetDateTime>,
+    /// Egress address to which the clearance is bound.
+    pub egress: IpAddr,
+}
+
+impl fmt::Debug for Clearance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Clearance")
+            .field("host", &self.host)
+            .field("earned_at", &self.earned_at)
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn clearance_debug_omits_all_identity_values() {
+    let clearance = Clearance {
+        host: "legacy.example.test".to_owned(),
+        cookies: BTreeMap::from([("clearance".to_owned(), Secret::new("cookie-marker"))]),
+        user_agent: Secret::new("identity-marker"),
+        client_hints: BTreeMap::from([("Sec-CH-UA".to_owned(), Secret::new("hint-marker"))]),
+        earned_at: OffsetDateTime::UNIX_EPOCH,
+        expires_at: None,
+        egress: "192.0.2.11".parse().expect("fixture address"),
+    };
+    for shown in [format!("{clearance:?}"), format!("{clearance:#?}")] {
+        assert!(shown.contains("legacy.example.test"));
+        for value in [
+            "cookie-marker",
+            "identity-marker",
+            "hint-marker",
+            "192.0.2.11",
+        ] {
+            assert!(!shown.contains(value), "{shown}");
+        }
     }
 }
 

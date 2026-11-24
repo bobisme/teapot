@@ -114,6 +114,8 @@ pub fn make_flow(
     response: Option<Response>,
 ) -> Flow {
     Flow {
+        http_version: None,
+        h2_stream: None,
         id: FlowId(id),
         state: if response.is_some() {
             FlowState::Complete

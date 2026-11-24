@@ -46,6 +46,8 @@ fn at() -> OffsetDateTime {
 
 fn start() -> FlowStart {
     FlowStart {
+        http_version: None,
+        h2_stream: None,
         origin: Origin::Proxy,
         provenance: Provenance::Relayed,
         parent: None,

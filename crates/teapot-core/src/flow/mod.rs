@@ -16,13 +16,14 @@
 //! - Names of states, origins, anomaly kinds and the like are snake-case
 //!   strings; the same text is the store column value (`as_str`).
 //! - Timestamps are RFC 3339 strings in UTC.
-//! - Absent things are `null`, never left out, so every object has one shape.
+//! - Absent fields are `null` by default. Newly added optional metadata can
+//!   be omitted so older records retain their existing shape.
 //!
 //! Enums marked `#[non_exhaustive]` will grow; consumers must accept values
 //! they do not know.
 
 /// Defines a fieldless enum whose serde, schema, text and store form is one
-/// snake-case name per variant, from a single list.
+/// name per variant, from a single list.
 macro_rules! name_enum {
     (
         $(#[$meta:meta])*
@@ -113,13 +114,14 @@ pub use anomaly::{Anomaly, AnomalyKind};
 pub use body::{Body, BodyHash, BodyRef, Completeness, Delivery, IncompleteBody};
 pub use bytes::WireBytes;
 pub use connection::{
-    CertificateDer, ConnectionFacts, Destination, Scheme, ServerTls, TlsFacts, Verification,
+    CertificateDer, ConnectionFacts, Destination, Scheme, ServerTls, TlsFacts, UpstreamBackend,
+    Verification,
 };
 pub use headers::{Header, HeaderBlobError, Headers};
 pub use id::{ConnectionId, FlowId};
 pub use message::{HttpVersion, Request, RequestLine, Response, StatusLine, Timing};
 pub use state::{FlowState, Origin, Provenance};
-pub use websocket::{WsDirection, WsMessage, WsOpcode};
+pub use websocket::{WsDirection, WsMessage, WsOpcode, WsProvenance};
 
 /// A name that is not one of an enum's values (a state, origin, anomaly kind).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -137,6 +139,34 @@ impl UnknownName {
             kind,
             name: name.chars().take(64).collect(),
         }
+    }
+}
+
+name_enum! {
+    /// Protocol of the recorded request: the client leg for relayed traffic
+    /// and the upstream leg for originated traffic. Wire start lines retain
+    /// their separate, lossless [`HttpVersion`] type.
+    #[non_exhaustive]
+    pub enum FlowHttpVersion {
+        /// HTTP/1.0.
+        Http1_0 = "HTTP/1.0",
+        /// HTTP/1.1.
+        Http1_1 = "HTTP/1.1",
+        /// HTTP/2.
+        Http2 = "HTTP/2",
+    }
+}
+
+name_enum! {
+    /// The transport procedure selected for a race.
+    #[derive(Default)]
+    #[non_exhaustive]
+    pub enum RaceProtocol {
+        /// HTTP/1 last-byte release.
+        #[default]
+        Http1LastByte = "http1-last-byte",
+        /// HTTP/2 single-packet protocol.
+        Http2SinglePacket = "http2-single-packet",
     }
 }
 
@@ -159,6 +189,13 @@ pub struct Flow {
     pub destination: Option<Destination>,
     /// Addresses and TLS.
     pub connection: ConnectionFacts,
+    /// The request protocol, absent when unrecorded or when there is no HTTP
+    /// request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_version: Option<FlowHttpVersion>,
+    /// The HTTP/2 stream id on the recorded request leg, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h2_stream: Option<u32>,
     /// The request as received from the client (for an originated flow, as
     /// teapot built it).
     pub request: Request,

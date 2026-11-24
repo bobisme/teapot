@@ -761,6 +761,8 @@ fn live_flow(
     tags: &[String],
 ) -> Flow {
     Flow {
+        http_version: None,
+        h2_stream: None,
         id: id.unwrap_or(FlowId(0)),
         state: FlowState::Live,
         origin: Origin::Proxy,

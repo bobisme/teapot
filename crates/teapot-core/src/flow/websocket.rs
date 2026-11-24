@@ -39,6 +39,31 @@ name_enum! {
     }
 }
 
+name_enum! {
+    /// What happened to a captured WebSocket message.
+    #[derive(Default)]
+    #[non_exhaustive]
+    pub enum WsProvenance {
+        /// Received and sent without changes, or a legacy capture.
+        #[default]
+        Relayed = "relayed",
+        /// Received and sent with changes.
+        Edited = "edited",
+        /// Created by the operator and sent.
+        Injected = "injected",
+        /// Received and dropped without sending.
+        Dropped = "dropped",
+    }
+}
+
+impl WsProvenance {
+    /// Whether this is the default stored by older captures.
+    #[must_use]
+    pub const fn is_relayed(&self) -> bool {
+        matches!(self, Self::Relayed)
+    }
+}
+
 /// One WebSocket message on a flow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WsMessage {
@@ -48,9 +73,16 @@ pub struct WsMessage {
     pub direction: WsDirection,
     /// Opcode.
     pub opcode: WsOpcode,
-    /// The payload, with the same completeness rules as an HTTP body (a large
-    /// message may be truncated at the capture cap).
+    /// The captured payload: as sent, or as received for a dropped message.
+    /// Has the same completeness and capture-cap rules as an HTTP body.
     pub payload: Body,
+    /// What happened to the message. Older records default to relayed.
+    #[serde(default, skip_serializing_if = "WsProvenance::is_relayed")]
+    pub provenance: WsProvenance,
+    /// The separately captured original payload for an edited message.
+    /// A relayed or dropped message already keeps its original in `payload`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received_payload: Option<Body>,
     /// When the relay finished reading it. JSON: RFC 3339.
     #[serde(with = "time::serde::rfc3339")]
     #[schemars(with = "String", extend("format" = "date-time"))]

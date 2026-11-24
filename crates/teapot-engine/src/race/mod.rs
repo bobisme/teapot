@@ -85,6 +85,8 @@ use serde::Serialize;
 use teapot_api::registry::{CommandError, ErrorClass, Failure};
 use teapot_core::flow::{Destination, FlowId, Origin};
 
+pub use teapot_core::flow::RaceProtocol;
+
 use crate::allocator::{AllocError, Allocator, Draw};
 use crate::jobs::lanes::HostKey;
 use crate::jobs::{Admission, AdmitError, GroupError, JobRef, RequestTarget};
@@ -116,6 +118,8 @@ pub struct RaceSpec {
     /// A short label for the stop path and `jobs list` (`race of flow
     /// 412`). Never captured bytes.
     pub label: String,
+    /// The transport procedure. Constructors default to HTTP/1.
+    pub protocol: RaceProtocol,
 }
 
 impl RaceSpec {
@@ -125,6 +129,7 @@ impl RaceSpec {
         Self {
             requests: vec![request.clone(); n],
             label: label.into(),
+            protocol: RaceProtocol::default(),
         }
     }
 
@@ -134,6 +139,7 @@ impl RaceSpec {
         Self {
             requests,
             label: label.into(),
+            protocol: RaceProtocol::default(),
         }
     }
 }
@@ -392,6 +398,8 @@ pub enum RaceEnd {
 /// connections): JSON-ready, for the command to print.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RaceResult {
+    /// The transport procedure used.
+    pub protocol: RaceProtocol,
     /// The job it ran in.
     pub job: u64,
     /// The host it held (`scheme://host:port`).
@@ -486,7 +494,9 @@ pub async fn race<R: Resolve + 'static, D: Dial>(
     job: &JobRef,
     spec: RaceSpec,
 ) -> Result<RaceResult, RaceError> {
-    let RaceSpec { requests, label } = spec;
+    let RaceSpec {
+        requests, label, ..
+    } = spec;
     let n = requests.len();
     if !(MIN_RACE..=MAX_RACE).contains(&n) {
         return Err(RaceError::Size {
@@ -659,6 +669,7 @@ fn settle(
     let steps: Vec<u64> = items.iter().filter_map(|i| i.release_step).collect();
     let end = end_of(rendezvous, &items);
     RaceResult {
+        protocol: RaceProtocol::default(),
         job: job.id().0,
         host: host.to_string(),
         requested: n,

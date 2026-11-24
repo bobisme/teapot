@@ -150,7 +150,7 @@ impl UserData for WsMessageObject {
 mod tests {
     use teapot_core::flow::{
         Annotations, Body, ConnectionFacts, Delivery, Flow, FlowId, FlowState, Headers,
-        HttpVersion, Origin, Provenance, Request, RequestLine, Timing, WsDirection,
+        HttpVersion, Origin, Provenance, Request, RequestLine, Timing, WsDirection, WsProvenance,
     };
 
     use super::*;
@@ -165,6 +165,8 @@ mod tests {
 
     fn message(opcode: WsOpcode, payload: &[u8]) -> WsMessage {
         WsMessage {
+            provenance: WsProvenance::Relayed,
+            received_payload: None,
             seq: 3,
             direction: WsDirection::ClientToServer,
             opcode,
@@ -182,6 +184,8 @@ mod tests {
     fn snapshot(opcode: WsOpcode, payload: &[u8]) -> FlowSnapshot {
         FlowSnapshot {
             flow: Flow {
+                http_version: None,
+                h2_stream: None,
                 id: FlowId(4),
                 state: FlowState::Live,
                 origin: Origin::Proxy,

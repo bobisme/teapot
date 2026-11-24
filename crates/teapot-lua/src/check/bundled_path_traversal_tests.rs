@@ -150,6 +150,8 @@ fn snapshot(response_body: &str) -> FlowSnapshot {
     headers.push("Content-Type", b"text/plain".to_vec());
     FlowSnapshot {
         flow: Flow {
+            http_version: None,
+            h2_stream: None,
             id: FlowId(7),
             state: FlowState::Complete,
             origin: Origin::Proxy,

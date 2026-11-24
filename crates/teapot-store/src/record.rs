@@ -66,8 +66,8 @@ use std::fmt;
 
 use teapot_core::flow::{
     Anomaly, Body, BodyHash, BodyRef, Completeness, ConnectionFacts, Delivery, Destination, Flow,
-    FlowId, FlowState, Headers, Origin, Provenance, Request, RequestLine, Response, StatusLine,
-    TunnelSummary, WsDirection, WsMessage, WsOpcode,
+    FlowHttpVersion, FlowId, FlowState, Headers, Origin, Provenance, Request, RequestLine,
+    Response, StatusLine, TunnelSummary, WsDirection, WsMessage, WsOpcode, WsProvenance,
 };
 use time::OffsetDateTime;
 
@@ -145,6 +145,10 @@ pub struct FlowStart {
     pub destination: Option<Destination>,
     /// Connection facts known so far. Boxed: they are large.
     pub connection: Box<ConnectionFacts>,
+    /// The known protocol of the request leg.
+    pub http_version: Option<FlowHttpVersion>,
+    /// The known stream id for an HTTP/2 request.
+    pub h2_stream: Option<u32>,
 }
 
 impl FlowStart {
@@ -158,6 +162,8 @@ impl FlowStart {
             started_at: flow.request.timing.start,
             destination: flow.destination.clone(),
             connection: Box::new(flow.connection.clone()),
+            http_version: flow.http_version,
+            h2_stream: flow.h2_stream,
         }
     }
 
@@ -222,7 +228,9 @@ impl Record {
                 }
                 Self::MessageDone(_) => 0,
                 Self::FlowEnd(r) => r.error.as_ref().map_or(0, String::len),
-                Self::WebSocket(r) => r.payload.cost(),
+                Self::WebSocket(r) => {
+                    r.payload.cost() + r.received_payload.as_ref().map_or(0, |p| p.content.cost())
+                }
                 Self::Annotate(r) => r.change.cost(),
                 Self::Audit(r) => {
                     r.command.len()
@@ -261,6 +269,10 @@ pub struct FlowUpdate {
     /// a WebSocket flow that carried no message is still one (decision of
     /// bn-1jv: an empty list round-trips as `Some(vec![])`). Never unset.
     pub websocket: bool,
+    /// The request protocol, when newly known.
+    pub http_version: Option<FlowHttpVersion>,
+    /// The request's stream id, when newly known.
+    pub h2_stream: Option<u32>,
 }
 
 impl FlowUpdate {
@@ -274,6 +286,8 @@ impl FlowUpdate {
             provenance: None,
             state: None,
             websocket: false,
+            http_version: None,
+            h2_stream: None,
         }
     }
 }
@@ -491,6 +505,42 @@ pub struct WsRecord {
     pub completeness: Completeness,
     /// Buffered or streamed.
     pub delivery: Delivery,
+    /// Whether the message was relayed, edited, injected or dropped.
+    pub provenance: WsProvenance,
+    /// The separately captured original payload for an edited message.
+    pub received_payload: Option<WsPayload>,
+}
+
+/// Body bytes and capture facts of a received WebSocket payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WsPayload {
+    /// Captured bytes or an existing blob.
+    pub content: BodyContent,
+    /// Bytes seen, when known.
+    pub observed_len: Option<u64>,
+    /// Whether the payload is whole.
+    pub completeness: Completeness,
+    /// Buffered or streamed.
+    pub delivery: Delivery,
+}
+
+impl WsPayload {
+    fn from_body(body: &Body) -> Option<Self> {
+        let content = match &body.content {
+            BodyRef::Bytes(bytes) => BodyContent::Bytes(bytes.as_bytes().to_vec()),
+            BodyRef::Hash(hash) => BodyContent::Stored {
+                hash: *hash,
+                len: body.captured_len,
+            },
+            _ => return None,
+        };
+        Some(Self {
+            content,
+            observed_len: body.observed_len,
+            completeness: body.completeness,
+            delivery: body.delivery,
+        })
+    }
 }
 
 impl WsRecord {
@@ -498,13 +548,10 @@ impl WsRecord {
     /// is a [`BodyRef`] variant this build does not know.
     #[must_use]
     pub fn from_message(flow: FlowId, message: &WsMessage) -> Option<Self> {
-        let payload = match &message.payload.content {
-            BodyRef::Bytes(bytes) => BodyContent::Bytes(bytes.as_bytes().to_vec()),
-            BodyRef::Hash(hash) => BodyContent::Stored {
-                hash: *hash,
-                len: message.payload.captured_len,
-            },
-            _ => return None,
+        let payload = WsPayload::from_body(&message.payload)?;
+        let received_payload = match &message.received_payload {
+            Some(body) => Some(WsPayload::from_body(body)?),
+            None => None,
         };
         Some(Self {
             flow,
@@ -512,10 +559,12 @@ impl WsRecord {
             direction: message.direction,
             opcode: message.opcode,
             at: message.at,
-            payload,
-            observed_len: message.payload.observed_len,
-            completeness: message.payload.completeness,
-            delivery: message.payload.delivery,
+            payload: payload.content,
+            observed_len: payload.observed_len,
+            completeness: payload.completeness,
+            delivery: payload.delivery,
+            provenance: message.provenance,
+            received_payload,
         })
     }
 }

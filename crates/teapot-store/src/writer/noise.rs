@@ -215,6 +215,8 @@ mod tests {
 
     fn start(host: Option<&str>) -> FlowStart {
         FlowStart {
+            http_version: None,
+            h2_stream: None,
             origin: Origin::Proxy,
             provenance: Provenance::Relayed,
             parent: None,

@@ -12,9 +12,9 @@ use std::collections::BTreeSet;
 use rusqlite::{Connection, OptionalExtension as _, Row};
 use teapot_core::flow::{
     Annotations, Anomaly, Body, BodyHash, BodyRef, CertificateDer, Completeness, ConnectionFacts,
-    Delivery, Destination, Flow, FlowId, FlowState, Headers, HttpVersion, Origin, Provenance,
-    Request, RequestLine, Response, Scheme, StatusLine, Timing, TunnelSummary, WireBytes,
-    WsDirection, WsMessage, WsOpcode,
+    Delivery, Destination, Flow, FlowHttpVersion, FlowId, FlowState, Headers, HttpVersion, Origin,
+    Provenance, Request, RequestLine, Response, Scheme, StatusLine, Timing, TunnelSummary,
+    WireBytes, WsDirection, WsMessage, WsOpcode, WsProvenance,
 };
 use time::OffsetDateTime;
 
@@ -73,7 +73,8 @@ fn delivery(id: FlowId, mode: &str, from: Option<i64>) -> Result<Delivery, Query
 
 /// The columns of `flows` that [`flow`] reads.
 const FLOW_SQL: &str = "SELECT state, origin, provenance, parent, started_at, scheme, host, port, \
-     tunnel_up, tunnel_down, websocket, error, note, session, noise, connection, server_chain_hash \
+     tunnel_up, tunnel_down, websocket, error, note, session, noise, connection, server_chain_hash, \
+     http_version, h2_stream \
      FROM flows WHERE id = ?1";
 
 /// One message row.
@@ -302,6 +303,8 @@ type FlowRow = (
     ),
     String,
     Option<Vec<u8>>,
+    Option<String>,
+    Option<u32>,
 );
 
 /// Reads flow `id`. `None` when there is no such flow.
@@ -330,6 +333,8 @@ pub(super) fn flow(
                 (r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?),
                 r.get(15)?,
                 r.get(16)?,
+                r.get(17)?,
+                r.get(18)?,
             ))
         })
         .optional()?;
@@ -347,6 +352,8 @@ pub(super) fn flow(
         (error, note, session, noise),
         connection,
         chain_hash,
+        http_version,
+        h2_stream,
     )) = row
     else {
         return Ok(None);
@@ -360,6 +367,13 @@ pub(super) fn flow(
     let provenance: Provenance = provenance
         .parse()
         .map_err(|_| bad(id, format!("unknown provenance {provenance:?}")))?;
+    let http_version = http_version
+        .map(|version| {
+            version
+                .parse::<FlowHttpVersion>()
+                .map_err(|_| bad(id, format!("unknown flow protocol {version:?}")))
+        })
+        .transpose()?;
     let destination = match (scheme, host, port) {
         (Some(scheme), Some(host), Some(port)) => Some(Destination {
             scheme: scheme
@@ -453,6 +467,8 @@ pub(super) fn flow(
         provenance,
         destination,
         connection,
+        http_version,
+        h2_stream,
         request: request.unwrap_or_else(|| empty_request(time_of(started_at))),
         request_sent,
         response,
@@ -525,7 +541,9 @@ pub(super) fn live_pieces(
 fn ws_messages(conn: &Connection, id: FlowId, rowid: i64) -> Result<Vec<WsMessage>, QueryError> {
     let mut stmt = conn.prepare_cached(
         "SELECT seq, direction, opcode, at, payload_hash, payload_captured, payload_observed, \
-         payload_completeness, payload_delivery, payload_stream_from FROM ws_messages \
+         payload_completeness, payload_delivery, payload_stream_from, provenance, \
+         received_hash, received_captured, received_observed, received_completeness, \
+         received_delivery, received_stream_from FROM ws_messages \
          WHERE flow_id = ?1 ORDER BY seq",
     )?;
     let mut rows = stmt.query([rowid])?;
@@ -534,8 +552,8 @@ fn ws_messages(conn: &Connection, id: FlowId, rowid: i64) -> Result<Vec<WsMessag
         let direction: String = r.get(1)?;
         let opcode: String = r.get(2)?;
         let hash: Vec<u8> = r.get(4)?;
-        let completeness_text: String = r.get(7)?;
-        let delivery_text: String = r.get(8)?;
+        let provenance: String = r.get(10)?;
+        let received: Option<Vec<u8>> = r.get(11)?;
         out.push(WsMessage {
             seq: unsigned(r.get(0)?),
             direction: direction
@@ -545,16 +563,29 @@ fn ws_messages(conn: &Connection, id: FlowId, rowid: i64) -> Result<Vec<WsMessag
                 .parse::<WsOpcode>()
                 .map_err(|_| bad(id, format!("unknown opcode {opcode:?}")))?,
             at: time_of(r.get(3)?),
-            payload: Body {
-                content: BodyRef::Hash(hash_of(id, &hash)?),
-                captured_len: unsigned(r.get(5)?),
-                observed_len: r.get::<_, Option<i64>>(6)?.map(unsigned),
-                completeness: completeness(id, &completeness_text)?,
-                delivery: delivery(id, &delivery_text, r.get(9)?)?,
-            },
+            payload: ws_payload(r, id, 4, &hash)?,
+            provenance: provenance
+                .parse::<WsProvenance>()
+                .map_err(|_| bad(id, format!("unknown WebSocket provenance {provenance:?}")))?,
+            received_payload: received
+                .as_deref()
+                .map(|hash| ws_payload(r, id, 11, hash))
+                .transpose()?,
         });
     }
     Ok(out)
+}
+
+fn ws_payload(r: &Row<'_>, id: FlowId, start: usize, hash: &[u8]) -> Result<Body, QueryError> {
+    let completeness_text: String = r.get(start + 3)?;
+    let delivery_text: String = r.get(start + 4)?;
+    Ok(Body {
+        content: BodyRef::Hash(hash_of(id, hash)?),
+        captured_len: unsigned(r.get(start + 1)?),
+        observed_len: r.get::<_, Option<i64>>(start + 2)?.map(unsigned),
+        completeness: completeness(id, &completeness_text)?,
+        delivery: delivery(id, &delivery_text, r.get(start + 5)?)?,
+    })
 }
 
 #[cfg(test)]

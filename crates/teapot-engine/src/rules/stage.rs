@@ -406,6 +406,8 @@ fn flow_view(
     facts: &ConnectionFacts,
 ) -> Flow {
     Flow {
+        http_version: None,
+        h2_stream: None,
         id: FlowId(0),
         state: FlowState::Live,
         origin: Origin::Proxy,

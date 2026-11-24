@@ -464,6 +464,8 @@ fn convert(
     };
     let req_body = request_body(request, &req_headers, limits);
     let mut flow = Flow {
+        http_version: None,
+        h2_stream: None,
         id: FlowId(0),
         state: FlowState::Complete,
         origin: Origin::Import,

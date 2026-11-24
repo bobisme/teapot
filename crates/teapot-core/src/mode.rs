@@ -1,7 +1,7 @@
 //! Listener modes.
 //!
 //! Plan 3.1, 7.1: `Mode { Regular, Reverse { target },
-//! Upstream { proxy } }`, parsed and validated once from `--mode` and
+//! Upstream { proxy }, Socks5 }`, parsed and validated once from `--mode` and
 //! `proxy.mode` (`reverse:https://host:port`, `upstream:http://host:port`;
 //! http or https for reverse, http for upstream, host required, no path but
 //! `/`), with errors that name the expected form. Changing the mode needs a
@@ -22,10 +22,11 @@ use url::Url;
 
 /// The forms [`Mode`] parses, for messages.
 pub const EXPECTED_FORMS: &str =
-    "regular, reverse:<http(s)://host[:port]> or upstream:<http://host[:port]>";
+    "regular, reverse:<http(s)://host[:port]>, upstream:<http://host[:port]>, or socks5";
 
 /// Where a listener sends what it accepts (plan 3.1).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Mode {
     /// An ordinary forward proxy: the client names the destination. The
     /// default.
@@ -41,6 +42,8 @@ pub enum Mode {
         /// The proxy: scheme `http`, a host, no path.
         proxy: Url,
     },
+    /// A SOCKS5 listener: the client names a TCP destination.
+    Socks5,
 }
 
 /// Why a mode string was refused. The message names the form expected.
@@ -60,9 +63,11 @@ pub enum ModeError {
         /// The form it takes.
         form: &'static str,
     },
-    /// `regular` with something after it.
-    #[error("regular takes no URL (got {given:?}); use one of: {EXPECTED_FORMS}")]
+    /// A mode that takes no URL with something after it.
+    #[error("{mode} takes no URL (got {given:?}); use one of: {EXPECTED_FORMS}")]
     UnexpectedUrl {
+        /// The mode word.
+        mode: &'static str,
         /// What followed.
         given: String,
     },
@@ -120,13 +125,14 @@ const UPSTREAM_FORM: &str =
     "upstream:<http://host[:port]>, such as upstream:http://corp-proxy:3128";
 
 impl Mode {
-    /// The mode's word: `regular`, `reverse` or `upstream`.
+    /// The mode's word: `regular`, `reverse`, `upstream` or `socks5`.
     #[must_use]
     pub const fn word(&self) -> &'static str {
         match self {
             Self::Regular => "regular",
             Self::Reverse { .. } => "reverse",
             Self::Upstream { .. } => "upstream",
+            Self::Socks5 => "socks5",
         }
     }
 
@@ -225,7 +231,13 @@ impl FromStr for Mode {
         };
         match (word, rest) {
             ("regular", None) => Ok(Self::Regular),
+            ("socks5", None) => Ok(Self::Socks5),
             ("regular", Some(rest)) => Err(ModeError::UnexpectedUrl {
+                mode: "regular",
+                given: redact_userinfo(rest),
+            }),
+            ("socks5", Some(rest)) => Err(ModeError::UnexpectedUrl {
+                mode: "socks5",
                 given: redact_userinfo(rest),
             }),
             ("reverse", rest) => Ok(Self::Reverse {
@@ -267,7 +279,7 @@ fn authority(url: &Url) -> String {
 impl fmt::Display for Mode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Regular => f.write_str("regular"),
+            Self::Regular | Self::Socks5 => f.write_str(self.word()),
             Self::Reverse { target } => write!(f, "reverse:{}", authority(target)),
             Self::Upstream { proxy } => write!(f, "upstream:{}", authority(proxy)),
         }
@@ -286,6 +298,7 @@ mod tests {
     fn valid_strings_parse_and_show_what_is_dialled() {
         for (text, shown) in [
             ("regular", "regular"),
+            ("socks5", "socks5"),
             ("reverse:https://target", "reverse:https://target:443"),
             ("reverse:http://target:8080/", "reverse:http://target:8080"),
             (
@@ -312,6 +325,7 @@ mod tests {
             ("forward", "one of: regular, reverse"),
             ("Regular", "one of: regular, reverse"),
             ("regular:http://x", "regular takes no URL"),
+            ("socks5:http://x", "socks5 takes no URL"),
             (
                 "reverse",
                 "reverse needs a URL: reverse:<http(s)://host[:port]>",
@@ -357,6 +371,7 @@ mod tests {
             "reverse:https://u:hunter2-marker@t/",
             "upstreem:http://u:hunter2-marker@corp",
             "regular:http://u:hunter2-marker@corp",
+            "socks5:http://u:hunter2-marker@corp",
             "upstream:http://u:hunter2-marker@corp:99999",
         ] {
             let message = parse(text).expect_err(text).to_string();
@@ -374,7 +389,7 @@ mod tests {
     #[test]
     fn an_unknown_word_lists_every_valid_one() {
         let message = parse("sideways").expect_err("unknown").to_string();
-        for word in ["regular", "reverse:", "upstream:"] {
+        for word in ["regular", "reverse:", "upstream:", "socks5"] {
             assert!(message.contains(word), "{message}");
         }
     }

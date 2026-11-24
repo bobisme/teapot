@@ -170,6 +170,8 @@ fn snapshot(c: &Case) -> FlowSnapshot {
     };
     FlowSnapshot {
         flow: Flow {
+            http_version: None,
+            h2_stream: None,
             id: FlowId(7),
             state: FlowState::Complete,
             origin: Origin::Proxy,

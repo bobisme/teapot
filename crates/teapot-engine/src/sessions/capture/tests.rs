@@ -66,6 +66,8 @@ fn loaded(
     };
     Loaded {
         flow: Flow {
+            http_version: None,
+            h2_stream: None,
             id: FlowId(id),
             state: FlowState::Complete,
             origin: Origin::Proxy,

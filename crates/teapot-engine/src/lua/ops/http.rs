@@ -561,6 +561,8 @@ fn snapshot(hop: &Hop, parent: Option<FlowId>) -> Result<FlowSnapshot, OpError> 
         }
     };
     let flow = Flow {
+        http_version: None,
+        h2_stream: None,
         id: hop.flow.unwrap_or(FlowId(0)),
         state: hop.state,
         origin: Origin::Script,

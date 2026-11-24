@@ -70,6 +70,8 @@ name_enum! {
         Race = "race",
         /// A request of `flows minimise` or a scan's reproduction (bn-ouj1).
         Minimise = "minimise",
+        /// A clearance solve's browser traffic.
+        ClearanceSolve = "clearance-solve",
     }
 }
 
@@ -117,7 +119,16 @@ mod tests {
         assert_eq!(
             Origin::ALL.iter().map(|o| o.as_str()).collect::<Vec<_>>(),
             [
-                "proxy", "replay", "crawl", "scan", "fuzz", "script", "import", "race", "minimise"
+                "proxy",
+                "replay",
+                "crawl",
+                "scan",
+                "fuzz",
+                "script",
+                "import",
+                "race",
+                "minimise",
+                "clearance-solve",
             ]
         );
     }

@@ -52,7 +52,7 @@ use asupersync::Cx;
 use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
 use teapot_core::flow::{
     Body, BodyRef, Completeness, Delivery, TunnelSummary, WireBytes, WsDirection, WsMessage,
-    WsOpcode,
+    WsOpcode, WsProvenance,
 };
 
 use super::WsLimits;
@@ -669,6 +669,8 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
 
     fn message(&self, direction: WsDirection, captured: Captured) -> WsMessage {
         WsMessage {
+            provenance: WsProvenance::Relayed,
+            received_payload: None,
             seq: self.seq,
             direction,
             opcode: captured.opcode,
@@ -781,6 +783,8 @@ mod hold_tests {
 
     fn message(direction: WsDirection, opcode: WsOpcode) -> WsMessage {
         WsMessage {
+            provenance: WsProvenance::Relayed,
+            received_payload: None,
             seq: 0,
             direction,
             opcode,
