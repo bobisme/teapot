@@ -79,7 +79,7 @@ use teapot_lua::error::{ErrorKind, ScriptError};
 use teapot_lua::hook::{HookHost, STOP_BOUND};
 use teapot_lua::limits::Gauge;
 use teapot_lua::ops::{JobError, JobId};
-use teapot_lua::watchdog::{Rule, Stuck, Watchdog};
+use teapot_lua::watchdog::{Report, Rule, Stuck, Watchdog};
 
 use super::loader::{LoadError, STEP_BOUND, off_worker};
 use crate::capture::bus::{EngineEvent, EventBus};
@@ -263,8 +263,27 @@ impl Supervisor {
     /// (`[lua] check-stuck-after-ms`).
     #[must_use]
     pub fn start(limits: &Limits, check_bound: Duration) -> Self {
+        Self::with_watchdog(limits, check_bound, Watchdog::start)
+    }
+
+    #[cfg(feature = "test-watchdog")]
+    pub(super) fn manual(
+        limits: &Limits,
+        check_bound: Duration,
+        clock: crate::clock::SharedClock,
+    ) -> Self {
+        Self::with_watchdog(limits, check_bound, move |report| {
+            Watchdog::manual(Box::new(move || clock.monotonic()), report)
+        })
+    }
+
+    fn with_watchdog(
+        limits: &Limits,
+        check_bound: Duration,
+        start: impl FnOnce(Report) -> Watchdog,
+    ) -> Self {
         let (tx, rx) = unbounded::<Stuck>();
-        let dog = Watchdog::start(Box::new(move |stuck| {
+        let dog = start(Box::new(move |stuck| {
             // No Cx needed and never blocks; a closed channel (engine
             // stopping) drops the report.
             let _ = tx.send(stuck);
@@ -331,6 +350,14 @@ const fn slot_of(state: StateKind) -> usize {
 }
 
 impl super::Lua {
+    /// Observes the watchdog at the configured manual time for tests.
+    #[cfg(feature = "test-watchdog")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn sample_watchdog(&self) -> Option<usize> {
+        self.watch.dog.sample()
+    }
+
     /// Watches both states from now on (called by [`super::Lua::start`]).
     pub(super) fn watch_states(&self) {
         self.watch.watch(StateKind::Hook, self.hook.gauge());

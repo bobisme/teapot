@@ -151,6 +151,10 @@ pub struct EngineOptions {
     /// down. For tests of the second-signal path only.
     #[doc(hidden)]
     pub linger_before_teardown: Option<Duration>,
+    /// Clock for explicit watchdog samples in integration tests.
+    #[cfg(feature = "test-watchdog")]
+    #[doc(hidden)]
+    pub lua_watchdog_clock: Option<SharedClock>,
     /// `--pass`, `--enforce`, `--lock-policy` and `--allow-eval`: what the
     /// policy lock is set from (bn-3p1).
     pub policy: StartPolicy,
@@ -193,6 +197,8 @@ impl EngineOptions {
             }),
             log_installer: None,
             linger_before_teardown: None,
+            #[cfg(feature = "test-watchdog")]
+            lua_watchdog_clock: None,
             policy: StartPolicy {
                 pass: None,
                 enforce: false,
@@ -846,6 +852,8 @@ pub fn run(
         log,
         log_installer,
         linger_before_teardown,
+        #[cfg(feature = "test-watchdog")]
+        lua_watchdog_clock,
         policy,
         hallpass_state_dir,
         enforced,
@@ -1158,11 +1166,17 @@ pub fn run(
     );
     // bn-3pqx: the Lua host; its steps are in `crate::lua::Lua::start`. Started
     // before the stages, since the Lua stage shares its hook thread (bn-39op).
-    let lua = crate::lua::Lua::start(
-        &config
-            .section::<teapot_store::config::lua::Lua>()?
-            .resolve()?,
-    );
+    let lua_config = config
+        .section::<teapot_store::config::lua::Lua>()?
+        .resolve()?;
+    let start_lua = || crate::lua::Lua::start(&lua_config);
+    #[cfg(feature = "test-watchdog")]
+    let start_lua = || {
+        lua_watchdog_clock.map_or_else(start_lua, |clock| {
+            crate::lua::Lua::start_with_manual_watchdog(&lua_config, clock)
+        })
+    };
+    let lua = start_lua();
     let installed = crate::pipeline::installed::Installed {
         rules: crate::rules::stage::RulesStage::new(rules.clone(), gate.scope().clone())
             .with_noise(noise_source.clone()),

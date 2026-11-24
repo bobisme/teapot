@@ -1069,3 +1069,66 @@ up.
   (319 s), about 16 min; the exit job is no longer the long one after the
   build. The build job varied 444 to 628 s over the day's runs and is now
   the part to cut.
+
+## Real-time floors (bn-1d92, 2026-11-24)
+
+Focused debug-profile test times on this workstation. The earlier CI-profile
+measurements used a different profile and load.
+
+| Test | Baseline at `7193f49f` | Disposition |
+|---|---:|---|
+| `active_oscmd::planted_sleep_is_found_and_clean_and_jitter_controls_are_silent` | 15.92 s | Real loopback clocks |
+| `active_sqli::all_three_planted_sql_injections_are_found_and_name_their_technique` | 12.35 s | Real loopback clocks |
+| `passive_checks::checks_that_burn_their_budgets_fail_alone_and_capture_writes_the_same` | 11.07 s | Real Lua and capture clocks |
+| `lua_stuck::a_stuck_hook_state_is_replaced_three_times_then_lua_is_off` | 7.06 s | 2.15, 2.16 and 2.19 s with virtual watchdog samples |
+| `cli help_engine` (two cases) | 3.1 s each (earlier CI-profile run) | Real client handshake |
+
+The first two rows stay on real loopback clocks. Their planted endpoint
+delays run inside the testbed reactor, while the scan measures elapsed time
+from the engine runtime; advancing only one clock would break the relationship
+between request readiness, the endpoint sleep, and the response timestamp. A
+shared virtual socket driver would be needed to preserve that end-to-end timing
+case. The deterministic `scan_timing` tests still cover measurement over 100
+jitter seeds.
+
+The stuck-hook test parks each abandoned Lua thread in a FIFO read. Opening the
+write end confirms native entry, and the test holds the four writers open and
+unwritten through engine stop. That removes the four permanent CPU spins. The
+intermediate version with passive FIFOs and the wall-clock watchdog took 6.70,
+6.88 and 7.26 s. One intermediate run used 1.36 s user and 0.53 s system CPU in
+6.81 s wall time, including Cargo and child processes. The virtual samples
+reduced that wall time to 2.26–2.29 s including Cargo, with 1.03–1.06 s user
+and 0.54–0.57 s system CPU over three repeats.
+
+The test drives 50 ms watchdog samples from `teapot_lab::clock::ManualClock`
+through the production observation and report functions. It checks every sample
+before the existing 1.2 s bound and requires exactly one report at the bound.
+The proxy still runs on real sockets and exercises the hook-call timeout, three
+replacements, Lua shutdown on the fourth stuck state, script health, and engine
+stop. Cargo enables the clock injection for the engine's integration test build
+through a dev dependency. The default build uses the regular watchdog thread.
+`STOP_BOUND` contributes to the detection threshold. The blocking stop-and-join
+grace is exercised separately by the real detach tests in `lab/lua_faults.rs`.
+That suite also exercises hook replacement with the real watchdog. The
+`lua_stuck` check job cases and the `teapot-lua` watchdog thread test in `just
+soak` keep the wall-clock scheduler in use.
+
+The M5 false-positive timing lane in `just exit-tests` also keeps its real
+loopback clocks. The fixture has its own runtime driver for endpoint delays,
+and replay measures elapsed time from the engine runtime's `Cx`. The engine's
+shared date and monotonic clock trait cannot advance these timers. A shared
+virtual driver would need request and response readiness hand-offs to keep
+the recorded delay independent of when the two reactors handle the socket.
+`scan_timing` already checks the measurement over 100 deterministic jitter seeds.
+
+The passive integration compares writer counters over 30 flows with actual
+native string work and parsing on the live Lua thread. The production follower
+uses the same runtime timer for idle polling, queue admission, execution and
+cancellation grace. Advancing it around running native jobs would also spend
+time on unrelated work. The lab unit tests can isolate the timer with a native
+entry signal and a thread fence. They now cover a result published before the
+engine polls its timer, both at the execution deadline and one nanosecond late.
+The 30-flow integration keeps real native burn and writer pressure coverage.
+
+The `help_engine` cases keep the client's real 3 s handshake bound against a
+silent peer. The two tests already overlap.
