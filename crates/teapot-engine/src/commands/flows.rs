@@ -91,8 +91,8 @@ use teapot_store::export::{
 };
 use teapot_store::project::ProjectDir;
 use teapot_store::query::{
-    BodyRead, Cursor, Decoding, FlowReader, ListOptions, MAX_BODY_READ, QueryError, ScanLimits,
-    SortKey, Stop, Summary,
+    BodyRead, Cursor, DecodedBodyCache, Decoding, FlowReader, ListOptions, MAX_BODY_READ,
+    QueryError, ScanLimits, SortKey, Stop, Summary,
 };
 use teapot_store::queue::{CommitMark, CommitWatch, Sender};
 use teapot_store::record::MessageKind;
@@ -1345,10 +1345,11 @@ fn show(
     ctx: &impl ProjectCtx,
     written: &Written,
     args: &FlowsShowArgs,
+    cache: Option<&Arc<DecodedBodyCache>>,
 ) -> Result<Reply<FlowDetail>, CommandError> {
     check_max_body(args)?;
     let selector: Selector = args.flow.parse().map_err(|e| selector_error(&e, "show"))?;
-    let reader = open_reader(ctx)?;
+    let reader = open_reader(ctx)?.with_decoded_body_cache(cache.cloned());
     let shown = |e: &SelectorError| selector_error(e, "show");
     let id = written.resolve(&reader, selector).map_err(|e| shown(&e))?;
     let flow = reader
@@ -2545,7 +2546,7 @@ impl StreamHandler<Offline> for FlowsTail {
 // ---- Handlers ---------------------------------------------------------------------
 
 macro_rules! flows_handlers {
-    ($ctx:ty) => {
+    ($ctx:ty, $show_ctx:ident => $cache:expr) => {
         impl Handler<$ctx> for FlowsList {
             fn run(
                 ctx: &$ctx,
@@ -2559,13 +2560,13 @@ macro_rules! flows_handlers {
         }
         impl Handler<$ctx> for FlowsShow {
             fn run(
-                ctx: &$ctx,
+                $show_ctx: &$ctx,
                 args: FlowsShowArgs,
             ) -> impl Future<Output = Result<Reply<FlowDetail>, CommandError>> + Send {
                 async move {
                     // bn-y9m6: the barrier `flows list` waits on, bounded.
-                    let written = written(ctx).await?;
-                    show(ctx, &written, &args)
+                    let written = written($show_ctx).await?;
+                    show($show_ctx, &written, &args, $cache)
                 }
             }
         }
@@ -2705,8 +2706,8 @@ pub(crate) async fn written_within(
     }
 }
 
-flows_handlers!(Offline);
-flows_handlers!(EngineCtx);
+flows_handlers!(Offline, ctx => None);
+flows_handlers!(EngineCtx, ctx => Some(&ctx.decoded_body_cache));
 
 #[cfg(test)]
 mod tests;

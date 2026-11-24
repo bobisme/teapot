@@ -14,7 +14,7 @@
 
 use zstd::stream::read::Decoder;
 
-use super::limits::{Coding, Fault, Status, TruncationReason, drain, status_of};
+use super::limits::{Coding, Fault, Status, TruncationReason, drain_prefix, status_of};
 
 const MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 
@@ -89,6 +89,16 @@ pub fn decode_zstd(
     reason: TruncationReason,
     window_log_max: u32,
 ) -> (Vec<u8>, Status) {
+    decode_zstd_prefix(input, allowed, reason, window_log_max, allowed)
+}
+
+pub(super) fn decode_zstd_prefix(
+    input: &[u8],
+    allowed: usize,
+    reason: TruncationReason,
+    window_log_max: u32,
+    prefix: usize,
+) -> (Vec<u8>, Status) {
     let max = 1u64 << window_log_max.min(31);
     if let Some(requested) = requested_window(input)
         && requested > max
@@ -117,7 +127,7 @@ pub fn decode_zstd(
     if decoder.window_log_max(window_log_max).is_err() {
         return failed();
     }
-    let (data, end) = drain(decoder, allowed);
+    let (data, end) = drain_prefix(decoder, allowed, prefix);
     (data, status_of(end, Coding::Zstd, reason))
 }
 

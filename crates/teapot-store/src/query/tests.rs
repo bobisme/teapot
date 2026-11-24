@@ -1664,6 +1664,420 @@ fn a_body_is_read_a_window_at_a_time_from_an_offset() {
 // ---------------------------------------------------------------------------
 // Bounded work.
 
+thread_local! {
+    static DECODED_BYTES: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(super) fn record_decoded_bytes(bytes: usize) {
+    DECODED_BYTES.with(|count| count.set(count.get() + bytes));
+}
+
+#[test]
+#[ignore = "release measurement of decoder output on a 20 MB body"]
+fn coded_body_window_work() {
+    const LEN: usize = 20_000_000;
+    const MIB: usize = 1024 * 1024;
+    let (_tmp, dir, acquired) = project();
+    let writer = start_writer(&dir, &acquired);
+    let text: Vec<u8> = (b'a'..=b'z').cycle().take(LEN).collect();
+    let coded = gzip(&text);
+    let coded_len = coded.len();
+    let id = store_coded(&writer.sender(), "gzip", Body::complete_bytes(coded));
+    committed(&writer);
+    println!("gzip {coded_len} coded bytes, {LEN} decoded bytes");
+    for (name, offsets, size) in [
+        ("index", (0..LEN).step_by(MIB).collect::<Vec<_>>(), MIB),
+        (
+            "random",
+            vec![0, 10_000_000, LEN - 4096, 4096, 2_000_000, LEN - 4096],
+            4096,
+        ),
+    ] {
+        for cached in [false, true] {
+            let cache = Arc::new(DecodedBodyCache::default());
+            let mut work = Vec::new();
+            for &offset in &offsets {
+                let reader = FlowReader::open(&dir)
+                    .expect("reader")
+                    .with_decoded_body_cache(cached.then(|| Arc::clone(&cache)));
+                let got = read_coded_window(&reader, id, offset as u64, size);
+                assert_eq!(got.bytes, text[offset..LEN.min(offset + size)]);
+                work.push(take_decoded_bytes());
+            }
+            println!(
+                "{name}, cache={cached}: {work:?} bytes by window, {} total",
+                work.iter().sum::<usize>()
+            );
+            if cached {
+                assert!((size..=size + 16 * 1024).contains(&work[0]));
+                assert_eq!(work[1], LEN);
+                assert!(work[2..].iter().all(|&bytes| bytes == 0));
+            }
+        }
+    }
+}
+
+fn take_decoded_bytes() -> usize {
+    DECODED_BYTES.with(|count| count.replace(0))
+}
+
+fn store_coded(tx: &Sender, encoding: &str, body: Body) -> FlowId {
+    let mut flow = random_flow(&mut Rng(17));
+    let mut headers = Headers::default();
+    headers.push("Content-Encoding", encoding);
+    flow.response = Some(Response {
+        line: None,
+        headers,
+        body: Some(body),
+        trailers: None,
+        raw_head: WireBytes::default(),
+        anomalies: Vec::new(),
+        timing: Timing::starting(T0),
+    });
+    store(tx, &flow)
+}
+
+fn read_coded_window(reader: &FlowReader, id: FlowId, offset: u64, max_bytes: usize) -> BodyBytes {
+    reader
+        .read_body_at(
+            id,
+            MessageKind::Response,
+            BodyRead {
+                decode: true,
+                max_bytes,
+            },
+            offset,
+        )
+        .expect("read")
+        .expect("body")
+}
+
+#[test]
+fn decoded_cache_rejects_equal_length_blob_replacement_before_and_after_fill() {
+    use crate::blob::Corruption;
+
+    const LEN: usize = 512 * 1024;
+    let (_tmp, dir, acquired) = project();
+    let writer = start_writer(&dir, &acquired);
+    let original = gzip(&vec![b'a'; LEN]);
+    let replacement = gzip(&vec![b'b'; LEN]);
+    assert_eq!(original.len(), replacement.len());
+    let hash = BodyHash(*blake3::hash(&original).as_bytes());
+    let found = BodyHash(*blake3::hash(&replacement).as_bytes());
+    let id = store_coded(
+        &writer.sender(),
+        "gzip",
+        Body::complete_bytes(original.clone()),
+    );
+    committed(&writer);
+    let reader = FlowReader::open(&dir)
+        .expect("reader")
+        .with_decoded_body_cache(Some(Arc::default()));
+    let path = reader.blobs.path_of(&hash);
+    assert!(path.is_file(), "fixture must be a file-backed blob");
+    let assert_corrupt = || {
+        assert!(matches!(
+            reader.read_body_at(id, MessageKind::Response, BodyRead { decode: true, max_bytes: 8 }, 1),
+            Err(QueryError::Blob(BlobError::Corrupt { hash: key, corruption: Corruption::Hash { found: actual } }))
+                if key == hash && actual == found
+        ));
+        assert_eq!(take_decoded_bytes(), 0);
+    };
+
+    std::fs::write(&path, &replacement).expect("replace bytes before any fill");
+    assert_corrupt();
+    std::fs::write(&path, &original).expect("restore blob");
+    let good = read_coded_window(&reader, id, 1, 8);
+    assert_eq!(good.bytes, b"aaaaaaaa");
+    assert_eq!(take_decoded_bytes(), LEN);
+
+    let new_path = path.with_extension("replacement");
+    std::fs::write(&new_path, &replacement).expect("write replacement file");
+    std::fs::rename(&new_path, &path).expect("replace file after fill");
+    assert_corrupt();
+    std::fs::write(&path, &original).expect("restore blob");
+    assert_eq!(read_coded_window(&reader, id, 1, 8), good);
+    assert_eq!(take_decoded_bytes(), 0, "restored verified hit");
+}
+
+#[test]
+fn decoded_cache_windows_keep_nested_and_deflate_fallback_semantics_when_warmed() {
+    let (_tmp, dir, acquired) = project();
+    let writer = start_writer(&dir, &acquired);
+    let tx = writer.sender();
+    let text = b"The same bytes should appear in every preview.";
+    let nested = gzip(&gzip(&gzip(text)));
+    // A stored raw DEFLATE block can start with a valid zlib header. The
+    // following bytes fail zlib validation and decode as raw DEFLATE.
+    let rest_len = u8::try_from(text.len() - 1).expect("short fixture");
+    let mut raw = vec![
+        0x78, 1, 0, 0xfe, 0xff, text[0], 1, rest_len, 0, !rest_len, 0xff,
+    ];
+    raw.extend_from_slice(&text[1..]);
+    assert_eq!(
+        decode::decode_content_encoding("deflate", &raw, &Limits::default())
+            .expect("decode")
+            .data,
+        text
+    );
+    assert!(matches!(
+        decode::flate::decode_zlib(
+            &raw,
+            Limits::default().max_output,
+            decode::TruncationReason::OutputLimit
+        )
+        .1,
+        Status::Malformed { .. }
+    ));
+    let ids = [("gzip, gzip, gzip", nested), ("deflate", raw)]
+        .map(|(encoding, bytes)| store_coded(&tx, encoding, Body::complete_bytes(bytes)));
+    committed(&writer);
+    let fresh = || {
+        FlowReader::open(&dir)
+            .expect("reader")
+            .with_decoded_body_cache(Some(Arc::default()))
+    };
+    for id in ids {
+        let cold = read_coded_window(&fresh(), id, 0, 4);
+        assert_eq!(take_decoded_bytes(), text.len());
+        let warm = fresh();
+        assert_eq!(read_coded_window(&warm, id, 9, 6).bytes, text[9..15]);
+        assert_eq!(take_decoded_bytes(), text.len());
+        assert_eq!(cold, read_coded_window(&warm, id, 0, 4));
+        assert_eq!(take_decoded_bytes(), 0);
+        assert_eq!(cold.bytes, text[..4]);
+        assert!(cold.cut);
+    }
+}
+
+#[test]
+fn decoded_cache_zstd_preview_matches_warm_read_across_short_frame_and_bad_checksum() {
+    // Zstd -1 frames with pledged content size and checksum. The first holds
+    // 8 KiB of 'a', so it produces a short read. The second holds 12 KiB of
+    // 'b', which fits a full 16 KiB read but not a reduced 8 KiB read.
+    const FIRST: &[u8] = b"\x28\xb5\x2f\xfd\x64\x00\x1f\x4d\x00\x00\x10\x61\x61\x01\x00\xfb\xdf\x03\x2c\x03\x94\xa5\x42";
+    const SECOND: &[u8] = b"\x28\xb5\x2f\xfd\x64\x00\x2f\x4d\x00\x00\x10\x62\x62\x01\x00\xfb\x8f\x07\x58\x72\x9c\xc7\xf6";
+    const PREVIEW: usize = 10 * 1024;
+    let (_tmp, dir, acquired) = project();
+    let writer = start_writer(&dir, &acquired);
+    let tx = writer.sender();
+    let valid = [FIRST, SECOND].concat();
+    let mut corrupt = valid.clone();
+    *corrupt.last_mut().expect("checksum") ^= 1;
+    let ids = [valid, corrupt].map(|raw| store_coded(&tx, "zstd", Body::complete_bytes(raw)));
+    committed(&writer);
+
+    let fresh = || {
+        FlowReader::open(&dir)
+            .expect("reader")
+            .with_decoded_body_cache(Some(Arc::default()))
+    };
+    for (id, bad_checksum) in ids.into_iter().zip([false, true]) {
+        let cold = read_coded_window(&fresh(), id, 0, PREVIEW);
+        let warm = fresh();
+        assert_eq!(read_coded_window(&warm, id, 1, 1).bytes, b"a");
+        let hot = read_coded_window(&warm, id, 0, PREVIEW);
+        assert_eq!(
+            cold.bytes.len(),
+            hot.bytes.len(),
+            "same preview length after warming"
+        );
+        assert_eq!(cold, hot);
+        let mut expected = vec![b'a'; 8 * 1024];
+        let status = if bad_checksum {
+            Status::Malformed {
+                coding: Coding::Zstd,
+                fault: decode::Fault::Corrupt,
+            }
+        } else {
+            expected.resize(PREVIEW, b'b');
+            Status::Truncated {
+                reason: decode::TruncationReason::OutputLimit,
+            }
+        };
+        assert_eq!(cold.bytes, expected);
+        assert_eq!(
+            cold.decoding,
+            Decoding::Decoded {
+                status,
+                codings: vec![Coding::Zstd]
+            }
+        );
+    }
+}
+
+#[test]
+fn coded_body_windows_reuse_decoded_bytes_across_readers_and_respect_codings() {
+    const TEXT: &[u8] = b"The coded body has lines.\nAnother line here.\n";
+    // Encoded with `brotli -q 1 -c` and `zstd -q -1 -c`.
+    let br = [b"\x0f\x16\x80".as_slice(), TEXT, b"\x03"].concat();
+    let zstd = [
+        b"\x28\xb5\x2f\xfd\x04\x48\x69\x01\x00".as_slice(),
+        TEXT,
+        b"\x80\xfd\xba\x3c",
+    ]
+    .concat();
+    let gz = gzip(TEXT);
+    let (_tmp, dir, acquired) = project();
+    let writer = start_writer(&dir, &acquired);
+    let tx = writer.sender();
+    let ids = [("gzip", gz.clone()), ("br", br), ("zstd", zstd)]
+        .map(|(encoding, bytes)| store_coded(&tx, encoding, Body::complete_bytes(bytes)));
+    let mut truncated = Body::complete_bytes(gz.clone());
+    truncated.completeness = Completeness::Truncated;
+    let aliased = store_coded(&tx, "identity, X-GZIP", truncated);
+    let mismatched = store_coded(&tx, "br", Body::complete_bytes(gz.clone()));
+    committed(&writer);
+
+    let cache = Arc::new(DecodedBodyCache::default());
+    let reader = || {
+        FlowReader::open(&dir)
+            .expect("reader")
+            .with_decoded_body_cache(Some(Arc::clone(&cache)))
+    };
+    for id in ids {
+        let early = read_coded_window(&reader(), id, 0, 4);
+        assert_eq!(early.bytes, TEXT[..4]);
+        assert_eq!(
+            take_decoded_bytes(),
+            TEXT.len(),
+            "fixture fits in one decoder chunk"
+        );
+        let middle = read_coded_window(&reader(), id, 15, 7);
+        assert_eq!(take_decoded_bytes(), TEXT.len(), "first seek fills once");
+        assert_eq!(middle.bytes, TEXT[15..22]);
+        assert!(middle.cut);
+
+        let tail = read_coded_window(&reader(), id, 31, 99);
+        assert_eq!(tail.bytes, TEXT[31..]);
+        assert!(!tail.cut);
+        let earlier = read_coded_window(&reader(), id, 0, 10);
+        assert_eq!(earlier.bytes, TEXT[..10]);
+        let past = read_coded_window(&reader(), id, u64::MAX, 10);
+        assert!(past.bytes.is_empty() && !past.cut);
+        assert_eq!(take_decoded_bytes(), 0, "warm seeks decode nothing");
+    }
+
+    let alias = read_coded_window(&reader(), aliased, 1, 5);
+    assert_eq!(alias.bytes, TEXT[1..6]);
+    assert_eq!(alias.completeness, Completeness::Truncated);
+    assert_eq!(
+        take_decoded_bytes(),
+        0,
+        "an equivalent chain reuses the blob"
+    );
+    let other = read_coded_window(&reader(), mismatched, 1, 5);
+    assert_ne!(
+        other.bytes,
+        TEXT[1..6],
+        "a different chain uses a different key"
+    );
+    assert!(matches!(
+        other.decoding,
+        Decoding::Decoded {
+            status: Status::Malformed { .. },
+            ..
+        }
+    ));
+    let raw = reader()
+        .read_body_at(
+            ids[0],
+            MessageKind::Response,
+            BodyRead {
+                decode: false,
+                max_bytes: 5,
+            },
+            1,
+        )
+        .expect("raw read")
+        .expect("body");
+    assert_eq!(raw.bytes, gz[1..6]);
+    assert_eq!(raw.decoding, Decoding::AsStored);
+}
+
+#[test]
+fn cached_coded_windows_keep_decode_limits_and_faults() {
+    use std::io::Write as _;
+
+    use teapot_core::decode::TruncationReason;
+
+    let (_tmp, dir, acquired) = project();
+    let writer = start_writer(&dir, &acquired);
+    let tx = writer.sender();
+    let mut bad = gzip(b"The checksum of these bytes is wrong.");
+    let checksum = bad.len() - 8;
+    bad[checksum] ^= 1;
+    let bad_id = store_coded(&tx, "gzip", Body::complete_bytes(bad));
+    // Brotli stream for 2 MiB of zeros. The 1 MiB floor wins over 14 × 1000.
+    let tiny = b"\x9f\xff\xff\x1f\x00\x24\x00\xe2\xb1\x40\x72\xef\x3f\x00";
+    let ratio_id = store_coded(&tx, "br", Body::complete_bytes(tiny.to_vec()));
+    let cap = Limits::default().max_output;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let chunk = vec![b'x'; 1024 * 1024];
+    for _ in 0..21 {
+        encoder.write_all(&chunk).expect("encode");
+    }
+    let oversized = encoder.finish().expect("gzip");
+    assert_eq!(Limits::default().allowance(oversized.len()).0, cap);
+    let output_id = store_coded(&tx, "gzip", Body::complete_bytes(oversized));
+    let text = b"A text captured behind three encodings.";
+    let nested = gzip(&gzip(&gzip(text)));
+    let nested_id = store_coded(
+        &tx,
+        "gzip, gzip, gzip",
+        Body::complete_bytes(nested.clone()),
+    );
+    let deep_id = store_coded(
+        &tx,
+        "gzip, gzip, gzip, gzip",
+        Body::complete_bytes(nested.clone()),
+    );
+    committed(&writer);
+    let reader = FlowReader::open(&dir)
+        .expect("reader")
+        .with_decoded_body_cache(Some(Arc::default()));
+
+    let malformed_preview = read_coded_window(&reader, bad_id, 0, 4);
+    let malformed = read_coded_window(&reader, bad_id, 1, 100);
+    assert!(malformed.cut);
+    assert!(matches!(
+        malformed.decoding,
+        Decoding::Decoded {
+            status: Status::Malformed { .. },
+            ..
+        }
+    ));
+    assert_eq!(malformed, read_coded_window(&reader, bad_id, 1, 100));
+    assert_eq!(malformed_preview, read_coded_window(&reader, bad_id, 0, 4));
+    let _ = take_decoded_bytes();
+    for (id, limit, byte, reason) in [
+        (
+            ratio_id,
+            Limits::default().ratio_floor,
+            0,
+            TruncationReason::RatioLimit,
+        ),
+        (output_id, cap, b'x', TruncationReason::OutputLimit),
+    ] {
+        let tail = read_coded_window(&reader, id, (limit - 8) as u64, 16);
+        assert_eq!(tail.bytes, [byte; 8]);
+        assert!(tail.cut);
+        assert!(
+            matches!(tail.decoding, Decoding::Decoded { status: Status::Truncated { reason: got }, .. } if got == reason)
+        );
+        assert_eq!(take_decoded_bytes(), limit);
+        assert_eq!(tail, read_coded_window(&reader, id, (limit - 8) as u64, 16));
+        assert_eq!(take_decoded_bytes(), 0);
+    }
+    assert_eq!(
+        read_coded_window(&reader, nested_id, 3, 6).bytes,
+        text[3..9]
+    );
+    let too_deep = read_coded_window(&reader, deep_id, 3, 6);
+    assert_eq!(too_deep.bytes, nested[3..9]);
+    assert!(matches!(too_deep.decoding, Decoding::Unsupported { .. }));
+}
+
 #[test]
 fn a_residual_scan_stops_at_its_limit_and_says_so_and_resumes_exactly() {
     let world = world(0x5eed_0004, 0, 60);

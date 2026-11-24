@@ -3234,6 +3234,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "blake3",
+ "flate2",
  "getrandom 0.4.3",
  "proptest",
  "regex",

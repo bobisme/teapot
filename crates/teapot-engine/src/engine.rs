@@ -360,6 +360,7 @@ pub struct EngineCtx {
     /// Shared context for synchronous command mutation leaves.
     self_ref: std::sync::Weak<Self>,
     pub(crate) mutations: crate::commands::writer::Mutations,
+    pub(crate) decoded_body_cache: Arc<teapot_store::query::DecodedBodyCache>,
     /// The engine instance ID.
     pub instance: String,
     /// The project ID.
@@ -1320,6 +1321,7 @@ pub fn run(
     let engine_ctx = Arc::new_cyclic(|weak| EngineCtx {
         self_ref: weak.clone(),
         mutations,
+        decoded_body_cache: Arc::default(),
         instance: instance.clone(),
         project_id,
         listener: bound.addr,

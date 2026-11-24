@@ -17,7 +17,7 @@ use std::io::{self, Read};
 
 use brotli::{BrotliDecompressStream, BrotliResult, BrotliState, HeapAlloc, HuffmanCode};
 
-use super::limits::{Coding, Status, TruncationReason, drain, status_of};
+use super::limits::{Coding, Status, TruncationReason, drain_prefix, status_of};
 
 /// The largest window RFC 7932 allows: `WBITS` 24.
 pub const MAX_WINDOW: u64 = 1 << 24;
@@ -134,6 +134,15 @@ fn strict_state() -> State {
 /// Decode a brotli stream into at most `allowed` bytes.
 #[must_use]
 pub fn decode_brotli(input: &[u8], allowed: usize, reason: TruncationReason) -> (Vec<u8>, Status) {
+    decode_brotli_prefix(input, allowed, reason, allowed)
+}
+
+pub(super) fn decode_brotli_prefix(
+    input: &[u8],
+    allowed: usize,
+    reason: TruncationReason,
+    prefix: usize,
+) -> (Vec<u8>, Status) {
     if let Some(requested) = requested_window(input)
         && requested > MAX_WINDOW
     {
@@ -152,6 +161,6 @@ pub fn decode_brotli(input: &[u8], allowed: usize, reason: TruncationReason) -> 
         offset: 0,
         after: Verdict::Running,
     };
-    let (data, end) = drain(reader, allowed);
+    let (data, end) = drain_prefix(reader, allowed, prefix);
     (data, status_of(end, Coding::Brotli, reason))
 }
