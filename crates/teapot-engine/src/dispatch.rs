@@ -41,6 +41,7 @@ use crate::gate::{Gate, GateSettings};
 use crate::obs::counters::Counters;
 use crate::pipeline::capture::CaptureCounters;
 use crate::pipeline::provenance::ListenerRole;
+use crate::prefixed::Prefixed;
 use crate::relay::http1::{ConnInfo, RelayParts, serve_http1};
 use crate::relay::timeouts::RelayTimeouts;
 use crate::stream::{ConnStream, Position, ReadVerdict, classify_read_error, read_some};
@@ -195,6 +196,9 @@ pub struct ConnContext<R, D: Dial> {
     /// (`crate::modes::reverse`): every request goes to its target. `None`
     /// (regular) by default and on every sibling listener.
     pub reverse: Option<Arc<crate::modes::reverse::ReverseRoute>>,
+    /// bn-rii2: whether the main listener auto-detects SOCKS5 or accepts only
+    /// SOCKS5. Sibling browser and job listeners set this to [`SocksDispatch::Off`].
+    pub socks: SocksDispatch,
     /// bn-241n: set only on a job's own listener (`jobs::listener`): every
     /// request there is that job's originated traffic, decided by the job
     /// first. `None` on every other listener.
@@ -243,6 +247,7 @@ impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
             stop: None,
             lua: crate::lua::events::LuaEvents::off(),
             reverse: None,
+            socks: SocksDispatch::Auto,
             job: None,
             lanes: None,
         }
@@ -280,6 +285,8 @@ impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
             lua: self.lua.clone(),
             // bn-arg6: reverse mode is the main listener's only.
             reverse: None,
+            // bn-rii2: SOCKS is the main listener's only.
+            socks: SocksDispatch::Off,
             job: None,
             // bn-2umc: a browser session's traffic is relayed too.
             lanes: self.lanes.clone(),
@@ -388,6 +395,18 @@ pub trait Handler: Send + Sync + 'static {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Dispatcher;
 
+/// How the main listener selects SOCKS5.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SocksDispatch {
+    /// Do not interpret a binary greeting as SOCKS (sibling listeners and
+    /// modes with their own routing).
+    Off,
+    /// A first byte `0x05` selects SOCKS; TLS and HTTP keep their routes.
+    Auto,
+    /// The explicit `socks5` listener mode accepts only SOCKS5.
+    Only,
+}
+
 /// The first byte of a TLS handshake record.
 const TLS_HANDSHAKE: u8 = 0x16;
 
@@ -420,6 +439,11 @@ impl Handler for Dispatcher {
         // bn-arg6: a reverse listener serves TLS and plain HTTP itself.
         if let Some(route) = &ctx.reverse {
             return crate::modes::reverse::serve(cx, ctx, route, stream, facts, first).await;
+        }
+        if matches!(ctx.socks, SocksDispatch::Only)
+            || matches!(ctx.socks, SocksDispatch::Auto) && first[0] == teapot_core::socks5::VERSION
+        {
+            return crate::socks::serve(cx, ctx, Prefixed::new(first, stream), facts).await;
         }
         if first[0] == TLS_HANDSHAKE {
             tracing::debug!(connection = ?facts.id, "TLS without CONNECT; closed");

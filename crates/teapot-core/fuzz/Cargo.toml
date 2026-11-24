@@ -117,3 +117,12 @@ path = "fuzz_targets/points.rs"
 test = false
 doc = false
 bench = false
+
+# M6 (notes/m6-layout.md): bounded SOCKS5 greeting and request parser.
+# bn-rii2: parser framing and address forms.
+[[bin]]
+name = "socks5"
+path = "fuzz_targets/socks5.rs"
+test = false
+doc = false
+bench = false

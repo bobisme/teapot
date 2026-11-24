@@ -613,6 +613,21 @@ async fn record_once<C: CaptureSource>(
         .await;
 }
 
+/// Records a target refusal before any outbound connection is attempted.
+///
+/// The SOCKS front end uses the same synthetic `CONNECT` flow shape as the
+/// HTTP front end, so refusal summaries, provenance and pass evidence stay in
+/// one format.
+pub(crate) async fn record_target_refusal<C: CaptureSource>(
+    cx: &Cx,
+    clock: &SharedClock,
+    capture: &C,
+    req: &ConnectRequest,
+    error: String,
+) {
+    record_once(cx, clock, capture, req, ending(FlowState::Error, error)).await;
+}
+
 const fn ending<'a>(state: FlowState, error: String) -> Ending<'a> {
     Ending {
         destination: None,
@@ -749,6 +764,30 @@ fn check_addresses(
     }
 }
 
+/// Refuses a literal target that is one of teapot's own listeners.
+///
+/// Named targets are resolved and checked again by the connector, whose loop
+/// guard covers a name that resolves to a listener. Keeping this literal
+/// check before either protocol's success reply matches HTTP `CONNECT`.
+pub(crate) fn own_listener_refusal<R, D: Dial>(
+    ctx: &ConnContext<R, D>,
+    target: &ConnectTarget,
+) -> Option<(&'static str, String)> {
+    let WireHost::Address(ip) = &target.host else {
+        return None;
+    };
+    let own = SocketAddr::new(*ip, target.port);
+    ctx.listeners.contains(own).then(|| {
+        (
+            loop_guard::LOOP_DETECTED,
+            format!(
+                "{own} is teapot's own listener; a tunnel to it would loop; fix: {}",
+                loop_guard::LOOP_FIX
+            ),
+        )
+    })
+}
+
 /// The check again once the client's server name is known (module docs,
 /// step 5).
 fn recheck_names(
@@ -846,27 +885,19 @@ where
     // bn-1jg: a tunnel to teapot's own listener would loop; refused like a
     // request to it (`relay::loop_guard`), before anything is answered. A
     // name that resolves to it is caught by the connector when dialled.
-    if let WireHost::Address(ip) = &target.host {
-        let own = SocketAddr::new(*ip, target.port);
-        if ctx.listeners.contains(own) {
-            let message = format!(
-                "{own} is teapot's own listener; a tunnel to it would loop; fix: {}",
-                loop_guard::LOOP_FIX
-            );
-            let line = format!("refused ({}): {message}", loop_guard::LOOP_DETECTED);
-            let reply =
-                relay_reply::to_bytes(&relay_reply::refused(loop_guard::LOOP_DETECTED, &message));
-            let ended = reply_and_end(stream, &reply, Ended::Clean).await;
-            record_once(
-                cx,
-                &ctx.clock,
-                env.capture,
-                req,
-                ending(FlowState::Error, line),
-            )
-            .await;
-            return Err(outcome(Route::Refused(loop_guard::LOOP_DETECTED), ended));
-        }
+    if let Some((code, message)) = own_listener_refusal(ctx, &target) {
+        let line = format!("refused ({code}): {message}");
+        let reply = relay_reply::to_bytes(&relay_reply::refused(code, &message));
+        let ended = reply_and_end(stream, &reply, Ended::Clean).await;
+        record_once(
+            cx,
+            &ctx.clock,
+            env.capture,
+            req,
+            ending(FlowState::Error, line),
+        )
+        .await;
+        return Err(outcome(Route::Refused(code), ended));
     }
 
     // bn-2bfz: on a `teapot browser` session's listener, a host only the
@@ -1027,7 +1058,7 @@ where
     H: InnerHttp,
     C: CaptureSource,
 {
-    let (target, mut admitted) = match admit_connect(cx, ctx, env, &mut stream, &req).await {
+    let (target, admitted) = match admit_connect(cx, ctx, env, &mut stream, &req).await {
         Ok(admitted) => admitted,
         Err(outcome) => return outcome,
     };
@@ -1035,6 +1066,34 @@ where
     if let Err(e) = write_all(&mut stream, ESTABLISHED).await {
         return outcome(Route::Empty, write_ended(&e));
     }
+    serve_target(cx, ctx, env, stream, req, target, admitted).await
+}
+
+/// Continues a checked target after the front-end protocol has sent its
+/// success reply.
+///
+/// This is the single CONNECT relay seam shared by HTTP and SOCKS5. The
+/// caller must obtain `admitted` from [`admit`] and must not answer success
+/// before that admission. From here interception, pass-through choice,
+/// second-resolution containment, leases, deadlines and tunnel accounting
+/// are exactly the HTTP CONNECT path.
+pub(crate) async fn serve_target<S, R, D, T, H, C>(
+    cx: &Cx,
+    ctx: &ConnContext<R, D>,
+    env: &ConnectEnv<'_, T, H, C>,
+    mut stream: S,
+    req: ConnectRequest,
+    target: ConnectTarget,
+    mut admitted: Admitted,
+) -> ConnectOutcome
+where
+    S: ConnStream,
+    R: Resolve + 'static,
+    D: Dial,
+    T: TunnelDial,
+    H: InnerHttp,
+    C: CaptureSource,
+{
     let tunnel_facts = ConnectionFacts {
         connect_authority: Some(target.raw.clone()),
         ..req.facts.clone()

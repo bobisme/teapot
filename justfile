@@ -164,7 +164,7 @@ fuzz-seed:
 
 # Replay the seed corpus through every target, then fuzz each for SECONDS (default 10).
 fuzz-smoke seconds="10": fuzz-seed
-    cd crates/teapot-core && for t in head framing chunked filter_parse serialize roundtrip raw html shape correlate discover points; do cargo fuzz run -s none --target "$(rustc -vV | sed -n 's/^host: //p')" "$t" -- -max_total_time={{seconds}} -timeout=10 -rss_limit_mb=2048 || exit 1; done
+    cd crates/teapot-core && for t in head framing chunked filter_parse serialize roundtrip raw html shape correlate discover points socks5; do cargo fuzz run -s none --target "$(rustc -vV | sed -n 's/^host: //p')" "$t" -- -max_total_time={{seconds}} -timeout=10 -rss_limit_mb=2048 || exit 1; done
 
 # Licence, advisory, ban and source policy from deny.toml; see docs/licensing.md.
 deny:
