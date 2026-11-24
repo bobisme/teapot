@@ -94,6 +94,11 @@ pub fn validate_tag(tag: &str) -> Result<(), AnnotateError> {
     if tag.len() > TAG_MAX_BYTES {
         return Err(bad("it is longer than 64 bytes"));
     }
+    if tag.starts_with(teapot_core::session::CLEARANCE_TAG_PREFIX) {
+        return Err(bad(
+            "the `clearance:` prefix is reserved for immutable flow provenance",
+        ));
+    }
     if tag.starts_with('-') {
         return Err(bad(
             "it starts with `-`, which a command line reads as a flag",
@@ -291,6 +296,10 @@ mod tests {
         }
         for good in ["todo", "sqli:suspected", "a/b", "v1.2", "über"] {
             assert!(validate_tag(good).is_ok(), "{good:?}");
+        }
+        for reserved in ["clearance:api.example.test", "clearance:"] {
+            let error = validate_tag(reserved).expect_err("reserved provenance prefix");
+            assert!(error.to_string().contains("reserved"), "{error}");
         }
     }
 

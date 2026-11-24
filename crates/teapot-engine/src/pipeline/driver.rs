@@ -96,7 +96,7 @@ use teapot_core::codec::serialize::{
 };
 use teapot_core::flow::{
     Body, Completeness, ConnectionFacts, Delivery, Destination, FlowState, Headers, HttpVersion,
-    Provenance, Request, RequestLine, Response, ServerTls, StatusLine, Timing, WireBytes,
+    Request, RequestLine, Response, ServerTls, StatusLine, Timing, WireBytes,
 };
 use teapot_store::record::{BodyContent, FlowStart, MessageKind};
 use time::OffsetDateTime;
@@ -404,6 +404,8 @@ pub struct Exchange {
     // Request.
     /// True once the flow's start was emitted; no other capture comes before it.
     flow_started: bool,
+    /// A clearance supplied outgoing identity. Once true, never cleared.
+    clearance_applied: bool,
     received: Option<Request>,
     received_body: Option<Vec<u8>>,
     working: Option<Request>,
@@ -459,6 +461,7 @@ impl Exchange {
             phase: Phase::ReqHead,
             out: Vec::new(),
             flow_started: false,
+            clearance_applied: false,
             received: None,
             received_body: None,
             working: None,
@@ -884,7 +887,7 @@ impl Exchange {
                 working,
                 (destination, original),
                 &mut self.tags,
-                &mut stream,
+                (&mut stream, &mut self.clearance_applied),
                 &self.parts.facts,
             );
             self.note_request_edits();
@@ -1116,6 +1119,7 @@ impl Exchange {
             tags: &mut self.tags,
             stream: Some(&mut stream),
             facts: &self.parts.facts,
+            clearance: None,
         };
         let resumed = resume.on_request(reply, &mut edit);
         self.note_request_edits();
@@ -1196,6 +1200,7 @@ impl Exchange {
                     tags: &mut self.tags,
                     stream: None,
                     facts: &self.parts.facts,
+                    clearance: None,
                 };
                 let resumed = resume.on_request(reply, &mut edit);
                 self.note_request_edits();
@@ -1395,6 +1400,7 @@ impl Exchange {
             tags: &mut self.tags,
             stream: None,
             facts: &self.parts.facts,
+            clearance: None,
         };
         crate::lua::change::put_request(&mut edit, change);
     }
@@ -2613,16 +2619,21 @@ impl Exchange {
         let destination_changed = scope == EditScope::Destination;
         let new_destination = destination.clone();
         let before = self.parts.provenance.edit();
+        let clearance_changed = self.clearance_applied && self.parts.provenance.note_clearance();
         let policy_changed = self.parts.provenance.note_edit(scope);
         if self.parts.provenance.edit() > before
             && let Some(tag) = self.parts.provenance.edit().tag()
         {
             self.tag(tag);
         }
-        if policy_changed || destination_changed && before != EditScope::Destination {
+        if clearance_changed
+            || policy_changed
+            || destination_changed && before != EditScope::Destination
+        {
             self.capture(CaptureEvent::Update(Box::new(FlowChange {
                 destination: destination_changed.then_some(new_destination),
-                provenance: policy_changed.then_some(Provenance::Originated),
+                provenance: (clearance_changed || policy_changed)
+                    .then_some(self.parts.provenance.policy()),
                 ..FlowChange::default()
             })));
         }

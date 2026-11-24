@@ -14,7 +14,10 @@
 //! ([`write_private_file`]). Redaction is a [`Redactor`] that any format can
 //! apply, so `--no-redact` and a redacted curl command mean the same thing in
 //! every format: [`ExportOptions::redactor`] is `Some` or `None`, and the
-//! default comes from the format.
+//! default comes from the format. One provenance-bound exception is stricter:
+//! a flow with immutable clearance provenance always masks the applied
+//! clearance cookie, User-Agent and client hints because this command has no
+//! `--values` path.
 //!
 //! Owner: bn-148.
 
@@ -190,7 +193,8 @@ pub enum BodyPolicy {
 /// Options for [`render`].
 #[derive(Debug, Clone)]
 pub struct ExportOptions {
-    /// The redaction to apply, or `None` for a complete export.
+    /// The ordinary redaction to apply, or `None` when ordinary captured
+    /// credentials are complete. Clearance-bound identity remains masked.
     pub redactor: Option<Redactor>,
     /// Which messages of a flow the request/response formats show.
     pub view: msg::View,
@@ -212,7 +216,8 @@ impl ExportOptions {
         }
     }
 
-    /// `--no-redact`.
+    /// `--no-redact`: disables ordinary redaction, not the provenance-bound
+    /// clearance credential rule.
     #[must_use]
     pub fn no_redact(mut self) -> Self {
         self.redactor = None;
@@ -224,6 +229,52 @@ impl ExportOptions {
     pub fn redact(mut self, redactor: Redactor) -> Self {
         self.redactor = Some(redactor);
         self
+    }
+
+    /// Whether this flow is redacted by ordinary rules or by its clearance
+    /// provenance. Used by command results as well as the format renderers.
+    #[must_use]
+    pub const fn redacts(&self, flow: &Flow) -> bool {
+        self.redactor.is_some() || flow.provenance.is_clearance()
+    }
+
+    fn redactor_for_flow(&self, flow: &Flow) -> Option<Redactor> {
+        let clearance = flow.provenance.is_clearance();
+        match (&self.redactor, clearance) {
+            (Some(redactor), _) => Some(redactor.clone()),
+            (None, true) => Some(Redactor::standard()),
+            (None, false) => None,
+        }
+    }
+
+    /// Redaction for the request selected by `view`. Clearance-bound browser
+    /// identity is present in the upstream form; on originated flows there is
+    /// no separate client form, so the one recorded request is also upstream.
+    fn request_redactor(&self, flow: &Flow) -> Option<Redactor> {
+        let redactor = self.redactor_for_flow(flow)?;
+        let clearance = match self.view {
+            msg::View::Upstream => flow.provenance.clearance_on_sent(),
+            msg::View::Client => flow.provenance.clearance_on_received(),
+        };
+        Some(if clearance {
+            redactor.with_clearance_identity()
+        } else {
+            redactor
+        })
+    }
+
+    fn raw_redactor(&self, flow: &Flow) -> Option<Redactor> {
+        let redactor = self.redactor_for_flow(flow)?;
+        let clearance = match self.raw_part {
+            RawPart::Request => flow.provenance.clearance_on_received(),
+            RawPart::RequestSent | RawPart::Best => flow.provenance.clearance_on_sent(),
+            RawPart::Response | RawPart::ResponseSent => false,
+        };
+        Some(if clearance {
+            redactor.with_clearance_identity()
+        } else {
+            redactor
+        })
     }
 }
 

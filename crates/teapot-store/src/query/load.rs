@@ -364,7 +364,7 @@ pub(super) fn flow(
     let origin: Origin = origin
         .parse()
         .map_err(|_| bad(id, format!("unknown origin {origin:?}")))?;
-    let provenance: Provenance = provenance
+    let mut provenance: Provenance = provenance
         .parse()
         .map_err(|_| bad(id, format!("unknown provenance {provenance:?}")))?;
     let http_version = http_version
@@ -402,7 +402,6 @@ pub(super) fn flow(
             .map_err(|e| bad(id, format!("certificate chain: {e}")))?;
         tls.chain = split_der(&bytes);
     }
-
     let messages_sql = match depth {
         Depth::Filter => {
             "SELECT kind, method, target, version, status, reason, headers, NULL, NULL, NULL, \
@@ -445,6 +444,19 @@ pub(super) fn flow(
         while let Some(r) = rows.next()? {
             tags.insert(r.get::<_, String>(0)?);
         }
+    }
+    // Compatibility with pre-bn-1peh captures: a genuine old clearance send
+    // was originated and carried an ordinary `clearance:<host>` tag. Upgrade
+    // that fact in memory to immutable provenance and do not expose the
+    // legacy marker as a mutable annotation. New annotation/import paths
+    // reserve the prefix, so a current user tag can never create authority.
+    if provenance == Provenance::Originated
+        && tags
+            .iter()
+            .any(|tag| teapot_core::session::is_clearance_tag(tag))
+    {
+        provenance = Provenance::Clearance;
+        tags.retain(|tag| !teapot_core::session::is_clearance_tag(tag));
     }
     let websocket = match (websocket != 0, depth) {
         (false, _) => None,

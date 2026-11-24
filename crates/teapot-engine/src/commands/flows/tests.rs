@@ -3,6 +3,7 @@
 //! registry (as the CLI runs them with no engine), and `flows tail` runs over
 //! a bus built here so its gaps are deterministic.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt as _;
 use std::pin::pin;
@@ -22,7 +23,8 @@ use teapot_core::flow::{
 use teapot_store::project::{Acquired, ProjectDir};
 use teapot_store::queue::Sender;
 use teapot_store::record::{
-    BodyEnd, FlowEnd, FlowStart, MessageDone, MessageHead, MessageKind, Record,
+    Annotation, AnnotationChange, BodyEnd, FlowEnd, FlowStart, MessageDone, MessageHead,
+    MessageKind, Record,
 };
 use teapot_store::writer::{Writer, WriterConfig};
 use time::OffsetDateTime;
@@ -139,6 +141,15 @@ fn store(tx: &Sender, flow: &Flow) -> FlowId {
     let id = tx
         .start_flow_blocking(FlowStart::from_flow(flow))
         .expect("start");
+    for tag in &flow.annotations.tags {
+        send(
+            tx,
+            Record::Annotate(Annotation {
+                flow: id,
+                change: AnnotationChange::AddTag(tag.clone()),
+            }),
+        );
+    }
     let req = &flow.request;
     send(
         tx,
@@ -806,6 +817,288 @@ fn show_parts_and_decoding() {
 }
 
 #[test]
+fn show_masks_both_clearance_originated_request_forms_only() {
+    const ORDINARY_AGENT: &[u8] = b"Ordinary-Agent/1";
+    const ORDINARY_HINT: &[u8] = b"\"Ordinary\";v=\"1\"";
+    const CLEARANCE_AGENT: &[u8] = b"Clearance-Agent/1";
+    const CLEARANCE_HINT: &[u8] = b"\"Clearance\";v=\"1\"";
+
+    let mut tagged = flow(Spec {
+        request_headers: vec![
+            (b"host".to_vec(), b"app.example.test".to_vec()),
+            (b"cookie".to_vec(), b"ordinary=value".to_vec()),
+            (b"user-agent".to_vec(), ORDINARY_AGENT.to_vec()),
+            (b"sec-ch-ua".to_vec(), ORDINARY_HINT.to_vec()),
+        ],
+        ..Spec::default()
+    });
+    tagged.provenance = Provenance::Clearance;
+    let mut sent = tagged.request.clone();
+    sent.headers.set(b"cookie", b"cf_clearance=secret");
+    sent.headers.set(b"user-agent", CLEARANCE_AGENT);
+    sent.headers.set(b"sec-ch-ua", CLEARANCE_HINT);
+    tagged.request_sent = Some(sent.clone());
+
+    let mut cut = false;
+    let client = request_head_text(
+        &tagged,
+        request_first_line(&tagged.request),
+        &tagged.request.headers,
+        false,
+        &mut cut,
+    );
+    for marker in ["ordinary=value", "Ordinary-Agent/1", "Ordinary\";v"] {
+        assert!(!client.contains(marker), "{client}");
+    }
+
+    let upstream = request_head_text(
+        &tagged,
+        request_first_line(&sent),
+        &sent.headers,
+        true,
+        &mut cut,
+    );
+    for marker in ["secret", "Clearance-Agent/1", "Clearance\";v"] {
+        assert!(!upstream.contains(marker), "{upstream}");
+    }
+
+    let mut pipeline = tagged.clone();
+    pipeline.provenance = Provenance::ClearanceSent;
+    let received = request_head_text(
+        &pipeline,
+        request_first_line(&pipeline.request),
+        &pipeline.request.headers,
+        false,
+        &mut cut,
+    );
+    assert!(
+        received.contains("user-agent: Ordinary-Agent/1"),
+        "{received}"
+    );
+    assert!(
+        received.contains("sec-ch-ua: \"Ordinary\";v=\"1\""),
+        "{received}"
+    );
+    assert!(!received.contains("ordinary=value"), "{received}");
+
+    let mut ordinary = tagged.clone();
+    ordinary.provenance = Provenance::Originated;
+    ordinary
+        .annotations
+        .tags
+        .insert("clearance:app.example.test".to_owned());
+    let untagged = request_head_text(
+        &ordinary,
+        request_first_line(&sent),
+        &sent.headers,
+        true,
+        &mut cut,
+    );
+    assert!(
+        untagged.contains("user-agent: Clearance-Agent/1"),
+        "{untagged}"
+    );
+    assert!(
+        untagged.contains("sec-ch-ua: \"Clearance\";v=\"1\""),
+        "{untagged}"
+    );
+}
+
+#[test]
+fn clearance_provenance_replay_source_discards_stored_identity_only() {
+    let mut tagged = flow(Spec {
+        request_headers: vec![
+            (b"host".to_vec(), b"app.example.test".to_vec()),
+            (b"cookie".to_vec(), b"cf_clearance=stale-cookie".to_vec()),
+            (b"user-agent".to_vec(), b"stale-agent".to_vec()),
+            (b"sec-ch-ua-platform".to_vec(), b"stale-hint".to_vec()),
+            (b"accept".to_vec(), b"text/plain".to_vec()),
+        ],
+        ..Spec::default()
+    });
+    tagged.provenance = Provenance::Clearance;
+    let stripped = super::super::flows_replay::replay_source(&tagged);
+    for name in [b"cookie".as_slice(), b"user-agent", b"sec-ch-ua-platform"] {
+        assert!(!stripped.headers.contains(name), "{name:?}");
+    }
+    assert_eq!(
+        stripped.headers.get(b"host"),
+        Some(&b"app.example.test"[..])
+    );
+    assert_eq!(stripped.headers.get(b"accept"), Some(&b"text/plain"[..]));
+    let error = super::super::flows_replay::check_as_sent_clearance(FlowId(71), &tagged)
+        .expect_err("stored clearance bytes are never replayed raw");
+    assert_eq!(error.reason(), "clearance-as-sent");
+    assert!(!error.to_string().contains("stale-"), "{error}");
+
+    let mut ordinary = flow(Spec {
+        request_headers: vec![
+            (b"host".to_vec(), b"app.example.test".to_vec()),
+            (b"user-agent".to_vec(), b"ordinary-agent".to_vec()),
+        ],
+        ..Spec::default()
+    });
+    ordinary
+        .annotations
+        .tags
+        .insert("clearance:app.example.test".to_owned());
+    assert_eq!(
+        super::super::flows_replay::replay_source(&ordinary)
+            .headers
+            .get(b"user-agent"),
+        Some(&b"ordinary-agent"[..])
+    );
+    assert!(super::super::flows_replay::check_as_sent_clearance(FlowId(72), &ordinary).is_ok());
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one replay source is checked through the complete clearance lifecycle"
+)]
+fn clearance_replay_uses_only_the_current_manager_after_lifecycle_changes() {
+    const OLD_COOKIE: &str = "stale-clearance-cookie";
+    const OLD_AGENT: &str = "Stale-Clearance-Agent/1";
+    const OLD_HINT: &str = "stale-clearance-hint";
+    const CURRENT_COOKIE: &str = "current-clearance-cookie";
+    const CURRENT_AGENT: &str = "Current-Clearance-Agent/2";
+    const REPLACEMENT_COOKIE: &str = "replacement-clearance-cookie";
+    const REPLACEMENT_AGENT: &str = "Replacement-Clearance-Agent/3";
+    const EGRESS: &str = "203.0.113.25";
+
+    let mut captured = flow(Spec {
+        request_headers: vec![
+            (b"host".to_vec(), b"app.example.test".to_vec()),
+            (
+                b"cookie".to_vec(),
+                format!("ordinary=kept; cf_clearance={OLD_COOKIE}").into_bytes(),
+            ),
+            (b"user-agent".to_vec(), OLD_AGENT.as_bytes().to_vec()),
+            (b"sec-ch-ua".to_vec(), OLD_HINT.as_bytes().to_vec()),
+            (b"accept".to_vec(), b"text/plain".to_vec()),
+        ],
+        ..Spec::default()
+    });
+    captured.provenance = Provenance::Clearance;
+    let source = super::super::flows_replay::replay_source(&captured);
+    for name in [b"cookie".as_slice(), b"user-agent", b"sec-ch-ua"] {
+        assert!(!source.headers.contains(name), "stale {name:?} survived");
+    }
+    assert_eq!(source.headers.get(b"accept"), Some(&b"text/plain"[..]));
+
+    let destination = Destination {
+        scheme: Scheme::Https,
+        host: "app.example.test".to_owned(),
+        port: 443,
+    };
+    let egress = EGRESS.parse().expect("egress");
+    let clearance =
+        |cookie: &str,
+         agent: &str,
+         earned_at: OffsetDateTime,
+         expires_at: Option<OffsetDateTime>| teapot_core::session::Clearance {
+            host: "app.example.test".to_owned(),
+            cookies: BTreeMap::from([(
+                "cf_clearance".to_owned(),
+                teapot_core::session::Secret::new(cookie),
+            )]),
+            user_agent: teapot_core::session::Secret::new(agent),
+            client_hints: BTreeMap::new(),
+            earned_at,
+            expires_at,
+            egress,
+        };
+    let manager = || {
+        let manager = crate::clearance::Clearances::memory(crate::clock::SystemClock::shared());
+        manager.bind_egress_provider(Arc::new(crate::clearance::FixedEgress::new(egress)));
+        manager
+    };
+    let apply = |manager: &crate::clearance::Clearances| {
+        let mut request = source.clone();
+        let applied = manager
+            .apply(&destination, &mut request.headers)
+            .expect("current manager decision");
+        (applied, request)
+    };
+
+    // A restarted manager with no durable row leaves the replay stripped.
+    let current = manager();
+    let (applied, restarted) = apply(&current);
+    assert!(applied.is_none());
+    assert!(restarted.headers.get(b"cookie").is_none());
+    assert!(restarted.headers.get(b"user-agent").is_none());
+
+    // An expired current row cannot restore the identity captured earlier.
+    current
+        .replace(clearance(
+            CURRENT_COOKIE,
+            CURRENT_AGENT,
+            T0 - time::Duration::seconds(2),
+            Some(T0 - time::Duration::seconds(1)),
+        ))
+        .expect("expired record");
+    let (applied, expired) = apply(&current);
+    assert!(applied.is_none());
+    assert!(expired.headers.get(b"cookie").is_none());
+    assert!(expired.headers.get(b"user-agent").is_none());
+
+    current
+        .replace(clearance(CURRENT_COOKIE, CURRENT_AGENT, T0, None))
+        .expect("current record");
+    let (applied, first) = apply(&current);
+    assert!(applied.is_some());
+    assert_eq!(
+        first.headers.get(b"cookie"),
+        Some(format!("cf_clearance={CURRENT_COOKIE}").as_bytes())
+    );
+    assert_eq!(
+        first.headers.get(b"user-agent"),
+        Some(CURRENT_AGENT.as_bytes())
+    );
+
+    // Replacement is whole-record and replay consults it afresh.
+    current
+        .replace(clearance(
+            REPLACEMENT_COOKIE,
+            REPLACEMENT_AGENT,
+            T0 + time::Duration::seconds(1),
+            None,
+        ))
+        .expect("replacement record");
+    let (applied, replaced) = apply(&current);
+    assert!(applied.is_some());
+    assert_eq!(
+        replaced.headers.get(b"cookie"),
+        Some(format!("cf_clearance={REPLACEMENT_COOKIE}").as_bytes())
+    );
+    assert_eq!(
+        replaced.headers.get(b"user-agent"),
+        Some(REPLACEMENT_AGENT.as_bytes())
+    );
+    for stale in [
+        OLD_COOKIE,
+        OLD_AGENT,
+        OLD_HINT,
+        CURRENT_COOKIE,
+        CURRENT_AGENT,
+    ] {
+        assert!(
+            replaced
+                .headers
+                .iter()
+                .all(|header| !String::from_utf8_lossy(header.value()).contains(stale)),
+            "stale replay identity survived: {stale}"
+        );
+    }
+
+    assert!(current.revoke("app.example.test").expect("revoke"));
+    let (applied, revoked) = apply(&current);
+    assert!(applied.is_none());
+    assert!(revoked.headers.get(b"cookie").is_none());
+    assert!(revoked.headers.get(b"user-agent").is_none());
+}
+
+#[test]
 fn hostile_bytes_reach_the_result_exactly_and_huge_headers_are_bounded() {
     let p = Project::new();
     let evil = b"\x1b]0;pwned\x07\x1b[2J\x00\xff\xfe".to_vec();
@@ -906,6 +1199,76 @@ fn export_writes_mode_0600_and_redacts_a_har_by_default() {
         .invoke("flows.export", json!({"flows": ["1", "2"], "as": "raw"}))
         .expect_err("one only");
     assert_eq!(err.reason(), "one-flow-only");
+}
+
+#[test]
+fn show_and_exports_never_reveal_clearance_bound_identity() {
+    const COOKIE: &str = "clearance-cookie-unique-77";
+    const AGENT: &str = "Clearance-Agent-Unique/77";
+    const HINT: &str = "\"ClearanceBrand\";v=\"77\"";
+
+    let p = Project::new();
+    let ordinary = p.store(&flow(Spec {
+        request_headers: vec![
+            (b"host".to_vec(), b"app.example.test".to_vec()),
+            (b"user-agent".to_vec(), AGENT.as_bytes().to_vec()),
+        ],
+        ..Spec::default()
+    }));
+    let ordinary_show = p
+        .invoke("flows.show", json!({"flow": ordinary.to_string()}))
+        .expect("ordinary show");
+    assert!(
+        ordinary_show.value["request_head"]
+            .as_str()
+            .is_some_and(|head| head.contains(AGENT)),
+        "{ordinary_show:?}"
+    );
+
+    let mut clearance = flow(Spec {
+        request_headers: vec![
+            (b"host".to_vec(), b"app.example.test".to_vec()),
+            (
+                b"cookie".to_vec(),
+                format!("cf_clearance={COOKIE}").into_bytes(),
+            ),
+            (b"user-agent".to_vec(), AGENT.as_bytes().to_vec()),
+            (b"sec-ch-ua".to_vec(), HINT.as_bytes().to_vec()),
+        ],
+        ..Spec::default()
+    });
+    clearance.provenance = Provenance::Clearance;
+    let clearance = p.store(&clearance);
+    let shown = p
+        .invoke("flows.show", json!({"flow": clearance.to_string()}))
+        .expect("clearance show");
+    let shown = serde_json::to_string(&shown).expect("show JSON");
+    for marker in [COOKIE, AGENT, HINT] {
+        assert!(!shown.contains(marker), "show leaked {marker}: {shown}");
+    }
+    assert!(shown.contains("[REDACTED]"), "{shown}");
+
+    for format in ["har", "curl", "httpie"] {
+        let exported = p
+            .invoke(
+                "flows.export",
+                json!({
+                    "flows": [clearance.to_string()],
+                    "as": format,
+                    "no_redact": true,
+                }),
+            )
+            .expect("clearance export");
+        assert_eq!(exported.value["redacted"], true, "{format}: {exported:?}");
+        let exported = serde_json::to_string(&exported).expect("export JSON");
+        for marker in [COOKIE, AGENT, HINT] {
+            assert!(
+                !exported.contains(marker),
+                "{format} leaked {marker}: {exported}"
+            );
+        }
+        assert!(exported.contains("[REDACTED]"), "{format}: {exported}");
+    }
 }
 
 // ---- tail -----------------------------------------------------------------------

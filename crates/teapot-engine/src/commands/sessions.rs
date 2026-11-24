@@ -767,8 +767,13 @@ fn paused_advice<T>(reply: Reply<T>, name: &SessionName) -> Reply<T> {
         .next(format!("teapot sessions capture {name} --wait --replace"))
 }
 
+fn clearance_hosts(ctx: &impl SessionHost, conn: &Connection) -> Result<Vec<String>, CommandError> {
+    teapot_store::clearances::hosts(conn, ctx.clock().now_utc())
+        .map_err(|error| CommandError::system("clearance-store", error.to_string()))
+}
+
 fn show(
-    ctx: &impl ProjectCtx,
+    ctx: &impl SessionHost,
     args: &SessionsShowArgs,
 ) -> Result<Reply<SessionInfo>, CommandError> {
     let name = session_name(&args.name)?;
@@ -846,6 +851,7 @@ fn show(
             .map(|h| h.name().to_owned())
             .collect(),
         secrets: secret_names.iter().map(ToString::to_string).collect(),
+        clearances: Some(clearance_hosts(ctx, &conn)?),
         csrf_tokens: session.csrf.len() as u64,
         login: session.login.as_ref().map(ToString::to_string),
         logged_out: session.logged_out.as_ref().map(|r| r.as_str().to_owned()),

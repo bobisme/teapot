@@ -246,7 +246,8 @@ impl Approval {
 /// How an export treats what it reads.
 #[derive(Debug, Clone)]
 pub struct Options {
-    /// The redaction to apply, or `None` for `--no-redact`.
+    /// The ordinary redaction to apply, or `None` for `--no-redact`.
+    /// Clearance-bound evidence identity remains masked.
     pub redactor: Option<Redactor>,
     /// Embed the bodies of evidence flows (redacted when the export is).
     pub bodies: bool,
@@ -885,11 +886,30 @@ impl<'a> Source<'a> {
             Bodies::default()
         };
         let (mut request, mut response) = msg::exchange(flow, &bodies, msg::View::Upstream);
-        if let Some(redactor) = &self.options.redactor {
-            redactor.message(&mut request);
+        let clearance = flow.provenance.clearance_on_sent();
+        let redactor = self
+            .options
+            .redactor
+            .clone()
+            .or_else(|| clearance.then(Redactor::standard));
+        if let Some(redactor) = &redactor {
+            if clearance {
+                redactor
+                    .clone()
+                    .with_clearance_identity()
+                    .message(&mut request);
+            } else {
+                redactor.message(&mut request);
+            }
             if let Some(response) = &mut response {
                 redactor.message(response);
             }
+        }
+        if clearance && self.options.redactor.is_none() {
+            tally.notes.push(format!(
+                "flow {} keeps clearance-bound identity redacted even with ordinary redaction disabled",
+                flow.id.0
+            ));
         }
         let (method, address) = self.address(flow, &request);
         view.method.clone_from(&method);

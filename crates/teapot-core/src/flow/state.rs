@@ -2,7 +2,8 @@
 //!
 //! State (live, intercepted, complete, error, passthrough, malformed,
 //! interrupted), origin (proxy, replay, crawl, scan, fuzz, script, import) with
-//! parent, and provenance (relayed or originated; unknown is originated).
+//! parent, and provenance (relayed, originated, or clearance-originated;
+//! unknown is originated).
 //!
 //! Owner: bn-2at. Provenance rules are applied by bn-3ad.
 
@@ -90,15 +91,53 @@ name_enum! {
         /// request that teapot changed in destination, credentials or content.
         #[default]
         Originated = "originated",
+        /// Originated traffic whose outgoing cookie and browser identity were
+        /// replaced from the clearance store. This is capture provenance,
+        /// not a policy relaxation: it has every restriction of
+        /// [`Self::Originated`].
+        Clearance = "clearance",
+        /// Originated traffic whose sent request received clearance identity,
+        /// while its recorded received request remains ordinary client
+        /// evidence (the job-listener pipeline shape).
+        ClearanceSent = "clearance-sent",
     }
 }
 
 impl Provenance {
-    /// The provenance after a stage changed the request: always originated.
+    /// The provenance after a stage changed the request: originated, while
+    /// preserving clearance provenance once recorded.
     /// bn-3ad decides which changes count.
     #[must_use]
     pub const fn after_edit(self) -> Self {
-        Self::Originated
+        match self {
+            Self::Clearance | Self::ClearanceSent => self,
+            Self::Relayed | Self::Originated => Self::Originated,
+        }
+    }
+
+    /// True only for traffic that can receive the pass's relay allowance.
+    #[must_use]
+    pub const fn is_relayed(self) -> bool {
+        matches!(self, Self::Relayed)
+    }
+
+    /// True when the store recorded clearance-derived outgoing identity.
+    #[must_use]
+    pub const fn is_clearance(self) -> bool {
+        matches!(self, Self::Clearance | Self::ClearanceSent)
+    }
+
+    /// True when clearance identity can be present in the received request
+    /// form. `ReplayClient` capture records its post-hook request in both forms.
+    #[must_use]
+    pub const fn clearance_on_received(self) -> bool {
+        matches!(self, Self::Clearance)
+    }
+
+    /// True when clearance identity can be present in the sent request form.
+    #[must_use]
+    pub const fn clearance_on_sent(self) -> bool {
+        self.is_clearance()
     }
 }
 
@@ -137,5 +176,16 @@ mod tests {
     fn unknown_is_originated() {
         assert_eq!(Provenance::default(), Provenance::Originated);
         assert_eq!(Provenance::Relayed.after_edit(), Provenance::Originated);
+        assert_eq!(Provenance::Clearance.after_edit(), Provenance::Clearance);
+        assert_eq!(
+            Provenance::ClearanceSent.after_edit(),
+            Provenance::ClearanceSent
+        );
+        assert!(Provenance::Clearance.is_clearance());
+        assert!(Provenance::ClearanceSent.is_clearance());
+        assert!(Provenance::Clearance.clearance_on_received());
+        assert!(!Provenance::ClearanceSent.clearance_on_received());
+        assert!(Provenance::ClearanceSent.clearance_on_sent());
+        assert!(!Provenance::Clearance.is_relayed());
     }
 }

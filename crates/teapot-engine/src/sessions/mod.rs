@@ -205,7 +205,8 @@ pub use registry::{
 };
 
 use crate::replay::{
-    Batch, HopSession, Message, Ready, ReplayClient, Replayed, Send, SendError, SessionHook,
+    Batch, HookRefusal, HopEdits, HopSession, Message, Ready, ReplayClient, Replayed, Send,
+    SendError, SessionHook,
 };
 use crate::stop::JobId;
 use crate::upstream::dial::{Dial, TcpDialer};
@@ -513,7 +514,8 @@ impl From<SessionSendError> for CommandError {
 struct Applied {
     sessions: Sessions,
     who: Who,
-    name: String,
+    name: Option<String>,
+    clearances: Option<crate::clearance::Clearances>,
     /// Names left off by the origin rule, over every hop.
     withheld: Mutex<BTreeSet<String>>,
     learned: Mutex<Learned>,
@@ -525,35 +527,15 @@ struct Applied {
 }
 
 enum Who {
+    None,
     Anon { strip: Vec<String> },
     Named(SessionName),
 }
 
 impl Applied {
-    fn withheld(&self) -> Option<Withheld> {
-        let names = self.withheld.lock().unwrap_or_else(PoisonError::into_inner);
-        (!names.is_empty()).then(|| Withheld {
-            names: names.iter().cloned().collect(),
-            reason: ORIGIN_REFUSAL,
-        })
-    }
-
-    fn learned(&self) -> Learned {
-        *self.learned.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn logged_out(&self) -> Option<logged_out::LoggedOut> {
-        self.judged
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .1
-            .clone()
-    }
-}
-
-impl HopSession for Applied {
-    fn apply(&self, request: &mut Request, destination: &Destination) {
+    fn apply_session(&self, request: &mut Request, destination: &Destination) {
         match &self.who {
+            Who::None => {}
             Who::Anon { strip } => {
                 for name in strip {
                     request.headers.remove_all(name.as_bytes());
@@ -580,34 +562,78 @@ impl HopSession for Applied {
         }
     }
 
+    fn apply_clearance(
+        &self,
+        request: &mut Request,
+        destination: &Destination,
+    ) -> Result<Option<crate::clearance::Applied>, HookRefusal> {
+        self.clearances
+            .as_ref()
+            .map(|clearances| clearances.apply(destination, &mut request.headers))
+            .transpose()
+            .map(Option::flatten)
+            .map_err(|error| HookRefusal::new(error.code(), error.to_string()))
+    }
+
+    fn withheld(&self) -> Option<Withheld> {
+        let names = self.withheld.lock().unwrap_or_else(PoisonError::into_inner);
+        (!names.is_empty()).then(|| Withheld {
+            names: names.iter().cloned().collect(),
+            reason: ORIGIN_REFUSAL,
+        })
+    }
+
+    fn learned(&self) -> Learned {
+        *self.learned.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn logged_out(&self) -> Option<logged_out::LoggedOut> {
+        self.judged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1
+            .clone()
+    }
+}
+
+impl HopSession for Applied {
+    fn apply(&self, request: &mut Request, destination: &Destination) -> Result<(), HookRefusal> {
+        self.apply_session(request, destination);
+        self.apply_clearance(request, destination)?;
+        Ok(())
+    }
+
     fn apply_hop(
         &self,
         request: &mut Request,
         body: &mut Option<Vec<u8>>,
         destination: &Destination,
-    ) -> Vec<String> {
-        self.apply(request, destination);
-        let Who::Named(name) = &self.who else {
-            return Vec::new();
+    ) -> Result<HopEdits, HookRefusal> {
+        self.apply_session(request, destination);
+        let tags = if let Who::Named(name) = &self.who {
+            // bn-1143: CSRF tokens, under the same origin rule, on this hop.
+            let mut withheld = Vec::new();
+            let tags = csrf::apply(
+                &self.sessions,
+                name,
+                &self.csrf,
+                request,
+                body,
+                destination,
+                &mut withheld,
+            );
+            if !withheld.is_empty() {
+                self.withheld
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend(withheld);
+            }
+            tags
+        } else {
+            Vec::new()
         };
-        // bn-1143: CSRF tokens, under the same origin rule, on this hop.
-        let mut withheld = Vec::new();
-        let tags = csrf::apply(
-            &self.sessions,
-            name,
-            &self.csrf,
-            request,
-            body,
-            destination,
-            &mut withheld,
-        );
-        if !withheld.is_empty() {
-            self.withheld
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .extend(withheld);
-        }
-        tags
+        let clearance = self.apply_clearance(request, destination)?.is_some();
+        Ok(HopEdits { tags, clearance })
     }
 
     fn learn(&self, request: &Request, response: &Response, destination: &Destination) {
@@ -637,8 +663,8 @@ impl HopSession for Applied {
         self.csrf.learned(stored);
     }
 
-    fn name(&self) -> &str {
-        &self.name
+    fn name(&self) -> Option<&str> {
+        self.name.as_deref()
     }
 
     fn judge(&self, answer: &crate::replay::HopAnswer<'_>) {
@@ -762,6 +788,7 @@ struct Attached {
 pub struct SessionSend<R, D: Dial> {
     replay: ReplayClient<R, D>,
     sessions: Sessions,
+    clearances: Option<crate::clearance::Clearances>,
     /// bn-k64x: the login hook and the login generations, shared by every
     /// clone (`login.rs`).
     logins: Arc<login::Logins<R, D>>,
@@ -775,6 +802,7 @@ impl<R, D: Dial> Clone for SessionSend<R, D> {
         Self {
             replay: self.replay.clone(),
             sessions: self.sessions.clone(),
+            clearances: self.clearances.clone(),
             logins: Arc::clone(&self.logins),
             in_login: self.in_login,
         }
@@ -797,6 +825,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         Self {
             replay,
             sessions,
+            clearances: None,
             logins: Arc::new(login::Logins::default()),
             in_login: false,
         }
@@ -807,6 +836,14 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
     /// call is ignored.
     pub fn attach_login(&self, login: Arc<dyn login::Login<R, D>>) {
         self.logins.attach(login);
+    }
+
+    /// Applies project-wide clearances to every parsed originated request,
+    /// whether or not it names a session. The session edit runs first.
+    #[must_use]
+    pub fn with_clearances(mut self, clearances: crate::clearance::Clearances) -> Self {
+        self.clearances = Some(clearances);
+        self
     }
 
     /// The sessions.
@@ -828,6 +865,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         Self {
             replay: self.replay.with_response_timeout(wait),
             sessions: self.sessions.clone(),
+            clearances: self.clearances.clone(),
             logins: Arc::clone(&self.logins),
             in_login: self.in_login,
         }
@@ -848,41 +886,48 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             options,
         } = request;
         send.session = None;
-        let Some(session) = session else {
+        if session.is_none()
+            && (self.clearances.is_none() || matches!(send.message, Message::Raw(_)))
+        {
             return Ok(Attached {
                 send,
                 applied: None,
                 session: None,
                 options,
             });
-        };
-        if matches!(send.message, Message::Raw(_)) {
+        }
+        if session.is_some() && matches!(send.message, Message::Raw(_)) {
             return Err(SessionSendError::Raw);
         }
-        let who = match self.sessions.check(&session) {
-            Ok(None) => Who::Anon {
-                strip: self.sessions.anon_strips(),
+        let who = match session.as_ref() {
+            None => Who::None,
+            Some(session) => match self.sessions.check(session) {
+                Ok(None) => Who::Anon {
+                    strip: self.sessions.anon_strips(),
+                },
+                Ok(Some(name)) => Who::Named(name),
+                Err(registry::Refusal::Unknown) => {
+                    return Err(SessionSendError::Unknown(session.as_str().to_owned()));
+                }
+                Err(registry::Refusal::Paused { reason, evidence }) => {
+                    return Err(SessionSendError::Paused {
+                        name: session.as_str().to_owned(),
+                        reason,
+                        evidence,
+                    });
+                }
             },
-            Ok(Some(name)) => Who::Named(name),
-            Err(registry::Refusal::Unknown) => {
-                return Err(SessionSendError::Unknown(session.as_str().to_owned()));
-            }
-            Err(registry::Refusal::Paused { reason, evidence }) => {
-                return Err(SessionSendError::Paused {
-                    name: session.as_str().to_owned(),
-                    reason,
-                    evidence,
-                });
-            }
         };
         let name = match &who {
-            Who::Anon { .. } => ANON.to_owned(),
-            Who::Named(name) => name.as_str().to_owned(),
+            Who::None => None,
+            Who::Anon { .. } => Some(ANON.to_owned()),
+            Who::Named(name) => Some(name.as_str().to_owned()),
         };
         let applied = Arc::new(Applied {
             sessions: self.sessions.clone(),
             who,
             name: name.clone(),
+            clearances: self.clearances.clone(),
             withheld: Mutex::default(),
             learned: Mutex::default(),
             csrf: csrf::PerSend::new(&options.set_by_caller),
@@ -892,7 +937,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         Ok(Attached {
             send,
             applied: Some(applied),
-            session: Some(name),
+            session: name,
             options,
         })
     }

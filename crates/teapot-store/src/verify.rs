@@ -9,6 +9,7 @@
 //! | SQLite `integrity_check` | `integrity_check` |
 //! | SQLite `foreign_key_check` (every `body_hash`, `payload_hash` and chain hash names a row) | `foreign_key` |
 //! | the schema is exactly this build's, so no planted trigger or view ([`crate::schema::check`]) | `schema` |
+//! | every clearance row is bounded, canonical and parseable without exposing its values | `clearance` |
 //! | every `blobs` row re-hashed ([`Verify::Rehash`]): inline bytes, or the file | `blob_hash`, `blob_size`, `blob_missing`, `blob_bad` |
 //! | a file under `blobs/` that no file-backed row names | `extra_file` |
 //! | a link, or anything that is not a regular file or directory, where the layout wants one | `symlink`, `stray` |
@@ -101,6 +102,8 @@ pub enum ProblemKind {
     ForeignKey,
     /// The schema is not this build's (version, or an unexpected object).
     Schema,
+    /// A clearance row has an invalid host, credential shape, time or egress.
+    Clearance,
     /// The database or a query on it failed.
     Unreadable,
     /// A blob's bytes hash to something other than its key.
@@ -130,6 +133,7 @@ impl ProblemKind {
             Self::IntegrityCheck => "integrity_check",
             Self::ForeignKey => "foreign_key",
             Self::Schema => "schema",
+            Self::Clearance => "clearance",
             Self::Unreadable => "unreadable",
             Self::BlobHash => "blob_hash",
             Self::BlobSize => "blob_size",
@@ -580,6 +584,14 @@ impl<'a> Run<'a> {
         // The blob checks read teapot's tables; on a foreign or older schema
         // they would only repeat the schema finding.
         if schema_ok {
+            match crate::clearances::verify(conn) {
+                Ok(problems) => {
+                    for problem in problems {
+                        self.add(ProblemKind::Clearance, &problem, None, None);
+                    }
+                }
+                Err(error) => self.unreadable("clearances", &error),
+            }
             self.check_blob_rows(conn, progress);
         }
         drop(tx);

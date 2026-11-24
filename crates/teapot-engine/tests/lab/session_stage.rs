@@ -140,7 +140,7 @@ fn scope(entries: &[&str]) -> Scope {
     s
 }
 
-fn every_host() -> Scope {
+pub fn every_host() -> Scope {
     let mut hosts = vec![APP, REDIR, OTHER];
     let parallel: Vec<String> = (0..PARALLEL).map(parallel_host).collect();
     hosts.extend(parallel.iter().map(String::as_str));
@@ -297,13 +297,14 @@ impl Store {
         };
         let alice = filter("session:alice");
         let anon = filter("session:anon");
-        let requests = rows
+        let flows: Vec<_> = rows
             .iter()
             .map(|(id, _, _)| {
                 let id = FlowId::from_rowid(*id).expect("id");
-                reader.get(id).expect("get").expect("flow").request
+                reader.get(id).expect("get").expect("flow")
             })
             .collect();
+        let requests = flows.iter().map(|flow| flow.request.clone()).collect();
         let sessions = teapot_store::sessions::list(&conn)
             .expect("sessions")
             .iter()
@@ -314,13 +315,14 @@ impl Store {
             alice,
             anon,
             requests,
+            flows,
             sessions,
         }
     }
 }
 
 /// What the store holds after a run.
-struct Recorded {
+pub struct Recorded {
     /// `(id, session, job)` of every flow, in order.
     rows: Vec<(i64, Option<String>, Option<i64>)>,
     /// The flows `session:alice` finds.
@@ -329,6 +331,8 @@ struct Recorded {
     anon: Vec<i64>,
     /// Each flow's request as given (what the gate judged).
     requests: Vec<Request>,
+    /// Full stored flows, in id order, for provenance boundary tests.
+    pub flows: Vec<teapot_core::flow::Flow>,
     /// The session rows in `project.db`, by name.
     sessions: Vec<Session>,
 }
@@ -469,19 +473,23 @@ fn cookie_names(session: &Session) -> Vec<String> {
 type Sender = SessionSend<ScriptedResolver, VirtualNet>;
 
 #[derive(Clone)]
-struct Ctl {
-    sender: Sender,
-    client: ReplayClient<ScriptedResolver, VirtualNet>,
+pub struct Ctl {
+    pub sender: Sender,
+    pub client: ReplayClient<ScriptedResolver, VirtualNet>,
     /// The real store's writer, for a test that persists through it.
-    capture: CaptureHandle,
+    pub capture: CaptureHandle,
+    /// The real project backing `capture`.
+    pub project: ProjectDir,
+    /// The deterministic clock shared by gate, replay and clearances.
+    pub clock: SharedClock,
     /// Where `config.toml` would be (there is none).
     config: PathBuf,
 }
 
-struct Ran<T> {
-    out: T,
-    recorded: Recorded,
-    net: VirtualNet,
+pub struct Ran<T> {
+    pub out: T,
+    pub recorded: Recorded,
+    pub net: VirtualNet,
     /// Units used: the ceiling less what the allocator can still send (the
     /// ledger itself is drawn in blocks ahead of use).
     units: u64,
@@ -508,7 +516,7 @@ fn gate(dir: &Path, clock: &SharedClock, scope: Scope) -> (Gate, std::path::Path
 
 /// Runs `scenario` with a `SessionSend` over `sessions` (built from the lab
 /// clock) on a fresh world.
-fn run<T, F, Fut>(
+pub fn run<T, F, Fut>(
     seed: u64,
     scope: Scope,
     sessions: impl FnOnce(&SharedClock) -> Sessions,
@@ -522,6 +530,7 @@ where
     let (net, resolver) = world();
     let store = Store::start();
     let capture = store.handle();
+    let project = store.dir.clone();
     let dir = tempfile::tempdir().expect("tempdir");
     let clock = LabClock::default().shared();
     let (gate, _pass) = gate(dir.path(), &clock, scope);
@@ -566,13 +575,15 @@ where
                     allocator,
                     capture: Some(capture.clone()),
                     bus: EventBus::new(BusConfig::default(), Counters::shared()),
-                    clock,
+                    clock: clock.clone(),
                     settings: ReplaySettings::new(TIME),
                 });
                 let ctl = Ctl {
                     sender: SessionSend::new(client.clone(), sessions),
                     client,
                     capture,
+                    project,
+                    clock,
                     config,
                 };
                 let out = scenario(cx.clone(), ctl).await;
@@ -616,7 +627,7 @@ fn request(target: &str, host: &str) -> Request {
     }
 }
 
-fn get(host: &str) -> Replay {
+pub fn get(host: &str) -> Replay {
     Replay::replay(
         Message::Request {
             request: Box::new(request("/", host)),
@@ -632,7 +643,7 @@ fn as_(session: &str) -> Option<SessionRef> {
 }
 
 /// The value of header `name` in a request head the peer read.
-fn header(record: &RequestRecord, name: &str) -> Vec<String> {
+pub fn header(record: &RequestRecord, name: &str) -> Vec<String> {
     let head = String::from_utf8_lossy(&record.head).into_owned();
     head.lines()
         .filter_map(|line| {
@@ -828,12 +839,17 @@ fn pass_and_scope_judge_the_request_as_the_session_left_it() {
     /// allowed extra header name).
     struct OffScope;
     impl HopSession for OffScope {
-        fn apply(&self, request: &mut Request, _: &Destination) {
+        fn apply(
+            &self,
+            request: &mut Request,
+            _: &Destination,
+        ) -> Result<(), teapot_engine::replay::HookRefusal> {
             request.headers.set(b"Host", OFF.as_bytes().to_vec());
+            Ok(())
         }
         fn learn(&self, _: &Request, _: &Response, _: &Destination) {}
-        fn name(&self) -> &'static str {
-            "off-scope"
+        fn name(&self) -> Option<&'static str> {
+            Some("off-scope")
         }
     }
     let ran = run(
@@ -1383,6 +1399,23 @@ async fn through(cx: &Cx, net: &VirtualNet, listener: &str) -> u16 {
 /// bound to alice) and sends one request through each; the requests the
 /// app read, in order.
 fn relay(seed: u64, with_sessions: bool) -> (Vec<RequestRecord>, Vec<u16>) {
+    relay_with(seed, with_sessions, None)
+}
+
+/// The same pair of main/job listeners with project clearances installed.
+/// Used by M6's containment test in the sibling lab module.
+pub fn relay_with_clearance(
+    seed: u64,
+    clearances: teapot_engine::clearance::Clearances,
+) -> (Vec<RequestRecord>, Vec<u16>) {
+    relay_with(seed, true, Some(clearances))
+}
+
+fn relay_with(
+    seed: u64,
+    with_sessions: bool,
+    clearances: Option<teapot_engine::clearance::Clearances>,
+) -> (Vec<RequestRecord>, Vec<u16>) {
     let (net, resolver) = world();
     let dir = tempfile::tempdir().expect("tempdir");
     let clock = LabClock::default().shared();
@@ -1407,8 +1440,12 @@ fn relay(seed: u64, with_sessions: bool) -> (Vec<RequestRecord>, Vec<u16>) {
             as_("alice").expect("alice"),
             ListenerUse::Apply,
         );
+        let mut stage = SessionStage::new(sessions);
+        if let Some(clearances) = clearances {
+            stage = stage.with_clearances(clearances);
+        }
         Installed {
-            session: SessionStage::new(sessions),
+            session: stage,
             ..base
         }
     } else {

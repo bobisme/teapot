@@ -1514,6 +1514,98 @@ fn reading_a_flow_back_gives_what_was_stored() {
 }
 
 #[test]
+fn clearance_provenance_is_monotonic_across_protocol_updates() {
+    let (_tmp, dir, acquired) = project();
+    let writer = start_writer(&dir, &acquired);
+    let tx = writer.sender();
+    let mut rng = Rng(69);
+    let mut flow = random_flow(&mut rng);
+    flow.state = FlowState::Live;
+    flow.provenance = Provenance::Originated;
+    let id = store(&tx, &flow);
+    let mut mark = FlowUpdate::new(id);
+    mark.provenance = Some(Provenance::ClearanceSent);
+    send(&tx, Record::FlowUpdate(Box::new(mark)));
+    let mut stale = FlowUpdate::new(id);
+    stale.provenance = Some(Provenance::Originated);
+    send(&tx, Record::FlowUpdate(Box::new(stale)));
+    committed(&writer);
+
+    let stored = FlowReader::open(&dir)
+        .expect("reader")
+        .get(id)
+        .expect("read")
+        .expect("flow");
+    assert_eq!(stored.provenance, Provenance::ClearanceSent);
+}
+
+#[test]
+fn legacy_clearance_tag_migrates_fail_closed_and_cannot_be_removed_or_spoofed() {
+    let (_tmp, dir, acquired) = project();
+    let writer = start_writer(&dir, &acquired);
+    let tx = writer.sender();
+    let mut rng = Rng(70);
+    let mut legacy = random_flow(&mut rng);
+    legacy.provenance = Provenance::Originated;
+    let legacy_id = store(&tx, &legacy);
+    let mut ordinary = random_flow(&mut rng);
+    ordinary.provenance = Provenance::Originated;
+    let ordinary_id = store(&tx, &ordinary);
+    committed(&writer);
+
+    let legacy_tag = "clearance:api.example.test".to_owned();
+    let mut conn = crate::open::open_write(&dir, &acquired.lock).expect("write");
+    conn.execute(
+        "INSERT INTO flow_tags (flow_id, tag) VALUES (?1, ?2)",
+        (i64::try_from(legacy_id.0).expect("id"), &legacy_tag),
+    )
+    .expect("old-version fixture");
+
+    let reader = FlowReader::open(&dir).expect("reader after restart");
+    let migrated = reader.get(legacy_id).expect("read").expect("legacy flow");
+    assert_eq!(migrated.provenance, Provenance::Clearance);
+    assert!(
+        migrated
+            .annotations
+            .tags
+            .iter()
+            .all(|tag| !tag.starts_with("clearance:")),
+        "legacy authority is no longer a mutable annotation"
+    );
+
+    let remove = crate::annotate::tag(
+        &mut conn,
+        &[legacy_id],
+        &[],
+        std::slice::from_ref(&legacy_tag),
+    )
+    .expect_err("public tag removal cannot erase provenance");
+    assert!(remove.to_string().contains("reserved"), "{remove}");
+    let spoof = crate::annotate::tag(&mut conn, &[ordinary_id], &[legacy_tag], &[])
+        .expect_err("ordinary flow cannot spoof provenance");
+    assert!(spoof.to_string().contains("reserved"), "{spoof}");
+    drop(conn);
+
+    let restarted = FlowReader::open(&dir).expect("second restart");
+    assert_eq!(
+        restarted
+            .get(legacy_id)
+            .expect("read")
+            .expect("legacy")
+            .provenance,
+        Provenance::Clearance
+    );
+    assert_eq!(
+        restarted
+            .get(ordinary_id)
+            .expect("read")
+            .expect("ordinary")
+            .provenance,
+        Provenance::Originated
+    );
+}
+
+#[test]
 fn bodies_are_decoded_on_request_and_bounded() {
     let (_tmp, dir, acquired) = project();
     let writer = start_writer(&dir, &acquired);

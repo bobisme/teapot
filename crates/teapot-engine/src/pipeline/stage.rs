@@ -372,6 +372,9 @@ pub struct RequestEdit<'a> {
     pub(crate) tags: &'a mut Vec<String>,
     pub(crate) stream: Option<&'a mut bool>,
     pub(crate) facts: &'a ConnectionFacts,
+    /// Set only by the built-in clearance stage. It is deliberately separate
+    /// from ordinary tags, which callers can add and remove.
+    pub(crate) clearance: Option<&'a mut bool>,
 }
 
 impl RequestEdit<'_> {
@@ -438,6 +441,15 @@ impl RequestEdit<'_> {
     pub fn tag(&mut self, tag: &str) {
         if !self.tags.iter().any(|t| t == tag) {
             self.tags.push(tag.to_owned());
+        }
+    }
+
+    /// Records that the clearance store supplied outgoing identity values.
+    /// The driver persists this as immutable flow provenance after the stage
+    /// returns; it is not an annotation and cannot be removed by `flows tag`.
+    pub(crate) fn mark_clearance(&mut self) {
+        if let Some(clearance) = self.clearance.as_deref_mut() {
+            *clearance = true;
         }
     }
 

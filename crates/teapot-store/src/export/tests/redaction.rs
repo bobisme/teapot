@@ -14,6 +14,9 @@ use super::fixtures::{make_flow as mk, request, response};
 use super::har_spec::validate;
 
 const M: &str = "PLANTED-9f3c1e7a";
+const CLEARANCE_COOKIE: &str = "PLANTED-clearance-cookie-8c2d";
+const CLEARANCE_AGENT: &str = "PLANTED-clearance-agent-8c2d";
+const CLEARANCE_HINT: &str = "PLANTED-clearance-hint-8c2d";
 
 fn gzip_stored(data: &[u8]) -> Vec<u8> {
     let mut crc = 0xffff_ffff_u32;
@@ -131,6 +134,144 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
     haystack
         .windows(needle.len())
         .any(|w| w == needle.as_bytes())
+}
+
+fn identity_flow(tagged: bool) -> Flow {
+    let cookie = format!("cf_clearance={CLEARANCE_COOKIE}");
+    let req = request(
+        "GET",
+        b"/identity",
+        "HTTP/1.1",
+        &[
+            (b"Host", b"api.test"),
+            (b"Cookie", cookie.as_bytes()),
+            (b"User-Agent", CLEARANCE_AGENT.as_bytes()),
+            (b"Sec-CH-UA", CLEARANCE_HINT.as_bytes()),
+        ],
+        None,
+    );
+    let mut flow = mk(81, Scheme::Https, "api.test", 443, req.clone(), None);
+    flow.request_sent = Some(req);
+    if tagged {
+        flow.provenance = teapot_core::flow::Provenance::Clearance;
+    }
+    flow
+}
+
+#[test]
+fn clearance_provenance_masks_identity_in_every_default_export_only() {
+    let mut ordinary = identity_flow(false);
+    ordinary
+        .annotations
+        .tags
+        .insert("clearance:api.test".to_owned());
+    let clearance = identity_flow(true);
+    let bodies = Bodies::default();
+    for format in Format::ALL {
+        let ordinary_item = [ExportItem {
+            flow: &ordinary,
+            bodies: &bodies,
+        }];
+        let clearance_item = [ExportItem {
+            flow: &clearance,
+            bodies: &bodies,
+        }];
+        let mut options = ExportOptions::for_format(format);
+        options.raw_part = RawPart::Best;
+        let ordinary_out = render(format, &ordinary_item, &options).expect("ordinary export");
+        assert!(contains(&ordinary_out.bytes, CLEARANCE_AGENT), "{format}");
+        assert!(contains(&ordinary_out.bytes, CLEARANCE_HINT), "{format}");
+
+        let clearance_out = render(format, &clearance_item, &options).expect("clearance export");
+        for marker in [CLEARANCE_COOKIE, CLEARANCE_AGENT, CLEARANCE_HINT] {
+            assert!(
+                !contains(&clearance_out.bytes, marker),
+                "{format}: {marker}"
+            );
+        }
+        assert!(contains(&clearance_out.bytes, "[REDACTED]"), "{format}");
+
+        let revealed = render(format, &clearance_item, &options.no_redact())
+            .expect("ordinary redaction disabled");
+        for marker in [CLEARANCE_COOKIE, CLEARANCE_AGENT, CLEARANCE_HINT] {
+            assert!(!contains(&revealed.bytes, marker), "{format}: {marker}");
+        }
+        assert!(contains(&revealed.bytes, "[REDACTED]"), "{format}");
+    }
+}
+
+#[test]
+fn clearance_provenance_masks_both_originated_request_forms() {
+    const ORDINARY_AGENT: &str = "PLANTED-ordinary-agent-8c2d";
+    const ORDINARY_HINT: &str = "PLANTED-ordinary-hint-8c2d";
+
+    let mut flow = identity_flow(true);
+    flow.request = request(
+        "GET",
+        b"/identity",
+        "HTTP/1.1",
+        &[
+            (b"Host", b"api.test"),
+            (b"Cookie", b"ordinary=value"),
+            (b"User-Agent", ORDINARY_AGENT.as_bytes()),
+            (b"Sec-CH-UA", ORDINARY_HINT.as_bytes()),
+        ],
+        None,
+    );
+    let bodies = Bodies::default();
+    let item = [ExportItem {
+        flow: &flow,
+        bodies: &bodies,
+    }];
+    for format in Format::ALL {
+        let mut options = ExportOptions::for_format(format);
+        options.view = View::Client;
+        options.raw_part = RawPart::Request;
+        let out = render(format, &item, &options).expect("client-view export");
+        assert!(!contains(&out.bytes, ORDINARY_AGENT), "{format}");
+        assert!(!contains(&out.bytes, ORDINARY_HINT), "{format}");
+        assert!(!contains(&out.bytes, CLEARANCE_AGENT), "{format}");
+        assert!(!contains(&out.bytes, CLEARANCE_HINT), "{format}");
+    }
+}
+
+#[test]
+fn clearance_sent_provenance_preserves_ordinary_received_identity_only() {
+    const ORDINARY_AGENT: &str = "PLANTED-ordinary-agent-sent-4b1e";
+    const ORDINARY_HINT: &str = "PLANTED-ordinary-hint-sent-4b1e";
+
+    let mut flow = identity_flow(true);
+    flow.provenance = teapot_core::flow::Provenance::ClearanceSent;
+    flow.request = request(
+        "GET",
+        b"/identity",
+        "HTTP/1.1",
+        &[
+            (b"Host", b"api.test"),
+            (b"Cookie", b"ordinary=value"),
+            (b"User-Agent", ORDINARY_AGENT.as_bytes()),
+            (b"Sec-CH-UA", ORDINARY_HINT.as_bytes()),
+        ],
+        None,
+    );
+    let bodies = Bodies::default();
+    let item = [ExportItem {
+        flow: &flow,
+        bodies: &bodies,
+    }];
+
+    let mut client = ExportOptions::for_format(Format::Raw).no_redact();
+    client.raw_part = RawPart::Request;
+    let client = render(Format::Raw, &item, &client).expect("received request");
+    assert!(contains(&client.bytes, ORDINARY_AGENT));
+    assert!(contains(&client.bytes, ORDINARY_HINT));
+
+    let mut sent = ExportOptions::for_format(Format::Raw).no_redact();
+    sent.raw_part = RawPart::RequestSent;
+    let sent = render(Format::Raw, &item, &sent).expect("sent request");
+    for marker in [CLEARANCE_COOKIE, CLEARANCE_AGENT, CLEARANCE_HINT] {
+        assert!(!contains(&sent.bytes, marker), "{marker}");
+    }
 }
 
 #[test]

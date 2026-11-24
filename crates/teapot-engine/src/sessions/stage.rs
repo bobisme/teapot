@@ -42,6 +42,7 @@ use crate::pipeline::stage::{LocalReply, RequestEdit, ResponseEdit, Stage, Stage
 #[derive(Debug, Clone, Default)]
 pub struct SessionStage {
     sessions: Option<Sessions>,
+    clearances: Option<crate::clearance::Clearances>,
 }
 
 impl SessionStage {
@@ -50,6 +51,7 @@ impl SessionStage {
     pub const fn new(sessions: Sessions) -> Self {
         Self {
             sessions: Some(sessions),
+            clearances: None,
         }
     }
 
@@ -57,7 +59,10 @@ impl SessionStage {
     /// sessions).
     #[must_use]
     pub const fn off() -> Self {
-        Self { sessions: None }
+        Self {
+            sessions: None,
+            clearances: None,
+        }
     }
 
     /// The sessions it reads.
@@ -66,10 +71,33 @@ impl SessionStage {
         self.sessions.as_ref()
     }
 
+    /// Share project-wide clearance state with the bound job listeners.
+    #[must_use]
+    pub fn with_clearances(mut self, clearances: crate::clearance::Clearances) -> Self {
+        self.clearances = Some(clearances);
+        self
+    }
+
     fn binding(&self, listener: Option<std::net::SocketAddr>) -> Option<(&Sessions, Binding)> {
         let sessions = self.sessions.as_ref()?;
         sessions.binding(listener).map(|b| (sessions, b))
     }
+}
+
+fn apply_clearance(
+    clearances: Option<&crate::clearance::Clearances>,
+    edit: &mut RequestEdit<'_>,
+) -> StageOutcome {
+    let Some(clearances) = clearances else {
+        return StageOutcome::Continue;
+    };
+    let destination = edit.destination().clone();
+    match clearances.apply(&destination, edit.headers_mut()) {
+        Ok(Some(_)) => edit.mark_clearance(),
+        Ok(None) => {}
+        Err(error) => return refused(error.code(), &error.to_string()),
+    }
+    StageOutcome::Continue
 }
 
 fn refused(code: &'static str, text: &str) -> StageOutcome {
@@ -120,19 +148,23 @@ impl Stage for SessionStage {
             return StageOutcome::Continue;
         };
         if binding.use_ == ListenerUse::LearnOnly {
-            return StageOutcome::Continue;
+            return apply_clearance(self.clearances.as_ref(), edit);
         }
         let name = match sessions.check(&binding.session) {
             // bn-3pp4: the crawl browser's listener adds only the headers.
             Ok(Some(name)) if binding.use_ == ListenerUse::Headers => {
-                return headers_only(sessions, &name, edit);
+                let outcome = headers_only(sessions, &name, edit);
+                if outcome != StageOutcome::Continue {
+                    return outcome;
+                }
+                return apply_clearance(self.clearances.as_ref(), edit);
             }
             Ok(Some(name)) => name,
             Ok(None) => {
                 for name in sessions.anon_strips() {
                     edit.headers_mut().remove_all(name.as_bytes());
                 }
-                return StageOutcome::Continue;
+                return apply_clearance(self.clearances.as_ref(), edit);
             }
             Err(Refusal::Unknown) => {
                 return refused(
@@ -153,7 +185,7 @@ impl Stage for SessionStage {
         if withheld.is_some_and(|w| !w.is_empty()) {
             edit.tag(ORIGIN_REFUSAL);
         }
-        StageOutcome::Continue
+        apply_clearance(self.clearances.as_ref(), edit)
     }
 
     fn response_headers(&self, edit: &mut ResponseEdit<'_>) -> StageOutcome {

@@ -123,7 +123,7 @@ pub fn render(items: &[ExportItem<'_>], options: &ExportOptions) -> Result<Rende
         });
     }
     let mut notes = Vec::new();
-    if let Some(redactor) = &options.redactor {
+    if let Some(redactor) = options.raw_redactor(item.flow) {
         redactor.message(&mut msg);
         notes.extend(msg.notes.iter().cloned());
         notes.push("redacted: this is not the captured bytes".to_owned());

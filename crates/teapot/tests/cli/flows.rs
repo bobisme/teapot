@@ -16,7 +16,9 @@ use teapot_core::flow::{
 use teapot_store::blob::BlobConfig;
 use teapot_store::project::ProjectDir;
 use teapot_store::queue::Sender;
-use teapot_store::record::{BodyEnd, FlowEnd, FlowStart, MessageHead, MessageKind, Record};
+use teapot_store::record::{
+    Annotation, AnnotationChange, BodyEnd, FlowEnd, FlowStart, MessageHead, MessageKind, Record,
+};
 use teapot_store::writer::{Writer, WriterConfig};
 use time::OffsetDateTime;
 
@@ -63,7 +65,7 @@ fn headers(pairs: &[(Vec<u8>, Vec<u8>)]) -> Headers {
     h
 }
 
-fn flow(s: Spec) -> Flow {
+pub fn flow(s: Spec) -> Flow {
     let (error, no_body) = (s.error, s.no_body);
     let mut flow = full_flow(s);
     if let Some(error) = error {
@@ -170,6 +172,15 @@ fn put(tx: &Sender, flow: &Flow) {
                     .expect("body");
             send(tx, Record::Body(Box::new(end)));
         }
+    }
+    for tag in &flow.annotations.tags {
+        send(
+            tx,
+            Record::Annotate(Annotation {
+                flow: id,
+                change: AnnotationChange::AddTag(tag.clone()),
+            }),
+        );
     }
     send(
         tx,
@@ -609,6 +620,115 @@ fn export_to_stdout_and_to_a_private_file() {
         &["flows", "export", "1", "--as", "httpie", "--json"],
     ));
     assert!(v["export"]["content"].as_str().is_some(), "{v}");
+}
+
+#[test]
+fn clearance_originated_received_and_sent_views_never_expose_identity() {
+    const COOKIE: &str = "CLI-clearance-cookie-originated-91";
+    const AGENT: &str = "CLI-clearance-agent-originated-91";
+    const HINT: &str = "CLI-clearance-hint-originated-91";
+    const ORDINARY: &str = "CLI-ordinary-agent-visible-91";
+
+    let mut clearance = flow(Spec {
+        request_headers: vec![
+            (b"host".to_vec(), b"api.example.com".to_vec()),
+            (
+                b"cookie".to_vec(),
+                format!("cf_clearance={COOKIE}").into_bytes(),
+            ),
+            (b"user-agent".to_vec(), AGENT.as_bytes().to_vec()),
+            (b"sec-ch-ua".to_vec(), HINT.as_bytes().to_vec()),
+        ],
+        ..spec("/originated-clearance")
+    });
+    let clearance_head = format!(
+        "GET /originated-clearance HTTP/1.1\r\nHost: api.example.com\r\nCookie: cf_clearance={COOKIE}\r\nUser-Agent: {AGENT}\r\nSec-CH-UA: {HINT}\r\n\r\n"
+    );
+    clearance.request.raw_head = WireBytes(clearance_head.into_bytes());
+    // ReplayClient capture shape: the post-hook request is kept as Request,
+    // and the serialized request is also kept as RequestSent.
+    clearance.request_sent = Some(clearance.request.clone());
+    clearance.provenance = Provenance::Clearance;
+
+    let mut ordinary = flow(Spec {
+        request_headers: vec![
+            (b"host".to_vec(), b"api.example.com".to_vec()),
+            (b"user-agent".to_vec(), ORDINARY.as_bytes().to_vec()),
+        ],
+        ..spec("/ordinary")
+    });
+    ordinary.request.raw_head = WireBytes(
+        format!(
+            "GET /ordinary HTTP/1.1\r\nHost: api.example.com\r\nUser-Agent: {ORDINARY}\r\n\r\n"
+        )
+        .into_bytes(),
+    );
+    let (_tmp, root) = store_flows(&[clearance, ordinary]);
+
+    let remove = run(
+        &root,
+        &["flows", "tag", "1", "clearance:api.example.com", "--remove"],
+    );
+    assert_eq!(code(&remove), 1, "{}", stderr(&remove));
+    assert!(stderr(&remove).contains("reserved"), "{}", stderr(&remove));
+    let spoof = run(&root, &["flows", "tag", "2", "clearance:api.example.com"]);
+    assert_eq!(code(&spoof), 1, "{}", stderr(&spoof));
+    assert!(stderr(&spoof).contains("reserved"), "{}", stderr(&spoof));
+
+    for args in [
+        &["flows", "show", "1"][..],
+        &["flows", "show", "1", "--json"],
+        &[
+            "flows",
+            "export",
+            "1",
+            "--as",
+            "raw",
+            "--part",
+            "request-received",
+            "--no-redact",
+        ],
+        &[
+            "flows",
+            "export",
+            "1",
+            "--as",
+            "raw",
+            "--part",
+            "request",
+            "--no-redact",
+        ],
+    ] {
+        let out = run(&root, args);
+        assert_eq!(code(&out), 0, "{args:?}: {}", stderr(&out));
+        let shown = stdout(&out);
+        for marker in [COOKIE, AGENT, HINT] {
+            assert!(!shown.contains(marker), "{args:?} leaked {marker}: {shown}");
+        }
+        assert!(shown.contains("[REDACTED]"), "{args:?}: {shown}");
+    }
+
+    for args in [
+        &["flows", "show", "2"][..],
+        &[
+            "flows",
+            "export",
+            "2",
+            "--as",
+            "raw",
+            "--part",
+            "request-received",
+            "--no-redact",
+        ],
+    ] {
+        let out = run(&root, args);
+        assert_eq!(code(&out), 0, "{args:?}: {}", stderr(&out));
+        assert!(
+            stdout(&out).contains(ORDINARY),
+            "{args:?}: {}",
+            stdout(&out)
+        );
+    }
 }
 
 /// The same commands from the binary while an engine runs on the project:

@@ -98,6 +98,8 @@ mod tests {
     fn only_relayed_traffic_under_allow_goes_off_pass() {
         assert!(RelayPolicy::Allow.lets_off_pass(Provenance::Relayed));
         assert!(!RelayPolicy::Allow.lets_off_pass(Provenance::Originated));
+        assert!(!RelayPolicy::Allow.lets_off_pass(Provenance::Clearance));
+        assert!(!RelayPolicy::Allow.lets_off_pass(Provenance::ClearanceSent));
         assert!(!RelayPolicy::Block.lets_off_pass(Provenance::Relayed));
         assert!(!RelayPolicy::Block.lets_off_pass(Provenance::Originated));
     }

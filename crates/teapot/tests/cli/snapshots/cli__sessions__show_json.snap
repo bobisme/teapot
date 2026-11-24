@@ -12,6 +12,9 @@ expression: "steady(&root, &serde_json::to_string_pretty(&show).expect(\"json\")
     }
   ],
   "session": {
+    "clearances": [
+      "app.example.test"
+    ],
     "cookies": [
       {
         "domain": "app.example.test",
