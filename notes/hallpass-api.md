@@ -21,6 +21,16 @@ hallpass has no git remote and is not on crates.io, hence the snapshot (decided 
 | `spend(path, &SpendRequest, now) -> Result<SpendOutcome, Error>`, `spend_in(.., &StateDir)` | Locks, re-reads the pass, verifies the whole ledger and its witness, syncs. `SpendRequest` is `#[non_exhaustive]` since 0.2.0: build it with `SpendRequest::new(counter, amount)` (amount 1..=MAX_CEILING), then set `note`, `expect_digest`, `needed`; teapot leaves `lock_timeout` (`None`: wait for the locks, as before), `target`, `name` and `additional_targets` (none: a block pays for requests the gate checks one by one) at their defaults. A refusal comes back in `SpendOutcome.refusal`, nothing recorded; anything that prevents a sure decision is an `Err`. `spend` finds the witness directory from `XDG_STATE_HOME` or `HOME`; tests use `spend_in` with a temporary `StateDir` |
 | `Pass` fields | `id`, `name`, `approval` (`owner`, `reference`, `operator`, `valid_from`, `valid_until`, `revoked`, `revoked_reason`), `destinations`, `ceilings`. `Pass`, `Destination`, `Approval` and `RefusalCode` are `#[non_exhaustive]`: they cannot be built outside hallpass except by `Pass::parse(text)`, and a `match` on `RefusalCode` needs a wildcard arm |
 
+### State directory for embedded engines
+
+Set `EngineOptions::hallpass_state_dir` to `Some(hallpass::StateDir::new(path))`
+to place Hallpass's witness and lock files directly in `path`. The engine uses
+that directory for block spends, referenced debits and receipt lookups. The
+ledger stays beside the pass. Use the same directory for all accounting on the
+same pass to preserve rollback detection. The lab passes a directory in its
+temporary fixture. The default, `None`, uses `$XDG_STATE_HOME/hallpass`, or
+`$HOME/.local/state/hallpass` when `XDG_STATE_HOME` is unset, empty or relative.
+
 ## Order of decisions
 
 In `permits_named`, first refusal wins: the window (`revoked`, `not-yet-valid`, `expired`, `window-too-short`); an IPv6 form that carries IPv4 (`embedded-ipv4`); the network or directed broadcast address of a listed network of /30 or broader (`network-or-broadcast`, unless listed alone); then the destinations. The first destination, in file order, that contains the address and matches protocol and port, and that lists no names or lists the query's name, allows. If matching destinations exist but none passes the name check: `name-required` (no name given) or `name-not-listed`. If some destination contains the address but not with this protocol and port: `port-not-listed`. Otherwise `address-not-listed`. A name never grants.

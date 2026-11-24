@@ -3,10 +3,9 @@
 //!
 //! Production uses [`HallpassSpender`], which calls `hallpass::spend`: the
 //! witness goes under the state directory the environment names
-//! (`$XDG_STATE_HOME/hallpass`, else `~/.local/state/hallpass`). Tests use
-//! [`StateDirSpender`], which calls `hallpass::spend_in` with a temporary
-//! [`StateDir`], so no test writes into the user's own state directory.
-//! Both go to the real ledger beside the pass.
+//! (`$XDG_STATE_HOME/hallpass`, else `~/.local/state/hallpass`). Callers can
+//! choose a directory with [`StateDirSpender`], so tests can use a temporary
+//! [`StateDir`]. Both go to the ledger beside the pass.
 //!
 //! bn-6e58: the same two make the dedicated debits of referenced sends
 //! ([`Spender::spend_charges`]) and read their receipts back
@@ -118,9 +117,8 @@ impl Spender for HallpassSpender {
     }
 }
 
-/// `hallpass::spend_in` with the witness in a given state directory (the
-/// `hallpass` directory itself): for tests, which never touch the user's
-/// own state directory.
+/// Hallpass accounting with the witness and lock in the given state directory
+/// (the `hallpass` directory itself).
 #[derive(Debug, Clone)]
 pub struct StateDirSpender(pub StateDir);
 
