@@ -32,8 +32,8 @@ use teapot_api::commands::fuzz::{
 };
 use teapot_api::commands::jobs::{JobListed, JobStopped, JobsStopped};
 use teapot_api::commands::scan::{
-    MethodSkips, ScanEndpoint, ScanFindings, ScanPlanned, ScanProbe, ScanProgress, ScanReport,
-    ScanRepros, ScanSelection, ScanSettings,
+    MethodSkips, ScanCheckError, ScanEndpoint, ScanFindings, ScanPlanned, ScanProbe, ScanProgress,
+    ScanReport, ScanRepros, ScanSelection, ScanSettings,
 };
 use teapot_api::commands::sessions::{SessionSource, SessionUsed};
 use teapot_api::registry::{CommandError, Confirmation, Envelope, ItemSink};
@@ -446,6 +446,11 @@ fn fuzz_report(job: u64, state: &str, rows: u64, matched: u64) -> FuzzReport {
 }
 
 fn scan_report(job: u64) -> ScanReport {
+    let check_error = |check: &str, reason: &str, runs| ScanCheckError {
+        check: check.to_owned(),
+        reason: reason.to_owned(),
+        runs,
+    };
     ScanReport {
         job: Some(job),
         state: "running".to_owned(),
@@ -493,8 +498,13 @@ fn scan_report(job: u64) -> ScanReport {
                 reason: "silent".to_owned(),
                 count: 5,
             }],
-            check_errors: 0,
+            check_errors: 6,
         },
+        check_error_details: vec![
+            check_error("lab.broken", "error", 2),
+            check_error("lab.direct", "not-in-check", 1),
+        ],
+        check_errors_omitted: 3,
         probe: ScanProbe {
             points: 12,
             reacted: 3,
@@ -1228,6 +1238,11 @@ fn a_scan_shows_its_endpoints_and_findings_so_far() {
         "endpoints 2/6 done",
         "1 blocked",
         "work run 17/40",
+        "check errors 6",
+        "lab.broken · error · 2 runs",
+        "lab.direct · not-in-check · 1 run",
+        "3 failed runs omitted",
+        "teapot scripts check <file>",
         "work not run: silent 5",
         "findings so far: 3 reported (2 new)",
         "critical 0 · high 1 · medium 1 · low 1",

@@ -205,6 +205,7 @@ fn scan_lines(r: &ScanReport, lines: &mut Vec<DLine>) {
         ),
         Role::Text,
     ));
+    scan_check_error_lines(r, lines);
     if !r.progress.work_skipped.is_empty() {
         lines.push(DLine::new(
             format!("work not run: {}", counts(&r.progress.work_skipped)),
@@ -282,6 +283,35 @@ fn scan_lines(r: &ScanReport, lines: &mut Vec<DLine>) {
         }
     }
     scan_endpoint_lines(r, lines);
+}
+
+fn scan_check_error_lines(r: &ScanReport, lines: &mut Vec<DLine>) {
+    for error in &r.check_error_details {
+        lines.push(DLine::new(
+            format!(
+                "  {} · {} · {}",
+                words(&error.check, 64),
+                short(&error.reason),
+                plural(error.runs, "run", "runs"),
+            ),
+            Role::Warning,
+        ));
+    }
+    if r.check_errors_omitted > 0 {
+        lines.push(DLine::new(
+            format!(
+                "  {} omitted",
+                plural(r.check_errors_omitted, "failed run", "failed runs")
+            ),
+            Role::Warning,
+        ));
+    }
+    if r.progress.check_errors > 0 {
+        lines.push(DLine::new(
+            "  See the engine log or run teapot scripts check <file>",
+            Role::Muted,
+        ));
+    }
 }
 
 /// The planned endpoints and how far each got.
