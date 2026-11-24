@@ -229,6 +229,12 @@ fn build(ctx: &EngineCtx, args: &RequestsSendArgs) -> Result<Built, CommandError
     let (method, url) = words(args)?;
     let target = parse_url(url)?;
     if let Some(file) = &args.raw_file {
+        if args.http2 {
+            return Err(usage(
+                "raw-http2-conflict",
+                "--http2 requires a structured request",
+            ));
+        }
         if args.body.is_some() || !args.header.is_empty() || !args.set.is_empty() {
             return Err(usage(
                 "raw-takes-no-edits",
@@ -601,6 +607,7 @@ impl Handler<EngineCtx> for RequestsSend {
             send.kind = WorkKind::Send;
             LABEL.clone_into(&mut send.label);
             send.follow = args.follow;
+            send.http2 = args.http2;
             // bn-1gah: every flow of a referenced send carries its tag.
             if let Some(r) = &reference {
                 send.tags.push(teapot_store::send_refs::tag_of(r));

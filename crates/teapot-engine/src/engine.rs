@@ -1689,7 +1689,7 @@ pub fn run(
                 let connector = watch_connector;
                 move |recheck: &crate::gate::watch::Recheck| {
                     tracing::info!(?recheck, "the pass changed");
-                    gate.flush_disallowed(connector.pool());
+                    connector.flush_disallowed(&gate);
                 }
             });
             {

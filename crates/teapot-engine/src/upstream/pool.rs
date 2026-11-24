@@ -79,6 +79,9 @@ pub struct PoolKey {
     pub destination: Option<String>,
     /// TLS parameters; `None` for plain HTTP.
     pub tls: Option<TlsParams>,
+    /// Exact authority offered for an HTTP/2 exchange. HTTP/1-only calls
+    /// cannot take an HTTP/2 connection, and HTTP/2 never coalesces names.
+    pub h2_authority: Option<String>,
     /// bn-24i0: the upstream proxy the tunnel goes through (upstream mode,
     /// `super::proxy`); `None` for a direct connection. A tunnel serves only
     /// the target it was opened for (`addr` above, the address named in
@@ -276,10 +279,15 @@ impl<S, M> Pool<S, M> {
     /// Puts a connection back for reuse under `key`. Returns false when
     /// pooling is off and the connection was closed.
     pub fn put(&self, key: PoolKey, stream: S, meta: M) -> bool {
+        self.expire();
+        self.put_live(key, stream, meta)
+    }
+
+    /// Retains a connection whose owner manages its own idle timeout.
+    pub(crate) fn put_live(&self, key: PoolKey, stream: S, meta: M) -> bool {
         if self.limits.per_key == 0 || self.limits.total == 0 {
             return false;
         }
-        self.expire();
         let since = self.clock.monotonic();
         let mut evicted = Vec::new();
         {
@@ -323,6 +331,25 @@ impl<S, M> Pool<S, M> {
         }
         drop(evicted);
         true
+    }
+
+    /// Clone a multiplexed connection whose owner manages its idle timeout.
+    /// The predicate inspects only immediate handle state.
+    pub(crate) fn shared(&self, key: &PoolKey, usable: impl Fn(&S) -> bool) -> Option<(S, M)>
+    where
+        S: Clone,
+        M: Clone,
+    {
+        let state = self.lock();
+        let entry = state
+            .by_key
+            .get(key)?
+            .iter()
+            .rev()
+            .find(|entry| usable(&entry.stream))?;
+        let pair = (entry.stream.clone(), entry.meta.clone());
+        drop(state);
+        Some(pair)
     }
 
     /// Takes the most recently returned connection for `key` that is still

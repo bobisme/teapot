@@ -102,12 +102,17 @@ use teapot_core::codec::head::Head;
 use teapot_core::codec::limits::Limits;
 use teapot_core::codec::reader::{MessageReader, Step as ReadStep};
 use teapot_core::codec::serialize::NextHop;
-use teapot_core::flow::{ConnectionFacts, Destination, FlowState, Provenance, Timing};
+use teapot_core::flow::{
+    ConnectionFacts, Destination, FlowState, Headers, HttpVersion, Provenance, Scheme, Timing,
+    WireBytes,
+};
 use teapot_core::names::canonical::{WireHost, canonicalize_server_name};
 use teapot_store::budget::CaptureHandle;
 use teapot_store::queue::Sender;
+use teapot_store::record::MessageKind;
 
 use super::client_watch::{Watch, Watched, watched};
+use super::h2_upstream as upstream_h2;
 use super::local_reply;
 use super::loop_guard::{LoopGuard, OwnListeners};
 use super::streaming::{self, BodyCapture};
@@ -119,6 +124,7 @@ use crate::clock::SharedClock;
 use crate::connect::{self, ConnectEnv, ConnectRequest, InnerConn, InnerHttp};
 use crate::dispatch::{ConnContext, ConnSettings, Ended, Failure, TimeoutKind};
 use crate::gate::{Gate, Lease, Permit, Revoked};
+use crate::h2::upstream as h2_wire;
 use crate::obs::counters::{FlowOutcome, OpenGuard};
 use crate::obs::mask;
 use crate::pipeline::capture::CaptureEvent;
@@ -141,6 +147,7 @@ use crate::upstream::connector::{
     ConnectErrorKind, Connected, Connector, ConnectorParts, ConnectorSettings, RequestHead, Target,
     TlsRecord, UpstreamStream,
 };
+use crate::upstream::connector::{H2Connected, Negotiated};
 use crate::upstream::dial::Dial;
 use crate::upstream::gate_hook::{Admission, Admit};
 use crate::upstream::pool::{RetryCheck, is_idempotent, may_retry_on_fresh};
@@ -606,6 +613,9 @@ struct Flight<St> {
     ex: Exchange,
     recorder: FlowCapture<Sender>,
     leg: Option<Leg<St>>,
+    h2_leg: Option<upstream_h2::Leg>,
+    h2_plan: Option<upstream_h2::Plan>,
+    h2_unit: Option<crate::allocator::Units>,
     dial: Option<DialRequest>,
     target: Option<Target>,
     permit: Option<Permit>,
@@ -745,6 +755,9 @@ where
                 &ctx.bus,
             ),
             leg: None,
+            h2_leg: None,
+            h2_plan: None,
+            h2_unit: None,
             dial: None,
             target: None,
             permit: None,
@@ -829,7 +842,7 @@ where
             client: After::Close,
             upstream: After::Close,
         });
-        let had_upstream = fl.leg.is_some() || fl.retried;
+        let had_upstream = fl.leg.is_some() || fl.h2_leg.is_some() || fl.retried;
         self.ctx
             .counters
             .flow(outcome(&fl.cause, finish.state, had_upstream));
@@ -1046,7 +1059,28 @@ where
                 provenance: fl.ex.provenance(),
                 facts: &facts,
             };
-            match ctx.gate.permit_for(&query) {
+            let enabled = self.h2.is_some() && dial.destination.scheme == Scheme::Https;
+            let plan = if enabled {
+                match upstream_h2::Plan::new(
+                    request,
+                    &fl.ex.upstream_forwarding(request),
+                    dial.destination.scheme,
+                ) {
+                    Ok(plan) => Some(plan),
+                    Err(reason) => {
+                        fl.cause = Cause::Upstream(reason.clone());
+                        return Got::Input(Input::ConnectFailed(ConnectFailure::Failed(reason)));
+                    }
+                }
+            } else {
+                None
+            };
+            let permit = plan.as_ref().map_or_else(
+                || ctx.gate.permit_for(&query),
+                |plan| ctx.gate.permit_h2(&query, plan.authority().as_bytes()),
+            );
+            fl.h2_plan = plan;
+            match permit {
                 Ok(permit) => permit,
                 Err(refusal) => {
                     fl.cause = Cause::Refused;
@@ -1083,6 +1117,10 @@ where
     /// job's end, scope and pass on the final request with every address
     /// checked, `admit()`, the unit); a refusal is the job's fixed `403`,
     /// and nothing is resolved for it past the pass check or dialled.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "job policy admission and the resulting upstream leg share one transition"
+    )]
     async fn connect_job(
         &mut self,
         fl: &mut Flight<D::Stream>,
@@ -1094,6 +1132,22 @@ where
         // (`flows.job`), the refused ones included.
         let id = crate::pipeline::capture::CaptureEvent::Job(job.job().id().0);
         let _ = fl.recorder.record(id, std::future::ready(())).await;
+        if self.h2.is_some()
+            && dial.destination.scheme == Scheme::Https
+            && let Some(request) = fl.ex.working_request()
+        {
+            match upstream_h2::Plan::new(
+                request,
+                &fl.ex.upstream_forwarding(request),
+                dial.destination.scheme,
+            ) {
+                Ok(plan) => fl.h2_plan = Some(plan),
+                Err(reason) => {
+                    fl.cause = Cause::Upstream(reason.clone());
+                    return Got::Input(Input::ConnectFailed(ConnectFailure::Failed(reason)));
+                }
+            }
+        }
         let decided = {
             let Some(request) = fl.ex.working_request() else {
                 return Got::Input(Input::ConnectFailed(ConnectFailure::Failed(
@@ -1106,7 +1160,13 @@ where
                 provenance: fl.ex.provenance(),
                 facts: &self.facts,
             };
-            job.decide_request(self.cx, ctx, &query).await
+            job.decide_request_for_wire(
+                self.cx,
+                ctx,
+                &query,
+                fl.h2_plan.as_ref().map(|plan| plan.authority().as_bytes()),
+            )
+            .await
         };
         let go = match decided {
             Ok(go) => go,
@@ -1136,7 +1196,7 @@ where
         // bn-1u4m: the unit is used once there is a connection; a refusal
         // at the dial (the connector's address check) is the job's
         // refusal: listed, its unit given back.
-        if fl.leg.is_some() {
+        if fl.leg.is_some() || fl.h2_leg.is_some() {
             if let Some(send) = fl.job.as_mut() {
                 send.connected();
             }
@@ -1221,6 +1281,10 @@ where
             destination_changed: true,
         });
         let used = match ctx.allocator.reserve(cx, draw).await {
+            Ok(units) if fl.h2_plan.is_some() => {
+                fl.h2_unit = Some(units);
+                Ok(())
+            }
             Ok(mut units) => units.use_one(),
             Err(e) => Err(e),
         };
@@ -1269,7 +1333,19 @@ where
             Purpose::Retry
         };
         let head = RequestHead::Relay(request, fl.ex.upstream_forwarding(request));
-        let connect = connector.connect_request(self.cx, target, permit, head, purpose, pooled);
+        let plan = fl.h2_plan.take();
+        let connect = async {
+            if let Some(plan) = &plan {
+                connector
+                    .negotiate_h2(self.cx, target, permit, &plan.request, plan.authority())
+                    .await
+            } else {
+                connector
+                    .connect_request(self.cx, target, permit, head, purpose, pooled)
+                    .await
+                    .map(Negotiated::Http1)
+            }
+        };
         // bn-27oj: a stop cuts the dial of an edited request.
         let ticket = fl.ticket.clone();
         let watched_connect = Box::pin(watched(self.cx, watch, None, connect));
@@ -1281,7 +1357,19 @@ where
             None => watched_connect.await,
         };
         match outcome {
-            Watched::Done(Ok(conn)) => {
+            Watched::Done(Ok(Negotiated::Http2(conn))) => {
+                let plan = plan.expect("only a planned connection offers HTTP/2");
+                Box::pin(self.attach_h2(fl, target, permit, conn, plan)).await
+            }
+            Watched::Done(Ok(Negotiated::Http1(conn))) => {
+                if let Some(mut unit) = fl.h2_unit.take()
+                    && let Err(error) = unit.use_one()
+                {
+                    fl.cause = Cause::Refused;
+                    return Got::Input(Input::ConnectFailed(ConnectFailure::Refused(
+                        PipelineRefusal::new("request-ceiling", error.to_string()),
+                    )));
+                }
                 if !conn.record.reused {
                     ctx.counters.dial_started();
                 }
@@ -1357,6 +1445,141 @@ where
         }
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "admission, connection facts and stream attachment are one transition"
+    )]
+    async fn attach_h2(
+        &mut self,
+        fl: &mut Flight<D::Stream>,
+        target: &Target,
+        permit: &Permit,
+        conn: H2Connected,
+        plan: upstream_h2::Plan,
+    ) -> Got {
+        let ctx = self.ctx;
+        let Some(address) = conn.record.connected else {
+            return Got::Input(Input::ConnectFailed(ConnectFailure::Failed(
+                "HTTP/2 connection has no checked address".to_owned(),
+            )));
+        };
+        let gate = ctx.gate.clone();
+        let request = fl
+            .ex
+            .working_request()
+            .expect("prepared stream request")
+            .clone();
+        let provenance = fl.ex.provenance().clone();
+        let job_owned = fl.job.is_some();
+        let charge_required = job_owned || provenance.spends_unit();
+        let units = match &mut fl.job {
+            Some(job) => job.take_stream_unit(),
+            None => fl.h2_unit.take(),
+        };
+        let destination = fl
+            .ex
+            .destination()
+            .expect("prepared stream destination")
+            .clone();
+        let facts = if ctx.reverse.is_some() {
+            crate::modes::reverse::ReverseRoute::judged_facts(&self.facts).into_owned()
+        } else {
+            self.facts.clone()
+        };
+        let admission = h2_wire::StreamAdmission {
+            permit: permit.clone(),
+            ticket: fl.ticket.clone(),
+            unit: units,
+            charge_required,
+            recheck: Box::new(move |authority| {
+                let query = GateQuery {
+                    request: &request,
+                    destination: &destination,
+                    provenance: &provenance,
+                    facts: &facts,
+                };
+                if job_owned {
+                    gate.permit_checked_for_wire(&query, Some(authority.as_bytes()))
+                } else {
+                    gate.permit_h2(&query, authority.as_bytes())
+                }
+            }),
+        };
+        let request = h2_wire::Request {
+            headers: plan.fields,
+            body: asupersync::bytes::Bytes::new(),
+            trailers: Headers::default(),
+            streaming: plan.upload,
+        };
+        let watch = Watch {
+            client: &mut self.client,
+            pending: &mut self.pending,
+            max_pending: ctx.settings.max_pipelined,
+            wake_on_data: false,
+            ended: self.client_ended,
+        };
+        let lease = ctx
+            .gate
+            .lease(address, Some(permit), host_name(&target.host));
+        let connect = lease.cut(
+            self.cx,
+            ctx.connector.open_h2(self.cx, &conn, request, admission),
+        );
+        let stream = match watched(self.cx, watch, Some(ctx.relay.upstream_response), connect).await
+        {
+            Watched::Done(Ok(Ok(stream))) => stream,
+            Watched::Done(Ok(Err(h2_wire::Failure::Stopped(stop)))) => {
+                return self.stopped(fl, &stop).await;
+            }
+            Watched::Done(Ok(Err(h2_wire::Failure::Refused { code, message }))) => {
+                fl.cause = Cause::Refused;
+                return Got::Input(Input::ConnectFailed(ConnectFailure::Refused(
+                    PipelineRefusal::new(&code, message),
+                )));
+            }
+            Watched::Done(Ok(Err(error))) => {
+                fl.cause = Cause::Upstream(error.to_string());
+                return Got::Input(Input::ConnectFailed(ConnectFailure::Failed(
+                    error.to_string(),
+                )));
+            }
+            Watched::Done(Err(revoked)) => return self.revoked(fl, &revoked).await,
+            Watched::Gone(ClientGone::Cancelled) => return Got::Cancelled,
+            Watched::Gone(_) => return Got::Input(Input::ClientGone),
+            Watched::TimedOut | Watched::ClientData => {
+                return Got::Input(self.upstream_timeout(fl));
+            }
+        };
+        fl.ex.use_h2_upstream();
+        fl.ex
+            .set_upstream_backend(teapot_core::flow::connection::UpstreamBackend::Native);
+        fl.written_total = stream.sent().wire_bytes;
+        let tag = CaptureEvent::Tag(format!("upstream-h2-stream:{}", stream.id()));
+        Self::capture(self.cx, ctx.relay.capture_give_up, fl, tag).await;
+        let upstream = Upstream {
+            server_addr: address,
+            server_tls: conn.record.tls.as_ref().and_then(TlsRecord::server_tls),
+            off_pass: conn.record.destination.is_none() && ctx.gate.is_bound(),
+        };
+        if !conn.record.reused {
+            ctx.counters.dial_started();
+        }
+        fl.h2_leg = Some(upstream_h2::Leg {
+            stream,
+            lease,
+            buffered_end: fl
+                .ex
+                .upstream_buffers_body()
+                .then(|| plan.request.trailers.unwrap_or_default()),
+            captured_body: 0,
+            upload_ended: !plan.upload,
+            events: std::collections::VecDeque::new(),
+            _open: ctx.counters.upstream_opened(),
+        });
+        fl.resp_since = self.cx.now();
+        Got::Input(Input::Connected(upstream))
+    }
+
     // ----- the response side ---------------------------------------------------
 
     /// The next response event (or, with `both`, request event, whichever
@@ -1366,6 +1589,9 @@ where
         reason = "one select over both sides; split, the timer choice scatters"
     )]
     async fn response_input(&mut self, fl: &mut Flight<D::Stream>, both: bool) -> Got {
+        if fl.h2_leg.is_some() {
+            return Box::pin(self.response_h2_input(fl, both)).await;
+        }
         let mut chunk = vec![0_u8; self.ctx.streaming.piece];
         loop {
             // bn-22q: while request bytes wait unsent, no more of the request
@@ -1519,6 +1745,182 @@ where
         }
     }
 
+    async fn response_h2_input(&mut self, fl: &mut Flight<D::Stream>, both: bool) -> Got {
+        loop {
+            if both {
+                if let Some(got) = self.feed_request(fl) {
+                    return got;
+                }
+                if self.client_ended {
+                    return self.client_closed(fl);
+                }
+            }
+            let Some(leg) = fl.h2_leg.as_mut() else {
+                return Got::Input(Input::UpstreamClosed);
+            };
+            if let Some(event) = leg.events.pop_front() {
+                if let Event::Head(head) = &event {
+                    fl.resp_head_seen = true;
+                    fl.event_stream = streaming::is_event_stream(head);
+                    fl.upload_cut |= both;
+                }
+                return Got::Input(Input::Response(event));
+            }
+            let timeouts = self.ctx.relay;
+            let upstream_limit = if fl.resp_head_seen {
+                streaming::response_body_wait(
+                    &self.ctx.streaming,
+                    timeouts.upstream_idle,
+                    fl.event_stream,
+                )
+            } else if let Some(left) = remaining(self.cx, fl.resp_since, timeouts.upstream_response)
+            {
+                Some(left)
+            } else {
+                return Got::Input(self.upstream_timeout(fl));
+            };
+            let client_idle = self.settings().idle_timeout;
+            let client_timer = both && upstream_limit.is_none_or(|limit| client_idle < limit);
+            let limit = if client_timer {
+                Some(client_idle)
+            } else {
+                upstream_limit
+            };
+            let prefix = fl
+                .ex
+                .prefix_wait_left()
+                .filter(|prefix| limit.is_none_or(|limit| *prefix < limit));
+            let watch = Watch {
+                client: &mut self.client,
+                pending: &mut self.pending,
+                max_pending: self.ctx.settings.max_pipelined,
+                wake_on_data: both,
+                ended: self.client_ended,
+            };
+            let leg = fl.h2_leg.as_mut().expect("HTTP/2 leg");
+            let read = leg.lease.cut(self.cx, leg.stream.next(self.cx));
+            match watched(self.cx, watch, prefix.or(limit), read).await {
+                Watched::Done(Ok(event)) => {
+                    if let Err(error) = event.enqueue(&mut leg.events) {
+                        return Got::Input(self.h2_failure(fl, error).await);
+                    }
+                }
+                Watched::Done(Err(revoked)) => return self.revoked(fl, &revoked).await,
+                Watched::ClientData => {}
+                Watched::Gone(ClientGone::Cancelled) => return Got::Cancelled,
+                Watched::Gone(_) if both => self.client_ended = true,
+                Watched::Gone(_) => {
+                    fl.cause = Cause::ClientGone;
+                    return Got::Input(Input::ClientGone);
+                }
+                Watched::TimedOut if prefix.is_some() => return Got::Input(Input::PrefixDeadline),
+                Watched::TimedOut if client_timer => {
+                    fl.cause = Cause::TimedOut(TimeoutKind::Idle);
+                    return Got::Input(abort(
+                        "the client sent no request body bytes",
+                        408,
+                        "Request Timeout",
+                    ));
+                }
+                Watched::TimedOut => return Got::Input(self.upstream_timeout(fl)),
+            }
+        }
+    }
+
+    async fn h2_failure(&mut self, fl: &mut Flight<D::Stream>, failure: h2_wire::Failure) -> Input {
+        let (reason, tag) = match failure {
+            error @ h2_wire::Failure::Unprocessed { .. } => {
+                (error.to_string(), Some("h2-unprocessed"))
+            }
+            h2_wire::Failure::Stopped(stop) => {
+                return match self.stopped(fl, &stop).await {
+                    Got::Input(input) => input,
+                    _ => Input::Abort {
+                        reason: stop.error(),
+                        reply: None,
+                    },
+                };
+            }
+            error => (error.to_string(), Some("outcome-unknown")),
+        };
+        if let Some(tag) = tag {
+            Self::capture(
+                self.cx,
+                self.ctx.relay.capture_give_up,
+                fl,
+                CaptureEvent::Tag(tag.to_owned()),
+            )
+            .await;
+        }
+        fl.cause = Cause::Upstream(reason.clone());
+        abort(&reason, 502, "Bad Gateway")
+    }
+
+    async fn send_h2(
+        &mut self,
+        fl: &mut Flight<D::Stream>,
+        body: Vec<u8>,
+        trailers: Option<Headers>,
+    ) -> Result<Option<Input>, ()> {
+        let Some(leg) = fl.h2_leg.as_mut() else {
+            return Ok(None);
+        };
+        if leg.upload_ended || body.is_empty() && trailers.is_none() {
+            return Ok(None);
+        }
+        let end = trailers.is_some();
+        let trailers = match trailers.as_ref().map(h2_wire::request_trailers).transpose() {
+            Ok(fields) => fields,
+            Err(error) => {
+                return Ok(Some(
+                    self.h2_failure(fl, h2_wire::Failure::Invalid(error)).await,
+                ));
+            }
+        };
+        let watch = Watch {
+            client: &mut self.client,
+            pending: &mut self.pending,
+            max_pending: self.ctx.settings.max_pipelined,
+            wake_on_data: false,
+            ended: self.client_ended,
+        };
+        let write = leg.lease.cut(
+            self.cx,
+            upstream_h2::Leg::upload(&mut leg.stream, self.cx, body, trailers),
+        );
+        let outcome = watched(self.cx, watch, Some(self.ctx.relay.upstream_idle), write).await;
+        fl.written_total = leg.stream.sent().wire_bytes;
+        match outcome {
+            Watched::Done(Ok(upstream_h2::UploadResult::Sent(Ok(())))) => {
+                leg.upload_ended = end;
+                Ok(None)
+            }
+            Watched::Done(Ok(upstream_h2::UploadResult::Peer(event))) => {
+                fl.upload_cut = true;
+                leg.upload_ended = true;
+                if let Err(error) = event.enqueue(&mut leg.events) {
+                    return Ok(Some(self.h2_failure(fl, error).await));
+                }
+                let event = leg.events.pop_front();
+                if let Some(Event::Head(head)) = &event {
+                    fl.resp_head_seen = true;
+                    fl.event_stream = streaming::is_event_stream(head);
+                }
+                Ok(event.map(Input::Response))
+            }
+            Watched::Done(Ok(upstream_h2::UploadResult::Sent(Err(error)))) => {
+                Ok(Some(self.h2_failure(fl, error).await))
+            }
+            Watched::Done(Err(revoked)) => match self.revoked(fl, &revoked).await {
+                Got::Input(input) => Ok(Some(input)),
+                _ => Err(()),
+            },
+            Watched::Gone(ClientGone::Cancelled) => Err(()),
+            Watched::Gone(_) => Ok(Some(Input::ClientGone)),
+            Watched::TimedOut | Watched::ClientData => Ok(Some(self.upstream_timeout(fl))),
+        }
+    }
+
     fn upstream_timeout(&self, fl: &mut Flight<D::Stream>) -> Input {
         fl.cause = Cause::TimedOut(TimeoutKind::Upstream);
         let text = if fl.resp_head_seen && fl.event_stream {
@@ -1587,6 +1989,10 @@ where
     /// Performs `actions` in order. `Ok(Some(input))` is an input to deliver
     /// next (the client went away, a write timed out); `Err` is
     /// cancellation.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the existing ordered action dispatch includes both upstream protocols"
+    )]
     async fn perform(
         &mut self,
         fl: &mut Flight<D::Stream>,
@@ -1602,6 +2008,15 @@ where
                 Action::Capture(event) => self.capture_event(fl, event).await,
                 Action::Dial(dial) => fl.dial = Some(*dial),
                 Action::WriteUpstream { bytes, body } => {
+                    if let Some(leg) = &fl.h2_leg {
+                        let trailers = leg.buffered_end.clone();
+                        if follow.is_none() {
+                            follow =
+                                Box::pin(self.send_h2(fl, bytes[body].to_vec(), trailers)).await?;
+                        }
+                        fl.resp_since = self.cx.now();
+                        continue;
+                    }
                     // bn-g4f: originated bytes only while no stop reached them.
                     if let Some(ticket) = &fl.ticket {
                         if let Err(stopped) = ticket.check() {
@@ -1628,6 +2043,17 @@ where
                     }
                     if follow.is_none() {
                         follow = self.write_upstream(fl, &bytes).await?;
+                    }
+                    fl.resp_since = self.cx.now();
+                }
+                Action::FinishUpstreamH2(trailers) => {
+                    if follow.is_none() {
+                        follow = Box::pin(self.send_h2(
+                            fl,
+                            Vec::new(),
+                            Some(trailers.unwrap_or_default()),
+                        ))
+                        .await?;
                     }
                     fl.resp_since = self.cx.now();
                 }
@@ -1983,6 +2409,10 @@ where
         {
             fl.cause = Cause::Refused;
         }
+        if fl.h2_leg.is_some() {
+            Self::record_settled(cx, give_up, fl, event).await;
+            return;
+        }
         // bn-1mko: the request as sent holds what was written. While the
         // write in progress waits on the answer, its events wait too, and
         // (bn-ude1) so does a head not wholly on the socket, which a retry
@@ -2013,8 +2443,47 @@ where
         cx: &Cx,
         give_up: Duration,
         fl: &mut Flight<D::Stream>,
-        event: CaptureEvent,
+        mut event: CaptureEvent,
     ) {
+        if let Some(leg) = &mut fl.h2_leg {
+            let wire = leg.stream.sent();
+            match &mut event {
+                CaptureEvent::RequestHead(MessageKind::RequestSent, request) => {
+                    request.raw_head = WireBytes(wire.raw_head);
+                    if let Some(line) = &mut request.line {
+                        line.version = HttpVersion::from_bytes(b"HTTP/2");
+                    }
+                    for name in [b"connection".as_slice(), b"transfer-encoding", b"trailer"] {
+                        request.headers.remove_all(name);
+                    }
+                }
+                CaptureEvent::Chunk(MessageKind::RequestSent, data) => {
+                    data.truncate(wire.body_bytes.saturating_sub(leg.captured_body));
+                    leg.captured_body += data.len();
+                }
+                CaptureEvent::Body(body) if body.kind == MessageKind::RequestSent => {
+                    let observed = wire.body_bytes as u64;
+                    if body
+                        .observed_len
+                        .is_some_and(|expected| expected > observed)
+                        || !wire.body_done
+                    {
+                        body.observed_len = Some(observed);
+                        body.completeness = teapot_core::flow::Completeness::Interrupted;
+                        if !wire.body_done {
+                            body.trailers = None;
+                        }
+                        if let teapot_store::record::BodyContent::Bytes(bytes) = &mut body.content {
+                            bytes.truncate(wire.body_bytes);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let give_up = asupersync::time::sleep(cx.now(), give_up);
+            let _ = fl.bodies.record(&mut fl.recorder, event, give_up).await;
+            return;
+        }
         let event = fl.sent.settle(event);
         for event in fl.sent.take_tags().into_iter().chain(event) {
             let give_up = asupersync::time::sleep(cx.now(), give_up);
@@ -2091,7 +2560,7 @@ where
         // upstream, with the stop's words as a ticket cut gives them, so the
         // result tells it from a request refused after the stop.
         if let Some(send) = fl.job.take() {
-            let written = fl.leg.is_some() || fl.retried;
+            let written = fl.leg.is_some() || fl.h2_leg.is_some() || fl.retried;
             let stop = fl.ticket.as_ref().and_then(|t| t.interruption());
             reason = Some(stop.as_ref().map_or_else(
                 || "the job ended with the request in flight".to_owned(),

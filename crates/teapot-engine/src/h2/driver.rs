@@ -243,6 +243,13 @@ pub enum StreamEnd {
         /// Stable detail retained on the flow.
         reason: String,
     },
+    /// The peer's GOAWAY guarantees it did not process this stream.
+    Unprocessed {
+        /// Highest stream the peer may have processed.
+        last_stream_id: u32,
+        /// GOAWAY error code.
+        code: ErrorCode,
+    },
     /// The admission seam refused the initial head.
     Refused {
         /// Gate reason.
@@ -731,7 +738,7 @@ where
     /// # Errors
     /// The connection or stream is no longer open, or DATA arrived already.
     pub fn defer_receive_capacity(&mut self, stream_id: u32) -> Result<(), DriverError> {
-        self.ensure_open()?;
+        self.ensure_stream_io()?;
         self.connection
             .defer_stream_receive_window(stream_id)
             .map_err(local_protocol)
@@ -746,12 +753,12 @@ where
         stream_id: u32,
         bytes: u32,
     ) -> Result<(), DriverError> {
-        self.ensure_open()?;
+        self.ensure_stream_io()?;
         self.connection
             .release_stream_receive_capacity(stream_id, bytes)
             .map_err(local_protocol)?;
         self.flush_with(None, None).await?;
-        self.ensure_open()
+        self.ensure_stream_io()
     }
 
     /// DATA bytes that can be sent now without building a flow-controlled queue.
@@ -764,6 +771,18 @@ where
         }
     }
 
+    /// Whether the peer can accept another stream at this moment.
+    #[must_use]
+    pub fn has_request_capacity(&self) -> bool {
+        let limit = self
+            .connection
+            .remote_settings()
+            .max_concurrent_streams
+            .min(self.limits.max_concurrent_streams);
+        self.connection.state() == ConnectionState::Open
+            && self.connection.active_stream_count() < usize::try_from(limit).unwrap_or(usize::MAX)
+    }
+
     /// Open a locally initiated request stream. Server push is disabled.
     ///
     /// # Errors
@@ -773,6 +792,25 @@ where
         &mut self,
         headers: Vec<Header>,
         end_stream: bool,
+    ) -> Result<u32, DriverError> {
+        self.open_text_stream(headers, end_stream, None).await
+    }
+
+    pub(crate) async fn open_fields(
+        &mut self,
+        pseudo: Vec<Header>,
+        fields: &Headers,
+        end: bool,
+    ) -> Result<u32, DriverError> {
+        let (text, literals) = self.prepare_fields(pseudo, fields)?;
+        self.open_text_stream(text, end, literals).await
+    }
+
+    async fn open_text_stream(
+        &mut self,
+        headers: Vec<Header>,
+        end_stream: bool,
+        literals: Option<Bytes>,
     ) -> Result<u32, DriverError> {
         self.handshake().await?;
         self.ensure_open()?;
@@ -788,7 +826,10 @@ where
             .open_stream(headers, end_stream)
             .map_err(local_protocol)?;
         self.streams.entry(stream_id).or_default();
-        self.flush_with(None, None).await?;
+        self.literal_output = literals.map(|block| (stream_id, block));
+        let result = self.flush_with(None, None).await;
+        self.literal_output = None;
+        result?;
         Ok(stream_id)
     }
 
@@ -803,7 +844,7 @@ where
         headers: Vec<Header>,
         end_stream: bool,
     ) -> Result<(), DriverError> {
-        self.ensure_open()?;
+        self.ensure_stream_io()?;
         self.check_outbound_headers(&headers)?;
         self.connection
             .send_headers(stream_id, headers, end_stream)
@@ -812,7 +853,7 @@ where
             streaming.ended(stream_id, self.limits.max_concurrent_streams);
         }
         self.flush_with(None, None).await?;
-        self.ensure_open()
+        self.ensure_stream_io()
     }
 
     /// Emit translated fields with their original octets. When a value cannot
@@ -825,32 +866,51 @@ where
         fields: &Headers,
         end: bool,
     ) -> Result<(), DriverError> {
-        let mut text: Vec<_> = status
+        let pseudo = status
             .into_iter()
             .map(|s| Header::new(":status", s.to_string()))
             .collect();
-        let size = fields
-            .into_iter()
-            .fold(text.iter().map(Header::size).sum::<usize>(), |n, f| {
-                n.saturating_add(32 + f.name().len() + f.value().len())
-            });
-        self.check_outbound_size(size)?;
+        let (text, literals) = self.prepare_fields(pseudo, fields)?;
+        self.literal_output = literals.map(|block| (id, block));
+        let result = self.send_headers(id, text, end).await;
+        self.literal_output = None;
+        result
+    }
+
+    pub(crate) fn check_fields(
+        &self,
+        pseudo: &[Header],
+        fields: &Headers,
+    ) -> Result<(), DriverError> {
+        let initial = pseudo
+            .iter()
+            .map(Header::size)
+            .fold(0usize, usize::saturating_add);
+        let size = fields.into_iter().fold(initial, |n, f| {
+            n.saturating_add(32 + f.name().len() + f.value().len())
+        });
+        self.check_outbound_size(size)
+    }
+
+    fn prepare_fields(
+        &self,
+        mut text: Vec<Header>,
+        fields: &Headers,
+    ) -> Result<(Vec<Header>, Option<Bytes>), DriverError> {
+        self.check_fields(&text, fields)?;
         if fields
             .into_iter()
             .any(|f| std::str::from_utf8(f.value()).is_err())
         {
-            self.literal_output = Some((id, literal_fields(fields)));
-        } else {
-            for field in fields {
-                text.push(Header::new(
-                    std::str::from_utf8(field.name()).expect("validated ASCII name"),
-                    std::str::from_utf8(field.value()).expect("validated UTF-8 value"),
-                ));
-            }
+            return Ok((text, Some(literal_fields(fields))));
         }
-        let result = self.send_headers(id, text, end).await;
-        self.literal_output = None;
-        result
+        for field in fields {
+            text.push(Header::new(
+                std::str::from_utf8(field.name()).expect("validated ASCII name"),
+                std::str::from_utf8(field.value()).expect("validated UTF-8 value"),
+            ));
+        }
+        Ok((text, None))
     }
 
     /// Send one bounded DATA chunk.
@@ -864,7 +924,7 @@ where
         bytes: Bytes,
         end_stream: bool,
     ) -> Result<(), DriverError> {
-        self.ensure_open()?;
+        self.ensure_stream_io()?;
         let limit = usize::try_from(self.connection.local_settings().max_frame_size)
             .unwrap_or(raw::MAX_FRAME_PAYLOAD)
             .min(raw::MAX_FRAME_PAYLOAD);
@@ -897,7 +957,7 @@ where
             }
         }
         self.flush_with(None, None).await?;
-        self.ensure_open()
+        self.ensure_stream_io()
     }
 
     /// Send trailing headers and `END_STREAM`.
@@ -958,14 +1018,14 @@ where
         stream_id: u32,
         code: ErrorCode,
     ) -> Result<(), DriverError> {
-        self.ensure_open()?;
+        self.ensure_stream_io()?;
         self.connection.reset_stream(stream_id, code);
         if let Some(streaming) = &mut self.bounded_streaming {
             streaming.reset(stream_id);
         }
         self.streams.remove(&stream_id);
         self.flush_with(None, None).await?;
-        self.ensure_open()
+        self.ensure_stream_io()
     }
 
     /// Gracefully end the connection and classify it as local shutdown.
@@ -1577,11 +1637,9 @@ where
                 for stream_id in refused {
                     self.finish_stream(
                         stream_id,
-                        StreamEnd::Interrupted {
-                            code: Some(error_code),
-                            reason: format!(
-                                "peer GOAWAY boundary {last_stream_id} excludes stream"
-                            ),
+                        StreamEnd::Unprocessed {
+                            last_stream_id,
+                            code: error_code,
                         },
                     );
                 }
@@ -1938,6 +1996,13 @@ where
         Ok(())
     }
 
+    fn ensure_stream_io(&self) -> Result<(), DriverError> {
+        if self.terminal.is_none() && self.connection.state() == ConnectionState::Closing {
+            return Ok(());
+        }
+        self.ensure_open()
+    }
+
     fn check_outbound_headers(&self, headers: &[Header]) -> Result<(), DriverError> {
         let total = headers
             .iter()
@@ -1948,7 +2013,10 @@ where
     }
 
     fn check_outbound_size(&self, total: usize) -> Result<(), DriverError> {
-        let limit = usize::try_from(self.limits.max_header_list_bytes).unwrap_or(usize::MAX);
+        let limit =
+            self.limits
+                .max_header_list_bytes
+                .min(self.connection.remote_settings().max_header_list_size) as usize;
         if total > limit {
             return Err(DriverError::OutputTooLarge { got: total, limit });
         }

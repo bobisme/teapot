@@ -273,6 +273,20 @@ pub enum SendError {
         /// What was refused, address by address.
         message: String,
     },
+    /// GOAWAY excluded this stream, so the peer did not process it.
+    #[error(
+        "HTTP/2 stream {stream_id} was unprocessed (GOAWAY last stream {last_stream_id}, {code}); flow {flow:?}"
+    )]
+    H2Unprocessed {
+        /// The attempted stream.
+        stream_id: u32,
+        /// The highest stream the peer may have processed.
+        last_stream_id: u32,
+        /// The peer's GOAWAY reason code.
+        code: asupersync::http::h2::ErrorCode,
+        /// The recorded flow, when capture was available.
+        flow: Option<FlowId>,
+    },
     /// The connection could not be made (nothing refused it: unreachable,
     /// unresolved, timed out, TLS failed). Nothing was written.
     #[error("{0}")]
@@ -345,7 +359,7 @@ const ADDRESS_REFUSED: &str = "address-refused";
 
 /// The address refusal codes the connector can report, as static text for
 /// the command's `reason`. An unknown code reads as [`ADDRESS_REFUSED`].
-fn static_code(code: &str) -> &'static str {
+pub(super) fn static_code(code: &str) -> &'static str {
     use hallpass::RefusalCode as H;
     const KNOWN: [hallpass::RefusalCode; 10] = [
         H::NotYetValid,
@@ -400,6 +414,7 @@ impl From<&SendError> for CommandError {
             SendError::AddressRefused { code, message } => {
                 Self::refused(code, message.clone()).with_fix("teapot pass show")
             }
+            SendError::H2Unprocessed { .. } => Self::system("h2-unprocessed", error.to_string()),
             SendError::Connect(_) => Self::system("connect-failed", error.to_string()),
         }
     }

@@ -37,6 +37,11 @@ expression: pretty(schema)
             },
             "type": "array"
           },
+          "http2": {
+            "default": false,
+            "description": "Offer HTTP/2 when connecting over TLS, with HTTP/1.1 fallback.",
+            "type": "boolean"
+          },
           "method": {
             "default": null,
             "description": "The method (`GET`, `POST`, ...), as written on the wire. With\n`--raw-file` there is no method: give only the URL.",

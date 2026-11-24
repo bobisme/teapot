@@ -164,6 +164,8 @@ pub struct Send {
     pub label: String,
     /// Redirects to follow (0: none; at most [`MAX_FOLLOW`]).
     pub follow: u8,
+    /// Offer native HTTP/2 on eligible TLS connections.
+    pub http2: bool,
     /// Tags put on every flow the send records (`script:<name>` for
     /// `t.http.send`, bn-33ca). Empty for the commands.
     pub tags: Vec<String>,
@@ -345,6 +347,7 @@ impl Send {
             kind: WorkKind::Replay,
             label,
             follow: 0,
+            http2: false,
             tags: Vec::new(),
             keep_answer: false,
             job: None,
@@ -470,6 +473,29 @@ pub(crate) struct Leg<'a> {
     /// bn-ubh3: the race's place for this request: its last byte is held
     /// until every request of the race is staged ([`hold`]).
     pub(crate) hold: Option<&'a hold::HoldSlot>,
+    pub(crate) offer: UpstreamOffer,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum UpstreamOffer {
+    Http1,
+    Http2OrHttp1,
+}
+
+impl UpstreamOffer {
+    const fn allows_http2(self) -> bool {
+        matches!(self, Self::Http2OrHttp1)
+    }
+}
+
+impl From<bool> for UpstreamOffer {
+    fn from(http2: bool) -> Self {
+        if http2 {
+            Self::Http2OrHttp1
+        } else {
+            Self::Http1
+        }
+    }
 }
 
 /// A send ready to go: its bytes, and the request records. `Debug` shows
@@ -706,7 +732,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             None => work,
         };
         let ticket = self.window.admit(work, self.settings.time.needed())?;
-        let permit = self.permit(&prepared, &send.destination, &provenance)?;
+        let permit = self.permit(&prepared, &send.destination, &provenance, send.http2.into())?;
         Ok(Checked {
             send,
             base,
@@ -749,7 +775,9 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             session: send.session.as_ref(),
             resend: send.resend_if_unknown,
             hold: hold.as_ref(),
+            offer: UpstreamOffer::from(send.http2 && hold.is_none()),
         };
+        let ticket = Arc::new(ticket);
         let hop = Box::pin(self.exchange(cx, &leg, &ticket, &mut units, &permit)).await?;
         drop(ticket);
         if hold.is_some() {
@@ -896,17 +924,26 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         prepared: &Prepared,
         destination: &Destination,
         provenance: &FlowProvenance,
+        offer: UpstreamOffer,
     ) -> Result<Permit, SendError> {
         let facts = ConnectionFacts::default();
         let permit = if prepared.raw {
             self.gate.permit_raw(&prepared.bytes, destination, &facts)
         } else {
-            self.gate.permit_for(&GateQuery {
+            let query = GateQuery {
                 request: &prepared.given,
                 destination,
                 provenance,
                 facts: &facts,
-            })
+            };
+            if offer.allows_http2() && destination.scheme == teapot_core::flow::Scheme::Https {
+                let headers =
+                    crate::h2::upstream::request_headers(&prepared.sent, destination.scheme)
+                        .map_err(|reason| SendError::Unsendable(reason.to_owned()))?;
+                self.gate.permit_h2(&query, headers.authority().as_bytes())
+            } else {
+                self.gate.permit_for(&query)
+            }
         };
         permit.map_err(SendError::gate)
     }
@@ -920,14 +957,14 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         leg: &Leg<'_>,
         units: &mut Option<Units>,
         reserve: u32,
-    ) -> Result<(Ticket, Permit), SendError> {
+    ) -> Result<(Arc<Ticket>, Permit), SendError> {
         let work = Work::new(send.kind, send.label.clone());
         let work = match send.job {
             Some(job) => work.in_job(job),
             None => work,
         };
         let ticket = self.window.admit(work, self.settings.time.needed())?;
-        let permit = self.permit(leg.prepared, leg.destination, leg.provenance)?;
+        let permit = self.permit(leg.prepared, leg.destination, leg.provenance, leg.offer)?;
         if units.as_ref().is_none_or(|u| u.left() == 0) {
             let draw = Draw::units(u64::from(reserve));
             // bn-1woy: a job's send draws in the job, so an exhausted
@@ -935,7 +972,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             let draw = send.job.map_or(draw, |job| draw.in_job(job));
             *units = Some(self.units_for(cx, send, leg.destination, draw).await?);
         }
-        Ok((ticket, permit))
+        Ok((Arc::new(ticket), permit))
     }
 
     /// Step 4's units for one request of `send` to `destination`: `draw`
@@ -999,6 +1036,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             session: send.session.as_ref(),
             resend: send.resend_if_unknown,
             hold: None,
+            offer: UpstreamOffer::from(send.http2),
         };
         let hop = self.leg(cx, send, &first, units, reserve).await?;
         Ok(self.follow(cx, send, prepared, hop).await)
@@ -1044,6 +1082,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 session: send.session.as_ref(),
                 resend: send.resend_if_unknown,
                 hold: None,
+                offer: UpstreamOffer::from(send.http2),
             };
             let hop = self.leg(cx, send, &leg, &mut None, 1).await;
             match hop {
@@ -1098,8 +1137,8 @@ pub struct EngineStart<'a> {
 /// It checks with the engine's gate, window and allocator, records to its
 /// store, and connects through its own connector (the loop guard and the
 /// gate in front, upstream TLS with the system roots, the `[proxy]` connect
-/// timeout). Its connections are never pooled (module docs), so the pass
-/// watch has nothing of it to flush.
+/// timeout). Opt-in HTTP/2 streams share a native connection pool, with
+/// fresh pass and scope checks immediately before each stream opens.
 #[must_use]
 pub fn start(parts: &EngineStart<'_>) -> EngineReplay {
     use crate::dispatch::ConnSettings;
@@ -1139,7 +1178,8 @@ pub fn start(parts: &EngineStart<'_>) -> EngineReplay {
             upstream_timeout: proxy.upstream_connect_timeout,
             ..ConnSettings::new(proxy.header_timeout, proxy.idle_timeout)
         },
-    );
+    )
+    .with_h2_limits(crate::h2::driver::Limits::from_proxy(proxy));
     ReplayClient::new(ReplayParts {
         connector: Arc::new(connector),
         gate: parts.gate.clone(),

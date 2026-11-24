@@ -97,14 +97,37 @@ impl Gate {
     ///
     /// The refusal, counted.
     pub fn permit_for(&self, query: &GateQuery<'_>) -> Result<Permit, Refusal> {
+        self.permit_for_wire(query, None)
+    }
+
+    /// Admit the request together with the exact authority to be encoded.
+    ///
+    /// # Errors
+    ///
+    /// The refusal, counted.
+    pub fn permit_h2(&self, query: &GateQuery<'_>, authority: &[u8]) -> Result<Permit, Refusal> {
+        self.permit_for_wire(query, Some(authority))
+    }
+
+    fn permit_for_wire(
+        &self,
+        query: &GateQuery<'_>,
+        authority: Option<&[u8]>,
+    ) -> Result<Permit, Refusal> {
         let facts = judged_facts(query.facts, destination_moved(query));
         let query = GateQuery {
             facts: &facts,
             ..*query
         };
-        let extraction = extract_names(query.request, query.facts);
-        let permit = self.check_request(&extraction, query.provenance.policy())?;
+        let mut extraction = extract_names(query.request, query.facts);
+        if let Some(authority) = authority {
+            extraction.include_h2_authority(authority);
+        }
+        let mut permit = self.check_request(&extraction, query.provenance.policy())?;
         self.scope_check(&query, &extraction)?;
+        if let Some(authority) = authority {
+            permit.bind_h2_authority(authority);
+        }
         Ok(permit)
     }
 
@@ -118,7 +141,15 @@ impl Gate {
     ///
     /// The refusal, counted.
     pub fn permit_checked(&self, query: &GateQuery<'_>) -> Result<Permit, Refusal> {
-        let permit = self.permit_for(query)?;
+        self.permit_checked_for_wire(query, None)
+    }
+
+    pub(crate) fn permit_checked_for_wire(
+        &self,
+        query: &GateQuery<'_>,
+        authority: Option<&[u8]>,
+    ) -> Result<Permit, Refusal> {
+        let permit = self.permit_for_wire(query, authority)?;
         if self.is_bound() {
             self.destination_rule(query, &permit)?;
         }

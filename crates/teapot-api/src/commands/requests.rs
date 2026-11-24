@@ -56,6 +56,9 @@ pub struct RequestsSendArgs {
     /// `--header` or `--set`.
     #[serde(default)]
     pub raw_file: Option<String>,
+    /// Offer HTTP/2 when connecting over TLS, with HTTP/1.1 fallback.
+    #[serde(default)]
+    pub http2: bool,
     /// Follow up to this many redirects (0: none, at most 20). Each hop is
     /// checked and spends a unit like the first request.
     #[serde(default)]
@@ -229,7 +232,7 @@ impl Command for RequestsSend {
              correction, to the scheme, host and port of the URL; a Host \
              header inside the bytes is checked against scope like any other \
              name, and the global `--raw` (unescaped output) is a different \
-             flag. `--follow N` follows up to N redirects, each checked. \
+             flag. `--http2` offers HTTP/2 over TLS with HTTP/1.1 fallback. `--follow N` follows up to N redirects, each checked. \
              `--timeout SECS` bounds the wait for the response. `--dry-run` \
              shows the request and what scope would say (`would_refuse`), and sends \
              nothing and spends nothing; the pass is not consulted. If the connection is lost \
@@ -295,6 +298,7 @@ impl Command for RequestsSend {
             ArgHint::flag("set")
                 .redact(Redaction::Set).value_name("LOCATION:PATH=VALUE")
                 .path(PathForm::SetAtFile),
+            ArgHint::flag("http2"),
             ArgHint::flag("raw_file")
                 .value_name("FILE")
                 .hint(ValueHint::FilePath)

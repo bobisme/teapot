@@ -60,6 +60,7 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::{Pin, pin};
@@ -87,6 +88,7 @@ use super::proxy::{UpstreamProxy, open_tunnel};
 use super::resolve::{Resolve, ResolveError};
 use crate::clock::SharedClock;
 use crate::gate::decide::Permit;
+use crate::h2::{driver::Limits as H2Limits, upstream as h2};
 use crate::tls::client_config::UpstreamTls;
 use crate::tls::verify::InsecurePolicy;
 
@@ -367,6 +369,9 @@ pub enum ConnectErrorKind {
     /// The final HTTP head could not be represented for the selected transport.
     #[error("the HTTP request head cannot be forwarded")]
     BackendRequest,
+    /// The negotiated HTTP/2 connection owner could not start.
+    #[error("cannot start HTTP/2 upstream driver: {0}")]
+    H2Driver(String),
     /// The selected transport is absent in this build or mode.
     #[error("upstream backend '{0}' is unavailable")]
     BackendUnavailable(UpstreamBackend),
@@ -552,6 +557,7 @@ pub struct CheckedRequest<'a> {
     proxy_hops: Vec<Option<ProxyHop>>,
     tls: Option<TlsParams>,
     use_pool: bool,
+    h2_authority: Option<&'a str>,
     start: Time,
     limit: Duration,
     backend: UpstreamBackend,
@@ -608,6 +614,7 @@ impl<'a> CheckedRequest<'a> {
                 addr,
                 destination,
                 tls: self.tls,
+                h2_authority: None,
                 proxy: None,
             },
         }
@@ -666,6 +673,26 @@ pub struct ConnectorParts<R, D> {
     pub settings: ConnectorSettings,
 }
 
+pub(crate) enum Negotiated<S> {
+    Http1(Connected<S>),
+    Http2(H2Connected),
+}
+
+impl<S> Negotiated<S> {
+    fn http1(self) -> Connected<S> {
+        match self {
+            Self::Http1(connected) => connected,
+            Self::Http2(_) => unreachable!("the caller only offered HTTP/1"),
+        }
+    }
+}
+
+pub(crate) struct H2Connected {
+    connection: h2::Connection,
+    key: PoolKey,
+    pub record: ConnectRecord,
+}
+
 type PoolOf<D> = Pool<UpstreamStream<<D as Dial>::Stream>, Option<TlsRecord>>;
 
 /// The upstream connector (see the module docs).
@@ -682,7 +709,11 @@ struct NativeBackend<D: Dial> {
     tls: Option<UpstreamTls>,
     insecure: InsecurePolicy,
     pool: PoolOf<D>,
+    h2_pool: Pool<h2::Connection, Option<TlsRecord>>,
+    h2_dials: [asupersync::sync::Semaphore; 64],
+    clock: SharedClock,
     settings: ConnectorSettings,
+    h2_limits: H2Limits,
     proxy: Option<UpstreamProxy>,
 }
 
@@ -723,8 +754,12 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
                 dialer: parts.dialer,
                 tls: parts.tls,
                 insecure: parts.insecure,
-                pool: Pool::new(parts.clock, parts.settings.pool),
+                pool: Pool::new(parts.clock.clone(), parts.settings.pool),
+                h2_pool: Pool::new(parts.clock.clone(), parts.settings.pool),
+                h2_dials: std::array::from_fn(|_| asupersync::sync::Semaphore::new(1)),
+                clock: parts.clock,
                 settings: parts.settings,
+                h2_limits: H2Limits::default(),
                 proxy: None,
             },
             choice: Arc::default(),
@@ -750,6 +785,16 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
     #[must_use]
     pub const fn pool(&self) -> &PoolOf<D> {
         &self.native.pool
+    }
+
+    pub(crate) const fn with_h2_limits(mut self, limits: H2Limits) -> Self {
+        self.native.h2_limits = limits;
+        self
+    }
+
+    pub(crate) fn flush_disallowed(&self, gate: &crate::gate::Gate) {
+        gate.flush_disallowed(&self.native.pool);
+        gate.flush_disallowed(&self.native.h2_pool);
     }
 
     /// Shares host selection with the engine's other connectors.
@@ -783,6 +828,83 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         use_pool: bool,
     ) -> Result<Connected<D::Stream>, ConnectError> {
         Box::pin(self.run(cx, target, use_pool, Some(permit), Some(request), purpose)).await
+    }
+
+    /// Offers HTTP/2 over checked TLS, falling back to HTTP/1 when selected.
+    pub(crate) async fn negotiate_h2(
+        &self,
+        cx: &Cx,
+        target: &Target,
+        permit: &Permit,
+        request: &Request,
+        authority: &str,
+    ) -> Result<Negotiated<D::Stream>, ConnectError> {
+        if !permit.covers_h2_authority(authority.as_bytes()) {
+            return Err(fail(
+                ConnectErrorKind::BackendRequest,
+                ConnectRecord::new(target.clone()),
+                Duration::ZERO,
+            ));
+        }
+        Box::pin(
+            self.run_negotiated(
+                cx,
+                target,
+                target.needs_tls(),
+                Some(permit),
+                Some(RequestHead::Prepared(request)),
+                Purpose::Http,
+                (target.needs_tls()
+                    && self.choice.for_host(&target.host) == UpstreamBackend::Native)
+                    .then_some(authority),
+            ),
+        )
+        .await
+    }
+
+    pub(crate) async fn open_h2(
+        &self,
+        cx: &Cx,
+        connected: &H2Connected,
+        request: h2::Request,
+        admission: h2::StreamAdmission,
+    ) -> Result<h2::ResponseStream, h2::Failure> {
+        let key = &connected.key;
+        let Some(candidate) = connected
+            .record
+            .candidates
+            .iter()
+            .find(|c| c.addr == key.addr)
+        else {
+            return Err(h2::Failure::Unopened);
+        };
+        let proxy_source = key.proxy.as_ref().and_then(|hop| {
+            connected
+                .record
+                .via
+                .as_ref()?
+                .candidates
+                .iter()
+                .find(|candidate| candidate.addr == hop.addr)
+                .map(|candidate| candidate.source)
+        });
+        if key.proxy.is_some() && proxy_source.is_none() {
+            return Err(h2::Failure::Unopened);
+        }
+        connected
+            .connection
+            .open(
+                cx,
+                request,
+                h2::Authorization {
+                    admit: self.admit.clone(),
+                    key: key.clone(),
+                    source: candidate.source,
+                    proxy_source,
+                    stream: admission,
+                },
+            )
+            .await
     }
 
     /// Connects to `target`, reusing an idle connection for an admitted
@@ -855,7 +977,6 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         self.native.pool.put(conn.key, conn.stream, conn.record.tls)
     }
 
-    #[allow(clippy::too_many_lines)] // the five steps read best in one place
     async fn run(
         &self,
         cx: &Cx,
@@ -865,6 +986,22 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         request: Option<RequestHead<'_>>,
         purpose: Purpose,
     ) -> Result<Connected<D::Stream>, ConnectError> {
+        Box::pin(self.run_negotiated(cx, target, use_pool, permit, request, purpose, None))
+            .await
+            .map(Negotiated::http1)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    async fn run_negotiated(
+        &self,
+        cx: &Cx,
+        target: &Target,
+        use_pool: bool,
+        permit: Option<&Permit>,
+        request: Option<RequestHead<'_>>,
+        purpose: Purpose,
+        h2_authority: Option<&str>,
+    ) -> Result<Negotiated<D::Stream>, ConnectError> {
         let start = cx.now();
         let elapsed = || since(start, cx.now());
         let overall = self.native.settings.overall_timeout;
@@ -948,7 +1085,9 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         };
 
         let selected = self.choice.for_host(&target.host);
-        if selected != UpstreamBackend::Native && purpose != Purpose::Http {
+        if selected != UpstreamBackend::Native
+            && (purpose != Purpose::Http || h2_authority.is_some())
+        {
             let kind = ConnectErrorKind::NativeRequired { purpose, selected };
             return Err(fail(kind, record, elapsed()));
         }
@@ -1053,13 +1192,17 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
             proxy_hops: via,
             tls: tls_params,
             use_pool,
+            h2_authority,
             start,
             limit: overall,
             backend: selected,
             record,
         };
         if selected == UpstreamBackend::Native {
-            return backend.open(cx, checked).await;
+            if h2_authority.is_some() {
+                return Box::pin(self.native.open_native(cx, checked)).await;
+            }
+            return backend.open(cx, checked).await.map(Negotiated::Http1);
         }
 
         let remaining = checked.remaining(cx);
@@ -1075,7 +1218,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
             return Err(fail(timed_out(), record, elapsed()));
         }
         match asupersync::time::timeout(cx.now(), remaining, backend.open(cx, checked)).await {
-            Ok(result) => result,
+            Ok(result) => result.map(Negotiated::Http1),
             Err(_) if cx.is_cancel_requested() => {
                 Err(fail(ConnectErrorKind::Cancelled, record, elapsed()))
             }
@@ -1086,7 +1229,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
 
 impl<D: Dial> Backend<D::Stream> for NativeBackend<D> {
     fn open<'a>(&'a self, cx: &'a Cx, checked: CheckedRequest<'a>) -> BackendOpen<'a, D::Stream> {
-        Box::pin(self.open_native(cx, checked))
+        Box::pin(async move { self.open_native(cx, checked).await.map(Negotiated::http1) })
     }
 }
 
@@ -1096,7 +1239,7 @@ impl<D: Dial> NativeBackend<D> {
         &self,
         cx: &Cx,
         checked: CheckedRequest<'_>,
-    ) -> Result<Connected<D::Stream>, ConnectError> {
+    ) -> Result<Negotiated<D::Stream>, ConnectError> {
         let CheckedRequest {
             target,
             first,
@@ -1104,6 +1247,7 @@ impl<D: Dial> NativeBackend<D> {
             proxy_hops: via,
             tls: tls_params,
             use_pool,
+            h2_authority,
             start,
             limit: overall,
             mut record,
@@ -1120,8 +1264,37 @@ impl<D: Dial> NativeBackend<D> {
                 addr,
                 destination: destination.clone(),
                 tls: tls_params,
+                h2_authority: h2_authority.map(str::to_owned),
                 proxy,
             };
+
+        // Serialize first connection creation for the same target. This
+        // guard ends before any request is submitted or frames are read.
+        let _opening = if h2_authority.is_some() && use_pool {
+            let mut hash = DefaultHasher::new();
+            target.hash(&mut hash);
+            let slot = usize::try_from(hash.finish() % self.h2_dials.len() as u64)
+                .expect("bounded stripe index");
+            let limit = overall.saturating_sub(elapsed());
+            match asupersync::time::timeout(cx.now(), limit, self.h2_dials[slot].acquire(cx, 1))
+                .await
+            {
+                Ok(Ok(guard)) => Some(guard),
+                Ok(Err(_)) => return Err(fail(ConnectErrorKind::Cancelled, record, elapsed())),
+                Err(_) => {
+                    return Err(fail(
+                        ConnectErrorKind::TimedOut {
+                            target: label,
+                            after: overall,
+                        },
+                        record,
+                        elapsed(),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
 
         // 3. Pool, under the keys of admitted addresses only (and, through
         // a proxy, of its admitted addresses only). `via` holds only the
@@ -1132,6 +1305,24 @@ impl<D: Dial> NativeBackend<D> {
             for (addr, destination) in allowed.clone() {
                 for hop in &via {
                     let key = key_for(*addr, destination, hop.clone());
+                    if h2_authority.is_some()
+                        && let Some((connection, tls)) =
+                            self.h2_pool.shared(&key, h2::Connection::accepts_streams)
+                    {
+                        record.connected = Some(*addr);
+                        record.destination.clone_from(destination);
+                        record.reused = true;
+                        record.tls = tls;
+                        if let Some(rec) = record.via.as_mut() {
+                            rec.used = hop.as_ref().map(|h| h.addr);
+                        }
+                        record.elapsed = elapsed();
+                        return Ok(Negotiated::Http2(H2Connected {
+                            connection,
+                            key,
+                            record,
+                        }));
+                    }
                     if let Some(idle) = self.pool.take_live(&key) {
                         record.connected = Some(*addr);
                         record.destination.clone_from(destination);
@@ -1141,12 +1332,12 @@ impl<D: Dial> NativeBackend<D> {
                             rec.used = hop.as_ref().map(|h| h.addr);
                         }
                         record.elapsed = elapsed();
-                        return Ok(Connected {
+                        return Ok(Negotiated::Http1(Connected {
                             stream: idle.stream,
                             record,
                             backend: UpstreamBackend::Native,
                             key,
-                        });
+                        }));
                     }
                 }
             }
@@ -1261,7 +1452,7 @@ impl<D: Dial> NativeBackend<D> {
         mut record: ConnectRecord,
         key: PoolKey,
         start: Time,
-    ) -> Result<Connected<D::Stream>, ConnectError> {
+    ) -> Result<Negotiated<D::Stream>, ConnectError> {
         let elapsed = || since(start, cx.now());
         let overall = self.settings.overall_timeout;
         let label = target.to_string();
@@ -1271,7 +1462,7 @@ impl<D: Dial> NativeBackend<D> {
                     .handshake(
                         cx,
                         tls,
-                        params.insecure,
+                        (params.insecure, key.h2_authority.is_some()),
                         target,
                         transport,
                         overall.saturating_sub(elapsed()),
@@ -1280,6 +1471,35 @@ impl<D: Dial> NativeBackend<D> {
                 {
                     Ok((stream, tls_record)) => {
                         record.tls = Some(tls_record);
+                        if stream.alpn_protocol() == Some(b"h2") {
+                            record.elapsed = elapsed();
+                            let connection = match h2::Connection::spawn(
+                                cx,
+                                stream,
+                                self.h2_limits,
+                                self.clock.clone(),
+                                self.settings.pool.idle_timeout,
+                            ) {
+                                Ok(connection) => connection,
+                                Err(error) => {
+                                    return Err(fail(
+                                        ConnectErrorKind::H2Driver(error.to_string()),
+                                        record,
+                                        elapsed(),
+                                    ));
+                                }
+                            };
+                            self.h2_pool.put_live(
+                                key.clone(),
+                                connection.clone(),
+                                record.tls.clone(),
+                            );
+                            return Ok(Negotiated::Http2(H2Connected {
+                                connection,
+                                key,
+                                record,
+                            }));
+                        }
                         UpstreamStream::Tls(Box::new(stream))
                     }
                     Err(failed) => {
@@ -1303,12 +1523,12 @@ impl<D: Dial> NativeBackend<D> {
             _ => UpstreamStream::Plain(transport),
         };
         record.elapsed = elapsed();
-        Ok(Connected {
+        Ok(Negotiated::Http1(Connected {
             stream,
             record,
             key,
             backend: UpstreamBackend::Native,
-        })
+        }))
     }
 
     /// bn-24i0: dials the proxy's admitted addresses in order until one
@@ -1440,7 +1660,7 @@ impl<D: Dial> NativeBackend<D> {
         &self,
         cx: &Cx,
         tls: &UpstreamTls,
-        insecure: bool,
+        (insecure, http2): (bool, bool),
         target: &Target,
         transport: D::Stream,
         remaining: Duration,
@@ -1455,7 +1675,7 @@ impl<D: Dial> NativeBackend<D> {
             return Err(Box::new((Handshake::TimedOut, None)));
         }
         let sni = target.name().map(|n| n.as_str().to_owned());
-        let (config, slot) = tls.for_connection(insecure);
+        let (config, slot) = tls.for_connection_with_http2(insecure, http2);
         let connector = TlsConnector::new(config);
         let handshake = pin!(connector.connect_with_cx(cx, &server_name, transport));
         let result = asupersync::time::timeout(cx.now(), remaining, handshake).await;
