@@ -298,6 +298,10 @@ impl SendError {
                     .unwrap_or(ADDRESS_REFUSED);
                 Self::AddressRefused { code, message }
             }
+            ConnectErrorKind::NativeRequired { .. } => Self::AddressRefused {
+                code: "native-required",
+                message,
+            },
             ConnectErrorKind::EgressBlocked { .. } => Self::AddressRefused {
                 code: EGRESS_BLOCKED,
                 message,

@@ -62,7 +62,8 @@ use crate::pipeline::capture::{BodyRecord, CaptureEvent, FlowFinal};
 use crate::pipeline::gate::UNBOUND_TAG;
 use crate::stop::{Interruption, Ticket};
 use crate::stream::{read_some, write_all};
-use crate::upstream::connector::{Target, TlsRecord};
+use crate::upstream::backend::Purpose;
+use crate::upstream::connector::{RequestHead, Target, TlsRecord};
 use crate::upstream::dial::Dial;
 use crate::upstream::resolve::Resolve;
 
@@ -257,10 +258,22 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             }
         })?;
         let started = cx.now();
-        let mut connected = match ticket
-            .cut(cx, self.connector.connect_fresh_for(cx, &target, permit))
-            .await
-        {
+        let purpose = if prepared.raw {
+            Purpose::Raw
+        } else if hold.is_some() {
+            Purpose::Race
+        } else {
+            Purpose::Http
+        };
+        let connect = self.connector.connect_request(
+            cx,
+            &target,
+            permit,
+            RequestHead::Prepared(&prepared.sent),
+            purpose,
+            false,
+        );
+        let mut connected = match ticket.cut(cx, connect).await {
             Err(interruption) => {
                 if let Some(hold) = hold {
                     hold.fail(format!("stopped ({})", interruption.reason));
@@ -302,6 +315,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         let now = self.clock.now_utc();
         let facts = ConnectionFacts {
             server_addr: Some(connected.addr()),
+            upstream_backend: Some(connected.backend()),
             server_tls: connected
                 .record
                 .tls

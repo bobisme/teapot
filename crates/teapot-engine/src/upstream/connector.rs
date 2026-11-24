@@ -58,6 +58,7 @@
 //!
 //! Owner: bn-3as.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -70,11 +71,14 @@ use asupersync::Cx;
 use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
 use asupersync::tls::{TlsConnector, TlsError, TlsStream};
 use asupersync::types::Time;
+use teapot_core::codec::serialize::{Forwarding, Message, write_head};
 use teapot_core::flow::connection::{
-    CertificateDer as FlowCert, Scheme, ServerTls, TlsFacts, Verification,
+    CertificateDer as FlowCert, Scheme, ServerTls, TlsFacts, UpstreamBackend, Verification,
 };
+use teapot_core::flow::{Request, WireBytes};
 use teapot_core::names::canonical::{CanonicalName, WireHost};
 
+use super::backend::{Backend, BackendChoice, BackendOpen, Purpose};
 use super::dial::{Dial, DialError};
 use super::egress::{Egress, classify_dial, resolve_message};
 use super::gate_hook::{Admission, Admit, Candidate, CandidateSource};
@@ -360,6 +364,20 @@ pub enum ConnectErrorKind {
     /// The wire host is of a kind the connector does not know.
     #[error("unsupported host form")]
     UnsupportedHost,
+    /// The final HTTP head could not be represented for the selected transport.
+    #[error("the HTTP request head cannot be forwarded")]
+    BackendRequest,
+    /// The selected transport is absent in this build or mode.
+    #[error("upstream backend '{0}' is unavailable")]
+    BackendUnavailable(UpstreamBackend),
+    /// This send must stay on the native wire.
+    #[error("{purpose} requires the native upstream backend; this host selects '{selected}'")]
+    NativeRequired {
+        /// The kind of send.
+        purpose: Purpose,
+        /// The configured transport.
+        selected: UpstreamBackend,
+    },
     /// The TLS handshake failed (the record has the chain and verdict).
     #[error("TLS to {target} failed: {reason}")]
     Tls {
@@ -498,9 +516,16 @@ pub struct Connected<S> {
     /// What happened.
     pub record: ConnectRecord,
     key: PoolKey,
+    backend: UpstreamBackend,
 }
 
 impl<S> Connected<S> {
+    /// The backend that opened this stream.
+    #[must_use]
+    pub const fn backend(&self) -> UpstreamBackend {
+        self.backend
+    }
+
     /// The pool key this connection is filed under when released.
     #[must_use]
     pub const fn key(&self) -> &PoolKey {
@@ -511,6 +536,115 @@ impl<S> Connected<S> {
     #[must_use]
     pub const fn addr(&self) -> SocketAddr {
         self.key.addr
+    }
+}
+
+/// A checked candidate and the pass destination that admitted it.
+type Allowed = (SocketAddr, Option<String>);
+
+/// The request and its dial inputs, issued by the connector after admission.
+/// The request head can contain credentials and deliberately has no `Debug`.
+pub struct CheckedRequest<'a> {
+    target: &'a Target,
+    request: Option<&'a Request>,
+    first: Allowed,
+    remaining: Vec<Allowed>,
+    proxy_hops: Vec<Option<ProxyHop>>,
+    tls: Option<TlsParams>,
+    use_pool: bool,
+    start: Time,
+    limit: Duration,
+    backend: UpstreamBackend,
+    record: ConnectRecord,
+}
+
+impl<'a> CheckedRequest<'a> {
+    /// The admitted destination address. A backend must never resolve the name.
+    #[must_use]
+    pub const fn addr(&self) -> SocketAddr {
+        self.first.0
+    }
+
+    /// The checked target, including the original canonical TLS name.
+    #[must_use]
+    pub const fn target(&self) -> &'a Target {
+        self.target
+    }
+
+    /// The final HTTP request head, if present. The HTTP/1 adapter streams the body.
+    #[must_use]
+    pub const fn request(&self) -> Option<&'a Request> {
+        self.request
+    }
+
+    /// The remaining portion of the original connect deadline.
+    #[must_use]
+    pub fn remaining(&self, cx: &Cx) -> Duration {
+        self.limit.saturating_sub(since(self.start, cx.now()))
+    }
+
+    /// Returns a stream to the checked address and attributes it to the selected
+    /// backend. An alternate backend connection is never put in the native pool.
+    #[must_use]
+    pub fn connected<S>(
+        mut self,
+        cx: &Cx,
+        stream: UpstreamStream<S>,
+        tls: Option<TlsRecord>,
+    ) -> Connected<S> {
+        let (addr, destination) = self.first;
+        self.record.connected = Some(addr);
+        self.record.destination.clone_from(&destination);
+        self.record.tls = tls;
+        self.record.elapsed = since(self.start, cx.now());
+        Connected {
+            stream,
+            record: self.record,
+            backend: self.backend,
+            key: PoolKey {
+                scheme: self.target.scheme,
+                host: self.target.host.clone(),
+                port: self.target.port,
+                addr,
+                destination,
+                tls: self.tls,
+                proxy: None,
+            },
+        }
+    }
+}
+
+/// How to build the head an alternate backend receives. Replay has already
+/// normalized it. The relay only needs to write a head early for an alternate.
+pub(crate) enum RequestHead<'a> {
+    Prepared(&'a Request),
+    Relay(&'a Request, Forwarding),
+}
+
+impl<'a> RequestHead<'a> {
+    const fn original(&self) -> &'a Request {
+        match self {
+            Self::Prepared(request) | Self::Relay(request, _) => request,
+        }
+    }
+
+    fn for_alternate(self) -> Option<Cow<'a, Request>> {
+        match self {
+            Self::Prepared(request) => Some(Cow::Borrowed(request)),
+            Self::Relay(request, forwarding) => {
+                let mut request = request.clone();
+                crate::websocket::handshake::strip_extension_offer(&mut request.headers);
+                let message = Message::of_request(&request).ok()?;
+                let mut head = Vec::new();
+                let written = write_head(&message, &forwarding, &mut head).ok()?;
+                request.line.as_mut()?.target = WireBytes(written.target?);
+                request.headers = written.headers;
+                request.raw_head = WireBytes(head);
+                request.body = None;
+                request.trailers = None;
+                Some(Cow::Owned(request))
+            }
+        }
     }
 }
 
@@ -537,22 +671,30 @@ type PoolOf<D> = Pool<UpstreamStream<<D as Dial>::Stream>, Option<TlsRecord>>;
 /// The upstream connector (see the module docs).
 pub struct Connector<R, D: Dial> {
     resolver: Arc<R>,
-    dialer: Arc<D>,
     admit: Arc<dyn Admit>,
+    native: NativeBackend<D>,
+    choice: Arc<BackendChoice>,
+    alternate: Option<Arc<dyn Backend<D::Stream>>>,
+}
+
+struct NativeBackend<D: Dial> {
+    dialer: Arc<D>,
     tls: Option<UpstreamTls>,
     insecure: InsecurePolicy,
     pool: PoolOf<D>,
     settings: ConnectorSettings,
-    /// bn-24i0: the upstream proxy every connection goes through.
     proxy: Option<UpstreamProxy>,
 }
 
 impl<R, D: Dial> fmt::Debug for Connector<R, D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Connector")
-            .field("settings", &self.settings)
-            .field("pool", &self.pool)
-            .field("proxy", &self.proxy.as_ref().map(UpstreamProxy::shown))
+            .field("settings", &self.native.settings)
+            .field("pool", &self.native.pool)
+            .field(
+                "proxy",
+                &self.native.proxy.as_ref().map(UpstreamProxy::shown),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -576,13 +718,17 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
     pub fn new(parts: ConnectorParts<R, D>) -> Self {
         Self {
             resolver: parts.resolver,
-            dialer: parts.dialer,
             admit: parts.admit,
-            tls: parts.tls,
-            insecure: parts.insecure,
-            pool: Pool::new(parts.clock, parts.settings.pool),
-            settings: parts.settings,
-            proxy: None,
+            native: NativeBackend {
+                dialer: parts.dialer,
+                tls: parts.tls,
+                insecure: parts.insecure,
+                pool: Pool::new(parts.clock, parts.settings.pool),
+                settings: parts.settings,
+                proxy: None,
+            },
+            choice: Arc::default(),
+            alternate: None,
         }
     }
 
@@ -590,20 +736,53 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
     /// `super::proxy`); `None` connects directly.
     #[must_use]
     pub fn with_proxy(mut self, proxy: Option<UpstreamProxy>) -> Self {
-        self.proxy = proxy;
+        self.native.proxy = proxy;
         self
     }
 
     /// The upstream proxy, in upstream mode.
     #[must_use]
     pub const fn proxy(&self) -> Option<&UpstreamProxy> {
-        self.proxy.as_ref()
+        self.native.proxy.as_ref()
     }
 
     /// The pool, for `flush`, `flush_where` and `drop_host`.
     #[must_use]
     pub const fn pool(&self) -> &PoolOf<D> {
-        &self.pool
+        &self.native.pool
+    }
+
+    /// Shares host selection with the engine's other connectors.
+    #[must_use]
+    pub fn with_backend_choice(mut self, choice: Arc<BackendChoice>) -> Self {
+        self.choice = choice;
+        self
+    }
+
+    /// Registers a supplied implementation for the alternate backend slot.
+    /// The engine ships this slot empty.
+    #[must_use]
+    pub fn with_alternate_backend(mut self, backend: Arc<dyn Backend<D::Stream>>) -> Self {
+        self.alternate = Some(backend);
+        self
+    }
+
+    /// Connects for a request after the request-level gate returned its permit.
+    ///
+    /// # Errors
+    ///
+    /// As [`Connector::connect`]. The selected backend must support the send's
+    /// purpose and be registered. No alternative is tried on failure.
+    pub(crate) async fn connect_request(
+        &self,
+        cx: &Cx,
+        target: &Target,
+        permit: &Permit,
+        request: RequestHead<'_>,
+        purpose: Purpose,
+        use_pool: bool,
+    ) -> Result<Connected<D::Stream>, ConnectError> {
+        Box::pin(self.run(cx, target, use_pool, Some(permit), Some(request), purpose)).await
     }
 
     /// Connects to `target`, reusing an idle connection for an admitted
@@ -620,7 +799,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         // Boxed (bn-24i0): with the proxy hop, the five steps outgrew
         // `clippy::large_futures` in every caller; one allocation per
         // connect, next to a dial.
-        Box::pin(self.run(cx, target, true, None)).await
+        Box::pin(self.run(cx, target, true, None, None, Purpose::Tunnel)).await
     }
 
     /// As [`Connector::connect`] for a request the gate's request-level
@@ -636,7 +815,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         target: &Target,
         permit: &Permit,
     ) -> Result<Connected<D::Stream>, ConnectError> {
-        Box::pin(self.run(cx, target, true, Some(permit))).await
+        Box::pin(self.run(cx, target, true, Some(permit), None, Purpose::Tunnel)).await
     }
 
     /// As [`Connector::connect_fresh`] with the request's `permit`.
@@ -650,7 +829,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         target: &Target,
         permit: &Permit,
     ) -> Result<Connected<D::Stream>, ConnectError> {
-        Box::pin(self.run(cx, target, false, Some(permit))).await
+        Box::pin(self.run(cx, target, false, Some(permit), None, Purpose::Tunnel)).await
     }
 
     /// As [`Connector::connect`] but never from the pool: the retry of a
@@ -664,18 +843,16 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         cx: &Cx,
         target: &Target,
     ) -> Result<Connected<D::Stream>, ConnectError> {
-        Box::pin(self.run(cx, target, false, None)).await
+        Box::pin(self.run(cx, target, false, None, None, Purpose::Tunnel)).await
     }
 
     /// Gives a finished keep-alive connection back to the pool, under the key
     /// it was admitted for. Returns false when it was closed instead.
     pub fn release(&self, conn: Connected<D::Stream>) -> bool {
-        let Connected {
-            stream,
-            record,
-            key,
-        } = conn;
-        self.pool.put(key, stream, record.tls)
+        if conn.backend != UpstreamBackend::Native {
+            return false;
+        }
+        self.native.pool.put(conn.key, conn.stream, conn.record.tls)
     }
 
     #[allow(clippy::too_many_lines)] // the five steps read best in one place
@@ -685,10 +862,12 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         target: &Target,
         use_pool: bool,
         permit: Option<&Permit>,
+        request: Option<RequestHead<'_>>,
+        purpose: Purpose,
     ) -> Result<Connected<D::Stream>, ConnectError> {
         let start = cx.now();
         let elapsed = || since(start, cx.now());
-        let overall = self.settings.overall_timeout;
+        let overall = self.native.settings.overall_timeout;
         let mut record = ConnectRecord::new(target.clone());
         let label = target.to_string();
 
@@ -729,7 +908,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
             if addrs.contains(&ip) {
                 continue;
             }
-            if addrs.len() >= self.settings.max_candidates {
+            if addrs.len() >= self.native.settings.max_candidates {
                 record.dropped_candidates += 1;
                 continue;
             }
@@ -755,7 +934,8 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
                 admission,
             });
         }
-        if allowed.is_empty() {
+        let mut allowed = allowed.into_iter();
+        let Some(first) = allowed.next() else {
             let refusals = record
                 .refused()
                 .map(|(addr, code, _)| (addr, code.to_owned()))
@@ -765,22 +945,48 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
                 refusals,
             };
             return Err(fail(kind, record, elapsed()));
+        };
+
+        let selected = self.choice.for_host(&target.host);
+        if selected != UpstreamBackend::Native && purpose != Purpose::Http {
+            let kind = ConnectErrorKind::NativeRequired { purpose, selected };
+            return Err(fail(kind, record, elapsed()));
         }
+        let backend: &dyn Backend<D::Stream> = match selected {
+            UpstreamBackend::Native => &self.native,
+            UpstreamBackend::Impersonate if self.native.proxy.is_none() => {
+                let Some(backend) = self.alternate.as_deref() else {
+                    return Err(fail(
+                        ConnectErrorKind::BackendUnavailable(selected),
+                        record,
+                        elapsed(),
+                    ));
+                };
+                backend
+            }
+            _ => {
+                return Err(fail(
+                    ConnectErrorKind::BackendUnavailable(selected),
+                    record,
+                    elapsed(),
+                ));
+            }
+        };
 
         let tls_params = if target.needs_tls() {
-            let Some(tls) = &self.tls else {
+            let Some(tls) = &self.native.tls else {
                 return Err(fail(ConnectErrorKind::NoTls, record, elapsed()));
             };
             Some(TlsParams {
                 config: tls.id(),
-                insecure: self.insecure.covers(&target.host),
+                insecure: self.native.insecure.covers(&target.host),
             })
         } else {
             None
         };
         // 2b. bn-24i0: the upstream proxy's own addresses go to the gate
         // too, as originated traffic (`super::proxy`), at every connect.
-        let via: Vec<Option<ProxyHop>> = match &self.proxy {
+        let via: Vec<Option<ProxyHop>> = match &self.native.proxy {
             None => vec![None],
             Some(proxy) => {
                 let mut hop = ProxyRecord {
@@ -829,6 +1035,83 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
             }
         };
 
+        let head = if selected == UpstreamBackend::Native {
+            request
+                .as_ref()
+                .map(|request| Cow::Borrowed(request.original()))
+        } else {
+            let Some(head) = request.and_then(RequestHead::for_alternate) else {
+                return Err(fail(ConnectErrorKind::BackendRequest, record, elapsed()));
+            };
+            Some(head)
+        };
+        let checked = CheckedRequest {
+            target,
+            request: head.as_deref(),
+            first,
+            remaining: allowed.collect(),
+            proxy_hops: via,
+            tls: tls_params,
+            use_pool,
+            start,
+            limit: overall,
+            backend: selected,
+            record,
+        };
+        if selected == UpstreamBackend::Native {
+            return backend.open(cx, checked).await;
+        }
+
+        let remaining = checked.remaining(cx);
+        let record = checked.record.clone();
+        let timed_out = || ConnectErrorKind::TimedOut {
+            target: label,
+            after: overall,
+        };
+        if cx.is_cancel_requested() {
+            return Err(fail(ConnectErrorKind::Cancelled, record, elapsed()));
+        }
+        if remaining.is_zero() {
+            return Err(fail(timed_out(), record, elapsed()));
+        }
+        match asupersync::time::timeout(cx.now(), remaining, backend.open(cx, checked)).await {
+            Ok(result) => result,
+            Err(_) if cx.is_cancel_requested() => {
+                Err(fail(ConnectErrorKind::Cancelled, record, elapsed()))
+            }
+            Err(_) => Err(fail(timed_out(), record, elapsed())),
+        }
+    }
+}
+
+impl<D: Dial> Backend<D::Stream> for NativeBackend<D> {
+    fn open<'a>(&'a self, cx: &'a Cx, checked: CheckedRequest<'a>) -> BackendOpen<'a, D::Stream> {
+        Box::pin(self.open_native(cx, checked))
+    }
+}
+
+impl<D: Dial> NativeBackend<D> {
+    #[allow(clippy::too_many_lines)] // Pool lookup, dial attempts and TLS share one record.
+    async fn open_native(
+        &self,
+        cx: &Cx,
+        checked: CheckedRequest<'_>,
+    ) -> Result<Connected<D::Stream>, ConnectError> {
+        let CheckedRequest {
+            target,
+            first,
+            remaining,
+            proxy_hops: via,
+            tls: tls_params,
+            use_pool,
+            start,
+            limit: overall,
+            mut record,
+            ..
+        } = checked;
+        let allowed = std::iter::once(&first).chain(&remaining);
+        let elapsed = || since(start, cx.now());
+        let label = target.to_string();
         let key_for =
             |addr: SocketAddr, destination: &Option<String>, proxy: Option<ProxyHop>| PoolKey {
                 scheme: target.scheme,
@@ -846,7 +1129,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         // `admission.is_allowed()` push above), so a pooled tunnel through a
         // proxy address the pass no longer permits is never taken.
         if use_pool {
-            for (addr, destination) in &allowed {
+            for (addr, destination) in allowed.clone() {
                 for hop in &via {
                     let key = key_for(*addr, destination, hop.clone());
                     if let Some(idle) = self.pool.take_live(&key) {
@@ -861,6 +1144,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
                         return Ok(Connected {
                             stream: idle.stream,
                             record,
+                            backend: UpstreamBackend::Native,
                             key,
                         });
                     }
@@ -874,7 +1158,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         let mut last_error = String::new();
         if let Some(proxy) = &self.proxy {
             let hops: Vec<SocketAddr> = via.iter().flatten().map(|h| h.addr).collect();
-            let (addr, destination) = allowed[0].clone();
+            let (addr, destination) = first;
             // Boxed: the proxy hop must not grow every direct connect's
             // future (`clippy::large_futures` in the callers).
             match Box::pin(self.tunnel(cx, proxy, &hops, addr, start, &mut record)).await {
@@ -891,7 +1175,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
                 Err(kind) => return Err(fail(kind, record, elapsed())),
             }
         }
-        for (addr, destination) in &allowed {
+        for (addr, destination) in allowed {
             let remaining = overall.saturating_sub(elapsed());
             if remaining.is_zero() {
                 break;
@@ -1023,6 +1307,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
             stream,
             record,
             key,
+            backend: UpstreamBackend::Native,
         })
     }
 
