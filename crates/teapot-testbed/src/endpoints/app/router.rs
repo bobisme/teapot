@@ -370,6 +370,7 @@ pub fn groups() -> Vec<&'static [AppRoute]> {
         super::bearer::ROUTES,
         // M6 (notes/m6-layout.md): app route groups.
         // bn-1h64: Loopback challenge fixtures.
+        super::challenge::ROUTES,
         // bn-3pxi: Demo landing and tour targets.
     ]
 }
@@ -469,6 +470,9 @@ where
 
     // M6 (notes/m6-layout.md): app route dispatch in group order.
     // bn-1h64: Loopback challenge fixtures.
+    if let Some(call) = miss.find(req, super::challenge::ROUTES) {
+        return super::challenge::serve(conn, req, &call).await;
+    }
     // bn-3pxi: Demo landing and tour targets.
 
     if miss.allow.is_empty() {
