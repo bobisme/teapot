@@ -136,9 +136,10 @@ use crate::stream::{
 };
 use crate::tls::client_config::UpstreamTls;
 use crate::tls::verify::InsecurePolicy;
+use crate::upstream::backend::{BackendChoice, Purpose};
 use crate::upstream::connector::{
-    ConnectErrorKind, Connected, Connector, ConnectorParts, ConnectorSettings, Target, TlsRecord,
-    UpstreamStream,
+    ConnectErrorKind, Connected, Connector, ConnectorParts, ConnectorSettings, RequestHead, Target,
+    TlsRecord, UpstreamStream,
 };
 use crate::upstream::dial::Dial;
 use crate::upstream::gate_hook::{Admission, Admit};
@@ -246,6 +247,8 @@ pub struct RelayParts {
     /// through (upstream mode, `crate::upstream::proxy`); `None` dials
     /// directly.
     pub upstream: Option<crate::upstream::proxy::UpstreamProxy>,
+    /// Per-host transport choices shared with replay.
+    pub backends: Arc<BackendChoice>,
 }
 
 impl RelayParts {
@@ -260,6 +263,7 @@ impl RelayParts {
             insecure: InsecurePolicy::strict(),
             shared: None,
             upstream: None,
+            backends: Arc::default(),
         }
     }
 
@@ -314,6 +318,7 @@ impl RelayParts {
             },
         })
         .with_proxy(self.upstream)
+        .with_backend_choice(self.backends)
     }
 }
 
@@ -1175,6 +1180,10 @@ where
 
     /// Opens (or takes from the pool, with `pooled`) a connection for the
     /// exchange, watching the client.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "keeps the connection watch, failure classification and attachment together"
+    )]
     async fn open(
         &mut self,
         fl: &mut Flight<D::Stream>,
@@ -1191,13 +1200,18 @@ where
             wake_on_data: false,
             ended: self.client_ended,
         };
-        let connect = async {
-            if pooled {
-                connector.connect_for(self.cx, target, permit).await
-            } else {
-                connector.connect_fresh_for(self.cx, target, permit).await
-            }
+        let Some(request) = fl.ex.working_request() else {
+            return Got::Input(Input::ConnectFailed(ConnectFailure::Failed(
+                "no request to connect for".to_owned(),
+            )));
         };
+        let purpose = if pooled {
+            Purpose::Http
+        } else {
+            Purpose::Retry
+        };
+        let head = RequestHead::Relay(request, fl.ex.upstream_forwarding(request));
+        let connect = connector.connect_request(self.cx, target, permit, head, purpose, pooled);
         // bn-27oj: a stop cuts the dial of an edited request.
         let ticket = fl.ticket.clone();
         let watched_connect = Box::pin(watched(self.cx, watch, None, connect));
@@ -1216,6 +1230,7 @@ where
                 let lease = ctx
                     .gate
                     .lease(conn.addr(), Some(permit), host_name(&target.host));
+                fl.ex.set_upstream_backend(conn.backend());
                 let upstream = Upstream {
                     server_addr: conn.addr(),
                     server_tls: conn.record.tls.as_ref().and_then(TlsRecord::server_tls),

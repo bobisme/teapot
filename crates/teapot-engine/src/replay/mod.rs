@@ -1033,6 +1033,8 @@ pub struct EngineStart<'a> {
     /// bn-24i0: the upstream proxy (upstream mode), the same hop as the
     /// relay's, so every request teapot originates goes through it.
     pub upstream: Option<&'a crate::upstream::proxy::UpstreamProxy>,
+    /// Per-host transport choices shared with the relay.
+    pub backends: &'a Arc<crate::upstream::backend::BackendChoice>,
 }
 
 /// The engine's start-up step (`engine.rs`): the engine's replay client.
@@ -1070,6 +1072,7 @@ pub fn start(parts: &EngineStart<'_>) -> EngineReplay {
         },
         shared: Some(parts.listeners.clone()),
         upstream: parts.upstream.cloned(),
+        backends: Arc::clone(parts.backends),
         ..RelayParts::new(Arc::new(parts.gate.clone()), Vec::new())
     }
     .connector(

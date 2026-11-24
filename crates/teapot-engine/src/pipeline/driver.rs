@@ -527,6 +527,42 @@ impl Exchange {
         self.working.as_ref()
     }
 
+    /// How the HTTP/1 adapter will write the working request head.
+    pub(crate) fn upstream_forwarding(&self, request: &Request) -> Forwarding {
+        let framing = match &self.phase {
+            Phase::AwaitConnect(OnConnect::SendBuffered) => self.working_body.as_ref().map_or(
+                OutFraming::NoBody {
+                    advertised_length: None,
+                },
+                |body| OutFraming::Length(body.len() as u64),
+            ),
+            _ => self.stream_request_framing(),
+        };
+        Forwarding {
+            next_hop: self.parts.next_hop,
+            persistence: request_persistence(request),
+            framing,
+        }
+    }
+
+    const fn stream_request_framing(&self) -> OutFraming {
+        match self.request_framing {
+            Some(Framing::FixedLength(n)) => OutFraming::Length(n),
+            Some(Framing::Chunked) => OutFraming::Chunked,
+            _ => OutFraming::NoBody {
+                advertised_length: None,
+            },
+        }
+    }
+
+    /// Records the upstream backend before the successful connection update.
+    pub(crate) const fn set_upstream_backend(
+        &mut self,
+        backend: teapot_core::flow::connection::UpstreamBackend,
+    ) {
+        self.parts.facts.upstream_backend = Some(backend);
+    }
+
     /// Where the request goes, once its head phase ran (bn-2nel: the
     /// `flow_error` and `websocket_message` hooks' flow).
     #[must_use]
@@ -1526,11 +1562,7 @@ impl Exchange {
         };
         // bn-qap: forwarding normalisation, not an edit (plan 6.3).
         crate::websocket::handshake::strip_extension_offer(&mut working.headers);
-        let persistence = if is_upgrade(&working.headers) {
-            Persistence::Upgrade
-        } else {
-            Persistence::KeepAlive
-        };
+        let persistence = request_persistence(&working);
         let Ok(message) = Message::of_request(&working) else {
             return self.unsendable_request("the request line did not parse");
         };
@@ -1569,13 +1601,7 @@ impl Exchange {
                 self.phase = Phase::RespHead;
             }
             OnConnect::Stream { prefix } => {
-                let framing = match self.request_framing {
-                    Some(Framing::FixedLength(n)) => OutFraming::Length(n),
-                    Some(Framing::Chunked) => OutFraming::Chunked,
-                    _ => OutFraming::NoBody {
-                        advertised_length: None,
-                    },
-                };
+                let framing = self.stream_request_framing();
                 let forwarding = Forwarding {
                     next_hop: self.parts.next_hop,
                     persistence,
@@ -2674,6 +2700,14 @@ fn content_length(headers: &Headers) -> Option<u64> {
         return None;
     }
     text.parse().ok()
+}
+
+fn request_persistence(request: &Request) -> Persistence {
+    if is_upgrade(&request.headers) {
+        Persistence::Upgrade
+    } else {
+        Persistence::KeepAlive
+    }
 }
 
 /// The request as written upstream.

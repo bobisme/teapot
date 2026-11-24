@@ -503,6 +503,8 @@ pub struct EngineCtx {
     pub leads: Arc<crate::leads::Leads>,
     // M6 (notes/m6-layout.md): engine context fields.
     // bn-x7lj: Shared backend choice and native backend.
+    /// Configured modes and live host overrides for outbound HTTP.
+    pub backends: Arc<crate::upstream::backend::BackendChoice>,
     // bn-1peh: Clearance store lifecycle.
     // bn-2f58: WebSocket intercept queue lifecycle.
     // bn-rii2: SOCKS listener lifecycle.
@@ -1089,6 +1091,15 @@ pub fn run(
     // bn-3uzz: one live set of teapot's own listeners for the proxy's connector
     // and the replay client's; the browser's listeners join it later.
     let own_listeners = crate::relay::loop_guard::OwnListeners::new(vec![bound.addr]);
+    let backend_rules = config
+        .section::<teapot_store::config::upstream::Upstream>()?
+        .rules()
+        .map_err(|message| ConfigError::Section {
+            path: config.path().to_owned(),
+            name: "upstream".to_owned(),
+            message,
+        })?;
+    let backends = Arc::new(crate::upstream::backend::BackendChoice::new(backend_rules));
     // bn-2gv: the replay client (`crate::replay`).
     let replay = crate::replay::start(&crate::replay::EngineStart {
         gate: &gate,
@@ -1104,6 +1115,7 @@ pub fn run(
         insecure,
         // bn-24i0: the same upstream proxy hop as the relay's.
         upstream: upstream.as_ref(),
+        backends: &backends,
     });
     // bn-1he: the intercept queue (`crate::intercept`).
     // `[intercept]` was checked when the file was read.
@@ -1337,6 +1349,7 @@ pub fn run(
         mode: listener_mode,
         // M6 (notes/m6-layout.md): initialize the engine context.
         // bn-x7lj: Shared backend choice and native backend.
+        backends,
         // bn-1peh: Clearance store lifecycle.
         // bn-2f58: WebSocket intercept queue lifecycle.
         // bn-rii2: SOCKS listener lifecycle.
@@ -1455,6 +1468,7 @@ pub fn run(
         // M4 (notes/m4-layout.md): relay parts, one slot per bone.
         // bn-24i0: the upstream proxy every upstream connection dials (`crate::upstream::proxy`).
         upstream,
+        backends: Arc::clone(&engine_ctx.backends),
         ..RelayParts::new(Arc::clone(&conn_gate), vec![bound.addr])
     };
     let conn_ctx = Arc::new(
