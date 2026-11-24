@@ -17,6 +17,13 @@
 //! buffer-limit-bytes = 8388608          # most body bytes held for the body stages
 //! stream-piece-bytes = 16384            # most bytes read and forwarded at once
 //! event-stream-idle-timeout-secs = 3600 # the same for text/event-stream; 0 = none
+//! h2-max-concurrent-streams = 100       # active streams accepted per connection
+//! h2-max-header-list-bytes = 65536      # decoded HPACK header-list bound
+//! h2-max-resets-per-second = 100        # peer resets/stream errors per second
+//! h2-max-continuation-frames = 64       # after the initial HEADERS frame
+//! h2-initial-window-bytes = 65535       # per-stream receive window
+//! h2-continuation-timeout-ms = 5000     # unfinished header-block silence
+//! h2-max-overhead-frames = 1024         # unsolicited control/empty frames
 //! mode = "regular"           # or "reverse:https://host", "upstream:http://host:3128", "socks5"
 //! ```
 //!
@@ -39,7 +46,8 @@
 //! to start on an error.
 //!
 //! Owner: bn-1kw. bn-2g9 added the upstream timeouts; bn-25s the body keys
-//! (buffer limit, stream piece, event-stream idle timeout).
+//! (buffer limit, stream piece, event-stream idle timeout); bn-1ym2 the native
+//! HTTP/2 resource limits.
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
@@ -104,6 +112,29 @@ pub const MIN_STREAM_PIECE: usize = 512;
 pub const MAX_STREAM_PIECE: usize = 1024 * 1024;
 /// Default longest silence of a `text/event-stream` response.
 pub const DEFAULT_EVENT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
+/// Default active HTTP/2 peer streams accepted on one connection.
+pub const DEFAULT_H2_MAX_CONCURRENT_STREAMS: u32 = 100;
+/// Default decoded HTTP/2 header-list bound (plan 6.2: 64 KiB).
+pub const DEFAULT_H2_MAX_HEADER_LIST_BYTES: u32 = 64 * 1024;
+/// Default peer resets and peer-induced stream errors accepted per second.
+pub const DEFAULT_H2_MAX_RESETS_PER_SECOND: u32 = 100;
+/// Default CONTINUATION frames accepted after one HEADERS frame.
+pub const DEFAULT_H2_MAX_CONTINUATION_FRAMES: u32 = 64;
+/// Default HTTP/2 per-stream receive window.
+pub const DEFAULT_H2_INITIAL_WINDOW_BYTES: u32 = 65_535;
+/// Default silence allowed while a CONTINUATION sequence is unfinished.
+pub const DEFAULT_H2_CONTINUATION_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default unsolicited-control/empty-frame budget for one connection.
+pub const DEFAULT_H2_MAX_OVERHEAD_FRAMES: u32 = 1024;
+/// RFC 7540's largest legal flow-control window.
+pub const MAX_H2_WINDOW_BYTES: u32 = 0x7fff_ffff;
+/// Largest decoded header list accepted by configuration (256 KiB).
+pub const MAX_H2_HEADER_LIST_BYTES: u32 = 256 * 1024;
+/// Largest configured CONTINUATION count; asupersync also caps the whole
+/// fragment sequence at 1,024 frames including HEADERS.
+pub const MAX_H2_CONTINUATION_FRAMES: u32 = 1023;
+/// Largest HTTP/2 CONTINUATION timeout accepted (one minute).
+pub const MAX_H2_CONTINUATION_TIMEOUT_MS: u64 = 60_000;
 
 /// Section `proxy` as written in `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +176,20 @@ pub struct Proxy {
     /// Seconds a `text/event-stream` response may be quiet; `0` for no limit
     /// (bn-25s).
     pub event_stream_idle_timeout_secs: Option<u64>,
+    /// Active peer streams accepted on one HTTP/2 connection.
+    pub h2_max_concurrent_streams: Option<u32>,
+    /// Decoded HTTP/2 header-list bytes accepted after HPACK expansion.
+    pub h2_max_header_list_bytes: Option<u32>,
+    /// Peer resets and peer-induced stream errors accepted per second.
+    pub h2_max_resets_per_second: Option<u32>,
+    /// CONTINUATION frames accepted after one HEADERS frame.
+    pub h2_max_continuation_frames: Option<u32>,
+    /// Initial HTTP/2 per-stream receive window.
+    pub h2_initial_window_bytes: Option<u32>,
+    /// Milliseconds an incomplete header block may remain idle.
+    pub h2_continuation_timeout_ms: Option<u64>,
+    /// Unsolicited SETTINGS/PING/PRIORITY/unknown and empty DATA budget.
+    pub h2_max_overhead_frames: Option<u32>,
     /// The listener mode: `regular` (the default), `reverse:<url>` or
     /// `upstream:<url>` (bn-ouw4). Kept as written; [`Proxy::settings`]
     /// parses it.
@@ -270,6 +315,62 @@ impl Section for Proxy {
         )
         .range(0, MAX_TIMEOUT_SECS),
         KeyInfo::new(
+            "proxy.h2-max-concurrent-streams",
+            "integer",
+            Some("100"),
+            AtStart,
+            "Active peer streams accepted on one HTTP/2 connection",
+        )
+        .range(1, 1_000_000),
+        KeyInfo::new(
+            "proxy.h2-max-header-list-bytes",
+            "integer",
+            Some("65536"),
+            AtStart,
+            "Decoded HTTP/2 header-list bound after HPACK expansion",
+        )
+        .range(1024, 262_144),
+        KeyInfo::new(
+            "proxy.h2-max-resets-per-second",
+            "integer",
+            Some("100"),
+            AtStart,
+            "Peer resets and peer-induced stream errors accepted per second",
+        )
+        .range(1, 1_000_000),
+        KeyInfo::new(
+            "proxy.h2-max-continuation-frames",
+            "integer",
+            Some("64"),
+            AtStart,
+            "CONTINUATION frames accepted after one HEADERS frame",
+        )
+        .range(0, 1023),
+        KeyInfo::new(
+            "proxy.h2-initial-window-bytes",
+            "integer",
+            Some("65535"),
+            AtStart,
+            "Initial HTTP/2 per-stream receive window",
+        )
+        .range(1024, 2_147_483_647),
+        KeyInfo::new(
+            "proxy.h2-continuation-timeout-ms",
+            "integer",
+            Some("5000"),
+            AtStart,
+            "Milliseconds an unfinished HTTP/2 header block may remain idle",
+        )
+        .range(1, MAX_H2_CONTINUATION_TIMEOUT_MS),
+        KeyInfo::new(
+            "proxy.h2-max-overhead-frames",
+            "integer",
+            Some("1024"),
+            AtStart,
+            "Unsolicited HTTP/2 control and empty-frame budget per connection",
+        )
+        .range(1, 1_000_000),
+        KeyInfo::new(
             "proxy.mode",
             "string",
             Some("\"regular\""),
@@ -324,6 +425,20 @@ pub struct ProxySettings {
     pub stream_piece: usize,
     /// Longest silence of an event stream; `None` for no limit.
     pub event_stream_idle_timeout: Option<Duration>,
+    /// Active peer streams accepted on one HTTP/2 connection.
+    pub h2_max_concurrent_streams: u32,
+    /// Decoded HTTP/2 header-list bytes accepted after HPACK expansion.
+    pub h2_max_header_list_bytes: u32,
+    /// Peer resets and peer-induced stream errors accepted per second.
+    pub h2_max_resets_per_second: u32,
+    /// CONTINUATION frames accepted after one HEADERS frame.
+    pub h2_max_continuation_frames: u32,
+    /// Initial HTTP/2 per-stream receive window.
+    pub h2_initial_window_bytes: u32,
+    /// Silence allowed while a CONTINUATION sequence is unfinished.
+    pub h2_continuation_timeout: Duration,
+    /// Unsolicited control/empty-frame budget for one connection.
+    pub h2_max_overhead_frames: u32,
     /// The listener mode (bn-ouw4), [`Mode::Regular`] when unset.
     pub mode: Mode,
 }
@@ -345,6 +460,13 @@ impl Default for ProxySettings {
             buffer_limit: DEFAULT_BUFFER_LIMIT,
             stream_piece: DEFAULT_STREAM_PIECE,
             event_stream_idle_timeout: Some(DEFAULT_EVENT_STREAM_IDLE_TIMEOUT),
+            h2_max_concurrent_streams: DEFAULT_H2_MAX_CONCURRENT_STREAMS,
+            h2_max_header_list_bytes: DEFAULT_H2_MAX_HEADER_LIST_BYTES,
+            h2_max_resets_per_second: DEFAULT_H2_MAX_RESETS_PER_SECOND,
+            h2_max_continuation_frames: DEFAULT_H2_MAX_CONTINUATION_FRAMES,
+            h2_initial_window_bytes: DEFAULT_H2_INITIAL_WINDOW_BYTES,
+            h2_continuation_timeout: DEFAULT_H2_CONTINUATION_TIMEOUT,
+            h2_max_overhead_frames: DEFAULT_H2_MAX_OVERHEAD_FRAMES,
             mode: Mode::Regular,
         }
     }
@@ -392,6 +514,17 @@ impl std::fmt::Display for ProxyConfigError {
 
 impl std::error::Error for ProxyConfigError {}
 
+#[derive(Debug, Clone, Copy)]
+struct H2Settings {
+    max_concurrent_streams: u32,
+    max_header_list_bytes: u32,
+    max_resets_per_second: u32,
+    max_continuation_frames: u32,
+    initial_window_bytes: u32,
+    continuation_timeout: Duration,
+    max_overhead_frames: u32,
+}
+
 impl Proxy {
     /// The settings with defaults applied.
     ///
@@ -401,7 +534,8 @@ impl Proxy {
     /// [`MAX_WORKERS`] workers, a zero backlog, a zero connection cap or one
     /// over [`MAX_CONNECTIONS`], a timeout of zero or over a day (the event
     /// stream idle timeout may be zero), or a buffer limit or stream piece
-    /// outside its range.
+    /// outside its range, or an HTTP/2 resource setting outside the bounds
+    /// documented by its [`KeyInfo`].
     pub fn settings(&self) -> Result<ProxySettings, ProxyConfigError> {
         let defaults = ProxySettings::default();
         let workers = self.workers.unwrap_or(defaults.workers);
@@ -449,16 +583,8 @@ impl Proxy {
                 DEFAULT_EVENT_STREAM_IDLE_TIMEOUT,
             )?),
         };
-        let mode = match self.mode.as_deref() {
-            None => defaults.mode,
-            Some(text) => text.parse::<Mode>().map_err(|e| ProxyConfigError {
-                key: "mode",
-                // bn-24i0: a credential written into the URL is not echoed.
-                value: teapot_core::mode::redact_userinfo(text),
-                range: EXPECTED_FORMS,
-                detail: Some(e.to_string()),
-            })?,
-        };
+        let h2 = self.h2_settings(&defaults)?;
+        let mode = self.parsed_mode(defaults.mode)?;
         Ok(ProxySettings {
             address: self.address.unwrap_or(defaults.address),
             port: self.port.map_or(PortChoice::Default, PortChoice::Exact),
@@ -498,7 +624,87 @@ impl Proxy {
             buffer_limit,
             stream_piece,
             event_stream_idle_timeout,
+            h2_max_concurrent_streams: h2.max_concurrent_streams,
+            h2_max_header_list_bytes: h2.max_header_list_bytes,
+            h2_max_resets_per_second: h2.max_resets_per_second,
+            h2_max_continuation_frames: h2.max_continuation_frames,
+            h2_initial_window_bytes: h2.initial_window_bytes,
+            h2_continuation_timeout: h2.continuation_timeout,
+            h2_max_overhead_frames: h2.max_overhead_frames,
             mode,
+        })
+    }
+
+    fn h2_settings(&self, defaults: &ProxySettings) -> Result<H2Settings, ProxyConfigError> {
+        Ok(H2Settings {
+            max_concurrent_streams: bounded(
+                "h2-max-concurrent-streams",
+                self.h2_max_concurrent_streams,
+                defaults.h2_max_concurrent_streams,
+                1,
+                1_000_000,
+                "1 to 1000000",
+            )?,
+            max_header_list_bytes: bounded(
+                "h2-max-header-list-bytes",
+                self.h2_max_header_list_bytes,
+                defaults.h2_max_header_list_bytes,
+                1024,
+                MAX_H2_HEADER_LIST_BYTES,
+                "1024 to 262144 bytes",
+            )?,
+            max_resets_per_second: bounded(
+                "h2-max-resets-per-second",
+                self.h2_max_resets_per_second,
+                defaults.h2_max_resets_per_second,
+                1,
+                1_000_000,
+                "1 to 1000000",
+            )?,
+            max_continuation_frames: bounded(
+                "h2-max-continuation-frames",
+                self.h2_max_continuation_frames,
+                defaults.h2_max_continuation_frames,
+                0,
+                MAX_H2_CONTINUATION_FRAMES,
+                "0 to 1023",
+            )?,
+            initial_window_bytes: bounded(
+                "h2-initial-window-bytes",
+                self.h2_initial_window_bytes,
+                defaults.h2_initial_window_bytes,
+                1024,
+                MAX_H2_WINDOW_BYTES,
+                "1024 to 2147483647 bytes",
+            )?,
+            continuation_timeout: Duration::from_millis(bounded(
+                "h2-continuation-timeout-ms",
+                self.h2_continuation_timeout_ms,
+                5000,
+                1,
+                MAX_H2_CONTINUATION_TIMEOUT_MS,
+                "1 to 60000 milliseconds",
+            )?),
+            max_overhead_frames: bounded(
+                "h2-max-overhead-frames",
+                self.h2_max_overhead_frames,
+                defaults.h2_max_overhead_frames,
+                1,
+                1_000_000,
+                "1 to 1000000",
+            )?,
+        })
+    }
+
+    fn parsed_mode(&self, default: Mode) -> Result<Mode, ProxyConfigError> {
+        self.mode.as_deref().map_or(Ok(default), |text| {
+            text.parse::<Mode>().map_err(|error| ProxyConfigError {
+                key: "mode",
+                // bn-24i0: a credential written into the URL is not echoed.
+                value: teapot_core::mode::redact_userinfo(text),
+                range: EXPECTED_FORMS,
+                detail: Some(error.to_string()),
+            })
         })
     }
 }
@@ -525,6 +731,25 @@ fn timeout(
         None => Ok(default),
         Some(secs) if (1..=MAX_TIMEOUT_SECS).contains(&secs) => Ok(Duration::from_secs(secs)),
         Some(secs) => Err(out_of_range(key, secs, "1 to 86400 seconds")),
+    }
+}
+
+fn bounded<T>(
+    key: &'static str,
+    value: Option<T>,
+    default: T,
+    min: T,
+    max: T,
+    range: &'static str,
+) -> Result<T, ProxyConfigError>
+where
+    T: Copy + Ord + std::fmt::Display,
+{
+    let value = value.unwrap_or(default);
+    if (min..=max).contains(&value) {
+        Ok(value)
+    } else {
+        Err(out_of_range(key, value, range))
     }
 }
 
@@ -568,6 +793,13 @@ upstream-idle-timeout-secs = 6
 buffer-limit-bytes = 65536
 stream-piece-bytes = 4096
 event-stream-idle-timeout-secs = 0
+h2-max-concurrent-streams = 200
+h2-max-header-list-bytes = 32768
+h2-max-resets-per-second = 20
+h2-max-continuation-frames = 8
+h2-initial-window-bytes = 131072
+h2-continuation-timeout-ms = 250
+h2-max-overhead-frames = 300
 mode = \"reverse:https://target.example.test\"
 ";
         let config = Config::parse_with(Path::new("c.toml"), text, SECTIONS).expect("parse");
@@ -593,6 +825,13 @@ mode = \"reverse:https://target.example.test\"
                 buffer_limit: 65536,
                 stream_piece: 4096,
                 event_stream_idle_timeout: None,
+                h2_max_concurrent_streams: 200,
+                h2_max_header_list_bytes: 32768,
+                h2_max_resets_per_second: 20,
+                h2_max_continuation_frames: 8,
+                h2_initial_window_bytes: 131_072,
+                h2_continuation_timeout: Duration::from_millis(250),
+                h2_max_overhead_frames: 300,
                 mode: "reverse:https://target.example.test".parse().expect("mode"),
             }
         );
@@ -689,6 +928,65 @@ mode = \"reverse:https://target.example.test\"
                     ..Proxy::default()
                 },
                 "event-stream-idle-timeout-secs",
+            ),
+        ] {
+            let err = proxy.settings().expect_err(key);
+            assert_eq!(err.key, key);
+            assert!(err.to_string().contains(key), "{err}");
+        }
+    }
+
+    #[test]
+    fn bad_h2_limits_are_refused_by_written_key() {
+        for (proxy, key) in [
+            (
+                Proxy {
+                    h2_max_concurrent_streams: Some(0),
+                    ..Proxy::default()
+                },
+                "h2-max-concurrent-streams",
+            ),
+            (
+                Proxy {
+                    h2_max_header_list_bytes: Some(MAX_H2_HEADER_LIST_BYTES + 1),
+                    ..Proxy::default()
+                },
+                "h2-max-header-list-bytes",
+            ),
+            (
+                Proxy {
+                    h2_max_resets_per_second: Some(0),
+                    ..Proxy::default()
+                },
+                "h2-max-resets-per-second",
+            ),
+            (
+                Proxy {
+                    h2_max_continuation_frames: Some(MAX_H2_CONTINUATION_FRAMES + 1),
+                    ..Proxy::default()
+                },
+                "h2-max-continuation-frames",
+            ),
+            (
+                Proxy {
+                    h2_initial_window_bytes: Some(0),
+                    ..Proxy::default()
+                },
+                "h2-initial-window-bytes",
+            ),
+            (
+                Proxy {
+                    h2_continuation_timeout_ms: Some(0),
+                    ..Proxy::default()
+                },
+                "h2-continuation-timeout-ms",
+            ),
+            (
+                Proxy {
+                    h2_max_overhead_frames: Some(0),
+                    ..Proxy::default()
+                },
+                "h2-max-overhead-frames",
             ),
         ] {
             let err = proxy.settings().expect_err(key);
