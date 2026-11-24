@@ -42,7 +42,7 @@ pub const fn require_built(mode: &Mode) -> Result<(), ModeNotBuilt> {
     match mode {
         // bn-arg6: reverse mode (`reverse`) is served.
         // bn-24i0: upstream proxy mode (`crate::upstream::proxy`) is served.
-        Mode::Regular | Mode::Reverse { .. } | Mode::Upstream { .. } => Ok(()),
+        Mode::Regular | Mode::Reverse { .. } | Mode::Upstream { .. } | Mode::Socks5 => Ok(()),
         _ => Err(ModeNotBuilt { mode: mode.word() }),
     }
 }
@@ -52,19 +52,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn served_modes_are_accepted_and_socks5_is_reserved() {
+    fn every_built_listener_mode_is_accepted() {
         for text in [
             "regular",
             "reverse:https://target",
             "upstream:http://corp:3128",
+            "socks5",
         ] {
             let mode: Mode = text.parse().expect("mode");
             assert_eq!(require_built(&mode), Ok(()), "{text}");
         }
-        let refused = require_built(&Mode::Socks5).expect_err("reserved listener");
-        let message = refused.to_string();
-        assert!(message.contains("socks5"), "{message}");
-        assert!(message.contains("not available yet"), "{message}");
-        assert!(!message.contains("bn-"), "{message}");
     }
 }
