@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use asupersync::bytes::Bytes;
 use asupersync::http::h2::connection::CLIENT_PREFACE;
-use asupersync::http::h2::frame::{HeadersFrame, SettingsFrame};
+use asupersync::http::h2::frame::{DataFrame, HeadersFrame, SettingsFrame};
 use asupersync::http::h2::{ErrorCode, Frame, Header};
 use asupersync::io::{AsyncReadExt, AsyncWriteExt};
 use asupersync::signal::ShutdownController;
@@ -75,6 +75,81 @@ struct Origin {
 }
 
 type Client = TlsStream<NetStream>;
+
+async fn serve_h2_origin(
+    witness: &Origin,
+    tls: TlsStream<NetStream>,
+    origin_clock: teapot_engine::clock::SharedClock,
+) {
+    assert_eq!(tls.alpn_protocol(), Some(HTTP_2));
+    let mut server = Driver::server(tls, Limits::default(), origin_clock, NoopRecorder, AllowAll);
+    server.handshake().await.expect("upstream SETTINGS");
+    let mut body = Vec::new();
+    let stream_id = loop {
+        match server
+            .next_event()
+            .await
+            .expect("upstream event")
+            .expect("connection")
+        {
+            Event::Head { headers, .. } => {
+                let path = headers
+                    .iter()
+                    .find(|h| h.name == ":path")
+                    .expect("origin path");
+                witness
+                    .requests
+                    .lock()
+                    .expect("request list")
+                    .push(path.value.as_bytes().to_vec());
+            }
+            Event::BodyChunk { bytes, .. } => body.extend_from_slice(&bytes),
+            Event::Trailers { headers, .. } => {
+                assert!(
+                    headers
+                        .iter()
+                        .any(|h| h.name == "x-client-trailer" && h.value == "finished")
+                );
+            }
+            Event::End {
+                stream_id,
+                outcome: StreamEnd::Complete,
+            } => break stream_id,
+            _ => {}
+        }
+    };
+    // Use the exact peer octets for the response, including opaque fields the
+    // native text-valued Header could not express by itself.
+    let (mut tls, _, _) = server.into_parts();
+    let mut encoder = veilway_hpack::Encoder::new();
+    let head = encoder.encode([
+        (b":status".as_slice(), b"200".as_slice()),
+        (b"content-length", b"2"),
+        (b"x-opaque", b"\xe9"),
+        (b"x-utf8", b"\xc3\xa9"),
+    ]);
+    let size = body.len().to_string();
+    let trailers = encoder.encode([
+        (b"x-upload-size".as_slice(), size.as_bytes()),
+        (b"x-opaque-trailer", b"\xe9"),
+    ]);
+    for frame in [
+        Frame::Headers(HeadersFrame::new(stream_id, Bytes::from(head), false, true)),
+        Frame::Data(DataFrame::new(stream_id, Bytes::from_static(b"OK"), false)),
+        Frame::Headers(HeadersFrame::new(
+            stream_id,
+            Bytes::from(trailers),
+            true,
+            true,
+        )),
+    ] {
+        tls.write_all(encode(&frame).expect("wire frame").bytes())
+            .await
+            .expect("origin response");
+    }
+    tls.flush().await.expect("origin response flush");
+    witness.uploads.lock().expect("upload list").push(body);
+}
 
 async fn serve_origin(cx: &asupersync::Cx, witness: &Origin, tls: &mut TlsStream<NetStream>) {
     let mut head = Vec::new();
@@ -197,6 +272,23 @@ where
     F: FnOnce(Client, Intercept, Arc<Origin>) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
+    run_with_origin(enabled, capture, false, scenario)
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "the same fixture serves both upstream protocols"
+)]
+fn run_with_origin<F, Fut>(
+    enabled: bool,
+    capture: Option<CaptureHandle>,
+    h2_origin: bool,
+    scenario: F,
+) -> Arc<Origin>
+where
+    F: FnOnce(Client, Intercept, Arc<Origin>) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
     let origin = Arc::new(Origin::default());
     let upstream = Arc::clone(&origin);
     let run = Lab::new("h2-client")
@@ -206,18 +298,28 @@ where
             let clock = LabClock::default().shared();
             let proxy_pki = LabPki::new(7, clock.clone()).expect("proxy PKI");
             let origin_pki = LabPki::new(8, clock.clone()).expect("origin PKI");
-            let accept = origin_pki
-                .acceptor(HOST, Variant::Valid)
-                .expect("origin acceptor");
+            let mut origin_config = origin_pki
+                .server_config(HOST, Variant::Valid)
+                .expect("origin TLS configuration");
+            if h2_origin {
+                origin_config.alpn_protocols = vec![HTTP_2.to_vec(), HTTP_1_1.to_vec()];
+            }
+            let accept = asupersync::tls::TlsAcceptor::new(origin_config);
+            let origin_clock = clock.clone();
             let witness = Arc::clone(&upstream);
             net.peer(
                 addr(ORIGIN),
                 Peer::handler(move |cx, conn| {
+                    let origin_clock = origin_clock.clone();
                     let accept = accept.clone();
                     let witness = Arc::clone(&witness);
                     async move {
                         let mut tls = accept.accept(conn.stream).await.expect("origin TLS");
-                        serve_origin(&cx, &witness, &mut tls).await;
+                        if h2_origin {
+                            serve_h2_origin(&witness, tls, origin_clock).await;
+                        } else {
+                            serve_origin(&cx, &witness, &mut tls).await;
+                        }
                     }
                 }),
             );
@@ -798,4 +900,132 @@ fn can_disable_h2_alpn_and_keep_http1() {
         assert!(bytes.starts_with(b"HTTP/1.1 200"));
         assert!(bytes.ends_with(b"OK"));
     });
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the upstream and downstream wire and store assertions use one capture"
+)]
+fn upstream_h2_relay_preserves_data_and_trailers() {
+    use asupersync::bytes::Bytes;
+
+    let dir = tempfile::tempdir().expect("store directory");
+    let project = ProjectDir::new(dir.path());
+    let acquired = project.acquire("h2-upstream-relay-lab").expect("acquire");
+    let store = CaptureSupervisor::start(
+        SupervisorParts {
+            dir: project.clone(),
+            writer: WriterConfig::default(),
+            blobs: BlobConfig::default(),
+            budget: BudgetConfig::default(),
+            probes: Arc::new(SystemProbes),
+            clock: Arc::new(|| OffsetDateTime::UNIX_EPOCH),
+            gate: GcGate::new(),
+        },
+        &acquired.lock,
+    )
+    .expect("capture supervisor");
+    let origin = run_with_origin(
+        true,
+        Some(store.handle()),
+        true,
+        |client, _intercept, _origin| async move {
+            let mut client = h2(client);
+            client.handshake().await.expect("proxy SETTINGS");
+            let id = client
+                .open_stream(headers("PUT", "/native-h2"), false)
+                .await
+                .expect("open inbound stream");
+            client
+                .send_data(id, Bytes::from_static(b"request body"), false)
+                .await
+                .expect("inbound body");
+            client
+                .send_trailers(id, vec![Header::new("x-client-trailer", "finished")])
+                .await
+                .expect("inbound trailers");
+            let mut data = Vec::new();
+            let mut size = None;
+            while let Some(event) = client.next_event().await.expect("inbound HTTP/2 event") {
+                match event {
+                    Event::Head {
+                        stream_id, headers, ..
+                    } if stream_id == id => {
+                        assert!(
+                            headers
+                                .iter()
+                                .any(|h| h.name == ":status" && h.value == "200"),
+                            "{headers:?}"
+                        );
+                    }
+                    Event::BodyChunk { stream_id, bytes } if stream_id == id => {
+                        data.extend_from_slice(&bytes);
+                    }
+                    Event::Trailers {
+                        stream_id, headers, ..
+                    } if stream_id == id => {
+                        size = headers
+                            .into_iter()
+                            .find(|h| h.name == "x-upload-size")
+                            .map(|h| h.value);
+                    }
+                    Event::End { stream_id, outcome } if stream_id == id => {
+                        assert_eq!(outcome, StreamEnd::Complete);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(data, b"OK");
+            assert_eq!(size.as_deref(), Some("12"));
+        },
+    );
+    assert_eq!(
+        *origin.requests.lock().expect("origin requests"),
+        vec![b"/native-h2".to_vec()]
+    );
+    assert_eq!(
+        *origin.uploads.lock().expect("origin upload"),
+        vec![b"request body".to_vec()]
+    );
+    store.shutdown().expect("capture committed");
+    let reader = FlowReader::open(&project).expect("reader");
+    let flow = reader
+        .get(FlowId(1))
+        .expect("get flow")
+        .expect("captured flow");
+    assert_eq!(flow.state, FlowState::Complete);
+    assert_eq!(flow.h2_stream, Some(1));
+    assert_eq!(
+        flow.connection
+            .server_tls
+            .expect("upstream TLS")
+            .facts
+            .alpn
+            .expect("ALPN")
+            .as_bytes(),
+        b"h2"
+    );
+    assert!(
+        flow.annotations
+            .tags
+            .iter()
+            .any(|tag| tag == "upstream-h2-stream:1")
+    );
+    assert_eq!(
+        flow.request_sent
+            .expect("upstream request")
+            .raw_head
+            .as_bytes()[3],
+        1
+    );
+    let response = flow.response.expect("upstream response");
+    assert_eq!(response.raw_head.as_bytes()[3], 1);
+    for message in [response, flow.response_sent.expect("client response")] {
+        assert_eq!(message.headers.get(b"x-opaque"), Some(b"\xe9".as_slice()));
+        assert_eq!(message.headers.get(b"x-utf8"), Some(b"\xc3\xa9".as_slice()));
+        let trailers = message.trailers.expect("response trailers");
+        assert_eq!(trailers.get(b"x-opaque-trailer"), Some(b"\xe9".as_slice()));
+    }
 }

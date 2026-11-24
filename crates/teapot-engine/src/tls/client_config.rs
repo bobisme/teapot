@@ -16,7 +16,7 @@
 //!
 //! - built with `builder_with_details` and the engine's [`ClockTimeProvider`],
 //!   so certificate expiry follows the engine's clock (virtual in the lab);
-//! - ALPN `http/1.1` only (HTTP/2 is deferred, plan 1.3);
+//! - ALPN `http/1.1` by default, with an explicit HTTP/2-capable offer;
 //! - session resumption off. A resumed session skips certificate
 //!   verification, so nothing would be recorded, and a ticket from one
 //!   checked address must not carry over to another;
@@ -44,7 +44,10 @@ use rustls::{ClientConfig, RootCertStore};
 use super::verify::{RecordingVerifier, VerifySlot};
 use crate::clock::{ClockTimeProvider, SharedClock};
 
-/// The ALPN protocols offered upstream in M1.
+/// HTTP/2 ALPN protocol identifier.
+pub const ALPN_HTTP2: &[u8] = b"h2";
+
+/// HTTP/1.1 ALPN protocol identifier.
 pub const ALPN_HTTP1: &[u8] = b"http/1.1";
 
 /// Where trust comes from.
@@ -202,8 +205,23 @@ impl UpstreamTls {
     /// (recorded as overridden).
     #[must_use]
     pub fn for_connection(&self, insecure: bool) -> (ClientConfig, VerifySlot) {
+        self.for_connection_with_http2(insecure, false)
+    }
+
+    /// Builds a per-connection configuration with an explicit protocol offer.
+    /// Callers must only enable HTTP/2 when they can handle the negotiated protocol,
+    /// and must keep pooled connections with different offers separate.
+    #[must_use]
+    pub fn for_connection_with_http2(
+        &self,
+        insecure: bool,
+        http2: bool,
+    ) -> (ClientConfig, VerifySlot) {
         let slot = VerifySlot::new();
         let mut config = (*self.base).clone();
+        if http2 {
+            config.alpn_protocols = vec![ALPN_HTTP2.to_vec(), ALPN_HTTP1.to_vec()];
+        }
         config
             .dangerous()
             .set_certificate_verifier(Arc::new(RecordingVerifier::new(
@@ -277,6 +295,17 @@ mod tests {
         assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
         assert!(config.enable_sni);
         assert!(slot.take().is_none());
+        let (h2_config, h2_slot) = tls.for_connection_with_http2(false, true);
+        assert_eq!(
+            h2_config.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+        assert!(h2_config.enable_sni);
+        assert!(h2_slot.take().is_none());
+        assert_eq!(
+            tls.for_connection(false).0.alpn_protocols,
+            vec![b"http/1.1".to_vec()]
+        );
         let other = UpstreamTls::new(
             SystemClock::shared(),
             &TrustSettings::only(vec![self_signed(true)]),

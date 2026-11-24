@@ -517,6 +517,10 @@ impl JobSend {
         }
     }
 
+    pub(crate) const fn take_stream_unit(&mut self) -> Option<crate::allocator::Units> {
+        self.units.take()
+    }
+
     /// A connection is made for the request: its unit is used and it
     /// counts as sent in the job now (bn-2avz: a request in flight when the
     /// job ends is in its `sent` and `units`, as at the peer and in the
@@ -662,6 +666,20 @@ impl JobTraffic {
         R: Resolve + 'static,
         D: Dial,
     {
+        self.decide_request_for_wire(cx, ctx, query, None).await
+    }
+
+    pub(crate) async fn decide_request_for_wire<R, D>(
+        &self,
+        cx: &Cx,
+        ctx: &ConnContext<R, D>,
+        query: &GateQuery<'_>,
+        h2_authority: Option<&[u8]>,
+    ) -> Result<JobGo, JobRefusal>
+    where
+        R: Resolve + 'static,
+        D: Dial,
+    {
         let destination = query.destination;
         if let Some(refusal) = self.own_call(&destination.host) {
             return Err(refusal);
@@ -673,7 +691,7 @@ impl JobTraffic {
         let what = what_of(query);
         // The same function the pipeline's gate calls (module docs,
         // "Why deferring the pipeline's gate is safe").
-        let permit = match ctx.gate.permit_checked(query) {
+        let permit = match ctx.gate.permit_checked_for_wire(query, h2_authority) {
             Ok(permit) => permit,
             Err(refusal) => return Err(self.refuse(refusal.code(), refusal.line(), &what)),
         };

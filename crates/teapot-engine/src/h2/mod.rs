@@ -6,3 +6,5 @@ pub mod driver;
 mod field_bytes;
 pub mod raw;
 pub mod upstream;
+
+pub(crate) mod upstream_response;

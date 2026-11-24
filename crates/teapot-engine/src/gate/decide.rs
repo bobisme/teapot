@@ -155,6 +155,7 @@ impl Default for GateSettings {
 /// [`Gate::check_request`] ran: there is no other constructor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Permit {
+    h2_authority: Option<Vec<u8>>,
     names: Vec<CanonicalName>,
     has_address: bool,
     /// The first name written other than in canonical form, with its
@@ -164,6 +165,14 @@ pub struct Permit {
 }
 
 impl Permit {
+    pub(super) fn bind_h2_authority(&mut self, authority: &[u8]) {
+        self.h2_authority = Some(authority.to_vec());
+    }
+
+    pub(crate) fn covers_h2_authority(&self, authority: &[u8]) -> bool {
+        self.h2_authority.as_deref() == Some(authority)
+    }
+
     /// The distinct canonical wire names, sorted.
     #[must_use]
     pub fn names(&self) -> &[CanonicalName] {
@@ -556,6 +565,7 @@ impl Gate {
     ) -> Result<Permit, Refusal> {
         let names = names_check(extraction)?;
         let permit = Permit {
+            h2_authority: None,
             names,
             has_address: extraction.has_address(),
             noncanonical: extraction
@@ -927,6 +937,7 @@ mod tests {
         names.sort();
         names.dedup();
         Permit {
+            h2_authority: None,
             names,
             has_address,
             noncanonical: None,
@@ -1023,6 +1034,7 @@ mod tests {
             addr: "192.0.2.10:80".parse().expect("addr"),
             destination: Some("app".to_owned()),
             tls: None,
+            h2_authority: None,
             proxy: proxy.map(|(addr, n)| ProxyHop {
                 addr: addr.parse().expect("proxy addr"),
                 name: n.map(name),

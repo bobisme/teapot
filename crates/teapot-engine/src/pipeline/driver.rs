@@ -227,6 +227,8 @@ pub enum Action {
         /// framing when chunked).
         body: Range<usize>,
     },
+    /// Finish the streaming request on the HTTP/2 upstream leg.
+    FinishUpstreamH2(Option<Headers>),
     /// Write these bytes to the client.
     WriteClient(Vec<u8>),
     /// Put the message in the intercept queue and wait for its decision
@@ -442,6 +444,7 @@ pub struct Exchange {
     /// request goes, in place of what it names.
     reverse: Option<Arc<crate::modes::reverse::ReverseRoute>>,
     h2_stream: Option<u32>,
+    h2_upstream: bool,
 }
 
 impl Exchange {
@@ -504,6 +507,7 @@ impl Exchange {
             queued: VecDeque::new(),
             reverse: None,
             h2_stream: None,
+            h2_upstream: false,
         }
     }
 
@@ -575,6 +579,14 @@ impl Exchange {
                 advertised_length: None,
             },
         }
+    }
+
+    pub(crate) const fn use_h2_upstream(&mut self) {
+        self.h2_upstream = true;
+    }
+
+    pub(crate) const fn upstream_buffers_body(&self) -> bool {
+        matches!(self.phase, Phase::AwaitConnect(OnConnect::SendBuffered))
     }
 
     /// Records the upstream backend before the successful connection update.
@@ -1716,7 +1728,11 @@ impl Exchange {
                 if writer.finish(trailers.as_ref(), &mut bytes).is_err() {
                     return self.interrupt("the request body did not fit its framing".to_owned());
                 }
-                self.write_upstream(bytes, 0..0);
+                if self.h2_upstream {
+                    self.out.push(Action::FinishUpstreamH2(trailers.clone()));
+                } else {
+                    self.write_upstream(bytes, 0..0);
+                }
                 self.request_done = true;
                 self.close_streamed_request(Completeness::Complete, trailers.as_ref());
                 self.phase = Phase::RespHead;
@@ -2111,12 +2127,23 @@ impl Exchange {
         }
     }
 
+    // The downstream H2 adapter consumes the existing HTTP/1 output framing.
+    fn project_upstream_h2_response(&self, response: &mut Response) {
+        if self.h2_upstream
+            && let Some(line) = &mut response.line
+        {
+            line.version = HttpVersion::Http11;
+        }
+    }
+
     fn start_response_stream(&mut self, prefix: &[u8]) {
-        let Some(working) = self.working_response.clone() else {
+        let Some(mut working) = self.working_response.clone() else {
             return self.fail_closed("streaming without a response");
         };
+        self.project_upstream_h2_response(&mut working);
         let persistence = self.client_persistence();
         let framing = match self.response_framing {
+            Some(Framing::FixedLength(_)) if self.h2_upstream => OutFraming::Chunked,
             Some(Framing::FixedLength(n)) => OutFraming::Length(n),
             Some(Framing::Chunked) if !is_http10(self.received.as_ref()) => OutFraming::Chunked,
             Some(Framing::Chunked | Framing::UntilClose) => OutFraming::UntilClose,
@@ -2275,6 +2302,7 @@ impl Exchange {
                 }
             }
         }
+        self.project_upstream_h2_response(&mut working);
         let now = self.now();
         let mut out = Vec::new();
         let persistence = self.to_client(self.client_persistence());
@@ -2287,35 +2315,20 @@ impl Exchange {
                 );
             }
         };
-        let written = if body.is_none() {
-            // No body section (HEAD, 204, 304): keep the advertised length.
-            let forwarding = Forwarding {
-                next_hop: NextHop::Origin,
-                persistence,
-                framing: OutFraming::NoBody {
-                    advertised_length: content_length(&working.headers),
-                },
+        let trailers = self
+            .h2_upstream
+            .then_some(working.trailers.as_ref())
+            .flatten();
+        let (written, head_len) =
+            match buffered_response(&message, body.as_deref(), trailers, persistence, &mut out) {
+                Ok(written) => written,
+                Err(reason) => {
+                    return self.bad_gateway(
+                        FlowState::Malformed,
+                        format!("the response cannot be forwarded: {reason}"),
+                    );
+                }
             };
-            write_head(&message, &forwarding, &mut out)
-        } else {
-            write_buffered(
-                &message,
-                body.as_deref(),
-                NextHop::Origin,
-                persistence,
-                &mut out,
-            )
-        };
-        let written = match written {
-            Ok(written) => written,
-            Err(e) => {
-                return self.bad_gateway(
-                    FlowState::Malformed,
-                    format!("the response cannot be forwarded: {e}"),
-                );
-            }
-        };
-        let head_len = written.bytes - body.as_ref().map_or(0, Vec::len);
         let sent = sent_response(&working, &written, &out[..head_len], now, true);
         self.write_client(out);
         self.capture(CaptureEvent::ResponseHead(
@@ -2327,7 +2340,7 @@ impl Exchange {
                 MessageKind::ResponseSent,
                 body,
                 Completeness::Complete,
-                None,
+                trailers.cloned(),
             );
             self.capture(CaptureEvent::Body(Box::new(record)));
         }
@@ -2793,6 +2806,54 @@ fn sent_request(
 }
 
 /// The response as written to the client.
+fn buffered_response(
+    message: &Message<'_>,
+    body: Option<&[u8]>,
+    trailers: Option<&Headers>,
+    persistence: Persistence,
+    out: &mut Vec<u8>,
+) -> Result<(WrittenHead, usize), String> {
+    let (mut written, head_len) = match (body, trailers) {
+        (Some(body), Some(trailers)) => {
+            let forwarding = Forwarding {
+                next_hop: NextHop::Origin,
+                persistence,
+                framing: OutFraming::Chunked,
+            };
+            let written =
+                write_head(message, &forwarding, out).map_err(|error| error.to_string())?;
+            let head_len = written.bytes;
+            let mut writer = BodyWriter::new(OutFraming::Chunked);
+            writer.write(body, out).map_err(|error| error.to_string())?;
+            writer
+                .finish(Some(trailers), out)
+                .map_err(|error| error.to_string())?;
+            (written, head_len)
+        }
+        (Some(body), None) => {
+            let written = write_buffered(message, Some(body), NextHop::Origin, persistence, out)
+                .map_err(|error| error.to_string())?;
+            let head_len = written.bytes - body.len();
+            (written, head_len)
+        }
+        (None, _) => {
+            let forwarding = Forwarding {
+                next_hop: NextHop::Origin,
+                persistence,
+                framing: OutFraming::NoBody {
+                    advertised_length: content_length(message.headers),
+                },
+            };
+            let written =
+                write_head(message, &forwarding, out).map_err(|error| error.to_string())?;
+            let head_len = written.bytes;
+            (written, head_len)
+        }
+    };
+    written.bytes = out.len();
+    Ok((written, head_len))
+}
+
 fn sent_response(
     working: &Response,
     written: &WrittenHead,

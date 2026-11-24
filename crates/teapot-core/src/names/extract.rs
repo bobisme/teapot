@@ -16,6 +16,7 @@
 //! | `UpstreamSni` | the server name teapot sends upstream (`server_tls.sni`) |
 //! | `HostHeader(i)` | every `Host` header, in order, `i` counting from 0 |
 //! | `TargetAuthority` | the authority of an absolute-form target (`http://h:80/x`) |
+//! | `H2Authority` | the exact outgoing HTTP/2 pseudo-header |
 //!
 //! A source that is present but cannot be read gives an entry with an
 //! `Err`: it is never dropped and never "no name" (an IP literal is the only
@@ -39,8 +40,7 @@
 //! * [`Finding::RequestLineUnreadable`]: no request line, so the version and
 //!   target are unknown.
 //!
-//! Not done here, left as seams: `:authority` of HTTP/2 (no HTTP/2 in M1);
-//! a request target such as `//host/x`, which is origin-form for RFC 9112 but
+//! A request target such as `//host/x`, which is origin-form for RFC 9112 but
 //! which some servers read as having an authority, is not examined.
 
 use serde::Serialize;
@@ -68,6 +68,8 @@ pub enum NameSource {
     HostHeader(usize),
     /// The authority of an absolute-form request target.
     TargetAuthority,
+    /// The exact outgoing HTTP/2 `:authority` pseudo-header.
+    H2Authority,
 }
 
 impl NameSource {
@@ -84,6 +86,7 @@ impl NameSource {
             Self::HostHeader(0) => "Host header".to_owned(),
             Self::HostHeader(i) => format!("Host header {}", i + 1),
             Self::TargetAuthority => "absolute-form target authority".to_owned(),
+            Self::H2Authority => "HTTP/2 :authority".to_owned(),
         }
     }
 }
@@ -184,6 +187,12 @@ pub struct Extraction {
 }
 
 impl Extraction {
+    /// Include the authority from the actual outgoing HTTP/2 header block.
+    pub fn include_h2_authority(&mut self, authority: &[u8]) {
+        self.names
+            .push(WireName::read(NameSource::H2Authority, authority, true));
+    }
+
     /// The distinct canonical names, sorted: what the gate asks hallpass about,
     /// once each.
     #[must_use]

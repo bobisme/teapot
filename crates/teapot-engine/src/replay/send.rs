@@ -35,6 +35,7 @@
 
 use std::future::{Future as _, poll_fn};
 use std::pin::{Pin, pin};
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
@@ -44,8 +45,8 @@ use teapot_core::codec::event::Event;
 use teapot_core::codec::framing::Framing;
 use teapot_core::codec::reader::{MessageReader, Step};
 use teapot_core::flow::{
-    Completeness, ConnectionFacts, Delivery, Destination, FlowState, Headers, HttpVersion,
-    Provenance, Request, RequestLine, Response, Scheme, Timing, WireBytes,
+    Completeness, ConnectionFacts, Delivery, Destination, FlowHttpVersion, FlowState, Headers,
+    HttpVersion, Provenance, Request, RequestLine, Response, Scheme, Timing, WireBytes,
 };
 use teapot_core::names::canonical::{WireHost, canonicalize_server_name};
 use teapot_store::budget::CaptureHandle;
@@ -59,12 +60,15 @@ use super::{Leg, Prepared, ReplayClient, hold, prepare_request};
 use crate::allocator::{AllocError, Units};
 use crate::capture::flow::FlowCapture;
 use crate::gate::decide::Permit;
+use crate::h2::upstream as h2;
 use crate::pipeline::capture::{BodyRecord, CaptureEvent, FlowFinal};
-use crate::pipeline::gate::UNBOUND_TAG;
+use crate::pipeline::gate::{GateQuery, UNBOUND_TAG};
 use crate::stop::{Interruption, Ticket};
 use crate::stream::{read_some, write_all};
 use crate::upstream::backend::Purpose;
-use crate::upstream::connector::{RequestHead, Target, TlsRecord};
+use crate::upstream::connector::{
+    ConnectRecord, Connected, Negotiated, RequestHead, Target, TlsRecord,
+};
 use crate::upstream::dial::Dial;
 use crate::upstream::resolve::Resolve;
 
@@ -116,11 +120,12 @@ impl Rec<'_> {
         &mut self,
         cx: &Cx,
         kind: MessageKind,
-        bytes: Option<&[u8]>,
+        content: (Option<&[u8]>, Option<Headers>),
         completeness: Completeness,
         observed: u64,
         at: OffsetDateTime,
     ) {
+        let (bytes, trailers) = content;
         let event = bytes.map_or(CaptureEvent::MessageDone(kind, at), |bytes| {
             CaptureEvent::Body(Box::new(BodyRecord {
                 kind,
@@ -129,7 +134,7 @@ impl Rec<'_> {
                 completeness,
                 delivery: Delivery::Buffered,
                 done_at: Some(at),
-                trailers: None,
+                trailers,
             }))
         });
         self.put(cx, event).await;
@@ -161,6 +166,12 @@ enum Read {
     /// bn-ubh3: a held request whose race ended before the release; the
     /// last byte was never written.
     Withheld(String),
+    /// The peer guaranteed that it did not process the stream.
+    Unprocessed {
+        stream_id: u32,
+        last_stream_id: u32,
+        code: asupersync::http::h2::ErrorCode,
+    },
 }
 
 /// The response as it is read.
@@ -228,6 +239,47 @@ fn target_of(destination: &Destination) -> Result<Target, SendError> {
     }
 }
 
+enum Transport<S> {
+    Http1(Box<Connected<S>>),
+    Http2(h2::ResponseStream, Box<ConnectRecord>),
+}
+
+impl<S> Transport<S> {
+    fn facts(&self) -> (ConnectionFacts, Option<u32>) {
+        let (record, backend, id) = match self {
+            Self::Http1(conn) => (&conn.record, conn.backend(), None),
+            Self::Http2(stream, record) => (
+                record.as_ref(),
+                teapot_core::flow::connection::UpstreamBackend::Native,
+                Some(stream.id()),
+            ),
+        };
+        let facts = ConnectionFacts {
+            server_addr: record.connected,
+            upstream_backend: Some(backend),
+            server_tls: record.tls.as_ref().and_then(TlsRecord::server_tls),
+            ..ConnectionFacts::default()
+        };
+        (facts, id)
+    }
+}
+
+struct Outbound {
+    sent: Request,
+    sent_body_len: usize,
+    written: u64,
+    sent_complete: bool,
+    recorded_at: OffsetDateTime,
+}
+
+struct Exchanged {
+    outbound: Outbound,
+    answer: Answer,
+    read: Read,
+    released_at: Option<Duration>,
+    released_step: Option<u64>,
+}
+
 impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
     /// One request on a fresh connection (module docs).
     #[allow(
@@ -238,7 +290,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         &self,
         cx: &Cx,
         leg: &Leg<'_>,
-        ticket: &Ticket,
+        ticket: &Arc<Ticket>,
         units: &mut Option<Units>,
         permit: &Permit,
     ) -> Result<Hop, SendError> {
@@ -253,6 +305,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             session,
             resend,
             hold,
+            offer,
         } = *leg;
         let target = target_of(destination).inspect_err(|e| {
             if let Some(hold) = hold {
@@ -267,64 +320,61 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         } else {
             Purpose::Http
         };
-        let connect = self.connector.connect_request(
-            cx,
-            &target,
-            permit,
-            RequestHead::Prepared(&prepared.sent),
-            purpose,
-            false,
-        );
-        let mut connected = match ticket.cut(cx, connect).await {
-            Err(interruption) => {
-                if let Some(hold) = hold {
-                    hold.fail(format!("stopped ({})", interruption.reason));
+        let connected =
+            if offer.allows_http2() && !prepared.raw && destination.scheme == Scheme::Https {
+                Box::pin(self.connect_http2(cx, leg, &target, ticket, units, permit)).await?
+            } else {
+                let connect = self.connector.connect_request(
+                    cx,
+                    &target,
+                    permit,
+                    RequestHead::Prepared(&prepared.sent),
+                    purpose,
+                    false,
+                );
+                let conn = match ticket.cut(cx, connect).await {
+                    Err(interruption) => {
+                        if let Some(hold) = hold {
+                            hold.fail(format!("stopped ({})", interruption.reason));
+                        }
+                        return Err(SendError::Stopped(Box::new(interruption)));
+                    }
+                    Ok(Err(error)) => {
+                        let error = SendError::connect(&error);
+                        if let Some(hold) = hold {
+                            hold.fail(format!("a connection was refused or failed: {error}"));
+                        }
+                        return Err(error);
+                    }
+                    Ok(Ok(connected)) => connected,
+                };
+                Transport::Http1(Box::new(conn))
+            };
+        let mut connected = connected;
+        if let Transport::Http1(conn) = &mut connected {
+            if let Some(hold) = hold {
+                match hold.connected(cx, ticket, &mut conn.stream).await {
+                    Ok(()) => {}
+                    Err(hold::Held::Stopped(interruption)) => {
+                        return Err(SendError::Stopped(interruption));
+                    }
+                    Err(hold::Held::Aborted(reason)) => {
+                        return Err(SendError::RaceAborted {
+                            reason,
+                            flow: None,
+                            written: 0,
+                        });
+                    }
                 }
-                return Err(SendError::Stopped(Box::new(interruption)));
             }
-            Ok(Err(error)) => {
-                let error = SendError::connect(&error);
-                if let Some(hold) = hold {
-                    hold.fail(format!("a connection was refused or failed: {error}"));
-                }
-                return Err(error);
-            }
-            Ok(Ok(connected)) => connected,
-        };
-        // bn-ubh3: a held request writes nothing until every connection of
-        // its race is open and has passed the gate.
-        if let Some(hold) = hold {
-            match hold.connected(cx, ticket, &mut connected.stream).await {
-                Ok(()) => {}
-                Err(hold::Held::Stopped(interruption)) => {
-                    return Err(SendError::Stopped(interruption));
-                }
-                Err(hold::Held::Aborted(reason)) => {
-                    return Err(SendError::RaceAborted {
-                        reason,
-                        flow: None,
-                        written: 0,
-                    });
-                }
-            }
+            units
+                .as_mut()
+                .ok_or(AllocError::Exhausted)
+                .and_then(Units::use_one)?;
         }
-        units
-            .as_mut()
-            .ok_or(AllocError::Exhausted)
-            .and_then(Units::use_one)?;
 
-        // The flow: start, tags, the request as given.
         let now = self.clock.now_utc();
-        let facts = ConnectionFacts {
-            server_addr: Some(connected.addr()),
-            upstream_backend: Some(connected.backend()),
-            server_tls: connected
-                .record
-                .tls
-                .as_ref()
-                .and_then(TlsRecord::server_tls),
-            ..ConnectionFacts::default()
-        };
+        let (facts, stream_id) = connected.facts();
         let mut rec = Rec {
             capture: FlowCapture::new(
                 self.capture.as_ref().and_then(CaptureHandle::sender),
@@ -338,8 +388,8 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         rec.put(
             cx,
             CaptureEvent::Start(Box::new(FlowStart {
-                http_version: None,
-                h2_stream: None,
+                http_version: stream_id.map(|_| FlowHttpVersion::Http2),
+                h2_stream: stream_id,
                 origin: provenance.origin(),
                 provenance: if clearance {
                     Provenance::Clearance
@@ -388,119 +438,33 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         rec.body(
             cx,
             MessageKind::Request,
-            given_body,
+            (given_body, None),
             Completeness::Complete,
             given_len,
             now,
         )
         .await;
 
-        // Write, in pieces, each checked and counted.
-        let mut stream = connected.stream;
-        let mut written = 0_usize;
-        let mut failed: Option<Read> = None;
-        let piece = self.settings.piece.max(1);
-        // bn-ubh3: a held request keeps its last byte back ([`stage_point`]).
-        let staged_to = if hold.is_some() {
-            stage_point(prepared)
-        } else {
-            prepared.bytes.len()
-        };
-        for chunk in prepared.bytes[..staged_to].chunks(piece) {
-            match self.write_piece(cx, ticket, hold, &mut stream, chunk).await {
-                Ok(()) => written += chunk.len(),
-                Err(read) => {
-                    failed = Some(read);
-                    break;
-                }
+        let exchanged = match connected {
+            Transport::Http1(conn) => {
+                Box::pin(self.exchange_http1(cx, leg, ticket, *conn, now, &mut rec)).await
             }
-        }
-        let mut released_at = None;
-        let mut released_step = None;
-        if let Some(hold) = hold {
-            if let Some(read) = failed.take() {
-                // Written short, the request is incomplete at the server
-                // whatever stopped it: held, not unknown.
-                let (reason, read) = match read {
-                    Read::Stopped(i) => (format!("stopped ({})", i.reason), Read::Stopped(i)),
-                    Read::Unknown(why) | Read::Malformed(why) | Read::Withheld(why) => {
-                        (why.clone(), Read::Withheld(why))
-                    }
-                    Read::Complete => (
-                        "a request failed".to_owned(),
-                        Read::Withheld("a request failed".to_owned()),
-                    ),
-                };
-                hold.fail(reason);
-                failed = Some(read);
-            } else {
-                match hold.staged(cx, ticket, &mut stream).await {
-                    Ok(()) => {
-                        // The release: the last byte, now.
-                        let last = &prepared.bytes[staged_to..];
-                        match self
-                            .write_piece(cx, ticket, Some(hold), &mut stream, last)
-                            .await
-                        {
-                            Ok(()) => {
-                                written += last.len();
-                                released_at = Some(self.clock.monotonic());
-                                released_step = Some(hold.rendezvous().step());
-                            }
-                            Err(read) => failed = Some(read),
-                        }
-                    }
-                    Err(hold::Held::Stopped(interruption)) => {
-                        failed = Some(Read::Stopped(*interruption));
-                    }
-                    Err(hold::Held::Aborted(reason)) => failed = Some(Read::Withheld(reason)),
-                }
-            }
-        }
-
-        // The request as written.
-        let sent_at = self.clock.now_utc();
-        let mut sent = prepared.sent.clone();
-        let head_len = prepared.head_len.min(prepared.bytes.len());
-        sent.raw_head = WireBytes(prepared.bytes[..written.min(head_len)].to_vec());
-        sent.timing = Timing {
-            start: now,
-            headers_done: (written >= head_len).then_some(sent_at),
-            body_done: (written == prepared.bytes.len()).then_some(sent_at),
-        };
-        let kept_sent = keep.then(|| sent.clone());
-        rec.put(
-            cx,
-            CaptureEvent::RequestHead(MessageKind::RequestSent, Box::new(sent)),
-        )
-        .await;
-        let has_body = prepared.bytes.len() > head_len || prepared.given_body.is_some();
-        let sent_body = &prepared.bytes[head_len..written.max(head_len)];
-        let sent_complete = if written == prepared.bytes.len() {
-            Completeness::Complete
-        } else {
-            Completeness::Interrupted
-        };
-        rec.body(
-            cx,
-            MessageKind::RequestSent,
-            has_body.then_some(sent_body),
-            sent_complete,
-            sent_body.len() as u64,
-            sent_at,
-        )
-        .await;
-
-        // The response.
-        let mut answer = Answer::default();
-        let read = match failed {
-            Some(read) => read,
-            None => {
-                self.read_response(cx, ticket, &mut stream, prepared, &mut answer)
-                    .await
+            Transport::Http2(stream, _) => {
+                let exchanged =
+                    Box::pin(self.exchange_http2(cx, ticket, prepared, stream, now)).await;
+                Self::record_outbound(cx, &mut rec, prepared, &exchanged.outbound).await;
+                exchanged
             }
         };
-        drop(stream);
+        let Exchanged {
+            outbound,
+            mut answer,
+            read,
+            released_at,
+            released_step,
+        } = exchanged;
+        let written = outbound.written;
+        let kept_sent = keep.then_some(outbound.sent);
         // bn-wef0: the session learns from every response head that came,
         // whatever happened to the body.
         if let (Some(hook), Some(response)) = (session, &answer.response)
@@ -590,6 +554,22 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 rec.end(cx, FlowState::Interrupted, end, Some(error)).await;
                 (outcome, FlowState::Interrupted)
             }
+            Read::Unprocessed {
+                stream_id,
+                last_stream_id,
+                code,
+            } => {
+                let error = SendError::H2Unprocessed {
+                    stream_id,
+                    last_stream_id,
+                    code,
+                    flow: rec.capture.recorder().flow(),
+                };
+                rec.tag(cx, "h2-unprocessed").await;
+                rec.end(cx, FlowState::Interrupted, end, Some(error.to_string()))
+                    .await;
+                return Err(error);
+            }
             Read::Withheld(reason) => {
                 // The last byte was never written: no answer was asked
                 // for, so this is no hop. The partial request is kept.
@@ -597,7 +577,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 let error = SendError::RaceAborted {
                     reason,
                     flow: rec.capture.recorder().flow(),
-                    written: written as u64,
+                    written,
                 };
                 rec.end(cx, FlowState::Interrupted, end, Some(error.to_string()))
                     .await;
@@ -627,7 +607,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             state,
             status,
             length: answer.response.as_ref().map(|_| answer.observed),
-            sent_bytes: written as u64,
+            sent_bytes: written,
             elapsed: Duration::from_nanos(cx.now().as_nanos().saturating_sub(started.as_nanos())),
             tags: rec.tags,
             clearance,
@@ -647,6 +627,307 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 })
             }),
         })
+    }
+
+    async fn connect_http2(
+        &self,
+        cx: &Cx,
+        leg: &Leg<'_>,
+        target: &Target,
+        ticket: &Arc<Ticket>,
+        units: &mut Option<Units>,
+        permit: &Permit,
+    ) -> Result<Transport<D::Stream>, SendError> {
+        let prepared = leg.prepared;
+        let headers = h2::request_headers(&prepared.sent, target.scheme)
+            .map_err(|reason| SendError::Unsendable(reason.to_owned()))?;
+        let trailers = prepared
+            .given
+            .trailers
+            .as_ref()
+            .map(h2::request_trailers)
+            .transpose()
+            .map_err(|reason| SendError::Unsendable(reason.to_owned()))?
+            .unwrap_or_default();
+        let connected = ticket
+            .cut(
+                cx,
+                self.connector.negotiate_h2(
+                    cx,
+                    target,
+                    permit,
+                    &prepared.sent,
+                    headers.authority(),
+                ),
+            )
+            .await
+            .map_err(|stop| SendError::Stopped(Box::new(stop)))?
+            .map_err(|error| SendError::connect(&error))?;
+        match connected {
+            Negotiated::Http1(conn) => Ok(Transport::Http1(Box::new(conn))),
+            Negotiated::Http2(conn) => {
+                let unit = units.as_mut().ok_or(AllocError::Exhausted)?.split(1);
+                let request = h2::Request {
+                    headers,
+                    body: asupersync::bytes::Bytes::copy_from_slice(
+                        &prepared.bytes[prepared.head_len..],
+                    ),
+                    trailers,
+                    streaming: false,
+                };
+                let gate = self.gate.clone();
+                let gated_request = prepared.given.clone();
+                let destination = leg.destination.clone();
+                let provenance = leg.provenance.clone();
+                let admission = h2::StreamAdmission {
+                    permit: permit.clone(),
+                    ticket: Some(ticket.clone()),
+                    unit: Some(unit),
+                    charge_required: true,
+                    recheck: Box::new(move |authority| {
+                        gate.permit_h2(
+                            &GateQuery {
+                                request: &gated_request,
+                                destination: &destination,
+                                provenance: &provenance,
+                                facts: &ConnectionFacts::default(),
+                            },
+                            authority.as_bytes(),
+                        )
+                    }),
+                };
+                let opened = self.connector.open_h2(cx, &conn, request, admission);
+                let stream = match ticket
+                    .cut(cx, timeout(cx.now(), self.settings.time.head, opened))
+                    .await
+                {
+                    Err(stop) => return Err(SendError::Stopped(Box::new(stop))),
+                    Ok(Err(_)) => {
+                        return Err(SendError::Connect(
+                            "HTTP/2 stream open timed out".to_owned(),
+                        ));
+                    }
+                    Ok(Ok(Err(h2::Failure::Budget(error)))) => return Err(error.into()),
+                    Ok(Ok(Err(h2::Failure::Stopped(stop)))) => {
+                        return Err(SendError::Stopped(stop));
+                    }
+                    Ok(Ok(Err(h2::Failure::Refused { code, message }))) => {
+                        return Err(SendError::AddressRefused {
+                            code: super::outcome::static_code(&code),
+                            message: format!("{code}: {message}"),
+                        });
+                    }
+                    Ok(Ok(Err(error))) => return Err(SendError::Connect(error.to_string())),
+                    Ok(Ok(Ok(stream))) => stream,
+                };
+                Ok(Transport::Http2(stream, Box::new(conn.record)))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn exchange_http1(
+        &self,
+        cx: &Cx,
+        leg: &Leg<'_>,
+        ticket: &Ticket,
+        connected: Connected<D::Stream>,
+        now: OffsetDateTime,
+        rec: &mut Rec<'_>,
+    ) -> Exchanged {
+        let Leg { prepared, hold, .. } = *leg;
+        // Write, in pieces, each checked and counted.
+        let mut stream = connected.stream;
+        let mut written = 0_usize;
+        let mut failed: Option<Read> = None;
+        let piece = self.settings.piece.max(1);
+        // bn-ubh3: a held request keeps its last byte back ([`stage_point`]).
+        let staged_to = if hold.is_some() {
+            stage_point(prepared)
+        } else {
+            prepared.bytes.len()
+        };
+        for chunk in prepared.bytes[..staged_to].chunks(piece) {
+            match self.write_piece(cx, ticket, hold, &mut stream, chunk).await {
+                Ok(()) => written += chunk.len(),
+                Err(read) => {
+                    failed = Some(read);
+                    break;
+                }
+            }
+        }
+        let mut released_at = None;
+        let mut released_step = None;
+        if let Some(hold) = hold {
+            if let Some(read) = failed.take() {
+                // Written short, the request is incomplete at the server
+                // whatever stopped it: held, not unknown.
+                let (reason, read) = match read {
+                    Read::Stopped(i) => (format!("stopped ({})", i.reason), Read::Stopped(i)),
+                    Read::Unknown(why) | Read::Malformed(why) | Read::Withheld(why) => {
+                        (why.clone(), Read::Withheld(why))
+                    }
+                    Read::Complete | Read::Unprocessed { .. } => (
+                        "a request failed".to_owned(),
+                        Read::Withheld("a request failed".to_owned()),
+                    ),
+                };
+                hold.fail(reason);
+                failed = Some(read);
+            } else {
+                match hold.staged(cx, ticket, &mut stream).await {
+                    Ok(()) => {
+                        // The release: the last byte, now.
+                        let last = &prepared.bytes[staged_to..];
+                        match self
+                            .write_piece(cx, ticket, Some(hold), &mut stream, last)
+                            .await
+                        {
+                            Ok(()) => {
+                                written += last.len();
+                                released_at = Some(self.clock.monotonic());
+                                released_step = Some(hold.rendezvous().step());
+                            }
+                            Err(read) => failed = Some(read),
+                        }
+                    }
+                    Err(hold::Held::Stopped(interruption)) => {
+                        failed = Some(Read::Stopped(*interruption));
+                    }
+                    Err(hold::Held::Aborted(reason)) => failed = Some(Read::Withheld(reason)),
+                }
+            }
+        }
+
+        let sent_at = self.clock.now_utc();
+        let mut sent = prepared.sent.clone();
+        let head_len = prepared.head_len.min(prepared.bytes.len());
+        sent.raw_head = WireBytes(prepared.bytes[..written.min(head_len)].to_vec());
+        sent.timing = Timing {
+            start: now,
+            headers_done: (written >= head_len).then_some(sent_at),
+            body_done: (written == prepared.bytes.len()).then_some(sent_at),
+        };
+        let outbound = Outbound {
+            sent,
+            sent_body_len: written.saturating_sub(head_len),
+            written: written as u64,
+            sent_complete: written == prepared.bytes.len(),
+            recorded_at: sent_at,
+        };
+        Self::record_outbound(cx, rec, prepared, &outbound).await;
+        let mut answer = Answer::default();
+        let read = match failed {
+            Some(read) => read,
+            None => {
+                self.read_response(cx, ticket, &mut stream, prepared, &mut answer)
+                    .await
+            }
+        };
+        Exchanged {
+            outbound,
+            answer,
+            read,
+            released_at,
+            released_step,
+        }
+    }
+
+    async fn exchange_http2(
+        &self,
+        cx: &Cx,
+        ticket: &Ticket,
+        prepared: &Prepared,
+        mut stream: h2::ResponseStream,
+        now: OffsetDateTime,
+    ) -> Exchanged {
+        let mut answer = Answer::default();
+        let mut reader = std::collections::VecDeque::new();
+        let read = 'response: loop {
+            let limit = if answer.response.is_some() {
+                self.settings.time.body_idle
+            } else {
+                self.settings.time.head
+            };
+            let event = match ticket
+                .cut(cx, timeout(cx.now(), limit, stream.next(cx)))
+                .await
+            {
+                Err(stop) => break Read::Stopped(stop),
+                Ok(Err(_)) => break Read::Unknown("HTTP/2 response timed out".to_owned()),
+                Ok(Ok(event)) => event,
+            };
+            if let Err(error) = event.enqueue(&mut reader) {
+                break h2_read_error(error);
+            }
+            while let Some(event) = reader.pop_front() {
+                if answer.first_byte_at.is_none() && matches!(event, Event::Head(_)) {
+                    answer.first_byte_at = Some(self.clock.monotonic());
+                }
+                if let Some(done) = self.on_event(event, &mut answer) {
+                    break 'response done;
+                }
+            }
+        };
+        let wire = stream.sent();
+        let mut sent = prepared.sent.clone();
+        if let Some(line) = sent.line.as_mut() {
+            line.version = HttpVersion::from_bytes(b"HTTP/2");
+        }
+        sent.raw_head = WireBytes(wire.raw_head);
+        if wire.body_done {
+            sent.trailers = prepared
+                .given
+                .trailers
+                .as_ref()
+                .filter(|trailers| !trailers.is_empty())
+                .map(|trailers| h2::request_trailers(trailers).expect("validated at stream open"));
+        }
+        sent.timing = Timing {
+            start: now,
+            headers_done: wire.head_done.then(|| self.clock.now_utc()),
+            body_done: wire.body_done.then(|| self.clock.now_utc()),
+        };
+        Exchanged {
+            outbound: Outbound {
+                sent,
+                sent_body_len: wire.body_bytes,
+                written: wire.wire_bytes,
+                sent_complete: wire.body_done,
+                recorded_at: self.clock.now_utc(),
+            },
+            answer,
+            read,
+            released_at: None,
+            released_step: None,
+        }
+    }
+
+    async fn record_outbound(cx: &Cx, rec: &mut Rec<'_>, prepared: &Prepared, outbound: &Outbound) {
+        rec.put(
+            cx,
+            CaptureEvent::RequestHead(MessageKind::RequestSent, Box::new(outbound.sent.clone())),
+        )
+        .await;
+        let head_len = prepared.head_len.min(prepared.bytes.len());
+        let has_body = prepared.bytes.len() > head_len || prepared.given_body.is_some();
+        let sent_body = &prepared.bytes[head_len..head_len + outbound.sent_body_len];
+        rec.body(
+            cx,
+            MessageKind::RequestSent,
+            (
+                (has_body || outbound.sent.trailers.is_some()).then_some(sent_body),
+                outbound.sent.trailers.clone(),
+            ),
+            if outbound.sent_complete {
+                Completeness::Complete
+            } else {
+                Completeness::Interrupted
+            },
+            outbound.sent_body_len as u64,
+            outbound.recorded_at,
+        )
+        .await;
     }
 
     /// Writes one piece of the request: the stop checked first, the write
@@ -841,6 +1122,23 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             )),
             _ => Some(Read::Malformed("the response cannot be read".to_owned())),
         }
+    }
+}
+
+fn h2_read_error(error: h2::Failure) -> Read {
+    match error {
+        h2::Failure::Invalid(reason) => Read::Malformed(reason.to_owned()),
+        h2::Failure::Unprocessed {
+            stream_id,
+            last_stream_id,
+            code,
+        } => Read::Unprocessed {
+            stream_id,
+            last_stream_id,
+            code,
+        },
+        h2::Failure::Stopped(stop) => Read::Stopped(*stop),
+        error => Read::Unknown(error.to_string()),
     }
 }
 
