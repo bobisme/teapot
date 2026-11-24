@@ -25,6 +25,10 @@ unnecessary_wraps = "allow"
 # they need more). The table that maps each entry to the bones that need it is
 # notes/m1-layout.md ("Dependencies").
 [workspace.dependencies]
+# M6 (notes/m6-layout.md): workspace dependency rows.
+# bn-2z5j: `publicsuffix` and its audited version.
+# bn-e95q: Optional backend crate and private dependencies, pending the product decision.
+# bn-2pp: Approved replacement for the vendored hallpass source at the existing hallpass row.
 # Workspace crates.
 teapot-core = { path = "crates/teapot-core" }
 teapot-store = { path = "crates/teapot-store" }

@@ -60,3 +60,7 @@ impl Default for WsLimits {
         }
     }
 }
+
+// M6 (notes/m6-layout.md): ownership in each module.
+pub mod inject;
+pub mod intercept;

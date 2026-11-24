@@ -290,3 +290,6 @@ impl App {
         self.flows.table.marked().iter().copied().collect()
     }
 }
+
+// M6 (notes/m6-layout.md): ownership in each module.
+pub mod websocket;

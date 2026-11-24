@@ -32,3 +32,7 @@ pub mod scan_dialog;
 pub mod scope;
 
 pub use crate::render_backend::{Confirm, Handled, Modal};
+
+// M6 (notes/m6-layout.md): ownership in each module.
+pub mod tour;
+pub mod websocket_intercept;

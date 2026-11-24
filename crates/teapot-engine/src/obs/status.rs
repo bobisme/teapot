@@ -115,6 +115,12 @@ pub struct HealthSnapshot {
     /// Open findings by severity (bn-89xq); set by the engine, `None` in a
     /// bare snapshot.
     pub findings: Option<crate::findings::FindingCounts>,
+    // M6 (notes/m6-layout.md): status fields.
+    // bn-24ce: Shared status fields and serialization defaults.
+    // bn-ksw5: Live downstream HTTP/2 connection and stream counts.
+    // bn-1nh4: Live upstream HTTP/2 connection and stream counts.
+    // bn-2f58: Paused WebSocket message count.
+    // bn-1peh: Clearance count, without values.
 }
 
 /// Numbers whose source is not built yet; each is `null` until its bone
@@ -418,6 +424,12 @@ impl HealthSnapshot {
             checks: None,
             // bn-89xq.
             findings: None,
+            // M6 (notes/m6-layout.md): status defaults.
+            // bn-24ce: Shared status fields and serialization defaults.
+            // bn-ksw5: Live downstream HTTP/2 connection and stream counts.
+            // bn-1nh4: Live upstream HTTP/2 connection and stream counts.
+            // bn-2f58: Paused WebSocket message count.
+            // bn-1peh: Clearance count, without values.
         }
     }
 }

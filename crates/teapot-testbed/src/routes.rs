@@ -388,6 +388,9 @@ pub const ROUTES: &[Route] = &[
         "the /app/ public pages as a sitemap",
         "",
     ),
+    // M6 (notes/m6-layout.md): standalone route rows when required.
+    // bn-1h64: Loopback challenge fixtures.
+    // bn-3pxi: Demo landing and tour targets.
 ];
 
 /// Look up the endpoint for an exact path.
@@ -419,6 +422,9 @@ pub async fn dispatch<S>(conn: &mut Conn<S>, req: &Request) -> io::Result<Next>
 where
     S: Stream,
 {
+    // M6 (notes/m6-layout.md): standalone dispatch only if required; prefer the app router.
+    // bn-1h64: Loopback challenge fixtures.
+    // bn-3pxi: Demo landing and tour targets.
     // bn-11nm (M4, notes/m4-layout.md): `/app/...` goes to the routed group
     // (`endpoints::app::router`) before the exact table.
     if req.path == "/app" || req.path.starts_with("/app/") {

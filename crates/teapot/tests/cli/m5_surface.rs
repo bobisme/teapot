@@ -134,20 +134,24 @@ pub fn is_m5(name: &str) -> bool {
     M5_NOUNS.contains(&noun) || M5_COMMANDS.contains(&name)
 }
 
+/// The M5 and M6 rows consumed by the shared CLI tests.
+fn shared_surfaces() -> impl Iterator<Item = &'static Surface> {
+    SURFACES.iter().chain(crate::m6_surface::SURFACES).copied()
+}
+
 /// Every surface's `structural_only` rows.
 pub fn structural_only() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
-    SURFACES.iter().flat_map(|s| s.structural_only.iter())
+    shared_surfaces().flat_map(|s| s.structural_only.iter())
 }
 
 /// Every surface's `not_run` rows.
 pub fn not_run() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
-    SURFACES.iter().flat_map(|s| s.not_run.iter())
+    shared_surfaces().flat_map(|s| s.not_run.iter())
 }
 
 /// The exit `line` makes offline, if a surface names it.
 pub fn example_exit(line: &str) -> Option<i32> {
-    SURFACES
-        .iter()
+    shared_surfaces()
         .flat_map(|s| s.example_exits.iter())
         .find(|(l, _)| *l == line)
         .map(|(_, c)| *c)
@@ -155,8 +159,7 @@ pub fn example_exit(line: &str) -> Option<i32> {
 
 /// The setup lines of `command`'s examples, if a surface names them.
 pub fn fixtures(command: &str) -> Setup {
-    SURFACES
-        .iter()
+    shared_surfaces()
         .flat_map(|s| s.fixtures.iter())
         .find(|(n, _)| *n == command)
         .map_or(&[][..], |(_, f)| *f)
@@ -164,22 +167,22 @@ pub fn fixtures(command: &str) -> Setup {
 
 /// Every surface's `shows_captured` rows.
 pub fn shows_captured() -> impl Iterator<Item = &'static &'static str> {
-    SURFACES.iter().flat_map(|s| s.shows_captured.iter())
+    shared_surfaces().flat_map(|s| s.shows_captured.iter())
 }
 
 /// Every surface's `no_captured` rows.
 pub fn no_captured() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
-    SURFACES.iter().flat_map(|s| s.no_captured.iter())
+    shared_surfaces().flat_map(|s| s.no_captured.iter())
 }
 
 /// Every surface's `escape_tested_in` rows.
 pub fn escape_tested_in() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
-    SURFACES.iter().flat_map(|s| s.escape_tested_in.iter())
+    shared_surfaces().flat_map(|s| s.escape_tested_in.iter())
 }
 
 /// Runs every surface's real-output cases through `case`.
 pub fn real_output(case: &mut Case<'_>) {
-    for s in SURFACES {
+    for s in shared_surfaces() {
         (s.real_output)(case);
     }
 }

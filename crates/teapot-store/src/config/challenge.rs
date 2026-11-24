@@ -51,6 +51,10 @@ use super::{KeyInfo, Section};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Challenge {
+    // M6 (notes/m6-layout.md): challenge settings.
+    // bn-2m4t: Configured clearance-cookie names.
+    // bn-1mm4: Automatic backend choice, if enabled by the product decision.
+    // bn-33km: Job clearance settings, if enabled by the product decision.
     /// Consecutive blocked responses from one host after which a job stops
     /// work on that host.
     pub host_limit: Option<u64>,

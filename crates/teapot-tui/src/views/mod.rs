@@ -13,6 +13,9 @@ use crate::app::actions;
 // leads (bn-26xc).
 pub mod findings;
 pub mod flows;
+// M6 (notes/m6-layout.md): features integrated into existing views.
+// bn-2ytv: Protocol column and detail in Flows.
+// bn-q1xx: WebSocket pane in Flows.
 pub mod jobs;
 pub mod leads;
 // bn-1904 (M3, notes/m3-layout.md): the Scripts view.

@@ -45,3 +45,7 @@ pub mod scope;
 pub mod session;
 pub mod shape;
 pub mod sniff;
+
+// M6 (notes/m6-layout.md): ownership in each module.
+pub mod http2_translate;
+pub mod socks5;

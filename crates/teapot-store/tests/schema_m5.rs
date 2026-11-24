@@ -64,6 +64,8 @@ fn count(conn: &Connection, sql: &str) -> i64 {
 
 #[test]
 fn version_eight_is_the_one_m5_migration() {
+    // bn-24ce moves the LATEST guard to schema_m6.rs, version_nine_is_the_one_m6_migration,
+    // in the same change that adds migration 9.
     assert_eq!(LATEST, 8, "M5 has one migration (notes/m5-layout.md)");
     assert_eq!(MIGRATIONS[7].version, 8);
 }

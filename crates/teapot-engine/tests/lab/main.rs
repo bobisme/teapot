@@ -106,3 +106,24 @@ mod testbed_spa;
 mod upstream_proxy;
 mod websocket;
 mod window;
+
+// M6 (notes/m6-layout.md): one test module per feature or suite.
+mod h2_client;
+mod h2_driver;
+mod h2_race;
+mod h2_replay;
+mod h2_translation;
+mod h2_upstream;
+mod m6_backend;
+mod m6_challenge_switch;
+mod m6_clearance;
+mod m6_clearance_capture;
+mod m6_clearance_containment;
+mod m6_clearance_jobs;
+mod m6_containment;
+mod m6_impersonate;
+mod m6_race_containment;
+mod m6_socks;
+mod m6_socks_containment;
+mod m6_ws_inject;
+mod m6_ws_intercept;

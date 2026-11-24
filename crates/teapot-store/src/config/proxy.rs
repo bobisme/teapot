@@ -149,6 +149,10 @@ pub struct Proxy {
     /// `upstream:<url>` (bn-ouw4). Kept as written; [`Proxy::settings`]
     /// parses it.
     pub mode: Option<String>,
+    // M6 (notes/m6-layout.md): HTTP/2 and listener settings.
+    // bn-24ce: Shared SOCKS mode parsing and default.
+    // bn-1ym2: HTTP/2 connection resource settings.
+    // bn-ksw5: Client-side HTTP/2 negotiation switch.
 }
 
 impl Section for Proxy {
