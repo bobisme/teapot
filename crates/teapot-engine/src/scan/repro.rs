@@ -96,7 +96,7 @@ use crate::commands::sessions::SessionHost as _;
 use crate::engine::EngineCtx;
 use crate::jobs::JobRef;
 use crate::lua::ops::check::ActiveTarget;
-use crate::minimise::{Env, Judge, RunOutcome, Stop, Target, run};
+use crate::minimise::{Env, Fresh, Judge, RunOutcome, Stop, Target, run_with_fresh};
 
 /// `repro_state` of a finding with a minimised reproduction.
 pub const STATE_MINIMISED: &str = "minimised";
@@ -129,9 +129,6 @@ pub mod reasons {
     pub const NO_ANSWER: &str = "no-answer";
     /// The stage's own budget (`repro-max` for each work item run) is spent.
     pub const STAGE_BUDGET: &str = "stage-budget";
-    /// bn-3w0b: `--macro-each request`: a value is single-use, and a
-    /// minimisation repeats the request.
-    pub const MACRO_SINGLE_USE: &str = crate::lua::ops::check::MACRO_SINGLE_USE;
     /// bn-3w0b: the finding's value could not be written into step N built
     /// with fresh values (no such point there, or it cannot take it).
     pub const MACRO_POINT: &str = "macro-point";
@@ -463,22 +460,34 @@ pub async fn run_stage(
                 .get_or_insert_with(|| reasons::STAGE_BUDGET.to_owned());
             continue;
         }
+        let (scoped_job, scope) = job.scoped(cap);
         // bn-3w0b: the values of a macro step are bound again for the
         // reproduction (its earlier steps inside this finding's cap).
-        let (target, found, cap, earlier_sent) = match &stage.macro_link {
-            None => (target, found, cap, 0),
+        let (target, found, _cap, _earlier_sent, initial) = match &stage.macro_link {
+            None => (target, found, cap, 0, None),
             Some(link) => {
                 match Box::pin(fresh_target(
-                    cx, engine, job, stage, link, row, &active, target, cap,
+                    cx,
+                    engine,
+                    &scoped_job,
+                    stage,
+                    link,
+                    row,
+                    &active,
+                    target,
+                    cap,
                 ))
                 .await
                 {
-                    Ok(fresh) => fresh,
-                    Err((reason, note, spent, stop)) => {
+                    Ok((target, found, cap, spent, initial)) => {
+                        (target, found, cap, spent, Some(initial))
+                    }
+                    Err((reason, note, _spent, stop)) => {
+                        let spent = scope.sent();
                         tally.out.sent += spent;
                         left = left.saturating_sub(spent);
                         tally.full(id, &reason, note);
-                        if stop {
+                        if stop && reason != reasons::STAGE_BUDGET {
                             tally.out.ended.get_or_insert(reason);
                             break;
                         }
@@ -487,13 +496,52 @@ pub async fn run_stage(
                 }
             }
         };
-        tally.out.sent += earlier_sent;
-        left = left.saturating_sub(earlier_sent);
+        let earlier_sent = scope.sent();
+        let cap = limit.min(left).saturating_sub(earlier_sent);
+        if scope.denied() || cap < 1 {
+            tally.out.sent += earlier_sent;
+            left = left.saturating_sub(earlier_sent);
+            tally.full(id, reasons::STAGE_BUDGET, json!({"sent": earlier_sent}));
+            continue;
+        }
         let judge = Judge::Keep(rule);
         let ceiling = cap - judge.samples();
-        let done = Box::pin(run(cx, &env, job, &target, &found, &judge, ceiling)).await;
+        let fresh = stage
+            .macro_link
+            .as_ref()
+            .zip(initial)
+            .map(|(link, initial)| Fresh {
+                engine,
+                link,
+                initial: Some(initial),
+                evidence: Arc::new(active.clone()),
+                point: row.point.as_ref().and_then(|point| {
+                    active
+                        .point(&point.id)
+                        .map(|p| (point.id.clone(), p.value.as_bytes().to_vec()))
+                }),
+                budget: cap,
+            });
+        let mut done = Box::pin(run_with_fresh(
+            cx,
+            &env,
+            &scoped_job,
+            &target,
+            &found,
+            &judge,
+            ceiling,
+            fresh,
+        ))
+        .await;
+        done.sent = scope.sent();
         tally.out.sent += done.sent;
         left = left.saturating_sub(done.sent);
+        if scope.denied() {
+            done.stop = Some(Stop::Refused(teapot_api::registry::CommandError::refused(
+                reasons::STAGE_BUDGET,
+                "the finding's request budget is spent",
+            )));
+        }
         if let Some(word) = ended_word(job, done.stop.as_ref()) {
             tally.out.ended.get_or_insert(word);
         }
@@ -551,15 +599,16 @@ async fn fresh_target(
     evidence: &ActiveTarget,
     target: Target,
     cap: u64,
-) -> Result<(Target, teapot_core::minimise::Items, u64, u64), NotFresh> {
-    if link.each() == crate::macros::step::MacroEach::Request {
-        return Err((
-            reasons::MACRO_SINGLE_USE.to_owned(),
-            json!({"each": "request", "why": "a minimisation repeats the request, and each needs the earlier steps first"}),
-            0,
-            false,
-        ));
-    }
+) -> Result<
+    (
+        Target,
+        teapot_core::minimise::Items,
+        u64,
+        u64,
+        Arc<ActiveTarget>,
+    ),
+    NotFresh,
+> {
     let earlier = link.earlier_steps();
     if cap < earlier + 2 {
         return Err((
@@ -613,7 +662,7 @@ async fn fresh_target(
         destination: fresh.destination.clone(),
         listed: target.listed,
     };
-    Ok((target, found, cap - spent, spent))
+    Ok((target, found, cap - spent, spent, fresh))
 }
 
 /// Stores each finding's reproduction (one writer job, after the flows it

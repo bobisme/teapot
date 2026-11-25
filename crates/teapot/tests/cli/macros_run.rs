@@ -190,6 +190,14 @@ impl World {
         Self::build(alice_origins, None, scripts, &[])
     }
 
+    pub(crate) fn with_scripts_and_config(
+        alice_origins: &[&str],
+        scripts: &[(&str, &str)],
+        config: &[(&str, &str)],
+    ) -> Self {
+        Self::build(alice_origins, None, scripts, config)
+    }
+
     /// [`World::new`] with `config` keys set before the engine starts: a
     /// `[jobs]` limit applies at start, so `config set` after it is not seen
     /// (bn-3mhv: the guide worlds lift `jobs.rate` this way).

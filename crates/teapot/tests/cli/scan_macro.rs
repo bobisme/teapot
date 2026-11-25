@@ -45,11 +45,32 @@ t.check.active{
   end,
 }
 t.check.active{
+  id = "lab.nine-body", title = "Reports nine body", severity = "medium", payloads = 1,
+  points = { "query" },
+  run = function(ctx)
+    if ctx.point.name ~= "qty" then return {} end
+    local r = ctx:send(ctx.point:with("9"))
+    ctx:report{ confidence = "firm", evidence = { r }, detail = { verify = 'res.body:"nine"' } }
+    return {}
+  end,
+}
+t.check.active{
   id = "lab.qty", title = "Basket quantity", severity = "info", payloads = 1,
   points = { "body" },
   run = function(ctx)
     if not string.find(ctx.point.name, "qty", 1, true) then return {} end
     ctx:send(ctx.point:with("2"))
+    return {}
+  end,
+}
+t.check.active{
+  id = "lab.qty-finding", title = "Basket finding", severity = "info", payloads = 1,
+  points = { "body" },
+  run = function(ctx)
+    if not string.find(ctx.point.name, "qty", 1, true) then return {} end
+    local r = ctx:send(ctx.point:with("2"))
+    ctx:report{ confidence = "firm", evidence = { r },
+                detail = { verify = "status:" .. r.status } }
     return {}
   end,
 }
@@ -93,6 +114,12 @@ struct Origin {
     items: u64,
     /// The token expires as the `/item` request of this number arrives.
     expire_at: Option<u64>,
+    single_use: bool,
+    single_use_after: Option<u64>,
+    stale_status: Option<u16>,
+    logout_at: Option<u64>,
+    valid_without_qty: u64,
+    distinct_empty_body: bool,
     /// The `X-Token` of every `/item` request, in order.
     tokens: Vec<String>,
 }
@@ -134,16 +161,33 @@ fn respond(origin: &mut Origin, head: &str) -> String {
             k.eq_ignore_ascii_case("x-token")
                 .then(|| v.trim().to_owned())
         })
+        .or_else(|| {
+            target
+                .strip_prefix("/item/")
+                .map(|rest| rest.split('?').next().unwrap_or_default().to_owned())
+        })
         .unwrap_or_default();
     origin.tokens.push(presented.clone());
+    if origin.logout_at == Some(origin.items) {
+        return answer(401, "{\"error\":\"logged out\"}");
+    }
     if origin.valid.as_deref() != Some(presented.as_str()) {
-        return answer(409, "{\"error\":\"stale\"}");
+        return answer(origin.stale_status.unwrap_or(409), "{\"error\":\"stale\"}");
+    }
+    if origin.single_use || origin.single_use_after.is_some_and(|n| origin.issued >= n) {
+        origin.valid = None;
     }
     let qty = target
         .split_once("qty=")
         .map_or_else(String::new, |(_, q)| {
             q.split('&').next().unwrap_or_default().to_owned()
         });
+    if qty.is_empty() {
+        origin.valid_without_qty += 1;
+        if origin.distinct_empty_body {
+            return answer(200, "{\"without_qty\":true}");
+        }
+    }
     match qty.as_str() {
         "0" => answer(400, "{\"error\":\"bad qty\"}"),
         "9" => answer(200, "{\"ok\":\"nine\"}"),
@@ -153,10 +197,26 @@ fn respond(origin: &mut Origin, head: &str) -> String {
 
 /// Serves the token origin on `listener` until the process ends.
 fn token_origin(listener: &TcpListener, expire_at: Option<u64>) -> Arc<Mutex<Origin>> {
-    let origin = Arc::new(Mutex::new(Origin {
-        expire_at,
-        ..Origin::default()
-    }));
+    token_origin_mode(listener, expire_at, false)
+}
+
+fn token_origin_mode(
+    listener: &TcpListener,
+    expire_at: Option<u64>,
+    single_use: bool,
+) -> Arc<Mutex<Origin>> {
+    token_origin_with(
+        listener,
+        Origin {
+            expire_at,
+            single_use,
+            ..Origin::default()
+        },
+    )
+}
+
+fn token_origin_with(listener: &TcpListener, config: Origin) -> Arc<Mutex<Origin>> {
+    let origin = Arc::new(Mutex::new(config));
     let listener = listener.try_clone().expect("clone");
     let shared = Arc::clone(&origin);
     std::thread::spawn(move || {
@@ -182,6 +242,483 @@ fn token_origin(listener: &TcpListener, expire_at: Option<u64>) -> Arc<Mutex<Ori
         }
     });
     origin
+}
+
+#[test]
+fn reproduction_candidates_use_a_new_single_use_token() {
+    let world = token_world();
+    let origin = token_origin_mode(&world.a, None, true);
+    let (exit, value) = scan_token(
+        &world,
+        &["--checks", "lab.nine", "--macro-each", "request", "--wait"],
+    );
+    assert_eq!(exit, 0, "{value:#}");
+    let scan = &value["scan"];
+    assert_eq!(count(&scan["findings"], "new"), 1, "{scan:#}");
+    assert_eq!(count(&scan["reproductions"], "minimised"), 1, "{scan:#}");
+    let o = seen(&origin);
+    assert_eq!(o.count("GET /token"), o.count("GET /item"), "{:?}", o.seen);
+    assert_eq!(count(scan, "sent"), o.seen.len() as u64, "{scan:#}");
+    assert_eq!(
+        count(macro_of(&value), "earlier_sent"),
+        o.count("GET /token") as u64,
+        "{scan:#}"
+    );
+}
+
+fn request_shape(shown: &Value) -> (String, Vec<String>) {
+    let head = shown["flow"]["request_head"]
+        .as_str()
+        .expect("request head");
+    let mut lines = head.lines();
+    let target = lines
+        .next()
+        .and_then(|line| line.split_ascii_whitespace().nth(1))
+        .expect("request target")
+        .to_owned();
+    let mut headers: Vec<String> = lines
+        .filter_map(|line| {
+            line.split_once(':')
+                .map(|(name, _)| name.to_ascii_lowercase())
+        })
+        .collect();
+    headers.sort();
+    (target, headers)
+}
+
+fn finding_reproduction(world: &World) -> Value {
+    let (exit, repro) = world.json(&["findings", "repro", "1"]);
+    assert_eq!(exit, 0, "{repro:#}");
+    let flow = repro["repro"]["flow"].as_u64().expect("reproduction flow");
+    world.flow(flow)
+}
+
+#[test]
+fn single_use_macro_minimises_to_the_plain_flow_shape() {
+    let plain = World::with_scripts(&["http://ORIGIN_A"], &[("lab", CHECKS)]);
+    let plain_origin = token_origin(&plain.a, None);
+    let base = format!("http://{}", plain.authority_a());
+    let (exit, issued) = plain.json(&[
+        "requests",
+        "send",
+        "GET",
+        &format!("{base}/token"),
+        "--session",
+        "none",
+    ]);
+    assert_eq!(exit, 0, "{issued:#}");
+    let (exit, captured) = plain.json(&[
+        "requests",
+        "send",
+        "GET",
+        &format!("{base}/item?qty=1&noise=discard"),
+        "--header",
+        "X-Token: t-1",
+        "--header",
+        "X-Noise: discard",
+        "--session",
+        "none",
+    ]);
+    assert_eq!(exit, 0, "{captured:#}");
+    let flow = captured["sent"]["flow"]
+        .as_u64()
+        .expect("captured flow")
+        .to_string();
+    let (exit, plain_scan) = plain.checked(&[
+        "scan",
+        "start",
+        &flow,
+        "--checks",
+        "lab.nine-body",
+        "--points",
+        "query",
+        "--session",
+        "none",
+        "--wait",
+        "--yes",
+    ]);
+    assert_eq!(exit, 0, "{plain_scan:#}");
+    assert_eq!(
+        count(&plain_scan["scan"]["reproductions"], "minimised"),
+        1,
+        "{plain_scan:#}"
+    );
+    let plain_shape = request_shape(&finding_reproduction(&plain));
+    assert_eq!(plain_shape.0, "/item?qty=9", "{plain_scan:#}");
+
+    let mac = token_world();
+    mac.macro_file(
+        "tok",
+        &TOKEN
+            .replace("item?qty=1", "item?qty=1&noise=discard")
+            .replace(
+                "headers = [[\"X-Token\", \"{{tok}}\"]]",
+                "headers = [[\"X-Token\", \"{{tok}}\"], [\"X-Noise\", \"discard\"]]",
+            ),
+    );
+    let macro_origin = token_origin_mode(&mac.a, None, true);
+    let (exit, macro_scan) = scan_token(
+        &mac,
+        &[
+            "--checks",
+            "lab.nine-body",
+            "--macro-each",
+            "request",
+            "--wait",
+        ],
+    );
+    assert_eq!(exit, 0, "{macro_scan:#}");
+    assert_eq!(
+        count(&macro_scan["scan"]["reproductions"], "minimised"),
+        1,
+        "{macro_scan:#}"
+    );
+    let macro_shape = request_shape(&finding_reproduction(&mac));
+    assert_eq!(
+        macro_shape, plain_shape,
+        "plain: {plain_scan:#}\nmacro: {macro_scan:#}"
+    );
+    let peer = seen(&macro_origin);
+    assert_eq!(
+        peer.count("GET /token"),
+        peer.count("GET /item"),
+        "{:?}",
+        peer.seen
+    );
+    assert_eq!(
+        count(&macro_scan["scan"], "sent"),
+        peer.seen.len() as u64,
+        "{macro_scan:#}"
+    );
+    assert_eq!(seen(&plain_origin).valid.as_deref(), Some("t-1"));
+}
+
+#[test]
+fn reproduction_retries_expired_values_in_once_mode() {
+    let world = token_world();
+    let origin = token_origin_mode(&world.a, None, true);
+    let (exit, value) = scan_token(&world, &["--checks", "lab.nine", "--wait"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let scan = &value["scan"];
+    assert_eq!(count(&scan["reproductions"], "minimised"), 1, "{scan:#}");
+    assert!(count(macro_of(&value), "expired") > 0, "{scan:#}");
+    assert!(
+        count(&scan["reproductions"], "sent") <= count(&scan["reproductions"], "limit"),
+        "{scan:#}"
+    );
+    assert_eq!(
+        count(scan, "sent"),
+        seen(&origin).seen.len() as u64,
+        "{scan:#}"
+    );
+}
+
+#[test]
+fn reproduction_detects_expiry_when_both_answers_are_200() {
+    let world = token_world();
+    let origin = token_origin_with(
+        &world.a,
+        Origin {
+            single_use_after: Some(2),
+            stale_status: Some(200),
+            ..Origin::default()
+        },
+    );
+    let (exit, value) = scan_token(&world, &["--checks", "lab.nine-body", "--wait"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let scan = &value["scan"];
+    assert_eq!(count(&scan["findings"], "new"), 1, "{scan:#}");
+    assert_eq!(count(&scan["reproductions"], "minimised"), 1, "{scan:#}");
+    assert!(count(macro_of(&value), "expired") > 0, "{scan:#}");
+    assert_eq!(
+        count(scan, "sent"),
+        seen(&origin).seen.len() as u64,
+        "{scan:#}"
+    );
+}
+
+#[test]
+fn a_status_only_rule_does_not_keep_a_stale_200_response() {
+    let world = token_world();
+    let _origin = token_origin_with(
+        &world.a,
+        Origin {
+            single_use_after: Some(2),
+            stale_status: Some(200),
+            ..Origin::default()
+        },
+    );
+    let (exit, value) = scan_token(&world, &["--checks", "lab.nine", "--wait"]);
+    assert_eq!(exit, 0, "{value:#}");
+    assert!(
+        value["scan"]["reproductions"]
+            .to_string()
+            .contains("macro-unconfirmed"),
+        "{value:#}"
+    );
+    let (exit, repro) = world.json(&["findings", "repro", "1"]);
+    assert_eq!(exit, 0, "{repro:#}");
+    let id = repro["repro"]["flow"].as_u64().expect("flow");
+    let shown = world.flow(id);
+    assert!(
+        !shown["flow"]["response_body"].to_string().contains("stale"),
+        "{shown:#}"
+    );
+}
+
+#[test]
+fn status_only_retry_bounds_a_legitimate_different_200_body() {
+    let world = token_world();
+    let mac = TOKEN
+        .replace("item?qty=1", "item/{{tok}}?qty=1")
+        .replace("headers = [[\"X-Token\", \"{{tok}}\"]]", "");
+    world.macro_file("tok", &mac);
+    let origin = token_origin_with(
+        &world.a,
+        Origin {
+            single_use_after: Some(2),
+            stale_status: Some(200),
+            distinct_empty_body: true,
+            ..Origin::default()
+        },
+    );
+    let (exit, value) = scan_token(&world, &["--checks", "lab.nine", "--wait"]);
+    assert_eq!(exit, 0, "{value:#}");
+    assert!(
+        seen(&origin).valid_without_qty > 0,
+        "the changed 200 response was valid"
+    );
+    let (repro_exit, repro) = world.json(&["findings", "repro", "1"]);
+    assert_eq!(repro_exit, 0, "{repro:#}");
+    let flow = repro["repro"]["flow"].as_u64().expect("flow");
+    let shown = world.flow(flow);
+    assert_eq!(
+        count(&value["scan"]["reproductions"], "partial"),
+        1,
+        "{value:#}"
+    );
+    assert!(
+        shown["flow"]["url"]
+            .as_str()
+            .is_some_and(|url| url.contains("qty=9")),
+        "{shown:#}"
+    );
+}
+
+#[test]
+fn reproduction_refuses_changed_item_identity() {
+    let world = token_world();
+    world.macro_file(
+        "tok",
+        &TOKEN.replace("item?qty=1", "item?qty=1&{{tok}}=noise"),
+    );
+    let origin = token_origin(&world.a, None);
+    let (exit, value) = scan_token(
+        &world,
+        &["--checks", "lab.nine", "--macro-each", "request", "--wait"],
+    );
+    assert_eq!(exit, 0, "{value:#}");
+    let scan = &value["scan"];
+    assert!(
+        scan["reproductions"]["full_by_reason"]
+            .to_string()
+            .contains("macro-shape"),
+        "{scan:#}"
+    );
+    assert_eq!(
+        count(scan, "sent"),
+        seen(&origin).seen.len() as u64,
+        "{scan:#}"
+    );
+}
+
+#[test]
+fn reproduction_cap_counts_nested_csrf_source_fetches() {
+    let world = World::with_scripts_and_config(
+        &["http://ORIGIN_A"],
+        &[("lab", CHECKS)],
+        &[("scan.repro-max", "2")],
+    );
+    let origin = token_origin(&world.a, None);
+    let base = format!("http://{}", world.authority_a());
+    let (exit, token) = world.json(&[
+        "requests",
+        "send",
+        "GET",
+        &format!("{base}/token"),
+        "--session",
+        "none",
+    ]);
+    assert_eq!(exit, 0, "{token:#}");
+    let (exit, captured) = world.json(&[
+        "requests",
+        "send",
+        "GET",
+        &format!("{base}/item?qty=1&csrf_token=stale"),
+        "--header",
+        "X-Token: t-1",
+        "--header",
+        &format!("Referer: {base}/token"),
+        "--session",
+        "none",
+    ]);
+    assert_eq!(exit, 0, "{captured:#}");
+    let flow = captured["sent"]["flow"].as_u64().expect("flow").to_string();
+    let before = seen(&origin).seen.len();
+    let (exit, value) = world.checked(&[
+        "scan",
+        "start",
+        &flow,
+        "--checks",
+        "lab.nine",
+        "--points",
+        "query",
+        "--session",
+        "alice",
+        "--wait",
+        "--yes",
+    ]);
+    assert_eq!(exit, 0, "{value:#}");
+    let scan = &value["scan"];
+    assert_eq!(count(&scan["reproductions"], "sent"), 2, "{scan:#}");
+    assert!(
+        scan["reproductions"]["full_by_reason"]
+            .to_string()
+            .contains("stage-budget"),
+        "{scan:#}"
+    );
+    let o = seen(&origin);
+    assert_eq!(
+        count(scan, "sent"),
+        (o.seen.len() - before) as u64,
+        "{scan:#}"
+    );
+    assert_eq!(
+        &o.seen[o.seen.len() - 2..],
+        ["GET /token", "GET /item?qty=9&csrf_token=stale"],
+        "{:?}",
+        o.seen
+    );
+    drop(o);
+}
+
+#[test]
+fn reproduction_cap_counts_login_and_refuses_the_retry() {
+    let world = World::with_scripts_and_config(
+        &["http://ORIGIN_A"],
+        &[("lab", CHECKS)],
+        &[("scan.repro-max", "2")],
+    );
+    world.macro_file(
+        "login-test",
+        r#"format = 1
+[[steps]]
+state_changing = false
+[steps.request]
+method = "GET"
+url = "http://ORIGIN_A/token"
+"#,
+    );
+    let (exit, set) = world.json(&[
+        "sessions",
+        "set",
+        "alice",
+        "--login",
+        "login-test",
+        "--logged-out",
+        "status:401",
+    ]);
+    assert_eq!(exit, 0, "{set:#}");
+    let origin = token_origin_with(
+        &world.a,
+        Origin {
+            logout_at: Some(9),
+            ..Origin::default()
+        },
+    );
+    let base = format!("http://{}", world.authority_a());
+    let (exit, token) = world.json(&[
+        "requests",
+        "send",
+        "GET",
+        &format!("{base}/token"),
+        "--session",
+        "none",
+    ]);
+    assert_eq!(exit, 0, "{token:#}");
+    let (exit, captured) = world.json(&[
+        "requests",
+        "send",
+        "GET",
+        &format!("{base}/item?qty=1"),
+        "--header",
+        "X-Token: t-1",
+        "--session",
+        "none",
+    ]);
+    assert_eq!(exit, 0, "{captured:#}");
+    let flow = captured["sent"]["flow"].as_u64().expect("flow").to_string();
+    let before = seen(&origin).seen.len();
+    let (exit, value) = world.checked(&[
+        "scan",
+        "start",
+        &flow,
+        "--checks",
+        "lab.nine",
+        "--points",
+        "query",
+        "--session",
+        "alice",
+        "--wait",
+        "--yes",
+    ]);
+    assert_eq!(exit, 0, "{value:#}");
+    let scan = &value["scan"];
+    assert_eq!(count(&scan["reproductions"], "sent"), 2, "{scan:#}");
+    assert!(
+        scan["reproductions"]["full_by_reason"]
+            .to_string()
+            .contains("stage-budget"),
+        "{scan:#}"
+    );
+    let o = seen(&origin);
+    assert_eq!(
+        count(scan, "sent"),
+        (o.seen.len() - before) as u64,
+        "{scan:#}"
+    );
+    assert_eq!(
+        &o.seen[o.seen.len() - 2..],
+        ["GET /item?qty=9", "GET /token"],
+        "{:?}",
+        o.seen
+    );
+    drop(o);
+}
+
+#[test]
+fn reproduction_stops_at_its_budget_before_refreshing_a_candidate() {
+    let world = World::with_scripts_and_config(
+        &["http://ORIGIN_A"],
+        &[("lab", CHECKS)],
+        &[("scan.repro-max", "3")],
+    );
+    world.macro_file("tok", TOKEN);
+    let origin = token_origin_mode(&world.a, None, true);
+    let (exit, value) = scan_token(
+        &world,
+        &["--checks", "lab.nine", "--macro-each", "request", "--wait"],
+    );
+    assert_eq!(exit, 0, "{value:#}");
+    let scan = &value["scan"];
+    let repro = &scan["reproductions"];
+    assert_eq!(count(repro, "sent"), 2, "{repro:#}");
+    assert!(
+        repro["full_by_reason"].to_string().contains("stage-budget"),
+        "{repro:#}"
+    );
+    let o = seen(&origin);
+    assert_eq!(count(scan, "sent"), o.seen.len() as u64, "{scan:#}");
 }
 
 fn seen(origin: &Arc<Mutex<Origin>>) -> std::sync::MutexGuard<'_, Origin> {
@@ -481,6 +1018,56 @@ fn the_checkout_basket_step_is_scanned_with_a_fresh_token_every_request() {
         .map_or(0, Vec::len);
     assert!(carried >= 3, "the baseline samples at least: {fresh:#}");
     eprintln!("checkout: runs {runs}, basket requests {baskets}, sent {peer}");
+}
+
+#[test]
+fn checkout_finding_reproduction_refreshes_every_candidate() {
+    let world = World::with_scripts(&[], &[("lab", CHECKS)]);
+    world.macro_file("checkout", CHECKOUT);
+    let before = world.testbed().recorder().request_count();
+    let (exit, value) = world.checked(&[
+        "scan",
+        "start",
+        "--macro",
+        "checkout",
+        "--step",
+        "4",
+        "--macro-each",
+        "request",
+        "--methods",
+        "all",
+        "--checks",
+        "lab.qty-finding",
+        "--points",
+        "body",
+        "--session",
+        "alice",
+        "--wait",
+        "--yes",
+    ]);
+    assert_eq!(exit, 0, "{value:#}");
+    let scan = &value["scan"];
+    assert_eq!(count(&scan["findings"], "new"), 1, "{scan:#}");
+    assert_eq!(count(&scan["reproductions"], "minimised"), 1, "{scan:#}");
+    let runs = count(macro_of(&value), "runs");
+    let baskets = world
+        .testbed()
+        .recorder()
+        .connections()
+        .iter()
+        .flat_map(|c| c.targets.clone())
+        .filter(|t| t.starts_with("POST /app/api/basket"))
+        .count() as u64;
+    assert_eq!(runs, baskets, "{scan:#}");
+    assert_eq!(
+        count(scan, "sent"),
+        world.testbed().recorder().request_count() - before,
+        "{scan:#}"
+    );
+    assert!(
+        count(&scan["reproductions"], "sent") <= count(&scan["reproductions"], "limit"),
+        "{scan:#}"
+    );
 }
 
 /// Criterion 5: an earlier step that changes state is refused without
