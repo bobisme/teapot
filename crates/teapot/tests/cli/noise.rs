@@ -424,7 +424,9 @@ fn the_engine_classifies_a_project_from_before_noise_classes_once_at_start() {
         let lock = dir.acquire("test").expect("acquire");
         let conn = teapot_store::open::open_write(&dir, &lock.lock).expect("open");
         conn.execute_batch(
-            "DROP TABLE clearances; DROP INDEX ws_messages_received_hash; \
+            "DROP TABLE header_links; DROP TABLE header_lines; DROP TABLE header_text; \
+             DROP INDEX body_index_state; \
+             DROP TABLE clearances; DROP INDEX ws_messages_received_hash; \
              ALTER TABLE ws_messages DROP COLUMN received_stream_from; \
              ALTER TABLE ws_messages DROP COLUMN received_delivery; \
              ALTER TABLE ws_messages DROP COLUMN received_completeness; \
@@ -445,6 +447,11 @@ fn the_engine_classifies_a_project_from_before_noise_classes_once_at_start() {
              PRAGMA user_version = 3;",
         )
         .expect("downgrade");
+        // v3 still uses the v2 text index layout. Recreate it from the
+        // original migration SQL while keeping the captured flows and bodies.
+        for sql in teapot_store::schema::MIGRATIONS[1].sql {
+            conn.execute_batch(sql).expect("restore v3 text index");
+        }
     }
     // Offline, it says what to do.
     let out = run_in(&root, &["flows", "list"]);

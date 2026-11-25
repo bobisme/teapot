@@ -1,11 +1,13 @@
-//! Indexer thread: FTS5 over URLs and header text, and over decoded text bodies
-//! keyed by body hash; small batches; backlog exposed (plan 5.4, 6.6).
+//! The background indexer covers URLs, distinct header lines, and decoded
+//! bodies keyed by blob hash and coding (plan 5.4, 6.6).
 //!
-//! # Tables (`sql/v1_fts.sql`)
+//! # Tables (`sql/v1_fts.sql`, `sql/v10_header_index.sql`)
 //!
 //! | Table | Rows |
 //! |---|---|
-//! | `flow_text` (FTS5) | one per indexed flow, rowid = flow id: `url`, `req_headers`, `res_headers` |
+//! | `flow_text` (FTS5) | one URL row per indexed flow, rowid = flow id |
+//! | `header_lines`, `header_text` (FTS5) | one row per distinct ASCII-folded header name and value |
+//! | `header_links` | one link per flow and distinct header line, with a request/response mask |
 //! | `body_index` | one per distinct body: blob hash and content coding, state, indexed length |
 //! | `body_text` (FTS5) | the text of a `body_index` row in overlapping chunks of about 32 KiB, rowid = body id * 2^20 + chunk number |
 //! | `body_links` | which `body_index` row a flow's request or response body reads as |
@@ -30,6 +32,15 @@
 //! capture writer's `BEGIN IMMEDIATE` never meets a lock held by the indexer,
 //! and the writer's stall limit cannot be reached because of indexing.
 //!
+//! With an idle capture writer, the indexer can build one successor while
+//! the writer applies its predecessor. It predicts the predecessor's new
+//! watermark and body keys, and uses the successor only after the writer
+//! confirms the predecessor committed. A retry reads the durable state.
+//! Batches touching waiting flows or partial bodies settle before building
+//! the next batch. A batch built with larger limits is discarded if capture
+//! is queued when the indexer is ready to submit it or the writer dispatches
+//! it. The next build uses the capture-pressure limits and the durable state.
+//!
 //! Why not a second writing connection: the capture writer holds its write
 //! transaction open for its whole batch window (50 ms) whenever records
 //! trickle in, so a second connection gets the lock only in the gaps between
@@ -49,13 +60,12 @@
 //!
 //! What a batch may cost the writer is bounded twice:
 //!
-//! - Size: at most [`IndexerConfig::batch_text_bytes`] (64 KiB) of text, one
-//!   flow's headers or one body chunk more at most, and at most
-//!   [`IndexerConfig::batch_flows`] flows. A long body is written a few
-//!   chunks per batch over as many batches as it needs (`partial` until its
-//!   last chunk is in), so no single body makes a long batch. Measured: a
-//!   batch typically takes the writer 2 to 9 ms; the longest seen was 14 to
-//!   50 ms, when FTS5 merged its segments.
+//! - Size: [`IndexerConfig::batch_text_bytes`] (64 KiB) of text plus at most
+//!   the last flow's URL, headers and one additional chunk per body, and at
+//!   most [`IndexerConfig::batch_flows`] indexed flows. A long body is
+//!   written over several batches (`partial` until its last chunk is in).
+//!   Each batch's header and link scratch data is bounded by charging every
+//!   occurrence, including repeats, against the text budget.
 //! - Share: the indexer looks at the writer's queue before each batch. Idle
 //!   (nothing queued or being written): the batch goes at once. Active (a
 //!   capture batch is open, nothing waiting): its batches may take
@@ -105,19 +115,19 @@
 //! needle (a bare word, or `body:` text):
 //!
 //! - **3 to 1,024 bytes long, at least 3 characters**: [`fts_match`] gives the
-//!   FTS5 `MATCH` string, the AND of the needle's trigrams (schema version 2,
-//!   `detail = column`: no positions, so no phrase). A needle of exactly 3
+//!   FTS5 `MATCH` string, the AND of the needle's trigrams (the indexes
+//!   store no positions). A needle of exactly 3
 //!   characters is one trigram and a match is exactly the evaluator's
 //!   "contains, without ASCII case" on the indexed text ([`fts_is_exact`]): the
 //!   text is ASCII lower-cased before insertion, the tokenizer is `trigram
-//!   case_sensitive 1`, and fields are separated by a newline. A longer needle
-//!   matches every text that has all its trigrams somewhere (a superset: the
-//!   candidates are checked in memory; the query compiler marks them "maybe").
-//!   Bare word = `flow_text` (all three columns) or `body_text`
+//!   case_sensitive 1`. A longer needle is a superset for the URL and body
+//!   tables. For headers, the query compiler confirms each candidate once
+//!   against the original folded name and value before joining it to flows.
+//!   Bare words search all three tables and body terms search `body_text`
 //!   through `body_links` (`body_links.body_id = body_text.rowid >> 20`);
 //!   `req.body:` / `res.body:` restrict `body_links.kind`. Body chunks overlap
 //!   by 1,023 bytes, so a needle up to [`MAX_NEEDLE_BYTES`] is never split.
-//! - **1 or 2 characters, or over 1,024 bytes**: the index cannot answer.
+//! - **1 or 2 characters, over 1,024 bytes, or a NUL**: the index cannot answer.
 //!   [`fts_match`] returns `None`; the query evaluates such a term in memory
 //!   over the rows the other terms selected.
 //! - **Not covered by the index; evaluate in memory** ([`NOT_COVERED_SQL`]):
@@ -130,14 +140,12 @@
 //!   searches such a body, so "no text in the index" is its answer too
 //!   (bn-qui). `unavailable` and `unreadable` bodies have no text to the
 //!   evaluator either: nothing to scan.
-//! - **URL and header text** (`flow_text`) is written in the batch that moves
+//! - **URL and header text** is written in the batch that moves
 //!   the watermark past the flow (or takes it out of `index_waiting`), so for
 //!   `url:`, `header:` and `has:cookie` only the backlog ([`BACKLOG_SQL`]) is
 //!   not covered, whatever state the flow's bodies are in.
-//! - A needle that contains a newline, or U+FFFD where the stored bytes were
-//!   not UTF-8, can match the index where the evaluator does not (fields are
-//!   joined by newlines; invalid bytes are replaced): such a needle needs the
-//!   in-memory check on the candidates.
+//! - Needles with a newline or U+FFFD undergo residual checks for URL and
+//!   body candidates. Header matches use the original folded bytes.
 //!
 //! Trailers are not searched (as in the evaluator).
 //!
@@ -146,9 +154,9 @@
 //! `body_index.hash` references `blobs` with `ON DELETE CASCADE`, so blob
 //! garbage collection (which looks only at messages, WebSocket payloads and
 //! chains) never sees the index as a reference, and a collected blob takes its
-//! index row with it. Triggers (in the migration) remove `flow_text` and
-//! `body_text` rows when their flow or body row is deleted, so deleted
-//! traffic, secrets included, does not stay findable. Every index row is an
+//! index row with it. Triggers remove URL and body FTS entries with their
+//! corresponding rows. Flow deletion also removes its header links, and
+//! the last link removes the normalized line and its FTS entry. Every index row is an
 //! ordinary row, so `projects verify` (`integrity_check`, which checks FTS5
 //! tables, and `foreign_key_check`) covers it. A backup (SQLite's backup API)
 //! copies the index with the rest of the database, watermark included, so a
@@ -166,11 +174,12 @@
 //! Owner: bn-2r0.
 
 mod extract;
+mod header;
 #[cfg(test)]
 mod tests;
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Read as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -185,6 +194,7 @@ use teapot_core::flow::{BodyHash, FlowId, Headers};
 
 pub use self::extract::BodyState;
 use self::extract::{BodyText, Destination};
+use self::header::{HeaderLine, HeaderLinks};
 use crate::blob::{BlobConfig, BlobError, BlobStore, Verify};
 use crate::lock::EngineLock;
 use crate::open::{self, OpenError};
@@ -218,7 +228,7 @@ UNION SELECT flow_id FROM index_waiting"
 /// Flows the indexer has not indexed yet. One column, `flow_id`.
 ///
 /// Above the watermark, or waiting for a live flow to end: their URL and
-/// header text is not in `flow_text` (module docs, "What a query can rely
+/// header text is not in the indexes (module docs, "What a query can rely
 /// on").
 pub const BACKLOG_SQL: &str = backlog_sql!();
 
@@ -350,7 +360,10 @@ const MAX_MATCH_TRIGRAMS: usize = 12;
 /// (the index cannot answer; evaluate in memory).
 #[must_use]
 pub fn fts_match(needle: &str) -> Option<String> {
-    if needle.chars().count() < MIN_NEEDLE_CHARS || needle.len() > MAX_NEEDLE_BYTES {
+    if needle.chars().count() < MIN_NEEDLE_CHARS
+        || needle.len() > MAX_NEEDLE_BYTES
+        || needle.contains('\0')
+    {
         return None;
     }
     let chars: Vec<char> = needle.chars().map(|c| c.to_ascii_lowercase()).collect();
@@ -445,6 +458,8 @@ pub fn flows_with_text(conn: &Connection, needle: &str) -> rusqlite::Result<Opti
     ids(
         conn,
         "SELECT rowid FROM flow_text WHERE flow_text MATCH ?1 \
+         UNION SELECT l.flow_id FROM header_text AS t JOIN header_links AS l ON l.line_id = t.rowid \
+         WHERE header_text MATCH ?1 \
          UNION SELECT l.flow_id FROM body_text AS t JOIN body_links AS l ON l.body_id = (t.rowid >> 20) \
          WHERE body_text MATCH ?1 ORDER BY 1",
         &phrase,
@@ -503,13 +518,11 @@ pub fn watermark(conn: &Connection) -> rusqlite::Result<u64> {
 // ---------------------------------------------------------------------------
 // Batches and their application on the writer thread.
 
-/// A flow's URL and header text, ready to insert.
+/// A flow's URL, ready to insert.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FlowRow {
     id: i64,
     url: String,
-    req: String,
-    res: String,
 }
 
 /// A body not yet in `body_index`, with its first chunks.
@@ -537,11 +550,14 @@ struct MoreChunks {
     state: BodyState,
 }
 
+type BodyKey = (BodyHash, String);
+
 /// Which body row a link points at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BodyRef {
-    /// Already in `body_index`.
-    Existing(i64),
+    /// A key in `IndexBatch::existing_bodies`. Resolved when applying, since
+    /// a deleted body's SQLite rowid can be reused before the batch runs.
+    Existing(usize),
     /// The batch's `bodies[i]`.
     New(usize),
 }
@@ -561,8 +577,12 @@ pub struct IndexBatch {
     from: u64,
     /// The watermark after it.
     to: u64,
+    /// The builder used a larger flow or text limit to drain the backlog.
+    backlog_sized: bool,
     flows: Vec<FlowRow>,
+    headers: BTreeMap<HeaderLine, HeaderLinks>,
     bodies: Vec<BodyRow>,
+    existing_bodies: Vec<BodyKey>,
     more: Option<MoreChunks>,
     links: Vec<Link>,
     waiting_add: Vec<i64>,
@@ -571,12 +591,43 @@ pub struct IndexBatch {
 }
 
 impl IndexBatch {
+    pub(crate) const fn is_backlog_sized(&self) -> bool {
+        self.backlog_sized
+    }
+
     const fn is_empty(&self) -> bool {
         self.to == self.from
             && self.flows.is_empty()
             && self.waiting_done.is_empty()
             && self.more.is_none()
     }
+
+    /// Speculate only after ordinary fresh batches. Batches changing the
+    /// waiting set or handling partial bodies need a committed snapshot
+    /// before the next build can decide what must be finished.
+    fn lookahead(&self) -> Option<Lookahead> {
+        (self.to > self.from
+            && self.waiting_add.is_empty()
+            && self.waiting_done.is_empty()
+            && self.more.is_none()
+            && self.bodies.iter().all(|b| b.chunks.len() == b.total))
+        .then(|| Lookahead {
+            from: self.to,
+            bodies: self
+                .bodies
+                .iter()
+                .map(|b| (b.hash, b.coding.clone()))
+                .collect(),
+        })
+    }
+}
+
+struct Lookahead {
+    /// Expected watermark, only usable after the prior batch succeeds.
+    from: u64,
+    /// Bodies the prior batch is about to write, possibly absent from a
+    /// snapshot taken before its commit.
+    bodies: HashSet<BodyKey>,
 }
 
 /// What applying a batch did.
@@ -604,6 +655,13 @@ pub enum ApplyError {
         /// The database's.
         found: u64,
     },
+    /// A shared body was removed between build and apply. Retry from the
+    /// durable state so a reused rowid can never link an unrelated body.
+    #[error("an indexed body changed while building the batch")]
+    BodyChanged,
+    /// Capture was queued at dispatch. Rebuild with the smaller limits.
+    #[error("capture is queued for the writer")]
+    CapturePressure,
     /// SQLite failed (disk full, I/O); the transaction was rolled back.
     #[error("writing the index: {0}")]
     Sqlite(#[from] rusqlite::Error),
@@ -702,12 +760,17 @@ pub(crate) fn apply_batch(
     }
     {
         let mut flow_text = tx.prepare_cached(
-            "INSERT INTO flow_text (rowid, url, req_headers, res_headers) \
-             SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM flows WHERE id = ?1)",
+            "INSERT INTO flow_text (rowid, url) \
+             SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM flows WHERE id = ?1)",
         )?;
+        let mut indexed = HashSet::with_capacity(batch.flows.len());
         for f in &batch.flows {
-            applied.flows += flow_text.execute(params![f.id, f.url, f.req, f.res])? as u64;
+            if flow_text.execute(params![f.id, f.url])? != 0 {
+                indexed.insert(f.id);
+            }
         }
+        applied.flows = indexed.len() as u64;
+        header::apply(&tx, &batch.headers, &indexed)?;
         let mut body = tx.prepare_cached(
             "INSERT INTO body_index (hash, coding, state, text_len, chunks) \
              SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM blobs WHERE hash = ?1) \
@@ -745,9 +808,19 @@ pub(crate) fn apply_batch(
              SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM flows WHERE id = ?1) \
              AND EXISTS (SELECT 1 FROM body_index WHERE id = ?3)",
         )?;
+        let shared_ids = batch
+            .existing_bodies
+            .iter()
+            .map(|(hash, coding)| {
+                body_id
+                    .query_row(params![&hash.0[..], coding], |r| r.get(0))
+                    .optional()?
+                    .ok_or(ApplyError::BodyChanged)
+            })
+            .collect::<Result<Vec<i64>, ApplyError>>()?;
         for l in &batch.links {
             let id = match l.body {
-                BodyRef::Existing(id) => Some(id),
+                BodyRef::Existing(i) => shared_ids.get(i).copied(),
                 BodyRef::New(i) => new_ids.get(i).copied().flatten(),
             };
             if let Some(id) = id {
@@ -929,7 +1002,7 @@ pub struct IndexStatus {
     /// Indexer-thread time spent building batches (reading flows and
     /// bodies, extracting text) so far.
     pub build_time: Duration,
-    /// Times a batch waited because the writer was busy.
+    /// Times a batch waited or was rebuilt because the writer was busy.
     pub deferred: u64,
     /// Rounds that failed.
     pub errors: u64,
@@ -1067,6 +1140,8 @@ impl Indexer {
             backlog_at: None,
             last_batch: None,
             carry: None,
+            ready: None,
+            force_capture_limits: false,
             batches_since_checkpoint: 0,
             last_checkpoint: Instant::now(),
             text_budget: config.batch_text_bytes,
@@ -1146,6 +1221,10 @@ struct Run {
     /// The extracted chunks of the `partial` body being written, by (hash,
     /// coding), so a long body is decoded once (again after a restart).
     carry: Option<((BodyHash, String), Carried)>,
+    /// At most one prepared successor to an acknowledged batch.
+    ready: Option<(IndexBatch, Counts)>,
+    /// Use the smaller limits for the next rebuild after refusing a batch.
+    force_capture_limits: bool,
     batches_since_checkpoint: u64,
     last_checkpoint: Instant,
     /// Text budget of the batch being built ([`IndexerConfig::batch_text_bytes`]
@@ -1164,12 +1243,14 @@ enum RoundError {
     Submit(#[from] SubmitError),
     #[error("the writer stopped before applying the batch")]
     NoReply,
+    #[error("the indexer panicked while building the next batch")]
+    BuildPanic,
 }
 
 enum Round {
     /// Nothing to do.
     Idle,
-    /// A batch was applied; go again.
+    /// Go again without waiting for new work.
     Progress,
     /// Stop was asked.
     Stopped,
@@ -1178,7 +1259,6 @@ enum Round {
 /// Per-round counters, added to the status after a batch is applied.
 #[derive(Debug, Default, Clone, Copy)]
 struct Counts {
-    flows: u64,
     bodies: u64,
     shared: u64,
     binary: u64,
@@ -1248,7 +1328,10 @@ impl Run {
                         }
                         _ => IndexerState::Retrying,
                     };
-                    let again_now = matches!(err, RoundError::Apply(ApplyError::Stale { .. }));
+                    let again_now = matches!(
+                        err,
+                        RoundError::Apply(ApplyError::Stale { .. } | ApplyError::BodyChanged)
+                    );
                     self.failed(state, &err.to_string());
                     if again_now {
                         None
@@ -1302,28 +1385,58 @@ impl Run {
     }
 
     fn round(&mut self) -> Result<Round, RoundError> {
-        let building = Instant::now();
-        let (batch, counts) = self.build()?;
-        self.shared.status().build_time += building.elapsed();
+        let (batch, counts) = match self.ready.take() {
+            Some(ready)
+                if !ready.0.is_backlog_sized()
+                    || self.sink.writer_load() != WriterLoad::Saturated =>
+            {
+                ready
+            }
+            Some(_) => {
+                self.rebuild_for_capture();
+                self.timed_build(None)?
+            }
+            None => self.timed_build(None)?,
+        };
+        self.force_capture_limits = false;
         if batch.is_empty() {
             self.shared.status().state = IndexerState::CaughtUp;
             return Ok(Round::Idle);
         }
         self.shared.status().state = IndexerState::Indexing;
-        if !self.pace() {
+        if self.shared.stopped() || !self.pace() {
             return Ok(Round::Stopped);
         }
-        let rx = loop {
-            match self.sink.submit(batch.clone()) {
-                Ok(rx) => break rx,
-                Err(SubmitError::Busy) => {
-                    if self.shared.sleep(BUSY_PAUSE) {
-                        return Ok(Round::Stopped);
-                    }
-                }
-                Err(err) => return Err(err.into()),
-            }
+        let load = self.sink.writer_load();
+        if load == WriterLoad::Saturated && batch.is_backlog_sized() {
+            self.rebuild_for_capture();
+            return Ok(Round::Progress);
+        }
+        let to = batch.to;
+        let lookahead = if load == WriterLoad::Idle {
+            batch.lookahead()
+        } else {
+            None
         };
+        let rx = match self.sink.submit(batch) {
+            Ok(rx) => rx,
+            Err(SubmitError::Busy) => {
+                // A replacement writer may still have a batch outstanding.
+                // Rebuild from the durable snapshot once its slot is free.
+                return Ok(if self.shared.sleep(BUSY_PAUSE) {
+                    Round::Stopped
+                } else {
+                    Round::Progress
+                });
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let next = lookahead
+            .filter(|_| !self.shared.stopped())
+            .map(|previous| {
+                catch_unwind(AssertUnwindSafe(|| self.timed_build(Some(&previous))))
+                    .unwrap_or(Err(RoundError::BuildPanic))
+            });
         let reply = loop {
             match rx.recv_timeout(REPLY_POLL) {
                 Ok(reply) => break reply,
@@ -1333,11 +1446,15 @@ impl Run {
                 Err(RecvTimeoutError::Timeout) => {}
             }
         };
+        if matches!(reply.result, Err(ApplyError::CapturePressure)) {
+            self.rebuild_for_capture();
+            return Ok(Round::Progress);
+        }
         self.last_batch = Some((Instant::now(), reply.took));
         let applied = reply.result?;
         self.batches_since_checkpoint += 1;
         let mut s = self.shared.status();
-        s.watermark = batch.to;
+        s.watermark = to;
         s.indexed_flows += applied.flows;
         s.indexed_bodies += counts.bodies;
         s.shared_bodies += counts.shared;
@@ -1352,7 +1469,24 @@ impl Run {
         s.writer_time += reply.took;
         s.last_error = None;
         drop(s);
+        self.ready = next.transpose()?.filter(|(batch, _)| !batch.is_empty());
         Ok(Round::Progress)
+    }
+
+    fn rebuild_for_capture(&mut self) {
+        self.carry = None;
+        self.force_capture_limits = true;
+        self.shared.status().deferred += 1;
+    }
+
+    fn timed_build(
+        &mut self,
+        previous: Option<&Lookahead>,
+    ) -> Result<(IndexBatch, Counts), RoundError> {
+        let started = Instant::now();
+        let built = self.build(previous);
+        self.shared.status().build_time += started.elapsed();
+        built
     }
 
     /// Waits until the last batch's share of the writer's time, at the
@@ -1391,7 +1525,8 @@ impl Run {
     fn batch_limits(&self) -> (usize, usize) {
         let cfg = &self.config;
         let backlog = self.shared.status().backlog_flows;
-        if backlog >= cfg.backlog_batch_flows as u64
+        if !self.force_capture_limits
+            && backlog >= cfg.backlog_batch_flows as u64
             && self.sink.writer_load() != WriterLoad::Saturated
         {
             (
@@ -1405,14 +1540,15 @@ impl Run {
 
     /// Reads what to index (one short read transaction), then builds the
     /// rows outside it. A `partial` body is finished first.
-    fn build(&mut self) -> Result<(IndexBatch, Counts), RoundError> {
-        let (from, newest, partial, waiting, fresh, existing, (max_flows, max_text)) = {
+    fn build(&mut self, previous: Option<&Lookahead>) -> Result<(IndexBatch, Counts), RoundError> {
+        let (durable, from, newest, partial, waiting, fresh, existing, (max_flows, max_text)) = {
             // A deferred read transaction, short: rows only, no blob reads.
             let tx = self.conn.unchecked_transaction()?;
-            let from = watermark(&tx)?;
+            let durable = watermark(&tx)?;
+            let from = previous.map_or(durable, |batch| batch.from);
             let newest: i64 =
                 tx.query_row("SELECT coalesce(max(id), 0) FROM flows", [], |r| r.get(0))?;
-            refresh_backlog(&tx, from, &mut self.backlog_at, &self.shared)?;
+            refresh_backlog(&tx, durable, &mut self.backlog_at, &self.shared)?;
             let limits = self.batch_limits();
             let partial: Option<(i64, Vec<u8>, String, i64)> = tx
                 .query_row(
@@ -1432,32 +1568,35 @@ impl Run {
                      JOIN flows AS f ON f.id = w.flow_id \
                      WHERE f.state NOT IN ('live', 'intercepted') ORDER BY f.id LIMIT ?1",
                     params![limit],
+                    limits.1,
                 )?;
                 let fresh = read_flows(
                     &tx,
                     "SELECT id, state, scheme, host, port FROM flows WHERE id > ?1 ORDER BY id LIMIT ?2",
                     params![i64_of(from), limit],
+                    limits.1,
                 )?;
                 (waiting, fresh)
             };
             let mut existing = HashMap::new();
             {
                 let mut find =
-                    tx.prepare_cached("SELECT id FROM body_index WHERE hash = ?1 AND coding = ?2")?;
+                    tx.prepare_cached("SELECT 1 FROM body_index WHERE hash = ?1 AND coding = ?2")?;
                 for m in waiting.iter().chain(&fresh).flat_map(|f| &f.messages) {
                     if let Some(hash) = m.body {
                         let key = (hash, extract::coding_key(&m.headers));
                         if let Entry::Vacant(slot) = existing.entry(key) {
-                            let id: Option<i64> = find
-                                .query_row(params![&hash.0[..], slot.key().1], |r| r.get(0))
-                                .optional()?;
-                            slot.insert(id);
+                            let present = previous
+                                .is_some_and(|batch| batch.bodies.contains(slot.key()))
+                                || find.exists(params![&hash.0[..], slot.key().1])?;
+                            slot.insert(present);
                         }
                     }
                 }
             }
             tx.commit()?;
             (
+                durable,
                 from,
                 u64::try_from(newest).unwrap_or(0),
                 partial,
@@ -1468,11 +1607,13 @@ impl Run {
             )
         };
         self.text_budget = max_text;
-        self.note_newest(from, newest);
+        self.note_newest(durable, newest);
 
         let mut batch = IndexBatch {
             from,
             to: from,
+            backlog_sized: max_flows > self.config.batch_flows
+                || max_text > self.config.batch_text_bytes,
             ..IndexBatch::default()
         };
         let mut counts = Counts::default();
@@ -1480,13 +1621,13 @@ impl Run {
             self.continue_partial(id, &hash, coding, done, &mut batch);
             return Ok((batch, counts));
         }
-        let mut new_bodies: HashMap<(BodyHash, String), usize> = HashMap::new();
+        let mut bodies = HashMap::new();
         let full = |b: &IndexBatch| b.text_bytes >= max_text || b.flows.len() >= max_flows;
         for flow in &waiting {
             if full(&batch) {
                 break;
             }
-            self.add_flow(flow, &existing, &mut new_bodies, &mut batch, &mut counts);
+            self.add_flow(flow, &existing, &mut bodies, &mut batch, &mut counts);
             batch.waiting_done.push(flow.id);
         }
         for flow in &fresh {
@@ -1494,13 +1635,12 @@ impl Run {
                 break;
             }
             if flow.final_state {
-                self.add_flow(flow, &existing, &mut new_bodies, &mut batch, &mut counts);
+                self.add_flow(flow, &existing, &mut bodies, &mut batch, &mut counts);
             } else {
                 batch.waiting_add.push(flow.id);
             }
             batch.to = u64::try_from(flow.id).unwrap_or(batch.to);
         }
-        counts.flows = batch.flows.len() as u64;
         Ok((batch, counts))
     }
 
@@ -1548,36 +1688,34 @@ impl Run {
     fn add_flow(
         &mut self,
         flow: &FlowRead,
-        existing: &HashMap<(BodyHash, String), Option<i64>>,
-        new_bodies: &mut HashMap<(BodyHash, String), usize>,
+        existing: &HashMap<BodyKey, bool>,
+        bodies: &mut HashMap<BodyKey, BodyRef>,
         batch: &mut IndexBatch,
         counts: &mut Counts,
     ) {
         let mut row = FlowRow {
             id: flow.id,
             url: String::new(),
-            req: String::new(),
-            res: String::new(),
         };
         for m in &flow.messages {
-            let text = extract::header_text(&m.headers);
             if m.kind == "request" {
                 row.url = extract::url(m.target.as_deref(), flow.destination.as_ref())
                     .unwrap_or_default();
-                row.req = text;
-            } else {
-                row.res = text;
             }
+            batch.text_bytes += header::collect(&mut batch.headers, &m.headers, flow.id, m.kind);
             let Some(hash) = m.body else {
                 continue;
             };
             let key = (hash, extract::coding_key(&m.headers));
-            let body = if let Some(Some(id)) = existing.get(&key) {
+            let body = if let Some(&body) = bodies.get(&key) {
                 counts.shared += 1;
-                BodyRef::Existing(*id)
-            } else if let Some(&i) = new_bodies.get(&key) {
+                body
+            } else if existing.get(&key) == Some(&true) {
                 counts.shared += 1;
-                BodyRef::New(i)
+                let body = BodyRef::Existing(batch.existing_bodies.len());
+                batch.existing_bodies.push(key.clone());
+                bodies.insert(key, body);
+                body
             } else {
                 let text = self.body_text(&hash, &key.1);
                 match text.state {
@@ -1618,8 +1756,9 @@ impl Run {
                     batch.text_bytes = batch.text_bytes.max(self.text_budget);
                     self.carry = Some((key.clone(), carried));
                 }
-                new_bodies.insert(key, i);
-                BodyRef::New(i)
+                let body = BodyRef::New(i);
+                bodies.insert(key, body);
+                body
             };
             batch.links.push(Link {
                 flow: flow.id,
@@ -1627,7 +1766,7 @@ impl Run {
                 body,
             });
         }
-        batch.text_bytes += row.url.len() + row.req.len() + row.res.len();
+        batch.text_bytes += row.url.len();
         batch.flows.push(row);
     }
 
@@ -1721,11 +1860,15 @@ fn refresh_backlog(
     Ok(())
 }
 
-/// Reads flows and their request and response (as received).
+/// Reads flows and their request and response (as received). Stop reading
+/// at the byte budget plus at most one flow's headers and target. Both the
+/// waiting and fresh reads have this bound, even when body text closes a
+/// batch before all of the read flows are used.
 fn read_flows(
     conn: &Connection,
     sql: &str,
     args: impl rusqlite::Params,
+    head_budget: usize,
 ) -> rusqlite::Result<Vec<FlowRead>> {
     let mut flows = Vec::new();
     {
@@ -1752,7 +1895,16 @@ fn read_flows(
         "SELECT kind, target, headers, body_hash FROM messages \
          WHERE flow_id = ?1 AND kind IN ('request', 'response') ORDER BY kind",
     )?;
-    for flow in flows.iter_mut().filter(|f| f.final_state) {
+    let mut head_bytes = 0_usize;
+    let mut read = 0;
+    for flow in &mut flows {
+        if head_bytes >= head_budget {
+            break;
+        }
+        read += 1;
+        if !flow.final_state {
+            continue;
+        }
         let mut rows = stmt.query([flow.id])?;
         while let Some(r) = rows.next()? {
             let kind: String = r.get(0)?;
@@ -1763,6 +1915,8 @@ fn read_flows(
             };
             let target: Option<Vec<u8>> = r.get(1)?;
             let headers: Vec<u8> = r.get(2)?;
+            head_bytes = head_bytes.saturating_add(headers.len());
+            head_bytes = head_bytes.saturating_add(target.as_ref().map_or(0, Vec::len));
             // A damaged header blob (hostile file) is indexed as no headers.
             let headers = Headers::from_blob(&headers).unwrap_or_default();
             let body: Option<Vec<u8>> = r.get(3)?;
@@ -1777,5 +1931,6 @@ fn read_flows(
             });
         }
     }
+    flows.truncate(read);
     Ok(flows)
 }

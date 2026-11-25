@@ -23,6 +23,9 @@
 //! Version 8 is `sql/v8_m5.sql` (bn-2qw2: findings, leads, endpoint tests,
 //! fuzz results, the passive watermark, `flows.shape_key`, `params_group`;
 //! notes/m5-layout.md).
+//! Version 9 is `sql/v9_m6.sql`: shared M6 fields and tables.
+//! Version 10 is `sql/v10_header_index.sql`: a shared header dictionary and
+//! rebuilt URL index, preserving the body index.
 //!
 //! Migrations run only under the engine lock (plan 5.1): see
 //! [`crate::project::ProjectDir::acquire`]. Every connection checks the result
@@ -108,6 +111,10 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 9,
         sql: &[include_str!("../sql/v9_m6.sql")],
+    },
+    Migration {
+        version: 10,
+        sql: &[include_str!("../sql/v10_header_index.sql")],
     },
 ];
 
@@ -337,7 +344,8 @@ mod tests {
 
     #[test]
     fn version_one_has_the_documented_tables() {
-        let conn = fresh();
+        let mut conn = Connection::open_in_memory().expect("open");
+        apply(&mut conn, &MIGRATIONS[..1]).expect("v1");
         for table in [
             "project",
             "blobs",
@@ -460,6 +468,95 @@ mod tests {
         INSERT INTO events (at, command, client, destructive, confirmation, exit_code) VALUES (5, 'proxy.start', 'cli', 1, 'none', 0);
     ";
 
+    #[test]
+    fn version_ten_rebuilds_url_and_header_coverage_without_touching_bodies() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        conn.pragma_update(None, "foreign_keys", true).expect("fk");
+        apply(&mut conn, &MIGRATIONS[..9]).expect("v9");
+        conn.execute_batch(V1_FIXTURE).expect("capture rows");
+        conn.execute_batch(
+            "INSERT INTO flow_text (rowid, url, req_headers, res_headers)
+                 VALUES (1, 'https://in.example/', 'old-header', '');
+             INSERT INTO body_index (id, hash, coding, state, text_len, chunks)
+                 VALUES (8, zeroblob(32), '', 'partial', 37, 1);
+             INSERT INTO body_text (rowid, text) VALUES (8388608, 'retained body text');
+             INSERT INTO body_links (flow_id, kind, body_id) VALUES (1, 'request', 8);
+             UPDATE index_state SET watermark = 2;
+             INSERT INTO index_waiting (flow_id) VALUES (2);
+             CREATE TABLE header_links (force_migration_failure INTEGER);",
+        )
+        .expect("old index and late migration fault");
+        let count =
+            |db: &Connection, sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).expect(sql);
+        assert!(migrate(&mut conn).is_err());
+        assert_eq!(version(&conn).expect("version"), 9);
+        assert_eq!(count(&conn, "SELECT watermark FROM index_state"), 2);
+        assert_eq!(count(&conn, "SELECT count(*) FROM index_waiting"), 1);
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT count(*) FROM flow_text WHERE flow_text MATCH 'old'"
+            ),
+            1
+        );
+        conn.execute_batch("DROP TABLE header_links")
+            .expect("fault cleared");
+
+        assert_eq!(
+            migrate(&mut conn).expect("v10"),
+            Migrated { from: 9, to: 10 }
+        );
+        check(&conn).expect("exactly the clean-create schema");
+        assert_eq!(
+            migrate(&mut conn).expect("repeat"),
+            Migrated { from: 10, to: 10 }
+        );
+        for table in [
+            "index_waiting",
+            "flow_text",
+            "header_lines",
+            "header_links",
+            "header_text",
+        ] {
+            assert_eq!(
+                count(&conn, &format!("SELECT count(*) FROM {table}")),
+                0,
+                "{table}"
+            );
+        }
+        assert_eq!(count(&conn, "SELECT watermark FROM index_state"), 0);
+        assert_eq!(count(&conn, "SELECT count(*) FROM flows"), 2);
+        for table in ["messages", "flow_tags", "blobs", "events"] {
+            assert_eq!(
+                count(&conn, &format!("SELECT count(*) FROM {table}")),
+                1,
+                "{table}"
+            );
+        }
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT count(*) FROM body_index WHERE id = 8 AND chunks = 1 AND state = 'partial'"
+            ),
+            1
+        );
+        assert_eq!(
+            count(&conn, "SELECT body_id FROM body_links WHERE flow_id = 1"),
+            8
+        );
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT rowid FROM body_text WHERE body_text MATCH 'ret'"
+            ),
+            8_388_608
+        );
+        assert_eq!(
+            count(&conn, "SELECT count(*) FROM pragma_foreign_key_check"),
+            0
+        );
+    }
+
     /// bn-3m0n: a project at version 1 (phrase-capable text index, indexed
     /// up to flow 2) migrates to version 2: the data stays, the text index is
     /// empty and starts again from flow 0, the tables are `detail = column`,
@@ -490,15 +587,12 @@ mod tests {
         };
         assert_eq!(phrase(&conn, "flow_text", "\"in.example\"").ok(), Some(1));
 
-        // To the latest (bn-2xer's version 3 follows; it only adds a table).
+        // Test the v2 migration's own table layout independently of later
+        // migrations.
         assert_eq!(
-            apply(&mut conn, MIGRATIONS).expect("v2"),
-            Migrated {
-                from: 1,
-                to: LATEST
-            }
+            apply(&mut conn, &MIGRATIONS[..2]).expect("v2"),
+            Migrated { from: 1, to: 2 }
         );
-        check(&conn).expect("schema is the migrations'");
 
         let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).expect(sql) };
         // The data stays.

@@ -22,7 +22,8 @@
 //! `notes/m1-storage-benchmark.md`.
 //!
 //! The data lives under `target/store-100k-bench/` (a real disk, not the RAM
-//! `/tmp`) and is removed at the end, also when the run panics. With
+//! `/tmp`) and is removed at the end, also when the run panics. A run killed
+//! without unwinding can leave its own scratch directory behind. With
 //! `cargo test --benches` the program does nothing.
 //!
 //! # The corpus (deterministic: flow `i` is the same every run)
@@ -982,6 +983,8 @@ fn filters() -> Vec<Check> {
         ),
         ("is:replay", Some(|s| s.origin == Origin::Replay)),
         ("header:authorization", Some(|s| s.auth)),
+        ("res.header:content-type", Some(|_| true)),
+        ("content-type", Some(|_| true)),
         (
             "path:/api/v1/items/42",
             Some(|s| s.path == "/api/v1/items/42"),
@@ -1012,21 +1015,14 @@ fn main() {
 
     let bench_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/store-100k-bench");
     std::fs::create_dir_all(bench_root).expect("bench dir");
-    // What a killed earlier run left behind.
-    for stale in std::fs::read_dir(bench_root)
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        let _ = std::fs::remove_dir_all(stale.path());
-    }
     let root = tempfile::tempdir_in(bench_root).expect("tempdir").keep();
     let scratch = Scratch {
         root,
         keep: std::env::var_os("STORE_BENCH_KEEP").is_some(),
     };
     println!(
-        "== store_100k: {flows} flows, {threads} capture threads, pace {}, body scale {scale} % ==",
+        "== store_100k: schema {}, {flows} flows, {threads} capture threads, pace {}, body scale {scale} % ==",
+        teapot_store::schema::LATEST,
         if pace == 0 {
             "unlimited".to_owned()
         } else {
@@ -1473,6 +1469,9 @@ fn run(root: &Path, flows: u64, threads: u64, pace: u64, scale: u64) -> u32 {
     std::thread::sleep(Duration::from_secs(env_u64("STORE_BENCH_IDLE_SECS", 0)));
     let drain = drain_start.elapsed();
     let idx: IndexStatus = index_status();
+    if indexer.is_some() {
+        assert_eq!(idx.indexed_flows, flows, "the corpus fully indexed");
+    }
     shared.phase.store(2, Ordering::Relaxed);
     let wal_before_shutdown = file_bytes(&dir.db_path().with_extension("db-wal"));
     let sizes_live = (
@@ -1541,8 +1540,11 @@ fn run(root: &Path, flows: u64, threads: u64, pace: u64, scale: u64) -> u32 {
         shared.peak_backlog.load(Ordering::Relaxed)
     );
     println!(
-        "indexer drain after the last commit: {:.2} s; overall capture-to-searchable {:.2} s",
+        "indexer drain after the last commit: {:.2} s ({:.0} flows/s); overall capture-to-searchable {:.2} s",
         drain.as_secs_f64(),
+        idx.indexed_flows
+            .saturating_sub(idx_at_commit.indexed_flows) as f64
+            / drain.as_secs_f64(),
         (t_committed + drain).as_secs_f64()
     );
     println!(
@@ -1646,6 +1648,7 @@ fn run(root: &Path, flows: u64, threads: u64, pace: u64, scale: u64) -> u32 {
             v.total(),
             v.stats
         );
+        assert!(v.is_clean(), "{v:?}");
     }
     let t = Instant::now();
     let v = verify(
@@ -1659,6 +1662,7 @@ fn run(root: &Path, flows: u64, threads: u64, pace: u64, scale: u64) -> u32 {
         t.elapsed().as_secs_f64(),
         v.is_clean()
     );
+    assert!(v.is_clean(), "{v:?}");
     println!(
         "\npeak disk use of project + backup together: {:.1} MB",
         mb(shared
@@ -1687,13 +1691,31 @@ fn tables(dir: &ProjectDir, db_bytes: u64) {
             for (name, bytes, pages) in rows {
                 println!("  {name:<28} {:>9.1} MB {pages:>8} pages", mb(bytes as u64));
             }
+            let sizes: (i64, i64, i64) = conn
+                .query_row(
+                    "SELECT coalesce(sum(pgsize) FILTER (WHERE name GLOB 'flow_text*'), 0),
+                            coalesce(sum(pgsize) FILTER (WHERE name GLOB 'header_*'
+                                OR tblname = 'header_lines'), 0),
+                            coalesce(sum(pgsize) FILTER (WHERE name GLOB 'body_text*'), 0)
+                     FROM (SELECT d.name, d.pgsize, s.tbl_name AS tblname FROM dbstat AS d
+                           LEFT JOIN sqlite_schema AS s ON s.name = d.name)",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .expect("index sizes");
+            println!(
+                "index pages: flow_text {:.1} MB, shared header dictionary and links {:.1} MB, body_text {:.1} MB",
+                mb(sizes.0 as u64),
+                mb(sizes.1 as u64),
+                mb(sizes.2 as u64),
+            );
         }
         Err(_) => {
             // No dbstat: split by the FTS shadow tables' payload instead.
             let q = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
             let flow_text = q("SELECT coalesce(sum(length(block)),0) FROM flow_text_data");
             let body_text = q("SELECT coalesce(sum(length(block)),0) FROM body_text_data");
-            let inline = q("SELECT coalesce(sum(length(content)),0) FROM blobs");
+            let inline = q("SELECT coalesce(sum(length(inline)),0) FROM blobs");
             let headers = q("SELECT coalesce(sum(length(headers)),0) FROM messages");
             println!(
                 "dbstat is not built in; payload bytes: flow_text index {:.1} MB, body_text index {:.1} MB, inline blobs {:.1} MB, header blobs {:.1} MB, of {:.1} MB",
@@ -1711,7 +1733,7 @@ fn tables(dir: &ProjectDir, db_bytes: u64) {
         q("SELECT count(*) FROM flows"),
         q("SELECT count(*) FROM messages"),
         q("SELECT count(*) FROM blobs"),
-        q("SELECT count(*) FROM blobs WHERE content IS NOT NULL"),
+        q("SELECT count(*) FROM blobs WHERE inline IS NOT NULL"),
         q("SELECT count(*) FROM body_index"),
         q("SELECT count(*) FROM body_links"),
     );
@@ -1802,7 +1824,7 @@ fn queries(
         "cnt warm",
         "all cold",
         "all warm",
-        "scanned",
+        "residual",
         "answer"
     );
     let big = ListOptions {
@@ -1885,7 +1907,7 @@ fn queries(
             ms(wcount),
             ms(call),
             ms(wall),
-            count.scan.examined,
+            count.scan.checked_in_memory,
             answer,
         );
     }
