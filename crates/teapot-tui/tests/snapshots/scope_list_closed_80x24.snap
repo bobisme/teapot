@@ -1,0 +1,24 @@
+ teapot  proxy ?  intercept -
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
+             # Host       Path               St│ Request   Response   Timing   N
+                                               │No flow selected
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

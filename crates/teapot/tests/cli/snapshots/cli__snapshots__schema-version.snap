@@ -191,6 +191,19 @@ expression: pretty(schema)
           }
         ]
       },
+      "BuildFeatures": {
+        "description": "Compile-time feature flags of the process answering `version`.",
+        "properties": {
+          "impersonate": {
+            "description": "Whether the optional transport was compiled in.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "impersonate"
+        ],
+        "type": "object"
+      },
       "EngineInfo": {
         "description": "A running engine, as `proxy start`, `proxy status` and `version` show it.",
         "properties": {
@@ -288,6 +301,13 @@ expression: pretty(schema)
             "description": "The CPU architecture the binary was built for.",
             "type": "string"
           },
+          "asupersync_version": {
+            "description": "The asupersync version resolved in Cargo.lock.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "commit": {
             "default": null,
             "description": "The git commit, when the build recorded one (`TEAPOT_GIT_COMMIT` at\nbuild time).",
@@ -308,6 +328,24 @@ expression: pretty(schema)
             "default": null,
             "description": "The engine, when it answered."
           },
+          "features": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/BuildFeatures"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Compile-time feature flags."
+          },
+          "ftui_version": {
+            "description": "The ftui-core version resolved in Cargo.lock.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "os": {
             "description": "The operating system the binary was built for.",
             "type": "string"
@@ -324,6 +362,13 @@ expression: pretty(schema)
           },
           "public_suffix_list_date": {
             "description": "Date of the bundled Public Suffix List (`YYYY-MM-DD`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "description": "The Cargo target triple.",
             "type": [
               "string",
               "null"

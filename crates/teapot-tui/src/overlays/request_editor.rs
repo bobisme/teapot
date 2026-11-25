@@ -104,7 +104,7 @@ use crate::render_backend::highlight::{self, Class, Lang, Piece, Pieces};
 use crate::render_backend::keys::{Chord, Keys};
 use crate::render_backend::text_area::{Pos, TextArea};
 use crate::render_backend::{
-    Cmd, Event, Handled, KeyCode, Line, Modal, Rect, Role, Span, Style, Surface,
+    Cmd, Event, Handled, KeyCode, Line, Modal, Rect, Role, Span, Style, Surface, Wrap,
 };
 use crate::shell::session_state::Brief;
 use crate::shell::toasts::Level;
@@ -478,6 +478,64 @@ pub(crate) fn escaped(text: &str, role: Role) -> Vec<Span<'static>> {
             Span::styled(p.text, style)
         })
         .collect()
+}
+
+pub(crate) const FIX_PREFIX: &str = "Fix: ";
+
+/// Lays out the escaped notes below either request editor.
+pub(crate) struct BannerLayout {
+    lines: Vec<(Line<'static>, u16, Wrap)>,
+    pub(crate) height: u16,
+}
+
+impl BannerLayout {
+    pub(crate) fn new(notes: &[(Role, String)], width: u16, max_rows: u16) -> Self {
+        let notes = notes.iter().take(usize::from(max_rows));
+        let fix_index = notes
+            .clone()
+            .position(|(role, text)| *role == Role::Warning && text.starts_with(FIX_PREFIX));
+        let mut lines: Vec<_> = notes
+            .enumerate()
+            .map(|(index, (role, text))| {
+                let line = Line::from_spans(escaped(text, *role));
+                if *role == Role::Error || Some(index) == fix_index {
+                    let rows = line.word_wrap_height(width);
+                    (line, rows, Wrap::Word)
+                } else {
+                    (line, 1, Wrap::Clip)
+                }
+            })
+            .collect();
+
+        // Give every visible note one row, then use the remaining rows for
+        // the Fix command first so a long refusal cannot cut the command off.
+        let mut remaining = max_rows - u16::try_from(lines.len()).unwrap_or(max_rows);
+        let priority = fix_index
+            .into_iter()
+            .chain((0..lines.len()).filter(|&index| Some(index) != fix_index));
+        for index in priority {
+            let (_, rows, _) = &mut lines[index];
+            let extra = rows.saturating_sub(1).min(remaining);
+            *rows = 1 + extra;
+            remaining -= extra;
+        }
+        Self {
+            lines,
+            height: max_rows - remaining,
+        }
+    }
+
+    pub(crate) fn draw(&self, surface: &mut Surface<'_, '_>, area: Rect) {
+        let mut y = area.y;
+        for (line, rows, wrap) in &self.lines {
+            surface.text(
+                Rect::new(area.x, y, area.width, *rows),
+                std::slice::from_ref(line),
+                *wrap,
+            );
+            y += rows;
+        }
+    }
 }
 
 // ---- the editor's state -------------------------------------------------------
@@ -907,7 +965,8 @@ impl Session {
                     ),
                 )];
                 if let Some(fix) = e.fix() {
-                    self.banner.push((Role::Warning, format!("Fix: {fix}")));
+                    self.banner
+                        .push((Role::Warning, format!("{FIX_PREFIX}{fix}")));
                 }
                 for advice in e.advice() {
                     if let Some(command) = &advice.command
@@ -1076,14 +1135,18 @@ impl Modal<Msg> for RequestEditor {
             return;
         }
 
-        let banner_rows = u16::try_from(s.banner.len()).unwrap_or(u16::MAX).min(4);
+        let banner = BannerLayout::new(
+            &s.banner[..s.banner.len().min(4)],
+            body.width,
+            usable.saturating_sub(2),
+        );
         let entry = s.shown.and_then(|i| s.history.get(i));
         let response_rows = if entry.is_some() {
-            usable.saturating_sub(banner_rows) * 2 / 5
+            usable.saturating_sub(banner.height) * 2 / 5
         } else {
             0
         };
-        let editor_rows = usable.saturating_sub(banner_rows + response_rows + 1);
+        let editor_rows = usable.saturating_sub(banner.height + response_rows + 1);
         let editor = Rect::new(body.x, body.y, body.width, editor_rows);
         s.text.draw(surface, editor, s.focus == Focus::Request);
 
@@ -1101,15 +1164,12 @@ impl Modal<Msg> for RequestEditor {
             Rect::new(body.x, rule_y, body.width, 1),
             &Line::from_spans(rule),
         );
-        for (i, (role, text)) in s.banner.iter().take(usize::from(banner_rows)).enumerate() {
-            let Ok(i) = u16::try_from(i) else { break };
-            surface.line(
-                Rect::new(body.x, rule_y + 1 + i, body.width, 1),
-                &Line::from_spans(escaped(text, *role)),
-            );
-        }
+        banner.draw(
+            surface,
+            Rect::new(body.x, rule_y + 1, body.width, banner.height),
+        );
         if let Some(entry) = entry {
-            let top = rule_y + 1 + banner_rows;
+            let top = rule_y + 1 + banner.height;
             let pane = Rect::new(body.x, top, body.width, response_rows);
             draw_response(surface, pane, &s, entry);
         }

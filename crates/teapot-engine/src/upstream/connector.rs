@@ -834,6 +834,10 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
     ///
     /// As [`Connector::connect`]. The selected backend must support the send's
     /// purpose and be registered. No alternative is tried on failure.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "request dispatch carries the checked backend beside its existing gate inputs"
+    )]
     pub(crate) async fn connect_request(
         &self,
         cx: &Cx,
@@ -842,8 +846,18 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         request: RequestHead<'_>,
         purpose: Purpose,
         use_pool: bool,
+        expected_backend: Option<UpstreamBackend>,
     ) -> Result<Connected<D::Stream>, ConnectError> {
-        Box::pin(self.run(cx, target, use_pool, Some(permit), Some(request), purpose)).await
+        Box::pin(self.run(
+            cx,
+            target,
+            use_pool,
+            Some(permit),
+            Some(request),
+            purpose,
+            expected_backend,
+        ))
+        .await
     }
 
     /// Offers HTTP/2 over checked TLS, falling back to HTTP/1 when selected.
@@ -854,6 +868,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         permit: &Permit,
         request: RequestHead<'_>,
         authority: &str,
+        expected_backend: Option<UpstreamBackend>,
     ) -> Result<Negotiated<D::Stream>, ConnectError> {
         if !permit.covers_h2_authority(authority.as_bytes()) {
             return Err(fail(
@@ -874,6 +889,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
                     && self.choice.for_host(&target.host) == UpstreamBackend::Native)
                     .then_some(authority),
                 None,
+                expected_backend,
             ),
         )
         .await
@@ -889,6 +905,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         permits: &[Permit],
         request: &Request,
         authority: &str,
+        expected_backend: Option<UpstreamBackend>,
     ) -> Result<Negotiated<D::Stream>, ConnectError> {
         let Some(permit) = permits.first() else {
             return Err(fail(
@@ -916,6 +933,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
             Purpose::Race,
             target.needs_tls().then_some(authority),
             Some(permits),
+            expected_backend,
         ))
         .await
     }
@@ -1029,7 +1047,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         // Boxed (bn-24i0): with the proxy hop, the five steps outgrew
         // `clippy::large_futures` in every caller; one allocation per
         // connect, next to a dial.
-        Box::pin(self.run(cx, target, true, None, None, Purpose::Tunnel)).await
+        Box::pin(self.run(cx, target, true, None, None, Purpose::Tunnel, None)).await
     }
 
     /// As [`Connector::connect`] for a request the gate's request-level
@@ -1045,7 +1063,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         target: &Target,
         permit: &Permit,
     ) -> Result<Connected<D::Stream>, ConnectError> {
-        Box::pin(self.run(cx, target, true, Some(permit), None, Purpose::Tunnel)).await
+        Box::pin(self.run(cx, target, true, Some(permit), None, Purpose::Tunnel, None)).await
     }
 
     /// As [`Connector::connect_fresh`] with the request's `permit`.
@@ -1059,7 +1077,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         target: &Target,
         permit: &Permit,
     ) -> Result<Connected<D::Stream>, ConnectError> {
-        Box::pin(self.run(cx, target, false, Some(permit), None, Purpose::Tunnel)).await
+        Box::pin(self.run(cx, target, false, Some(permit), None, Purpose::Tunnel, None)).await
     }
 
     /// As [`Connector::connect`] but never from the pool: the retry of a
@@ -1073,7 +1091,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         cx: &Cx,
         target: &Target,
     ) -> Result<Connected<D::Stream>, ConnectError> {
-        Box::pin(self.run(cx, target, false, None, None, Purpose::Tunnel)).await
+        Box::pin(self.run(cx, target, false, None, None, Purpose::Tunnel, None)).await
     }
 
     /// Gives a finished keep-alive connection back to the pool, under the key
@@ -1085,6 +1103,10 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         self.native.pool.put(conn.key, conn.stream, conn.record.tls)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the shared connector runner receives both gate and clearance dispatch checks"
+    )]
     async fn run(
         &self,
         cx: &Cx,
@@ -1093,10 +1115,21 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         permit: Option<&Permit>,
         request: Option<RequestHead<'_>>,
         purpose: Purpose,
+        expected_backend: Option<UpstreamBackend>,
     ) -> Result<Connected<D::Stream>, ConnectError> {
-        Box::pin(self.run_negotiated(cx, target, use_pool, permit, request, purpose, None, None))
-            .await
-            .map(Negotiated::http1)
+        Box::pin(self.run_negotiated(
+            cx,
+            target,
+            use_pool,
+            permit,
+            request,
+            purpose,
+            None,
+            None,
+            expected_backend,
+        ))
+        .await
+        .map(Negotiated::http1)
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -1110,6 +1143,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         purpose: Purpose,
         h2_authority: Option<&str>,
         batch_permits: Option<&[Permit]>,
+        expected_backend: Option<UpstreamBackend>,
     ) -> Result<Negotiated<D::Stream>, ConnectError> {
         let start = cx.now();
         let elapsed = || since(start, cx.now());
@@ -1220,6 +1254,9 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         };
 
         let selected = self.choice.for_host(&target.host);
+        if expected_backend.is_some_and(|expected| expected != selected) {
+            return Err(fail(ConnectErrorKind::BackendRequest, record, elapsed()));
+        }
         if selected != UpstreamBackend::Native
             && (purpose != Purpose::Http || h2_authority.is_some())
         {

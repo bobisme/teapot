@@ -111,6 +111,13 @@ fn the_scope_list_at_both_sizes() {
     assert!(text.contains("https://app.example.com"), "{text}");
     assert!(text.contains("with subdomains"), "{text}");
     both(&mut sim, "scope_list");
+
+    sim.key(Key::new(KeyCode::Esc));
+    assert_eq!(sim.model().overlays().top(), None);
+    assert_eq!(sim.model().shell().status(), None);
+    sim.key(Key::new(KeyCode::Down));
+    assert_eq!(sim.model().shell().status(), None);
+    assert_snapshot("scope_list_closed_80x24", &sim.screen(SMALL.0, SMALL.1));
 }
 
 // ---- one flow: the picker, Timing and Notes -------------------------------------

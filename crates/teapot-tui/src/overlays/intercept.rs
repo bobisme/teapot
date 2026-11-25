@@ -91,7 +91,7 @@ use teapot_core::scope::OutOfScope;
 use crate::app::actions::{self, ActionId};
 use crate::app::client::{Call, SharedClient};
 use crate::app::{App, Msg};
-use crate::overlays::request_editor::{RequestText, escaped, fix_host};
+use crate::overlays::request_editor::{BannerLayout, FIX_PREFIX, RequestText, escaped, fix_host};
 use crate::overlays::{help, scope};
 use crate::render_backend::keys::{Chord, Keys};
 use crate::render_backend::{
@@ -951,8 +951,12 @@ impl Modal<Msg> for HeldEditor {
         }
         let mut notes = vec![badge(e)];
         notes.extend(e.banner.iter().cloned());
-        let note_rows = u16::try_from(notes.len()).unwrap_or(u16::MAX).min(5);
-        let editor_rows = (body.height - 1).saturating_sub(note_rows + 1);
+        let banner = BannerLayout::new(
+            &notes[..notes.len().min(5)],
+            body.width,
+            body.height.saturating_sub(3),
+        );
+        let editor_rows = body.height - banner.height - 2;
         e.text.draw(
             surface,
             Rect::new(body.x, body.y, body.width, editor_rows),
@@ -966,13 +970,10 @@ impl Modal<Msg> for HeldEditor {
                 Role::Border,
             )]),
         );
-        for (i, (role, text)) in notes.iter().take(usize::from(note_rows)).enumerate() {
-            let Ok(i) = u16::try_from(i) else { break };
-            surface.line(
-                Rect::new(body.x, rule_y + 1 + i, body.width, 1),
-                &Line::from_spans(escaped(text, *role)),
-            );
-        }
+        banner.draw(
+            surface,
+            Rect::new(body.x, rule_y + 1, body.width, banner.height),
+        );
     }
 }
 
@@ -1193,7 +1194,8 @@ fn offer_rule(app: &mut App) -> bool {
     app.intercept.borrow_mut().offered_rule = Some(filter);
     app.confirm(
         Confirm::new("Intercept rule", question, Msg::Action(RULE_CONFIRMED))
-            .labels("Add rule", "Cancel"),
+            .labels("Add rule", "Cancel")
+            .yes_by_default(),
     );
     true
 }
@@ -1430,7 +1432,7 @@ fn refusal(e: &CommandError, what: &str) -> Vec<(Role, String)> {
         ),
     )];
     if let Some(fix) = e.fix() {
-        out.push((Role::Warning, format!("Fix: {fix}")));
+        out.push((Role::Warning, format!("{FIX_PREFIX}{fix}")));
     }
     for advice in e.advice() {
         if let Some(command) = &advice.command

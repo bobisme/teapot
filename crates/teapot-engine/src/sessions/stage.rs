@@ -1,8 +1,9 @@
 //! The session pipeline stage.
 //!
 //! `StageSlot::Session` (plan 6.5): session application first on requests
-//! (before rules, Lua and intercept; the pass and scope checks run after
-//! it, on the final request), session learning last on responses (after
+//! (before rules, Lua and intercept), clearance application in the final
+//! request hook after every edit and immediately before the pass/scope gate,
+//! and session learning last on responses (after
 //! the challenge tag, so a challenged response is never learned as
 //! logged-out). Installed in `crate::pipeline::installed` under its slot.
 //!
@@ -84,16 +85,22 @@ impl SessionStage {
     }
 }
 
-fn apply_clearance(
+fn apply_clearance_final(
     clearances: Option<&crate::clearance::Clearances>,
     edit: &mut RequestEdit<'_>,
 ) -> StageOutcome {
     let Some(clearances) = clearances else {
         return StageOutcome::Continue;
     };
+    if edit.destination() != edit.original_destination()
+        && clearances.is_candidate(edit.original_destination())
+    {
+        let error = crate::clearance::ApplyError::DestinationChanged;
+        return refused(error.code(), &error.to_string());
+    }
     let destination = edit.destination().clone();
     match clearances.apply(&destination, edit.headers_mut()) {
-        Ok(Some(_)) => edit.mark_clearance(),
+        Ok(Some(applied)) => edit.mark_clearance(clearances.clone(), destination, applied),
         Ok(None) => {}
         Err(error) => return refused(error.code(), &error.to_string()),
     }
@@ -148,7 +155,7 @@ impl Stage for SessionStage {
             return StageOutcome::Continue;
         };
         if binding.use_ == ListenerUse::LearnOnly {
-            return apply_clearance(self.clearances.as_ref(), edit);
+            return StageOutcome::Continue;
         }
         let name = match sessions.check(&binding.session) {
             // bn-3pp4: the crawl browser's listener adds only the headers.
@@ -157,14 +164,14 @@ impl Stage for SessionStage {
                 if outcome != StageOutcome::Continue {
                     return outcome;
                 }
-                return apply_clearance(self.clearances.as_ref(), edit);
+                return StageOutcome::Continue;
             }
             Ok(Some(name)) => name,
             Ok(None) => {
                 for name in sessions.anon_strips() {
                     edit.headers_mut().remove_all(name.as_bytes());
                 }
-                return apply_clearance(self.clearances.as_ref(), edit);
+                return StageOutcome::Continue;
             }
             Err(Refusal::Unknown) => {
                 return refused(
@@ -185,7 +192,14 @@ impl Stage for SessionStage {
         if withheld.is_some_and(|w| !w.is_empty()) {
             edit.tag(ORIGIN_REFUSAL);
         }
-        apply_clearance(self.clearances.as_ref(), edit)
+        StageOutcome::Continue
+    }
+
+    fn finalize_request(&self, edit: &mut RequestEdit<'_>) -> StageOutcome {
+        if self.binding(edit.facts().listener_addr).is_none() {
+            return StageOutcome::Continue;
+        }
+        apply_clearance_final(self.clearances.as_ref(), edit)
     }
 
     fn response_headers(&self, edit: &mut ResponseEdit<'_>) -> StageOutcome {

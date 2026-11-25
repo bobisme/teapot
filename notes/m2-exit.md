@@ -36,6 +36,9 @@ defects (bn-19hu, bn-2u5o); neither breaks the exit criterion.
 ## 1. Session A: TUI only, on the real binary in a pty
 
 Driven with `vessel` (spawn, send-keys, snapshot, wait, signal) at 160x48.
+When scripting keys, wait for a stable screen (`vessel wait --stable`) after
+sending Escape and before sending a letter. A terminal can decode an Escape
+byte immediately followed by `i` as a single Alt+i chord (bn-3gnn).
 The TUI was started with `teapot --project P` on a project with the pass
 attached and an empty scope; it started its engine in-process. Screens kept
 as evidence are in `notes/m2-exit-screens/` (trailing spaces trimmed).

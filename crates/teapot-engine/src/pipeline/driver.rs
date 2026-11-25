@@ -109,7 +109,7 @@ use super::capture::{BodyRecord, CaptureEvent, FlowChange, FlowFinal};
 use super::gate::{GateQuery, GateVerdict, OFF_PASS_TAG, Refusal, RequestGate};
 use super::headers_phase::{
     BodyLimits, BodyPlan, StreamReason, asks_close, destination_of, request_plan, response_plan,
-    run_request_headers, run_response_headers, value_is,
+    run_request_finalizers, run_request_headers, run_response_headers, value_is,
 };
 use super::provenance::{EditScope, FlowProvenance};
 use super::stage::{LocalReply, PrefixWant, StageOutcome, Stages};
@@ -258,6 +258,10 @@ pub struct DialRequest {
     /// The method of the request as it will be sent, exact case: the
     /// response reader needs it (`MessageReader::responses`).
     pub method: Vec<u8>,
+    /// Exact applied record plus its live manager. The connector must select
+    /// the same backend, then the wire owner acquires its emission lease
+    /// before credential-bearing request bytes are written.
+    pub clearance: Option<crate::clearance::EmissionAuthorization>,
 }
 
 /// How an exchange ended.
@@ -427,8 +431,8 @@ pub struct Exchange {
     // Request.
     /// True once the flow's start was emitted; no other capture comes before it.
     flow_started: bool,
-    /// A clearance supplied outgoing identity. Once true, never cleared.
-    clearance_applied: bool,
+    /// Binding evidence for clearance identity applied at finalization.
+    clearance_applied: Option<crate::clearance::EmissionAuthorization>,
     received: Option<Request>,
     received_body: Option<Vec<u8>>,
     working: Option<Request>,
@@ -494,7 +498,7 @@ impl Exchange {
             phase: Phase::ReqHead,
             out: Vec::new(),
             flow_started: false,
-            clearance_applied: false,
+            clearance_applied: None,
             received: None,
             received_body: None,
             working: None,
@@ -1541,6 +1545,26 @@ impl Exchange {
     /// The pass and scope decision on the final request, then the dial. The
     /// only path to [`Action::Dial`].
     fn gate_and_dial(&mut self, next: OnConnect) {
+        let outcome = match (
+            self.working.as_mut(),
+            self.destination.as_mut(),
+            self.original_destination.as_ref(),
+        ) {
+            (Some(working), Some(destination), Some(original)) => run_request_finalizers(
+                &self.parts.stages,
+                working,
+                (destination, original),
+                &mut self.tags,
+                &mut self.clearance_applied,
+                &self.parts.facts,
+            ),
+            _ => return self.fail_closed("the final request hook was reached without a request"),
+        };
+        self.note_request_edits();
+        self.flush_tags();
+        if !self.stage_outcome_on_request(outcome) {
+            return;
+        }
         let (Some(request), Some(destination)) = (self.working.as_ref(), self.destination.as_ref())
         else {
             return self.fail_closed("the gate was reached without a request");
@@ -1566,6 +1590,7 @@ impl Exchange {
                 let dial = DialRequest {
                     destination: destination.clone(),
                     method: request.method().unwrap_or_default().to_vec(),
+                    clearance: self.clearance_applied.clone(),
                 };
                 for tag in tags {
                     self.tag(&tag);
@@ -2852,7 +2877,8 @@ impl Exchange {
         let destination_changed = scope == EditScope::Destination;
         let new_destination = destination.clone();
         let before = self.parts.provenance.edit();
-        let clearance_changed = self.clearance_applied && self.parts.provenance.note_clearance();
+        let clearance_changed =
+            self.clearance_applied.is_some() && self.parts.provenance.note_clearance();
         let policy_changed = self.parts.provenance.note_edit(scope);
         if self.parts.provenance.edit() > before
             && let Some(tag) = self.parts.provenance.edit().tag()

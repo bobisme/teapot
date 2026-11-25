@@ -1,0 +1,24 @@
+ teapot  proxy offline  intercept on, 1 held
+ ┌Intercept───────────────────────────────────────────────────────────────────┐
+ │ Intercept on · 0 rule(s), 0 active · paused flows wait for a decision      │N
+ │ Intercepting is on                                                         │t
+ │                                                                            │
+ │ Paused (1)                                                                 │
+ │ > #1 POST /v1/orders  flow 11  waited 4s  rule posts                       │
+ │                                                                            │
+ │ R┌Intercept rule───────────────────────────────────────────────────────┐   │
+ │  │                                                                     │   │
+ │  │ Pause requests that match `host:shop.example.test path:/v1/orders`? │   │
+ │  │                                                                     │   │
+ │  │ [ Add rule ]  [ Cancel ]                                            │   │
+ │  │ y or Enter: Add rule   n or Esc: Cancel                             │   │
+ │  └─────────────────────────────────────────────────────────────────────┘   │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │ Enter edit  f forward  d drop  F all  i on/off  a rule+  Tab rules  ? help │
+ └────────────────────────────────────────────────────────────────────────────┘
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

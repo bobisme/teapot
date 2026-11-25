@@ -1,0 +1,24 @@
+---
+source: crates/teapot/tests/cli/m6_release.rs
+expression: value
+---
+{
+  "advice": [],
+  "version": {
+    "answered_by": "cli",
+    "arch": "<arch>",
+    "asupersync_version": "0.6.2",
+    "commit": "<commit>",
+    "engine": null,
+    "features": {
+      "impersonate": "<feature flag>"
+    },
+    "ftui_version": "0.7.0",
+    "os": "<os>",
+    "profile": "<profile>",
+    "protocol": 1,
+    "public_suffix_list_date": "2026-11-23",
+    "target": "<target>",
+    "version": "<version>"
+  }
+}

@@ -644,8 +644,34 @@ impl HopSession for Applied {
         } else {
             Vec::new()
         };
-        let clearance = self.apply_clearance(request, destination)?.is_some();
-        Ok(HopEdits { tags, clearance })
+        let clearance = self.apply_clearance(request, destination)?;
+        let emission = clearance.as_ref().and_then(|applied| {
+            self.clearances.as_ref().map(|manager| {
+                crate::clearance::EmissionAuthorization::new(
+                    manager.clone(),
+                    destination.clone(),
+                    applied.clone(),
+                )
+            })
+        });
+        Ok(HopEdits {
+            tags,
+            clearance,
+            emission,
+        })
+    }
+
+    fn validate_hop(
+        &self,
+        destination: &Destination,
+        expected: &crate::clearance::Applied,
+    ) -> Result<Option<teapot_core::session::EgressIdentity>, HookRefusal> {
+        self.clearances
+            .as_ref()
+            .map(|clearances| clearances.validate_applied(destination, expected))
+            .transpose()
+            .map(|applied| applied.map(|applied| applied.egress().clone()))
+            .map_err(|error| HookRefusal::new(error.code(), error.to_string()))
     }
 
     fn learn(&self, request: &Request, response: &Response, destination: &Destination) {
@@ -766,6 +792,13 @@ impl CheckedSend {
     #[must_use]
     pub const fn send(&self) -> &Send {
         self.checked.send()
+    }
+
+    /// Whether the live clearance manager supplied the checked replay's
+    /// outgoing identity.
+    #[must_use]
+    pub const fn clearance_applied(&self) -> bool {
+        self.checked.clearance_applied()
     }
 
     /// With its unit and its place in a race's rendezvous, ready for

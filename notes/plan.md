@@ -861,8 +861,31 @@ Adapted from `~/src/interloper` (`transport.rs`, `solver.rs`), which does this i
 **Clearance.** Lessons taken directly from interloper:
 
 - A clearance is the cookies (for example `cf_clearance`) plus the `User-Agent` that earned them. It is void under any other `User-Agent`, so replays send that one, with client hints (`Sec-CH-UA` and friends) that agree with it.
-- It is bound to the egress IP. The browser that earns it must leave through teapot, which it already does.
+- It is bound to the effective public egress IP. A configured direct route,
+  upstream proxy, backend name, local address, or destination address does not
+  prove that fact across VPN, NAT, routing, or a proxy's own ultimate-egress
+  changes. Teapot never infers the public IP from those values and never calls
+  an external IP-discovery service. Until a backend can prove effective
+  egress, its canonical route/backend/proxy-address identity is only an opaque,
+  process-local transport witness: it includes a non-restartable engine/network
+  generation, is obtained from the same runtime provider when earning and
+  immediately before application, and refuses before dial after a restart,
+  generation rollover, or checked configuration change. Such a durable row is
+  intentionally unusable in another generation. The browser that earns it
+  must leave through teapot, which it already does.
 - Cached per host, shared by every session on that host.
+- Each recorded credential set has a random, durable, non-secret record id.
+  Prepared originated requests retain that exact id and applied egress
+  identity, then compare both with the live row/provider before dial and take
+  a writer-excluding exact-record lease at the protocol emission seam. The
+  lease lasts through HTTP/1 write/flush (including race staging/release) or
+  HTTP/2 credential HEADERS, never the response. Replacement, revocation,
+  backend/route change and same-egress credential rotation therefore happen
+  before emission or after it; they cannot validate one row and emit another
+  row's prepared bytes. A lease does not freeze time: every wire owner
+  revalidates expiry at its irreversible emission seam. An HTTP/1 held group
+  carries every exact deadline into one locked all-or-none release decision,
+  so a member that expires after staging aborts every final-byte release.
 - A site may challenge only some paths. To earn a clearance for a GET, load that URL; for other methods, load the origin.
 - One solve, then one retry. If the retry is challenged again, drop the clearance and stop with a clear error; never loop.
 

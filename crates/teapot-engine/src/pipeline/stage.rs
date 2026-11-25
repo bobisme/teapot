@@ -169,6 +169,18 @@ pub trait Stage: Send + Sync {
         StageOutcome::Continue
     }
 
+    /// Final request hook, after every headers/body edit and immediately
+    /// before the final gate and dial.
+    ///
+    /// This is deliberately separate from the ordered request phases: it is
+    /// for identity material whose authorization depends on the finalized
+    /// destination. A finalizer must not move the destination. The driver
+    /// records its header edits before evaluating the gate.
+    fn finalize_request(&self, edit: &mut RequestEdit<'_>) -> StageOutcome {
+        let _ = edit;
+        StageOutcome::Continue
+    }
+
     /// The response prefix phase (bn-175c): asked once, on the response as
     /// received, before the response headers phase, when the response has a
     /// body. `Some` holds the response back until its first
@@ -303,6 +315,12 @@ impl Stages {
         self.request.iter().map(|r| &*r.stage)
     }
 
+    /// Final request hooks, in reverse request order so the session stage's
+    /// credential binding is the last possible header edit before the gate.
+    pub(crate) fn finalizer_order(&self) -> impl Iterator<Item = &dyn Stage> {
+        self.request.iter().rev().map(|r| &*r.stage)
+    }
+
     /// The stages in response order.
     pub(crate) fn response_order(&self) -> impl Iterator<Item = &dyn Stage> {
         self.response.iter().map(|r| &*r.stage)
@@ -374,7 +392,7 @@ pub struct RequestEdit<'a> {
     pub(crate) facts: &'a ConnectionFacts,
     /// Set only by the built-in clearance stage. It is deliberately separate
     /// from ordinary tags, which callers can add and remove.
-    pub(crate) clearance: Option<&'a mut bool>,
+    pub(crate) clearance: Option<&'a mut Option<crate::clearance::EmissionAuthorization>>,
 }
 
 impl RequestEdit<'_> {
@@ -417,6 +435,12 @@ impl RequestEdit<'_> {
         self.destination
     }
 
+    /// Where the request was going before any stage edited it.
+    #[must_use]
+    pub const fn original_destination(&self) -> &Destination {
+        self.original
+    }
+
     /// Sends the request somewhere else (`map-remote`). A change makes it a
     /// new request: originated, one pass unit (plan 6.5). The `Host` header
     /// is the stage's to change too, if it wants.
@@ -447,9 +471,18 @@ impl RequestEdit<'_> {
     /// Records that the clearance store supplied outgoing identity values.
     /// The driver persists this as immutable flow provenance after the stage
     /// returns; it is not an annotation and cannot be removed by `flows tag`.
-    pub(crate) fn mark_clearance(&mut self) {
+    pub(crate) fn mark_clearance(
+        &mut self,
+        manager: crate::clearance::Clearances,
+        destination: Destination,
+        applied: crate::clearance::Applied,
+    ) {
         if let Some(clearance) = self.clearance.as_deref_mut() {
-            *clearance = true;
+            *clearance = Some(crate::clearance::EmissionAuthorization::new(
+                manager,
+                destination,
+                applied,
+            ));
         }
     }
 

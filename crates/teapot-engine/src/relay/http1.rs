@@ -617,6 +617,8 @@ struct Flight<St> {
     h2_plan: Option<upstream_h2::Plan>,
     h2_unit: Option<crate::allocator::Units>,
     dial: Option<DialRequest>,
+    clearance: Option<crate::clearance::EmissionAuthorization>,
+    clearance_lease: Option<crate::clearance::EmissionLease>,
     target: Option<Target>,
     permit: Option<Permit>,
     method: Vec<u8>,
@@ -729,7 +731,7 @@ where
 
     #[allow(
         clippy::too_many_lines,
-        reason = "one exchange drives the pipeline to completion"
+        reason = "one exchange keeps every protocol state field explicit through pipeline completion"
     )]
     async fn exchange(&mut self) -> Next {
         let ctx = self.ctx;
@@ -766,6 +768,8 @@ where
             h2_plan: None,
             h2_unit: None,
             dial: None,
+            clearance: None,
+            clearance_lease: None,
             target: None,
             permit: None,
             method: Vec::new(),
@@ -1026,6 +1030,7 @@ where
                 "no connection was asked for".to_owned(),
             )));
         };
+        fl.clearance.clone_from(&dial.clearance);
         // bn-241n: on a job's listener the job decides first
         // (`jobs::listener`): own traffic, scope and pass, budgets, the unit.
         if let Some(job) = ctx.job.clone() {
@@ -1352,14 +1357,33 @@ where
         };
         let head = RequestHead::Relay(request, fl.ex.upstream_forwarding(request));
         let plan = fl.h2_plan.take();
+        let expected_backend = fl
+            .clearance
+            .as_ref()
+            .map(|clearance| clearance.egress().backend());
         let connect = async {
             if let Some(plan) = &plan {
                 connector
-                    .negotiate_h2(self.cx, target, permit, head, plan.authority())
+                    .negotiate_h2(
+                        self.cx,
+                        target,
+                        permit,
+                        head,
+                        plan.authority(),
+                        expected_backend,
+                    )
                     .await
             } else {
                 connector
-                    .connect_request(self.cx, target, permit, head, purpose, pooled)
+                    .connect_request(
+                        self.cx,
+                        target,
+                        permit,
+                        head,
+                        purpose,
+                        pooled,
+                        expected_backend,
+                    )
                     .await
                     .map(Negotiated::Http1)
             }
@@ -1522,6 +1546,7 @@ where
                     gate.permit_h2(&query, authority.as_bytes())
                 }
             })),
+            clearance: fl.clearance.clone(),
         };
         let sent_headers = plan.fields.capture_headers();
         let request = h2_wire::Request {
@@ -1648,6 +1673,11 @@ where
                             leg.broken = true;
                         }
                         fl.upload_cut |= both;
+                        if both {
+                            // A final response cut the upload; no request
+                            // byte can be emitted after this point.
+                            fl.clearance_lease = None;
+                        }
                     }
                     return Got::Input(Input::Response(event));
                 }
@@ -1992,6 +2022,9 @@ where
         }
         let (target, permit) = (fl.target.clone()?, fl.permit.clone()?);
         fl.retried = true;
+        // Opening a replacement connection is not request emission. Release
+        // and acquire a fresh exact-record lease before its first byte.
+        fl.clearance_lease = None;
         fl.leg = None;
         tracing::debug!(connection = ?self.facts.id, "pooled connection closed unanswered; retrying on a fresh one");
         match self.open(fl, &target, &permit, false).await {
@@ -2144,6 +2177,12 @@ where
                 Action::Finish(finish) => fl.finish = Some(finish),
             }
         }
+        if fl.written_total != 0 && fl.sent.ready() && fl.unsent.is_empty() {
+            // The credential-bearing head has reached the socket. A streamed
+            // body and the response lifetime must not retain the mutation
+            // lease; neither contains clearance credentials.
+            fl.clearance_lease = None;
+        }
         if cut {
             return Err(());
         }
@@ -2255,6 +2294,20 @@ where
             fl.unsent.extend_from_slice(bytes);
             return Ok(None);
         }
+        if fl.clearance_lease.is_none()
+            && let Some(clearance) = &fl.clearance
+        {
+            match clearance.acquire() {
+                Ok(lease) => fl.clearance_lease = Some(lease),
+                Err(error) => {
+                    fl.cause = Cause::Refused;
+                    return Ok(Some(Input::Abort {
+                        reason: error.to_string(),
+                        reply: Some(local_reply::refused(error.code(), &error.to_string())),
+                    }));
+                }
+            }
+        }
         self.send(fl, bytes).await
     }
 
@@ -2266,11 +2319,24 @@ where
     /// sees its end), and the rest is dropped. The timer is the upstream
     /// idle timeout. `Ok(Some(input))` is an input to deliver next; `Err` is
     /// cancellation.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "wire upload, peer watch and exact clearance refusal share one state transition"
+    )]
     async fn send(
         &mut self,
         fl: &mut Flight<D::Stream>,
         bytes: &[u8],
     ) -> Result<Option<Input>, ()> {
+        if let Some(lease) = &fl.clearance_lease
+            && let Err(error) = lease.revalidate()
+        {
+            fl.cause = Cause::Refused;
+            return Ok(Some(Input::Abort {
+                reason: error.to_string(),
+                reply: Some(local_reply::refused(error.code(), &error.to_string())),
+            }));
+        }
         let Some(leg) = fl.leg.as_mut() else {
             return Ok(None);
         };

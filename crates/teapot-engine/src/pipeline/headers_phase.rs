@@ -318,7 +318,10 @@ pub(crate) fn run_request_headers(
     request: &mut Request,
     (destination, original): (&mut Destination, &Destination),
     tags: &mut Vec<String>,
-    (stream, clearance): (&mut bool, &mut bool),
+    (stream, clearance): (
+        &mut bool,
+        &mut Option<crate::clearance::EmissionAuthorization>,
+    ),
     facts: &ConnectionFacts,
 ) -> (StageOutcome, usize) {
     for (at, stage) in stages.request_order().enumerate().skip(from) {
@@ -338,6 +341,43 @@ pub(crate) fn run_request_headers(
         }
     }
     (StageOutcome::Continue, 0)
+}
+
+/// Runs every stage's final request hook after all ordinary stage edits and
+/// immediately before the final gate. Finalizers are short, synchronous and
+/// may edit headers, but must not move the destination.
+pub(crate) fn run_request_finalizers(
+    stages: &Stages,
+    request: &mut Request,
+    (destination, original): (&mut Destination, &Destination),
+    tags: &mut Vec<String>,
+    clearance: &mut Option<crate::clearance::EmissionAuthorization>,
+    facts: &ConnectionFacts,
+) -> StageOutcome {
+    for stage in stages.finalizer_order() {
+        let before = destination.clone();
+        let mut edit = RequestEdit {
+            request,
+            body: None,
+            destination,
+            original,
+            tags,
+            stream: None,
+            facts,
+            clearance: Some(&mut *clearance),
+        };
+        let outcome = stage.finalize_request(&mut edit);
+        if *destination != before {
+            return StageOutcome::Abort(format!(
+                "the {} final request hook moved the destination",
+                stage.name()
+            ));
+        }
+        if outcome != StageOutcome::Continue {
+            return outcome;
+        }
+    }
+    StageOutcome::Continue
 }
 
 /// Runs the response headers hooks in order. As [`run_request_headers`];

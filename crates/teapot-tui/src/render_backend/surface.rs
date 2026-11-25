@@ -261,6 +261,21 @@ impl<'a> Line<'a> {
         self.spans.iter().map(Span::width).sum()
     }
 
+    /// Rows needed to draw this line with [`Wrap::Word`].
+    #[must_use]
+    pub(crate) fn word_wrap_height(&self, width: u16) -> u16 {
+        let width = usize::from(width);
+        if self.width() <= width {
+            return 1;
+        }
+        u16::try_from(
+            self.to_ftui()
+                .wrap(width, ftui_text::WrapMode::WordChar)
+                .len(),
+        )
+        .unwrap_or(u16::MAX)
+    }
+
     fn to_ftui(&self) -> ftui_text::Line<'_> {
         ftui_text::Line::from_spans(
             self.spans

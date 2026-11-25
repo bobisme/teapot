@@ -223,8 +223,10 @@ pub struct HookRefusal {
 pub struct HopEdits {
     /// Ordinary evidence tags produced by the hook (for example CSRF names).
     pub tags: Vec<String>,
-    /// A clearance supplied this hop's cookie and browser identity.
-    pub clearance: bool,
+    /// Exact non-secret application whose credential bytes this hop carries.
+    pub clearance: Option<crate::clearance::Applied>,
+    /// Live exact-record authorization retained to the wire owner.
+    pub(crate) emission: Option<crate::clearance::EmissionAuthorization>,
 }
 
 impl HookRefusal {
@@ -262,6 +264,25 @@ pub trait HopSession: std::marker::Send + Sync {
         let _ = body;
         self.apply(request, destination)?;
         Ok(HopEdits::default())
+    }
+    /// Revalidates identity-bound edits immediately before connector
+    /// dispatch. The default refuses because it has no independently
+    /// checkable binding.
+    ///
+    /// # Errors
+    ///
+    /// [`HookRefusal`] when a credential already present on the prepared hop
+    /// is no longer authorized for its final destination/transport.
+    fn validate_hop(
+        &self,
+        destination: &Destination,
+        expected: &crate::clearance::Applied,
+    ) -> Result<Option<teapot_core::session::EgressIdentity>, HookRefusal> {
+        let _ = (destination, expected);
+        Err(HookRefusal::new(
+            "clearance-validation-unavailable",
+            "the prepared clearance has no live validation source",
+        ))
     }
     /// Reads the response head to `request` (as given) at `destination`.
     fn learn(
@@ -459,7 +480,9 @@ pub(crate) struct Leg<'a> {
     pub(crate) destination: &'a Destination,
     pub(crate) provenance: &'a FlowProvenance,
     /// Immutable capture provenance for this already-applied hop.
-    pub(crate) clearance: bool,
+    pub(crate) clearance: Option<&'a crate::clearance::Applied>,
+    /// Live manager and exact application used only at wire emission.
+    pub(crate) emission: Option<&'a crate::clearance::EmissionAuthorization>,
     /// [`Send::tags`].
     pub(crate) tags: &'a [String],
     /// [`Send::keep_answer`].
@@ -546,7 +569,8 @@ pub struct Ready {
     /// [`Send::tags`] and the session's tags for the first request
     /// (bn-1143: the CSRF edit record).
     tags: Vec<String>,
-    clearance: bool,
+    clearance: Option<crate::clearance::Applied>,
+    emission: Option<crate::clearance::EmissionAuthorization>,
     ticket: Ticket,
     permit: Permit,
     units: Option<Units>,
@@ -583,7 +607,8 @@ pub struct Checked {
     base: Prepared,
     prepared: Prepared,
     tags: Vec<String>,
-    clearance: bool,
+    clearance: Option<crate::clearance::Applied>,
+    emission: Option<crate::clearance::EmissionAuthorization>,
     ticket: Ticket,
     permit: Permit,
 }
@@ -604,6 +629,13 @@ impl Checked {
         &self.send
     }
 
+    /// Whether the live clearance manager supplied this checked hop's
+    /// outgoing identity.
+    #[must_use]
+    pub const fn clearance_applied(&self) -> bool {
+        self.clearance.is_some()
+    }
+
     /// With its one unit (`units` holds at least one) and, for a race, its
     /// place in the rendezvous ([`hold`]).
     #[must_use]
@@ -614,6 +646,7 @@ impl Checked {
             prepared: self.prepared,
             tags: self.tags,
             clearance: self.clearance,
+            emission: self.emission,
             ticket: self.ticket,
             permit: self.permit,
             units: Some(units),
@@ -631,6 +664,7 @@ impl Checked {
             prepared: self.prepared,
             tags: self.tags,
             clearance: self.clearance,
+            emission: self.emission,
             ticket: self.ticket,
             permit: self.permit,
             units: Some(units),
@@ -761,6 +795,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             prepared,
             tags,
             clearance: hop_edits.clearance,
+            emission: hop_edits.emission,
             ticket,
             permit,
         })
@@ -780,6 +815,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             prepared,
             tags,
             clearance,
+            emission,
             ticket,
             permit,
             mut units,
@@ -791,7 +827,8 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             prepared: &prepared,
             destination: &send.destination,
             provenance: &provenance,
-            clearance,
+            clearance: clearance.as_ref(),
+            emission: emission.as_ref(),
             tags: &tags,
             keep: send.keep_answer,
             job: send.job,
@@ -1031,7 +1068,8 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         let leg = Leg {
             prepared: &applied,
             tags: &tags,
-            clearance: hop_edits.clearance,
+            clearance: hop_edits.clearance.as_ref(),
+            emission: hop_edits.emission.as_ref(),
             ..*leg
         };
         let (ticket, permit) = self.admit(cx, send, &leg, units, reserve).await?;
@@ -1054,7 +1092,8 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             prepared,
             destination: &send.destination,
             provenance: &provenance,
-            clearance: false,
+            clearance: None,
+            emission: None,
             tags: &send.tags,
             keep: send.keep_answer,
             job: send.job,
@@ -1101,7 +1140,8 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 prepared: &next.prepared,
                 destination: &next.destination,
                 provenance: &provenance,
-                clearance: false,
+                clearance: None,
+                emission: None,
                 tags: &send.tags,
                 keep: send.keep_answer,
                 job: send.job,

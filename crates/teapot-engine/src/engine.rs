@@ -1356,6 +1356,13 @@ pub fn run(
     // bn-x7lj: Shared backend choice and native backend.
     // bn-1peh: Clearance store lifecycle.
     let clearances = crate::clearance::start(&project, capture.clone(), clock.clone());
+    let transport_generation = crate::clearance::TransportGeneration::parse(&instance)
+        .map_err(|error| EngineError::Instance(error.to_string()))?;
+    clearances.bind_configured_egress(crate::clearance::ConfiguredEgress::new(
+        transport_generation,
+        upstream.as_ref(),
+        Arc::clone(&backends),
+    ));
     installed.session = installed.session.with_clearances(clearances.clone());
     // bn-2f58: WebSocket intercept queue lifecycle.
     // bn-rii2: SOCKS listener lifecycle.

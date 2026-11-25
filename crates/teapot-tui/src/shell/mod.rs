@@ -353,11 +353,10 @@ impl Shell {
     fn succeeded(&mut self, done: &CommandDone, envelope: &Envelope) {
         if done.action == actions::STOP {
             self.stop_report(&envelope.value);
-        } else if let Some(sentence) = result_sentence(&done.call.command, &envelope.value) {
-            self.status = Some((Role::Success, escape(&sentence)));
-            self.result_life = Some(toasts::INFO_FOR);
+        } else if done.call.command == "scripts.reload" {
+            self.show_result(Role::Success, "scripts reloaded");
         } else if self.result_life.take().is_some() {
-            // bn-2e30: nothing to say, and the last result is old news.
+            // The scope list and other views show their own results.
             self.status = None;
         }
         self.poll_soon();
@@ -439,24 +438,6 @@ impl Shell {
             })
             .collect();
         chrome::toast_stack(surface, area, &items, TOAST_WIDTH);
-    }
-}
-
-/// bn-2e30: what the status line says after `command` worked: a sentence a
-/// person can read, or `None` (never the raw `noun.verb: done`). Most
-/// commands show their result somewhere else (an overlay, a row, a toast).
-fn result_sentence(command: &str, value: &Value) -> Option<String> {
-    match command {
-        "scope.list" => {
-            let rows = crate::overlays::scope::rows_of(value)?;
-            Some(match rows.len() {
-                0 => "scope: no rules".to_owned(),
-                1 => "scope: 1 rule".to_owned(),
-                n => format!("scope: {n} rules"),
-            })
-        }
-        "scripts.reload" => Some("scripts reloaded".to_owned()),
-        _ => None,
     }
 }
 

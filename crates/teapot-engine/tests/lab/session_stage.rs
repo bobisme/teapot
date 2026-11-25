@@ -26,6 +26,7 @@ use asupersync::Cx;
 use asupersync::io::{AsyncReadExt, AsyncWriteExt};
 use asupersync::signal::ShutdownController;
 use asupersync::time::sleep;
+use asupersync::tls::TlsConnector;
 use hallpass::StateDir;
 use teapot_api::registry::{CommandError, Exit};
 use teapot_core::cookie::CookieRequest;
@@ -38,9 +39,10 @@ use teapot_core::session::{
     ExtraHeader, OriginPattern, Secret, Session, SessionName, SessionRef, SessionState,
 };
 use teapot_engine::allocator::{Allocator, COUNTER, SpendOn, StateDirSpender};
+use teapot_engine::approval::ApprovalStore;
 use teapot_engine::capture::bus::{BusConfig, EventBus};
 use teapot_engine::clock::SharedClock;
-use teapot_engine::dispatch::{ConnContext, ConnSettings, Dispatcher};
+use teapot_engine::dispatch::{ConnContext, ConnSettings, Dispatcher, MinterSlot};
 use teapot_engine::gate::load::{self, PassLocation, PassSource};
 use teapot_engine::gate::window::{RequestTime, Window};
 use teapot_engine::gate::{Gate, GateSettings, RelayPolicy};
@@ -54,23 +56,27 @@ use teapot_engine::replay::{
     HopSession, Message, ReplayClient, ReplayParts, ReplaySettings, Send as Replay, SendError,
     SessionHook,
 };
-use teapot_engine::rules::Rules;
 use teapot_engine::rules::stage::RulesStage;
+use teapot_engine::rules::{LoadContext, RuleSet, Rules};
 use teapot_engine::sessions::stage::SessionStage;
 use teapot_engine::sessions::{
     JarChange, ListenerUse, Persist, SessionRequest, SessionSend, SessionSendError, Sessions,
     WriterPersist, merge_jar,
 };
 use teapot_engine::stop::{JobId, StopController};
+use teapot_engine::tls::client_config::{TrustSettings, UpstreamTls};
+use teapot_engine::upstream::backend::BackendChoice;
 use teapot_lab::clock::LabClock;
 use teapot_lab::driver::{Lab, name_task};
 use teapot_lab::peer::{HttpPeer, Peer, RequestRecord};
+use teapot_lab::pki::{LabPki, Variant};
 use teapot_lab::resolver::{ScriptedResolver, Step};
 use teapot_lab::vnet::VirtualNet;
 use teapot_store::backup::GcGate;
 use teapot_store::blob::BlobConfig;
 use teapot_store::budget::{CaptureHandle, CaptureSupervisor, SupervisorParts, SystemProbes};
 use teapot_store::config::budget::BudgetConfig;
+use teapot_store::config::rules::{Kind as RuleKind, Rule, Rules as RulesSection};
 use teapot_store::open::open_read;
 use teapot_store::project::{Acquired, ProjectDir};
 use teapot_store::query::{FlowReader, ListOptions};
@@ -157,7 +163,7 @@ fn http(host: &str) -> Destination {
 
 // ---- the world -----------------------------------------------------------------
 
-fn world() -> (VirtualNet, ScriptedResolver) {
+fn world(pki: Option<&LabPki>) -> (VirtualNet, ScriptedResolver) {
     let net = VirtualNet::new();
     net.peer(
         sock(APP_IP, 80),
@@ -169,6 +175,20 @@ fn world() -> (VirtualNet, ScriptedResolver) {
     );
     net.peer(sock(OTHER_IP, 80), Peer::http(HttpPeer::new().respond(OK)));
     net.peer(sock(OFF_IP, 80), Peer::http(HttpPeer::new().respond(OK)));
+    if let Some(pki) = pki {
+        for (host, ip, reply) in [
+            (APP, APP_IP, APP_REPLY),
+            (REDIR, REDIR_IP, TO_OTHER),
+            (OTHER, OTHER_IP, OK),
+            (OFF, OFF_IP, OK),
+        ] {
+            let acceptor = pki.acceptor(host, Variant::Valid).expect("acceptor");
+            net.peer(
+                sock(ip, 443),
+                Peer::http(HttpPeer::new().respond(reply).tls(acceptor)),
+            );
+        }
+    }
     let ip = |s: &str| [s.parse::<IpAddr>().expect("ip")];
     let mut resolver = ScriptedResolver::new()
         .script(APP, [Step::answer(ip(APP_IP))])
@@ -214,7 +234,7 @@ revoked = false
     for (i, ip) in ips.iter().enumerate() {
         let _ = write!(
             text,
-            "\n[[destination]]\nlabel = \"d{i}\"\naddress = \"{ip}\"\nprotocol = \"tcp\"\nports = 80\n"
+            "\n[[destination]]\nlabel = \"d{i}\"\naddress = \"{ip}\"\nprotocol = \"tcp\"\nports = [80, 443]\n"
         );
     }
     // A ceiling, so units are metered and can be counted.
@@ -476,6 +496,8 @@ type Sender = SessionSend<ScriptedResolver, VirtualNet>;
 pub struct Ctl {
     pub sender: Sender,
     pub client: ReplayClient<ScriptedResolver, VirtualNet>,
+    /// The exact backend selector shared with replay dispatch.
+    pub backends: Arc<BackendChoice>,
     /// The real store's writer, for a test that persists through it.
     pub capture: CaptureHandle,
     /// The real project backing `capture`.
@@ -527,15 +549,18 @@ where
     F: FnOnce(Cx, Ctl) -> Fut + std::marker::Send + 'static,
     Fut: Future<Output = T> + std::marker::Send + 'static,
 {
-    let (net, resolver) = world();
+    let clock = LabClock::default().shared();
+    let origin_pki = LabPki::new(seed.wrapping_add(10_000), clock.clone()).expect("origin pki");
+    let origin_root = origin_pki.root().cert_der().to_vec();
+    let (net, resolver) = world(Some(&origin_pki));
     let store = Store::start();
     let capture = store.handle();
     let project = store.dir.clone();
     let dir = tempfile::tempdir().expect("tempdir");
-    let clock = LabClock::default().shared();
     let (gate, _pass) = gate(dir.path(), &clock, scope);
     let state = StateDir::new(dir.path().join("state").join("hallpass"));
     let sessions = sessions(&clock);
+    let backends = Arc::new(BackendChoice::default());
     let config = dir.path().join("config.toml");
     let lab_net = net.clone();
     let lab =
@@ -556,6 +581,11 @@ where
                 );
                 let connector = RelayParts {
                     shared: Some(OwnListeners::new(vec![addr(PROXY)])),
+                    backends: Arc::clone(&backends),
+                    tls: Some(
+                        UpstreamTls::new(clock.clone(), &TrustSettings::only(vec![origin_root]))
+                            .expect("upstream tls"),
+                    ),
                     ..RelayParts::new(Arc::new(gate.clone()), Vec::new())
                 }
                 .connector(
@@ -581,6 +611,7 @@ where
                 let ctl = Ctl {
                     sender: SessionSend::new(client.clone(), sessions),
                     client,
+                    backends,
                     capture,
                     project,
                     clock,
@@ -1395,6 +1426,218 @@ async fn through(cx: &Cx, net: &VirtualNet, listener: &str) -> u16 {
         .unwrap_or(0)
 }
 
+/// One HTTPS request through an intercepting listener, as a browser/job
+/// client would send it after CONNECT.
+async fn through_https(
+    net: &VirtualNet,
+    listener: &str,
+    host: &str,
+    client: rustls::ClientConfig,
+    websocket: bool,
+) -> u16 {
+    let mut stream = net.client(addr(listener)).expect("client");
+    let connect = format!(
+        "CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\nConnection: keep-alive\r\n\r\n"
+    );
+    stream.write_all(connect.as_bytes()).await.expect("CONNECT");
+    let mut head = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !head.ends_with(b"\r\n\r\n") && head.len() < 16 * 1024 {
+        let got = stream.read(&mut byte).await.expect("CONNECT reply");
+        if got == 0 {
+            break;
+        }
+        head.push(byte[0]);
+    }
+    assert!(
+        String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200"),
+        "{head:?}"
+    );
+    let mut tls = TlsConnector::new(client)
+        .connect(host, stream)
+        .await
+        .expect("intercept TLS");
+    let connection = if websocket { "Upgrade" } else { "close" };
+    let upgrade = if websocket {
+        "Upgrade: websocket\r\n"
+    } else {
+        ""
+    };
+    let request = format!(
+        "GET /bound HTTP/1.1\r\nHost: {host}\r\nCookie: browser=1\r\nConnection: {connection}\r\n{upgrade}\r\n"
+    );
+    tls.write_all(request.as_bytes())
+        .await
+        .expect("HTTPS request");
+    let mut got = Vec::new();
+    if let Err(error) = tls.read_to_end(&mut got).await
+        && (!websocket || error.kind() != std::io::ErrorKind::UnexpectedEof)
+    {
+        panic!("HTTPS reply: {error}");
+    }
+    String::from_utf8_lossy(&got)
+        .split(' ')
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .unwrap_or(0)
+}
+
+/// A real bound listener and TLS peer for M6 clearance dispatch. With
+/// `retarget`, the actual `map-remote` rules stage moves the eligible request
+/// from `APP` to the other allowed HTTPS host.
+pub struct BoundClearanceRun {
+    pub status: u16,
+    pub app: Vec<RequestRecord>,
+    pub app_accepted: usize,
+    pub app_bytes: u64,
+    pub other: Vec<RequestRecord>,
+    pub other_accepted: usize,
+    pub other_bytes: u64,
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one real TLS listener, rules stage, connector and peer witness are built and torn down together"
+)]
+pub fn bound_https_clearance(
+    seed: u64,
+    clearances: teapot_engine::clearance::Clearances,
+    retarget: bool,
+) -> BoundClearanceRun {
+    bound_tls_clearance(seed, clearances, retarget, false)
+}
+
+/// The same bound-listener witness with a WebSocket upgrade handshake.
+pub fn bound_wss_clearance(
+    seed: u64,
+    clearances: teapot_engine::clearance::Clearances,
+) -> BoundClearanceRun {
+    bound_tls_clearance(seed, clearances, false, true)
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one real TLS listener, rules stage, connector and peer witness are built and torn down together"
+)]
+fn bound_tls_clearance(
+    seed: u64,
+    clearances: teapot_engine::clearance::Clearances,
+    retarget: bool,
+    websocket: bool,
+) -> BoundClearanceRun {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clock = LabClock::default().shared();
+    let teapot_pki = LabPki::new(seed, clock.clone()).expect("teapot pki");
+    let origin_pki = LabPki::new(seed.wrapping_add(1), clock.clone()).expect("origin pki");
+    let client = teapot_pki.client_config().expect("client tls");
+    let origin_root = origin_pki.root().cert_der().to_vec();
+    let (net, resolver) = world(Some(&origin_pki));
+    let (gate, _pass) = gate(dir.path(), &clock, every_host());
+    let gate = Arc::new(gate);
+
+    let rules = if retarget {
+        let mut rule = Rule::new("clearance-retarget", RuleKind::MapRemote);
+        rule.filter = Some(format!("host:{APP}"));
+        rule.to = Some(format!("https://{OTHER}"));
+        let section = RulesSection(vec![rule]);
+        let approvals = ApprovalStore::new(dir.path().join("approvals"));
+        Rules::new(RuleSet::compile(
+            &section,
+            &LoadContext {
+                project_id: "clearance-lab",
+                project_root: dir.path(),
+                approvals: &approvals,
+            },
+        ))
+    } else {
+        Rules::default()
+    };
+    let intercept = Intercept::new(
+        InterceptSet::default(),
+        gate.scope().clone(),
+        clock.clone(),
+        None,
+    );
+    let (sessions, _) = registry(&clock, vec![alice(&clock)]);
+    sessions.bind_listener(
+        addr(JOB_LISTENER),
+        as_("alice").expect("alice"),
+        ListenerUse::Apply,
+    );
+    let installed = Installed {
+        session: SessionStage::new(sessions).with_clearances(clearances),
+        ..Installed::new(
+            RulesStage::new(rules, gate.scope().clone()),
+            intercept.stage(),
+        )
+    };
+    let stages = installed::stages(&installed);
+    let lab_net = net.clone();
+    let lab = Lab::new("clearance-bound-https")
+        .workers(2)
+        .max_steps(MAX_STEPS)
+        .run(seed, move |cx| async move {
+            let net = lab_net;
+            let peers = net.start(&cx).expect("peers");
+            let mut ctx = ConnContext::new(
+                clock.clone(),
+                Arc::new(resolver),
+                Arc::new(net.clone()),
+                ConnSettings::new(Duration::from_secs(5), Duration::from_secs(60)),
+            )
+            .with_relay(RelayParts {
+                tls: Some(
+                    UpstreamTls::new(clock.clone(), &TrustSettings::only(vec![origin_root]))
+                        .expect("upstream tls"),
+                ),
+                ..RelayParts::new(Arc::clone(&gate), vec![addr(JOB_LISTENER)])
+            });
+            ctx.minter = Arc::new(MinterSlot::new(teapot_pki.minter()));
+            ctx.streaming.stages = stages;
+            let ctx = Arc::new(ctx);
+            let shutdown = Arc::new(ShutdownController::new());
+            let mut rx = shutdown.subscribe();
+            let serve_ctx = Arc::clone(&ctx);
+            let listener = net.listen(addr(JOB_LISTENER));
+            let mut serve = cx
+                .spawn(move |scx| async move {
+                    listener::serve(
+                        &scx,
+                        listener,
+                        Arc::new(Dispatcher),
+                        serve_ctx,
+                        ServeConfig {
+                            max_connections: 4,
+                            shutdown_grace: Duration::from_secs(1),
+                            regions: RegionMode::Shared,
+                        },
+                        Arc::new(ListenerStats::default()),
+                        async move { rx.wait().await },
+                    )
+                    .await
+                })
+                .expect("serve");
+            let status = through_https(&net, JOB_LISTENER, APP, client, websocket).await;
+            shutdown.shutdown();
+            let report = serve.join(&cx).await.expect("serve task").expect("serve");
+            assert!(report.quiescent, "{report:?}");
+            drop(ctx);
+            peers.stop(&cx).await;
+            status
+        });
+    let app = net.handle(sock(APP_IP, 443));
+    let other = net.handle(sock(OTHER_IP, 443));
+    BoundClearanceRun {
+        status: lab.output,
+        app: app.requests(),
+        app_accepted: app.accepted(),
+        app_bytes: app.bytes_received(),
+        other: other.requests(),
+        other_accepted: other.accepted(),
+        other_bytes: other.bytes_received(),
+    }
+}
+
 /// Runs the proxy's main listener (and, with sessions, a job listener
 /// bound to alice) and sends one request through each; the requests the
 /// app read, in order.
@@ -1416,7 +1659,7 @@ fn relay_with(
     with_sessions: bool,
     clearances: Option<teapot_engine::clearance::Clearances>,
 ) -> (Vec<RequestRecord>, Vec<u16>) {
-    let (net, resolver) = world();
+    let (net, resolver) = world(None);
     let dir = tempfile::tempdir().expect("tempdir");
     let clock = LabClock::default().shared();
     let (gate, _pass) = gate(dir.path(), &clock, every_host());

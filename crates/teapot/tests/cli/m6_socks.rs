@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{Read as _, Write as _};
-use std::net::{Shutdown, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 use std::process::{Command, Output};
 use std::time::Duration;
@@ -175,6 +175,54 @@ fn config_disables_regular_detection_and_explicit_socks_mode_uses_only_socks() {
     assert_eq!(out.stdout.len(), 0, "the refused child produced output");
     let error = json_lines(&stderr(&out)).pop().expect("refusal");
     assert_eq!(error["error"]["reason"], "socks-required");
+    world.stop_engine();
+}
+
+#[test]
+fn socks_listener_defaults_to_ipv4_loopback_and_accepts_only_explicit_other_binds() {
+    let world = World::new();
+    let engine = world.start_engine(&[], &["--mode", "socks5"]);
+    let listener = engine["listener"]
+        .as_str()
+        .expect("listener")
+        .parse::<SocketAddr>()
+        .expect("listener address");
+    assert!(listener.is_ipv4(), "{listener}");
+    assert!(listener.ip().is_loopback(), "{listener}");
+    world.stop_engine();
+
+    let world = World::new();
+    let out = world.run(&[
+        "proxy", "start", "--detach", "--json", "--mode", "socks5", "--listen", "0",
+    ]);
+    assert_eq!(code(&out), 1, "{}\n{}", stdout(&out), stderr(&out));
+    let error = json_lines(&stderr(&out)).pop().expect("listen refusal");
+    assert_eq!(error["error"]["reason"], "invalid-listen");
+    assert!(
+        world.leftovers().is_empty(),
+        "an invalid bind started a process"
+    );
+
+    let world = World::new();
+    let engine = world.start_engine(&[], &["--mode", "socks5", "--listen", "127.0.0.2:0"]);
+    let listener = engine["listener"]
+        .as_str()
+        .expect("listener")
+        .parse::<SocketAddr>()
+        .expect("listener address");
+    assert_eq!(listener.ip().to_string(), "127.0.0.2");
+    assert!(listener.ip().is_loopback(), "{listener}");
+    world.stop_engine();
+
+    let world = World::new();
+    let engine = world.start_engine(&[], &["--mode", "socks5", "--listen", "[::1]:0"]);
+    let listener = engine["listener"]
+        .as_str()
+        .expect("listener")
+        .parse::<SocketAddr>()
+        .expect("listener address");
+    assert!(listener.is_ipv6(), "{listener}");
+    assert!(listener.ip().is_loopback(), "{listener}");
     world.stop_engine();
 }
 

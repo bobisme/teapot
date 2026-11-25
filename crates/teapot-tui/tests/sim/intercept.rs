@@ -38,7 +38,7 @@ use teapot_tui::bridge::{Bridge, Feed};
 use teapot_tui::overlays::intercept::{self, Cost};
 use teapot_tui::render_backend::{Event, Key, KeyCode, LogBuffer, Simulator};
 
-use super::support::{LARGE, SMALL, assert_snapshot, done};
+use super::support::{LARGE, LONG_SCOPE_HOST, SMALL, assert_snapshot, done, long_scope_refusal};
 
 /// Hang guard for every wait: never a performance bound.
 const HANG: Duration = Duration::from_secs(60);
@@ -465,7 +465,7 @@ fn an_out_of_scope_edit_opens_the_scope_dialog_and_escape_leaves_it_paused() {
     let (mut sim, _feed) = fake_app(&fake);
     fake.resume_reply(Err(CommandError::refused(
         "out-of-scope",
-        "evil.test (the Host header) is out of scope, so the request was not sent",
+        "teapot sends its own requests, and requests it changed, only to hosts in scope; evil.test (the Host header) is out of scope, so the request was not forwarded.",
     )
     .with_fix("teapot scope add evil.test")));
     sim.key(Key::char('i'));
@@ -484,6 +484,17 @@ fn an_out_of_scope_edit_opens_the_scope_dialog_and_escape_leaves_it_paused() {
     assert_eq!(resumes[0].args["dry_run"], true);
     sim.key(key(KeyCode::Esc));
     assert_eq!(top(&sim), Some("intercept-edit"));
+    for (size, snapshot) in [
+        (SMALL, "intercept_editor_refused_80x24"),
+        (LARGE, "intercept_editor_refused_160x48"),
+    ] {
+        let screen = sim.screen(size.0, size.1);
+        let text = screen.text();
+        assert!(text.contains("not forwarded."), "{text}");
+        assert!(text.contains("Fix: teapot scope add evil.test"), "{text}");
+        assert!(text.contains("#1 is still paused."), "{text}");
+        assert_snapshot(snapshot, &screen);
+    }
     assert_eq!(fake.calls("scope.add"), []);
     assert_eq!(
         fake.calls("intercept.queue.resume").len(),
@@ -520,6 +531,30 @@ fn an_out_of_scope_edit_opens_the_scope_dialog_and_escape_leaves_it_paused() {
     );
     assert_eq!(resumes[3].args["request"], resumes[2].args["request"]);
     assert_eq!(resumes[3].args.get("dry_run"), None);
+}
+
+#[test]
+fn a_long_scope_fix_wraps_in_the_intercept_editor() {
+    let fake = Fake::new();
+    let (mut sim, _feed) = fake_app(&fake);
+    fake.resume_reply(Err(long_scope_refusal()));
+    sim.key(Key::char('i'));
+    sim.key(key(KeyCode::Enter));
+    edit_host(&mut sim, LONG_SCOPE_HOST);
+    sim.key(Key::ctrl('s'));
+    assert_eq!(top(&sim), Some("intercept-edit"));
+    let screen = sim.screen(SMALL.0, SMALL.1);
+    assert!(
+        screen.contains("Fix: teapot scope add"),
+        "{}",
+        screen.text()
+    );
+    assert!(
+        screen.contains("--path '/v1/orders/*'"),
+        "{}",
+        screen.text()
+    );
+    assert_snapshot("intercept_editor_long_fix_80x24", &screen);
 }
 
 #[test]
@@ -701,7 +736,11 @@ fn i_turns_intercepting_off_and_on_and_with_no_rule_offers_one_from_the_selectio
         text.contains("Pause requests that match `host:shop.example.test path:/v1/orders`?"),
         "{text}"
     );
-    sim.key(Key::char('y'));
+    let screen = sim.screen(SMALL.0, SMALL.1);
+    assert!(screen.contains("y or Enter: Add rule   n or Esc: Cancel"));
+    assert_eq!(fake.calls("intercept.rules.add"), []);
+    assert_snapshot("intercept_add_rule_80x24", &screen);
+    sim.key(key(KeyCode::Enter));
     let added = fake.calls("intercept.rules.add");
     assert_eq!(
         added[0].args,
@@ -744,7 +783,15 @@ fn a_rule_from_the_filter_in_force_and_the_help_pages() {
         text.contains("Pause requests that match `status:500`?"),
         "{text}"
     );
-    sim.key(Key::char('n'));
+    sim.key(key(KeyCode::Tab));
+    let screen = sim.screen(SMALL.0, SMALL.1);
+    assert!(screen.contains("y: Add rule   n, Esc or Enter: Cancel"));
+    sim.key(key(KeyCode::Enter));
+    assert_eq!(top(&sim), Some("intercept"));
+    assert_eq!(fake.calls("intercept.rules.add"), []);
+
+    sim.key(Key::char('a'));
+    sim.key(key(KeyCode::Esc));
     assert_eq!(fake.calls("intercept.rules.add"), []);
 
     sim.key(Key::char('?'));

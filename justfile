@@ -170,15 +170,24 @@ fuzz-smoke seconds="10": fuzz-seed
 deny:
     cargo deny check
 
-# Regenerate THIRD-PARTY-NOTICES after any dependency change and commit the result.
+# Regenerate notices for the exact shipped graph: teapot + impersonate on the
+# selected target. TEAPOT_RELEASE_TARGET defaults to rustc's host triple.
 notices:
-    cargo about generate --all-features --workspace --locked about.hbs -o THIRD-PARTY-NOTICES
-    perl -pi -e 's/\r$//' THIRD-PARTY-NOTICES
+    bash scripts/release-notices.sh THIRD-PARTY-NOTICES
+
+# Build, qualify and package the release feature set into dist/.
+release:
+    bash scripts/release.sh
+
+# Assemble a prebuilt program and accompanying notices into dist/.
+[positional-arguments]
+package-release name version target staging:
+    bash scripts/package-release.sh "$1" "$2" "$3" "$4" dist
 
 # Rewrite files in place to the canonical rustfmt style.
 fmt:
     cargo fmt --all
 
-# Install the teapot binary into ~/.cargo/bin.
+# Install the same feature set shipped by `just release`.
 install:
-    cargo install --path crates/teapot --locked
+    cargo install --path crates/teapot --locked --features impersonate
