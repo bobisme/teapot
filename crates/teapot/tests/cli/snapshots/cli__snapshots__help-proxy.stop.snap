@@ -7,6 +7,7 @@ Stop the running engine gracefully and wait until it is gone
 Usage: teapot proxy stop [OPTIONS]
 
 Options:
+      --forward-paused     Forward paused requests unchanged before shutting down.
       --timeout <TIMEOUT>  Seconds to wait for the engine to be gone before giving up (exit 2). [default: 30]
   -h, --help               Print help
 
@@ -27,7 +28,7 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Asks the engine for the same graceful shutdown as SIGTERM: stop accepting, give open connections the shutdown grace, drain the store writer, remove the control socket, release the project. Waits up to --timeout seconds for it to be gone (exit 2 if it is not). With no engine running it changes nothing and succeeds.
+Asks the engine for the same graceful shutdown as SIGTERM: stop accepting, give open connections the shutdown grace, drain the store writer, remove the control socket, release the project. Waits up to --timeout seconds for it to be gone (exit 2 if it is not). With --forward-paused, paused requests are forwarded unchanged before shutdown; otherwise paused requests receive a 502. With no engine running it changes nothing and succeeds.
 
 Examples:
   # Stop the engine

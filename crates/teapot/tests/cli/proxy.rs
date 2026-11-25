@@ -1180,20 +1180,28 @@ fn an_enforced_foreground_start_prints_its_items_then_one_final_envelope() {
 
 // ------------------------------------------------- a stop that never ends
 
-/// A stub engine: it answers `proxy stop` and does nothing.
-struct Stub;
+/// A stub engine: it may answer `proxy stop`, but never exits.
+struct Stub {
+    stall_reply: bool,
+}
 
 impl Handler<Stub> for ProxyStop {
     fn run(
-        _ctx: &Stub,
+        ctx: &Stub,
         _args: ProxyStopArgs,
     ) -> impl Future<Output = Result<Reply<ProxyStopped>, CommandError>> + Send {
-        std::future::ready(Ok(Reply::new(ProxyStopped {
-            was_running: true,
-            instance: Some(STUB.to_owned()),
-            pid: Some(std::process::id()),
-            stopped: false,
-        })))
+        let stall_reply = ctx.stall_reply;
+        async move {
+            if stall_reply {
+                return std::future::pending().await;
+            }
+            Ok(Reply::new(ProxyStopped {
+                was_running: true,
+                instance: Some(STUB.to_owned()),
+                pid: Some(std::process::id()),
+                stopped: false,
+            }))
+        }
     }
 }
 
@@ -1208,7 +1216,7 @@ struct StubEngine {
 }
 
 impl StubEngine {
-    fn start(world: &World) -> Self {
+    fn start(world: &World, stall_reply: bool) -> Self {
         let out = world.run(&["projects", "init"]);
         assert_eq!(code(&out), 0, "{}", stderr(&out));
         let dir = world.dir();
@@ -1241,7 +1249,7 @@ impl StubEngine {
                         .serve(
                             &cx,
                             Arc::new(registry),
-                            Arc::new(Stub),
+                            Arc::new(Stub { stall_reply }),
                             now,
                             ServerConfig::default(),
                             shutdown,
@@ -1271,7 +1279,7 @@ impl Drop for StubEngine {
 #[test]
 fn a_stop_the_engine_accepts_but_never_finishes_is_exit_2_with_the_fix() {
     let world = World::new();
-    let stub = StubEngine::start(&world);
+    let stub = StubEngine::start(&world, false);
     let (exit, refused) = world.json(&["proxy", "stop", "--timeout", "1"]);
     assert_eq!(exit, 2, "{refused:#}");
     assert_eq!(
@@ -1288,6 +1296,29 @@ fn a_stop_the_engine_accepts_but_never_finishes_is_exit_2_with_the_fix() {
         "{refused:#}"
     );
     // The stub still holds the project: nothing was taken from it.
+    let holder = EngineLock::holder(&world.dir().lock_path()).expect("lock readable");
+    assert_eq!(holder.map(|h| h.instance).as_deref(), Some(STUB));
+    drop(stub);
+    assert_eq!(world.status()["running"], false);
+    world.assert_no_leftovers();
+}
+
+#[test]
+fn stop_timeout_bounds_the_control_rpc_that_never_replies() {
+    let world = World::new();
+    let stub = StubEngine::start(&world, true);
+    let (exit, refused) = world.json(&["proxy", "stop", "--timeout", "1"]);
+    assert_eq!(exit, 2, "{refused:#}");
+    assert_eq!(
+        refused["error"]["reason"], "engine-stop-timeout",
+        "{refused:#}"
+    );
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("deadline elapsed")),
+        "{refused:#}"
+    );
     let holder = EngineLock::holder(&world.dir().lock_path()).expect("lock readable");
     assert_eq!(holder.map(|h| h.instance).as_deref(), Some(STUB));
     drop(stub);

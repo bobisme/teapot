@@ -792,6 +792,80 @@ fn dispatcher_routes_a_0x05_greeting_and_only_mode_refuses_http_as_socks() {
 }
 
 #[test]
+fn closed_shutdown_admission_rejects_late_socks_and_connect_before_any_dial() {
+    let world = World::new();
+    let lab_world = Arc::clone(&world);
+    let run = Lab::new("closed protocol admission").run(29, move |cx| async move {
+        assert_eq!(
+            lab_world
+                .ctx
+                .intercept
+                .queue()
+                .release_for_stop_with_forwarding(true),
+            0
+        );
+
+        // A connection accepted before shutdown may finish its SOCKS greeting,
+        // but its target is not admitted after shutdown has begun.
+        let (mut socks_client, socks_server) = pair();
+        let mut socks_task = spawn_socks(&cx, &lab_world, socks_server);
+        socks_client
+            .write_all(&greeting(&[0]))
+            .await
+            .expect("SOCKS greeting");
+        assert_eq!(read_array::<2>(&mut socks_client).await, [5, 0]);
+        socks_client
+            .write_all(&request_v4(1, addr(V4)))
+            .await
+            .expect("late SOCKS target");
+        let mut socks_reply = [0_u8; 10];
+        assert_eq!(
+            socks_client
+                .read(&mut socks_reply)
+                .await
+                .expect("SOCKS close"),
+            0,
+            "shutdown must not answer target admission with success"
+        );
+        let socks_ended = socks_task.join(&cx).await.expect("SOCKS task");
+
+        // The HTTP CONNECT handoff re-checks the same admission boundary.
+        let (mut connect_client, connect_server) = pair();
+        let connect_world = Arc::clone(&lab_world);
+        let mut connect_task = cx
+            .spawn(move |scx| async move {
+                Box::pin(Dispatcher.handle(
+                    &scx,
+                    teapot_engine::dispatch::Connection {
+                        stream: connect_server,
+                        facts: facts(),
+                    },
+                    &connect_world.ctx,
+                ))
+                .await
+            })
+            .expect("CONNECT dispatcher");
+        connect_client
+            .write_all(b"CONNECT 192.0.2.11:2222 HTTP/1.1\r\nhost: 192.0.2.11:2222\r\n\r\n")
+            .await
+            .expect("late CONNECT");
+        let mut connect_reply = [0_u8; 64];
+        assert_eq!(
+            connect_client
+                .read(&mut connect_reply)
+                .await
+                .expect("CONNECT close"),
+            0,
+            "shutdown must not answer CONNECT admission with 200"
+        );
+        let connect_ended = connect_task.join(&cx).await.expect("CONNECT task");
+        (socks_ended, connect_ended)
+    });
+    assert_eq!(run.output, (Ended::Cancelled, Ended::Cancelled));
+    world.net.assert_no_dials();
+}
+
+#[test]
 fn an_incomplete_request_times_out_on_virtual_time_without_a_dial() {
     let world = World::new();
     let lab_world = Arc::clone(&world);

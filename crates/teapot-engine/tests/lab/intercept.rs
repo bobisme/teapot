@@ -1223,6 +1223,17 @@ fn release_for_stop_stops_requests_forwards_responses_and_decides_later_holds() 
 }
 
 #[test]
+fn forwarding_shutdown_releases_existing_and_late_holds() {
+    let queue = InterceptQueue::new(LabClock::default().shared(), None);
+    let held = queue.hold(None, "before", snapshot());
+    assert_eq!(queue.release_for_stop_with_forwarding(true), 1);
+    assert_eq!(held.give_up(Release::TimedOut), Some(Decision::Forward));
+    let late = queue.hold(None, "after", snapshot());
+    assert!(queue.is_empty());
+    assert_eq!(late.give_up(Release::TimedOut), Some(Decision::Forward));
+}
+
+#[test]
 fn a_waiter_dropped_without_a_decision_takes_its_flow_out() {
     let queue = InterceptQueue::new(LabClock::default().shared(), None);
     let waiter = queue.hold(None, "a", snapshot());

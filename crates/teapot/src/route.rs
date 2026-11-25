@@ -276,14 +276,23 @@ fn call_engine(
                 Ok(bytes)
             })?;
         }
+        if call.command == proxy_api::STOP {
+            let timeout = serde_json::from_value::<proxy_api::ProxyStopArgs>(args.clone())
+                .map_or(proxy_api::DEFAULT_STOP_TIMEOUT_SECS, |value| value.timeout);
+            let deadline = proxy::stop_deadline(timeout);
+            let envelope = found.connection.call_until(
+                &call.command,
+                &args,
+                call.confirmation,
+                items,
+                deadline,
+            )?;
+            return proxy::finish_stop_until(dir, found, deadline, timeout, envelope);
+        }
         let envelope = found
             .connection
             .call(&call.command, &args, call.confirmation, items)?;
-        if call.command == proxy_api::STOP {
-            proxy::finish_stop(dir, found, &call.args, envelope)
-        } else {
-            Ok(envelope)
-        }
+        Ok(envelope)
     }
 }
 

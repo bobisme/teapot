@@ -5,11 +5,11 @@
                                                │
                                                │
                                                │
+                                               │
   ┌Quit teapot───────────────────────────────────────────────────────────────┐
   │                                                                          │
   │ Active: 1 paused flow. Stop everything (paused flows are forwarded       │
-  │ unchanged), or leave the engine running headless in this terminal until  │
-  │ it is stopped?                                                           │
+  │ unchanged), or leave the engine running in the background?               │
   │                                                                          │
   │ [ Stop everything ]  [ Leave running ]                                   │
   │ y: Stop everything   n, Esc or Enter: Leave running                      │

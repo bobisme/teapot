@@ -271,11 +271,26 @@ impl EngineFor {
             return None;
         }
         let args = json!({"timeout": STOP_TIMEOUT.as_secs()});
+        let deadline = proxy::stop_deadline(STOP_TIMEOUT.as_secs());
         let stopped = self
             .found
             .connection
-            .call(proxy_api::STOP, &args, Confirmation::None, &mut NoItems)
-            .and_then(|envelope| proxy::finish_stop(&self.dir, &self.found, &args, envelope));
+            .call_until(
+                proxy_api::STOP,
+                &args,
+                Confirmation::None,
+                &mut NoItems,
+                deadline,
+            )
+            .and_then(|envelope| {
+                proxy::finish_stop_until(
+                    &self.dir,
+                    &self.found,
+                    deadline,
+                    STOP_TIMEOUT.as_secs(),
+                    envelope,
+                )
+            });
         stopped.err().map(|e| {
             format!(
                 "the engine this command started (pid {}) did not stop: {}",

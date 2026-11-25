@@ -60,6 +60,9 @@ pub struct EngineInfo {
     /// The pass file the engine was started with, if any.
     #[serde(default)]
     pub pass: Option<String>,
+    /// Who initiated this engine: `tui` or `cli`.
+    #[serde(default = "default_starter")]
+    pub started_by: String,
     /// The engine's build (its `teapot` version).
     pub build: String,
     /// The listener mode it runs in: `regular`, `reverse:<url>`,
@@ -69,6 +72,10 @@ pub struct EngineInfo {
     /// The main listener's SOCKS5 URL (`socks5h://address:port`) when served.
     #[serde(default)]
     pub socks5: Option<String>,
+}
+
+fn default_starter() -> String {
+    "cli".to_owned()
 }
 
 fn default_mode() -> String {
@@ -241,12 +248,16 @@ pub struct ProxyStopArgs {
     /// Seconds to wait for the engine to be gone before giving up (exit 2).
     #[serde(default = "default_stop_timeout")]
     pub timeout: u64,
+    /// Forward paused requests unchanged before shutting down.
+    #[serde(default)]
+    pub forward_paused: bool,
 }
 
 impl Default for ProxyStopArgs {
     fn default() -> Self {
         Self {
             timeout: DEFAULT_STOP_TIMEOUT_SECS,
+            forward_paused: false,
         }
     }
 }
@@ -286,10 +297,13 @@ impl Command for ProxyStop {
         "Asks the engine for the same graceful shutdown as SIGTERM: stop accepting, give \
          open connections the shutdown grace, drain the store writer, remove the control \
          socket, release the project. Waits up to --timeout seconds for it to be gone \
-         (exit 2 if it is not). With no engine running it changes nothing and succeeds.",
+         (exit 2 if it is not). With --forward-paused, paused requests are forwarded \
+         unchanged before shutdown; otherwise paused requests receive a 502. With no \
+         engine running it changes nothing and succeeds.",
     )
     .mutating()
     .offline()
+    .args(&[ArgHint::flag("forward_paused")])
     .examples(&[
         Example::new("Stop the engine", "teapot proxy stop"),
         Example::new("Wait at most 5 s", "teapot proxy stop --timeout 5"),
@@ -339,7 +353,7 @@ impl Command for ProxyStatusCommand {
         "proxy",
     )
     .about(
-        "Shows the engine running for the project (instance, listener, control socket, \
+        "Shows the engine running for the project (instance, starter, listener, control socket, \
          whether it is enforced and its policy locked) and its health. `engine.socks5` \
          is the SOCKS5 URL when the main listener serves it and null otherwise. Health includes connections, flows \
          by outcome, upstream and TLS counters, capture state and the store writer's queue \

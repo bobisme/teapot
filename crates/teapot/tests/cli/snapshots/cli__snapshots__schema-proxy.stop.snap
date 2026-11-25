@@ -8,6 +8,11 @@ expression: pretty(schema)
       "ProxyStopArgs": {
         "description": "Arguments of `teapot proxy stop`.",
         "properties": {
+          "forward_paused": {
+            "default": false,
+            "description": "Forward paused requests unchanged before shutting down.",
+            "type": "boolean"
+          },
           "timeout": {
             "default": 30,
             "description": "Seconds to wait for the engine to be gone before giving up (exit 2).",
