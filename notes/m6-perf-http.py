@@ -1,4 +1,5 @@
 """Measure the release proxy with private project, CA, and loopback origins on Linux."""
+import argparse
 import base64
 import gzip
 import http.server
@@ -15,8 +16,8 @@ import time
 BIN = Path("target/release").resolve()
 
 
-def measure(root):
-    env = {"PATH": os.environ["PATH"], "HOME": str(root), "XDG_RUNTIME_DIR": str(root)}
+def measure(root, runtime):
+    env = {"PATH": os.environ["PATH"], "HOME": str(root), "XDG_RUNTIME_DIR": str(runtime)}
     project = root / "project"
     project.mkdir()
     testbed = subprocess.Popen(
@@ -104,6 +105,10 @@ def measure(root):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--scratch", type=Path, default=Path("/tmp"))
+    args = parser.parse_args()
     print("load averages", os.getloadavg(), flush=True)
-    with tempfile.TemporaryDirectory(dir="/tmp", prefix="tp-perf-") as scratch:
-        measure(Path(scratch))
+    with (tempfile.TemporaryDirectory(dir=args.scratch.resolve(), prefix="tp-perf-") as scratch,
+          tempfile.TemporaryDirectory(dir="/tmp", prefix="tp-perf-") as runtime):
+        measure(Path(scratch), Path(runtime))
