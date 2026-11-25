@@ -69,7 +69,7 @@ use time::OffsetDateTime;
 use super::Offline;
 use super::flows::{open_reader, shell_word, written};
 use super::flows_replay::{destination, incomplete, resolve, stored_body};
-use super::jobs::{JobsCtx, counters_shown};
+use super::jobs::{JobsCtx, challenge_advice, challenge_error, challenge_result, counters_shown};
 use super::projects::existing;
 use super::session_flag::choose;
 use crate::authz::is_safe_method;
@@ -1369,7 +1369,7 @@ async fn start(ctx: &EngineCtx, args: FuzzStartArgs) -> Result<Reply<FuzzReport>
     }
     let (id, mut owner) = spawn(ctx, prepared, &cx, args.wait).await?;
     if args.wait && !is_macro {
-        let dir: ProjectDir = existing(ctx)?;
+        let dir: ProjectDir = existing(ctx).map_err(|error| challenge_error(ctx, id, error))?;
         if !wait_end(&cx, &dir, id, max_time.saturating_add(WAIT_GRACE_SECS)).await {
             notes.push(Advice::new(
                 AdviceLevel::Warn,
@@ -1384,11 +1384,11 @@ async fn start(ctx: &EngineCtx, args: FuzzStartArgs) -> Result<Reply<FuzzReport>
     if let Some(owner) = &mut owner {
         owner.disarm();
     }
-    let report = report_of(ctx, id)?;
+    let report = report_of(ctx, id).map_err(|error| challenge_error(ctx, id, error))?;
     if (args.wait || is_macro)
         && let Some(error) = failure(&report)
     {
-        return Err(error);
+        return Err(challenge_error(ctx, id, error));
     }
     let mut reply = Reply::new(report.clone());
     if !args.wait && !is_macro {
@@ -1403,11 +1403,15 @@ async fn start(ctx: &EngineCtx, args: FuzzStartArgs) -> Result<Reply<FuzzReport>
     for note in notes {
         reply = reply.advise(note);
     }
-    Ok(if args.wait || is_macro {
-        reply.next(report.results)
-    } else {
-        reply.next(format!("teapot fuzz status {id}"))
-    })
+    challenge_result(
+        ctx,
+        id,
+        Ok(if args.wait || is_macro {
+            reply.next(report.results)
+        } else {
+            reply.next(format!("teapot fuzz status {id}"))
+        }),
+    )
 }
 
 /// The error a `--wait` run that did not finish well makes (module docs of
@@ -1612,7 +1616,7 @@ fn status(ctx: &impl JobsCtx, args: &FuzzStatusArgs) -> Result<Reply<FuzzReport>
             "the engine that ran this fuzz run is gone; the numbers are those of its last write",
         ));
     }
-    Ok(reply.next(report.results))
+    Ok(challenge_advice(ctx, row.id, reply).next(report.results))
 }
 
 // ---- results ---------------------------------------------------------------------------
@@ -1746,7 +1750,7 @@ async fn stop(ctx: &EngineCtx, args: FuzzStopArgs) -> Result<Reply<FuzzReport>, 
                 report.state
             ),
         ));
-        return Ok(reply.next(report.results));
+        return Ok(challenge_advice(ctx, id, reply).next(report.results));
     }
     let stopped = ctx.jobs.stop_job(JobId(id), "fuzz stop").is_some();
     let dir: ProjectDir = existing(ctx)?;
@@ -1765,7 +1769,7 @@ async fn stop(ctx: &EngineCtx, args: FuzzStopArgs) -> Result<Reply<FuzzReport>, 
             ),
         ));
     }
-    Ok(reply.next(report.results))
+    Ok(challenge_advice(ctx, id, reply).next(report.results))
 }
 
 impl Handler<EngineCtx> for FuzzStart {

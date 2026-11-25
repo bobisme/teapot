@@ -1452,6 +1452,19 @@ pub fn run(
             .unwrap_or_default(),
     ));
 
+    // bn-1mm4: an originated first challenge may install one audited,
+    // exact-host runtime backend override. The live scope and pass are read
+    // again at that mutation boundary.
+    let switch_gate = gate.clone();
+    let challenge_switch = crate::challenge::ChallengeSwitcher::new(
+        challenges.config(),
+        Arc::clone(&backends),
+        scope.clone(),
+        Arc::new(crate::commands::projects::EngineAudit::new(capture.clone())),
+        Arc::new(move || pass_in_force(&switch_gate)),
+        clock.clone(),
+    );
+
     let (command_worker, mutations) =
         crate::commands::writer::Worker::start().map_err(EngineError::CommandWriter)?;
     let engine_ctx = Arc::new_cyclic(|weak| EngineCtx {
@@ -1516,7 +1529,8 @@ pub fn run(
         jobs,
         // bn-wef0: the sessions.
         sessions: crate::sessions::SessionSend::new(replay, sessions)
-            .with_clearances(clearances.clone()),
+            .with_clearances(clearances.clone())
+            .with_challenge_switch(challenge_switch),
 
         // bn-17hn: a waiting `sessions capture`.
 

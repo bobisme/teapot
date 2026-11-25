@@ -1,6 +1,7 @@
 //! The acknowledgement owns the cancellation guard before a waiter reads it.
 use super::{
-    JobRecords, JobSpec, JobState, Jobs, JobsParts, MemoryRecords, RequestTarget, WaitOwner,
+    CHALLENGE_NOTICES_LISTED, JobRecords, JobSpec, JobState, Jobs, JobsParts, MemoryRecords,
+    RequestTarget, WaitOwner,
 };
 use crate::allocator::Allocator;
 use crate::clock::{Clock, SharedClock};
@@ -11,6 +12,7 @@ use crate::pipeline::capture::CaptureEvent;
 use crate::stop::{StopController, StopReason, StopRecord};
 use asupersync::channel::oneshot;
 use serde_json::json;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use teapot_api::registry::AuditRecord;
@@ -20,6 +22,26 @@ use teapot_store::config::jobs::JobLimits;
 
 #[derive(Debug)]
 struct FixedClock;
+
+struct JobsCommandCtx {
+    jobs: Jobs,
+}
+
+impl crate::commands::projects::ProjectCtx for JobsCommandCtx {
+    fn explicit(&self) -> Option<&Path> {
+        None
+    }
+}
+
+impl crate::commands::jobs::JobsCtx for JobsCommandCtx {
+    fn live(&self) -> Option<crate::commands::jobs::Live<'_>> {
+        Some(crate::commands::jobs::Live {
+            jobs: &self.jobs,
+            stop: &self.jobs.inner.parts.stop,
+            clock: &self.jobs.inner.parts.clock,
+        })
+    }
+}
 
 impl Clock for FixedClock {
     fn now_utc(&self) -> time::OffsetDateTime {
@@ -365,4 +387,92 @@ fn caller_loss_after_a_noncancelling_end_emits_no_stop() {
             });
         }
     }
+}
+
+#[test]
+fn challenge_notice_bound_preserves_a_dropped_switch_and_error_undo() {
+    Lab::new("bounded challenge notices").run(0, |cx| async move {
+        let (jobs, records) = jobs();
+        let job = jobs
+            .start(&cx, JobSpec::new("scan", json!({})))
+            .await
+            .expect("job");
+        let id = job.id().0;
+        let job_ref = job.job_ref();
+        for n in 0..CHALLENGE_NOTICES_LISTED {
+            job_ref.record_challenge_notice(crate::challenge::SwitchNotice {
+                host: format!("host-{n}.example.test"),
+                vendor: "cloudflare".to_owned(),
+                outcome: crate::challenge::SwitchOutcome::Disabled,
+                undo: None,
+            });
+        }
+        job_ref.record_challenge_notice(crate::challenge::SwitchNotice {
+            host: "switched-after-bound.example.test".to_owned(),
+            vendor: "cloudflare".to_owned(),
+            outcome: crate::challenge::SwitchOutcome::Switched,
+            undo: Some(crate::challenge::AUTO_IMPERSONATE_OFF.to_owned()),
+        });
+        let live = jobs.challenge_notice_summary(id);
+        assert_eq!(live.notices.len(), CHALLENGE_NOTICES_LISTED);
+        assert_eq!(live.dropped, 1);
+        assert!(live.dropped_switched);
+
+        let ctx = JobsCommandCtx { jobs: jobs.clone() };
+        let reply =
+            crate::commands::jobs::challenge_advice(&ctx, id, teapot_api::registry::Reply::new(()));
+        let overflow = reply.advice.last().expect("overflow envelope advice");
+        assert_eq!(reply.advice.len(), CHALLENGE_NOTICES_LISTED + 1);
+        assert_eq!(overflow.kind, "challenge-backend-truncated");
+        assert!(overflow.message.contains("1 additional"));
+        assert_eq!(
+            overflow.command.as_deref(),
+            Some(crate::challenge::AUTO_IMPERSONATE_OFF)
+        );
+        let error = crate::commands::jobs::challenge_result::<()>(
+            &ctx,
+            id,
+            Err(teapot_api::registry::CommandError::system(
+                "job-failed",
+                "post-start failure",
+            )),
+        )
+        .expect_err("error envelope");
+        let overflow = error.advice().last().expect("error overflow advice");
+        assert_eq!(overflow.kind, "challenge-backend-truncated");
+        assert_eq!(
+            overflow.command.as_deref(),
+            Some(crate::challenge::AUTO_IMPERSONATE_OFF)
+        );
+
+        let outcome = job.finish(json!({}));
+        assert_eq!(
+            outcome.result["challenge_notices"].as_array().map(Vec::len),
+            Some(CHALLENGE_NOTICES_LISTED)
+        );
+        assert_eq!(outcome.result["challenge_notices_dropped"], 1);
+        assert_eq!(outcome.result["challenge_notices_dropped_switched"], true);
+        assert_eq!(
+            outcome.result["challenge_notices_dropped_undo"],
+            crate::challenge::AUTO_IMPERSONATE_OFF
+        );
+        let retained = jobs.challenge_notice_summary(id);
+        assert_eq!(retained, live);
+        assert_eq!(
+            records
+                .get(id)
+                .and_then(|row| row.end)
+                .expect("stored end")
+                .result["challenge_notices_dropped"],
+            1
+        );
+        assert_eq!(
+            records
+                .get(id)
+                .and_then(|row| row.end)
+                .expect("stored end")
+                .result["challenge_notices_dropped_switched"],
+            true
+        );
+    });
 }

@@ -65,7 +65,7 @@ use super::login::{Handled, Seen};
 use super::{SessionBatch, SessionRequest, SessionSend, SessionSent, registry};
 use crate::jobs::{AdmitError, JobRef, RequestTarget};
 use crate::replay::{Message, Outcome, Send};
-use crate::stop::Work;
+use crate::stop::{Work, WorkKind};
 use crate::upstream::dial::Dial;
 use crate::upstream::resolve::Resolve;
 
@@ -74,6 +74,10 @@ pub const RETRY_UNKNOWN_TAG: &str = "retry:outcome-unknown";
 
 /// The tag on the flow of the one retry after a login.
 pub const RELOGIN_RETRY_TAG: &str = "retry:relogin";
+
+/// The tag on the one job retry after a native challenge switched its host
+/// to the impersonate backend.
+pub const CHALLENGE_BACKEND_RETRY_TAG: &str = "retry:challenge-backend";
 
 /// A job's one retry of an unknown-outcome `GET` or `HEAD` (module docs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -96,6 +100,10 @@ pub(super) struct Again {
     generation: u64,
     /// The job's unknown-outcome retry applies.
     unknown: bool,
+    /// An eligible job challenge may make one audited backend decision.
+    challenge: bool,
+    /// A direct challenge to an original GET or HEAD may be retried once.
+    challenge_retry: bool,
 }
 
 impl Again {
@@ -128,6 +136,29 @@ fn unknown_retry_applies(request: &SessionRequest) -> bool {
         "SendOptions::retry_unknown_once on a request that is not a GET or HEAD: a state-changing request is never sent twice"
     );
     safe && request.options.job.is_some()
+}
+
+/// The automatic challenge action is allowed only for a request whose send
+/// and admission independently name the same job. Merely carrying a
+/// `JobRef` for an internal fetch is not authority to mutate backend state.
+fn challenge_action_applies(request: &SessionRequest) -> bool {
+    let Some(job) = request.options.job.as_ref() else {
+        return false;
+    };
+    request.send.kind == WorkKind::Job && request.send.job == Some(job.0.id())
+}
+
+/// Only a direct challenged response can authorize a resend. A challenge on
+/// any redirect hop is still switched and reported, but replaying the
+/// original chain could repeat an already completed request.
+fn direct_challenge(sent: &SessionSent) -> bool {
+    sent.replayed.hops.len() == 1
+        && sent.replayed.hops.first().is_some_and(|hop| {
+            matches!(
+                hop.blocked.as_ref(),
+                Some(crate::challenge::Blocked::Challenge { .. })
+            )
+        })
 }
 
 fn ended_unknown(sent: &SessionSent) -> bool {
@@ -243,11 +274,13 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             return None;
         }
         let unknown = unknown_retry_applies(request);
+        let challenge = self.challenge_switch.is_some() && challenge_action_applies(request);
+        let challenge_retry = challenge && is_safe(&request.send.message);
         let name = match &request.session {
             Some(SessionRef::Named(name)) => Some(name.clone()),
             _ => None,
         };
-        if name.is_none() && !unknown {
+        if name.is_none() && !unknown && !challenge {
             return None;
         }
         if matches!(request.send.message, Message::Raw(_)) {
@@ -263,7 +296,79 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             name,
             generation,
             unknown,
+            challenge,
+            challenge_retry,
         })
+    }
+
+    /// Applies the one first-challenge decision and leaves its notice on the
+    /// challenged hop for every command frontend to show.
+    async fn challenge_action(
+        &self,
+        sent: &mut SessionSent,
+        again: &Again,
+    ) -> Option<crate::challenge::SwitchNotice> {
+        if !again.challenge {
+            return None;
+        }
+        let switcher = self.challenge_switch.as_ref()?;
+        let hop = sent.replayed.hops.iter_mut().find(|hop| {
+            matches!(
+                hop.blocked.as_ref(),
+                Some(crate::challenge::Blocked::Challenge { .. })
+            )
+        })?;
+        let crate::challenge::Blocked::Challenge { vendor, .. } = hop.blocked.as_ref()? else {
+            return None;
+        };
+        let notice = switcher
+            .consider(
+                &hop.destination.host,
+                vendor,
+                hop.upstream_backend,
+                hop.flow,
+            )
+            .await?;
+        hop.challenge_notice = Some(notice.clone());
+        if let Some(job) = &again.request.options.job {
+            job.0.record_challenge_notice(notice.clone());
+        }
+        Some(notice)
+    }
+
+    /// The one job retry after a successful backend switch. It is admitted
+    /// as fresh job work, linked to the challenged flow, and sent through
+    /// `send_direct`, so no retry rule can recurse.
+    async fn challenge_retry(
+        &self,
+        cx: &Cx,
+        first: SessionSent,
+        again: &Again,
+        notice: crate::challenge::SwitchNotice,
+    ) -> SessionSent {
+        if !notice.switched() || !again.challenge_retry || !direct_challenge(&first) {
+            return first;
+        }
+        let parent = first_flow(&first);
+        let mut request = again.request.clone();
+        request.options.retry_unknown_once = false;
+        request.send.parent = parent;
+        request
+            .send
+            .tags
+            .push(CHALLENGE_BACKEND_RETRY_TAG.to_owned());
+        match Box::pin(self.retry(cx, request)).await {
+            Ok(mut second) => {
+                if let Some(hop) = second.replayed.hops.first_mut() {
+                    hop.challenge_notice = Some(notice);
+                }
+                second
+            }
+            Err(reason) => {
+                tracing::warn!(host = %notice.host, %reason, "challenge backend retry was not sent");
+                first
+            }
+        }
     }
 
     /// The login generation of `name` now.
@@ -322,7 +427,17 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
     }
 
     /// The rules after one send (module docs).
-    pub(super) async fn after(&self, cx: &Cx, first: SessionSent, again: Again) -> SessionSent {
+    pub(super) async fn after(&self, cx: &Cx, mut first: SessionSent, again: Again) -> SessionSent {
+        if let Some(notice) = self.challenge_action(&mut first, &again).await {
+            if notice.switched() && again.challenge_retry && direct_challenge(&first) {
+                return Box::pin(self.challenge_retry(cx, first, &again, notice)).await;
+            }
+            // A challenge that is unsafe to retry is terminal for every
+            // automatic follow-up rule, not just the backend retry. In
+            // particular, a later-hop challenge cannot fall through into an
+            // unknown-outcome or session-policy replay of the original chain.
+            return first;
+        }
         if !automatic_followup(&first.replayed).allowed() {
             return first;
         }
@@ -595,6 +710,8 @@ mod tests {
             sent_bytes_known,
             elapsed: std::time::Duration::ZERO,
             tags: Vec::new(),
+            upstream_backend: None,
+            challenge_notice: None,
             clearance: false,
             blocked: None,
             location: None,

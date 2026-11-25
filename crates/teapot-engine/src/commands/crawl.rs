@@ -62,7 +62,9 @@ use time::OffsetDateTime;
 use super::Offline;
 use super::browser::{CrawlBrowser, crawl_browser};
 use super::flows::{filter_error, open_reader, query_error, shell_word};
-use super::jobs::{JobsCtx, Live as LiveJobs, counters_shown};
+use super::jobs::{
+    JobsCtx, Live as LiveJobs, challenge_advice, challenge_error, challenge_result, counters_shown,
+};
 use super::projects::existing;
 use crate::browser::launch::{self, Purpose};
 use crate::browser::listener::BrowserListeners;
@@ -1016,7 +1018,7 @@ async fn start(ctx: &EngineCtx, args: CrawlStartArgs) -> Result<Reply<CrawlRepor
     let (id, mut owner) = spawn(ctx, prepared, &cx, args.wait).await?;
     let mut notes = advice;
     if args.wait {
-        let dir: ProjectDir = existing(ctx)?;
+        let dir: ProjectDir = existing(ctx).map_err(|error| challenge_error(ctx, id, error))?;
         if !wait_end(&cx, &dir, id, max_time.saturating_add(WAIT_GRACE_SECS)).await {
             notes.push(Advice::new(
                 AdviceLevel::Warn,
@@ -1036,50 +1038,11 @@ async fn start(ctx: &EngineCtx, args: CrawlStartArgs) -> Result<Reply<CrawlRepor
     if let Some(owner) = &mut owner {
         owner.disarm();
     }
-    let report = report_of(ctx, id)?;
-    if args.wait && report.reason.as_deref() == Some("session-logged-out") {
-        let evidence = report.logged_out.as_ref().map_or_else(String::new, |l| {
-            let flow = l.flow.map_or_else(String::new, |f| format!(", flow {f}"));
-            format!(" at {}{flow} (rule {})", clip(&l.url), clip(&l.rule))
-        });
-        return Err(CommandError::system(
-            "session-logged-out",
-            format!(
-                "crawl {id} stopped: the session answered logged out{evidence}; {} page(s) were read",
-                report.pages
-            ),
-        )
-        .with_fix(format!("teapot crawl status {id}")));
-    }
+    let report = report_of(ctx, id).map_err(|error| challenge_error(ctx, id, error))?;
     if args.wait
-        && let Some(error) = header_rejected(id, &report)
+        && let Some(error) = waited_failure(id, &report)
     {
-        return Err(error);
-    }
-    if args.wait
-        && let Some(reason) = report
-            .reason
-            .as_deref()
-            .filter(|r| r.starts_with("browser-sandbox"))
-    {
-        let detail = report
-            .browser
-            .as_ref()
-            .and_then(|b| b.sandbox.as_ref())
-            .map_or_else(String::new, |s| format!(": {}", s.detail));
-        let reason: &'static str = if reason == "browser-sandbox-off" {
-            "browser-sandbox-off"
-        } else {
-            "browser-sandbox-unavailable"
-        };
-        return Err(CommandError::system(
-            reason,
-            format!(
-                "crawl {id} was refused: the browser ran without its sandbox, so it was ended \
-                 before any page{detail}"
-            ),
-        )
-        .with_fix(crate::browser::sandbox::SANDBOX_FIX));
+        return Err(challenge_error(ctx, id, error));
     }
     let mut reply = Reply::new(report.clone());
     if let Some(guess) = &report.mode_guess {
@@ -1104,11 +1067,61 @@ async fn start(ctx: &EngineCtx, args: CrawlStartArgs) -> Result<Reply<CrawlRepor
     for note in notes {
         reply = reply.advise(note);
     }
-    Ok(if args.wait {
-        reply.next(report.sitemap)
+    challenge_result(
+        ctx,
+        id,
+        Ok(if args.wait {
+            reply.next(report.sitemap)
+        } else {
+            reply.next(format!("teapot crawl status {id}"))
+        }),
+    )
+}
+
+fn waited_failure(id: u64, report: &CrawlReport) -> Option<CommandError> {
+    if report.reason.as_deref() == Some("session-logged-out") {
+        let evidence = report.logged_out.as_ref().map_or_else(String::new, |l| {
+            let flow = l.flow.map_or_else(String::new, |f| format!(", flow {f}"));
+            format!(" at {}{flow} (rule {})", clip(&l.url), clip(&l.rule))
+        });
+        return Some(
+            CommandError::system(
+                "session-logged-out",
+                format!(
+                    "crawl {id} stopped: the session answered logged out{evidence}; {} page(s) were read",
+                    report.pages
+                ),
+            )
+            .with_fix(format!("teapot crawl status {id}")),
+        );
+    }
+    if let Some(error) = header_rejected(id, report) {
+        return Some(error);
+    }
+    let reason = report
+        .reason
+        .as_deref()
+        .filter(|reason| reason.starts_with("browser-sandbox"))?;
+    let detail = report
+        .browser
+        .as_ref()
+        .and_then(|browser| browser.sandbox.as_ref())
+        .map_or_else(String::new, |sandbox| format!(": {}", sandbox.detail));
+    let reason = if reason == "browser-sandbox-off" {
+        "browser-sandbox-off"
     } else {
-        reply.next(format!("teapot crawl status {id}"))
-    })
+        "browser-sandbox-unavailable"
+    };
+    Some(
+        CommandError::system(
+            reason,
+            format!(
+                "crawl {id} was refused: the browser ran without its sandbox, so it was ended \
+                 before any page{detail}"
+            ),
+        )
+        .with_fix(crate::browser::sandbox::SANDBOX_FIX),
+    )
 }
 
 // ---- status -----------------------------------------------------------------------
@@ -1234,7 +1247,7 @@ fn status(ctx: &impl JobsCtx, args: &CrawlStatusArgs) -> Result<Reply<CrawlRepor
             "the engine that ran this crawl is gone; the numbers are those of its last write",
         ));
     }
-    Ok(reply.next(report.sitemap))
+    Ok(challenge_advice(ctx, row.id, reply).next(report.sitemap))
 }
 
 // ---- stop -------------------------------------------------------------------------
@@ -1259,7 +1272,7 @@ async fn stop(ctx: &EngineCtx, args: CrawlStopArgs) -> Result<Reply<CrawlReport>
                 report.state
             ),
         ));
-        return Ok(reply.next(report.sitemap));
+        return Ok(challenge_advice(ctx, id, reply).next(report.sitemap));
     }
     let stopped = ctx.jobs.stop_job(JobId(id), "teapot crawl stop").is_some();
     let dir: ProjectDir = existing(ctx)?;
@@ -1279,7 +1292,7 @@ async fn stop(ctx: &EngineCtx, args: CrawlStopArgs) -> Result<Reply<CrawlReport>
             ),
         ));
     }
-    Ok(reply.next(report.sitemap))
+    Ok(challenge_advice(ctx, id, reply).next(report.sitemap))
 }
 
 impl Handler<EngineCtx> for CrawlStart {

@@ -49,6 +49,7 @@ use teapot_store::query::FlowReader;
 use time::format_description::well_known::Rfc3339;
 
 use super::flows::open_reader;
+use super::jobs::{challenge_error, challenge_result};
 use super::macros::{esc, load_error};
 use super::macros_check::{Budget, Read, read_flow};
 use super::macros_run::session_of;
@@ -333,6 +334,7 @@ async fn verify(
         }
         error
     })?;
+    let job_id = job.id().0;
     let env = MacroEnv {
         sender: &ctx.sessions,
         clock: &ctx.clock,
@@ -368,12 +370,14 @@ async fn verify(
         .enumerate()
         .find_map(|(i, o)| o.failure.as_ref().map(|f| (i + 1, f.clone())));
 
-    let reader = open_reader(ctx)?;
+    let reader = open_reader(ctx).map_err(|error| challenge_error(ctx, job_id, error))?;
     let mut views = Vec::new();
     // One budget for both runs: what a call holds, not what a run holds.
     let mut budget = Budget::new(BODY_BUDGET);
     for o in &outcomes {
-        views.push(view(&reader, o, &mut budget)?);
+        views.push(
+            view(&reader, o, &mut budget).map_err(|error| challenge_error(ctx, job_id, error))?,
+        );
     }
     // A run that stopped for any reason but a missing extract is the
     // runner's own error: nothing about the macro's text explains it.
@@ -436,7 +440,7 @@ async fn verify(
         if let Some(late) = row.advice(ended.id) {
             error = error.with_advice(late);
         }
-        return Err(error);
+        return challenge_result(ctx, ended.id, Err(error));
     }
 
     if let Some((run, failure)) = &failed {
@@ -450,7 +454,7 @@ async fn verify(
     let clean = compared.findings.is_empty() && failed.is_none() && outcomes.len() == RUNS as usize;
     let mut extra: Vec<Advice> = Vec::new();
     if clean {
-        match write_marker(ctx, &mac)? {
+        match write_marker(ctx, &mac).map_err(|error| challenge_error(ctx, job_id, error))? {
             Some(marker) => {
                 out.verified = true;
                 out.marker = Some(marker);
@@ -501,33 +505,36 @@ async fn verify(
             ),
         ));
     }
-    if out.verified {
-        return Ok(reply.next("teapot macros list"));
-    }
-    let n = out.findings.len();
-    reply = reply.fail_gate(
-        if clean {
-            "macro-changed-during-verify"
-        } else {
-            FINDINGS_REASON
-        },
-        if clean {
-            "the file changed while it was verified".to_owned()
-        } else {
-            format!(
-                "{} {}",
-                plural(n, "finding", "findings"),
-                if real.is_empty() {
-                    "(the runs could not be compared)"
+    let reply = if out.verified {
+        reply.next("teapot macros list")
+    } else {
+        let n = out.findings.len();
+        reply
+            .fail_gate(
+                if clean {
+                    "macro-changed-during-verify"
                 } else {
-                    ""
-                }
+                    FINDINGS_REASON
+                },
+                if clean {
+                    "the file changed while it was verified".to_owned()
+                } else {
+                    format!(
+                        "{} {}",
+                        plural(n, "finding", "findings"),
+                        if real.is_empty() {
+                            "(the runs could not be compared)"
+                        } else {
+                            ""
+                        }
+                    )
+                    .trim_end()
+                    .to_owned()
+                },
             )
-            .trim_end()
-            .to_owned()
-        },
-    );
-    Ok(reply.next(format!("teapot macros show {}", esc(name))))
+            .next(format!("teapot macros show {}", esc(name)))
+    };
+    challenge_result(ctx, ended.id, Ok(reply))
 }
 
 impl Handler<EngineCtx> for MacrosVerify {

@@ -730,22 +730,47 @@ impl AuditSink for EngineAudit {
         let sender = self.capture.audit_sender().ok_or_else(|| {
             AuditError("capture is off, so the writer takes no audit rows".to_owned())
         })?;
-        let event = event_of(record);
-        let row = AuditEvent {
-            at: record.at,
-            command: event.command,
-            client: event.client,
-            client_id: event.client_id,
-            args: event.args,
-            destructive: event.destructive,
-            confirmation: event.confirmation,
-            pass: event.pass,
-            exit_code: event.exit_code,
-            reason: event.reason,
-        };
         sender
-            .try_send(Record::Audit(Box::new(row)))
+            .try_send(audit_record(record))
             .map_err(|e| AuditError(e.to_string()))
+    }
+}
+
+fn audit_record(record: &AuditRecord) -> Record {
+    let event = event_of(record);
+    Record::Audit(Box::new(AuditEvent {
+        at: record.at,
+        command: event.command,
+        client: event.client,
+        client_id: event.client_id,
+        args: event.args,
+        destructive: event.destructive,
+        confirmation: event.confirmation,
+        pass: event.pass,
+        exit_code: event.exit_code,
+        reason: event.reason,
+    }))
+}
+
+impl crate::challenge::SwitchAudit for EngineAudit {
+    fn write_committed<'a>(
+        &'a self,
+        record: &'a AuditRecord,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), AuditError>> + Send + 'a>> {
+        Box::pin(async move {
+            let event = event_of(record);
+            self.capture
+                .run_on_writer_async(move |conn, _, _, _| {
+                    teapot_store::writer::WriterJobOutcome::no_flow_change(
+                        audit::insert(conn, &event)
+                            .map(drop)
+                            .map_err(|error| error.to_string()),
+                    )
+                })
+                .await
+                .map_err(|error| AuditError(error.to_string()))?
+                .map_err(AuditError)
+        })
     }
 }
 

@@ -7,7 +7,9 @@
 //! `challenge:<vendor>`; a replay result gets a `Blocked` verdict for a
 //! challenge and for `egress-blocked`; jobs count blocked per host and stop
 //! work on a host after `[challenge] host-limit` consecutive blocked
-//! responses. Switching to `impersonate` and clearance capture are M6.
+//! responses. For originated job traffic, the first challenge actually seen
+//! on the native backend may install an audited, exact-host runtime
+//! `impersonate` override and retry that request once.
 //!
 //! # The body prefix (the design call of notes/m4-layout.md, "Open seams")
 //!
@@ -44,11 +46,14 @@
 //! same decoded prefix ([`Challenges::classify`]) and its result carries
 //! the verdict ([`Blocked`] on `replay::Hop::blocked`).
 //!
-//! # For the bones that build on this
+//! # Runtime reaction and extension seams
 //!
 //! - A sender reads the verdict of a send from `Hop::blocked` (a challenge)
 //!   or, when nothing was written, `SendError::blocked` (`egress-blocked`).
-//!   `SessionSend` (bn-wef0) hands the same `Hop` on.
+//!   `SessionSend` hands the same `Hop` on and, only for job traffic, gives
+//!   [`ChallengeSwitcher`] the actual transport backend witness. A successful
+//!   switch retries once through ordinary admission; an audit failure refuses
+//!   the mutation.
 //! - A job keeps one [`HostBlocks`] and records every verdict with
 //!   [`HostBlocks::record`]; [`HostVerdict::Stopped`] says the job stops
 //!   work on that host, with the reason for its result.
@@ -57,23 +62,35 @@
 //!   [`Challenges::replace`]; every stage and sender sees the new matcher on
 //!   its next response.
 //!
-//! Owner: bn-175c. `signatures.rs` (signatures from config and Lua merged
-//! into the matcher) is bn-1jao's. M4, notes/m4-layout.md.
+//! Owner: bn-175c and bn-1mm4. `signatures.rs` (signatures from config and Lua
+//! merged into the matcher) is bn-1jao's. M4/M6, notes/m4-layout.md.
 
 pub mod signatures;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use teapot_api::registry::{
+    Advice, AdviceLevel, AuditError, AuditRecord, Client, ClientKind, Confirmation, Destructive,
+    Exit, PassInForce,
+};
 use teapot_core::challenge::{CHALLENGE_TAG, Challenge, MAX_BODY_PREFIX, Matcher, vendor_tag};
 use teapot_core::decode::{Limits as DecodeLimits, decode_body};
-use teapot_core::flow::{Headers, Response};
+use teapot_core::flow::connection::UpstreamBackend;
+use teapot_core::flow::{FlowId, Headers, Response};
+use teapot_core::names::canonical::canonicalize_server_name;
 use teapot_store::config::challenge::{BadChallengeConfig, ChallengeConfig};
 
+use crate::clock::SharedClock;
+use crate::gate::scope::ScopeSnapshot;
 use crate::pipeline::stage::{PrefixWant, ResponseEdit, Stage, StageOutcome};
+use crate::upstream::backend::BackendChoice;
 use crate::upstream::egress::EGRESS_BLOCKED;
 
 /// Extra content-coded bytes held beyond the decoded bytes the signatures
@@ -87,6 +104,241 @@ pub const MAX_TRACKED_HOSTS: usize = 4096;
 
 /// Most hosts the first-challenge advice remembers.
 const MAX_ADVISED_HOSTS: usize = 4096;
+
+/// Persistent control that disables automatic fingerprint changes.
+///
+/// Config applies at engine start, so a notice always says that a restart
+/// completes the undo instead of implying the live override disappeared.
+pub const AUTO_IMPERSONATE_OFF: &str = "teapot config set challenge.auto-impersonate false";
+
+/// What the first challenged native response did about its host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SwitchOutcome {
+    /// The audited runtime override was installed.
+    Switched,
+    /// The engagement config disabled automatic switching.
+    Disabled,
+    /// This binary has no impersonate backend.
+    Unavailable,
+    /// Scope no longer covered the host when the response arrived.
+    OutOfScope,
+    /// The audit row could not be accepted, so the mutation was refused.
+    AuditUnavailable,
+}
+
+/// Operator-visible result of the first challenged native response.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SwitchNotice {
+    /// Canonical challenged host.
+    pub host: String,
+    /// Matched challenge vendor.
+    pub vendor: String,
+    /// The action (or fail-closed reason).
+    pub outcome: SwitchOutcome,
+    /// Exact persistent undo command when a switch occurred.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undo: Option<String>,
+}
+
+impl SwitchNotice {
+    /// Whether a retry may use the newly selected backend.
+    #[must_use]
+    pub const fn switched(&self) -> bool {
+        matches!(self.outcome, SwitchOutcome::Switched)
+    }
+
+    /// One truthful line for CLI and TUI envelopes.
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self.outcome {
+            SwitchOutcome::Switched => format!(
+                "{} is behind {} bot protection; teapot now presents a browser fingerprint with the impersonate backend. Undo: `{AUTO_IMPERSONATE_OFF}`, then restart the engine (the live override remains until restart)",
+                self.host, self.vendor
+            ),
+            SwitchOutcome::Disabled => format!(
+                "{} is behind {} bot protection; the host stayed on native because `challenge.auto-impersonate` is false",
+                self.host, self.vendor
+            ),
+            SwitchOutcome::Unavailable => format!(
+                "{} is behind {} bot protection; the host stayed on native because this build lacks the impersonate backend",
+                self.host, self.vendor
+            ),
+            SwitchOutcome::OutOfScope => format!(
+                "{} is behind {} bot protection; the host stayed on native because it is no longer in scope",
+                self.host, self.vendor
+            ),
+            SwitchOutcome::AuditUnavailable => format!(
+                "{} is behind {} bot protection; the host stayed on native because the backend change could not be recorded in the audit log",
+                self.host, self.vendor
+            ),
+        }
+    }
+}
+
+/// The command-envelope advice shared by direct sends and every job command.
+#[must_use]
+pub fn switch_advice(notice: &SwitchNotice) -> Advice {
+    let mut advice = Advice::new(AdviceLevel::Warn, "challenge-backend", notice.message());
+    if let Some(undo) = &notice.undo {
+        advice = advice.with_command(undo);
+    }
+    advice
+}
+
+type PassNow = dyn Fn() -> Option<PassInForce> + Send + Sync;
+
+/// Persists the automatic switch authorization before the live backend can
+/// change. Implementations must resolve `Ok` only after the row is committed,
+/// not merely accepted by an in-memory queue.
+pub trait SwitchAudit: Send + Sync {
+    /// Writes and durably acknowledges `record`.
+    fn write_committed<'a>(
+        &'a self,
+        record: &'a AuditRecord,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AuditError>> + Send + 'a>>;
+}
+
+/// Authorizes, audits and installs the first challenge-triggered runtime
+/// backend override. Clones share the once-per-host table.
+#[derive(Clone)]
+pub struct ChallengeSwitcher {
+    config: ChallengeConfig,
+    backends: Arc<BackendChoice>,
+    scope: ScopeSnapshot,
+    audit: Arc<dyn SwitchAudit>,
+    pass: Arc<PassNow>,
+    clock: SharedClock,
+    attempted: Arc<Mutex<HashSet<String>>>,
+}
+
+impl std::fmt::Debug for ChallengeSwitcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChallengeSwitcher")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ChallengeSwitcher {
+    /// Builds one engine-lifetime switcher. `pass` is read immediately before
+    /// its internal audit row is committed.
+    #[must_use]
+    pub fn new(
+        config: ChallengeConfig,
+        backends: Arc<BackendChoice>,
+        scope: ScopeSnapshot,
+        audit: Arc<dyn SwitchAudit>,
+        pass: Arc<PassNow>,
+        clock: SharedClock,
+    ) -> Self {
+        Self {
+            config,
+            backends,
+            scope,
+            audit,
+            pass,
+            clock,
+            attempted: Arc::default(),
+        }
+    }
+
+    /// Acts only on the first challenged response observed from `host` on
+    /// the native backend. The audit row must be committed before the
+    /// in-memory override is mutated, and live scope is then revalidated and
+    /// held fixed through that mutation.
+    #[must_use]
+    pub async fn consider(
+        &self,
+        host: &str,
+        vendor: &str,
+        backend: Option<UpstreamBackend>,
+        flow: Option<FlowId>,
+    ) -> Option<SwitchNotice> {
+        if backend != Some(UpstreamBackend::Native) {
+            return None;
+        }
+        let canonical = canonicalize_server_name(host.as_bytes()).ok()?;
+        let key = match &canonical {
+            teapot_core::names::canonical::WireHost::Name(name) => name.as_str().to_owned(),
+            teapot_core::names::canonical::WireHost::Address(address) => {
+                address.to_canonical().to_string()
+            }
+            _ => return None,
+        };
+        {
+            let mut attempted = self
+                .attempted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if attempted.contains(&key) || attempted.len() >= MAX_ADVISED_HOSTS {
+                return None;
+            }
+            attempted.insert(key.clone());
+        }
+
+        let notice = |outcome| SwitchNotice {
+            host: key.clone(),
+            vendor: vendor.to_owned(),
+            outcome,
+            undo: matches!(outcome, SwitchOutcome::Switched)
+                .then(|| AUTO_IMPERSONATE_OFF.to_owned()),
+        };
+        if !self.scope.current().covers_host(&canonical) {
+            return Some(notice(SwitchOutcome::OutOfScope));
+        }
+        if !self.config.auto_impersonate {
+            return Some(notice(SwitchOutcome::Disabled));
+        }
+        if teapot_impersonate::availability().is_err() {
+            return Some(notice(SwitchOutcome::Unavailable));
+        }
+
+        let record = teapot_api::registry::AuditRecord {
+            at: self.clock.now_utc(),
+            command: "challenge.auto-impersonate".to_owned(),
+            client: Client::new(ClientKind::Engine),
+            args: json!({
+                "host": key,
+                "vendor": vendor,
+                "from": "native",
+                "to": "impersonate",
+                "phase": "durable-switch-request",
+                "requires": "live-scope-and-native-revalidation",
+                "flow": flow.map(|id| id.0),
+                "undo": AUTO_IMPERSONATE_OFF,
+            }),
+            destructive: Destructive::Reversible,
+            confirmation: Confirmation::None,
+            pass: (self.pass)(),
+            exit: Exit::Success,
+            reason: None,
+        };
+        if let Err(error) = self.audit.write_committed(&record).await {
+            tracing::warn!(host = %host, error = %error, "automatic backend switch refused because its audit row was not committed");
+            return Some(notice(SwitchOutcome::AuditUnavailable));
+        }
+
+        // The durable wait above holds no backend, scope, or credential-
+        // emission lock. Under the backend/emission locks, take a live scope
+        // guard and return it as the authorization proof. BackendChoice holds
+        // that guard through insertion, so a concurrent scope removal must be
+        // wholly before the check (and refuse) or after the override exists.
+        let scope_host = canonical.clone();
+        match self.backends.impersonate_if_native(canonical, || {
+            let scope = self.scope.lock_current();
+            if scope.covers_host(&scope_host) {
+                Ok(scope)
+            } else {
+                Err(())
+            }
+        }) {
+            Ok(true) => Some(notice(SwitchOutcome::Switched)),
+            Ok(false) => None,
+            Err(()) => Some(notice(SwitchOutcome::OutOfScope)),
+        }
+    }
+}
 
 /// Why a response is blocked rather than an answer to compare (plan 9.4,
 /// 9.5): the one blocked class every job and sender uses.
@@ -309,14 +561,14 @@ impl Challenges {
     }
 }
 
-/// The advice on the first challenge from a host (bn-175c): what it is and
-/// what teapot does about it in this version.
+/// Detection-only advice for a challenged send that has no job authority to
+/// change the backend.
 #[must_use]
 pub fn first_challenge_advice(host: &str, vendor: &str) -> String {
     format!(
         "{host} is behind {vendor} bot protection and answered with a challenge, not the page; \
-         the flow is tagged `challenge` and jobs count it as blocked. Presenting a browser \
-         fingerprint (impersonate) and capturing a clearance arrive in a later version"
+         the flow is tagged `challenge`. This ordinary replay stays on the native backend; \
+         automatic browser-fingerprint switching is limited to authorized job requests"
     )
 }
 

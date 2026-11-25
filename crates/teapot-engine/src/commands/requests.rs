@@ -441,6 +441,9 @@ fn reply(
         out = out.advise(withheld_advice(used, w, &show(destination)));
     }
     for hop in &replayed.hops {
+        if let Some(notice) = &hop.challenge_notice {
+            out = out.advise(crate::challenge::switch_advice(notice));
+        }
         if let crate::replay::Outcome::Unknown { .. } | crate::replay::Outcome::Stopped { .. } =
             &hop.outcome
         {
@@ -771,6 +774,8 @@ mod tests {
             sent_bytes_known: false,
             elapsed: std::time::Duration::ZERO,
             tags: vec![crate::replay::WIRE_UNKNOWN_TAG.to_owned()],
+            upstream_backend: None,
+            challenge_notice: None,
             clearance: false,
             blocked: None,
             location: None,

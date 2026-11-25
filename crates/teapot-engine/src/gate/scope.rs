@@ -83,7 +83,7 @@
 //! Owner: bn-1xl.
 
 use std::borrow::Cow;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 
 use teapot_api::registry::{Advice, CommandError};
 use teapot_core::flow::{
@@ -135,6 +135,12 @@ impl ScopeSnapshot {
     #[must_use]
     pub fn current(&self) -> Arc<Scope> {
         Arc::clone(&self.slot.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Holds the live scope fixed while a caller makes and applies one
+    /// security-sensitive decision. Scope replacement waits for this guard.
+    pub(crate) fn lock_current(&self) -> RwLockReadGuard<'_, Arc<Scope>> {
+        self.slot.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Puts `scope` in force from the next check on, and returns the scope it

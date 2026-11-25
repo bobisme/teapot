@@ -31,6 +31,7 @@ use teapot_store::macros::MacroDir;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use super::jobs::challenge_result;
 use super::session_flag::Chosen;
 use crate::engine::EngineCtx;
 use crate::jobs::JobSpec;
@@ -390,7 +391,7 @@ async fn run(ctx: &EngineCtx, args: MacrosRunArgs) -> Result<Reply<MacroRun>, Co
         if let Some(late) = row.advice(ended.id) {
             error = error.with_advice(late);
         }
-        return Err(error);
+        return challenge_result(ctx, ended.id, Err(error));
     }
     let ended = job.finish(stored);
     let mut reply = Reply::new(result);
@@ -407,7 +408,7 @@ async fn run(ctx: &EngineCtx, args: MacrosRunArgs) -> Result<Reply<MacroRun>, Co
     if let Some(flow) = outcome.steps.iter().rev().find_map(|s| s.flow) {
         reply = reply.next(format!("teapot flows show {}", flow.0));
     }
-    Ok(reply)
+    challenge_result(ctx, ended.id, Ok(reply))
 }
 
 impl Handler<EngineCtx> for MacrosRun {

@@ -996,7 +996,7 @@ async fn replay(
         reply = reply.advise(withheld_advice(&chosen.used, w, &destination));
     }
     let reply = relogin_advice(reply, &chosen.used);
-    let reply = challenge_advice(ctx, &batch, resolved_advice(reply, sel, id));
+    let reply = challenge_advice(&ctx.challenges, &batch, resolved_advice(reply, sel, id));
     Ok(send_advice(reply, ended_by, id))
 }
 
@@ -1032,25 +1032,41 @@ fn default_replaces_cookie(
     }
 }
 
-/// bn-175c: on the first challenge from a host (per engine run), say the
-/// host is behind its vendor and what is not done about it yet.
+/// bn-1mm4: show the first-challenge backend action in the same command
+/// envelope the CLI and TUI render.
 fn challenge_advice(
-    ctx: &EngineCtx,
+    challenges: &crate::challenge::Challenges,
     batch: &Batch,
     mut reply: Reply<FlowReplayed>,
 ) -> Reply<FlowReplayed> {
+    for advice in batch_challenge_advices(challenges, batch) {
+        reply = reply.advise(advice);
+    }
+    reply
+}
+
+/// Backend-action advice for eligible job sends, or the original first-host
+/// detection-only advice for ordinary replay sends. Detection never calls the
+/// switcher and therefore cannot mutate backend state.
+fn batch_challenge_advices(
+    challenges: &crate::challenge::Challenges,
+    batch: &Batch,
+) -> Vec<Advice> {
+    let mut advice = Vec::new();
     for hop in batch.sent.iter().flat_map(|r| r.hops.iter()) {
-        if let Some(crate::challenge::Blocked::Challenge { vendor, .. }) = &hop.blocked
-            && ctx.challenges.first_from(&hop.destination.host)
+        if let Some(notice) = &hop.challenge_notice {
+            advice.push(crate::challenge::switch_advice(notice));
+        } else if let Some(crate::challenge::Blocked::Challenge { vendor, .. }) = &hop.blocked
+            && challenges.first_from(&hop.destination.host)
         {
-            reply = reply.advise(Advice::new(
+            advice.push(Advice::new(
                 AdviceLevel::Warn,
                 "challenge",
                 crate::challenge::first_challenge_advice(&hop.destination.host, vendor),
             ));
         }
     }
-    reply
+    advice
 }
 
 impl Handler<EngineCtx> for FlowsReplay {
@@ -1093,6 +1109,8 @@ mod wire_evidence_tests {
             sent_bytes_known: false,
             elapsed: std::time::Duration::ZERO,
             tags: vec![crate::replay::WIRE_UNKNOWN_TAG.to_owned()],
+            upstream_backend: None,
+            challenge_notice: None,
             clearance: false,
             blocked: None,
             location: None,
@@ -1124,5 +1142,38 @@ mod wire_evidence_tests {
         let error = unfinished(&batch, &[]).expect("unknown outcome exits nonzero");
         assert!(error.message().contains("physical byte count unknown"));
         assert!(!error.message().contains("0 bytes"), "{error:?}");
+    }
+
+    #[test]
+    fn ordinary_replay_keeps_first_detection_advice_without_a_switch_notice() {
+        let mut hop = unknown_wire_hop();
+        hop.blocked = Some(crate::challenge::Blocked::Challenge {
+            vendor: "cloudflare".to_owned(),
+            signature: "cf-mitigated".to_owned(),
+        });
+        let batch = Batch {
+            sent: vec![crate::replay::Replayed {
+                hops: vec![hop],
+                follow_refused: None,
+            }],
+            ended_by: None,
+        };
+        let challenges = crate::challenge::Challenges::bundled(
+            teapot_store::config::challenge::ChallengeConfig::default(),
+        );
+
+        let advice = batch_challenge_advices(&challenges, &batch);
+        assert_eq!(advice.len(), 1);
+        assert_eq!(advice[0].kind, "challenge");
+        assert!(advice[0].message.contains("behind cloudflare"));
+        assert_eq!(advice[0].command, None, "detection is not a mutation");
+        assert!(
+            batch.sent[0].hops[0].challenge_notice.is_none(),
+            "ordinary replay must not gain switch authority"
+        );
+        assert!(
+            batch_challenge_advices(&challenges, &batch).is_empty(),
+            "detection advice remains first-per-host"
+        );
     }
 }

@@ -56,7 +56,7 @@ use super::flows::shell_word;
 use super::projects::{ProjectCtx, existing};
 use crate::clock::{Clock as _, SharedClock};
 use crate::engine::EngineCtx;
-use crate::jobs::{ActiveJob, JobCounters, Jobs};
+use crate::jobs::{ActiveJob, ChallengeNotices, JobCounters, Jobs};
 use crate::stop::{JobId, ScriptStop, StopController};
 
 /// How often `jobs stop` looks whether the job ended.
@@ -100,6 +100,125 @@ impl JobsCtx for EngineCtx {
             clock: &self.clock,
         })
     }
+}
+
+/// Adds every automatic backend decision retained by job `id` to the same
+/// response envelope the CLI and TUI render.
+///
+/// Offline readers have no live engine state; the notices also remain in the
+/// stored job result.
+pub fn challenge_advice<T>(ctx: &impl JobsCtx, id: u64, mut reply: Reply<T>) -> Reply<T> {
+    for advice in challenge_advices(ctx, id) {
+        reply = reply.advise(advice);
+    }
+    reply
+}
+
+/// Adds retained automatic-backend decisions to an error envelope too.
+#[must_use]
+pub fn challenge_error(ctx: &impl JobsCtx, id: u64, mut error: CommandError) -> CommandError {
+    for advice in challenge_advices(ctx, id) {
+        error = error.with_advice(advice);
+    }
+    error
+}
+
+/// Finalizes either result of a command which observed work in job `id`.
+/// This is the shared success/error boundary for job entry points.
+///
+/// # Errors
+///
+/// Returns the command's original error with every retained challenge
+/// decision and any truncation count added to its envelope.
+pub fn challenge_result<T>(
+    ctx: &impl JobsCtx,
+    id: u64,
+    result: Result<Reply<T>, CommandError>,
+) -> Result<Reply<T>, CommandError> {
+    match result {
+        Ok(reply) => Ok(challenge_advice(ctx, id, reply)),
+        Err(error) => Err(challenge_error(ctx, id, error)),
+    }
+}
+
+fn challenge_advices(ctx: &impl JobsCtx, id: u64) -> Vec<Advice> {
+    let summary = ctx.live().map_or_else(
+        || stored_challenge_summary(ctx, id),
+        |live| {
+            let live = live.jobs.challenge_notice_summary(id);
+            if live.notices.is_empty() && live.dropped == 0 {
+                stored_challenge_summary(ctx, id)
+            } else {
+                live
+            }
+        },
+    );
+    let mut advice: Vec<Advice> = summary
+        .notices
+        .iter()
+        .map(crate::challenge::switch_advice)
+        .collect();
+    if let Some(overflow) = challenge_overflow_advice(summary.dropped, summary.dropped_switched) {
+        advice.push(overflow);
+    }
+    advice
+}
+
+fn stored_challenge_summary(ctx: &impl JobsCtx, id: u64) -> ChallengeNotices {
+    let Some(result) = open_store(ctx)
+        .ok()
+        .and_then(|conn| store::get(&conn, id).ok().flatten())
+        .and_then(|row| row.result)
+        .and_then(|value| value.as_object().cloned())
+    else {
+        return ChallengeNotices::default();
+    };
+    let mut notices: Vec<crate::challenge::SwitchNotice> = result
+        .get("challenge_notices")
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default();
+    for notice in &mut notices {
+        notice.undo = notice
+            .switched()
+            .then(|| crate::challenge::AUTO_IMPERSONATE_OFF.to_owned());
+    }
+    ChallengeNotices {
+        notices,
+        dropped: result
+            .get("challenge_notices_dropped")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        dropped_switched: result
+            .get("challenge_notices_dropped_switched")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+    }
+}
+
+fn challenge_overflow_advice(dropped: u64, dropped_switched: bool) -> Option<Advice> {
+    (dropped > 0).then(|| {
+        let message = if dropped_switched {
+            format!(
+                "{dropped} additional challenge backend decision(s) were omitted from this bounded result; at least one omitted decision switched a backend and every successful switch remains in the audit log. Undo all automatic fingerprint changes: `{}`, then restart the engine",
+                crate::challenge::AUTO_IMPERSONATE_OFF
+            )
+        } else {
+            format!(
+                "{dropped} additional challenge backend decision(s) were omitted from this bounded result; none of the omitted decisions switched a backend"
+            )
+        };
+        let advice = Advice::new(
+            AdviceLevel::Warn,
+            "challenge-backend-truncated",
+            message,
+        );
+        if dropped_switched {
+            advice.with_command(crate::challenge::AUTO_IMPERSONATE_OFF)
+        } else {
+            advice
+        }
+    })
 }
 
 /// `text` fit for a message: control characters escaped, clipped.
@@ -666,3 +785,113 @@ macro_rules! handlers {
 
 handlers!(Offline);
 handlers!(EngineCtx);
+
+#[cfg(test)]
+mod challenge_tests {
+    use super::*;
+
+    #[test]
+    fn overflow_advice_is_explicit_and_keeps_the_exact_undo() {
+        assert!(challenge_overflow_advice(0, false).is_none());
+        let no_switch = challenge_overflow_advice(7, false).expect("overflow advice");
+        assert!(no_switch.command.is_none());
+        assert!(
+            no_switch
+                .message
+                .contains("none of the omitted decisions switched")
+        );
+        let advice = challenge_overflow_advice(7, true).expect("overflow advice");
+        assert_eq!(advice.kind, "challenge-backend-truncated");
+        assert!(advice.message.contains("7 additional"));
+        assert!(
+            advice
+                .message
+                .contains("at least one omitted decision switched")
+        );
+        assert_eq!(
+            advice.command.as_deref(),
+            Some(crate::challenge::AUTO_IMPERSONATE_OFF)
+        );
+    }
+
+    #[test]
+    fn offline_job_status_recovers_dropped_switch_undo_from_the_store() {
+        let tmp = tempfile::tempdir().expect("project");
+        let dir = ProjectDir::new(tmp.path());
+        let acquired = dir.acquire("challenge-status-test").expect("project store");
+        let conn = open::open_write(&dir, &acquired.lock).expect("writer");
+        let fixed_time = OffsetDateTime::from_unix_timestamp(1_790_000_000)
+            .expect("fixed deterministic timestamp");
+        store::insert(
+            &conn,
+            &teapot_store::jobs::NewJob {
+                id: 41,
+                kind: "scan".to_owned(),
+                instance: "previous-engine".to_owned(),
+                started_at: fixed_time,
+                session: None,
+                scope: serde_json::json!([]),
+                settings: serde_json::json!({}),
+                pass: None,
+                max_requests: None,
+                max_time: None,
+            },
+        )
+        .expect("start row");
+        store::finish(
+            &conn,
+            41,
+            &teapot_store::jobs::JobEnd {
+                state: JobState::Completed,
+                ended_at: fixed_time,
+                reason: None,
+                result: serde_json::json!({
+                    "challenge_notices_dropped": 1,
+                    "challenge_notices_dropped_switched": true,
+                    "challenge_notices_dropped_undo": crate::challenge::AUTO_IMPERSONATE_OFF,
+                }),
+                counters: JobCounters::default(),
+            },
+        )
+        .expect("finish row");
+        drop(conn);
+        drop(acquired);
+
+        let ctx = Offline::new(Some(tmp.path().to_owned()));
+        let reply = challenge_advice(&ctx, 41, Reply::new(()));
+        let advice = reply.advice.last().expect("persisted overflow advice");
+        assert_eq!(advice.kind, "challenge-backend-truncated");
+        assert_eq!(
+            advice.command.as_deref(),
+            Some(crate::challenge::AUTO_IMPERSONATE_OFF)
+        );
+    }
+
+    #[test]
+    fn every_eligible_job_command_uses_the_shared_finalizer() {
+        for (name, source, results, errors) in [
+            ("macros run", include_str!("macros_run.rs"), 2, 0),
+            ("macros verify", include_str!("macros_verify.rs"), 2, 3),
+            (
+                "flows replay --macro",
+                include_str!("flows_replay_macro.rs"),
+                1,
+                1,
+            ),
+            ("authz compare", include_str!("authz_compare.rs"), 2, 1),
+            ("flows minimise", include_str!("flows_minimise.rs"), 1, 0),
+            ("crawl start", include_str!("crawl.rs"), 1, 3),
+            ("fuzz start", include_str!("fuzz.rs"), 1, 2),
+            ("scan start", include_str!("scan.rs"), 2, 2),
+        ] {
+            assert!(
+                source.matches("challenge_result(").count() >= results,
+                "{name} must finalize every post-job success/error result"
+            );
+            assert!(
+                source.matches("challenge_error(").count() >= errors,
+                "{name} must decorate implicit post-job error exits"
+            );
+        }
+    }
+}
