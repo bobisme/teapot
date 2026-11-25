@@ -1,0 +1,8 @@
+---
+source: crates/teapot/tests/cli/intercept.rs
+expression: resumed
+---
+direction   response
+decision    edited
+status      200
+body_bytes  7

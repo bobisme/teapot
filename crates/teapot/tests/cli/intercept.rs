@@ -24,11 +24,13 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use teapot_api::commands::intercept::QueueResumeReceipt;
 
 use crate::exit_codes::{code, stderr, stdout};
 
 /// Hang guard for one wait.
 const GUARD: Duration = Duration::from_secs(45);
+const ORIGIN_REPLY: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
 
 struct World {
     tmp: tempfile::TempDir,
@@ -208,8 +210,16 @@ fn envelope(args: &[&str], out: &Output, want: i32) -> Value {
 /// An HTTP origin on loopback: each request it reads whole (head and a
 /// `Content-Length` body) goes to the channel, and it answers `200 ok`.
 fn origin() -> (SocketAddr, mpsc::Receiver<Vec<u8>>) {
+    origin_responding(ORIGIN_REPLY.to_vec())
+}
+
+fn origin_responding(response: Vec<u8>) -> (SocketAddr, mpsc::Receiver<Vec<u8>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
+    (addr, serve_origin(listener, response))
+}
+
+fn serve_origin(listener: TcpListener, response: Vec<u8>) -> mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -234,14 +244,13 @@ fn origin() -> (SocketAddr, mpsc::Receiver<Vec<u8>>) {
                     Ok(n) => seen.extend_from_slice(&buf[..n]),
                 }
             }
-            let _ =
-                s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok");
+            let _ = s.write_all(&response);
             if tx.send(seen).is_err() {
                 return;
             }
         }
     });
-    (addr, rx)
+    rx
 }
 
 /// Sends `request` through the proxy on a thread; the reply arrives on the
@@ -417,7 +426,187 @@ fn help_says_how_to_edit_and_how_to_wait() {
     }
 }
 
+#[test]
+fn whole_message_input_failures_hide_file_operands_in_all_formats() {
+    const PARENT: &str = "sentinel-private-parent-b5q7t9x3s6p2h4cz8vnm5rj";
+    const FILE: &str = "sentinel-private-file-4n7bj3p5s9m2x8k6zq5cthv";
+    const BODY: &str = "sentinel-private-input-bytes-8h5k4s7v3z6d2x9qmn";
+    let w = World::new();
+    w.start();
+    let parent = w.root().join(PARENT);
+    fs::create_dir(&parent).expect("private directory");
+    let input = |name: &str| parent.join(format!("{FILE}-{name}"));
+    fs::create_dir(input("directory")).expect("directory operand");
+    let large = fs::File::create(input("oversize")).expect("large input");
+    large
+        .set_len(teapot_api::commands::intercept::MAX_INPUT_BYTES as u64 + 1)
+        .expect("extend input past the limit");
+    fs::write(input("utf8"), [BODY.as_bytes(), b"\xff"].concat()).expect("invalid UTF-8");
+
+    for (flag, label) in [
+        ("--request", "request input file"),
+        ("--response", "response input file"),
+    ] {
+        for format in ["text", "pretty", "json"] {
+            for (name, reason, detail) in [
+                ("missing", "input-unreadable", "No such file or directory"),
+                ("directory", "input-unreadable", "Is a directory"),
+                ("oversize", "input-too-large", "is longer than"),
+                ("utf8", "input-not-utf8", "is not UTF-8 text"),
+            ] {
+                let path = input(name);
+                let out = w.run(&[
+                    "intercept",
+                    "queue",
+                    "resume",
+                    "1",
+                    flag,
+                    path.to_str().expect("input path"),
+                    "--format",
+                    format,
+                ]);
+                let error = stderr(&out);
+                assert_eq!(code(&out), 1, "{error}");
+                assert_eq!(stdout(&out), "");
+                assert!(error.contains(label) && error.contains(detail), "{error}");
+                assert!(error.contains(reason), "{error}");
+                for secret in [PARENT, FILE, BODY, "sentinel-private-"] {
+                    assert!(!error.contains(secret), "file input leaked in {format}");
+                }
+                assert!(error.len() < 512, "{error}");
+                if format == "json" {
+                    let value = envelope(&["queue resume"], &out, 1);
+                    assert_eq!(value["error"]["reason"], reason);
+                    assert!(value["error"].get("fix").is_none());
+                    assert_eq!(value["advice"], serde_json::json!([]));
+                } else {
+                    assert!(!error.contains("Fix:") && !error.contains("Next:"));
+                }
+            }
+        }
+    }
+    w.stop_engine();
+    w.assert_no_leftovers();
+}
+
 // ---------------------------------------------------------- with an engine
+
+fn assert_wire_refusal(out: &Output, format: &str, reason: &str, fix: &str) {
+    let error = stderr(out);
+    assert_eq!(code(out), 4, "{error}");
+    assert_eq!(stdout(out), "");
+    assert!(
+        !error.contains("sentinel-extra-wire-host"),
+        "wire authority leaked in {format}"
+    );
+    assert!(error.len() < 1024, "{error}");
+    assert!(!error.contains("scope add"), "{error}");
+    assert!(error.contains(reason), "{error}");
+    if format == "json" {
+        let value = envelope(&["queue resume"], out, 4);
+        assert_eq!(value["error"]["reason"], reason);
+        let advice = value["advice"].as_array().expect("advice");
+        assert!(advice.iter().any(|a| a["type"] == "still-paused"));
+        let next = advice.iter().find(|a| a["type"] == "next");
+        if reason == "out-of-scope" {
+            assert_eq!(value["error"]["fix"], fix);
+            assert_eq!(next.expect("next")["command"], fix);
+        } else {
+            assert!(next.is_none(), "{value:#}");
+        }
+    } else if reason == "out-of-scope" {
+        assert!(error.contains(&format!("Fix: {fix}")), "{error}");
+    }
+}
+
+#[test]
+fn queue_resume_wire_host_refusals_keep_the_route_and_hide_header_values() {
+    const SECRET: &str = "sentinel-extra-wire-host-6m7sz2f8pj3k5bx4dv9q";
+    let w = World::new();
+    let proxy = w.start();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    listener.set_nonblocking(true).expect("nonblocking origin");
+    let origin = listener.local_addr().expect("origin");
+    let host = origin.ip().to_string();
+    w.json(&["scope", "add", &host], 0);
+    w.json(&["intercept", "rules", "add", &format!("host:{host}")], 0);
+    let reply = send_via(&proxy, get(origin, "/original"));
+    let paused = wait_paused(&w);
+    assert_eq!(paused["destination"], format!("http://{origin}"));
+    let id = paused["id"].as_u64().expect("id").to_string();
+    let show_args = ["intercept", "queue", "show", &id];
+    let baseline = w.json(&show_args, 0);
+    let original_head = baseline["held"]["request_head"]
+        .as_str()
+        .expect("captured request head");
+    let fix = w.printed("teapot intercept queue resume --help");
+
+    for (suffix, reason) in [
+        ("example.test", "out-of-scope"),
+        ("example.test.", "name-not-canonical"),
+    ] {
+        // Keep the absolute target and the first Host. Only the additional
+        // wire authority changes, so it must never become a scope-add hint.
+        fs::write(
+            w.root().join("edited.http"),
+            format!(
+                "GET http://{origin}/original HTTP/1.1\r\nHost: {origin}\r\nHost: {SECRET}.{suffix}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .expect("edit");
+        for format in ["text", "pretty", "json"] {
+            for mode in [None, Some("--dry-run")] {
+                let args: Vec<_> = [
+                    "intercept",
+                    "queue",
+                    "resume",
+                    &id,
+                    "--request",
+                    "edited.http",
+                    "--format",
+                    format,
+                ]
+                .into_iter()
+                .chain(mode)
+                .collect();
+                assert_wire_refusal(&w.run(&args), format, reason, &fix);
+                assert_eq!(
+                    listener.accept().expect_err("refusal dialed origin").kind(),
+                    std::io::ErrorKind::WouldBlock,
+                );
+                assert!(reply.try_recv().is_err(), "refusal answered the client");
+            }
+        }
+    }
+    let still = w.json(&show_args, 0);
+    assert_eq!(still["held"]["request_head"], original_head);
+    assert_eq!(still["held"]["destination"], format!("http://{origin}"));
+    listener.set_nonblocking(false).expect("blocking origin");
+    let received = serve_origin(listener, ORIGIN_REPLY.to_vec());
+    let forwarded = w.json(&["intercept", "queue", "resume", &id], 0);
+    assert_eq!(forwarded["resumed"]["decision"], "forwarded");
+    assert_eq!(
+        forwarded["resumed"]["destination"],
+        format!("http://{origin}")
+    );
+    let request = received
+        .recv_timeout(GUARD)
+        .expect("request at original origin");
+    let request = String::from_utf8(request).expect("original request text");
+    assert!(
+        request.starts_with("GET /original HTTP/1.1\r\n"),
+        "{request}"
+    );
+    assert!(!request.contains(SECRET));
+    assert!(
+        reply
+            .recv_timeout(GUARD)
+            .expect("reply")
+            .starts_with("HTTP/1.1 200")
+    );
+    w.stop_engine();
+    w.assert_no_leftovers();
+}
 
 #[test]
 #[allow(
@@ -538,12 +727,8 @@ fn an_agent_intercepts_edits_and_resumes_a_request_with_json_only() {
         0,
     );
     assert_eq!(dry["resumed"]["decision"], "would-send-edited", "{dry:#}");
-    let would = dry["resumed"]["request"].as_str().expect("request");
-    assert!(would.ends_with(r#"{"qty":-1}"#), "{would}");
-    assert!(
-        would.to_ascii_lowercase().contains("content-length: 10"),
-        "{would}"
-    );
+    assert_eq!(dry["resumed"]["body_bytes"], 10, "{dry:#}");
+    assert!(received.try_recv().is_err(), "a dry run sent the request");
     let still = w.json(&["intercept", "queue", "list"], 0);
     assert_eq!(
         still["queue"][0]["id"].as_u64(),
@@ -558,6 +743,7 @@ fn an_agent_intercepts_edits_and_resumes_a_request_with_json_only() {
     );
     assert_eq!(resumed["resumed"]["decision"], "edited", "{resumed:#}");
     assert_eq!(resumed["resumed"]["flow"], flow);
+    assert_eq!(resumed["resumed"]["body_bytes"], 10);
     let got = received
         .recv_timeout(GUARD)
         .expect("the edited request reached the origin");
@@ -626,6 +812,8 @@ fn an_agent_intercepts_edits_and_resumes_a_request_with_json_only() {
     let id = wait_paused(&w)["id"].as_u64().expect("id").to_string();
     let resumed = w.json(&["intercept", "queue", "resume", &id], 0);
     assert_eq!(resumed["resumed"]["decision"], "forwarded", "{resumed:#}");
+    assert_eq!(resumed["resumed"]["status"], Value::Null);
+    assert_eq!(resumed["resumed"]["body_bytes"], Value::Null);
     let got = String::from_utf8_lossy(&received.recv_timeout(GUARD).expect("sent")).into_owned();
     assert!(got.ends_with(r#"{"qty":4}"#), "{got}");
     assert!(
@@ -812,7 +1000,7 @@ fn an_agent_edits_a_paused_response_and_the_client_gets_exactly_that() {
         );
     }
 
-    // --dry-run shows the response and leaves it paused.
+    // --dry-run reports the edited response's status and length and leaves it paused.
     let edited =
         "HTTP/1.1 418 I'm a teapot\r\nX-Edited: yes\r\nContent-Length: 999\r\n\r\nshort and stout";
     let dry = |text: &str| {
@@ -846,15 +1034,8 @@ fn an_agent_edits_a_paused_response_and_the_client_gets_exactly_that() {
     };
     let dry = dry(edited);
     assert_eq!(dry["resumed"]["decision"], "would-send-edited", "{dry:#}");
-    let would = dry["resumed"]["response"].as_str().expect("response");
-    assert!(would.starts_with("HTTP/1.1 418 "), "{would}");
-    assert!(would.ends_with("short and stout"), "{would}");
-    assert!(
-        would
-            .to_ascii_lowercase()
-            .contains("content-length: 15\r\n"),
-        "{would}"
-    );
+    assert_eq!(dry["resumed"]["status"], 418, "{dry:#}");
+    assert_eq!(dry["resumed"]["body_bytes"], 15, "{dry:#}");
     assert!(reply.try_recv().is_err(), "a dry run answered the client");
     let still = w.json(&["intercept", "queue", "list"], 0);
     assert_eq!(
@@ -890,6 +1071,14 @@ fn an_agent_edits_a_paused_response_and_the_client_gets_exactly_that() {
         0,
     );
     assert_eq!(resumed["resumed"]["decision"], "edited", "{resumed:#}");
+    assert_eq!(resumed["resumed"]["status"], dry["resumed"]["status"]);
+    assert_eq!(
+        resumed["resumed"]["body_bytes"],
+        dry["resumed"]["body_bytes"]
+    );
+    let schema = w.json(&["schema", "intercept", "queue", "resume"], 0);
+    let errors = crate::json_schema::check(&schema["schema"]["result"], &resumed);
+    assert!(errors.is_empty(), "{errors:?}");
     let got = reply.recv_timeout(GUARD).expect("reply");
     assert!(got.starts_with("HTTP/1.1 418 I'm a teapot\r\n"), "{got}");
     assert!(got.contains("X-Edited: yes\r\n"), "{got}");
@@ -934,7 +1123,7 @@ fn an_agent_edits_a_paused_response_and_the_client_gets_exactly_that() {
     let reply = send_via(&proxy, get(origin, "/again"));
     let id = wait_paused(&w)["id"].as_u64().expect("id").to_string();
     received.recv_timeout(GUARD).expect("sent");
-    let resumed = w.json(
+    let resumed = w.text(
         &[
             "intercept",
             "queue",
@@ -944,10 +1133,13 @@ fn an_agent_edits_a_paused_response_and_the_client_gets_exactly_that() {
             "X-Mine: 1",
             "--body",
             "changed",
+            "--fields",
+            "direction,decision,status,body_bytes",
+            "--quiet",
         ],
         0,
     );
-    assert_eq!(resumed["resumed"]["decision"], "edited", "{resumed:#}");
+    insta::assert_snapshot!("resumed-edited-response", resumed);
     let got = reply.recv_timeout(GUARD).expect("reply");
     assert!(got.starts_with("HTTP/1.1 200 OK\r\n"), "{got}");
     assert!(got.contains("X-Mine: 1\r\n"), "{got}");
@@ -989,6 +1181,153 @@ fn an_agent_edits_a_paused_response_and_the_client_gets_exactly_that() {
             .starts_with("HTTP/1.1 502")
     );
 
+    w.stop_engine();
+    w.assert_no_leftovers();
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one live engine exercises both sides and both output formats"
+)]
+fn queue_resume_receipts_keep_captured_secrets_out_of_output() {
+    const COOKIE: &str = "sentinel-cookie-6k7j";
+    const AUTH: &str = "sentinel-authorization-2v9m";
+    const BODY: &str = "sentinel_body_r4h8";
+    const TARGET: &str = "sentinel-target-d3n5";
+    let assert_clean = |output: &str| {
+        for secret in [COOKIE, AUTH, BODY, TARGET] {
+            assert!(!output.contains(secret), "secret in receipt: {output}");
+        }
+    };
+    let w = World::new();
+    let proxy = w.start();
+    let body = format!(r#"{{"{BODY}":true}}"#);
+    let (origin, received) = origin_responding(
+        format!(
+            "HTTP/1.1 202 Accepted\r\nSet-Cookie: sid={COOKIE}\r\nX-Authorization: Bearer {AUTH}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes(),
+    );
+    let host = origin.ip().to_string();
+    w.json(&["scope", "add", &host], 0);
+    let schema = w.json(&["schema", "intercept", "queue", "resume"], 0);
+    let path = format!("/secret?token={TARGET}");
+    let headers = format!("Cookie: sid={COOKIE}\r\nAuthorization: Bearer {AUTH}\r\n");
+
+    for direction in ["response", "request"] {
+        w.json(
+            &[
+                "intercept",
+                "rules",
+                "add",
+                &format!("host:{host}"),
+                "--direction",
+                direction,
+                "--name",
+                direction,
+            ],
+            0,
+        );
+        let status = (direction == "response").then_some(202);
+        for format in ["text", "json"] {
+            let reply = send_via(&proxy, post(origin, &path, &headers, &body));
+            let paused = wait_paused(&w);
+            assert_eq!(paused["direction"], direction, "{paused:#}");
+            let id = paused["id"].as_u64().expect("id").to_string();
+            let flow = paused["flow"].as_u64().expect("flow");
+            let shown = w.json(&["intercept", "queue", "show", &id], 0);
+            let head = shown["held"][format!("{direction}_head")]
+                .as_str()
+                .expect("head");
+            assert!(head.contains(COOKIE) && head.contains(AUTH), "{head}");
+            assert_eq!(shown["held"][format!("{direction}_body")], body);
+
+            let resume = |flags: &[&str], want| {
+                let args: Vec<_> = ["intercept", "queue", "resume", &id, "--format", format]
+                    .into_iter()
+                    .chain(flags.iter().copied())
+                    .collect();
+                let out = w.run(&args);
+                assert_eq!(code(&out), want, "{}{}", stdout(&out), stderr(&out));
+                assert_clean(&stdout(&out));
+                assert_clean(&stderr(&out));
+                out
+            };
+            let dry = resume(&["--header", "X-Edited: yes", "--dry-run"], 0);
+            assert!(stdout(&dry).contains("would-send-edited"));
+            assert!(
+                reply.try_recv().is_err(),
+                "dry run released the paused message"
+            );
+
+            let invalid_header = format!("Authorization: Bearer {AUTH}\n");
+            let bad = resume(&["--header", &invalid_header], 1);
+            assert!(stderr(&bad).contains("invalid-edit"));
+            if direction == "request" {
+                let invalid_set = format!("json:absent={AUTH}");
+                let bad = resume(&["--set", &invalid_set], 1);
+                assert!(stderr(&bad).contains("the JSON key is absent"));
+                assert!(
+                    stderr(&bad).contains(&w.printed(&format!("teapot intercept queue show {id}")))
+                );
+            }
+
+            let resumed = resume(&["--header", "X-Edited: yes"], 0);
+            let output = stdout(&resumed);
+            let next = w.printed(&format!("teapot flows show {flow}"));
+            assert!(output.contains(&next), "{output}");
+            assert!(output.len() < 1024, "{output}");
+            if format == "json" {
+                let value = envelope(&["intercept queue resume"], &resumed, 0);
+                let errors = crate::json_schema::check(&schema["schema"]["result"], &value);
+                assert!(errors.is_empty(), "{errors:?}");
+                assert_eq!(
+                    value["resumed"],
+                    serde_json::json!({
+                        "id": paused["id"], "flow": flow, "direction": direction,
+                        "decision": "edited", "destination": format!("http://{origin}"),
+                        "status": status, "body_bytes": body.len(),
+                    })
+                );
+                let typed: QueueResumeReceipt =
+                    serde_json::from_value(value["resumed"].clone()).expect("receipt");
+                assert_clean(&format!("{typed:?}"));
+            } else {
+                let expected = [
+                    ["id", id.as_str()],
+                    ["flow", &flow.to_string()],
+                    ["direction", direction],
+                    ["decision", "edited"],
+                    ["destination", &format!("http://{origin}")],
+                    ["status", if status.is_some() { "202" } else { "-" }],
+                    ["body_bytes", &body.len().to_string()],
+                ];
+                let lines = output
+                    .lines()
+                    .take(expected.len())
+                    .map(|line| line.split_ascii_whitespace().collect::<Vec<_>>());
+                assert!(lines.eq(expected), "{output}");
+            }
+
+            let response = reply.recv_timeout(GUARD).expect("response");
+            let request = String::from_utf8(received.recv_timeout(GUARD).expect("request"))
+                .expect("request text");
+            let edited = if direction == "response" {
+                response
+            } else {
+                request
+            };
+            assert!(
+                edited.to_ascii_lowercase().contains("x-edited: yes\r\n"),
+                "{edited}"
+            );
+            assert!(edited.contains(COOKIE) && edited.contains(AUTH), "{edited}");
+            assert!(edited.ends_with(&body), "{edited}");
+        }
+        w.json(&["intercept", "rules", "remove", direction], 0);
+    }
     w.stop_engine();
     w.assert_no_leftovers();
 }

@@ -20,7 +20,7 @@
 //!   them.
 //! - The intercept-resume scope refusal is in `health.gate.refusals`.
 //! - `flows show` text shows the body the server received (finding 2).
-//! - `intercept queue resume --json` returns the request it sent (finding 4)
+//! - `intercept queue resume --json` confirms the edit (finding 4)
 //!   and `queue show`'s next step runs as printed (finding 6).
 //! - Out-of-scope refusals say the fix widens the scope (finding 8; the
 //!   wording of the rest is bn-19hu's).
@@ -476,7 +476,7 @@ fn the_trial_session_reads_true_and_a_refused_request_costs_no_unit() {
         tried["resumed"]["decision"], "would-send-edited",
         "{tried:#}"
     );
-    // The resume returns what it sent (finding 4).
+    // The resume identifies the flow and confirms the edited body length (finding 4).
     let (exit, resumed) = w.json(&[
         "intercept",
         "queue",
@@ -487,8 +487,12 @@ fn the_trial_session_reads_true_and_a_refused_request_costs_no_unit() {
     ]);
     assert_eq!(exit, 0, "{resumed:#}");
     assert_eq!(resumed["resumed"]["decision"], "edited", "{resumed:#}");
-    let sent = resumed["resumed"]["request"].as_str().unwrap_or_default();
-    assert!(sent.contains(r#""qty":-1"#), "{resumed:#}");
+    assert_eq!(resumed["resumed"]["flow"], paused_flow, "{resumed:#}");
+    assert_eq!(
+        resumed["resumed"]["body_bytes"],
+        r#"{"items":[{"sku":"tea","qty":-1}]}"#.len(),
+        "{resumed:#}"
+    );
     let reply = client.recv_timeout(GUARD).expect("reply");
     assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
     // The text view shows the body the server received (finding 2).

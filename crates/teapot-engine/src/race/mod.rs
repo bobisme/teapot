@@ -1,17 +1,21 @@
-//! The race engine (plan 9.9): HTTP/1 last-byte synchronisation.
+//! The race engine (plan 9.9): HTTP/1 last-byte and HTTP/2 single-write synchronisation.
 //!
 //! [`race`] sends N requests so that the server gets them at the same
-//! moment: it opens N connections, writes every request except its last
-//! byte, and only when all N are staged writes the N last bytes together.
+//! moment. HTTP/1 opens N connections and releases the N held tails in one
+//! task step. HTTP/2 opens one fresh connection and releases N held
+//! `END_STREAM` frames in one plaintext transport write. This boundary does
+//! not claim syscall, TLS-record, TCP-segment or NIC packet atomicity.
 //! Owner: bn-ubh3 (M5, notes/m5-layout.md). The command is bn-31fz's
-//! (`flows race`, job kind [`JOB_KIND`]); the HTTP/2 single packet is M6.
+//! (`flows race`, job kind [`JOB_KIND`]); HTTP/2 is bn-sp8v (M6).
 //!
 //! # What happens, in order
 //!
 //! 1. **Shape.** 2 to [`MAX_RACE`] requests, all to one host (scheme, name
 //!    and port): the race holds that host, so a race across hosts is N
 //!    races. Anything else is refused ([`RaceError::Size`],
-//!    [`RaceError::MixedHosts`]).
+//!    [`RaceError::MixedHosts`]). HTTP/2 races require `https`; upstream
+//!    cleartext HTTP/2 (h2c) is not supported and is refused before checks,
+//!    units, host admission or a dial ([`RaceError::UnsupportedTransport`]).
 //! 2. **Every check, nothing spent** (`SessionSend::check_held`): the
 //!    session applied, the stop path, the window, the scope and the pass,
 //!    for every request. A refusal on any one refuses the race whole.
@@ -32,7 +36,7 @@
 //!    away; N at once is the point). Every release path drops the lane.
 //! 5. **Connect, stage, release** (`replay::hold`). Each request runs the
 //!    replay client's one exchange (no second HTTP client) with a place in a
-//!    rendezvous: connect (the gate asks about every address and name),
+//!    rendezvous. HTTP/1 connects N times (the gate asks about every address and name),
 //!    wait for all N connections, write all but the last byte of the head
 //!    (`\n` of the blank line: a server that acts on the head alone is
 //!    held too; the body goes with the release, up to
@@ -43,7 +47,10 @@
 //!    between them. The release time and the first response byte of every
 //!    request are read off the engine clock ([`RaceItem`]); their spread is
 //!    [`RaceResult::release_spread_ns`], so a caller can tell whether the
-//!    race was tight.
+//!    race was tight. HTTP/2 uses one fresh, unpooled gated connection,
+//!    authorizes every stream's `:authority`, stages `HEADERS` and body
+//!    without `END_STREAM`, then writes every encoded terminal frame in one
+//!    bounded write. A peer stream limit below N refuses the race whole.
 //! 6. **Ends.** Any stop (`jobs stop`, `teapot stop`, a revoked pass, the
 //!    end of the window) or any failure before the release (a refused
 //!    connection, a connection that closed, a timeout) aborts the race:
@@ -67,13 +74,6 @@
 //! reserve. `--once` and the `race-condition` finding are the command's, on
 //! [`RaceResult::successes`] and [`RaceResult::groups`].
 //!
-//! # For HTTP/2 (M6)
-//!
-//! One connection carrying N streams is one slot and one `staged` point,
-//! and the release is one write of N completed frames. `replay::hold` is
-//! the seam; `race` keeps its shape and takes a sender that builds N
-//! streams on one connection.
-
 use std::collections::BTreeMap;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
@@ -87,10 +87,11 @@ use teapot_core::flow::{Destination, FlowId, Origin};
 
 pub use teapot_core::flow::RaceProtocol;
 
-use crate::allocator::{AllocError, Allocator, Draw};
+use crate::allocator::{AllocError, Allocator, Draw, ReservedUnits};
 use crate::jobs::lanes::HostKey;
 use crate::jobs::{Admission, AdmitError, GroupError, JobRef, RequestTarget};
 use crate::replay::hold::{self, Phase, Rendezvous};
+use crate::replay::send::H2Race;
 use crate::replay::{Outcome, SendError};
 use crate::sessions::{
     CheckedSend, SendOptions, SessionRequest, SessionSend, SessionSendError, SessionSent,
@@ -169,6 +170,18 @@ pub enum RaceError {
         /// A request that goes elsewhere.
         other: String,
     },
+    /// The selected race protocol has no implementation for the target
+    /// transport. In particular, upstream cleartext HTTP/2 (h2c) is not
+    /// supported, so an HTTP/2 race cannot be downgraded to HTTP/1.
+    #[error(
+        "{protocol} is unsupported for {scheme}; HTTP/2 single-write races require https and cleartext h2c is not supported; nothing was sent"
+    )]
+    UnsupportedTransport {
+        /// The explicitly selected race protocol.
+        protocol: RaceProtocol,
+        /// The destination scheme that cannot carry it.
+        scheme: teapot_core::flow::Scheme,
+    },
     /// A check refused request `index` (scope, pass, window, stop, session).
     #[error("request {} of the race was refused: {error}", .index + 1)]
     Refused {
@@ -206,6 +219,7 @@ impl RaceError {
         match self {
             Self::Size { .. } => "race-size",
             Self::MixedHosts { .. } => "race-mixed-hosts",
+            Self::UnsupportedTransport { .. } => "race-unsupported-transport",
             Self::Refused { error, .. } => reason_of(error),
             Self::Units { error, .. } => error.reason(),
             Self::Job(_) | Self::Group(GroupError::Probe(_)) => "job-ended",
@@ -234,6 +248,9 @@ impl From<&RaceError> for CommandError {
         match error {
             RaceError::Size { .. } => Self::usage("race-size", error.to_string()),
             RaceError::MixedHosts { .. } => Self::usage("race-mixed-hosts", error.to_string()),
+            RaceError::UnsupportedTransport { .. } => {
+                Self::usage("race-unsupported-transport", error.to_string())
+            }
             RaceError::Refused { error: inner, .. } => {
                 let inner = Self::from(inner);
                 let mut out =
@@ -342,6 +359,9 @@ pub struct RaceItem {
     pub length: Option<u64>,
     /// When its last byte was written; `None` when it never was.
     pub released_at_ns: Option<u64>,
+    /// The release write failed without a trustworthy accepted-byte count,
+    /// so this request may have completed but cannot be counted exactly.
+    pub release_ambiguous: bool,
     /// When the first response byte was read.
     pub first_byte_at_ns: Option<u64>,
     /// First response byte less release, when both are known.
@@ -392,6 +412,13 @@ pub enum RaceEnd {
         /// Why.
         reason: String,
     },
+    /// A terminal-frame write started but did not finish with a trustworthy
+    /// all-or-none result. Some requests may have completed and none is
+    /// retried.
+    Uncertain {
+        /// Why exact release accounting was impossible.
+        reason: String,
+    },
 }
 
 /// The result of a race that ran (or was aborted after it opened
@@ -413,6 +440,17 @@ pub struct RaceResult {
     pub items: Vec<RaceItem>,
     /// Requests whose last byte was written.
     pub released: usize,
+    /// HTTP/2 `END_STREAM` frames definitely accepted in the one release
+    /// write. Zero for HTTP/1 and for a race aborted before release.
+    pub final_frames_in_one_write: usize,
+    /// Requests that may have completed because the release writer returned
+    /// an error without a trustworthy accepted-byte count.
+    pub release_ambiguous: usize,
+    /// Bytes the transport definitely accepted from the one release write.
+    /// `None` means the writer errored with an ambiguous accepted prefix.
+    pub release_bytes_written: Option<usize>,
+    /// Bytes offered in the one release write (zero before any release).
+    pub release_bytes_attempted: usize,
     /// The engine's time at the release, once released.
     pub release_at_ns: Option<u64>,
     /// Latest last-byte write less earliest, over the released requests:
@@ -477,6 +515,21 @@ fn host_of(destination: &Destination) -> HostKey {
     )
 }
 
+pub(crate) fn require_supported_transport(
+    protocol: RaceProtocol,
+    destination: &Destination,
+) -> Result<(), RaceError> {
+    if protocol == RaceProtocol::Http2SinglePacket
+        && destination.scheme != teapot_core::flow::Scheme::Https
+    {
+        return Err(RaceError::UnsupportedTransport {
+            protocol,
+            scheme: destination.scheme,
+        });
+    }
+    Ok(())
+}
+
 /// Runs the race (module docs).
 ///
 /// `job` is the running job of kind [`JOB_KIND`] the command started;
@@ -494,8 +547,37 @@ pub async fn race<R: Resolve + 'static, D: Dial>(
     job: &JobRef,
     spec: RaceSpec,
 ) -> Result<RaceResult, RaceError> {
+    race_with_reserved(cx, sender, allocator, job, spec, None).await
+}
+
+/// [`race`] using units held by a compound command's initial reservation.
+///
+/// Checks still run before the race takes its exact slice. Concurrent sends
+/// cannot consume these units because `reserved` owns them until the whole
+/// command ends.
+pub(crate) async fn race_reserved<R: Resolve + 'static, D: Dial>(
+    cx: &Cx,
+    sender: &SessionSend<R, D>,
+    allocator: &Allocator,
+    job: &JobRef,
+    spec: RaceSpec,
+    reserved: &ReservedUnits,
+) -> Result<RaceResult, RaceError> {
+    race_with_reserved(cx, sender, allocator, job, spec, Some(reserved)).await
+}
+
+async fn race_with_reserved<R: Resolve + 'static, D: Dial>(
+    cx: &Cx,
+    sender: &SessionSend<R, D>,
+    allocator: &Allocator,
+    job: &JobRef,
+    spec: RaceSpec,
+    reserved: Option<&ReservedUnits>,
+) -> Result<RaceResult, RaceError> {
     let RaceSpec {
-        requests, label, ..
+        requests,
+        label,
+        protocol,
     } = spec;
     let n = requests.len();
     if !(MIN_RACE..=MAX_RACE).contains(&n) {
@@ -516,6 +598,7 @@ pub async fn race<R: Resolve + 'static, D: Dial>(
             other: other.to_string(),
         });
     }
+    require_supported_transport(protocol, &requests[0].send.destination)?;
     let wanted = u32::try_from(n).unwrap_or(u32::MAX);
     if wanted > job.max_group() {
         return Err(GroupError::Concurrency {
@@ -525,16 +608,23 @@ pub async fn race<R: Resolve + 'static, D: Dial>(
         .into());
     }
     // Every check of every request first; nothing is reserved or spent.
-    let checked = check_all(sender, job, requests, &label)?;
+    let checked = check_all(sender, job, requests, &label, protocol)?;
     // All N units, or the race is refused whole.
-    let mut units = allocator
-        .reserve(cx, Draw::units(n as u64).in_job(job.id()))
-        .await
-        .map_err(|error| RaceError::Units {
-            wanted: n as u64,
-            left: allocator.left(),
-            error,
-        })?;
+    let mut units = match reserved {
+        Some(reserved) => reserved.take(n as u64),
+        None => {
+            allocator
+                .reserve(cx, Draw::units(n as u64).in_job(job.id()))
+                .await
+        }
+    }
+    .map_err(|error| RaceError::Units {
+        wanted: n as u64,
+        left: reserved
+            .map(ReservedUnits::left)
+            .or_else(|| allocator.left()),
+        error,
+    })?;
     // The host, exclusively, then all N admissions as one group.
     let destination = &checked[0].send().destination;
     let target = RequestTarget::new(
@@ -546,32 +636,54 @@ pub async fn race<R: Resolve + 'static, D: Dial>(
     let lane = job.timing_lane(cx, label.clone(), &target, span).await?;
     let relayed_before = lane.relayed_seen();
     let (admissions, slot) = lane.admit_group(cx, label.clone(), wanted).await?;
-    // Connect, stage, release.
-    let rendezvous = Rendezvous::new(n, sender.replay().clock().clone());
-    let mut runs: Vec<Run<'_>> = Vec::with_capacity(n);
-    for send in checked {
-        let prepared = send.into_prepared(units.split(1), rendezvous.slot());
-        runs.push(Box::pin(sender.send_prepared(cx, prepared)));
-    }
-    drop(units);
-    let outputs = together(cx, runs, &rendezvous).await;
-    let relayed_during = lane.relayed_seen().saturating_sub(relayed_before);
-    let result = settle(
-        job,
-        &first,
-        &rendezvous,
-        admissions,
-        outputs,
-        relayed_during,
-        n,
-    );
-    if result.released > 0 {
+    // Connect, stage, release. HTTP/1 has N connections and one rendezvous;
+    // HTTP/2 has N slots coordinated onto one fresh connection whose encoded
+    // END_STREAM frames share one write.
+    let relayed_during;
+    let result = if protocol == RaceProtocol::Http2SinglePacket {
+        let group = H2Race::new(n);
+        let mut runs: Vec<Run<'_>> = Vec::with_capacity(n);
+        for (index, send) in checked.into_iter().enumerate() {
+            let prepared = send.into_h2_prepared(units.split(1), group.slot(index));
+            runs.push(Box::pin(sender.send_prepared(cx, prepared)));
+        }
+        drop(units);
+        let outputs = together_h2(cx, runs, &group).await;
+        relayed_during = lane.relayed_seen().saturating_sub(relayed_before);
+        settle_h2(job, &first, &group, admissions, outputs, relayed_during, n)
+    } else {
+        let rendezvous = Rendezvous::new(n, sender.replay().clock().clone());
+        let mut runs: Vec<Run<'_>> = Vec::with_capacity(n);
+        for send in checked {
+            let prepared = send.into_prepared(units.split(1), rendezvous.slot());
+            runs.push(Box::pin(sender.send_prepared(cx, prepared)));
+        }
+        drop(units);
+        let outputs = together(cx, runs, &rendezvous).await;
+        relayed_during = lane.relayed_seen().saturating_sub(relayed_before);
+        settle(
+            job,
+            &first,
+            &rendezvous,
+            admissions,
+            outputs,
+            relayed_during,
+            n,
+        )
+    };
+    if release_may_have_left(result.released, result.release_ambiguous) {
         slot.sent();
     } else {
         drop(slot);
     }
     lane.release();
     Ok(result)
+}
+
+/// A definite or ambiguous release consumes the group's one host-rate turn.
+/// Only a batch known to have withheld every terminal frame may refund it.
+pub(crate) const fn release_may_have_left(released: usize, ambiguous: usize) -> bool {
+    released > 0 || ambiguous > 0
 }
 
 /// One request's run: its exchange, in a rendezvous.
@@ -583,6 +695,7 @@ fn check_all<R: Resolve + 'static, D: Dial>(
     job: &JobRef,
     requests: Vec<SessionRequest>,
     label: &str,
+    protocol: RaceProtocol,
 ) -> Result<Vec<CheckedSend>, RaceError> {
     let n = requests.len();
     let mut checked = Vec::with_capacity(n);
@@ -593,6 +706,7 @@ fn check_all<R: Resolve + 'static, D: Dial>(
         // A raced request is never followed and never retried.
         request.send.follow = 0;
         request.send.keep_answer = true;
+        request.send.http2 = protocol == RaceProtocol::Http2SinglePacket;
         request.send.label = format!("{label} ({} of {n})", index + 1);
         request.options = SendOptions {
             retry_unknown_once: false,
@@ -606,6 +720,33 @@ fn check_all<R: Resolve + 'static, D: Dial>(
         );
     }
     Ok(checked)
+}
+
+async fn together_h2<T>(
+    cx: &Cx,
+    mut runs: Vec<Pin<Box<dyn Future<Output = T> + Send + '_>>>,
+    group: &H2Race,
+) -> Vec<T> {
+    let mut outputs: Vec<Option<T>> = runs.iter().map(|_| None).collect();
+    poll_fn(|task| {
+        if cx.is_cancel_requested() {
+            group.abort("the HTTP/2 race was cancelled");
+        }
+        for (run, out) in runs.iter_mut().zip(outputs.iter_mut()) {
+            if out.is_none()
+                && let Poll::Ready(done) = run.as_mut().poll(task)
+            {
+                *out = Some(done);
+            }
+        }
+        if outputs.iter().all(Option::is_some) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    outputs.into_iter().flatten().collect()
 }
 
 /// Polls every run in this one task until all are done. When the
@@ -662,7 +803,7 @@ fn settle(
 ) -> RaceResult {
     let mut items = Vec::with_capacity(n);
     for (index, (admission, output)) in admissions.into_iter().zip(outputs).enumerate() {
-        let item = item_of(job, host, index, admission, output);
+        let item = item_of(job, host, index, admission, output, false, false);
         items.push(item);
     }
     let released: Vec<u64> = items.iter().filter_map(|i| i.released_at_ns).collect();
@@ -675,7 +816,97 @@ fn settle(
         requested: n,
         end,
         released: released.len(),
+        final_frames_in_one_write: 0,
+        release_ambiguous: 0,
+        release_bytes_written: None,
+        release_bytes_attempted: 0,
         release_at_ns: rendezvous.released_at().map(ns),
+        release_spread_ns: released
+            .iter()
+            .min()
+            .zip(released.iter().max())
+            .map(|(lo, hi)| hi - lo),
+        release_steps_apart: steps
+            .iter()
+            .min()
+            .zip(steps.iter().max())
+            .map(|(lo, hi)| hi - lo),
+        items,
+        relayed_during,
+        units: n as u64,
+    }
+}
+
+fn settle_h2(
+    job: &JobRef,
+    host: &HostKey,
+    group: &H2Race,
+    admissions: Vec<Admission>,
+    outputs: Vec<Result<SessionSent, SessionSendError>>,
+    relayed_during: u64,
+    n: usize,
+) -> RaceResult {
+    let release = group.release();
+    let mut items = Vec::with_capacity(n);
+    for (index, (admission, output)) in admissions.into_iter().zip(outputs).enumerate() {
+        let definitely_released = release
+            .as_ref()
+            .is_some_and(|release| index < release.released_streams);
+        let ambiguous = release.as_ref().is_some_and(|release| {
+            index >= release.released_streams
+                && index
+                    < release
+                        .released_streams
+                        .saturating_add(release.ambiguous_streams)
+        });
+        items.push(item_of(
+            job,
+            host,
+            index,
+            admission,
+            output,
+            definitely_released || ambiguous,
+            ambiguous,
+        ));
+    }
+    let released: Vec<u64> = items.iter().filter_map(|i| i.released_at_ns).collect();
+    let steps: Vec<u64> = items.iter().filter_map(|i| i.release_step).collect();
+    let reason = group
+        .reason()
+        .unwrap_or_else(|| "the HTTP/2 race ended before the release".to_owned());
+    let end = release.as_ref().map_or_else(
+        || {
+            if items.iter().any(|item| item.state == ItemState::Stopped) {
+                RaceEnd::Stopped { reason }
+            } else {
+                RaceEnd::Aborted { reason }
+            }
+        },
+        |release| {
+            release
+                .reason
+                .as_ref()
+                .map_or(RaceEnd::Released, |reason| RaceEnd::Uncertain {
+                    reason: reason.clone(),
+                })
+        },
+    );
+    RaceResult {
+        protocol: RaceProtocol::Http2SinglePacket,
+        job: job.id().0,
+        host: host.to_string(),
+        requested: n,
+        end,
+        released: release
+            .as_ref()
+            .map_or(0, |release| release.released_streams),
+        final_frames_in_one_write: release.as_ref().map_or(0, |release| release.final_frames),
+        release_ambiguous: release
+            .as_ref()
+            .map_or(0, |release| release.ambiguous_streams),
+        release_bytes_written: release.as_ref().and_then(|release| release.written),
+        release_bytes_attempted: release.as_ref().map_or(0, |release| release.attempted),
+        release_at_ns: release.as_ref().map(|release| ns(release.at)),
         release_spread_ns: released
             .iter()
             .min()
@@ -712,6 +943,8 @@ fn item_of(
     index: usize,
     admission: Admission,
     output: Result<SessionSent, SessionSendError>,
+    owner_may_have_released: bool,
+    owner_release_ambiguous: bool,
 ) -> RaceItem {
     let mut item = RaceItem {
         index,
@@ -720,6 +953,7 @@ fn item_of(
         status: None,
         length: None,
         released_at_ns: None,
+        release_ambiguous: false,
         first_byte_at_ns: None,
         answer_after_ns: None,
         release_step: None,
@@ -739,6 +973,7 @@ fn item_of(
             item.length = hop.length;
             item.sent_bytes = hop.sent_bytes;
             item.released_at_ns = hop.released_at.map(ns);
+            item.release_ambiguous = hop.release_ambiguous;
             item.release_step = hop.released_step;
             item.first_byte_at_ns = hop.first_byte_at.map(ns);
             item.answer_after_ns = hop
@@ -759,7 +994,7 @@ fn item_of(
                 }
             };
             job.record_block(&host.host, blocked.as_ref());
-            if hop.released_at.is_some() {
+            if hop.released_at.is_some() || hop.release_ambiguous {
                 admission.sent();
             } else {
                 drop(admission);
@@ -786,8 +1021,27 @@ fn item_of(
                     _ => {}
                 }
             }
+            if owner_may_have_released {
+                item.state = ItemState::OutcomeUnknown;
+                item.release_ambiguous = owner_release_ambiguous;
+                job.error();
+                admission.sent();
+                return item;
+            }
             drop(admission);
         }
     }
     item
+}
+
+#[cfg(test)]
+mod rate_turn_tests {
+    use super::release_may_have_left;
+
+    #[test]
+    fn ambiguous_terminal_write_consumes_the_turn_and_definite_withholding_refunds_it() {
+        assert!(release_may_have_left(0, 20));
+        assert!(release_may_have_left(1, 0));
+        assert!(!release_may_have_left(0, 0));
+    }
 }

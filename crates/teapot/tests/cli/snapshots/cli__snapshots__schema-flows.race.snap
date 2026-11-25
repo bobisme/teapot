@@ -21,6 +21,11 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "http2": {
+            "default": false,
+            "description": "Use one HTTP/2 connection and release every stream's `END_STREAM` frame\nin one transport write. This is also the default for an HTTP/2 flow.\nRequires `https`; cleartext h2c is refused before the race starts.",
+            "type": "boolean"
+          },
           "macro": {
             "default": null,
             "description": "Race a step of this macro (its file name without `.toml`): the steps\nbefore `--step` run fresh in the same job, their variables go into\nthe step. Needs `--step`.",
@@ -260,6 +265,12 @@ expression: pretty(schema)
             "minimum": 0,
             "type": "integer"
           },
+          "final_frames_in_one_write": {
+            "description": "HTTP/2 `END_STREAM` frames definitely accepted in the one release\nwrite; zero for HTTP/1 and before a release.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "finding": {
             "anyOf": [
               {
@@ -319,11 +330,36 @@ expression: pretty(schema)
             "description": "Its path and query as written (at most 200 characters).",
             "type": "string"
           },
+          "protocol": {
+            "description": "`http1-last-byte` or `http2-single-packet`.",
+            "type": "string"
+          },
           "relayed_during": {
             "description": "Requests of a relayed client to the host that went through while it\nwas held: nonzero means other traffic may have disturbed the race.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "release_ambiguous": {
+            "description": "Requests whose terminal-frame acceptance is unknown after a write\nerror. They are never retried or described as definitely withheld.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "release_bytes_attempted": {
+            "description": "Bytes offered in the one HTTP/2 release write.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "release_bytes_written": {
+            "description": "Bytes definitely accepted from the one HTTP/2 release write; null\nwhen the writer returned an ambiguous error or no write was attempted.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "release_spread_ns": {
             "description": "Engine nanoseconds between the first and the last last-byte write\n(0 when they were written in one step); null before a release.",
@@ -418,6 +454,7 @@ expression: pretty(schema)
         "required": [
           "state",
           "dry_run",
+          "protocol",
           "with",
           "method",
           "path",
@@ -428,6 +465,9 @@ expression: pretty(schema)
           "earlier_steps",
           "units",
           "released",
+          "final_frames_in_one_write",
+          "release_ambiguous",
+          "release_bytes_attempted",
           "relayed_during",
           "once",
           "success_class",

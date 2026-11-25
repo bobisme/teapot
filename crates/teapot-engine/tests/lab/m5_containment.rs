@@ -794,6 +794,57 @@ fn max_requests_holds_exactly_at_the_peer_for_every_command() {
     lab.stop();
 }
 
+/// A macro race reserves its prep step and every raced copy as one call.
+/// With one unit missing, even the prep step stays off the wire and the
+/// refused reservation consumes nothing.
+#[test]
+fn a_macro_race_with_one_unit_missing_sends_and_costs_nothing() {
+    let lab = Lab::start(&Opts {
+        ceiling: Some(19),
+        ..Opts::default()
+    });
+    let dir = lab.project.join(".teapot/macros");
+    std::fs::create_dir_all(&dir).expect("macro directory");
+    let text = format!(
+        r#"format = 1
+
+[[steps]]
+state_changing = false
+[steps.request]
+method = "GET"
+url = "http://{APP}:{}/prep"
+
+[[steps]]
+state_changing = false
+[steps.request]
+method = "GET"
+url = "http://{APP}:{}/race"
+"#,
+        lab.port(),
+        lab.port()
+    );
+    std::fs::write(dir.join("owned.toml"), text).expect("write macro");
+
+    let before = lab.requests();
+    let refused = lab
+        .call(
+            "flows.race",
+            &json!({"macro": "owned", "step": 2, "times": 19}),
+        )
+        .expect_err("the whole call needs twenty units");
+    assert_eq!(refused.reason(), "ceiling-reached", "{refused:?}");
+    lab.silent_since(before);
+
+    // All nineteen are still usable, proving the refusal made no debit.
+    let flow = lab.get(PAGE);
+    let raced = lab.ok(
+        "flows.race",
+        &json!({"flow": flow.to_string(), "times": 19}),
+    );
+    assert_eq!(lab.requests() - before, 19, "{raced}");
+    lab.stop();
+}
+
 // ---- State-changing targets: nothing without the documented flag --------------------------
 
 /// A POST target receives nothing from any command until its documented

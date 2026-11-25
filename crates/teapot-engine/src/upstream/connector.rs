@@ -89,6 +89,7 @@ use super::resolve::{Resolve, ResolveError};
 use crate::clock::SharedClock;
 use crate::gate::decide::Permit;
 use crate::h2::{driver::Limits as H2Limits, upstream as h2};
+use crate::stop::Ticket;
 use crate::tls::client_config::UpstreamTls;
 use crate::tls::verify::InsecurePolicy;
 
@@ -868,8 +869,50 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
                 (target.needs_tls()
                     && self.choice.for_host(&target.host) == UpstreamBackend::Native)
                     .then_some(authority),
+                None,
             ),
         )
+        .await
+    }
+
+    /// Open a fresh native HTTP/2 connection for one exclusive race. It is
+    /// never taken from or returned to the multiplex pool: no unrelated
+    /// stream may write around the held terminal frames.
+    pub(crate) async fn negotiate_h2_race(
+        &self,
+        cx: &Cx,
+        target: &Target,
+        permits: &[Permit],
+        request: &Request,
+        authority: &str,
+    ) -> Result<Negotiated<D::Stream>, ConnectError> {
+        let Some(permit) = permits.first() else {
+            return Err(fail(
+                ConnectErrorKind::BackendRequest,
+                ConnectRecord::new(target.clone()),
+                Duration::ZERO,
+            ));
+        };
+        if permits
+            .iter()
+            .any(|permit| !permit.covers_h2_authority(authority.as_bytes()))
+        {
+            return Err(fail(
+                ConnectErrorKind::BackendRequest,
+                ConnectRecord::new(target.clone()),
+                Duration::ZERO,
+            ));
+        }
+        Box::pin(self.run_negotiated(
+            cx,
+            target,
+            false,
+            Some(permit),
+            Some(RequestHead::Prepared(request)),
+            Purpose::Race,
+            target.needs_tls().then_some(authority),
+            Some(permits),
+        ))
         .await
     }
 
@@ -908,13 +951,63 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
                 cx,
                 request,
                 h2::Authorization {
-                    admit: self.admit.clone(),
                     key: key.clone(),
-                    source: candidate.source,
-                    proxy_source,
+                    connection: h2::ConnectionAdmission::Live {
+                        admit: self.admit.clone(),
+                        source: candidate.source,
+                        proxy_source,
+                    },
                     stream: admission,
                 },
             )
+            .await
+    }
+
+    /// Open all streams of an exclusive race through the checked connection.
+    pub(crate) async fn open_h2_race(
+        &self,
+        cx: &Cx,
+        connected: &H2Connected,
+        requests: Vec<(h2::Request, h2::StreamAdmission)>,
+        ticket: Arc<Ticket>,
+        timeout: Duration,
+    ) -> Result<h2::RaceRelease, h2::Failure> {
+        let key = &connected.key;
+        let candidate_exists = connected
+            .record
+            .candidates
+            .iter()
+            .any(|candidate| candidate.addr == key.addr);
+        if !candidate_exists {
+            return Err(h2::Failure::Unopened);
+        }
+        let proxy_exists = key.proxy.as_ref().is_none_or(|hop| {
+            connected.record.via.as_ref().is_some_and(|record| {
+                record
+                    .candidates
+                    .iter()
+                    .any(|candidate| candidate.addr == hop.addr)
+            })
+        });
+        if !proxy_exists {
+            return Err(h2::Failure::Unopened);
+        }
+        let requests = requests
+            .into_iter()
+            .map(|(request, stream)| {
+                (
+                    request,
+                    h2::Authorization {
+                        key: key.clone(),
+                        connection: h2::ConnectionAdmission::Prepared,
+                        stream,
+                    },
+                )
+            })
+            .collect();
+        connected
+            .connection
+            .race(cx, requests, ticket, timeout)
             .await
     }
 
@@ -997,7 +1090,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         request: Option<RequestHead<'_>>,
         purpose: Purpose,
     ) -> Result<Connected<D::Stream>, ConnectError> {
-        Box::pin(self.run_negotiated(cx, target, use_pool, permit, request, purpose, None))
+        Box::pin(self.run_negotiated(cx, target, use_pool, permit, request, purpose, None, None))
             .await
             .map(Negotiated::http1)
     }
@@ -1012,6 +1105,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         request: Option<RequestHead<'_>>,
         purpose: Purpose,
         h2_authority: Option<&str>,
+        batch_permits: Option<&[Permit]>,
     ) -> Result<Negotiated<D::Stream>, ConnectError> {
         let start = cx.now();
         let elapsed = || since(start, cx.now());
@@ -1067,12 +1161,38 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         let mut allowed: Vec<(SocketAddr, Option<String>)> = Vec::new();
         for ip in addrs {
             let addr = SocketAddr::new(ip, target.port);
-            let admission = self.admit.admit(&Candidate {
+            let mut admission = self.admit.admit(&Candidate {
                 addr,
                 name,
                 source,
                 request: permit,
             });
+            if let Admission::Allow { destination } = &admission {
+                let expected = destination.clone();
+                for member in batch_permits.into_iter().flatten().skip(1) {
+                    admission = match self.admit.admit(&Candidate {
+                        addr,
+                        name,
+                        source,
+                        request: Some(member),
+                    }) {
+                        Admission::Allow { destination } if destination == expected => {
+                            Admission::Allow {
+                                destination: expected.clone(),
+                            }
+                        }
+                        Admission::Allow { .. } => Admission::Refuse {
+                            code: "destination-changed".to_owned(),
+                            message: "race members were admitted under different pass destinations"
+                                .to_owned(),
+                        },
+                        refusal @ Admission::Refuse { .. } => refusal,
+                    };
+                    if !admission.is_allowed() {
+                        break;
+                    }
+                }
+            }
             if let Admission::Allow { destination } = &admission {
                 allowed.push((addr, destination.clone()));
             }
@@ -1372,7 +1492,8 @@ impl<D: Dial> NativeBackend<D> {
                         name: proxy.name().cloned(),
                     };
                     let key = key_for(addr, &destination, Some(hop));
-                    return Box::pin(self.finish(cx, target, stream, record, key, start)).await;
+                    return Box::pin(self.finish(cx, target, stream, record, key, start, use_pool))
+                        .await;
                 }
                 Err(kind) => return Err(fail(kind, record, elapsed())),
             }
@@ -1450,11 +1571,16 @@ impl<D: Dial> NativeBackend<D> {
         record.connected = Some(addr);
         record.destination.clone_from(&destination);
         let key = key_for(addr, &destination, None);
-        self.finish(cx, target, transport, record, key, start).await
+        self.finish(cx, target, transport, record, key, start, use_pool)
+            .await
     }
 
     /// Step 5: TLS for `https` over `transport` (a direct connection or a
     /// proxy tunnel), then the connection filed under `key`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the final checked-connect step carries its audit record and H2 pool policy"
+    )]
     async fn finish(
         &self,
         cx: &Cx,
@@ -1463,6 +1589,7 @@ impl<D: Dial> NativeBackend<D> {
         mut record: ConnectRecord,
         key: PoolKey,
         start: Time,
+        pool_h2: bool,
     ) -> Result<Negotiated<D::Stream>, ConnectError> {
         let elapsed = || since(start, cx.now());
         let overall = self.settings.overall_timeout;
@@ -1500,11 +1627,13 @@ impl<D: Dial> NativeBackend<D> {
                                     ));
                                 }
                             };
-                            self.h2_pool.put_live(
-                                key.clone(),
-                                connection.clone(),
-                                record.tls.clone(),
-                            );
+                            if pool_h2 {
+                                self.h2_pool.put_live(
+                                    key.clone(),
+                                    connection.clone(),
+                                    record.tls.clone(),
+                                );
+                            }
                             return Ok(Negotiated::Http2(H2Connected {
                                 connection,
                                 key,

@@ -140,7 +140,7 @@ use teapot_api::registry::{ErrorClass, Failure};
 use teapot_store::project::ProjectDir;
 
 pub use book::{BLOCK, Book, Plan, block_size};
-pub use dedicated::{ChargeLog, Dedicated, UnitSource};
+pub use dedicated::{ChargeLog, Dedicated, ReservedUnits, UnitSource};
 pub use spender::{HallpassSpender, Spender, StateDirSpender};
 pub use thread::SpendThread;
 

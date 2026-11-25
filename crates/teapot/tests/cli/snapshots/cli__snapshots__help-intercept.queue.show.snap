@@ -29,7 +29,7 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Shows a paused flow whole: the request as it will be sent (head and body) and, for a paused response, the response. `request_head` and `request_body` joined by a blank line are a text `queue resume --request` takes back. Needs a running engine. A number that is not paused (never was, or already left) exits 1. Every field is bytes a peer sent; text output escapes them. Read-only.
+Shows a paused flow whole: the request as it will be sent (head and body) and, for a paused response, the response. `request_head` and `request_body` joined by a blank line are a text `queue resume --request` takes back. Needs a running engine. A number that is not paused (never was, or already left) exits 1. Every field is bytes a peer sent and may include credentials or other secrets. Text output escapes terminal control sequences. Read-only.
 
 Examples:
   # The first paused flow

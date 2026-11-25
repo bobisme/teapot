@@ -5,8 +5,13 @@
 //! concurrent identical requests safely (a coupon that may be used once, a
 //! balance that may not go below zero). The requests are written up to
 //! their last byte on N connections opened first, and the last bytes are
-//! written together (HTTP/1 last-byte synchronisation, `teapot-engine::race`;
-//! HTTP/2's single packet is M6). A job of kind [`JOB_KIND`] runs it.
+//! written together (HTTP/1 last-byte synchronisation). With `--http2`, or
+//! by default for a recorded HTTP/2 flow, one fresh HTTP/2 connection holds
+//! every stream's terminal frame and releases them in one write. A job of
+//! kind [`JOB_KIND`] runs it. That is a plaintext transport-write boundary,
+//! not a claim about syscall, TLS-record, TCP-segment or NIC packetization.
+//! Upstream h2c is not supported: an HTTP/2 race against a cleartext `http`
+//! destination is refused before any request is admitted, dialled or sent.
 //!
 //! # What is raced
 //!
@@ -28,7 +33,11 @@
 //! counted before any connection is opened ([`FlowRaced::units`]): with
 //! fewer left under the pass ceiling the race is refused whole and sends
 //! nothing, costs nothing and is never tried again. `--dry-run` prints the
-//! count beside the units left.
+//! count beside the units left. To keep that count exact, each earlier
+//! macro step is one request only: it applies the chosen session and an
+//! already-fresh CSRF value, but does not fetch a CSRF source, run a login
+//! macro or retry. A session that is not ready makes the prep fail instead
+//! of adding an unreserved request.
 //!
 //! # Results
 //!
@@ -125,6 +134,11 @@ pub struct FlowsRaceArgs {
     /// (`status:200 res.body:"redeemed"`). Default: a 2xx answer.
     #[serde(default)]
     pub success: Option<String>,
+    /// Use one HTTP/2 connection and release every stream's `END_STREAM` frame
+    /// in one transport write. This is also the default for an HTTP/2 flow.
+    /// Requires `https`; cleartext h2c is refused before the race starts.
+    #[serde(default)]
+    pub http2: bool,
     /// `NAME`: send as that session. `anon`: with no credentials. `none`:
     /// the request as recorded. Default: the project default, else none.
     #[serde(default)]
@@ -173,6 +187,8 @@ pub struct FlowRaced {
     pub state: String,
     /// Nothing was sent.
     pub dry_run: bool,
+    /// `http1-last-byte` or `http2-single-packet`.
+    pub protocol: String,
     /// The flow raced; null with `--macro`.
     pub flow: Option<u64>,
     /// The flows raced with it.
@@ -205,6 +221,17 @@ pub struct FlowRaced {
     pub within_ceiling: Option<bool>,
     /// Last bytes written.
     pub released: u64,
+    /// HTTP/2 `END_STREAM` frames definitely accepted in the one release
+    /// write; zero for HTTP/1 and before a release.
+    pub final_frames_in_one_write: u64,
+    /// Requests whose terminal-frame acceptance is unknown after a write
+    /// error. They are never retried or described as definitely withheld.
+    pub release_ambiguous: u64,
+    /// Bytes definitely accepted from the one HTTP/2 release write; null
+    /// when the writer returned an ambiguous error or no write was attempted.
+    pub release_bytes_written: Option<u64>,
+    /// Bytes offered in the one HTTP/2 release write.
+    pub release_bytes_attempted: u64,
     /// Engine nanoseconds between the first and the last last-byte write
     /// (0 when they were written in one step); null before a release.
     pub release_spread_ns: Option<u64>,
@@ -239,8 +266,9 @@ impl Command for FlowsRace {
     )
     .about(
         "Runs a job (`jobs list`; kind `race`) that tests whether the application handles concurrent identical requests safely. \
-         It opens one connection for each request first, writes every request except its last byte, and only when all are staged \
-         writes the last bytes together (HTTP/1 last-byte synchronisation), so the server gets them at the same moment. \
+         For HTTP/1 it opens one connection for each request first, writes every request except its last byte, and only when all are staged \
+         writes the last bytes together. --http2 instead uses one fresh HTTP/2 connection, stages every stream without END_STREAM, then \
+         releases every terminal frame in one plaintext transport write (not a physical-packet guarantee); a recorded HTTP/2 flow selects this by default. It requires https; cleartext h2c is refused before the race starts. \
          --times N sends N copies of the flow's request (2 to 100 requests in all; default 20); --with FLOW adds another flow's request, \
          once, to race different requests against each other (repeatable); --macro NAME --step N races step N of a macro: the steps \
          before it run once, fresh, in the same job, and --times copies of step N are raced. A race holds one host, so every request \
@@ -271,6 +299,7 @@ impl Command for FlowsRace {
         ArgHint::flag("macro").value_name("NAME"),
         ArgHint::flag("step").value_name("N"),
         ArgHint::flag("success").value_name("FILTER"),
+        ArgHint::flag("http2"),
         ArgHint::flag("session").value_name("NAME|anon|none"),
     ])
     .examples(&[
@@ -301,7 +330,7 @@ impl Command for FlowsRace {
             "teapot flows race 412 --times 20 --dry-run --json",
         ),
         Example::new("Race them", "teapot flows race 412 --times 20 --once --yes --json").output(
-            r#"{"raced":{"job":9,"state":"released","dry_run":false,"flow":412,"with":[],"macro":null,"step":null,"method":"POST","path":"/app/race/coupon/c1/redeem","host":"http://127.0.0.1:8080","session":{"name":null,"source":"flag"},"requested":20,"state_changing":20,"earlier_steps":0,"units":20,"units_left":980,"within_ceiling":true,"released":20,"release_spread_ns":0,"relayed_during":0,"once":true,"success_class":"2xx","successes":20,"groups":[{"state":"answered","status":200,"length":31,"success":true,"count":20,"flows":[431,...]}],"finding":{"id":3,"new":true,"check":"race.condition"},"summary":"20 requests: 20 x 200; 20 successes"},"advice":[...]}"#,
+            r#"{"raced":{"job":9,"state":"released","dry_run":false,"protocol":"http1-last-byte","flow":412,"with":[],"macro":null,"step":null,"method":"POST","path":"/app/race/coupon/c1/redeem","host":"http://127.0.0.1:8080","session":{"name":null,"source":"flag"},"requested":20,"state_changing":20,"earlier_steps":0,"units":20,"units_left":980,"within_ceiling":true,"released":20,"final_frames_in_one_write":0,"release_ambiguous":0,"release_bytes_written":null,"release_bytes_attempted":0,"release_spread_ns":0,"relayed_during":0,"once":true,"success_class":"2xx","successes":20,"groups":[{"state":"answered","status":200,"length":31,"success":true,"count":20,"flows":[431,...]}],"finding":{"id":3,"new":true,"check":"race.condition"},"summary":"20 requests: 20 x 200; 20 successes"},"advice":[...]}"#,
         ),
         Example::new("Read the finding", "teapot findings show 3"),
     ]);

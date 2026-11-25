@@ -62,7 +62,7 @@ use teapot_store::config::intercept::{Intercept as Section, OnTimeout};
 use crate::capture::bus::EventBus;
 use crate::clock::SharedClock;
 use crate::gate::Refusal;
-use crate::gate::scope::{ScopeSnapshot, check_originated};
+use crate::gate::scope::{ScopeSnapshot, check_intercept_edit};
 use crate::pipeline::stage::LocalReply;
 use crate::relay::local_reply::{self, Problem};
 use queue::{HoldId, InterceptQueue, QueueError, RequestChange};
@@ -308,14 +308,13 @@ impl Intercept {
     /// Checks an edit of paused request `id` against the scope without
     /// resuming it: what the gate will check when it is sent (spelling and
     /// scope; the pass check needs the resolved address and happens then).
-    /// The TUI asks "Add <host> to scope and send?" on a refusal (bn-317);
-    /// the flow stays paused either way.
+    /// The TUI can offer to add the effective destination to scope
+    /// (bn-317). The flow stays paused either way.
     ///
     /// # Errors
     ///
     /// [`CheckError::Queue`] when `id` is not a paused request,
-    /// [`CheckError::Refused`] with the gate's refusal (it names the host and
-    /// the `teapot scope add` that fixes it).
+    /// [`CheckError::Refused`] with a refusal suitable for queue diagnostics.
     pub fn check_edit(&self, id: HoldId, change: &RequestChange) -> Result<(), CheckError> {
         let held = self.queue.get(id).ok_or(QueueError::NotHeld(id))?;
         if held.snapshot.direction != queue::Direction::Request {
@@ -333,7 +332,7 @@ impl Intercept {
                 HostEdit::MovesDestination,
             )
         });
-        check_originated(
+        check_intercept_edit(
             &self.scope.current(),
             &change.request,
             &held.snapshot.facts,

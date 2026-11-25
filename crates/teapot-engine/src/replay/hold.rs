@@ -20,9 +20,9 @@
 //!
 //! The release is one flip of one flag; the runs are polled together by one
 //! task ([`crate::race`]), so every last byte is written in one poll, with
-//! no other task between them. The seam for HTTP/2's single packet (M6) is
-//! here: one connection carrying N streams would be one slot and one
-//! `staged`, with the release a single write.
+//! no other task between them. HTTP/2 uses the adjacent [`HeldFrames`]
+//! seam: one connection carries N streams and releases every encoded
+//! terminal frame through one write.
 //!
 //! Any end other than the release aborts it: a stop reaching a ticket, a
 //! timeout ([`CONNECT_WAIT`], [`STAGE_WAIT`]), a failed connect, a dropped
@@ -39,10 +39,12 @@ use std::task::Poll;
 use std::time::Duration;
 
 use asupersync::Cx;
+use asupersync::bytes::BytesMut;
 use asupersync::sync::Notify;
 use asupersync::time::timeout;
 
 use crate::clock::SharedClock;
+use crate::h2::raw::RawFrame;
 use crate::stop::{Interruption, Ticket};
 use crate::stream::{ConnStream, read_some};
 
@@ -51,6 +53,147 @@ pub const CONNECT_WAIT: Duration = Duration::from_secs(30);
 
 /// How long a staged run waits for the others to stage and for the release.
 pub const STAGE_WAIT: Duration = Duration::from_secs(30);
+
+/// Encoded terminal HTTP/2 frames retained behind the connection's sole
+/// writer until every stream of a race is staged.
+///
+/// The owner appends frames in stream order. [`Self::bytes`] is the one
+/// contiguous buffer handed to the supplied stream in one `write` call;
+/// [`Self::end_streams`] is the result count reported to the operator. A
+/// trailer block may add `CONTINUATION` frames, but exactly one `HEADERS` or
+/// `DATA` frame per raced stream carries `END_STREAM`.
+#[derive(Debug, Default)]
+pub(crate) struct HeldFrames {
+    frames: Vec<RawFrame>,
+    bytes: usize,
+    end_streams: usize,
+}
+
+impl HeldFrames {
+    /// Retain one encoded frame. The frame has not reached the transport and
+    /// must not be reported as sent yet.
+    pub(crate) fn push(&mut self, frame: RawFrame) {
+        self.bytes = self.bytes.saturating_add(frame.bytes().len());
+        if matches!(frame.frame_type(), 0 | 1) && frame.flags() & 1 != 0 {
+            self.end_streams = self.end_streams.saturating_add(1);
+        }
+        self.frames.push(frame);
+    }
+
+    /// Exact frames in their release order.
+    pub(crate) fn frames(&self) -> &[RawFrame] {
+        &self.frames
+    }
+
+    /// Number of terminal frames in the release.
+    pub(crate) const fn end_streams(&self) -> usize {
+        self.end_streams
+    }
+
+    /// Total encoded bytes retained for the release.
+    pub(crate) const fn byte_len(&self) -> usize {
+        self.bytes
+    }
+
+    /// Exact terminal-frame and completed-stream counts in a confirmed
+    /// transport prefix. A trailer stream is complete only after every one
+    /// of its HEADERS/CONTINUATION frames is in the prefix, even though the
+    /// `END_STREAM` flag is carried by its first HEADERS frame.
+    #[must_use]
+    pub(crate) fn accepted_prefix(&self, written: usize) -> AcceptedPrefix {
+        let mut offset = 0_usize;
+        let mut terminal_frames = 0_usize;
+        let mut complete_streams = 0_usize;
+        let mut current_stream = None;
+        let mut current_complete = true;
+
+        for frame in &self.frames {
+            let end = offset.saturating_add(frame.bytes().len());
+            if current_stream != Some(frame.stream_id()) {
+                if current_stream.is_some() && current_complete {
+                    complete_streams = complete_streams.saturating_add(1);
+                }
+                current_stream = Some(frame.stream_id());
+                current_complete = true;
+            }
+            let accepted = end <= written;
+            current_complete &= accepted;
+            if accepted && matches!(frame.frame_type(), 0 | 1) && frame.flags() & 1 != 0 {
+                terminal_frames = terminal_frames.saturating_add(1);
+            }
+            offset = end;
+        }
+        if current_stream.is_some() && current_complete {
+            complete_streams = complete_streams.saturating_add(1);
+        }
+        AcceptedPrefix {
+            terminal_frames,
+            complete_streams,
+        }
+    }
+
+    /// Exact bytes for the single release write.
+    pub(crate) fn bytes(&self) -> BytesMut {
+        let mut out = BytesMut::with_capacity(self.bytes);
+        for frame in &self.frames {
+            out.extend_from_slice(frame.bytes());
+        }
+        out
+    }
+}
+
+/// What a successful short transport write definitely accepted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AcceptedPrefix {
+    pub(crate) terminal_frames: usize,
+    pub(crate) complete_streams: usize,
+}
+
+#[cfg(test)]
+mod held_frame_tests {
+    use asupersync::bytes::Bytes;
+    use asupersync::http::h2::Frame;
+    use asupersync::http::h2::frame::{ContinuationFrame, DataFrame, HeadersFrame};
+
+    use super::HeldFrames;
+    use crate::h2::raw;
+
+    #[test]
+    fn trailer_stream_is_not_complete_until_its_continuation_tail_is_accepted() {
+        let mut held = HeldFrames::default();
+        held.push(
+            raw::encode(&Frame::Data(DataFrame::new(1, Bytes::new(), true)))
+                .expect("terminal DATA"),
+        );
+        let first_len = held.byte_len();
+        held.push(
+            raw::encode(&Frame::Headers(HeadersFrame::new(
+                3,
+                Bytes::from_static(b"head"),
+                true,
+                false,
+            )))
+            .expect("terminal HEADERS"),
+        );
+        let headers_len = held.byte_len();
+        held.push(
+            raw::encode(&Frame::Continuation(ContinuationFrame {
+                stream_id: 3,
+                header_block: Bytes::from_static(b"tail"),
+                end_headers: true,
+            }))
+            .expect("CONTINUATION"),
+        );
+
+        assert_eq!(held.accepted_prefix(first_len).complete_streams, 1);
+        let through_headers = held.accepted_prefix(headers_len);
+        assert_eq!(through_headers.terminal_frames, 2);
+        assert_eq!(through_headers.complete_streams, 1);
+        let all = held.accepted_prefix(held.byte_len());
+        assert_eq!(all.terminal_frames, 2);
+        assert_eq!(all.complete_streams, 2);
+    }
+}
 
 /// Where the rendezvous stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,0 +1,21 @@
+---
+source: crates/teapot/tests/cli/browser.rs
+expression: "shown.join(\"\\n\")"
+---
+--format text
+ended_by         teapot
+engine_started   true
+page             error=-, href=https://fake.test/, title=fake page, url=https://fake.test/
+profile_removed  true
+Note: no renderer was seen, so the sandbox was not verified
+Next: teapot proxy status --project <tmp>/p
+Note: no engine was running, so one was started for this command and stopped afterwards
+
+--format pretty
+ended_by         teapot
+engine_started   true
+page             error=-, href=https://fake.test/, title=fake page, url=https://fake.test/
+profile_removed  true
+Note: no renderer was seen, so the sandbox was not verified
+Next: teapot proxy status --project <tmp>/p
+Note: no engine was running, so one was started for this command and stopped afterwards

@@ -61,14 +61,11 @@ impl Handler<EngineCtx> for StopCommand {
             latched: latched_now.clone(),
         });
         if let Some(l) = latched_now {
-            reply = reply.advise(
-                Advice::new(
-                    AdviceLevel::Warn,
-                    "pass-stop-latched",
-                    format!("a pass stop is latched ({}): {}", l.reason, l.message),
-                )
-                .with_command(l.fix),
-            );
+            reply = reply.advise(Advice::new(
+                AdviceLevel::Warn,
+                "pass-stop-latched",
+                format!("a pass stop is latched ({}): {}", l.reason, l.message),
+            ));
         }
         ready(Ok(reply))
     }

@@ -634,6 +634,10 @@ pub struct CommandSpec {
     /// one `key=value, ...` line. Not in JSON.
     #[serde(skip)]
     pub facts_as_lines: bool,
+    /// The CLI prints streamed items only in JSON. Text and pretty show
+    /// the final result.
+    #[serde(skip)]
+    pub json_only_items: bool,
     /// bn-21o9: text and pretty output show every character that is not
     /// plain ASCII escaped (`h\u{43e}\u{43e}k`), so a script name or path
     /// that only looks like another reads as what it is. Not in JSON.
@@ -703,6 +707,7 @@ impl CommandSpec {
             columns: &[],
             wide_as_blocks: false,
             facts_as_lines: false,
+            json_only_items: false,
             ascii_text: false,
             bool_words: &[],
             rows_field: None,
@@ -722,6 +727,13 @@ impl CommandSpec {
     #[must_use]
     pub const fn mutating(mut self) -> Self {
         self.effect = Effect::Mutating;
+        self
+    }
+
+    /// Shows streamed items only in JSON CLI output.
+    #[must_use]
+    pub const fn json_only_items(mut self) -> Self {
+        self.json_only_items = true;
         self
     }
 

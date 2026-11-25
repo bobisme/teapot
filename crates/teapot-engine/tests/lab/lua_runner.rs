@@ -452,8 +452,9 @@ ports = [80]
             panic!("not refused: {refused:?}");
         };
         assert_eq!((*code, reason.as_str()), (4, "pass-revoked"));
-        assert!(
-            fix.as_deref().is_some_and(|f| f.ends_with("teapot resume")),
+        assert_eq!(
+            fix.as_deref(),
+            Some("once the owner restores approval, run `teapot resume`"),
             "{fix:?}"
         );
         assert_eq!(

@@ -187,14 +187,14 @@ expression: pretty(schema)
         ]
       },
       "QueueDecision": {
-        "description": "What `queue resume` or `queue drop` did with a paused flow.",
+        "description": "What `queue drop` did with a paused flow.",
         "properties": {
           "decision": {
-            "description": "`forwarded` (unchanged), `edited`, `dropped`; with `--dry-run`\n`would-forward` or `would-send-edited` (the flow stays paused).",
+            "description": "Always `dropped`.",
             "type": "string"
           },
           "destination": {
-            "description": "Where the request goes: `scheme://host:port` (an edit of `Host` can\nchange it).",
+            "description": "Where the request goes: `scheme://host:port`.",
             "type": "string"
           },
           "direction": {
@@ -217,7 +217,7 @@ expression: pretty(schema)
             "type": "integer"
           },
           "request": {
-            "description": "With an edit of a paused request: the request as it is sent (with\n`--dry-run`, as it would be), `Content-Length` corrected (captured\nbytes and your edits). Null when the request goes on unchanged or is\ndropped. `teapot flows show <flow>` shows what was written upstream\n(`request_sent_head`, `request_sent_body`).",
+            "description": "Legacy field. Always null on a drop.",
             "type": [
               "string",
               "null"
@@ -225,7 +225,7 @@ expression: pretty(schema)
           },
           "response": {
             "default": null,
-            "description": "With `--dry-run` and an edit of a paused response: the response as it\nwould be written to the client, `Content-Length` corrected.",
+            "description": "Legacy field. Always null on a drop.",
             "type": [
               "string",
               "null"

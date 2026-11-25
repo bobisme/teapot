@@ -24,6 +24,7 @@ expression: body
   "raced": {
     "dry_run": false,
     "earlier_steps": 0,
+    "final_frames_in_one_write": 0,
     "finding": {
       "check": "race.condition",
       "id": 1,
@@ -37,7 +38,11 @@ expression: body
     "method": "POST",
     "once": true,
     "path": "/app/race/coupon/guide-json/redeem",
+    "protocol": "http1-last-byte",
     "relayed_during": 0,
+    "release_ambiguous": 0,
+    "release_bytes_attempted": 0,
+    "release_bytes_written": null,
     "release_spread_ns": 0,
     "released": 20,
     "requested": 20,

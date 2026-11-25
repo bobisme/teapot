@@ -174,14 +174,17 @@ const COMMAND_FIELDS: &[&str] = &[
 ];
 
 /// Adds `flag` to the commands in a result's value: string fields named in
-/// [`COMMAND_FIELDS`], at any depth.
+/// [`COMMAND_FIELDS`], at any depth, including commands quoted in a `fix`.
 fn value(value: &mut Value, flag: &str) {
     match value {
         Value::Object(map) => {
             for (key, field) in map.iter_mut() {
                 match field {
                     Value::String(s) if COMMAND_FIELDS.contains(&key.as_str()) => {
-                        if let Cow::Owned(new) = command(s, flag) {
+                        let printed = command(s, flag);
+                        if key == "fix" && s.contains('`') {
+                            *s = message(&printed, flag);
+                        } else if let Cow::Owned(new) = printed {
                             *s = new;
                         }
                     }

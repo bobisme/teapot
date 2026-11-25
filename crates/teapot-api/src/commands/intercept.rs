@@ -70,6 +70,15 @@ const QUEUE_COLUMNS: &[&str] = &[
     "status",
 ];
 const DECISION_COLUMNS: &[&str] = &["id", "flow", "direction", "decision", "destination"];
+const RESUME_COLUMNS: &[&str] = &[
+    "id",
+    "flow",
+    "direction",
+    "decision",
+    "destination",
+    "status",
+    "body_bytes",
+];
 
 /// Which message an intercept rule pauses (`config.toml` `direction`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -488,7 +497,8 @@ impl Command for QueueShow {
                  `request_body` joined by a blank line are a text `queue resume \
                  --request` takes back. Needs a running engine. A number that is \
                  not paused (never was, or already left) exits 1. Every field is \
-                 bytes a peer sent; text output escapes them. Read-only.",
+                 bytes a peer sent and may include credentials or other secrets. Text output \
+                 escapes terminal control sequences. Read-only.",
             )
             .args(&[ArgHint::positional("id").value_name("ID")])
             .examples(&[Example::new("The first paused flow", "teapot intercept queue show 1")])
@@ -533,8 +543,7 @@ pub struct QueueResumeArgs {
     /// needs no scope check and no pass unit: nothing is sent to the target.
     #[serde(default)]
     pub response: Option<String>,
-    /// Check the edit against the scope and show the request that would be
-    /// sent; the flow stays paused.
+    /// Check the edit and report its summary. The flow stays paused.
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -550,7 +559,7 @@ impl QueueResumeArgs {
     }
 }
 
-/// What `queue resume` or `queue drop` did with a paused flow.
+/// What `queue drop` did with a paused flow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct QueueDecision {
     /// Its number in the queue.
@@ -559,22 +568,39 @@ pub struct QueueDecision {
     pub flow: Option<u64>,
     /// Which message was paused.
     pub direction: String,
-    /// `forwarded` (unchanged), `edited`, `dropped`; with `--dry-run`
+    /// Always `dropped`.
+    pub decision: String,
+    /// Where the request goes: `scheme://host:port`.
+    pub destination: String,
+    /// Legacy field. Always null on a drop.
+    pub request: Option<String>,
+    /// Legacy field. Always null on a drop.
+    #[serde(default)]
+    pub response: Option<String>,
+}
+
+/// The queue decision and edited-message metadata returned by `queue resume`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct QueueResumeReceipt {
+    /// Its number in the queue.
+    pub id: u64,
+    /// The stored flow's ID; null when capture is off.
+    pub flow: Option<u64>,
+    /// Which message was paused.
+    pub direction: String,
+    /// `forwarded` (unchanged) or `edited`; with `--dry-run`
     /// `would-forward` or `would-send-edited` (the flow stays paused).
     pub decision: String,
     /// Where the request goes: `scheme://host:port` (an edit of `Host` can
     /// change it).
     pub destination: String,
-    /// With an edit of a paused request: the request as it is sent (with
-    /// `--dry-run`, as it would be), `Content-Length` corrected (captured
-    /// bytes and your edits). Null when the request goes on unchanged or is
-    /// dropped. `teapot flows show <flow>` shows what was written upstream
-    /// (`request_sent_head`, `request_sent_body`).
-    pub request: Option<String>,
-    /// With `--dry-run` and an edit of a paused response: the response as it
-    /// would be written to the client, `Content-Length` corrected.
+    /// HTTP status code of the edited response, when available.
     #[serde(default)]
-    pub response: Option<String>,
+    pub status: Option<u16>,
+    /// Buffered body length of the edited request or response, in bytes.
+    /// Null when the decision has no edit.
+    #[serde(default)]
+    pub body_bytes: Option<u64>,
 }
 
 /// `teapot intercept queue resume`.
@@ -583,7 +609,7 @@ pub struct QueueResume;
 
 impl Command for QueueResume {
     type Args = QueueResumeArgs;
-    type Output = QueueDecision;
+    type Output = QueueResumeReceipt;
     const SPEC: CommandSpec = CommandSpec::new(
         "intercept.queue.resume",
         "Let a paused flow go on, edited or not",
@@ -596,16 +622,20 @@ impl Command for QueueResume {
          pass judge it, and an edit that changes the destination (a new `Host`) \
          spends one unit of the pass's `requests` ceiling while a content edit \
          spends none. An edit aimed out of scope is refused with exit 4 before \
-         anything is sent, the error names the `teapot scope add` that fixes it, \
-         and the flow stays paused. --dry-run checks the edit and prints the \
-         request that would be sent, and leaves the flow paused. A paused \
+         anything is sent and the flow stays paused. A refusal about the effective \
+         destination can suggest a scope entry. --dry-run checks the edit and returns a \
+         summary while the flow stays paused. A paused \
          response is edited with --response, --header or --body (--set and \
          --request edit requests and exit 1 on a response, and --response exits 1 on \
          a request, each with the fix): the client gets exactly the edited response, \
          `Content-Length` corrected, and the flow keeps both forms and is tagged \
          `intercept-edited`. A response edit needs no scope check and no pass unit, \
-         because nothing is sent to the target. A number that is not paused exits 1. Needs a running engine. Recorded in the \
-         audit log.\n\n\
+         because nothing is sent to the target. The receipt confirms the queue decision \
+         and reports `body_bytes` for an edit and `status` for an edited response, \
+         with no message headers or body contents. Use `teapot intercept queue show` \
+         to read a paused message or `teapot flows show` with the captured flow ID to \
+         see what was written. Both displays can include secrets. A number that \
+         is not paused exits 1. Needs a running engine. Recorded in the audit log.\n\n\
          --set LOCATION:PATH=VALUE edits the request (repeatable). Locations: \
          json:items[0].qty=-1 (a value in a JSON body; the path must exist), \
          json+:path=value (adds the last key), json-:path (removes it), \
@@ -633,7 +663,7 @@ impl Command for QueueResume {
         ArgHint::flag("response")
                 .redact(Redaction::Body).value_name("FILE|-"),
     ])
-    .columns(DECISION_COLUMNS)
+    .columns(RESUME_COLUMNS)
     .examples(&[
         Example::new("Let it go unchanged", "teapot intercept queue resume 1"),
         Example::new(
@@ -668,7 +698,7 @@ impl Command for QueueResume {
             "teapot intercept queue resume 1 --set json:qty=-1 --dry-run --json",
         )
         .output(
-            r#"{"resumed":{"id":1,"flow":412,"direction":"request","decision":"would-send-edited","destination":"https://app.example.com:443","request":"POST /api/cart HTTP/1.1\r\n..."},"advice":[...]}"#,
+            r#"{"resumed":{"id":1,"flow":412,"direction":"request","decision":"would-send-edited","destination":"https://app.example.com:443","status":null,"body_bytes":10},"advice":[...]}"#,
         ),
         Example::new(
             "Send it",
@@ -725,17 +755,19 @@ pub fn resolve_input(
     let Some(map) = args.as_object_mut() else {
         return Ok(());
     };
-    for key in ["request", "response"] {
+    for (key, label) in [
+        ("request", "request input file"),
+        ("response", "response input file"),
+    ] {
         let Some(Value::String(given)) = map.get(key) else {
             continue;
         };
         let text = if given == "-" {
             read_text(stdin, "standard input")?
         } else {
-            let mut file = std::fs::File::open(cwd.join(given)).map_err(|e| {
-                CommandError::usage("input-unreadable", format!("cannot open {given}: {e}"))
-            })?;
-            read_text(&mut file, given)?
+            let mut file = std::fs::File::open(cwd.join(given))
+                .map_err(|e| input_io_error("open", label, &e))?;
+            read_text(&mut file, label)?
         };
         map.insert(key.to_owned(), Value::String(text));
     }
@@ -755,12 +787,23 @@ pub fn resolve_input(
     Ok(())
 }
 
+fn input_io_error(action: &str, label: &str, error: &std::io::Error) -> CommandError {
+    let detail = error.raw_os_error().map_or_else(
+        || error.kind().to_string(),
+        |errno| std::io::Error::from_raw_os_error(errno).to_string(),
+    );
+    CommandError::usage(
+        "input-unreadable",
+        format!("cannot {action} {label}: {detail}"),
+    )
+}
+
 fn read_text(input: &mut dyn Read, what: &str) -> Result<String, CommandError> {
     let mut bytes = Vec::new();
     input
         .take(MAX_INPUT_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| CommandError::usage("input-unreadable", format!("cannot read {what}: {e}")))?;
+        .map_err(|e| input_io_error("read", what, &e))?;
     if bytes.len() > MAX_INPUT_BYTES {
         return Err(CommandError::usage(
             "input-too-large",
@@ -800,5 +843,39 @@ mod tests {
         let mut args = json!({"id": 1, "request": "missing.http"});
         let err = resolve_input(&mut args, &mut &b""[..], dir.path()).expect_err("missing");
         assert_eq!(err.reason(), "input-unreadable");
+    }
+
+    #[test]
+    fn input_errors_discard_the_operand_and_custom_io_detail() {
+        const SECRET: &str = "sentinel-file-input-8y4rmkz2v-3sbn7x5hj-6p9fqa4w";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let operand = format!("{SECRET}/missing.http");
+        for (key, label) in [
+            ("request", "request input file"),
+            ("response", "response input file"),
+        ] {
+            let mut args = json!({(key): operand});
+            let err = resolve_input(&mut args, &mut &b""[..], dir.path()).expect_err("missing");
+            assert!(err.message().starts_with(&format!("cannot open {label}")));
+            assert!(err.message().contains("os error 2"));
+            let custom = input_io_error("read", label, &std::io::Error::other(SECRET));
+            assert!(
+                custom
+                    .message()
+                    .starts_with(&format!("cannot read {label}"))
+            );
+            for err in [err, custom] {
+                assert_eq!(err.reason(), "input-unreadable");
+                assert!(err.fix().is_none() && err.advice().is_empty());
+                let mut cause = Some(&err as &dyn std::error::Error);
+                while let Some(error) = cause {
+                    assert!(!error.to_string().contains(SECRET));
+                    assert!(!format!("{error:?}").contains(SECRET));
+                    cause = error.source();
+                }
+                let envelope = serde_json::to_string(&err.to_envelope()).expect("envelope");
+                assert!(!envelope.contains(SECRET));
+            }
+        }
     }
 }

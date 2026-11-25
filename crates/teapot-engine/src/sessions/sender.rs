@@ -188,7 +188,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
     /// nothing to do with it (no named session and no unknown retry, a
     /// probe, a login's own step).
     pub(super) fn again_for(&self, request: &SessionRequest) -> Option<Again> {
-        if self.in_login || request.options.probe {
+        if !allows_again(self.in_login, request) {
             return None;
         }
         let unknown = unknown_retry_applies(request);
@@ -391,6 +391,10 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
     }
 }
 
+const fn allows_again(in_login: bool, request: &SessionRequest) -> bool {
+    !in_login && !request.options.probe && !request.options.single_request
+}
+
 const PAUSED_ACTION: &str = super::login::PAUSED;
 
 /// The advice a command adds for `used` (sent as `session`).
@@ -562,6 +566,17 @@ mod tests {
             asking("GET").send,
             None
         )));
+    }
+
+    #[test]
+    fn a_single_request_cannot_enter_any_retry_or_relogin_path() {
+        let mut request = asking("GET");
+        request.options = super::super::SendOptions::default().single_request();
+        request.session = Some(SessionRef::Named(
+            SessionName::new("alice").expect("session name"),
+        ));
+        assert!(!allows_again(false, &request));
+        assert!(!unknown_retry_applies(&request));
     }
 
     #[test]

@@ -473,6 +473,8 @@ pub(crate) struct Leg<'a> {
     /// bn-ubh3: the race's place for this request: its last byte is held
     /// until every request of the race is staged ([`hold`]).
     pub(crate) hold: Option<&'a hold::HoldSlot>,
+    /// bn-sp8v: this request's stream in one exclusive HTTP/2 race.
+    pub(crate) h2_race: Option<&'a send::H2RaceSlot>,
     pub(crate) offer: UpstreamOffer,
 }
 
@@ -550,6 +552,8 @@ pub struct Ready {
     units: Option<Units>,
     /// bn-ubh3: the race's place for this request ([`hold`]).
     hold: Option<hold::HoldSlot>,
+    /// bn-sp8v: the race's one-connection HTTP/2 coordinator slot.
+    h2_race: Option<send::H2RaceSlot>,
 }
 
 impl std::fmt::Debug for Ready {
@@ -614,6 +618,24 @@ impl Checked {
             permit: self.permit,
             units: Some(units),
             hold,
+            h2_race: None,
+        }
+    }
+
+    /// With its unit and one stream slot in an HTTP/2 single-write race.
+    #[must_use]
+    pub(crate) fn ready_h2(self, units: Units, slot: send::H2RaceSlot) -> Ready {
+        Ready {
+            send: self.send,
+            base: self.base,
+            prepared: self.prepared,
+            tags: self.tags,
+            clearance: self.clearance,
+            ticket: self.ticket,
+            permit: self.permit,
+            units: Some(units),
+            hold: None,
+            h2_race: Some(slot),
         }
     }
 }
@@ -762,6 +784,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             permit,
             mut units,
             hold,
+            h2_race,
         } = ready;
         let provenance = FlowProvenance::originated(send.origin, send.parent);
         let leg = Leg {
@@ -775,12 +798,13 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             session: send.session.as_ref(),
             resend: send.resend_if_unknown,
             hold: hold.as_ref(),
-            offer: UpstreamOffer::from(send.http2 && hold.is_none()),
+            h2_race: h2_race.as_ref(),
+            offer: UpstreamOffer::from(send.http2 && hold.is_none() || h2_race.is_some()),
         };
         let ticket = Arc::new(ticket);
         let hop = Box::pin(self.exchange(cx, &leg, &ticket, &mut units, &permit)).await?;
         drop(ticket);
-        if hold.is_some() {
+        if hold.is_some() || h2_race.is_some() {
             // bn-ubh3: a raced request is never followed: every request of
             // a race is one of the N, and a redirect hop would be one more.
             return Ok(Replayed {
@@ -987,6 +1011,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         match &send.units {
             UnitSource::Shared => self.allocator.reserve(cx, draw).await,
             UnitSource::Dedicated(units) => self.allocator.dedicated(cx, units, destination).await,
+            UnitSource::Reserved(units) => units.take(draw.units),
         }
     }
 
@@ -1036,6 +1061,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             session: send.session.as_ref(),
             resend: send.resend_if_unknown,
             hold: None,
+            h2_race: None,
             offer: UpstreamOffer::from(send.http2),
         };
         let hop = self.leg(cx, send, &first, units, reserve).await?;
@@ -1082,6 +1108,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 session: send.session.as_ref(),
                 resend: send.resend_if_unknown,
                 hold: None,
+                h2_race: None,
                 offer: UpstreamOffer::from(send.http2),
             };
             let hop = self.leg(cx, send, &leg, &mut None, 1).await;

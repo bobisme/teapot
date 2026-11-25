@@ -55,5 +55,5 @@ Agent workflow:
 
 Changes state; uses the running engine, or starts one for this command and stops it after.
 Up to level 3 (human only): some uses need a typed confirmation at a terminal; no flag skips it.
-Streams one item per line (JSON Lines with --json), then the result.
+JSON output streams one item per line, then the result. Text and pretty show the final result.
 Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

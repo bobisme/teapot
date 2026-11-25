@@ -334,6 +334,33 @@ fn headless_browser_starts_an_engine_loads_through_it_and_leaves_nothing() {
 }
 
 #[test]
+fn browser_prints_only_the_final_result_in_text_and_pretty() {
+    let world = World::new();
+    world.fake_browser();
+    let mut shown = Vec::new();
+    for format in ["text", "pretty"] {
+        let out = world.run(&[
+            "browser",
+            "--headless",
+            "https://fake.test/",
+            "--format",
+            format,
+            "--no-color",
+            "--fields",
+            "ended_by,engine_started,page,profile_removed",
+        ]);
+        let printed = stdout(&out);
+        assert_eq!(code(&out), 0, "{printed}\n{}", stderr(&out));
+        assert!(printed.starts_with("ended_by  "), "{printed}");
+        let printed = printed.replace(&world.root().display().to_string(), "<tmp>");
+        shown.push(format!("--format {format}\n{printed}"));
+        world.engine_gone();
+    }
+    insta::assert_snapshot!("browser-completed-text", shown.join("\n"));
+    world.assert_no_leftovers();
+}
+
+#[test]
 fn headed_browser_reuses_a_running_engine_and_keeps_it() {
     let world = World::new();
     world.fake_browser();

@@ -17,7 +17,7 @@ use std::time::Duration;
 use asupersync::Cx;
 use asupersync::bytes::Bytes;
 use asupersync::http::h2::connection::{CLIENT_PREFACE, ReceivedFrame, RstStreamRateLimit};
-use asupersync::http::h2::frame::ContinuationFrame;
+use asupersync::http::h2::frame::{ContinuationFrame, PingFrame};
 use asupersync::http::h2::{
     Connection, ConnectionState, ErrorCode, Frame, H2Error, Header, Settings,
 };
@@ -26,6 +26,7 @@ use asupersync::types::Time;
 use teapot_store::config::proxy::ProxySettings;
 
 use crate::clock::SharedClock;
+use crate::replay::hold::HeldFrames;
 use crate::stream::{Position, ReadVerdict, classify_read_error, read_some};
 
 use super::field_bytes::{FieldDecoder, literal_fields};
@@ -34,6 +35,48 @@ use teapot_core::flow::Headers;
 
 const MAX_GOAWAY_DEBUG: usize = 256;
 const MAX_HEADER_BLOCK_BYTES: usize = 256 * 1024;
+/// Largest plaintext terminal-frame bundle released through one transport
+/// write. Larger races are refused before their `END_STREAM` frames move.
+pub(crate) const MAX_RACE_RELEASE_BYTES: usize = 256 * 1024;
+
+/// How the connection's single terminal-frame write ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReleaseState {
+    Complete,
+    ShortWrite,
+    WriteError,
+    FlushError,
+}
+
+/// Honest accounting for the irreversible terminal-frame write.
+///
+/// `written` is absent when the writer returned an error: even though the
+/// `AsyncWrite` contract confirms no prefix, a concrete transport may have
+/// accepted bytes before surfacing that error. Such streams are therefore
+/// outcome-ambiguous rather than withheld.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReleaseOutcome {
+    pub(crate) state: ReleaseState,
+    pub(crate) written: Option<usize>,
+    pub(crate) attempted: usize,
+    pub(crate) terminal_frames: usize,
+    pub(crate) complete_streams: usize,
+    pub(crate) ambiguous_streams: usize,
+    pub(crate) reason: Option<String>,
+}
+
+/// Cumulative complete peer frames and their encoded bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PeerInput {
+    pub(crate) frames: u64,
+    pub(crate) bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReadinessPing {
+    opaque: [u8; 8],
+    acked: bool,
+}
 
 /// The local role of a supplied-stream connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -307,6 +350,10 @@ pub enum ConnectionEnd {
 /// Semantic events exposed to client/upstream adapters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
+    /// One observed PING ACK. Readiness accepts only the current issued
+    /// unpredictable challenge; unsolicited and stale ACKs remain events but
+    /// cannot settle that barrier.
+    ReadinessAck([u8; 8]),
     /// Initial request/response headers, including informational responses.
     Head {
         /// HTTP/2 stream identifier.
@@ -368,6 +415,9 @@ pub enum DriverError {
     /// Raw evidence could not be retained.
     #[error(transparent)]
     Record(#[from] RecordError),
+    /// The operating system could not supply a fresh readiness challenge.
+    #[error("HTTP/2 readiness challenge generation failed: {0}")]
+    ReadinessRandom(String),
     /// A locally produced frame or stream transition was invalid.
     #[error("HTTP/2 local operation ({code}): {reason}")]
     LocalProtocol {
@@ -494,6 +544,9 @@ pub struct Driver<S, R = NoopRecorder, G = AllowAll> {
     literal_output: Option<(u32, Bytes)>,
     continuations: VecDeque<Frame>,
     overhead_frames: u32,
+    peer_input: PeerInput,
+    readiness_ping: Option<ReadinessPing>,
+    last_readiness_ping: Option<[u8; 8]>,
     reset_window: Time,
     peer_resets: u32,
     settings_acked: bool,
@@ -578,6 +631,9 @@ where
             literal_output: None,
             continuations: VecDeque::new(),
             overhead_frames: 0,
+            peer_input: PeerInput::default(),
+            readiness_ping: None,
+            last_readiness_ping: None,
             reset_window: runtime_now(),
             peer_resets: 0,
             settings_acked: false,
@@ -618,6 +674,70 @@ where
     #[must_use]
     pub const fn frame_read_work(&self) -> raw::FrameReadWork {
         self.reader.work()
+    }
+
+    /// Complete peer frames processed so far. Race readiness snapshots this
+    /// before its final drain and applies independent frame/byte bounds.
+    #[must_use]
+    pub(crate) const fn peer_input(&self) -> PeerInput {
+        self.peer_input
+    }
+
+    /// Send the protocol barrier used by an exclusive race. A matching ACK
+    /// proves the peer consumed every earlier request byte; ordered HTTP/2
+    /// framing means any refusal it queued before that ACK is read first.
+    pub(crate) async fn send_readiness_ping(&mut self) -> Result<[u8; 8], DriverError> {
+        self.ensure_stream_io()?;
+        // An ACK observed before this write belongs to no current barrier.
+        // Generate the challenge immediately before issuing it so a peer
+        // cannot pre-seed a matching ACK from a prior race or connection.
+        self.readiness_ping = None;
+        let mut opaque = [0_u8; 8];
+        getrandom::fill(&mut opaque)
+            .map_err(|error| DriverError::ReadinessRandom(error.to_string()))?;
+        while opaque == *b"tprace01" || self.last_readiness_ping == Some(opaque) {
+            opaque = u64::from_be_bytes(opaque).wrapping_add(1).to_be_bytes();
+        }
+        self.last_readiness_ping = Some(opaque);
+        let raw = raw::encode(&Frame::Ping(PingFrame::new(opaque))).map_err(local_protocol)?;
+        self.recorder.record(Evidence::FrameAttempt(&raw))?;
+        if let Err(source) = self.stream.write_all(raw.bytes()).await {
+            let outcome = write_failure_outcome(&source, 0, raw.bytes().len());
+            let _ = self.terminate(&outcome);
+            return Err(DriverError::Write {
+                source,
+                written: 0,
+                attempted: raw.bytes().len(),
+            });
+        }
+        self.recorder.record(Evidence::Frame(&raw))?;
+        if let Err(source) = self.stream.flush().await {
+            let outcome = write_failure_outcome(&source, raw.bytes().len(), raw.bytes().len());
+            let _ = self.terminate(&outcome);
+            return Err(DriverError::Write {
+                source,
+                written: raw.bytes().len(),
+                attempted: raw.bytes().len(),
+            });
+        }
+        self.readiness_ping = Some(ReadinessPing {
+            opaque,
+            acked: false,
+        });
+        Ok(opaque)
+    }
+
+    #[must_use]
+    pub(crate) fn take_readiness_ping_ack(&mut self, opaque: [u8; 8]) -> bool {
+        if self
+            .readiness_ping
+            .is_some_and(|ping| ping.opaque == opaque && ping.acked)
+        {
+            self.readiness_ping = None;
+            true
+        } else {
+            false
+        }
     }
 
     /// Complete the preface and initial SETTINGS exchange.
@@ -774,13 +894,19 @@ where
     /// Whether the peer can accept another stream at this moment.
     #[must_use]
     pub fn has_request_capacity(&self) -> bool {
-        let limit = self
-            .connection
-            .remote_settings()
-            .max_concurrent_streams
-            .min(self.limits.max_concurrent_streams);
+        let limit = self.max_request_streams();
         self.connection.state() == ConnectionState::Open
             && self.connection.active_stream_count() < usize::try_from(limit).unwrap_or(usize::MAX)
+    }
+
+    /// Maximum simultaneously active locally initiated request streams,
+    /// after both the peer's SETTINGS and teapot's reviewed bound.
+    #[must_use]
+    pub(crate) fn max_request_streams(&self) -> u32 {
+        self.connection
+            .remote_settings()
+            .max_concurrent_streams
+            .min(self.limits.max_concurrent_streams)
     }
 
     /// Open a locally initiated request stream. Server push is disabled.
@@ -971,6 +1097,189 @@ where
         headers: Vec<Header>,
     ) -> Result<(), DriverError> {
         self.send_headers(stream_id, headers, true).await
+    }
+
+    /// Queue one empty terminal DATA frame and retain its exact encoding
+    /// instead of writing it. The caller must eventually pass the shared
+    /// bundle to [`Self::release_held`] or drop the connection.
+    pub(crate) fn stage_end_data(
+        &mut self,
+        stream_id: u32,
+        held: &mut HeldFrames,
+    ) -> Result<(), DriverError> {
+        self.ensure_stream_io()?;
+        self.connection
+            .send_data(stream_id, Bytes::new(), true)
+            .map_err(local_protocol)?;
+        if let Some(streaming) = &mut self.bounded_streaming {
+            streaming.ended(stream_id, self.limits.max_concurrent_streams);
+        }
+        self.hold_pending(held)
+    }
+
+    /// Queue terminal trailer fields and retain every encoded
+    /// HEADERS/CONTINUATION frame behind the same release boundary.
+    pub(crate) fn stage_end_fields(
+        &mut self,
+        stream_id: u32,
+        fields: &Headers,
+        held: &mut HeldFrames,
+    ) -> Result<(), DriverError> {
+        self.ensure_stream_io()?;
+        let (headers, literals) = self.prepare_fields(Vec::new(), fields)?;
+        self.literal_output = literals.map(|block| (stream_id, block));
+        let queued = self
+            .connection
+            .send_headers(stream_id, headers, true)
+            .map_err(local_protocol);
+        if let Some(streaming) = &mut self.bounded_streaming {
+            streaming.ended(stream_id, self.limits.max_concurrent_streams);
+        }
+        let held_result = queued.and_then(|()| self.hold_pending(held));
+        self.literal_output = None;
+        held_result
+    }
+
+    fn hold_pending(&mut self, held: &mut HeldFrames) -> Result<(), DriverError> {
+        while let Some(frame) = self.next_outbound_frame() {
+            let raw = raw::encode(&frame).map_err(local_protocol)?;
+            let got = held.byte_len().saturating_add(raw.bytes().len());
+            if got > MAX_RACE_RELEASE_BYTES {
+                return Err(DriverError::OutputTooLarge {
+                    got,
+                    limit: MAX_RACE_RELEASE_BYTES,
+                });
+            }
+            held.push(raw);
+        }
+        self.ensure_stream_io()
+    }
+
+    /// Write every retained terminal frame through the supplied stream in
+    /// one `write` call. A short write is terminal: retrying the suffix would
+    /// manufacture a second release boundary and weaken the protocol claim.
+    pub(crate) async fn release_held(
+        &mut self,
+        held: &HeldFrames,
+    ) -> Result<ReleaseOutcome, DriverError> {
+        self.ensure_stream_io()?;
+        if held.byte_len() > MAX_RACE_RELEASE_BYTES {
+            return Err(DriverError::OutputTooLarge {
+                got: held.byte_len(),
+                limit: MAX_RACE_RELEASE_BYTES,
+            });
+        }
+        for frame in held.frames() {
+            self.recorder.record(Evidence::FrameAttempt(frame))?;
+        }
+        let bytes = held.bytes();
+        let attempted = bytes.len();
+        let written = match self.stream.write(&bytes).await {
+            Ok(written) => written,
+            Err(source) => {
+                let mut reason = source.to_string();
+                if let Err(error) = self.record_release_prefix(held, 0, &reason) {
+                    reason = format!("{reason}; release evidence failed: {error}");
+                }
+                let outcome = write_failure_outcome(&source, 0, attempted);
+                let _ = self.terminate(&outcome);
+                return Ok(ReleaseOutcome {
+                    state: ReleaseState::WriteError,
+                    written: None,
+                    attempted,
+                    terminal_frames: 0,
+                    complete_streams: 0,
+                    ambiguous_streams: held.end_streams(),
+                    reason: Some(reason),
+                });
+            }
+        };
+        if written != attempted {
+            let source = io::Error::new(
+                io::ErrorKind::WriteZero,
+                format!("HTTP/2 terminal-frame release accepted {written}/{attempted} bytes"),
+            );
+            let mut reason = source.to_string();
+            if let Err(error) = self.record_release_prefix(held, written, &reason) {
+                reason = format!("{reason}; release evidence failed: {error}");
+            }
+            let outcome = write_failure_outcome(&source, written, attempted);
+            let _ = self.terminate(&outcome);
+            let accepted = held.accepted_prefix(written);
+            return Ok(ReleaseOutcome {
+                state: ReleaseState::ShortWrite,
+                written: Some(written),
+                attempted,
+                terminal_frames: accepted.terminal_frames,
+                complete_streams: accepted.complete_streams,
+                ambiguous_streams: 0,
+                reason: Some(reason),
+            });
+        }
+        for frame in held.frames() {
+            if let Err(error) = self.recorder.record(Evidence::Frame(frame)) {
+                let reason = format!("release completion evidence failed: {error}");
+                let outcome = ConnectionEnd::Interrupted {
+                    reason: reason.clone(),
+                };
+                let _ = self.terminate(&outcome);
+                return Ok(ReleaseOutcome {
+                    state: ReleaseState::FlushError,
+                    written: Some(attempted),
+                    attempted,
+                    terminal_frames: held.end_streams(),
+                    complete_streams: held.end_streams(),
+                    ambiguous_streams: 0,
+                    reason: Some(reason),
+                });
+            }
+        }
+        if let Err(source) = self.stream.flush().await {
+            let reason = source.to_string();
+            let outcome = write_failure_outcome(&source, attempted, attempted);
+            let _ = self.terminate(&outcome);
+            return Ok(ReleaseOutcome {
+                state: ReleaseState::FlushError,
+                written: Some(attempted),
+                attempted,
+                terminal_frames: held.end_streams(),
+                complete_streams: held.end_streams(),
+                ambiguous_streams: 0,
+                reason: Some(reason),
+            });
+        }
+        Ok(ReleaseOutcome {
+            state: ReleaseState::Complete,
+            written: Some(attempted),
+            attempted,
+            terminal_frames: held.end_streams(),
+            complete_streams: held.end_streams(),
+            ambiguous_streams: 0,
+            reason: None,
+        })
+    }
+
+    fn record_release_prefix(
+        &mut self,
+        held: &HeldFrames,
+        written: usize,
+        reason: &str,
+    ) -> Result<(), DriverError> {
+        let mut before = 0;
+        for frame in held.frames() {
+            let in_frame = written.saturating_sub(before).min(frame.bytes().len());
+            if in_frame == frame.bytes().len() {
+                self.recorder.record(Evidence::Frame(frame))?;
+            } else {
+                self.recorder.record(Evidence::FramePartial {
+                    frame,
+                    written: in_frame,
+                    reason,
+                })?;
+            }
+            before = before.saturating_add(frame.bytes().len());
+        }
+        Ok(())
     }
 
     async fn allow_peer_reset(
@@ -1325,6 +1634,10 @@ where
         self.process_read(result, deadline).await.map(Ok)
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "raw evidence, resource limits, protocol state and the readiness ACK stay in wire order"
+    )]
     async fn process_read(
         &mut self,
         result: Result<Option<DecodedFrame>, FrameReadError>,
@@ -1354,6 +1667,24 @@ where
                 }
                 return Ok(self.pending.pop_front());
             }
+        };
+
+        self.peer_input.frames = self.peer_input.frames.saturating_add(1);
+        self.peer_input.bytes = self
+            .peer_input
+            .bytes
+            .saturating_add(u64::try_from(decoded.raw.bytes().len()).unwrap_or(u64::MAX));
+        let ping_ack = if let Frame::Ping(ping) = &decoded.frame
+            && ping.ack
+        {
+            if let Some(readiness) = &mut self.readiness_ping
+                && readiness.opaque == ping.opaque_data
+            {
+                readiness.acked = true;
+            }
+            Some(ping.opaque_data)
+        } else {
+            None
         };
 
         self.record_inbound(Evidence::Frame(&decoded.raw), "received frame")?;
@@ -1412,6 +1743,12 @@ where
             return Ok(self.pending.pop_front());
         }
         let event = self.event_of(received, deadline).await?;
+        if let Some(opaque) = ping_ack {
+            if let Some(event) = event {
+                self.pending.push_back(event);
+            }
+            return Ok(Some(Event::ReadinessAck(opaque)));
+        }
         if capacity_changed {
             if event.is_some() {
                 self.pending.push_back(Event::SendCapacityChanged);
@@ -2114,5 +2451,227 @@ const fn connection_code(outcome: &ConnectionEnd) -> Option<ErrorCode> {
         | ConnectionEnd::Cancelled
         | ConnectionEnd::Deadline(_)
         | ConnectionEnd::Interrupted { .. } => None,
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use std::io;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
+
+    use asupersync::bytes::Bytes;
+    use asupersync::http::h2::Frame;
+    use asupersync::http::h2::frame::{DataFrame, SettingsFrame};
+    use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
+    use asupersync::lab::{LabConfig, run_async_under_lab_with_config};
+
+    use super::{AllowAll, Driver, Limits, NoopRecorder, ReleaseOutcome, ReleaseState};
+    use crate::clock::SystemClock;
+    use crate::h2::raw;
+    use crate::replay::hold::HeldFrames;
+
+    struct WriteBoundary {
+        input: Vec<u8>,
+        read: usize,
+        writes: Arc<Mutex<Vec<Vec<u8>>>>,
+        mode: Arc<Mutex<ReleaseMode>>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum ReleaseMode {
+        Complete,
+        Short(usize),
+        WriteError,
+        FlushError,
+    }
+
+    impl AsyncRead for WriteBoundary {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.read == self.input.len() {
+                return Poll::Pending;
+            }
+            let n = buffer.remaining().min(self.input.len() - self.read);
+            let end = self.read + n;
+            buffer.put_slice(&self.input[self.read..end]);
+            self.read = end;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for WriteBoundary {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mode = *self.mode.lock().expect("mode");
+            let n = match mode {
+                ReleaseMode::Complete | ReleaseMode::FlushError => bytes.len(),
+                ReleaseMode::Short(n) => n.min(bytes.len()),
+                ReleaseMode::WriteError => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "planted release write error",
+                    )));
+                }
+            };
+            self.writes
+                .lock()
+                .expect("writes")
+                .push(bytes[..n].to_vec());
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if matches!(*self.mode.lock().expect("mode"), ReleaseMode::FlushError) {
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "planted release flush error",
+                )))
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn peer_handshake() -> Vec<u8> {
+        let mut input = raw::encode(&Frame::Settings(SettingsFrame::new(Vec::new())))
+            .expect("SETTINGS")
+            .bytes()
+            .to_vec();
+        input.extend_from_slice(
+            raw::encode(&Frame::Settings(SettingsFrame::ack()))
+                .expect("SETTINGS ACK")
+                .bytes(),
+        );
+        input
+    }
+
+    fn twenty_terminals() -> HeldFrames {
+        let mut held = HeldFrames::default();
+        for index in 0..20_u32 {
+            held.push(
+                raw::encode(&Frame::Data(DataFrame::new(
+                    index * 2 + 1,
+                    Bytes::new(),
+                    true,
+                )))
+                .expect("terminal DATA"),
+            );
+        }
+        held
+    }
+
+    fn assert_rate_turn(outcome: &ReleaseOutcome, expected: bool) {
+        assert_eq!(
+            crate::race::release_may_have_left(outcome.complete_streams, outcome.ambiguous_streams),
+            expected
+        );
+    }
+
+    #[test]
+    fn release_accounting_covers_short_write_boundaries_and_io_errors_without_retry() {
+        let config = LabConfig::new(0x5a81).worker_count(1).max_steps(100_000);
+        let ((), report) = run_async_under_lab_with_config(config, |_cx| async move {
+            let attempted = 20 * raw::FRAME_HEADER_LEN;
+            let modes = [
+                ReleaseMode::Complete,
+                ReleaseMode::Short(0),
+                ReleaseMode::Short(1),
+                ReleaseMode::Short(raw::FRAME_HEADER_LEN - 1),
+                ReleaseMode::Short(raw::FRAME_HEADER_LEN),
+                ReleaseMode::Short(raw::FRAME_HEADER_LEN + 1),
+                ReleaseMode::Short(2 * raw::FRAME_HEADER_LEN),
+                ReleaseMode::Short(attempted - 1),
+                ReleaseMode::WriteError,
+                ReleaseMode::FlushError,
+            ];
+            for mode in modes {
+                let writes = Arc::new(Mutex::new(Vec::new()));
+                let selected = Arc::new(Mutex::new(ReleaseMode::Complete));
+                let calls = Arc::new(AtomicUsize::new(0));
+                let stream = WriteBoundary {
+                    input: peer_handshake(),
+                    read: 0,
+                    writes: Arc::clone(&writes),
+                    mode: Arc::clone(&selected),
+                    calls: Arc::clone(&calls),
+                };
+                let mut driver = Driver::client(
+                    stream,
+                    Limits::default(),
+                    SystemClock::shared(),
+                    NoopRecorder,
+                    AllowAll,
+                );
+                driver.handshake().await.expect("handshake");
+                let baseline = writes.lock().expect("writes").len();
+                let baseline_calls = calls.load(Ordering::SeqCst);
+                *selected.lock().expect("mode") = mode;
+                let outcome = driver
+                    .release_held(&twenty_terminals())
+                    .await
+                    .expect("release accounting");
+                let write_sizes: Vec<usize> = writes
+                    .lock()
+                    .expect("writes")
+                    .iter()
+                    .skip(baseline)
+                    .map(Vec::len)
+                    .collect();
+                assert_eq!(
+                    calls.load(Ordering::SeqCst) - baseline_calls,
+                    1,
+                    "one release write, never a retry"
+                );
+                match mode {
+                    ReleaseMode::Complete => {
+                        assert_eq!(outcome.state, ReleaseState::Complete);
+                        assert_eq!(outcome.complete_streams, 20);
+                        assert_eq!(write_sizes, vec![attempted]);
+                        assert_rate_turn(&outcome, true);
+                    }
+                    ReleaseMode::Short(cut) => {
+                        assert_eq!(outcome.state, ReleaseState::ShortWrite);
+                        assert_eq!(outcome.written, Some(cut));
+                        assert_eq!(outcome.terminal_frames, cut / raw::FRAME_HEADER_LEN);
+                        assert_eq!(outcome.complete_streams, cut / raw::FRAME_HEADER_LEN);
+                        assert_eq!(outcome.ambiguous_streams, 0);
+                        assert_eq!(write_sizes, vec![cut]);
+                        assert_rate_turn(&outcome, cut >= raw::FRAME_HEADER_LEN);
+                    }
+                    ReleaseMode::WriteError => {
+                        assert_eq!(outcome.state, ReleaseState::WriteError);
+                        assert_eq!(outcome.written, None);
+                        assert_eq!(outcome.complete_streams, 0);
+                        assert_eq!(outcome.ambiguous_streams, 20);
+                        assert_eq!(write_sizes, Vec::<usize>::new());
+                        assert_rate_turn(&outcome, true);
+                    }
+                    ReleaseMode::FlushError => {
+                        assert_eq!(outcome.state, ReleaseState::FlushError);
+                        assert_eq!(outcome.written, Some(attempted));
+                        assert_eq!(outcome.terminal_frames, 20);
+                        assert_eq!(outcome.complete_streams, 20);
+                        assert_eq!(write_sizes, vec![attempted]);
+                        assert_rate_turn(&outcome, true);
+                    }
+                }
+            }
+        });
+        assert!(report.quiescent, "{report:?}");
     }
 }

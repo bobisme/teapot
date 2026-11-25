@@ -35,11 +35,13 @@
 
 use std::future::{Future as _, poll_fn};
 use std::pin::{Pin, pin};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 
 use asupersync::Cx;
+use asupersync::sync::Notify;
 use asupersync::time::{sleep, timeout};
 use teapot_core::codec::event::Event;
 use teapot_core::codec::framing::Framing;
@@ -239,16 +241,328 @@ fn target_of(destination: &Destination) -> Result<Target, SendError> {
     }
 }
 
+/// The one-write facts shared by every request of an HTTP/2 race.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct H2RaceRelease {
+    pub(crate) at: Duration,
+    pub(crate) final_frames: usize,
+    pub(crate) released_streams: usize,
+    pub(crate) ambiguous_streams: usize,
+    pub(crate) written: Option<usize>,
+    pub(crate) attempted: usize,
+    pub(crate) reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct H2StreamRelease {
+    group: H2RaceRelease,
+    disposition: h2::RaceDisposition,
+}
+
+/// One exclusive HTTP/2 race. Slots submit fully checked stream openings;
+/// the last submitter opens the sole fresh connection and dispatches one
+/// response stream back to each slot.
+#[derive(Clone)]
+pub(crate) struct H2Race {
+    inner: Arc<H2RaceInner>,
+}
+
+struct H2RaceInner {
+    state: Mutex<H2RaceState>,
+    notify: Notify,
+}
+
+struct H2RaceState {
+    submissions: Vec<Option<H2Submission>>,
+    results: Vec<Option<Result<H2Opened, SendError>>>,
+    running: bool,
+    release: Option<H2RaceRelease>,
+    reason: Option<String>,
+}
+
+struct H2Submission {
+    target: Target,
+    sent: Request,
+    request: h2::Request,
+    admission: h2::StreamAdmission,
+    ticket: Arc<Ticket>,
+}
+
+struct H2Opened {
+    stream: h2::ResponseStream,
+    record: Box<ConnectRecord>,
+    release: Option<H2StreamRelease>,
+}
+
+pub(crate) struct H2RaceSlot {
+    group: H2Race,
+    index: usize,
+    settled: AtomicBool,
+}
+
+struct H2OwnerWait<'a> {
+    group: &'a H2Race,
+    lost_at: Duration,
+    settled: bool,
+}
+
+impl<'a> H2OwnerWait<'a> {
+    const fn new(group: &'a H2Race, lost_at: Duration) -> Self {
+        Self {
+            group,
+            lost_at,
+            settled: false,
+        }
+    }
+
+    const fn settled(&mut self) {
+        self.settled = true;
+    }
+}
+
+impl Drop for H2OwnerWait<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.group.complete_owner_lost(self.lost_at);
+        }
+    }
+}
+
+impl std::fmt::Debug for H2Race {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.state();
+        f.debug_struct("H2Race")
+            .field("expected", &state.submissions.len())
+            .field("running", &state.running)
+            .field("release", &state.release)
+            .field("reason", &state.reason)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for H2RaceSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("H2RaceSlot")
+            .field("index", &self.index)
+            .finish_non_exhaustive()
+    }
+}
+
+impl H2Race {
+    #[must_use]
+    pub(crate) fn new(expected: usize) -> Self {
+        let expected = expected.max(1);
+        Self {
+            inner: Arc::new(H2RaceInner {
+                state: Mutex::new(H2RaceState {
+                    submissions: (0..expected).map(|_| None).collect(),
+                    results: (0..expected).map(|_| None).collect(),
+                    running: false,
+                    release: None,
+                    reason: None,
+                }),
+                notify: Notify::new(),
+            }),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, H2RaceState> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[must_use]
+    pub(crate) fn slot(&self, index: usize) -> H2RaceSlot {
+        H2RaceSlot {
+            group: self.clone(),
+            index,
+            settled: AtomicBool::new(false),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn release(&self) -> Option<H2RaceRelease> {
+        self.state().release.clone()
+    }
+
+    #[must_use]
+    pub(crate) fn reason(&self) -> Option<String> {
+        self.state().reason.clone()
+    }
+
+    pub(crate) fn abort(&self, reason: impl Into<String>) {
+        let reason = reason.into();
+        {
+            let mut state = self.state();
+            if state.release.is_some() || state.reason.is_some() {
+                return;
+            }
+            state.reason = Some(reason.clone());
+            for result in &mut state.results {
+                if result.is_none() {
+                    *result = Some(Err(SendError::RaceAborted {
+                        reason: reason.clone(),
+                        flow: None,
+                        written: 0,
+                    }));
+                }
+            }
+        }
+        self.inner.notify.notify_waiters();
+    }
+
+    fn complete_error(&self, error: &SendError) {
+        {
+            let mut state = self.state();
+            state.reason = Some(error.to_string());
+            for result in &mut state.results {
+                *result = Some(Err(error.clone()));
+            }
+        }
+        self.inner.notify.notify_waiters();
+    }
+
+    fn complete_owner_lost(&self, at: Duration) {
+        let reason =
+            "the HTTP/2 race owner result channel closed after command handoff; terminal release is ambiguous"
+                .to_owned();
+        {
+            let mut state = self.state();
+            if state.release.is_some() {
+                return;
+            }
+            let streams = state.results.len();
+            state.release = Some(H2RaceRelease {
+                at,
+                final_frames: 0,
+                released_streams: 0,
+                ambiguous_streams: streams,
+                written: None,
+                attempted: 0,
+                reason: Some(reason.clone()),
+            });
+            state.reason = Some(reason.clone());
+            for result in &mut state.results {
+                if result.is_none() {
+                    *result = Some(Err(SendError::RaceAborted {
+                        reason: reason.clone(),
+                        flow: None,
+                        written: 0,
+                    }));
+                }
+            }
+        }
+        self.inner.notify.notify_waiters();
+    }
+
+    fn complete_release(&self, release: h2::RaceRelease, record: &ConnectRecord) {
+        if release.streams.len() != self.state().results.len()
+            || release.dispositions.len() != release.streams.len()
+        {
+            self.complete_error(&SendError::Connect(
+                "the HTTP/2 race returned a different number of streams than it opened".to_owned(),
+            ));
+            return;
+        }
+        let meta = release.released_at.map(|at| H2RaceRelease {
+            at,
+            final_frames: release.final_frames,
+            released_streams: release.released_streams,
+            ambiguous_streams: release.ambiguous_streams,
+            written: release.written,
+            attempted: release.attempted,
+            reason: release.reason.clone(),
+        });
+        {
+            let mut state = self.state();
+            if state.release.is_some() {
+                return;
+            }
+            state.release.clone_from(&meta);
+            if meta.is_none() {
+                state.reason = Some("the HTTP/2 race stopped before release".to_owned());
+            }
+            for ((slot, stream), disposition) in state
+                .results
+                .iter_mut()
+                .zip(release.streams)
+                .zip(release.dispositions)
+            {
+                *slot = Some(Ok(H2Opened {
+                    stream,
+                    record: Box::new(record.clone()),
+                    release: meta
+                        .clone()
+                        .map(|group| H2StreamRelease { group, disposition }),
+                }));
+            }
+        }
+        self.inner.notify.notify_waiters();
+    }
+}
+
+impl H2RaceSlot {
+    fn submit(&self, submission: H2Submission) -> Option<Vec<H2Submission>> {
+        let mut state = self.group.state();
+        if state.reason.is_some() {
+            return None;
+        }
+        debug_assert!(state.submissions[self.index].is_none());
+        state.submissions[self.index] = Some(submission);
+        if !state.running && state.submissions.iter().all(Option::is_some) {
+            state.running = true;
+            return Some(
+                state
+                    .submissions
+                    .iter_mut()
+                    .filter_map(Option::take)
+                    .collect(),
+            );
+        }
+        None
+    }
+
+    async fn result(&self) -> Result<H2Opened, SendError> {
+        loop {
+            let mut notified = pin!(self.group.inner.notify.notified());
+            notified.as_mut().enable();
+            let result = self.group.state().results[self.index].take();
+            if let Some(result) = result {
+                self.settled.store(true, Ordering::Release);
+                return result;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for H2RaceSlot {
+    fn drop(&mut self) {
+        if !self.settled.load(Ordering::Acquire) {
+            self.group.abort(format!(
+                "HTTP/2 race member {} ended before the group settled",
+                self.index + 1
+            ));
+        }
+    }
+}
+
 enum Transport<S> {
     Http1(Box<Connected<S>>),
-    Http2(h2::ResponseStream, Box<ConnectRecord>),
+    Http2(
+        h2::ResponseStream,
+        Box<ConnectRecord>,
+        Option<H2StreamRelease>,
+    ),
 }
 
 impl<S> Transport<S> {
     fn facts(&self) -> (ConnectionFacts, Option<u32>) {
         let (record, backend, id) = match self {
             Self::Http1(conn) => (&conn.record, conn.backend(), None),
-            Self::Http2(stream, record) => (
+            Self::Http2(stream, record, _) => (
                 record.as_ref(),
                 teapot_core::flow::connection::UpstreamBackend::Native,
                 Some(stream.id()),
@@ -278,6 +592,7 @@ struct Exchanged {
     read: Read,
     released_at: Option<Duration>,
     released_step: Option<u64>,
+    release_ambiguous: bool,
 }
 
 impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
@@ -305,8 +620,19 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             session,
             resend,
             hold,
+            h2_race,
             offer,
         } = *leg;
+        // An H2 race is an exact transport contract, not an H2 preference.
+        // The shared race boundary rejects h2c before admission; keep this
+        // lower defense so a future internal caller can never turn an H2
+        // race slot into an ordinary cleartext HTTP/1 write.
+        if h2_race.is_some() && destination.scheme != Scheme::Https {
+            return Err(SendError::Unsendable(
+                "HTTP/2 single-write races require https; cleartext h2c is not supported"
+                    .to_owned(),
+            ));
+        }
         let target = target_of(destination).inspect_err(|e| {
             if let Some(hold) = hold {
                 hold.fail(e.to_string());
@@ -315,7 +641,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         let started = cx.now();
         let purpose = if prepared.raw {
             Purpose::Raw
-        } else if hold.is_some() {
+        } else if hold.is_some() || h2_race.is_some() {
             Purpose::Race
         } else {
             Purpose::Http
@@ -449,9 +775,21 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             Transport::Http1(conn) => {
                 Box::pin(self.exchange_http1(cx, leg, ticket, *conn, now, &mut rec)).await
             }
-            Transport::Http2(stream, _) => {
-                let exchanged =
+            Transport::Http2(stream, _, release) => {
+                let mut exchanged =
                     Box::pin(self.exchange_http2(cx, ticket, prepared, stream, now)).await;
+                if let Some(release) = release {
+                    match release.disposition {
+                        h2::RaceDisposition::Released => {
+                            exchanged.released_at = Some(release.group.at);
+                            exchanged.released_step = Some(1);
+                        }
+                        h2::RaceDisposition::Ambiguous => {
+                            exchanged.release_ambiguous = true;
+                        }
+                        h2::RaceDisposition::Withheld => {}
+                    }
+                }
                 Self::record_outbound(cx, &mut rec, prepared, &exchanged.outbound).await;
                 exchanged
             }
@@ -462,6 +800,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             read,
             released_at,
             released_step,
+            release_ambiguous,
         } = exchanged;
         let written = outbound.written;
         let kept_sent = keep.then_some(outbound.sent);
@@ -615,6 +954,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             location,
             released_at,
             released_step,
+            release_ambiguous,
             first_byte_at: answer.first_byte_at,
             answer: kept_given.zip(kept_sent).map(|(request, request_sent)| {
                 Box::new(Answered {
@@ -629,6 +969,10 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         })
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the normal H2 fallback and the exclusive race opening share request translation"
+    )]
     async fn connect_http2(
         &self,
         cx: &Cx,
@@ -649,6 +993,54 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             .transpose()
             .map_err(|reason| SendError::Unsendable(reason.to_owned()))?
             .unwrap_or_default();
+        if let Some(slot) = leg.h2_race {
+            let unit = units.as_mut().ok_or(AllocError::Exhausted)?.split(1);
+            let request = h2::Request {
+                headers,
+                body: asupersync::bytes::Bytes::copy_from_slice(
+                    &prepared.bytes[prepared.head_len..],
+                ),
+                trailers,
+                streaming: false,
+            };
+            let gate = self.gate.clone();
+            let gated_request = prepared.given.clone();
+            let destination = leg.destination.clone();
+            let provenance = leg.provenance.clone();
+            let admission = h2::StreamAdmission {
+                permit: permit.clone(),
+                ticket: Some(ticket.clone()),
+                unit: Some(unit),
+                charge_required: true,
+                recheck: Some(Box::new(move |authority| {
+                    gate.permit_h2(
+                        &GateQuery {
+                            request: &gated_request,
+                            destination: &destination,
+                            provenance: &provenance,
+                            facts: &ConnectionFacts::default(),
+                        },
+                        authority.as_bytes(),
+                    )
+                })),
+            };
+            let submission = H2Submission {
+                target: target.clone(),
+                sent: prepared.sent.clone(),
+                request,
+                admission,
+                ticket: ticket.clone(),
+            };
+            if let Some(submissions) = slot.submit(submission) {
+                Box::pin(self.open_h2_race_group(cx, &slot.group, submissions)).await;
+            }
+            let opened = slot.result().await?;
+            return Ok(Transport::Http2(
+                opened.stream,
+                opened.record,
+                opened.release,
+            ));
+        }
         let connected = ticket
             .cut(
                 cx,
@@ -684,7 +1076,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                     ticket: Some(ticket.clone()),
                     unit: Some(unit),
                     charge_required: true,
-                    recheck: Box::new(move |authority| {
+                    recheck: Some(Box::new(move |authority| {
                         gate.permit_h2(
                             &GateQuery {
                                 request: &gated_request,
@@ -694,7 +1086,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                             },
                             authority.as_bytes(),
                         )
-                    }),
+                    })),
                 };
                 let opened = self.connector.open_h2(cx, &conn, request, admission);
                 let stream = match ticket
@@ -720,7 +1112,103 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                     Ok(Ok(Err(error))) => return Err(SendError::Connect(error.to_string())),
                     Ok(Ok(Ok(stream))) => stream,
                 };
-                Ok(Transport::Http2(stream, Box::new(conn.record)))
+                Ok(Transport::Http2(stream, Box::new(conn.record), None))
+            }
+        }
+    }
+
+    async fn open_h2_race_group(
+        &self,
+        cx: &Cx,
+        group: &H2Race,
+        mut submissions: Vec<H2Submission>,
+    ) {
+        let Some(first) = submissions.first() else {
+            group.complete_error(&SendError::Connect(
+                "the HTTP/2 race had no stream openings".to_owned(),
+            ));
+            return;
+        };
+        let target = first.target.clone();
+        for submission in &mut submissions {
+            if submission.target != target {
+                group.complete_error(&SendError::RaceAborted {
+                    reason: "HTTP/2 race members resolved to different targets before dial"
+                        .to_owned(),
+                    flow: None,
+                    written: 0,
+                });
+                return;
+            }
+            if let Err(error) = submission.admission.preflight(&submission.request) {
+                group.complete_error(&h2_failure(error));
+                return;
+            }
+        }
+        let first = &submissions[0];
+        let race_ticket = first.ticket.clone();
+        let permits: Vec<Permit> = submissions
+            .iter()
+            .map(|submission| submission.admission.permit.clone())
+            .collect();
+        let connected = first
+            .ticket
+            .cut(
+                cx,
+                self.connector.negotiate_h2_race(
+                    cx,
+                    &first.target,
+                    &permits,
+                    &first.sent,
+                    first.request.headers.authority(),
+                ),
+            )
+            .await;
+        let connected = match connected {
+            Err(stop) => {
+                group.complete_error(&SendError::Stopped(Box::new(stop)));
+                return;
+            }
+            Ok(Err(error)) => {
+                group.complete_error(&SendError::connect(&error));
+                return;
+            }
+            Ok(Ok(Negotiated::Http1(_))) => {
+                group.complete_error(&SendError::Connect(
+                    "the peer did not negotiate HTTP/2 for the single-packet race".to_owned(),
+                ));
+                return;
+            }
+            Ok(Ok(Negotiated::Http2(connected))) => connected,
+        };
+        let requests = submissions
+            .into_iter()
+            .map(|submission| (submission.request, submission.admission))
+            .collect();
+        // Once the command is queued, its connection owner is the only task
+        // allowed to cancel it. The owner applies both stop and deadline,
+        // terminates the socket if release may have begun, and returns one
+        // durable disposition before this group is settled.
+        let mut owner_wait = H2OwnerWait::new(group, self.clock.monotonic());
+        let opened = self
+            .connector
+            .open_h2_race(
+                cx,
+                &connected,
+                requests,
+                race_ticket,
+                self.settings.time.head + hold::STAGE_WAIT,
+            )
+            .await;
+        match opened {
+            Err(h2::Failure::OwnerResultLost) => drop(owner_wait),
+            Err(error) => {
+                owner_wait.settled();
+                group.complete_error(&h2_failure(error));
+            }
+            Ok(release) => {
+                owner_wait.settled();
+                group.complete_release(release, &connected.record);
             }
         }
     }
@@ -758,6 +1246,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         }
         let mut released_at = None;
         let mut released_step = None;
+        let release_ambiguous = false;
         if let Some(hold) = hold {
             if let Some(read) = failed.take() {
                 // Written short, the request is incomplete at the server
@@ -830,6 +1319,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             read,
             released_at,
             released_step,
+            release_ambiguous,
         }
     }
 
@@ -900,6 +1390,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             read,
             released_at: None,
             released_step: None,
+            release_ambiguous: false,
         }
     }
 
@@ -1138,7 +1629,25 @@ fn h2_read_error(error: h2::Failure) -> Read {
             code,
         },
         h2::Failure::Stopped(stop) => Read::Stopped(*stop),
+        h2::Failure::Withheld(reason) => Read::Withheld(reason),
         error => Read::Unknown(error.to_string()),
+    }
+}
+
+fn h2_failure(error: h2::Failure) -> SendError {
+    match error {
+        h2::Failure::Budget(error) => error.into(),
+        h2::Failure::Stopped(stop) => SendError::Stopped(stop),
+        h2::Failure::Refused { code, message } => SendError::AddressRefused {
+            code: super::outcome::static_code(&code),
+            message: format!("{code}: {message}"),
+        },
+        h2::Failure::Withheld(reason) => SendError::RaceAborted {
+            reason,
+            flow: None,
+            written: 0,
+        },
+        error => SendError::Connect(error.to_string()),
     }
 }
 
@@ -1358,8 +1867,100 @@ fn split_authority(authority: &str) -> Option<(&str, Option<&str>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use asupersync::lab::{LabConfig, run_async_under_lab_with_config};
+    use asupersync::runtime::yield_now;
 
     const TEST_TIME: OffsetDateTime = time::macros::datetime!(2026-11-23 0:00 UTC);
+
+    #[test]
+    fn dropping_one_pre_submit_member_aborts_and_wakes_every_waiter() {
+        let config = LabConfig::new(0x5a82).worker_count(1).max_steps(10_000);
+        let ((), report) = run_async_under_lab_with_config(config, |cx| async move {
+            let group = H2Race::new(3);
+            let first = group.slot(0);
+            let cancelled = group.slot(1);
+            let third = group.slot(2);
+            let first_waiter = cx
+                .spawn(move |_| async move { first.result().await })
+                .expect("first waiter");
+            let third_waiter = cx
+                .spawn(move |_| async move { third.result().await })
+                .expect("third waiter");
+            yield_now().await;
+            drop(cancelled);
+            for mut waiter in [first_waiter, third_waiter] {
+                let Err(error) = waiter.join(&cx).await.expect("waiter task") else {
+                    panic!("group unexpectedly opened");
+                };
+                assert!(matches!(error, SendError::RaceAborted { written: 0, .. }));
+            }
+            assert!(
+                group
+                    .reason()
+                    .is_some_and(|reason| reason.contains("member 2"))
+            );
+        });
+        assert!(report.quiescent, "{report:?}");
+    }
+
+    #[test]
+    fn cancelling_the_group_wait_aborts_every_member_without_a_leaked_task() {
+        let config = LabConfig::new(0x5a83).worker_count(1).max_steps(10_000);
+        let ((), report) = run_async_under_lab_with_config(config, |cx| async move {
+            let group = H2Race::new(2);
+            let task_group = group.clone();
+            let mut running = cx
+                .spawn(move |tcx| async move {
+                    let first = task_group.slot(0);
+                    let second = task_group.slot(1);
+                    let mut first = Box::pin(first.result());
+                    let mut second = Box::pin(second.result());
+                    poll_fn(|task| {
+                        if tcx.is_cancel_requested() {
+                            task_group.abort("the HTTP/2 race was cancelled");
+                        }
+                        if first.as_mut().poll(task).is_ready()
+                            && second.as_mut().poll(task).is_ready()
+                        {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                })
+                .expect("group waiter");
+            yield_now().await;
+            running.abort();
+            let _ = running.join(&cx).await;
+            assert!(group.reason().is_some_and(|reason| {
+                reason.contains("cancelled") || reason.contains("ended before the group settled")
+            }));
+        });
+        assert!(report.quiescent, "{report:?}");
+    }
+
+    #[test]
+    fn dropped_owner_result_is_conservatively_ambiguous_for_every_member() {
+        let group = H2Race::new(3);
+        {
+            let _owner = H2OwnerWait::new(&group, Duration::from_millis(17));
+        }
+        let release = group.release().expect("durable owner-loss disposition");
+        assert_eq!(release.at, Duration::from_millis(17));
+        assert_eq!(release.released_streams, 0);
+        assert_eq!(release.ambiguous_streams, 3);
+        assert_eq!(release.written, None);
+        assert!(
+            release
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("result channel closed"))
+        );
+        assert!(group.state().results.iter().all(|result| {
+            matches!(result, Some(Err(SendError::RaceAborted { written: 0, .. })))
+        }));
+    }
 
     fn dest(scheme: Scheme, host: &str, port: u16) -> Destination {
         Destination {
