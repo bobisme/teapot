@@ -32,6 +32,9 @@ pub struct RunArgs {
     /// command starts.
     #[serde(default)]
     pub enforce: Option<bool>,
+    /// Suppress both SOCKS5 proxy variables for the child.
+    #[serde(default)]
+    pub no_socks: bool,
 }
 
 /// One variable set for the command.
@@ -50,7 +53,8 @@ pub struct EnvVar {
 pub struct RunOutcome {
     /// The command run.
     pub command: Vec<String>,
-    /// The proxy, `http://address:port`.
+    /// The main proxy URL, `http://address:port` or `socks5h://address:port`
+    /// in SOCKS-only mode. See `set` for every exported variable.
     pub proxy: String,
     /// The CA certificate file (PEM) the CA variables name.
     pub ca_file: String,
@@ -85,7 +89,11 @@ impl Command for Run {
     )
     .about(
         "Runs the command with HTTP_PROXY, HTTPS_PROXY (and their lowercase forms) naming \
-         the engine's listener, NO_PROXY removed so loopback goes through it too, and the \
+         the engine's listener where HTTP proxying is available. When the listener serves SOCKS5, \
+         ALL_PROXY and all_proxy name the socks5h:// endpoint so teapot resolves destination names. \
+         --no-socks removes both variables and requires an HTTP-capable listener. \
+         SOCKS-only mode removes the HTTP proxy variables. Inherited ASCII case variants of proxy names are cleared before setting the intended values; NO_PROXY variants are removed \
+         so loopback goes through the listener too. The child gets the \
          CA certificate named for curl (CURL_CA_BUNDLE, SSL_CERT_FILE), Python \
          (REQUESTS_CA_BUNDLE, SSL_CERT_FILE), Node (NODE_EXTRA_CA_CERTS, and \
          NODE_USE_ENV_PROXY=1, without which Node 24.5 and later ignore the proxy \
@@ -97,15 +105,19 @@ impl Command for Run {
          enforcement it is refused from outside the sandbox: start it from a shell inside.",
     )
     .mutating()
-    .args(&[ArgHint::trailing("command")
-        .redact(Redaction::Program)
-        .value_name("CMD")])
+    .args(&[
+        ArgHint::flag("no_socks"),
+        ArgHint::trailing("command")
+            .redact(Redaction::Program)
+            .value_name("CMD"),
+    ])
     .examples(&[
         Example::new(
             "Fetch a page through the proxy",
             "teapot run -- curl https://example.com",
         ),
         Example::new("Run a test suite through it", "teapot run -- pytest -q"),
+        Example::new("Use the HTTP proxy only", "teapot run --no-socks -- curl https://example.com"),
     ])
     .workflow(&[
         Example::new(

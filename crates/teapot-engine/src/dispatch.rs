@@ -442,6 +442,24 @@ pub enum SocksDispatch {
     Only,
 }
 
+impl SocksDispatch {
+    /// The main listener's SOCKS entry point for its startup settings.
+    #[must_use]
+    pub const fn for_listener(mode: &teapot_core::mode::Mode, socks: bool) -> Self {
+        match mode {
+            teapot_core::mode::Mode::Regular if socks => Self::Auto,
+            teapot_core::mode::Mode::Socks5 => Self::Only,
+            _ => Self::Off,
+        }
+    }
+
+    /// URL for clients that send domain names for the proxy to resolve.
+    #[must_use]
+    pub fn url(self, listener: std::net::SocketAddr) -> Option<String> {
+        (self != Self::Off).then(|| format!("socks5h://{listener}"))
+    }
+}
+
 /// The first byte of a TLS handshake record.
 const TLS_HANDSHAKE: u8 = 0x16;
 

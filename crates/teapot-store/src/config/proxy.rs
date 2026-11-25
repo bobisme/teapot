@@ -26,6 +26,7 @@
 //! h2-continuation-timeout-ms = 5000     # unfinished header-block silence
 //! h2-max-overhead-frames = 1024         # unsolicited control/empty frames
 //! mode = "regular"           # or "reverse:https://host", "upstream:http://host:3128", "socks5"
+//! socks = true               # accept SOCKS5 greetings on the regular listener
 //! ```
 //!
 //! `mode` (bn-ouw4, plan 3.1) is the listener mode, parsed once by
@@ -203,6 +204,8 @@ pub struct Proxy {
     pub mode: Option<String>,
     // M6 (notes/m6-layout.md): HTTP/2 and listener settings.
     // bn-24ce: Shared SOCKS mode parsing and default.
+    /// Accept SOCKS5 greetings in regular mode. Defaults to true.
+    pub socks: Option<bool>,
     // bn-1ym2: HTTP/2 connection resource settings.
     // bn-ksw5: Client-side HTTP/2 negotiation switch.
 }
@@ -385,11 +388,18 @@ impl Section for Proxy {
         )
         .range(1, 1_000_000),
         KeyInfo::new(
+            "proxy.socks",
+            "boolean",
+            Some("true"),
+            AtStart,
+            "Accept SOCKS5 greetings in regular mode. Explicit socks5 mode serves SOCKS5 only",
+        ),
+        KeyInfo::new(
             "proxy.mode",
             "string",
             Some("\"regular\""),
             AtStart,
-            "Listener mode: regular, reverse:<http(s)://host[:port]> or upstream:<http://host[:port]>; teapot proxy start --mode overrides it",
+            "Listener mode: regular, reverse:<http(s)://host[:port]>, upstream:<http://host[:port]> or socks5. teapot proxy start --mode overrides it",
         ),
     ];
 
@@ -457,6 +467,8 @@ pub struct ProxySettings {
     pub h2_max_overhead_frames: u32,
     /// The listener mode (bn-ouw4), [`Mode::Regular`] when unset.
     pub mode: Mode,
+    /// Accept SOCKS5 greetings in regular mode.
+    pub socks: bool,
 }
 
 impl Default for ProxySettings {
@@ -485,6 +497,7 @@ impl Default for ProxySettings {
             h2_continuation_timeout: DEFAULT_H2_CONTINUATION_TIMEOUT,
             h2_max_overhead_frames: DEFAULT_H2_MAX_OVERHEAD_FRAMES,
             mode: Mode::Regular,
+            socks: true,
         }
     }
 }
@@ -650,6 +663,7 @@ impl Proxy {
             h2_continuation_timeout: h2.continuation_timeout,
             h2_max_overhead_frames: h2.max_overhead_frames,
             mode,
+            socks: self.socks.unwrap_or(defaults.socks),
         })
     }
 
@@ -853,6 +867,7 @@ mode = \"reverse:https://target.example.test\"
                 h2_continuation_timeout: Duration::from_millis(250),
                 h2_max_overhead_frames: 300,
                 mode: "reverse:https://target.example.test".parse().expect("mode"),
+                socks: true,
             }
         );
     }

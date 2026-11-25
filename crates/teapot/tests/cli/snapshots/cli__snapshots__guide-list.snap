@@ -26,3 +26,4 @@ leads         what looks worth testing by hand, ranked, with the command to test
 fuzz          send payload lists at one or more positions and sort what came back
 checks        the bundled checks, a passive or active check of your own, and lead rules
 agents        the output contract, exit codes and how to find any command's shape
+socks         SOCKS5 CONNECT with proxy-side name resolution

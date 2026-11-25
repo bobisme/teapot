@@ -208,7 +208,7 @@ expression: pretty(schema)
           },
           "mode": {
             "default": "regular",
-            "description": "The listener mode it runs in: `regular`, `reverse:<url>` or\n`upstream:<url>` (bn-ouw4).",
+            "description": "The listener mode it runs in: `regular`, `reverse:<url>`,\n`upstream:<url>` or `socks5`.",
             "type": "string"
           },
           "pass": {
@@ -236,6 +236,14 @@ expression: pretty(schema)
           "project_id": {
             "description": "The project ID.",
             "type": "string"
+          },
+          "socks5": {
+            "default": null,
+            "description": "The main listener's SOCKS5 URL (`socks5h://address:port`) when served.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "started_at": {
             "description": "When the engine started, RFC 3339.",
@@ -337,7 +345,7 @@ expression: pretty(schema)
           },
           "mode": {
             "default": "regular",
-            "description": "The listener mode it runs in: `regular`, `reverse:<url>` or\n`upstream:<url>` (bn-ouw4).",
+            "description": "The listener mode it runs in: `regular`, `reverse:<url>`,\n`upstream:<url>` or `socks5`.",
             "type": "string"
           },
           "pass": {
@@ -365,6 +373,14 @@ expression: pretty(schema)
           "project_id": {
             "description": "The project ID.",
             "type": "string"
+          },
+          "socks5": {
+            "default": null,
+            "description": "The main listener's SOCKS5 URL (`socks5h://address:port`) when served.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "started_at": {
             "description": "When the engine started, RFC 3339.",

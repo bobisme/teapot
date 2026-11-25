@@ -393,6 +393,7 @@ pub fn engine_info(ctx: &EngineCtx) -> EngineInfo {
         pass: lock.pass_path,
         build: BUILD_VERSION.to_owned(),
         mode: ctx.mode.to_string(),
+        socks5: ctx.socks.url(ctx.listener),
     }
 }
 

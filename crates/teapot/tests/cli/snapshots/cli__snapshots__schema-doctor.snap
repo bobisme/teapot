@@ -211,7 +211,7 @@ expression: pretty(schema)
             ]
           },
           "id": {
-            "description": "The check's name: `platform`, `reactor`, `directories`, `config`,\n`database`, `ca`, `engine`, `pass`, `disk`, `playpen`, `fds`.",
+            "description": "The check's name: `platform`, `reactor`, `directories`, `config`,\n`database`, `ca`, `engine`, `socks5`, `pass`, `disk`, `playpen`, `fds`.",
             "type": "string"
           },
           "ok": {

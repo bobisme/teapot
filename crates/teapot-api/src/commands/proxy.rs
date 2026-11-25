@@ -62,10 +62,13 @@ pub struct EngineInfo {
     pub pass: Option<String>,
     /// The engine's build (its `teapot` version).
     pub build: String,
-    /// The listener mode it runs in: `regular`, `reverse:<url>` or
-    /// `upstream:<url>` (bn-ouw4).
+    /// The listener mode it runs in: `regular`, `reverse:<url>`,
+    /// `upstream:<url>` or `socks5`.
     #[serde(default = "default_mode")]
     pub mode: String,
+    /// The main listener's SOCKS5 URL (`socks5h://address:port`) when served.
+    #[serde(default)]
+    pub socks5: Option<String>,
 }
 
 fn default_mode() -> String {
@@ -181,9 +184,12 @@ impl Command for ProxyStart {
          engine already runs for the project, the command returns that one and starts \
          nothing; asking for different settings than it runs with is refused. \
          --mode (or `[proxy] mode`, `teapot config set proxy.mode`) is the listener mode: \
-         `regular` (the default), `reverse:https://target` or `upstream:http://corp:3128`; \
-         a bad mode is refused with the forms that are valid (exit 1), and changing it \
-         needs a restart. In reverse mode every request on the listener goes to the target \
+         `regular` (the default), `reverse:https://target`, `upstream:http://corp:3128` or `socks5`. \
+         A bad mode is refused with the forms that are valid (exit 1), and changing it \
+         needs a restart. The listener binds to loopback by default. SOCKS5 uses no authentication \
+         and accepts CONNECT only. Regular mode serves HTTP and SOCKS5 by default (`proxy.socks = false` \
+         disables SOCKS5 detection). Explicit `socks5` mode serves SOCKS5 alone. \
+         In reverse mode every request on the listener goes to the target \
          (TLS and plain HTTP both served), with the target's Host unless --keep-host; \
          CONNECT and absolute-form requests are refused 400, redirects (Location) and \
          cookies are passed through unrewritten, and a target the pass does not permit \
@@ -334,7 +340,8 @@ impl Command for ProxyStatusCommand {
     )
     .about(
         "Shows the engine running for the project (instance, listener, control socket, \
-         whether it is enforced and its policy locked) and its health: connections, flows \
+         whether it is enforced and its policy locked) and its health. `engine.socks5` \
+         is the SOCKS5 URL when the main listener serves it and null otherwise. Health includes connections, flows \
          by outcome, upstream and TLS counters, capture state and the store writer's queue \
          and WAL (`wal_bytes` against `wal_cap_bytes`, which is not a hard bound: a reader \
          that holds an old snapshot keeps the WAL growing until it ends, and then \

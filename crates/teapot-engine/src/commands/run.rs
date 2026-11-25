@@ -42,6 +42,7 @@ use teapot_store::project::ProjectDir;
 use super::proxy::{self, FoundEngine, StartRequest};
 use crate::browser::flags::proxy_url;
 use crate::child_env;
+use crate::dispatch::SocksDispatch;
 use crate::enforce::launcher::{self, check_run_from_outside};
 use crate::engine::EngineCtx;
 use crate::runtime::{self, RuntimeSettings};
@@ -70,6 +71,13 @@ fn plan(ctx: &EngineCtx, args: RunArgs) -> Result<Reply<RunOutcome>, CommandErro
                 .with_fix("teapot run -- curl https://example.com"),
         );
     }
+    if args.no_socks && ctx.socks == SocksDispatch::Only {
+        return Err(CommandError::usage(
+            "socks-required",
+            "the engine's socks5 mode requires SOCKS5 for teapot run",
+        )
+        .with_fix("teapot guide socks"));
+    }
     let ca_file = ctx.ca_store.cert_path();
     if !ca_file.is_file() {
         return Err(CommandError::system(
@@ -78,13 +86,20 @@ fn plan(ctx: &EngineCtx, args: RunArgs) -> Result<Reply<RunOutcome>, CommandErro
         )
         .with_fix("teapot ca show"));
     }
+    let http = (ctx.socks != SocksDispatch::Only).then(|| proxy_url(ctx.listener));
+    let socks = if args.no_socks {
+        None
+    } else {
+        ctx.socks.url(ctx.listener)
+    };
+    let (set, unset) = child_env::environment(&ca_file, http.as_deref(), socks.as_deref());
     Ok(Reply::new(RunOutcome {
         command: args.command,
-        proxy: proxy_url(ctx.listener),
+        proxy: http.or(socks).expect("the listener serves HTTP or SOCKS5"),
         ca_file: ca_file.display().to_string(),
         enforced: ctx.enforced,
-        set: child_env::set_for(ctx.listener, &ca_file),
-        unset: child_env::unset(),
+        set,
+        unset,
         exit_code: None,
         signal: None,
         engine_started: false,
@@ -387,11 +402,11 @@ fn run_child(outcome: &RunOutcome) -> Result<ExitStatus, CommandError> {
     .map_err(|e| CommandError::system(reason::INTERNAL, format!("runtime: {e}")))?;
     let mut command = Command::new(program);
     command.args(rest);
-    for var in &outcome.set {
-        command.env(&var.name, &var.value);
-    }
     for name in &outcome.unset {
         command.env_remove(name);
+    }
+    for var in &outcome.set {
+        command.env(&var.name, &var.value);
     }
     // Handlers before the child exists, so no SIGTERM finds teapot with the
     // default action.
@@ -451,6 +466,19 @@ pub fn execute(
             "start a shell inside the engine's sandbox and run teapot run there, or stop the engine and start it with --no-enforce",
         )
     })?;
+    // The engine may be a long-running process with a different environment.
+    // Inspect the invoking CLI's keys, preserving their exact spelling for removal.
+    for (key, _) in std::env::vars_os() {
+        let Some(key) = key.to_str() else { continue };
+        if ["http_proxy", "https_proxy", "all_proxy", "no_proxy"]
+            .iter()
+            .any(|name| key.eq_ignore_ascii_case(name))
+            && !outcome.set.iter().any(|var| var.name == key)
+            && !outcome.unset.iter().any(|name| name == key)
+        {
+            outcome.unset.push(key.to_owned());
+        }
+    }
     let status = run_child(&outcome)?;
     let code = exit_code_of(status);
     let _ = CHILD_EXIT.set(code);

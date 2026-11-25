@@ -524,6 +524,8 @@ pub struct EngineCtx {
     pub clearances: crate::clearance::Clearances,
     // bn-2f58: WebSocket intercept queue lifecycle.
     // bn-rii2: SOCKS listener lifecycle.
+    /// SOCKS5 dispatch on the main listener, fixed at startup.
+    pub(crate) socks: SocksDispatch,
     // bn-1nh4: Native upstream HTTP/2 pool lifecycle.
     // bn-1mm9: Optional backend lifecycle, pending the product decision.
 }
@@ -1283,14 +1285,7 @@ pub fn run(
     installed.session = installed.session.with_clearances(clearances.clone());
     // bn-2f58: WebSocket intercept queue lifecycle.
     // bn-rii2: SOCKS listener lifecycle.
-    let socks_dispatch = match &listener_mode {
-        teapot_core::mode::Mode::Regular => SocksDispatch::Auto,
-        teapot_core::mode::Mode::Socks5 => SocksDispatch::Only,
-        teapot_core::mode::Mode::Reverse { .. } | teapot_core::mode::Mode::Upstream { .. } => {
-            SocksDispatch::Off
-        }
-        _ => SocksDispatch::Off,
-    };
+    let socks_dispatch = SocksDispatch::for_listener(&listener_mode, proxy.socks);
     // bn-1nh4: Native upstream HTTP/2 pool lifecycle.
     // bn-1mm9: Optional backend lifecycle, pending the product decision.
     // M5 start-up steps (notes/m5-layout.md): one call per bone under its slot.
@@ -1410,6 +1405,7 @@ pub fn run(
         clearances,
         // bn-2f58: WebSocket intercept queue lifecycle.
         // bn-rii2: SOCKS listener lifecycle.
+        socks: socks_dispatch,
         // bn-1nh4: Native upstream HTTP/2 pool lifecycle.
         // bn-1mm9: Optional backend lifecycle, pending the product decision.
         // M5 fields (notes/m5-layout.md), as in the struct.

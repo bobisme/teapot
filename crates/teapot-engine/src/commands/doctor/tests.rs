@@ -517,10 +517,44 @@ fn engine_check_with_no_project_no_engine_and_inside_an_engine() {
         pid: 4242,
         instance: "abc".to_owned(),
         lua: None,
+        socks: (
+            "127.0.0.1:8080".parse().expect("listener"),
+            SocksDispatch::Auto,
+        ),
     });
     let inside = run(&EngineState, &cx);
     assert_status(&inside, CheckStatus::Ok);
     assert!(inside.detail.contains("4242"), "{inside:?}");
+}
+
+#[test]
+fn socks_check_reports_live_modes_and_non_loopback_exposure() {
+    let world = World::new();
+    let mut cx = world.cx();
+    let planned = run(&Socks, &cx);
+    assert_status(&planned, CheckStatus::Ok);
+    assert!(planned.detail.contains("next start on 127.0.0.1"));
+
+    cx.engine = Some(EngineSelf {
+        pid: 4242,
+        instance: "abc".to_owned(),
+        lua: None,
+        socks: ("[::1]:8080".parse().expect("listener"), SocksDispatch::Only),
+    });
+    let ipv6 = run(&Socks, &cx);
+    assert_status(&ipv6, CheckStatus::Ok);
+    assert!(ipv6.detail.contains("SOCKS5 only (socks5h://[::1]:8080)"));
+
+    let engine = cx.engine.as_mut().expect("engine");
+    engine.socks = (
+        "0.0.0.0:8080".parse().expect("listener"),
+        SocksDispatch::Auto,
+    );
+    let exposed = run(&Socks, &cx);
+    assert_status(&exposed, CheckStatus::Warn);
+    assert!(exposed.detail.contains("no authentication"));
+    assert!(exposed.detail.contains("non-loopback bind"));
+    assert!(exposed.fix.expect("fix").contains("--listen 127.0.0.1:0"));
 }
 
 #[test]
@@ -746,6 +780,7 @@ fn every_check_has_a_distinct_name_and_the_ids_are_the_documented_ones() {
             "database",
             "ca",
             "engine",
+            "socks5",
             "pass",
             "disk",
             "playpen",

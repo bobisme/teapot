@@ -49,7 +49,7 @@ impl CheckStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DoctorCheck {
     /// The check's name: `platform`, `reactor`, `directories`, `config`,
-    /// `database`, `ca`, `engine`, `pass`, `disk`, `playpen`, `fds`.
+    /// `database`, `ca`, `engine`, `socks5`, `pass`, `disk`, `playpen`, `fds`.
     pub id: String,
     /// `ok`, `warn` or `fail`.
     pub status: CheckStatus,
@@ -87,7 +87,8 @@ impl Command for Doctor {
         "Runs independent checks and reports each as ok, warn or fail with a one-line \
          finding and a fix: platform and kernel, the I/O reactor, directories and their \
          modes, config.toml (ranges included), the project database, the CA (modes and \
-         expiry), whether an engine holds the project and answers, the pass file (from `TEAPOT_PASS` or `[pass] path` in config.toml), free \
+         expiry), whether an engine holds the project and answers, SOCKS5 availability and listener exposure, \
+         the pass file (from `TEAPOT_PASS` or `[pass] path` in config.toml), free \
          disk space against the budget, playpen, and the file-descriptor limit against \
          the connection cap. It changes nothing, uses no network and works with or without \
          an engine. Exits 0 when no check failed and 3 when one did (warnings do not \
