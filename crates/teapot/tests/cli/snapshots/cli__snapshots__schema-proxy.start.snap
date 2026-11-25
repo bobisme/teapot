@@ -248,6 +248,11 @@ expression: pretty(schema)
           "started_at": {
             "description": "When the engine started, RFC 3339.",
             "type": "string"
+          },
+          "started_by": {
+            "default": "cli",
+            "description": "Who initiated this engine: `tui` or `cli`.",
+            "type": "string"
           }
         },
         "required": [
@@ -384,6 +389,11 @@ expression: pretty(schema)
           },
           "started_at": {
             "description": "When the engine started, RFC 3339.",
+            "type": "string"
+          },
+          "started_by": {
+            "default": "cli",
+            "description": "Who initiated this engine: `tui` or `cli`.",
             "type": "string"
           }
         },

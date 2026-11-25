@@ -51,7 +51,7 @@ fn main() -> ExitCode {
     {
         let style = globals::prescan(&args, &env);
         let vars = std::env::vars_os().collect();
-        return ExitCode::from(tui::run(&tui_args, &vars, &mut std::io::stderr(), &style).code());
+        return ExitCode::from(tui::run(&tui_args, &vars, &mut std::io::stderr(), &style));
     }
     let mut prompt = env
         .interactive()

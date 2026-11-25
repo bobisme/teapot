@@ -5,20 +5,19 @@
 //! - **An attached TUI** (no [`QuitHandle`]) quits at once. The engine and the
 //!   other clients are untouched; the `teapot` binary tells the person how
 //!   many flows stay paused.
-//! - **A TUI that owns its in-process engine** first asks the engine what is
+//! - **A TUI that started its engine** first asks the engine what is
 //!   active: flows paused in the intercept queue (`intercept.status`),
 //!   originated work in flight and `teapot browser` sessions (`proxy.status`).
 //!   With nothing active it quits at once and the engine stops. With
 //!   something active it shows a confirm dialog that lists it, with two
 //!   answers: **stop everything** (paused flows are forwarded unchanged, the
 //!   engine stops and its work and browsers end with it) or **leave running**
-//!   (the terminal is given back, the process goes on as the headless
-//!   engine, the paused flows stay paused). Escape and `n` leave it running:
+//!   (the terminal is given back and the engine continues in the background;
+//!   the paused flows stay paused). Escape and `n` leave it running:
 //!   that answer loses nothing.
 //!
 //! The answer goes to the binary through the [`QuitHandle`] the binary gave
-//! the app, because the engine runs in the binary's process
-//! (`crates/teapot/src/tui.rs` carries it out).
+//! the app; `crates/teapot/src/tui.rs` carries it out over the socket.
 //!
 //! A lost terminal (SIGHUP) is not a quit: the binary's signal flag
 //! ([`QuitHandle::lost`]) ends the loop on the next tick with nothing asked,
@@ -42,7 +41,7 @@ use crate::render_backend::{Cmd, Confirm};
 pub enum Choice {
     /// Release paused flows (forwarded unchanged) and stop the engine.
     Stop,
-    /// Leave the engine running headless in this process.
+    /// Leave the engine running in the background.
     Leave,
     /// The engine was already gone (stopped from another client): nothing
     /// to stop or leave, and the binary says so on the way out (bn-dqg3).
@@ -61,6 +60,7 @@ pub struct QuitHandle {
     choice: Arc<Mutex<Option<Choice>>>,
     hangup: Arc<AtomicBool>,
     terminate: Arc<AtomicBool>,
+    interrupt: Arc<AtomicBool>,
 }
 
 impl QuitHandle {
@@ -92,6 +92,18 @@ impl QuitHandle {
         Arc::clone(&self.terminate)
     }
 
+    /// The flag a SIGINT sets.
+    #[must_use]
+    pub fn interrupt_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.interrupt)
+    }
+
+    /// Whether SIGINT arrived.
+    #[must_use]
+    pub fn interrupted(&self) -> bool {
+        self.interrupt.load(Ordering::Relaxed)
+    }
+
     /// The terminal was lost (SIGHUP arrived).
     #[must_use]
     pub fn lost(&self) -> bool {
@@ -101,7 +113,7 @@ impl QuitHandle {
     /// SIGINT or SIGTERM arrived.
     #[must_use]
     pub fn terminated(&self) -> bool {
-        self.terminate.load(Ordering::Relaxed)
+        self.terminate.load(Ordering::Relaxed) || self.interrupted()
     }
 }
 
@@ -178,7 +190,7 @@ impl Active {
 #[derive(Debug, Default)]
 pub struct State {
     handle: Option<QuitHandle>,
-    /// The engine runs in this process.
+    /// This TUI started the engine.
     owns: bool,
     /// The engine is being asked what is active.
     checking: bool,
@@ -193,7 +205,7 @@ impl App {
         self
     }
 
-    /// Says the engine runs in this process, so quitting asks what to do
+    /// Says this TUI started the engine, so quitting asks what to do
     /// with it, and gives `handle` the answer (and the signals, as
     /// [`App::with_quit_handle`]).
     #[must_use]
@@ -274,7 +286,7 @@ pub(super) fn on_active(app: &mut App, active: &Active) -> Cmd<Msg> {
     }
     let message = format!(
         "Active: {}. Stop everything (paused flows are forwarded unchanged), \
-         or leave the engine running headless in this terminal until it is stopped?",
+         or leave the engine running in the background?",
         active.describe()
     );
     app.confirm(

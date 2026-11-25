@@ -1058,6 +1058,9 @@ where
     H: InnerHttp,
     C: CaptureSource,
 {
+    let Some(admission) = ctx.intercept.queue().begin_flow() else {
+        return outcome(Route::Empty, Ended::Cancelled);
+    };
     let (target, admitted) = match admit_connect(cx, ctx, env, &mut stream, &req).await {
         Ok(admitted) => admitted,
         Err(outcome) => return outcome,
@@ -1066,7 +1069,7 @@ where
     if let Err(e) = write_all(&mut stream, ESTABLISHED).await {
         return outcome(Route::Empty, write_ended(&e));
     }
-    serve_target(cx, ctx, env, stream, req, target, admitted).await
+    serve_target(cx, ctx, env, stream, req, target, admitted, admission).await
 }
 
 /// Continues a checked target after the front-end protocol has sent its
@@ -1077,6 +1080,10 @@ where
 /// before that admission. From here interception, pass-through choice,
 /// second-resolution containment, leases, deadlines and tunnel accounting
 /// are exactly the HTTP CONNECT path.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the shared HTTP/SOCKS handoff carries the already-checked target and its shutdown admission guard"
+)]
 pub(crate) async fn serve_target<S, R, D, T, H, C>(
     cx: &Cx,
     ctx: &ConnContext<R, D>,
@@ -1085,6 +1092,7 @@ pub(crate) async fn serve_target<S, R, D, T, H, C>(
     req: ConnectRequest,
     target: ConnectTarget,
     mut admitted: Admitted,
+    admission: crate::intercept::queue::FlowGuard,
 ) -> ConnectOutcome
 where
     S: ConnStream,
@@ -1126,6 +1134,7 @@ where
             target,
             admitted,
             facts: tunnel_facts,
+            admission,
         };
         return raw_tunnel(cx, ctx, parts, stream, Some(reason.tag()), true).await;
     }
@@ -1148,6 +1157,7 @@ where
         target,
         admitted,
         facts: tunnel_facts,
+        admission,
     };
     match inside {
         Inside::Tls => {
@@ -1158,6 +1168,7 @@ where
             raw_tunnel(cx, ctx, parts, stream, Some(NO_CA_TAG), false).await
         }
         Inside::Http => {
+            drop(parts.admission);
             let conn = InnerConn {
                 facts: parts.facts,
                 scheme: Scheme::Http,
@@ -1296,6 +1307,7 @@ struct Parts<'a, 'e, T, H, C> {
     target: ConnectTarget,
     admitted: Admitted,
     facts: ConnectionFacts,
+    admission: crate::intercept::queue::FlowGuard,
 }
 
 /// Interception (module docs, step 5).
@@ -1320,6 +1332,7 @@ where
         target,
         admitted,
         mut facts,
+        admission,
     } = parts;
     let accepted = env
         .interception
@@ -1374,6 +1387,7 @@ where
         provenance: req.provenance,
         tags,
     };
+    drop(admission);
     let ended = if let Some(limits) = http2 {
         let role = ctx.tunnel_role(conn.provenance);
         Box::pin(crate::relay::h2::serve(
@@ -1487,6 +1501,10 @@ where
 }
 
 /// A raw tunnel (module docs, step 6).
+#[allow(
+    clippy::too_many_lines,
+    reason = "opening, relaying and recording one checked tunnel is a single ordered lifecycle"
+)]
 async fn raw_tunnel<S, R, D, T, H, C>(
     cx: &Cx,
     ctx: &ConnContext<R, D>,
@@ -1509,6 +1527,7 @@ where
         target,
         admitted,
         mut facts,
+        admission,
     } = parts;
     if let Some(refused) = refuse_blind_tunnel(cx, ctx, env, req, &target, &mut client).await {
         return refused;
@@ -1560,6 +1579,7 @@ where
             return outcome(Route::TunnelFailed, Ended::Timeout(TimeoutKind::Upstream));
         }
     };
+    drop(admission);
     facts.server_addr = Some(addr);
     // bn-2iq: the tunnel ends when the pass no longer allows it.
     let lease = env.gate.lease(addr, Some(&admitted.permit), target.name());

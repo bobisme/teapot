@@ -20,7 +20,7 @@
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use thiserror::Error;
@@ -133,10 +133,25 @@ pub struct Connection {
     next_id: u64,
     /// Set once the connection can no longer be used.
     broken: bool,
+    deadline: Option<std::time::Instant>,
 }
 
 /// Size of each read from the engine.
 const READ_CHUNK: usize = 64 * 1024;
+
+/// An absolute blocking-client deadline `timeout` from now.
+#[must_use]
+pub fn deadline_after(timeout: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(timeout)
+        .unwrap_or_else(|| now + Duration::from_secs(u64::from(u32::MAX)))
+}
+
+/// Time remaining before a blocking-client deadline.
+#[must_use]
+pub fn remaining_until(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
 
 impl Connection {
     /// Connects to `path` and does the handshake. The caller checks the
@@ -180,6 +195,7 @@ impl Connection {
             },
             next_id: 1,
             broken: false,
+            deadline: None,
         };
         let busy = |e: ClientError| match e {
             ClientError::Io(e) if is_timeout(&e) => ClientError::Busy {
@@ -279,6 +295,52 @@ impl Connection {
         self.invoke(command, args, confirmation, items)?
     }
 
+    /// Run a call within one absolute deadline, including all reads and writes.
+    ///
+    /// # Errors
+    /// Returns the command error or a timeout/transport error.
+    pub fn call_until(
+        &mut self,
+        command: &str,
+        args: &Value,
+        confirmation: Confirmation,
+        items: &mut dyn ItemSink,
+        deadline: Instant,
+    ) -> Result<Envelope, CommandError> {
+        let old_read = self.stream.read_timeout().map_err(ClientError::from)?;
+        let old_write = self.stream.write_timeout().map_err(ClientError::from)?;
+        self.deadline = Some(deadline);
+        let result = self.call(command, args, confirmation, items);
+        self.deadline = None;
+        self.stream
+            .set_read_timeout(old_read)
+            .map_err(ClientError::from)?;
+        self.stream
+            .set_write_timeout(old_write)
+            .map_err(ClientError::from)?;
+        if result.is_err() && Instant::now() >= deadline {
+            return Err(CommandError::system(
+                "engine-stop-timeout",
+                "the stop deadline elapsed while waiting for the engine",
+            ));
+        }
+        result
+    }
+
+    fn apply_deadline(&self) -> io::Result<()> {
+        if let Some(deadline) = self.deadline {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|duration| !duration.is_zero())
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::TimedOut, "request deadline elapsed")
+                })?;
+            self.stream.set_read_timeout(Some(nonzero(remaining)))?;
+            self.stream.set_write_timeout(Some(nonzero(remaining)))?;
+        }
+        Ok(())
+    }
+
     fn invoke_inner(
         &mut self,
         command: &str,
@@ -296,8 +358,15 @@ impl Connection {
             confirmation,
         });
         let frame = encode(&request, MAX_CLIENT_FRAME)?;
-        if let Err(e) = self.stream.write_all(&frame) {
-            return Err(self.closed_by_engine(e));
+        let mut written = 0;
+        while written < frame.len() {
+            self.apply_deadline()?;
+            match self.stream.write(&frame[written..]) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
+                Ok(n) => written += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(self.closed_by_engine(e)),
+            }
         }
         let mut dropped = 0u64;
         loop {
@@ -362,6 +431,7 @@ impl Connection {
             if let Some(frame) = self.decoder.next_frame()? {
                 return Ok(decode(&frame, MAX_SERVER_FRAME)?);
             }
+            self.apply_deadline()?;
             let n = match self.stream.read(&mut scratch) {
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,

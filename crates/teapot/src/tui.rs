@@ -6,9 +6,8 @@
 //!    (`teapot_engine::commands::proxy::find_engine`: the engine lock, then
 //!    the socket and the handshake). A live but unresponsive socket is
 //!    "engine busy or unreachable" (exit 2, nothing started), never absent.
-//! 2. An engine runs: attach to it. None runs: start one in this process
-//!    (`engine::run` on its own thread, under the engine lock it takes), with
-//!    its log to the file and the in-app buffer only, never the terminal.
+//! 2. An engine runs: attach to it. None runs: start a detached engine through
+//!    the proxy launcher, check its identity, and show its log path.
 //! 3. Either way the TUI then talks to the engine only through its control
 //!    socket (`teapot_tui::app::attach`), so both modes run the same code.
 //! 4. On quit (bn-1cq, plan 5.1): an attached TUI just detaches, and says how
@@ -16,39 +15,57 @@
 //!    stopped when nothing was active; with paused flows, work in flight or
 //!    browsers the person chose: *stop everything* (paused flows are
 //!    forwarded unchanged, then the engine stops, with a `proxy.stop` audit
-//!    row from client `tui`), or *leave running*: the terminal is given
-//!    back and this process goes on as the headless engine (the paused
-//!    flows live in its memory, so it cannot be handed to another process)
-//!    until `teapot proxy stop` or SIGINT/SIGTERM. A lost terminal (SIGHUP)
-//!    is the same as leaving it running, without a question or a message.
+//!    row from client `tui`), or *leave running*: the TUI exits and the
+//!    engine continues in its own process. A lost terminal (SIGHUP) leaves
+//!    it running without a question.
 //!
 //! Under enforcement (plan 9.5) the supported way is the second one the
 //! plan names: `teapot proxy start --enforce --detach`, then `teapot`
 //! attaches from outside through the exposed socket. `teapot --enforce`
 //! (engine and TUI together inside the sandbox) is not built: with no engine
-//! running it is refused with that fix, and so is an in-process start of a
+//! running it is refused with that fix, and so is an automatic start of a
 //! project whose config asks for enforcement.
+
+mod bootstrap;
+mod detached;
 
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(test)]
 use std::sync::mpsc;
+#[cfg(test)]
 use std::thread::JoinHandle;
+#[cfg(test)]
 use std::time::Duration;
 
 use teapot_api::commands::clients as clients_api;
+#[cfg(test)]
 use teapot_api::commands::proxy::ProxyStartArgs;
-use teapot_api::registry::{ClientKind, CommandError, Confirmation, Exit, NoItems};
+#[cfg(test)]
+use teapot_api::registry::ClientKind;
+use teapot_api::registry::{CommandError, Confirmation, Exit, NoItems};
 use teapot_api::socket::dir::ProjectKey;
+#[cfg(test)]
 use teapot_api::socket::discovery::DiscoveryConfig;
 use teapot_core::dirs::Env;
+#[cfg(test)]
 use teapot_engine::commands::proxy::audit_start;
+#[cfg(test)]
 use teapot_engine::commands::proxy::{engine_error, find_engine};
+#[cfg(test)]
 use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
+#[cfg(test)]
 use teapot_engine::obs::log::{Installer, LogError, LogOptions};
+#[cfg(test)]
 use teapot_engine::policy_lock::StartPolicy;
+#[cfg(test)]
 use teapot_store::config::Config;
+#[cfg(test)]
 use teapot_store::config::pass::Pass as PassConfig;
+#[cfg(test)]
 use teapot_store::project::ProjectDir;
 use teapot_tui::app::App;
 use teapot_tui::app::attach::{Attachment, Endpoint};
@@ -63,6 +80,7 @@ use teapot_tui::render_backend::{self, LogBuffer, log_sink};
 use crate::format::Style;
 
 /// How long an in-process engine may take to start. A hang guard.
+#[cfg(test)]
 const START_GUARD: Duration = Duration::from_secs(60);
 
 /// The global flags `teapot` takes with no command.
@@ -143,6 +161,7 @@ pub fn apply_globals(
 }
 
 /// An engine this process started for the TUI.
+#[cfg(test)]
 #[derive(Debug)]
 pub struct InProcess {
     /// What started.
@@ -150,6 +169,7 @@ pub struct InProcess {
     thread: Option<JoinHandle<Result<Stopped, EngineError>>>,
 }
 
+#[cfg(test)]
 impl InProcess {
     /// Stops the engine and waits for it.
     ///
@@ -190,37 +210,6 @@ impl InProcess {
         self.join()
     }
 
-    /// Waits for the engine to stop on its own (`proxy stop`, SIGINT,
-    /// SIGTERM): the process is the headless engine until then.
-    ///
-    /// # Errors
-    ///
-    /// The engine's own error when it stopped with one.
-    pub fn wait(mut self) -> Result<(), CommandError> {
-        self.join()
-    }
-
-    /// The engine stopped before the TUI asked it to (another client ran
-    /// `proxy stop`, or it stopped itself): collects how it ended. Asks for
-    /// the shutdown first, which does nothing to an engine that is gone, so
-    /// a socket that vanished early cannot make this wait for good.
-    ///
-    /// # Errors
-    ///
-    /// The engine's own error when it stopped with one.
-    pub fn already_stopped(mut self) -> Result<Option<Stopped>, CommandError> {
-        self.started.shutdown.request();
-        match self.thread.take().map(JoinHandle::join) {
-            Some(Ok(Ok(stopped))) => Ok(Some(stopped)),
-            Some(Ok(Err(e))) => Err(CommandError::system("engine-failed", e.to_string())),
-            Some(Err(_)) => Err(CommandError::system(
-                "engine-failed",
-                "the engine thread panicked",
-            )),
-            None => Ok(None),
-        }
-    }
-
     fn join(&mut self) -> Result<(), CommandError> {
         match self.thread.take().map(JoinHandle::join) {
             Some(Ok(Err(e))) => Err(CommandError::system("engine-failed", e.to_string())),
@@ -233,6 +222,7 @@ impl InProcess {
     }
 }
 
+#[cfg(test)]
 impl Drop for InProcess {
     fn drop(&mut self) {
         if self.thread.is_some() {
@@ -243,6 +233,7 @@ impl Drop for InProcess {
 }
 
 /// How to start an engine here.
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct StartHere<'a> {
     /// `--pass`.
@@ -255,6 +246,7 @@ pub struct StartHere<'a> {
 }
 
 /// Where the TUI attaches, and the engine it started, if it did.
+#[cfg(test)]
 #[derive(Debug)]
 pub struct Reached {
     /// The engine's socket and identity.
@@ -283,6 +275,7 @@ fn key_of(text: &str) -> Result<ProjectKey, CommandError> {
 /// Exit 2 when an engine runs but is busy or unreachable (nothing is
 /// started then); exit 4 for `--enforce` with no engine running; the
 /// engine's start-up error.
+#[cfg(test)]
 pub fn reach(
     dir: &ProjectDir,
     env: &Env,
@@ -323,6 +316,7 @@ pub fn reach(
 }
 
 /// Runs an engine for `dir` on its own thread and waits until it accepts.
+#[cfg(test)]
 fn start_here(
     dir: &ProjectDir,
     env: &Env,
@@ -383,6 +377,7 @@ fn start_here(
 /// reaches the in-app buffer; standard error stays off (the one-writer rule).
 /// The engine opens the file, so its log path is in `proxy status` as for
 /// `proxy start`.
+#[cfg(test)]
 fn buffer_installer(buffer: &LogBuffer) -> Installer {
     let buffer = buffer.clone();
     Installer::new(move |subscriber| {
@@ -391,14 +386,26 @@ fn buffer_installer(buffer: &LogBuffer) -> Installer {
 }
 
 /// Opens the TUI for `args`; returns the exit code.
-pub fn run(args: &TuiArgs, env: &Env, stderr: &mut dyn Write, style: &Style) -> Exit {
-    match run_inner(args, env, stderr) {
-        Ok(()) => Exit::Success,
-        Err(e) => crate::errors::report(stderr, &e, style),
+pub fn run(args: &TuiArgs, env: &Env, stderr: &mut dyn Write, style: &Style) -> u8 {
+    let answer = QuitHandle::new();
+    match run_inner(args, env, stderr, &answer) {
+        Ok(()) if answer.interrupted() => 130,
+        Ok(()) if answer.terminated() => 143,
+        Ok(()) => Exit::Success.code(),
+        Err(e) => crate::errors::report(stderr, &e, style).code(),
     }
 }
 
-fn run_inner(args: &TuiArgs, env: &Env, stderr: &mut dyn Write) -> Result<(), CommandError> {
+#[allow(
+    clippy::too_many_lines,
+    reason = "one function owns TUI setup and teardown"
+)]
+fn run_inner(
+    args: &TuiArgs,
+    env: &Env,
+    stderr: &mut dyn Write,
+    answer: &QuitHandle,
+) -> Result<(), CommandError> {
     let cwd = std::env::current_dir().map_err(|e| {
         CommandError::system(
             "no-working-directory",
@@ -413,19 +420,40 @@ fn run_inner(args: &TuiArgs, env: &Env, stderr: &mut dyn Write) -> Result<(), Co
     // bn-2e30: the trust command the TUI prints follows the CLI's one rule.
     let printed_project = crate::printed::project_flag(args.project.as_deref(), &cwd, env);
     let buffer = LogBuffer::new(log_sink::DEFAULT_CAPACITY);
-    let reached = reach(
-        &dir,
-        env,
+    watch_signals(answer)?;
+    let mut reached = bootstrap::run(
+        dir.clone(),
+        env.clone(),
         args.enforce,
-        &StartHere {
-            pass: args.pass.as_deref(),
-            handle_signals: true,
-            log: Some(&buffer),
-        },
+        args.pass.clone(),
+        answer.clone(),
     )?;
-    if reached.engine.is_none() {
-        // Attached: the engine in the other process writes its own log.
-        let _ = log_sink::install_buffer_only(&buffer, render_backend::Level::Info);
+    if answer.terminated() {
+        return stop_owned(&mut reached);
+    }
+    if answer.lost() {
+        reached.cleanup = false;
+        return Ok(());
+    }
+    let _ = log_sink::install_buffer_only(&buffer, render_backend::Level::Info);
+    if reached.owned
+        && let Ok(status) = reached.endpoint.call(
+            "proxy.status",
+            &serde_json::json!({}),
+            Confirmation::None,
+            &mut NoItems,
+        )
+        && let Some(path) = status
+            .value
+            .pointer("/health/log/file/path")
+            .and_then(serde_json::Value::as_str)
+    {
+        buffer.push(
+            render_backend::Level::Info,
+            "teapot::tui",
+            &format!("Engine log: {path}"),
+        );
+        let _ = writeln!(stderr, "teapot: engine log: {path}");
     }
     let (bridge, feed) = Bridge::new(DEFAULT_CAPACITY);
     // bn-2dne: the flow stream starts under the project's noise choice, so
@@ -435,10 +463,27 @@ fn run_inner(args: &TuiArgs, env: &Env, stderr: &mut dyn Write) -> Result<(), Co
         "",
         teapot_tui::views::flows::noise::stored_choice(&noise_file).unwrap_or(true),
     );
-    let attachment = Attachment::start_with(reached.endpoint.clone(), feed, first_filter)?;
+    let attachment = match Attachment::start_with(reached.endpoint.clone(), feed, first_filter) {
+        Ok(attachment) => attachment,
+        Err(_) if answer.terminated() => return stop_owned(&mut reached),
+        Err(_) if answer.lost() => {
+            reached.cleanup = false;
+            return Ok(());
+        }
+        Err(error) => {
+            if reached.owned
+                && let Err(stop_error) = reached.stop(detached::StopPolicy::AbortPaused)
+            {
+                return Err(CommandError::system(
+                    "tui-attach-cleanup-failed",
+                    format!("{error}; the engine could not be stopped: {stop_error}"),
+                )
+                .with_fix("teapot proxy status, then teapot proxy stop"));
+            }
+            return Err(error);
+        }
+    };
     let client = SharedClient::new(attachment.command_client());
-    let answer = QuitHandle::new();
-    watch_signals(&answer)?;
     let mut app = App::new(buffer)
         .with_keymap(Keymap::load_user(teapot_tui::app::actions::ACTIONS, env))
         .with_bridge(bridge)
@@ -451,7 +496,7 @@ fn run_inner(args: &TuiArgs, env: &Env, stderr: &mut dyn Write) -> Result<(), Co
         // bn-11e7: the dismissed scope offers are kept per project too.
         .with_scope_offer_file(dir.store().join(teapot_tui::shell::scope_offer::FILE_NAME))
         .with_tail_filter(attachment.tail_filter());
-    app = if reached.engine.is_some() {
+    app = if reached.owned {
         // The engine is ours: quitting asks what to do with it (bn-1cq).
         app.with_owned_engine(answer.clone())
     } else {
@@ -463,54 +508,44 @@ fn run_inner(args: &TuiArgs, env: &Env, stderr: &mut dyn Write) -> Result<(), Co
     // terminal library said about its own restore does not matter.
     let signalled = answer.lost() || answer.terminated();
     let shown = if signalled { Ok(()) } else { shown };
-    let Some(engine) = reached.engine else {
-        // Attached: the engine and the other clients are untouched.
+    if answer.terminated() {
+        return stop_owned(&mut reached);
+    }
+    if !reached.owned {
         if !signalled {
             if answer.choice() == Some(Choice::Gone) {
-                // bn-dqg3: it was stopped from elsewhere; nobody is left to ask.
                 let _ = writeln!(stderr, "teapot: {ENGINE_HAD_STOPPED}");
             } else {
                 say_paused_stay(&reached.endpoint, stderr);
             }
         }
         return finish(shown, Ok(()));
-    };
-    if !signalled && shown.is_ok() && answer.choice() == Some(Choice::Gone) {
-        // bn-dqg3: the engine was stopped from another client while the TUI
-        // ran. Nothing is active and nothing is left running: say so, quit.
-        let stopped = engine.already_stopped();
-        let _ = writeln!(stderr, "teapot: {}", already_stopped_line(&stopped));
-        return finish(shown, stopped.map(|_| ()));
     }
-    if answer.lost() {
-        // The terminal is gone: nothing to ask or restore. The engine goes on.
-        tracing::info!(
-            "terminal lost (SIGHUP): the TUI detached and the engine keeps running headless"
-        );
-        return finish(shown, engine.wait());
+    if answer.lost()
+        || (shown.is_ok() && matches!(answer.choice(), Some(Choice::Leave | Choice::Gone)))
+    {
+        reached.cleanup = false;
+        if !signalled && answer.choice() == Some(Choice::Leave) {
+            let _ = writeln!(
+                stderr,
+                "teapot: engine left running; stop it with teapot proxy stop"
+            );
+            say_paused_stay(&reached.endpoint, stderr);
+        } else if !signalled && answer.choice() == Some(Choice::Gone) {
+            let _ = writeln!(stderr, "teapot: {ENGINE_HAD_STOPPED}");
+        }
+        return finish(shown, Ok(()));
     }
-    if answer.terminated() {
-        // SIGINT or SIGTERM: the engine's own handler is shutting it down.
-        return finish(shown, engine.wait());
-    }
-    if shown.is_ok() && answer.choice() == Some(Choice::Leave) {
-        let paused = engine.started.engine.intercept.queue().len();
-        let _ = writeln!(
-            stderr,
-            "teapot: leaving the engine running in this process (pid {}, {}); \
-             stop it with `teapot proxy stop` or Ctrl-C",
-            std::process::id(),
-            paused_flows(
-                u64::try_from(paused).unwrap_or(u64::MAX),
-                "stays paused",
-                "stay paused"
-            )
-        );
-        return finish(shown, engine.wait());
-    }
-    // Stop everything, or nothing was active, or the terminal failed.
-    let stopped = stop_everything(engine, &reached.endpoint, stderr);
+    let stopped = reached.stop(detached::StopPolicy::ForwardPaused);
     finish(shown, stopped)
+}
+
+/// Stop only the exact instance this TUI started; attached engines are untouched.
+fn stop_owned(reached: &mut detached::Reached) -> Result<(), CommandError> {
+    if reached.owned {
+        reached.stop(detached::StopPolicy::AbortPaused)?;
+    }
+    Ok(())
 }
 
 /// Has the signals the TUI must not die of set the handle's flags (the
@@ -521,7 +556,7 @@ fn watch_signals(handle: &QuitHandle) -> Result<(), CommandError> {
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
     let failed = |e: std::io::Error| CommandError::system("signals-failed", e.to_string());
     signal_hook::flag::register(SIGHUP, handle.hangup_flag()).map_err(failed)?;
-    signal_hook::flag::register(SIGINT, handle.terminate_flag()).map_err(failed)?;
+    signal_hook::flag::register(SIGINT, handle.interrupt_flag()).map_err(failed)?;
     signal_hook::flag::register(SIGTERM, handle.terminate_flag()).map_err(failed)?;
     Ok(())
 }
@@ -530,6 +565,7 @@ fn watch_signals(handle: &QuitHandle) -> Result<(), CommandError> {
 /// (a quit must not leave a client hanging, and a dropped request would be
 /// lost work), then the engine stops through its control path, which writes
 /// the `proxy.stop` audit row for client `tui`.
+#[cfg(test)]
 fn stop_everything(
     engine: InProcess,
     endpoint: &Endpoint,
@@ -560,9 +596,11 @@ fn stop_everything(
 }
 
 /// How long a quit waits for released flows to finish.
+#[cfg(test)]
 const RELEASE_DRAIN: Duration = Duration::from_secs(10);
 
 /// Flows that have ended, whatever the outcome.
+#[cfg(test)]
 fn flows_finished(ctx: &teapot_engine::engine::EngineCtx) -> u64 {
     let flows = ctx.health().counters.flows;
     flows.completed + flows.client_gone + flows.upstream_failed + flows.timed_out + flows.refused
@@ -580,19 +618,6 @@ fn finish(
 
 /// What the TUI says on the way out when the engine was already gone.
 const ENGINE_HAD_STOPPED: &str = "the engine had already stopped";
-
-/// The line for an owner whose engine stopped before the TUI quit: it says
-/// who, as far as it is known (the engine's own reason when it stopped
-/// itself, else another client, since this TUI had not asked).
-fn already_stopped_line(stopped: &Result<Option<Stopped>, CommandError>) -> String {
-    match stopped {
-        Ok(Some(Stopped {
-            self_stop: Some(why),
-            ..
-        })) => format!("{ENGINE_HAD_STOPPED}: {why}"),
-        _ => format!("{ENGINE_HAD_STOPPED} (it was stopped by another client)"),
-    }
-}
 
 /// Says how many flows stay paused in the engine this TUI only attached to.
 fn say_paused_stay(endpoint: &Endpoint, stderr: &mut dyn Write) {
@@ -757,7 +782,9 @@ mod tests {
         let testbed = Testbed::start().expect("testbed");
         let origin = testbed.http_addr();
 
+        let began = std::time::Instant::now();
         let here = reach(&dir, &env, None, &QUIET).expect("started here");
+        eprintln!("in-process startup to engine ready: {:?}", began.elapsed());
         let engine = here.engine.as_ref().expect("an engine was started");
         let proxy = engine.started.listener;
         let (mut bridge_a, feed_a) = Bridge::new(1000);

@@ -469,6 +469,9 @@ where
         }
     };
 
+    let Some(admission) = ctx.intercept.queue().begin_flow() else {
+        return Ended::Cancelled;
+    };
     let admitted = match admit_target(
         cx,
         ctx,
@@ -494,7 +497,16 @@ where
     {
         return ended;
     }
-    connect::serve_target(cx, ctx, env, stream, connect_req, target, admitted)
-        .await
-        .ended
+    connect::serve_target(
+        cx,
+        ctx,
+        env,
+        stream,
+        connect_req,
+        target,
+        admitted,
+        admission,
+    )
+    .await
+    .ended
 }

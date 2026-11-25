@@ -727,8 +727,15 @@ where
 
     // ----- one exchange ----------------------------------------------------
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one exchange drives the pipeline to completion"
+    )]
     async fn exchange(&mut self) -> Next {
         let ctx = self.ctx;
+        let Some(flow) = ctx.intercept.queue().begin_flow() else {
+            return Next::End(Ended::Cancelled);
+        };
         let now = self.cx.now();
         let parts = ExchangeParts {
             clock: ctx.clock.clone(),
@@ -832,11 +839,15 @@ where
                 h2.release(receive_credit);
             }
         }
-        self.finished(fl).await
+        self.finished(fl, flow).await
     }
 
     /// The exchange is over: count it, settle both connections.
-    async fn finished(&mut self, mut fl: Flight<D::Stream>) -> Next {
+    async fn finished(
+        &mut self,
+        mut fl: Flight<D::Stream>,
+        flow: crate::intercept::queue::FlowGuard,
+    ) -> Next {
         let finish = fl.finish.unwrap_or(Finish {
             state: FlowState::Error,
             client: After::Close,
@@ -870,6 +881,7 @@ where
             && finish.client == After::Tunnel
             && let Some(leg) = leg
         {
+            drop(flow);
             return Next::End(self.tunnel(leg, &mut fl).await);
         }
         if let Some(leg) = leg

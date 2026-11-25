@@ -201,6 +201,7 @@ struct DecidedMessage {
     held: HeldMessage,
     decision: crate::intercept::queue::WebSocketDecision,
     timed_out: bool,
+    delivery: Option<crate::intercept::queue::FlowGuard>,
 }
 
 #[derive(Debug)]
@@ -274,6 +275,7 @@ struct Pump {
     /// read, while the other pump continues.
     pending: Option<PendingMessage>,
     decided: Option<DecidedMessage>,
+    deliveries: Vec<crate::intercept::queue::FlowGuard>,
     /// bn-cad7: one whole operator-created message, written only at a
     /// direction-local message boundary.
     injection: Option<ActiveInjection>,
@@ -316,6 +318,7 @@ impl Pump {
             spans: Vec::new(),
             pending: None,
             decided: None,
+            deliveries: Vec::new(),
             injection: None,
             injected: Vec::new(),
             failed_injections: Vec::new(),
@@ -403,20 +406,28 @@ impl Pump {
             return;
         };
         if let Poll::Ready(decision) = pending.pause.waiter.poll_wait(task) {
-            if let Some(pending) = self.pending.take() {
+            if let Some(mut pending) = self.pending.take() {
+                let delivery = pending.pause.waiter.take_delivery();
                 self.decided = Some(DecidedMessage {
                     held: pending.held,
                     decision,
                     timed_out: false,
+                    delivery,
                 });
+                // The outer relay records a decided message before polling
+                // this pump again. The queue wake that exposed the decision
+                // is already being consumed by this poll, so schedule that
+                // drain explicitly even when neither peer has more I/O.
+                task.waker().wake_by_ref();
             }
             return;
         }
         if Pin::new(&mut pending.timer).poll(task).is_ready()
             && !cx.is_cancel_requested()
-            && let Some(pending) = self.pending.take()
+            && let Some(mut pending) = self.pending.take()
         {
             let on_timeout = pending.pause.on_timeout;
+            let delivery = pending.pause.waiter.take_delivery();
             let decision = pending
                 .pause
                 .waiter
@@ -426,7 +437,9 @@ impl Pump {
                 held: pending.held,
                 decision,
                 timed_out: true,
+                delivery,
             });
+            task.waker().wake_by_ref();
         }
     }
 
@@ -535,7 +548,10 @@ impl Pump {
             }
             if self.flush {
                 match Pin::new(&mut *to).poll_flush(task) {
-                    Poll::Ready(Ok(())) => self.flush = false,
+                    Poll::Ready(Ok(())) => {
+                        self.flush = false;
+                        self.deliveries.clear();
+                    }
                     Poll::Ready(Err(e)) => return Poll::Ready(Err((Side::To, e))),
                     Poll::Pending => return Poll::Pending,
                 }
@@ -869,6 +885,11 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
                     .await;
             }
             let message = Self::apply_decision(pump, decided.held, decided.decision);
+            if let Some(delivery) = decided.delivery
+                && (!pump.out.is_empty() || pump.flush)
+            {
+                pump.deliveries.push(delivery);
+            }
             self.record(CaptureEvent::WebSocket(Box::new(message)))
                 .await;
         }

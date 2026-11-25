@@ -464,6 +464,46 @@ where
     D: Dial,
     F: Future<Output = ()> + Send,
 {
+    serve_with_drain(
+        cx,
+        listener,
+        handler,
+        ctx,
+        config,
+        stats,
+        shutdown,
+        std::future::ready(()),
+    )
+    .await
+}
+
+/// Stop accepting as soon as `shutdown` completes, then run `drain` before
+/// cancelling the existing connections.
+///
+/// # Errors
+///
+/// Returns a listener, child-region, accept, or connection-drain failure as
+/// [`ServeError`].
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub async fn serve_with_drain<L, H, R, D, F, G>(
+    cx: &Cx,
+    listener: L,
+    handler: Arc<H>,
+    ctx: Arc<ConnContext<R, D>>,
+    config: ServeConfig,
+    stats: Arc<ListenerStats>,
+    shutdown: F,
+    drain: G,
+) -> Result<ServeReport, ServeError>
+where
+    L: TcpListenerApi + Sync,
+    L::Stream: ConnStream,
+    H: Handler,
+    R: Resolve + 'static,
+    D: Dial,
+    F: Future<Output = ()> + Send,
+    G: Future<Output = ()> + Send,
+{
     let conns = cx
         .open_child_region(ChildRegionSpec::inherit())
         .await
@@ -572,6 +612,9 @@ where
     // Stop accepting first: a client connecting from now on is refused by the
     // kernel instead of waiting in a backlog nobody reads.
     drop(listener);
+    if stopped == Stopped::Shutdown {
+        drain.await;
+    }
     let _ = conns.cancel(CancelReason::user("proxy listener shut down"));
     let (quiescent, stragglers) = match conns.close_within(config.shutdown_grace).await {
         Ok(report) => (

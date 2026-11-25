@@ -605,6 +605,9 @@ struct State {
     /// Set by [`InterceptQueue::release_for_stop`]: a hold from now on is
     /// decided at once.
     stopping: bool,
+    forward_on_stop: bool,
+    active_flows: usize,
+    admission_closed: bool,
 }
 
 impl State {
@@ -646,6 +649,26 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl InterceptQueue {
+    /// Admit an exchange before shutdown closes admission. Its guard remains
+    /// live until that specific exchange has finished writing its answer.
+    pub(crate) fn begin_flow(&self) -> Option<FlowGuard> {
+        let mut state = lock(&self.inner.state);
+        if state.admission_closed {
+            return None;
+        }
+        state.active_flows += 1;
+        drop(state);
+        Some(FlowGuard(self.clone()))
+    }
+
+    pub(crate) fn active_flows(&self) -> usize {
+        lock(&self.inner.state).active_flows
+    }
+
+    pub(crate) fn close_admission(&self) {
+        lock(&self.inner.state).admission_closed = true;
+    }
+
     /// An empty queue, stamping holds with `clock` and publishing on `bus`.
     #[must_use]
     pub fn new(clock: SharedClock, bus: Option<EventBus>) -> Self {
@@ -659,6 +682,9 @@ impl InterceptQueue {
                     websocket: BTreeMap::new(),
                     websocket_bytes: 0,
                     stopping: false,
+                    forward_on_stop: false,
+                    active_flows: 0,
+                    admission_closed: false,
                 }),
             }),
         }
@@ -690,10 +716,18 @@ impl InterceptQueue {
             id
         };
         self.publish(id, flow, InterceptChange::Held(direction));
-        let stopping = lock(&self.inner.state).stopping;
+        let (stopping, forward) = {
+            let state = lock(&self.inner.state);
+            (state.stopping, state.forward_on_stop)
+        };
         if stopping {
             // Too late to wait: the engine is stopping (bn-1rux).
-            let _ = self.resume(id, Self::stop_decision(direction));
+            let decision = if forward {
+                Decision::Forward
+            } else {
+                Self::stop_decision(direction)
+            };
+            let _ = self.resume(id, decision);
         }
         Waiter {
             queue: self.clone(),
@@ -786,6 +820,7 @@ impl InterceptQueue {
                 .bytes
                 .store(next_connection_bytes, Ordering::Relaxed);
             state.websocket_bytes = next_queue_bytes;
+            state.active_flows += 1;
             id
         };
         Ok(WebSocketWaiter {
@@ -793,6 +828,7 @@ impl InterceptQueue {
             id,
             slot,
             settled: false,
+            delivery: Some(FlowGuard(self.clone())),
         })
     }
 
@@ -996,11 +1032,27 @@ impl InterceptQueue {
     /// write their answers. Returns how many flows were released.
     #[must_use = "the count says how many flows must still write their answer"]
     pub fn release_for_stop(&self) -> usize {
-        lock(&self.inner.state).stopping = true;
+        self.release_for_stop_with_forwarding(false)
+    }
+
+    /// Begin shutdown and optionally forward paused requests unchanged.
+    #[must_use = "the count says how many flows must still write their answer"]
+    pub fn release_for_stop_with_forwarding(&self, forward: bool) -> usize {
+        {
+            let mut state = lock(&self.inner.state);
+            state.admission_closed = true;
+            state.stopping = true;
+            state.forward_on_stop = forward;
+        }
         let mut released = 0;
         // One at a time, as `release_all`: each turn removes the first entry.
         while let Some((id, direction)) = self.first_with_direction() {
-            if self.resume(id, Self::stop_decision(direction)).is_ok() {
+            let decision = if forward {
+                Decision::Forward
+            } else {
+                Self::stop_decision(direction)
+            };
+            if self.resume(id, decision).is_ok() {
                 released += 1;
             }
         }
@@ -1046,6 +1098,16 @@ impl InterceptQueue {
         if let Some(bus) = &self.inner.bus {
             bus.publish_intercept(InterceptEvent { hold, flow, change });
         }
+    }
+}
+
+/// One admitted exchange, including its response write and cancellation.
+#[derive(Debug)]
+pub(crate) struct FlowGuard(InterceptQueue);
+
+impl Drop for FlowGuard {
+    fn drop(&mut self) {
+        lock(&self.0.inner.state).active_flows -= 1;
     }
 }
 
@@ -1133,6 +1195,7 @@ pub(crate) struct WebSocketWaiter {
     id: HoldId,
     slot: Arc<Mutex<WebSocketSlot>>,
     settled: bool,
+    delivery: Option<FlowGuard>,
 }
 
 impl fmt::Debug for WebSocketWaiter {
@@ -1144,6 +1207,9 @@ impl fmt::Debug for WebSocketWaiter {
 }
 
 impl WebSocketWaiter {
+    pub(crate) const fn take_delivery(&mut self) -> Option<FlowGuard> {
+        self.delivery.take()
+    }
     /// Polls the operator decision while the relay continues its other pump.
     pub fn poll_wait(&mut self, task: &std::task::Context<'_>) -> Poll<WebSocketDecision> {
         let mut slot = lock(&self.slot);
@@ -1185,4 +1251,32 @@ pub(crate) fn with_body(request: &Request, body: Option<&[u8]>) -> Request {
     let mut copy = request.clone();
     copy.body = body.map(|b| Body::complete_bytes(b.to_vec()));
     copy
+}
+
+#[cfg(test)]
+mod shutdown_admission_tests {
+    use super::InterceptQueue;
+    use crate::clock::SystemClock;
+
+    #[test]
+    fn shutdown_closes_admission_and_guards_drop_on_early_return() {
+        fn early_return(queue: &InterceptQueue) {
+            let _guard = queue.begin_flow().expect("admitted");
+        }
+        let queue = InterceptQueue::new(SystemClock::shared(), None);
+        early_return(&queue);
+        assert_eq!(queue.active_flows(), 0);
+        let held = queue.begin_flow().expect("admitted");
+        assert_eq!(queue.release_for_stop_with_forwarding(true), 0);
+        assert!(queue.begin_flow().is_none());
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                let queue = &queue;
+                scope.spawn(move || assert!(queue.begin_flow().is_none()));
+            }
+        });
+        assert_eq!(queue.active_flows(), 1);
+        drop(held);
+        assert_eq!(queue.active_flows(), 0);
+    }
 }

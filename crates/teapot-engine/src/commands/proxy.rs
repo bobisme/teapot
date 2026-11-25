@@ -100,6 +100,9 @@ use crate::policy_lock::{StartPolicy, pass_in_force};
 /// runs the engine in the foreground of its own process group.
 pub const DETACHED_ENV: &str = "TEAPOT_DETACHED";
 
+/// Internal marker propagated by a TUI-started detached engine.
+pub const TUI_STARTED_ENV: &str = "TEAPOT_STARTED_BY_TUI";
+
 /// How long `--detach` waits for the background engine to answer. A hang
 /// guard: start-up takes well under a second.
 pub const DETACH_TIMEOUT: Duration = Duration::from_secs(60);
@@ -391,6 +394,7 @@ pub fn engine_info(ctx: &EngineCtx) -> EngineInfo {
         policy_locked: lock.locked,
         enforced: ctx.enforced,
         pass: lock.pass_path,
+        started_by: if ctx.started_by_tui { "tui" } else { "cli" }.to_owned(),
         build: BUILD_VERSION.to_owned(),
         mode: ctx.mode.to_string(),
         socks5: ctx.socks.url(ctx.listener),
@@ -477,18 +481,32 @@ impl StreamHandler<EngineCtx> for ProxyStart {
 }
 
 impl Handler<EngineCtx> for ProxyStop {
-    fn run(
+    async fn run(
         ctx: &EngineCtx,
-        _args: ProxyStopArgs,
-    ) -> impl Future<Output = Result<Reply<ProxyStopped>, CommandError>> + Send {
+        args: ProxyStopArgs,
+    ) -> Result<Reply<ProxyStopped>, CommandError> {
         tracing::info!("shutdown asked for by proxy stop");
-        ctx.shutdown.request();
-        ready(Ok(Reply::new(ProxyStopped {
+        ctx.shutdown.request_with_forwarding(args.forward_paused);
+        if args.forward_paused {
+            let cx = Cx::current().ok_or_else(|| {
+                CommandError::system(
+                    "shutdown-drain-failed",
+                    "no runtime context to wait for paused flows",
+                )
+            })?;
+            if !ctx.shutdown.forwarding_drained(&cx).await {
+                return Err(CommandError::system(
+                    "shutdown-drain-failed",
+                    "the engine could not finish forwarding all active flows before shutdown; see the engine log",
+                ));
+            }
+        }
+        Ok(Reply::new(ProxyStopped {
             was_running: true,
             instance: Some(ctx.instance.clone()),
             pid: Some(std::process::id()),
             stopped: false,
-        })))
+        }))
     }
 }
 
@@ -777,13 +795,39 @@ pub fn finish_stop(
     dir: &ProjectDir,
     found: &FoundEngine,
     args: &Value,
-    mut envelope: Envelope,
+    envelope: Envelope,
 ) -> Result<Envelope, CommandError> {
     let timeout = serde_json::from_value::<ProxyStopArgs>(args.clone()).map_or(
         teapot_api::commands::proxy::DEFAULT_STOP_TIMEOUT_SECS,
         |a| a.timeout,
     );
-    if !wait_gone(dir, &found.holder.instance, Duration::from_secs(timeout)) {
+    finish_stop_until(dir, found, stop_deadline(timeout), timeout, envelope)
+}
+
+/// Absolute deadline shared by the control RPC and engine-exit wait.
+#[must_use]
+pub fn stop_deadline(timeout: u64) -> std::time::Instant {
+    teapot_api::socket::client::deadline_after(Duration::from_secs(timeout))
+}
+
+/// Complete a stop against the same deadline used for its control RPC.
+///
+/// # Errors
+///
+/// Returns `engine-stop-timeout` if the selected engine still holds its lock
+/// when the shared deadline expires.
+pub fn finish_stop_until(
+    dir: &ProjectDir,
+    found: &FoundEngine,
+    deadline: std::time::Instant,
+    timeout: u64,
+    mut envelope: Envelope,
+) -> Result<Envelope, CommandError> {
+    if !wait_gone(
+        dir,
+        &found.holder.instance,
+        teapot_api::socket::client::remaining_until(deadline),
+    ) {
         return Err(CommandError::system(
             "engine-stop-timeout",
             format!(
@@ -1128,7 +1172,15 @@ fn run_here(
         for line in started.summary() {
             stderr_line(&line);
         }
-        audit_start(started, args, ClientKind::Cli);
+        audit_start(
+            started,
+            args,
+            if env.get(TUI_STARTED_ENV).is_some() {
+                ClientKind::Tui
+            } else {
+                ClientKind::Cli
+            },
+        );
         emit(&shown);
         info = Some(shown);
     })
@@ -1373,7 +1425,13 @@ fn detach(
 ) -> Result<Reply<ProxyStarted>, CommandError> {
     let command = own_command(argv)?;
     let (stderr_path, stderr) = detach_stderr(env)?;
-    let mut child = std::process::Command::new(&command[0])
+    let mut process = std::process::Command::new(&command[0]);
+    if env.get(TUI_STARTED_ENV).is_some() {
+        process.env(TUI_STARTED_ENV, "1");
+    } else {
+        process.env_remove(TUI_STARTED_ENV);
+    }
+    let mut child = process
         .args(&command[1..])
         .env(DETACHED_ENV, "1")
         .stdin(Stdio::null())
@@ -1389,8 +1447,46 @@ fn detach(
             )
         })?;
     let result = wait_up(dir, env, &mut child, &stderr_path);
-    // The background engine keeps the open file; its name is not needed.
-    let _ = std::fs::remove_file(&stderr_path);
+    if env.get(TUI_STARTED_ENV).is_some()
+        && result
+            .as_ref()
+            .is_ok_and(|reply| reply.value.state == StartState::Running)
+    {
+        // The TUI can stay open after an external stop. Reap its child while
+        // it is alive; process exit naturally reparents the engine on detach.
+        let child = std::sync::Arc::new(Mutex::new(child));
+        let reaper = std::sync::Arc::clone(&child);
+        if let Err(error) = std::thread::Builder::new()
+            .name("teapot-engine-reaper".into())
+            .spawn(move || {
+                let _ = reaper.lock().unwrap_or_else(PoisonError::into_inner).wait();
+            })
+        {
+            let mut child = child.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(child);
+            return Err(CommandError::system(
+                "detach-failed",
+                format!(
+                    "cannot watch the background engine: {error}; startup log: {}",
+                    stderr_path.display()
+                ),
+            ));
+        }
+        let _ = std::fs::remove_file(&stderr_path);
+        return result;
+    }
+    if result.is_err() && env.get(TUI_STARTED_ENV).is_some() {
+        // A failed handshake must not leave the child running without an owner.
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    // Keep the private startup log on failure so the reported path remains
+    // useful; successful engines have their own persistent log.
+    if result.is_ok() {
+        let _ = std::fs::remove_file(&stderr_path);
+    }
     result
 }
 
@@ -1423,9 +1519,29 @@ fn wait_up(
                     .get("engine")
                     .cloned()
                     .and_then(|e| serde_json::from_value::<EngineInfo>(e).ok());
+                if env.get(TUI_STARTED_ENV).is_some() {
+                    let engine = engine.as_ref().ok_or_else(|| {
+                        CommandError::system(
+                            "engine-start-failed",
+                            "the engine did not identify itself",
+                        )
+                    })?;
+                    if engine.pid != found.holder.pid
+                        || engine.instance != found.holder.instance
+                        || engine.project_id != found.connection.welcome().project
+                        || Path::new(&engine.control_socket) != found.socket
+                    {
+                        return Err(CommandError::system(
+                            "wrong-engine",
+                            "the engine status does not match the project lock",
+                        ));
+                    }
+                }
                 // Under playpen the engine is a grandchild, so its pid says
                 // nothing; a child that already exited found another engine.
-                let state = if exited.is_some() {
+                let state = if env.get(TUI_STARTED_ENV).is_some() {
+                    classify_tui_child(child, found.holder.pid, exited.is_some())
+                } else if exited.is_some() {
                     StartState::AlreadyRunning
                 } else {
                     StartState::Running
@@ -1445,17 +1561,22 @@ fn wait_up(
                 // engine's own answer (exit 4 for a pass refusal), with its
                 // fix: passed through, so `--detach` and the foreground agree.
                 if let Some(refusal) = upstream_refusal(&tail) {
-                    return Err(refusal);
+                    return Err(refusal.with_advice(Advice::new(
+                        AdviceLevel::Info,
+                        "startup-log",
+                        format!("startup log: {}", stderr_path.display()),
+                    )));
                 }
                 return Err(CommandError::system(
                     "engine-start-failed",
                     format!(
-                        "the background engine exited ({status}) before it answered{}",
+                        "the background engine exited ({status}) before it answered{}; startup log: {}",
                         if tail.is_empty() {
                             String::new()
                         } else {
                             format!(": {tail}")
-                        }
+                        },
+                        stderr_path.display()
                     ),
                 )
                 .with_fix("teapot proxy start (in the foreground, to see why)"));
@@ -1467,8 +1588,8 @@ fn wait_up(
             return Err(CommandError::system(
                 "engine-start-timeout",
                 format!(
-                    "the background engine did not answer within {} s; it was killed",
-                    DETACH_TIMEOUT.as_secs()
+                    "the background engine did not answer within {} s; it was killed; startup log: {}",
+                    DETACH_TIMEOUT.as_secs(), stderr_path.display()
                 ),
             )
             .with_fix("teapot proxy start (in the foreground, to see why)"));
@@ -1477,10 +1598,55 @@ fn wait_up(
     }
 }
 
+/// Only our exact child can be owned; a concurrent winner is left untouched.
+fn classify_tui_child(child: &mut Child, holder_pid: u32, exited: bool) -> StartState {
+    if holder_pid != child.id() {
+        if !exited {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        StartState::AlreadyRunning
+    } else if exited {
+        StartState::AlreadyRunning
+    } else {
+        StartState::Running
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn concurrent_start_loser_is_reaped_without_claiming_the_winner() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .expect("child");
+        let other_pid = child.id().checked_add(1).expect("pid");
+        assert_eq!(
+            classify_tui_child(&mut child, other_pid, false),
+            StartState::AlreadyRunning
+        );
+        assert!(
+            child.try_wait().expect("wait").is_some(),
+            "loser was reaped"
+        );
+
+        let mut owner = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .expect("child");
+        let pid = owner.id();
+        assert_eq!(
+            classify_tui_child(&mut owner, pid, false),
+            StartState::Running
+        );
+        assert!(owner.try_wait().expect("wait").is_none());
+        owner.kill().expect("kill test child");
+        owner.wait().expect("reap test child");
+    }
 
     #[test]
     fn listen_overrides_address_and_port() {

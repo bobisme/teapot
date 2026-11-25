@@ -217,26 +217,97 @@ impl EngineOptions {
 
 /// Asks a running engine to shut down. Clone it freely.
 #[derive(Debug, Clone)]
-pub struct EngineShutdown(Arc<ShutdownController>);
+pub struct EngineShutdown(Arc<ShutdownState>);
+
+#[derive(Debug)]
+struct ShutdownState {
+    controller: ShutdownController,
+    forward_paused: std::sync::atomic::AtomicBool,
+    drain_result: std::sync::atomic::AtomicU8,
+    decision: std::sync::Mutex<()>,
+    admission: std::sync::Mutex<Option<crate::intercept::queue::InterceptQueue>>,
+}
 
 impl EngineShutdown {
     fn new() -> Self {
-        Self(Arc::new(ShutdownController::new()))
+        Self(Arc::new(ShutdownState {
+            controller: ShutdownController::new(),
+            forward_paused: std::sync::atomic::AtomicBool::new(false),
+            drain_result: std::sync::atomic::AtomicU8::new(0),
+            decision: std::sync::Mutex::new(()),
+            admission: std::sync::Mutex::new(None),
+        }))
     }
 
     /// Starts the graceful shutdown. Idempotent.
     pub fn request(&self) {
-        self.0.shutdown();
+        self.request_with_forwarding(false);
+    }
+
+    /// Request shutdown, optionally forwarding paused requests unchanged.
+    pub fn request_with_forwarding(&self, forward: bool) {
+        let _decision = self
+            .0
+            .decision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.0.controller.is_shutting_down() {
+            if let Some(queue) = self
+                .0
+                .admission
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+            {
+                queue.close_admission();
+            }
+            self.0
+                .forward_paused
+                .store(forward, std::sync::atomic::Ordering::Release);
+            self.0.controller.shutdown();
+        }
+    }
+
+    fn set_admission(&self, queue: crate::intercept::queue::InterceptQueue) {
+        let _decision = self
+            .0
+            .decision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.0.controller.is_shutting_down() {
+            queue.close_admission();
+        }
+        *self
+            .0
+            .admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(queue);
     }
 
     /// True once shutdown was asked for.
     #[must_use]
     pub fn is_requested(&self) -> bool {
-        self.0.is_shutting_down()
+        self.0.controller.is_shutting_down()
+    }
+
+    /// Wait for shutdown's bounded flow drain; false means it timed out or
+    /// an earlier shutdown chose a different paused-flow policy.
+    pub async fn forwarding_drained(&self, cx: &Cx) -> bool {
+        use std::sync::atomic::Ordering;
+        if !self.0.forward_paused.load(Ordering::Acquire) {
+            return false;
+        }
+        loop {
+            match self.0.drain_result.load(Ordering::Acquire) {
+                1 => return true,
+                2 => return false,
+                _ => asupersync::time::sleep(cx.now(), Duration::from_millis(5)).await,
+            }
+        }
     }
 
     fn receiver(&self) -> ShutdownReceiver {
-        self.0.subscribe()
+        self.0.controller.subscribe()
     }
 }
 
@@ -357,6 +428,8 @@ impl Started {
 /// into the connections' [`MinterSlot`].
 #[derive(Debug)]
 pub struct EngineCtx {
+    /// Whether the TUI initiated this engine.
+    pub started_by_tui: bool,
     /// Shared context for synchronous command mutation leaves.
     self_ref: std::sync::Weak<Self>,
     pub(crate) mutations: crate::commands::writer::Mutations,
@@ -1165,6 +1238,7 @@ pub fn run(
         clock.clone(),
         Some(bus.clone()),
     );
+    shutdown.set_admission(intercept.queue().clone());
     // bn-g4f: the rules and the installed stages (`crate::rules`, `pipeline::installed`).
     // `[[rules]]` was checked when the file was read; map-local approvals
     // are looked up now (an unapproved rule is reported and never reads).
@@ -1329,6 +1403,7 @@ pub fn run(
         mutations,
         decoded_body_cache: Arc::default(),
         instance: instance.clone(),
+        started_by_tui: env.get(crate::commands::proxy::TUI_STARTED_ENV).is_some(),
         project_id,
         listener: bound.addr,
         runtime: rt.report(),
@@ -1724,15 +1799,15 @@ pub fn run(
         let mut wait = shutdown.receiver();
         let stop_ctx = Arc::clone(&stop_ctx);
         let answer_within = serve_config.shutdown_grace / 2;
-        let proxy_report = listener::serve(
+        let proxy_report = listener::serve_with_drain(
             &cx,
             bound.listener,
             Arc::new(Dispatcher),
             conn_ctx,
             serve_config,
             stats,
+            async move { wait.wait().await },
             async move {
-                wait.wait().await;
                 // bn-1rux: before the connections are cancelled, a paused
                 // request's client gets its `502`.
                 answer_paused(&stop_ctx, answer_within).await;
@@ -1857,35 +1932,54 @@ pub fn run(
     result
 }
 
-/// bn-1rux: at shutdown, answers every paused flow (the queue's
-/// [`release_for_stop`](crate::intercept::queue::InterceptQueue::release_for_stop):
-/// a request gets `502` "teapot stopped; nothing was sent", a response goes on
-/// unchanged) and waits for those flows to end, so their answers are written
-/// before the connections are cancelled. Bounded by `limit` on the runtime's
+/// At shutdown, answer every paused flow and wait for admitted exchanges to
+/// end, so late holds and their answers are covered as well. By default a
+/// request gets `502` and a response goes on unchanged; an explicit forwarding
+/// stop passes both unchanged. The wait is bounded by `limit` on the runtime's
 /// timer, so a client that does not read, or an upstream that does not answer,
 /// cannot hold the shutdown.
 async fn answer_paused(ctx: &EngineCtx, limit: Duration) {
-    let before = ctx.counters.snapshot().flows.total();
-    let released = ctx.intercept.queue().release_for_stop();
-    if released == 0 {
-        return;
-    }
+    let forward = ctx
+        .shutdown
+        .0
+        .forward_paused
+        .load(std::sync::atomic::Ordering::Acquire);
+    let released = ctx
+        .intercept
+        .queue()
+        .release_for_stop_with_forwarding(forward);
     let Some(cx) = Cx::current() else {
+        ctx.shutdown
+            .0
+            .drain_result
+            .store(2, std::sync::atomic::Ordering::Release);
         return;
     };
-    let want = before + released as u64;
     let waiting = async {
-        while ctx.counters.snapshot().flows.total() < want {
+        let mut last = None;
+        loop {
+            let active = ctx.intercept.queue().active_flows();
+            if last != Some(active) {
+                tracing::info!(active, "shutdown waiting for active flows");
+                last = Some(active);
+            }
+            if active == 0 {
+                break;
+            }
             asupersync::time::sleep(cx.now(), Duration::from_millis(5)).await;
         }
     };
-    if asupersync::time::timeout(cx.now(), limit, waiting)
+    let timed_out = asupersync::time::timeout(cx.now(), limit, waiting)
         .await
-        .is_err()
-    {
+        .is_err();
+    ctx.shutdown.0.drain_result.store(
+        if timed_out { 2 } else { 1 },
+        std::sync::atomic::Ordering::Release,
+    );
+    if timed_out {
         tracing::warn!(
             released,
-            "paused flows did not finish answering before the drain deadline"
+            "active flows did not finish before the drain deadline"
         );
     }
 }
@@ -1930,5 +2024,24 @@ async fn watch_signals(
             eprintln!("teapot: second {name}, exiting now");
             std::process::exit(FORCED_EXIT_STATUS);
         }
+    }
+}
+
+#[cfg(test)]
+mod shutdown_choice_tests {
+    use super::EngineShutdown;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn first_shutdown_request_fixes_the_paused_flow_policy() {
+        let ordinary = EngineShutdown::new();
+        ordinary.request();
+        ordinary.request_with_forwarding(true);
+        assert!(!ordinary.0.forward_paused.load(Ordering::Acquire));
+
+        let forwarding = EngineShutdown::new();
+        forwarding.request_with_forwarding(true);
+        forwarding.request();
+        assert!(forwarding.0.forward_paused.load(Ordering::Acquire));
     }
 }
