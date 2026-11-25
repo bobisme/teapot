@@ -877,6 +877,7 @@ impl Jobs {
                 jobs: self.clone(),
                 shared,
                 nested: false,
+                scope: None,
             },
             life: Some(life),
         })
@@ -1323,6 +1324,94 @@ pub struct JobRef {
     /// bn-k64x: admits without a turn of the per-host limiter
     /// ([`JobRef::nested`]).
     nested: bool,
+    scope: Option<Arc<RequestScope>>,
+}
+
+/// A local ceiling shared by a job's nested admissions.
+#[derive(Debug)]
+pub struct RequestScope {
+    limit: u64,
+    state: Mutex<ScopeState>,
+}
+
+#[derive(Debug, Default)]
+struct ScopeState {
+    sent: u64,
+    in_flight: u64,
+    denied: bool,
+}
+
+impl RequestScope {
+    /// Requests actually sent in the scope.
+    #[must_use]
+    pub fn sent(&self) -> u64 {
+        locked(&self.state).sent
+    }
+    /// Whether an admission was refused by this scope.
+    #[must_use]
+    pub fn denied(&self) -> bool {
+        locked(&self.state).denied
+    }
+    fn reserve(self: &Arc<Self>) -> Option<ScopePermit> {
+        let mut s = locked(&self.state);
+        if s.sent.saturating_add(s.in_flight) >= self.limit {
+            s.denied = true;
+            return None;
+        }
+        s.in_flight += 1;
+        drop(s);
+        Some(ScopePermit {
+            scope: Arc::clone(self),
+            settled: false,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct ScopePermit {
+    scope: Arc<RequestScope>,
+    settled: bool,
+}
+impl ScopePermit {
+    fn sent(&mut self) {
+        if !self.settled {
+            let mut s = locked(&self.scope.state);
+            s.in_flight -= 1;
+            s.sent += 1;
+            drop(s);
+            self.settled = true;
+        }
+    }
+}
+impl Drop for ScopePermit {
+    fn drop(&mut self) {
+        if !self.settled {
+            locked(&self.scope.state).in_flight -= 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod request_scope_tests {
+    use super::*;
+
+    #[test]
+    fn reservations_bound_nested_work_and_return_unused_slots() {
+        let scope = Arc::new(RequestScope {
+            limit: 2,
+            state: Mutex::new(ScopeState::default()),
+        });
+        let mut outer = scope.reserve().expect("outer");
+        let inner = scope.reserve().expect("inner");
+        assert!(scope.reserve().is_none());
+        assert!(scope.denied());
+        drop(inner);
+        let mut retry = scope.reserve().expect("returned slot");
+        retry.sent();
+        outer.sent();
+        assert_eq!(scope.sent(), 2);
+        assert!(scope.reserve().is_none());
+    }
 }
 
 impl JobRef {
@@ -1341,7 +1430,26 @@ impl JobRef {
             jobs: self.jobs.clone(),
             shared: Arc::clone(&self.shared),
             nested: true,
+            scope: self.scope.clone(),
         }
+    }
+
+    /// A local request ceiling that also applies to nested session work.
+    #[must_use]
+    pub fn scoped(&self, limit: u64) -> (Self, Arc<RequestScope>) {
+        let scope = Arc::new(RequestScope {
+            limit,
+            state: Mutex::new(ScopeState::default()),
+        });
+        let mut job = self.clone();
+        job.scope = Some(Arc::clone(&scope));
+        (job, scope)
+    }
+
+    /// Whether the local scope refused an admission.
+    #[must_use]
+    pub fn scope_denied(&self) -> bool {
+        self.scope.as_ref().is_some_and(|scope| scope.denied())
     }
 
     /// The job's id: on its row, its flows (`flows.job`) and its work.
@@ -1464,7 +1572,18 @@ impl JobRef {
     ) -> Result<Admission, ProbeError> {
         let key = HostKey::new(&target.scheme, &target.host, target.port);
         self.host_check(&key)?;
+        let scope = match &self.scope {
+            Some(scope) => Some(scope.reserve().ok_or_else(|| {
+                AdmitError::Skipped(Skipped {
+                    host: key.host.clone(),
+                    reason: "stage-budget",
+                    message: "the finding's request budget is spent".to_owned(),
+                })
+            })?),
+            None => None,
+        };
         let mut admission = self.admit_now(label).map_err(AdmitError::from)?;
+        admission.scope = scope;
         // bn-k64x: inside a held admission, no second turn (`nested`).
         if self.nested {
             return Ok(admission);
@@ -1579,6 +1698,7 @@ impl JobRef {
                 slot: None,
                 settled: false,
                 counted: false,
+                scope: None,
             }),
             Err(refused) => {
                 self.shared.account().released();
@@ -1683,6 +1803,7 @@ pub struct Admission {
     settled: bool,
     /// Counted sent already ([`connected`](Self::connected)).
     counted: bool,
+    scope: Option<ScopePermit>,
 }
 
 impl Admission {
@@ -1697,6 +1818,9 @@ impl Admission {
             return;
         }
         self.counted = true;
+        if let Some(scope) = &mut self.scope {
+            scope.sent();
+        }
         self.shared.account().sent(UNITS_PER_SEND);
         self.jobs.counted(&self.shared);
     }
@@ -1717,6 +1841,9 @@ impl Admission {
             slot.sent();
         }
         if !self.counted {
+            if let Some(scope) = &mut self.scope {
+                scope.sent();
+            }
             self.shared.account().sent(UNITS_PER_SEND);
             self.jobs.counted(&self.shared);
         }

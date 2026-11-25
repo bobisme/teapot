@@ -780,6 +780,12 @@ async fn via_link(
 /// request: the job's end, or an earlier step that failed (the scan stops).
 fn link_stopped(call: &Active, stop: crate::scan::fresh::LinkStop) -> OpError {
     match stop {
+        crate::scan::fresh::LinkStop::Budget => OpError {
+            code: 4,
+            reason: "stage-budget".to_owned(),
+            message: "the finding's request budget is spent".to_owned(),
+            fix: None,
+        },
         crate::scan::fresh::LinkStop::Ended(ended) => {
             let error = ended_error(&ended);
             state(call).ended = Some(ended);

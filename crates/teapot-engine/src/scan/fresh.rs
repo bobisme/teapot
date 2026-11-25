@@ -9,7 +9,7 @@
 //! baseline samples and the probes), the check context (`ctx:send`,
 //! `ctx:baseline` when the scan gave none, and once before `ctx:timing`
 //! takes its lane, `crate::lua::ops::check`), and the reproductions
-//! (`super::repro`, once per finding). It answers the endpoint's request
+//! (`super::repro`, for each sample and candidate). It answers the endpoint's request
 //! built with the current values, as an [`ActiveTarget`]:
 //!
 //! - when the values are unbound or expired (`--macro-each once`), or for
@@ -72,6 +72,8 @@ use crate::macros::step::{MacroEach, class_word, fresh_step};
 /// Why a seam cannot send to the macro's endpoint.
 #[derive(Debug, Clone)]
 pub enum LinkStop {
+    /// A caller's local request budget was exhausted.
+    Budget,
     /// The job is over (its budget, a stop, the pass).
     Ended(JobEnded),
     /// An earlier step did not complete: the scan stops (never retried).
@@ -83,6 +85,7 @@ impl LinkStop {
     #[must_use]
     pub fn reason(&self) -> String {
         match self {
+            Self::Budget => "stage-budget".to_owned(),
             Self::Ended(e) => e.reason.clone(),
             Self::Failed(_) => teapot_api::commands::scan::reasons::EARLIER_STEP_FAILED.to_owned(),
         }
@@ -324,6 +327,13 @@ impl MacroLink {
         self.step.saturating_sub(1) as u64
     }
 
+    /// Whether the next target build will run the preceding steps.
+    #[must_use]
+    pub fn needs_refresh(&self) -> bool {
+        let st = self.state();
+        self.each == MacroEach::Request || st.vars.is_none() || st.current.is_none()
+    }
+
     /// The endpoint's request with values bound now: the earlier steps run
     /// again first (a reproduction at scan end; `--macro-each once`).
     ///
@@ -427,6 +437,9 @@ impl MacroLink {
     /// The stop an error of the earlier steps makes: the job's own end when
     /// it is over, else `earlier-step-failed` (kept: the scan stops).
     fn stopped(&self, job: &JobRef, error: &CommandError) -> LinkStop {
+        if job.scope_denied() {
+            return LinkStop::Budget;
+        }
         if let Some(state) = job.ending() {
             return LinkStop::Ended(JobEnded {
                 id: job.id().0,

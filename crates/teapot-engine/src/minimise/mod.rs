@@ -34,7 +34,7 @@ use std::sync::Arc;
 
 use asupersync::Cx;
 use teapot_api::commands::flows_minimise::{TAG, reasons};
-use teapot_api::registry::CommandError;
+use teapot_api::registry::{CommandError, ErrorClass};
 use teapot_core::authz::MAX_COMPARE_BODY;
 use teapot_core::baseline::{Baseline, Note, Options as BaselineOptions, Sample, Summary};
 use teapot_core::challenge::Matcher;
@@ -44,8 +44,11 @@ use teapot_core::minimise::{Driver, End, Items, Step};
 use teapot_core::session::SessionRef;
 use teapot_core::session::logged_out::CompiledRule;
 
+use crate::engine::EngineCtx;
 use crate::jobs::{AdmitError, JobEnded, JobRef, RequestTarget};
+use crate::lua::ops::check::ActiveTarget;
 use crate::replay::{Message, Outcome, Send};
+use crate::scan::fresh::{MacroLink, Next, Phase, class_of};
 use crate::sessions::{SendOptions, SessionRequest, SessionSend, SessionSendError};
 use crate::stop::WorkKind;
 use crate::upstream::dial::Dial;
@@ -104,6 +107,23 @@ pub struct Env<'a, R, D: Dial> {
     pub matcher: Arc<Matcher>,
     /// The session every send goes as; `None` sends the request as stored.
     pub session: Option<SessionRef>,
+}
+
+/// Macro context for a scan reproduction. The first target has already been
+/// built and its preceding steps counted by the reproduction stage.
+pub struct Fresh<'a> {
+    /// Engine used to run the preceding macro steps.
+    pub engine: &'a EngineCtx,
+    /// The macro step being minimised.
+    pub link: &'a MacroLink,
+    /// Already-built first step, whose cost was charged by the caller.
+    pub initial: Option<Arc<ActiveTarget>>,
+    /// The evidence whose response established the finding.
+    pub evidence: Arc<ActiveTarget>,
+    /// Finding's point and value, applied before the removal edits.
+    pub point: Option<(String, Vec<u8>)>,
+    /// Remaining total budget, including preceding steps and controls.
+    pub budget: u64,
 }
 
 /// Why the original could not be judged: nothing was removed.
@@ -194,6 +214,10 @@ fn decoded(headers: &Headers, wire: &[u8]) -> Vec<u8> {
 
 /// One admission and one send. `Err` is a [`Stop`]; `Ok` is a whole,
 /// unchallenged answer or a challenged one (`blocked`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the send context and caller metadata"
+)]
 async fn send_one<R: Resolve + 'static, D: Dial>(
     cx: &Cx,
     env: &Env<'_, R, D>,
@@ -202,6 +226,7 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
     message: Message,
     label: String,
     written: &mut u64,
+    caller_set: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<Answer, Stop> {
     let destination = &target.destination;
     let request_target = RequestTarget::new(
@@ -227,7 +252,10 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
     send.keep_answer = true;
     send.tags = vec![TAG.to_owned()];
     send.job = Some(job.id());
-    let options = SendOptions::default().in_job(job.clone());
+    let mut options = SendOptions::default().in_job(job.clone());
+    if let Some(names) = caller_set {
+        options = options.set_by_caller(names.iter().cloned());
+    }
     let request = SessionRequest::new(send, env.session.clone()).with_options(options);
     // Boxed: a send's future is large (clippy large_futures).
     let answered = match Box::pin(env.sender.send(cx, request)).await {
@@ -246,6 +274,12 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
     };
     admission.sent();
     *written += 1;
+    if job.scope_denied() {
+        return Err(Stop::Refused(CommandError::refused(
+            "stage-budget",
+            "the finding's request budget is spent",
+        )));
+    }
     let blocked = answered.blocked().cloned();
     job.record_block(&request_target.host, blocked.as_ref());
     if answered.relogin.as_ref().is_some_and(|used| used.paused) {
@@ -420,6 +454,256 @@ fn message(target: &Target, items: &Items, removed: &[usize]) -> Option<Message>
     })
 }
 
+/// Compare an unmodified control with the scan's original baseline answer.
+/// An unavailable reference is conservatively treated as different.
+fn same_as_reference(active: &ActiveTarget, answer: &Answer, matcher: &Matcher) -> bool {
+    let snapshot = &active.flow;
+    let Some(response) = snapshot.flow.response.as_ref() else {
+        return false;
+    };
+    let body = match &snapshot.response_body {
+        teapot_lua::handoff::BodyState::None => &[][..],
+        teapot_lua::handoff::BodyState::Buffered { decoded, .. } => decoded.as_slice(),
+        _ => return false,
+    };
+    let reference = Sample::new(response.status(), &response.headers, body);
+    let options = BaselineOptions {
+        challenge: Some(matcher),
+    };
+    Baseline::of_with(&[reference], &options)
+        .is_ok_and(|base| base.differs_with(&sample(answer), &options).is_same())
+}
+
+/// Strict response equivalence for a status-only condition. The condition
+/// cannot tell a same-status expiry page from the finding, so after a refresh
+/// the body must still be the one the finding established. Headers are not
+/// included: dates and request ids legitimately change between sends.
+fn same_status_and_body(active: &ActiveTarget, answer: &Answer) -> bool {
+    let snapshot = &active.flow;
+    if snapshot.flow.response.as_ref().and_then(Response::status) != answer.status {
+        return false;
+    }
+    match &snapshot.response_body {
+        teapot_lua::handoff::BodyState::None => !answer.has_body,
+        teapot_lua::handoff::BodyState::Buffered { decoded, .. } => {
+            answer.has_body
+                && decoded
+                    .get(..MAX_COMPARE_BODY)
+                    .unwrap_or(decoded.as_slice())
+                    == answer.body
+        }
+        _ => false,
+    }
+}
+
+fn control_class(
+    active: &ActiveTarget,
+    answer: &Answer,
+    matcher: &Matcher,
+    strict_body: bool,
+) -> &'static str {
+    let same = if strict_body {
+        same_status_and_body(active, answer)
+    } else {
+        same_as_reference(active, answer, matcher)
+    };
+    if same {
+        class_of(
+            active
+                .flow
+                .flow
+                .response
+                .as_ref()
+                .and_then(Response::status),
+            false,
+        )
+    } else {
+        "repro-mismatch"
+    }
+}
+
+/// Whether a keep rule judges only the response status.
+fn status_only(rule: &CompiledRule) -> bool {
+    use teapot_core::filter::ast::{Expr, ExprKind, Term};
+    fn status(expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::And(children) | ExprKind::Or(children) => children.iter().all(status),
+            ExprKind::Not(child) => status(child),
+            ExprKind::Term(term) => matches!(term, Term::Status(_)),
+        }
+    }
+    teapot_core::filter::parse(rule.text())
+        .ok()
+        .and_then(|filter| filter.root)
+        .is_some_and(|root| status(&root))
+}
+
+/// Send one judgement through the macro's usual expiry protocol, charging
+/// every preceding step, control and retry to the same finding budget.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "the send context and the complete expiry protocol"
+)]
+async fn send_fresh<R: Resolve + 'static, D: Dial>(
+    cx: &Cx,
+    env: &Env<'_, R, D>,
+    job: &JobRef,
+    target: &Target,
+    items: &Items,
+    removed: &[usize],
+    judge: &Judge,
+    label: &str,
+    written: &mut u64,
+    fresh: &mut Fresh<'_>,
+) -> Result<Option<Answer>, Stop> {
+    let mut turn = fresh.link.turn(format!("repro:{label}"));
+    let mut first = None;
+    let mut retried = false;
+    let strict_body = matches!(judge, Judge::Keep(rule) if status_only(rule));
+    loop {
+        let active = if let Some(initial) = fresh.initial.take() {
+            initial
+        } else {
+            let needed = if fresh.link.needs_refresh() {
+                fresh.link.earlier_steps()
+            } else {
+                0
+            };
+            if fresh.budget.saturating_sub(*written) < needed + 1 {
+                return Err(Stop::Refused(CommandError::refused(
+                    "stage-budget",
+                    "the reproduction budget cannot cover the next macro send",
+                )));
+            }
+            let before = fresh.link.counts().earlier_sent;
+            let got = fresh
+                .link
+                .target(cx, fresh.engine, job, env.session.as_ref())
+                .await;
+            *written += fresh.link.counts().earlier_sent.saturating_sub(before);
+            got.map_err(|e| {
+                Stop::Refused(CommandError::with_reason(
+                    ErrorClass::Refused,
+                    e.reason(),
+                    "earlier-step-failed",
+                    "the macro could not build the next request",
+                ))
+            })?
+        };
+        if *written >= fresh.budget {
+            return Err(Stop::Refused(CommandError::refused(
+                "stage-budget",
+                "the reproduction budget cannot cover the next macro send",
+            )));
+        }
+        let (request, body) = if turn.phase() == Phase::Control {
+            (
+                active.request.clone(),
+                active
+                    .raw_body
+                    .clone()
+                    .or_else(|| (!active.body.is_empty()).then(|| active.body.clone())),
+            )
+        } else if let Some((point, value)) = &fresh.point {
+            active.with_value(point, value).ok_or_else(|| {
+                Stop::Refused(CommandError::refused(
+                    "macro-point",
+                    "the finding's point cannot be written",
+                ))
+            })?
+        } else {
+            (
+                active.request.clone(),
+                active
+                    .raw_body
+                    .clone()
+                    .or_else(|| (!active.body.is_empty()).then(|| active.body.clone())),
+            )
+        };
+        if turn.phase() != Phase::Control {
+            let decoded_body = decoded(&request.headers, body.as_deref().unwrap_or_default());
+            let current_items = teapot_core::minimise::items(
+                &request,
+                &decoded_body,
+                &crate::commands::flows_minimise::item_options(fresh.engine, env.session.as_ref()),
+            );
+            if &current_items != items {
+                return Err(Stop::Refused(CommandError::refused(
+                    "macro-shape",
+                    "the refreshed request's removable items changed",
+                )));
+            }
+        }
+        let edited = if turn.phase() == Phase::Control {
+            Some(Message::Request {
+                request: Box::new(request),
+                body,
+            })
+        } else {
+            items
+                .candidate(&request, body.as_deref(), removed)
+                .ok()
+                .map(|e| {
+                    let body = e.body().map(<[u8]>::to_vec);
+                    Message::Request {
+                        request: Box::new(e.request),
+                        body,
+                    }
+                })
+        };
+        let Some(edited) = edited else {
+            return Ok(None);
+        };
+        let mut current = target.clone();
+        current.destination = active.destination.clone();
+        let answer = send_one(
+            cx,
+            env,
+            job,
+            &current,
+            edited,
+            label.to_owned(),
+            written,
+            Some(&active.set_by_caller),
+        )
+        .await?;
+        let class = if turn.phase() == Phase::Control {
+            control_class(&active, &answer, &env.matcher, strict_body)
+        } else if let Judge::Keep(rule) = judge {
+            if answer
+                .response
+                .as_ref()
+                .is_some_and(|r| rule.matches(r, &answer.body, answer.has_body))
+            {
+                control_class(&active, &answer, &env.matcher, strict_body)
+            } else {
+                "repro-mismatch"
+            }
+        } else {
+            class_of(answer.status, answer.blocked)
+        };
+        match turn.answered(Some(class)) {
+            Next::Control => first = Some(answer),
+            Next::Retry => retried = true,
+            Next::KeepFirst => return Ok(first),
+            Next::Done => {
+                if retried
+                    && strict_body
+                    && matches!(judge, Judge::Keep(rule) if answer.response.as_ref().is_some_and(|r| rule.matches(r, &answer.body, answer.has_body)))
+                    && !same_status_and_body(&fresh.evidence, &answer)
+                {
+                    return Err(Stop::Refused(CommandError::refused(
+                        "macro-unconfirmed",
+                        "the retried response differs from the finding's evidence",
+                    )));
+                }
+                return Ok(Some(answer));
+            }
+        }
+    }
+}
+
 /// Minimises `target` (module docs): at most `ceiling` candidates after the
 /// samples. Never fails: a refusal or a stop is in the outcome.
 pub async fn run<R: Resolve + 'static, D: Dial>(
@@ -430,6 +714,25 @@ pub async fn run<R: Resolve + 'static, D: Dial>(
     items: &Items,
     judge: &Judge,
     ceiling: u64,
+) -> RunOutcome {
+    run_with_fresh(cx, env, job, target, items, judge, ceiling, None).await
+}
+
+/// As [`run`], with optional macro freshness and its total send budget.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "the minimiser context and complete driver loop"
+)]
+pub async fn run_with_fresh<R: Resolve + 'static, D: Dial>(
+    cx: &Cx,
+    env: &Env<'_, R, D>,
+    job: &JobRef,
+    target: &Target,
+    items: &Items,
+    judge: &Judge,
+    ceiling: u64,
+    mut fresh: Option<Fresh<'_>>,
 ) -> RunOutcome {
     let mut out = RunOutcome {
         kept: (0..items.len()).collect(),
@@ -445,8 +748,43 @@ pub async fn run<R: Resolve + 'static, D: Dial>(
     let mut answers = Vec::new();
     for n in 1..=judge.samples() {
         let label = format!("minimise flow {}: original {n}", target.flow.0);
-        match send_one(cx, env, job, target, original.clone(), label, &mut out.sent).await {
-            Ok(a) => answers.push(a),
+        let sent = if let Some(f) = &mut fresh {
+            send_fresh(
+                cx,
+                env,
+                job,
+                target,
+                items,
+                &[],
+                judge,
+                &label,
+                &mut out.sent,
+                f,
+            )
+            .await
+        } else {
+            send_one(
+                cx,
+                env,
+                job,
+                target,
+                original.clone(),
+                label,
+                &mut out.sent,
+                None,
+            )
+            .await
+            .map(Some)
+        };
+        match sent {
+            Ok(Some(a)) => answers.push(a),
+            Ok(None) => {
+                out.stop = Some(Stop::Refused(CommandError::refused(
+                    "macro-point",
+                    "the finding's request cannot be built",
+                )));
+                return out;
+            }
             Err(stop) => {
                 out.stop = Some(stop);
                 return out;
@@ -483,8 +821,31 @@ pub async fn run<R: Resolve + 'static, D: Dial>(
             driver.judgements() + 1,
             candidate.keep.len()
         );
-        let answer = match send_one(cx, env, job, target, message, label, &mut out.sent).await {
-            Ok(a) => a,
+        let sent = if let Some(f) = &mut fresh {
+            send_fresh(
+                cx,
+                env,
+                job,
+                target,
+                items,
+                &candidate.removed,
+                judge,
+                &label,
+                &mut out.sent,
+                f,
+            )
+            .await
+        } else {
+            send_one(cx, env, job, target, message, label, &mut out.sent, None)
+                .await
+                .map(Some)
+        };
+        let answer = match sent {
+            Ok(Some(a)) => a,
+            Ok(None) => {
+                driver.answer(false);
+                continue;
+            }
             Err(stop) => {
                 out.stop = Some(stop);
                 break;
@@ -591,5 +952,18 @@ mod tests {
             None,
             "a challenge is no judgement"
         );
+    }
+
+    #[test]
+    fn only_status_rules_need_strict_macro_response_bodies() {
+        assert!(status_only(
+            &CompiledRule::parse("status:200").expect("status rule")
+        ));
+        assert!(status_only(
+            &CompiledRule::parse("status:200 or status:201").expect("status rules")
+        ));
+        assert!(!status_only(
+            &CompiledRule::parse("status:200 res.body:ok").expect("body rule")
+        ));
     }
 }
