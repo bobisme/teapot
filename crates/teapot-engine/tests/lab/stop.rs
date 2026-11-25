@@ -937,19 +937,25 @@ fn every_stop_reason_is_in_the_audit_log_and_in_status() {
     let other = controller
         .admit(Work::new(WorkKind::Replay, "replay"))
         .expect("admit");
-    let ceiling = controller.stop_job(
-        JobId(9),
-        StopReason::CeilingReached,
-        "ceiling of job 9 reached",
-    );
+    let ceiling = controller
+        .stop_job(
+            JobId(9),
+            StopReason::CeilingReached,
+            "ceiling of job 9 reached",
+        )
+        .expect("untracked job stop");
     assert_eq!(ceiling.cancelled.len(), 1, "only the job's work");
     assert!(in_job.check().is_err());
     assert!(other.check().is_ok(), "a job-scoped stop leaves other work");
     assert_eq!(ceiling.generation, 0);
     // bn-1woy: a job's time budget, job-scoped like the ceiling.
-    let budget = controller.stop_job(JobId(9), StopReason::JobBudget, "job 9 ran its time");
+    let budget = controller
+        .stop_job(JobId(9), StopReason::JobBudget, "job 9 ran its time")
+        .expect("untracked job stop");
     assert_eq!(budget.generation, 0);
     assert!(other.check().is_ok(), "a job-scoped stop leaves other work");
+    controller.stop_job(JobId(9), StopReason::CallerGone, "caller left");
+    controller.stop_job(JobId(9), StopReason::EngineStopping, "engine stopping");
     controller.stop(StopReason::WindowEnding, "the window ends in 60 s");
     controller.stop(StopReason::Operator, "teapot stop");
     assert!(other.check().is_err());

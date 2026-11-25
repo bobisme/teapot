@@ -542,6 +542,17 @@ fn the_planted_idor_is_same_the_controls_denied_and_no_value_is_shown() {
     // The rows are stored for the matrix, without a value.
     let stored = w.results(job);
     assert_eq!(stored.len(), got.len(), "{stored:#?}");
+    for (record, reply) in stored.iter().zip(&got) {
+        assert_eq!(reply["flow"].as_u64(), record.flow);
+        assert_eq!(reply["shape_key"], record.shape_key);
+        assert_eq!(reply["session"], record.session);
+        assert_eq!(reply["class"], record.class);
+        assert_eq!(reply["candidate"].as_u64(), record.candidate_flow);
+        assert_eq!(
+            reply["references"],
+            serde_json::json!(record.reference_flows)
+        );
+    }
     let idor_row = stored
         .iter()
         .find(|r| r.flow == Some(order) && r.session == "alice")
@@ -695,6 +706,50 @@ fn without_wait_the_job_runs_in_the_engine_and_stores_its_rows() {
     assert_eq!(stored.len(), 1, "{stored:?}");
     assert_eq!(stored[0].flow, Some(order));
     assert_eq!(stored[0].class, "same");
+}
+
+#[test]
+fn waiting_authz_compare_outlives_a_disconnected_caller() {
+    let w = World::new();
+    // The testbed writes part of this response immediately, then pauses
+    // before writing the rest. Disconnect while its first replay is in flight.
+    let flow = w.record("bob", "/slow?chunk=64&delay_ms=2000");
+    let before = w.testbed.recorder().request_count();
+    let (exit, status) = w.json(&["proxy", "status"]);
+    assert_eq!(exit, 0, "{status:#}");
+    let socket = PathBuf::from(
+        status["proxy"]["engine"]["control_socket"]
+            .as_str()
+            .expect("socket"),
+    );
+    let (control, caller) = crate::scan::waiting_caller(
+        &socket,
+        "authz.compare",
+        serde_json::json!({"filter": ["path:/slow"], "sessions": "alice", "wait": true}),
+    );
+    let list = || {
+        let (exit, value) = w.json(&["jobs", "list", "--kind", "authz-compare"]);
+        assert_eq!(exit, 0, "{value:#}");
+        value
+    };
+    let id = crate::scan::wait_for_job(list, "authz-compare", "running");
+    crate::scan::wait_for_first_request(|| w.testbed.recorder().request_count() - before);
+    assert_eq!(w.testbed.recorder().request_count(), before + 1);
+    control.shutdown(std::net::Shutdown::Both).expect("hang up");
+    caller.join().expect("caller");
+    assert_eq!(
+        crate::scan::wait_for_job(list, "authz-compare", "completed"),
+        id
+    );
+    let job = w.jobs().into_iter().find(|row| row.id == id).expect("job");
+    assert_eq!(job.end_reason, None);
+    assert_eq!(job.counters.sent, 3);
+    assert_eq!(w.testbed.recorder().request_count(), before + 3);
+    let stored = w.results(id);
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    assert_eq!(stored[0].flow, Some(flow));
+    assert_eq!(stored[0].class, "same");
+    assert!(stored[0].candidate_flow.is_some(), "{stored:?}");
 }
 
 /// bn-2tqj: the id `authz compare` (no `--wait`) hands out is in

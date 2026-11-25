@@ -900,71 +900,33 @@ fn a_dry_run_under_a_pass_ceiling_shows_what_the_pass_lets_it_spend() {
     assert_eq!(w.flows(), 0, "a dry run sends nothing");
 }
 
-/// bn-f6h6: a crawl started with `--wait` whose caller hangs up (Ctrl-C, or
-/// Esc on the TUI's note) goes on: only the waiting ends. The caller is a
-/// raw socket client whose own read timeout hangs it up after the request
-/// is sent. The crawl is still running afterwards (not ended as abandoned),
-/// its `crawl start` has an audit row that says `cancelled`, and `crawl
-/// stop` ends it as the operator's stop.
 #[test]
-fn a_crawl_whose_waiting_caller_hangs_up_goes_on() {
-    use teapot_api::registry::{ClientKind, Confirmation, NoItems};
-    use teapot_api::socket::client::{ClientConfig, Connection};
-    use teapot_api::socket::protocol::Hello;
-
+fn waiting_crawl_ends_when_caller_disconnects() {
     let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
     let w = World::new(testbed.http_addr(), hostile_origin());
-    let (exit, value) = w.json(&["scope", "add", "127.0.0.1"]);
-    assert_eq!(exit, 0, "{value:#}");
-    let (exit, status) = w.json(&["proxy", "status"]);
-    assert_eq!(exit, 0, "{status:#}");
+    assert_eq!(w.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let (_, status) = w.json(&["proxy", "status"]);
     let socket = PathBuf::from(
         status["proxy"]["engine"]["control_socket"]
             .as_str()
-            .unwrap_or_else(|| panic!("the socket: {status:#}")),
+            .expect("socket"),
     );
-    let config = ClientConfig {
-        request_timeout: Some(Duration::from_millis(500)),
-        ..ClientConfig::default()
-    };
-    let mut conn = Connection::connect(&socket, &Hello::new(ClientKind::Cli, None), &config)
-        .expect("the engine answers");
-    // One request a second: it runs far longer than the caller waits.
-    let ended = conn.invoke(
+    let (control, caller) = crate::scan::waiting_caller(
+        &socket,
         "crawl.start",
-        &serde_json::json!({
-            "url": w.url("/app/account"),
-            "mode": "http",
-            "session": "none",
-            "rate": 1,
-            "wait": true,
-        }),
-        Confirmation::Yes,
-        &mut NoItems,
+        serde_json::json!({"url": w.url("/stall?phase=head"), "mode": "http", "session": "none", "rate": 1, "wait": true}),
     );
-    assert!(ended.is_err(), "the caller hung up: {ended:?}");
-    drop(conn);
-
-    // The crawl.start row is written when the engine drops the command.
-    let rows = || -> Vec<Option<String>> {
-        let dir = teapot_store::project::ProjectDir::new(w.project());
-        let conn = teapot_store::open::open_read(&dir).expect("reader");
-        conn.prepare("SELECT reason FROM events WHERE command = 'crawl.start'")
-            .expect("prepare")
-            .query_map([], |r| r.get(0))
-            .expect("query")
-            .collect::<Result<_, _>>()
-            .expect("rows")
-    };
-    let began = std::time::Instant::now();
-    while rows().is_empty() {
-        assert!(began.elapsed() < GUARD, "no audit row for crawl start");
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    assert_eq!(rows(), [Some("cancelled".to_owned())]);
-    let live = w.crawl("status", &[], 0);
-    assert_eq!(live["crawl"]["state"], "running", "it goes on: {live:#}");
-    let stopped = w.crawl("stop", &[], 0);
-    assert_eq!(stopped["crawl"]["state"], "stopped", "{stopped:#}");
-    assert_eq!(stopped["crawl"]["reason"], "operator");
+    let list = || w.json(&["jobs", "list", "--kind", "crawl"]).1;
+    let id = crate::scan::wait_for_job(list, "crawl", "running");
+    crate::scan::wait_for_first_request(|| testbed.recorder().request_count());
+    control.shutdown(std::net::Shutdown::Both).expect("hang up");
+    caller.join().expect("caller");
+    crate::scan::assert_waited_job_stop_survives_restart(
+        &w.project(),
+        &w.pass_path(),
+        id,
+        "crawl",
+        |args| w.json(args),
+    );
+    assert_eq!(testbed.recorder().request_count(), 1, "no later send");
 }

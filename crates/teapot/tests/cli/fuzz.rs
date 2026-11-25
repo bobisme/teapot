@@ -1931,3 +1931,141 @@ fn a_macro_earlier_state_changing_step_is_refused_without_methods_all() {
         "refused before any job: {err:#}"
     );
 }
+
+#[test]
+fn waiting_fuzz_ends_when_caller_disconnects() {
+    let w = World::new();
+    let flow =
+        crate::scan::import_get(w.root(), w.addr().port(), "/stall?phase=head&x=0", |args| {
+            w.json(args)
+        });
+    let (_, status) = w.json(&["proxy", "status"]);
+    let socket = PathBuf::from(
+        status["proxy"]["engine"]["control_socket"]
+            .as_str()
+            .expect("socket"),
+    );
+    let (control, caller) = crate::scan::waiting_caller(
+        &socket,
+        "fuzz.start",
+        serde_json::json!({"target": flow.to_string(), "at": ["query:x"], "payloads": ["range:1-10000"], "baseline": 0, "wait": true}),
+    );
+    let list = || w.json(&["jobs", "list", "--kind", "fuzz"]).1;
+    let id = crate::scan::wait_for_job(list, "fuzz", "running");
+    crate::scan::wait_for_first_request(|| w.testbed.recorder().request_count());
+    control.shutdown(std::net::Shutdown::Both).expect("hang up");
+    caller.join().expect("caller");
+    crate::scan::assert_waited_job_stop_survives_restart(
+        &w.project(),
+        &w.pass_path(),
+        id,
+        "fuzz",
+        |args| w.json(args),
+    );
+    assert_eq!(w.testbed.recorder().request_count(), 1, "no later send");
+}
+
+#[test]
+fn macro_fuzz_ends_when_the_caller_disconnects_without_wait_flag() {
+    let w = crate::macros_run::World::new(&[]);
+    w.macro_file(
+        "stall",
+        r#"format = 1
+[[steps]]
+state_changing = false
+[steps.request]
+method = "GET"
+url = "http://TB/stall?phase=head&x=0"
+"#,
+    );
+    let before = w.testbed().recorder().request_count();
+    let (exit, status) = w.json(&["proxy", "status"]);
+    assert_eq!(exit, 0, "{status:#}");
+    let socket = PathBuf::from(
+        status["proxy"]["engine"]["control_socket"]
+            .as_str()
+            .expect("socket"),
+    );
+    let (control, caller) = crate::scan::waiting_caller(
+        &socket,
+        "fuzz.start",
+        serde_json::json!({
+            "macro": "stall", "step": 1, "at": ["query:x"],
+            "payloads": ["range:1-10000"], "baseline": 0, "session": "alice"
+        }),
+    );
+    let list = || w.json(&["jobs", "list", "--kind", "fuzz"]).1;
+    let id = crate::scan::wait_for_job(list, "fuzz", "running");
+    crate::scan::wait_for_first_request(|| w.testbed().recorder().request_count() - before);
+    control.shutdown(std::net::Shutdown::Both).expect("hang up");
+    caller.join().expect("caller");
+    crate::scan::assert_waited_job_stop_survives_restart(
+        &w.project(),
+        &w.pass_path(),
+        id,
+        "fuzz",
+        |args| w.json(args),
+    );
+    assert_eq!(w.testbed().recorder().request_count(), before + 1);
+}
+
+#[test]
+fn macro_fuzz_disconnect_cancels_its_lua_compute_child() {
+    let w = crate::macros_run::World::with_scripts(
+        &[],
+        &[(
+            "stall-compute",
+            r#"local t = require("teapot")
+t.command("macro.stall", { mutates = false, level = 1 }, function()
+  while true do t.flows.list("path:/compute-never-finishes") end
+end)
+"#,
+        )],
+    );
+    w.macro_file(
+        "compute-stall",
+        r#"format = 1
+[[steps]]
+state_changing = false
+[steps.compute]
+command = "macro.stall"
+sets = ["token"]
+[steps.request]
+method = "GET"
+url = "http://TB/hello?token={{token}}"
+
+[[steps]]
+state_changing = false
+[steps.request]
+method = "GET"
+url = "http://TB/hello?x=0"
+"#,
+    );
+    let (_, status) = w.json(&["proxy", "status"]);
+    let socket = PathBuf::from(
+        status["proxy"]["engine"]["control_socket"]
+            .as_str()
+            .expect("socket"),
+    );
+    let (control, caller) = crate::scan::waiting_caller(
+        &socket,
+        "fuzz.start",
+        serde_json::json!({
+            "macro": "compute-stall", "step": 2, "at": ["query:x"],
+            "payloads": ["range:1-10000"], "baseline": 0, "session": "alice"
+        }),
+    );
+    let list = || w.json(&["jobs", "list", "--kind", "fuzz"]).1;
+    let id = crate::scan::wait_for_job(list, "fuzz", "running");
+    crate::scan::wait_for_compute_child(id, "fuzz", |args| w.json(args));
+    control.shutdown(std::net::Shutdown::Both).expect("hang up");
+    caller.join().expect("caller");
+    crate::scan::assert_compute_child_stopped_with_parent(&w.project(), id, "fuzz", |args| {
+        w.json(args)
+    });
+    assert_eq!(
+        w.testbed().recorder().request_count(),
+        0,
+        "compute sent no request"
+    );
+}

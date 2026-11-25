@@ -52,9 +52,10 @@ pub mod trust;
 pub mod watchdog;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use teapot_lua::Limits;
-use teapot_lua::check::CheckHost;
+use teapot_lua::check::{Canceller, CheckHost};
 use teapot_lua::ops::{Job, JobError, JobId, JobStartFn, OpRunner};
 use teapot_store::config::lua::LuaConfig;
 
@@ -131,6 +132,24 @@ pub struct Lua {
     /// Check and lead-rule quarantine (bn-gmw9), shared with the passive
     /// runner through `attach_health`.
     check_health: Arc<health::CheckHealth>,
+}
+
+/// A Lua coroutine submitted under a row-backed parent job. Its result,
+/// parent interruption and caller-task drop race through one latch, so the
+/// coroutine is cancelled at most once. Dropping it after a normal result
+/// does nothing.
+pub(crate) struct ParentedJob {
+    canceller: Canceller,
+    id: JobId,
+    closed: Arc<AtomicBool>,
+}
+
+impl Drop for ParentedJob {
+    fn drop(&mut self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            self.canceller.cancel_with(self.id, JobError::Cancelled);
+        }
+    }
 }
 
 impl Lua {
@@ -439,6 +458,55 @@ impl Lua {
         self.submit_with_start(job, None)
     }
 
+    /// Queues a Lua job as child work of `parent`, a row-backed engine job.
+    /// The Lua coroutine has its own check-state id, but no standalone stop
+    /// lifetime: every parent stop cancels it, and only the parent owns the
+    /// public terminal reason and audit identity.
+    pub(crate) fn submit_in_job(
+        &self,
+        parent: crate::stop::JobId,
+        job: Job,
+    ) -> Result<ParentedJob, JobError> {
+        let id = job.id;
+        let closed = Arc::new(AtomicBool::new(false));
+        let finished = Arc::clone(&closed);
+        let done = job.done;
+        let job = Job {
+            done: Box::new(move |result| {
+                finished.store(true, Ordering::Release);
+                done(result);
+            }),
+            ..job
+        };
+        // Keep the canceller for the exact check state that accepted this
+        // coroutine. A watchdog replacement must not make task-abort cancel
+        // a later state's coincidentally numbered job.
+        if let Some(why) = self.lua_off() {
+            let error = JobError::Unavailable(why);
+            (job.done)(Err(error.clone()));
+            return Err(error);
+        }
+        if let Some(check) = self.check.current() {
+            let canceller = check.canceller();
+            if let Some(stop) = self.stop.get() {
+                runner::submit_in_job(stop, &check, parent, job, Arc::clone(&closed))?;
+            } else {
+                check.submit(job)?;
+            }
+            return Ok(ParentedJob {
+                canceller,
+                id,
+                closed,
+            });
+        }
+        let error = JobError::Unavailable(
+            "the check state is not running (it did not start, or a fresh one is starting after a stuck one)"
+                .to_owned(),
+        );
+        (job.done)(Err(error.clone()));
+        Err(error)
+    }
+
     pub(crate) fn submit_with_start(
         &self,
         job: Job,
@@ -453,7 +521,7 @@ impl Lua {
         if let Some(check) = self.check.current() {
             // bn-pba0: on the stop path once attached.
             if let Some(stop) = self.stop.get() {
-                return runner::submit_with_start(stop, &check, job, before_start);
+                return runner::submit_with_start(stop, &check, job, before_start, None, None);
             }
             return check.submit_with_start(job, before_start);
         }

@@ -1246,13 +1246,19 @@ fn end_job(job: crate::jobs::JobHandle, done: &RunOutcome) -> crate::jobs::JobOu
 
 /// Starts the job from a task of the engine's runtime and answers its id
 /// (module docs).
-async fn spawn(ctx: &EngineCtx, prepared: Prepared, cx: &Cx) -> Result<u64, CommandError> {
-    let (tx, mut rx) = oneshot::channel::<Result<u64, CommandError>>();
-    let jobs = ctx.jobs.clone();
-    let sender = ctx.sessions.clone();
-    let clock = ctx.clock.clone();
-    let sink = StoreSink::new(ctx.capture.clone());
-    let matcher = ctx.challenges.matcher();
+async fn spawn(
+    ctx: &EngineCtx,
+    prepared: Prepared,
+    cx: &Cx,
+    wait: bool,
+) -> Result<(u64, Option<crate::jobs::WaitOwner>), CommandError> {
+    let is_macro = prepared.plan.macro_plan.is_some();
+    let engine = ctx.lua.engine().ok_or_else(|| {
+        CommandError::system(reason::INTERNAL, "the engine is not ready to run fuzz")
+    })?;
+    let (tx, mut rx) =
+        oneshot::channel::<Result<(u64, Option<crate::jobs::WaitOwner>), CommandError>>();
+    let (finished, mut completion) = oneshot::channel();
     let Prepared {
         plan,
         spec,
@@ -1262,7 +1268,7 @@ async fn spawn(ctx: &EngineCtx, prepared: Prepared, cx: &Cx) -> Result<u64, Comm
     ctx.tasks
         .0
         .try_spawn_with_cx(move |cx| async move {
-            let job = match jobs.start(&cx, spec).await {
+            let job = match engine.jobs.start(&cx, spec).await {
                 Ok(job) => job,
                 Err(e) => {
                     let _ = tx.send_blocking(Err(start_error(&e)));
@@ -1270,20 +1276,39 @@ async fn spawn(ctx: &EngineCtx, prepared: Prepared, cx: &Cx) -> Result<u64, Comm
                 }
             };
             let id = job.id().0;
-            let _ = tx.send_blocking(Ok(id));
+            // A macro always waits for its result. Transfer its caller guard
+            // with the acknowledgement, even if the connection has already gone.
+            let owner =
+                (wait || is_macro).then(|| crate::jobs::WaitOwner::new(&engine.jobs, job.id()));
+            let _ = tx.send_blocking(Ok((id, owner)));
+            let sink = StoreSink::new(engine.capture.clone());
             let env = Env {
-                sender: &sender,
-                matcher,
+                sender: &engine.sessions,
+                matcher: engine.challenges.matcher(),
                 session,
                 sink: Some(&sink),
-                clock: &clock,
+                clock: &engine.clock,
                 settle: true,
             };
             let jr = job.job_ref();
-            let done = Box::pin(run(&cx, &env, &jr, &plan)).await;
+            let done = if is_macro {
+                let secrets = StoreSecrets(engine.project.clone());
+                Box::pin(run_macro(
+                    &cx,
+                    &env,
+                    &jr,
+                    &plan,
+                    &secrets,
+                    Some(&engine.lua),
+                ))
+                .await
+            } else {
+                Box::pin(run(&cx, &env, &jr, &plan)).await
+            };
             // The flows the rows name can be read once the job has ended.
-            sender.committed().await;
+            engine.sessions.committed().await;
             let _ = end_job(job, &done);
+            let _ = finished.send_blocking(());
         })
         .map_err(|e| {
             CommandError::system(
@@ -1291,48 +1316,21 @@ async fn spawn(ctx: &EngineCtx, prepared: Prepared, cx: &Cx) -> Result<u64, Comm
                 format!("the fuzz run could not be started on the engine's runtime: {e}"),
             )
         })?;
-    rx.recv(cx).await.unwrap_or_else(|_| {
+    let started = rx.recv(cx).await.unwrap_or_else(|_| {
         Err(CommandError::system(
             reason::INTERNAL,
             "the fuzz run's task ended before its job started",
         ))
-    })
-}
-
-/// Runs a `--macro` run to its end in the command's own context and answers
-/// its job id (bn-2ouu). Unlike an ordinary fuzz run it is not detached: the
-/// macro runner needs the engine's Lua host (for a step's `compute`), which
-/// cannot move to the detached task, so the command waits for the run. The
-/// job's state (`fuzz status`/`results`) is the same as any other.
-async fn run_macro_job(ctx: &EngineCtx, cx: &Cx, prepared: Prepared) -> Result<u64, CommandError> {
-    let Prepared {
-        plan,
-        spec,
-        session,
-        ..
-    } = prepared;
-    let job = ctx
-        .jobs
-        .start(cx, spec)
-        .await
-        .map_err(|e| start_error(&e))?;
-    let id = job.id().0;
-    let sink = StoreSink::new(ctx.capture.clone());
-    let env = Env {
-        sender: &ctx.sessions,
-        matcher: ctx.challenges.matcher(),
-        session,
-        sink: Some(&sink),
-        clock: &ctx.clock,
-        settle: true,
-    };
-    let secrets = StoreSecrets(ctx.project.clone());
-    let jr = job.job_ref();
-    let done = Box::pin(run_macro(cx, &env, &jr, &plan, &secrets, Some(&ctx.lua))).await;
-    // The flows the rows name can be read once the job has ended.
-    ctx.sessions.committed().await;
-    let _ = end_job(job, &done);
-    Ok(id)
+    })?;
+    if is_macro {
+        completion.recv(cx).await.map_err(|_| {
+            CommandError::system(
+                reason::INTERNAL,
+                "the macro fuzz task ended without a result",
+            )
+        })?;
+    }
+    Ok(started)
 }
 
 /// True once the run `id`'s end row is written.
@@ -1369,13 +1367,7 @@ async fn start(ctx: &EngineCtx, args: FuzzStartArgs) -> Result<Reply<FuzzReport>
     for note in &prepared.stored.notes {
         notes.push(Advice::new(AdviceLevel::Info, "payload-note", clip(note)));
     }
-    // A macro run is not detached (it needs the Lua host): it runs here, to
-    // its end, and the job is already ended by the time this returns.
-    let id = if is_macro {
-        run_macro_job(ctx, &cx, prepared).await?
-    } else {
-        spawn(ctx, prepared, &cx).await?
-    };
+    let (id, mut owner) = spawn(ctx, prepared, &cx, args.wait).await?;
     if args.wait && !is_macro {
         let dir: ProjectDir = existing(ctx)?;
         if !wait_end(&cx, &dir, id, max_time.saturating_add(WAIT_GRACE_SECS)).await {
@@ -1387,6 +1379,11 @@ async fn start(ctx: &EngineCtx, args: FuzzStartArgs) -> Result<Reply<FuzzReport>
         }
     }
     let _ = ctx.jobs.end_written(&cx, id).await;
+    // A bounded wait can answer while the job remains running; in that case
+    // it becomes independent as the command prepares its result.
+    if let Some(owner) = &mut owner {
+        owner.disarm();
+    }
     let report = report_of(ctx, id)?;
     if (args.wait || is_macro)
         && let Some(error) = failure(&report)

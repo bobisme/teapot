@@ -1,0 +1,368 @@
+//! The acknowledgement owns the cancellation guard before a waiter reads it.
+use super::{
+    JobRecords, JobSpec, JobState, Jobs, JobsParts, MemoryRecords, RequestTarget, WaitOwner,
+};
+use crate::allocator::Allocator;
+use crate::clock::{Clock, SharedClock};
+use crate::gate::load;
+use crate::gate::window::{RequestTime, Window};
+use crate::gate::{GateSettings, RelayPolicy};
+use crate::pipeline::capture::CaptureEvent;
+use crate::stop::{StopController, StopReason, StopRecord};
+use asupersync::channel::oneshot;
+use serde_json::json;
+use std::sync::Arc;
+use std::time::Duration;
+use teapot_api::registry::AuditRecord;
+use teapot_api::registry::audit::MemorySink;
+use teapot_lab::driver::Lab;
+use teapot_store::config::jobs::JobLimits;
+
+#[derive(Debug)]
+struct FixedClock;
+
+impl Clock for FixedClock {
+    fn now_utc(&self) -> time::OffsetDateTime {
+        time::OffsetDateTime::from_unix_timestamp(0).expect("fixed timestamp")
+    }
+
+    fn monotonic(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+}
+
+fn jobs() -> (Jobs, Arc<MemoryRecords>) {
+    let clock: SharedClock = Arc::new(FixedClock);
+    let gate = load::open(
+        None,
+        GateSettings {
+            relay: RelayPolicy::Block,
+            required: false,
+        },
+        clock.clone(),
+    );
+    let stop = StopController::new(gate.clone(), clock.clone());
+    let window = Window::new(
+        gate.clone(),
+        stop.clone(),
+        clock.clone(),
+        RequestTime::default(),
+    );
+    let records = MemoryRecords::new();
+    let jobs = Jobs::new(JobsParts {
+        stop,
+        window,
+        allocator: Allocator::off(),
+        clock,
+        scope: gate.scope().clone(),
+        gate,
+        instance: "wait-test".to_owned(),
+        limits: JobLimits::default(),
+        records: Arc::clone(&records) as Arc<dyn JobRecords>,
+        challenge_host_limit: 3,
+    });
+    (jobs, records)
+}
+
+#[test]
+fn waiter_lost_before_send_or_before_receive_stops_the_started_job() {
+    for before_send in [true, false] {
+        Lab::new("wait owner handoff").run(0, move |cx| async move {
+            let (jobs, records) = jobs();
+            let job = jobs
+                .start(&cx, JobSpec::new("scan", json!({})))
+                .await
+                .expect("job");
+            let id = job.id();
+            let (tx, rx) = oneshot::channel();
+            if before_send {
+                drop(rx);
+                let _ = tx.send_blocking((id.0, Some(WaitOwner::new(&jobs, id))));
+            } else {
+                tx.send_blocking((id.0, Some(WaitOwner::new(&jobs, id))))
+                    .ok()
+                    .expect("queued");
+                drop(rx);
+            }
+            assert_eq!(job.ending(), Some(JobState::Stopped));
+            let outcome = job.finish(json!({}));
+            assert_eq!(outcome.reason.as_deref(), Some("caller-gone"));
+            let row = records.get(id.0).expect("row");
+            assert_eq!(row.end.expect("end").reason.as_deref(), Some("caller-gone"));
+        });
+    }
+}
+
+#[test]
+fn detached_disconnect_and_disarmed_waits_leave_the_job_running() {
+    // A timeout disarms before returning a still-running result.
+    for mode in ["detached", "timeout"] {
+        Lab::new("wait owner disarm").run(0, move |cx| async move {
+            let (jobs, _) = jobs();
+            let job = jobs
+                .start(&cx, JobSpec::new("scan", json!({})))
+                .await
+                .expect("job");
+            let id = job.id();
+            if mode == "detached" {
+                let (tx, rx) = oneshot::channel::<(u64, Option<WaitOwner>)>();
+                drop(rx);
+                let _ = tx.send_blocking((id.0, None));
+            } else {
+                let mut owner = WaitOwner::new(&jobs, id);
+                owner.disarm();
+                drop(owner);
+            }
+            assert_eq!(job.ending(), None, "{mode}");
+            let outcome = job.finish(json!({}));
+            assert_eq!(outcome.state, JobState::Completed, "{mode}");
+            assert_eq!(outcome.reason, None, "{mode}");
+        });
+    }
+}
+
+#[test]
+fn normal_completion_then_disarm_preserves_the_completed_result() {
+    Lab::new("wait owner completion").run(0, |cx| async move {
+        let (jobs, records) = jobs();
+        let job = jobs
+            .start(&cx, JobSpec::new("scan", json!({})))
+            .await
+            .expect("job");
+        let id = job.id();
+        let mut owner = WaitOwner::new(&jobs, id);
+        let outcome = job.finish(json!({}));
+        owner.disarm();
+        drop(owner);
+        assert_eq!(outcome.state, JobState::Completed);
+        assert_eq!(outcome.reason, None);
+        let row = records.get(id.0).expect("row");
+        assert_eq!(row.end.expect("end").state, JobState::Completed);
+    });
+}
+
+#[test]
+fn explicit_job_stop_retains_operator_reason() {
+    Lab::new("operator stop reason").run(0, |cx| async move {
+        let (jobs, records) = jobs();
+        let job = jobs
+            .start(&cx, JobSpec::new("scan", json!({})))
+            .await
+            .expect("job");
+        let id = job.id();
+        assert!(jobs.stop_job(id, "operator stopped it").is_some());
+        let outcome = job.finish(json!({}));
+        assert_eq!(outcome.state, JobState::Stopped);
+        assert_eq!(outcome.reason.as_deref(), Some("operator"));
+        let row = records.get(id.0).expect("row");
+        assert_eq!(row.end.expect("end").reason.as_deref(), Some("operator"));
+    });
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FirstStop {
+    Caller,
+    JobOperator,
+    EngineOperator,
+    TimeBudget,
+    Ceiling,
+}
+
+#[test]
+fn competing_stops_keep_one_reason_for_waited_jobs() {
+    for kind in ["scan", "crawl", "fuzz"] {
+        for (first, state, row_reason, reason, tag, scoped) in [
+            (
+                FirstStop::Caller,
+                JobState::Stopped,
+                "caller-gone",
+                StopReason::CallerGone,
+                "caller-gone",
+                true,
+            ),
+            (
+                FirstStop::JobOperator,
+                JobState::Stopped,
+                "operator",
+                StopReason::Operator,
+                "operator-stopped",
+                true,
+            ),
+            (
+                FirstStop::EngineOperator,
+                JobState::Stopped,
+                "operator",
+                StopReason::Operator,
+                "operator-stopped",
+                false,
+            ),
+            (
+                FirstStop::TimeBudget,
+                JobState::Budget,
+                "budget-time",
+                StopReason::JobBudget,
+                "job-budget",
+                true,
+            ),
+            (
+                FirstStop::Ceiling,
+                JobState::PassStop,
+                "ceiling-reached",
+                StopReason::CeilingReached,
+                "ceiling-reached",
+                true,
+            ),
+        ] {
+            Lab::new("waited job competing stops").run(0, move |cx| async move {
+                assert_competing_stop(&cx, kind, first, (state, row_reason, reason, tag, scoped))
+                    .await;
+            });
+        }
+    }
+}
+
+async fn assert_competing_stop(
+    cx: &asupersync::Cx,
+    kind: &str,
+    first: FirstStop,
+    expected: (JobState, &str, StopReason, &str, bool),
+) {
+    let (state, row_reason, reason, tag, scoped) = expected;
+    let (jobs, records) = jobs();
+    let stop = &jobs.inner.parts.stop;
+    let audit = Arc::new(MemorySink::new());
+    stop.attach_audit(audit.clone());
+    let job = jobs
+        .start(
+            cx,
+            JobSpec::new(kind, json!({})).max_time(Duration::from_secs(3)),
+        )
+        .await
+        .expect("job");
+    let id = job.id();
+    let owner = WaitOwner::new(&jobs, id);
+    let first_ticket = stop.admit(job.work("first ticket")).expect("ticket");
+    let target = RequestTarget::new("http", "app.example", 80);
+    let mut request = job
+        .admit(cx, "in-flight request", &target)
+        .await
+        .expect("request");
+    request.connected();
+    request.ticket().sent(23);
+    let caller = if matches!(first, FirstStop::Caller) {
+        let other = jobs.clone();
+        first_ticket.on_interrupt(Box::new(move |_| {
+            assert!(other.stop_job(id, "late operator").is_none());
+        }));
+        Some(owner)
+    } else {
+        // Disconnect during interruption delivery while the job
+        // is still active and another ticket is held open.
+        first_ticket.on_interrupt(Box::new(move |_| drop(owner)));
+        None
+    };
+    match first {
+        FirstStop::Caller => drop(caller),
+        FirstStop::JobOperator => {
+            assert!(jobs.stop_job(id, "job operator").is_some());
+        }
+        FirstStop::EngineOperator => {
+            stop.stop(StopReason::Operator, "engine operator");
+        }
+        FirstStop::TimeBudget => {
+            asupersync::time::sleep(cx.now(), Duration::from_secs(4)).await;
+        }
+        FirstStop::Ceiling => {
+            assert!(
+                stop.stop_job(id, StopReason::CeilingReached, "ceiling")
+                    .is_some()
+            );
+        }
+    }
+    let case = format!("{kind} {first:?}");
+    let interruption = request.ticket().interruption().expect(&case);
+    assert_eq!(interruption.reason, reason, "{case}");
+    assert_eq!(interruption.sent_before_stop, 23, "{case}");
+    assert!(
+        matches!(
+            &interruption.capture_events(jobs.inner.parts.clock.now_utc())[0],
+            CaptureEvent::Tag(actual) if actual == tag
+        ),
+        "{case}"
+    );
+    let late = stop.admit(job.work("late replay ticket")).expect("ticket");
+    let late = late.check().expect_err("the job already stopped");
+    assert_eq!(late.reason, reason, "{case}");
+    assert_eq!(late.sent_before_stop, 0, "{case}");
+    let history = stop.status().history;
+    assert_eq!(history.len(), 1, "{case}: {history:?}");
+    assert_eq!(history[0].reason, reason, "{case}");
+    assert_eq!(history[0].job, scoped.then_some(id), "{case}");
+    let audit = audit.records();
+    assert_eq!(audit.len(), 1, "{case}: {audit:?}");
+    assert_eq!(audit[0].reason.as_deref(), Some(reason.as_str()), "{case}");
+    assert_eq!(
+        audit[0].args["job"],
+        json!(scoped.then_some(id.0)),
+        "{case}"
+    );
+    drop(request);
+    let outcome = job.finish(json!({}));
+    assert_eq!(outcome.state, state, "{case}");
+    assert_eq!(outcome.reason.as_deref(), Some(row_reason), "{case}");
+    let end = records.get(id.0).expect("row").end.expect("end");
+    assert_eq!(end.state, state, "{case}");
+    assert_eq!(end.reason, outcome.reason, "{case}");
+    assert_eq!(end.counters, outcome.counters, "{case}");
+    assert_eq!(end.counters.sent, 1, "{case}");
+    assert_eq!(end.counters.units, 1, "{case}");
+}
+
+#[test]
+fn caller_loss_after_a_noncancelling_end_emits_no_stop() {
+    for kind in ["scan", "crawl", "fuzz"] {
+        for (state, reason) in [
+            (JobState::Completed, "completed"),
+            (JobState::Failed, "job-failed"),
+            (JobState::Budget, "budget-requests"),
+        ] {
+            Lab::new("waited job terminal before disconnect").run(0, move |cx| async move {
+                let (jobs, records) = jobs();
+                let stop = &jobs.inner.parts.stop;
+                let audit = Arc::new(MemorySink::new());
+                stop.attach_audit(audit.clone());
+                let job = jobs
+                    .start(&cx, JobSpec::new(kind, json!({})).max_requests(1))
+                    .await
+                    .expect("job");
+                let id = job.id();
+                let owner = WaitOwner::new(&jobs, id);
+                let target = RequestTarget::new("http", "app.example", 80);
+                let request = job.admit(&cx, "request", &target).await.expect("request");
+                request.sent();
+                let ticket = stop.admit(job.work("remaining ticket")).expect("ticket");
+                if state == JobState::Budget {
+                    assert!(job.admit(&cx, "over budget", &target).await.is_err());
+                } else {
+                    // Interleave between setting the end and recording its row.
+                    assert!(job.shared.end_with(state, reason, ""));
+                }
+                drop(owner);
+                assert!(ticket.interruption().is_none());
+                assert_eq!(stop.status().history, [] as [StopRecord; 0]);
+                assert_eq!(audit.records(), [] as [AuditRecord; 0]);
+                let outcome = job.finish(json!({}));
+                let end = records.get(id.0).expect("row").end.expect("end");
+                assert_eq!(end.state, state, "{kind}");
+                assert_eq!(
+                    end.reason.as_deref(),
+                    (state != JobState::Completed).then_some(reason),
+                    "{kind}"
+                );
+                assert_eq!(end.counters, outcome.counters, "{kind}");
+                assert_eq!(end.counters.sent, 1, "{kind}");
+                assert_eq!(end.counters.units, 1, "{kind}");
+            });
+        }
+    }
+}

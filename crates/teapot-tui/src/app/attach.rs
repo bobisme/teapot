@@ -273,7 +273,7 @@ impl CommandClient for AttachedClient {
 
     /// bn-f6h6: `cancel` shuts the call's connection down; the engine drops
     /// a command whose caller has gone (a capture that waits stores
-    /// nothing; a job started with `--wait` goes on).
+    /// nothing; a job started with `--wait` ends).
     fn call_cancellable(&mut self, call: &Call, cancel: &Cancel) -> Result<Envelope, CommandError> {
         let args = self.bound(call);
         let (mut conn, handle) = self.endpoint.dial().map_err(plain)?;

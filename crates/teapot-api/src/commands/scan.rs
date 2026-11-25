@@ -156,7 +156,7 @@ pub struct ScanStartArgs {
     #[serde(default)]
     pub max_time: Option<u64>,
     /// Wait for the scan to end and print its result (Ctrl-C stops the
-    /// waiting, not the scan). Exit 3 when it is incomplete or, with
+    /// scan). Exit 3 when it is incomplete or, with
     /// --fail-on, found something at or above it.
     #[serde(default)]
     pub wait: bool,
@@ -580,7 +580,7 @@ impl Command for ScanStart {
          form with `teapot requests send`, or import a HAR with `teapot flows import`. Confirm the POST \
          is in history with `teapot flows list method:POST`.\n\n\
          Starts a scan job in the engine and returns its job id. --wait follows it to completion \
-         and prints its result. Ctrl-C ends the wait. Use `teapot scan stop` to stop the scan. \
+         and prints its result. Ctrl-C stops the scan when waiting. Use `teapot scan stop` to stop a detached scan. \
          Select a flow id (that flow's endpoint), a URL (the in-scope flows under that prefix), or \
          a `flows list` filter. With no selection, the scan uses every in-scope flow. Bulk selections \
          skip flows from scans, fuzzing, races and minimisation. One representative flow per \

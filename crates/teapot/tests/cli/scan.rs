@@ -272,24 +272,33 @@ impl World {
 
     /// A `GET path` flow imported from a HAR: nothing is sent.
     fn import(&self, path: &str) -> u64 {
-        let port = self.port();
-        let har = format!(
-            r#"{{"log":{{"version":"1.2","creator":{{"name":"t"}},"entries":[
-{{"startedDateTime":"2026-11-19T10:00:00Z","request":{{"method":"GET","url":"http://127.0.0.1:{port}{path}","httpVersion":"HTTP/1.1","headers":[{{"name":"Host","value":"127.0.0.1:{port}"}}],"bodySize":0}},
- "response":{{"status":200,"statusText":"OK","httpVersion":"HTTP/1.1","headers":[],"bodySize":2,"content":{{"size":2,"text":"ok"}}}}}}]}}}}"#
-        );
-        let file = self.root().join("flow.har");
-        fs::write(&file, har).expect("har");
-        let (exit, value) = self.json(&["flows", "import", &file.to_string_lossy()]);
-        assert_eq!(exit, 0, "{value:#}");
-        let (exit, value) = self.json(&["flows", "list", "--limit", "1"]);
-        assert_eq!(exit, 0, "{value:#}");
-        value["flows"][0]["id"].as_u64().expect("an id")
+        import_get(self.root(), self.port(), path, |args| self.json(args))
     }
 
     fn requests(&self) -> u64 {
         self.testbed.recorder().request_count()
     }
+}
+
+/// Imports the seed for a stalled replay without sending its request.
+pub fn import_get(
+    root: &Path,
+    port: u16,
+    path: &str,
+    json: impl Fn(&[&str]) -> (i32, Value),
+) -> u64 {
+    let har = format!(
+        r#"{{"log":{{"version":"1.2","creator":{{"name":"t"}},"entries":[
+{{"startedDateTime":"2026-11-19T10:00:00Z","request":{{"method":"GET","url":"http://127.0.0.1:{port}{path}","httpVersion":"HTTP/1.1","headers":[{{"name":"Host","value":"127.0.0.1:{port}"}}],"bodySize":0}},
+ "response":{{"status":200,"statusText":"OK","httpVersion":"HTTP/1.1","headers":[],"bodySize":2,"content":{{"size":2,"text":"ok"}}}}}}]}}}}"#
+    );
+    let file = root.join("flow.har");
+    fs::write(&file, har).expect("har");
+    let (exit, value) = json(&["flows", "import", &file.to_string_lossy()]);
+    assert_eq!(exit, 0, "{value:#}");
+    let (exit, value) = json(&["flows", "list", "--limit", "1"]);
+    assert_eq!(exit, 0, "{value:#}");
+    value["flows"][0]["id"].as_u64().expect("an id")
 }
 
 impl Drop for World {
@@ -651,4 +660,287 @@ fn a_hostile_path_is_escaped_in_text() {
     let out = w.run(&["scan", "start", "\u{1b}[31mhost:x", "--dry-run"]);
     let both = format!("{}{}", stdout(&out), stderr(&out));
     assert!(!both.contains('\u{1b}'), "{both:?}");
+}
+
+/// Start a real socket call whose connection the test can close after observing its job.
+pub fn waiting_caller(
+    socket: &Path,
+    command: &'static str,
+    args: Value,
+) -> (std::os::unix::net::UnixStream, std::thread::JoinHandle<()>) {
+    use teapot_api::registry::{ClientKind, Confirmation, NoItems};
+    use teapot_api::socket::client::{ClientConfig, Connection};
+    use teapot_api::socket::protocol::Hello;
+    let stream = std::os::unix::net::UnixStream::connect(socket).expect("socket");
+    let control = stream.try_clone().expect("clone socket");
+    let mut conn = Connection::handshake(
+        stream,
+        socket,
+        &Hello::new(ClientKind::Cli, None),
+        &ClientConfig {
+            request_timeout: Some(std::time::Duration::from_secs(30)),
+            ..ClientConfig::default()
+        },
+    )
+    .expect("handshake");
+    let task = std::thread::spawn(move || {
+        let result = conn.invoke(command, &args, Confirmation::Yes, &mut NoItems);
+        assert!(result.is_err(), "caller should disconnect: {result:?}");
+    });
+    (control, task)
+}
+
+pub fn wait_for_job(mut list: impl FnMut() -> Value, kind: &str, state: &str) -> u64 {
+    let start = std::time::Instant::now();
+    loop {
+        let value = list();
+        if let Some(row) = value["jobs"].as_array().and_then(|rows| {
+            rows.iter()
+                .find(|row| row["kind"] == kind && row["state"] == state)
+        }) {
+            return row["id"].as_u64().expect("job id");
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(30),
+            "no {kind} job in state {state}: {value:#}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+fn assert_caller_gone(project: &Path, id: u64, listed: &Value) -> teapot_store::jobs::JobRow {
+    let dir = teapot_store::project::ProjectDir::new(project);
+    let conn = teapot_store::open::open_read(&dir).expect("reader");
+    let row = teapot_store::jobs::get(&conn, id)
+        .expect("read job")
+        .expect("job row");
+    assert_eq!(row.state, "stopped");
+    assert_eq!(row.end_reason.as_deref(), Some("caller-gone"));
+    let public = listed["jobs"]
+        .as_array()
+        .expect("jobs")
+        .iter()
+        .find(|item| item["id"] == id)
+        .expect("listed job");
+    assert_eq!(public["reason"], "caller-gone", "{listed:#}");
+    assert_eq!(public["sent"], 1, "{listed:#}");
+    assert_eq!(public["units"], 1, "{listed:#}");
+    assert_eq!(row.counters.sent, 1, "one request was written");
+    assert_eq!(row.counters.units, 1, "one pass unit was used");
+    row
+}
+
+pub fn wait_for_first_request(requests: impl Fn() -> u64) {
+    let began = std::time::Instant::now();
+    while requests() == 0 {
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(30),
+            "the peer never read the request"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+/// Waits until a row-backed parent and its Lua compute child are both on the
+/// stop path. The child has no job row: only the parent is public.
+pub fn wait_for_compute_child(id: u64, kind: &str, json: impl Fn(&[&str]) -> (i32, Value)) {
+    let began = std::time::Instant::now();
+    loop {
+        let (_, listed) = json(&["jobs", "list"]);
+        let rows = listed["jobs"].as_array().expect("jobs");
+        let parent = rows
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap_or_else(|| panic!("parent {id} missing: {listed:#}"));
+        assert_eq!(parent["kind"], kind, "{listed:#}");
+        assert_eq!(parent["state"], "running", "{listed:#}");
+        assert_eq!(
+            rows.iter().filter(|row| row["live"] == true).count(),
+            1,
+            "the Lua compute is not a second public job: {listed:#}"
+        );
+        let (_, status) = json(&["proxy", "status"]);
+        if status["proxy"]["health"]["stop"]["in_flight"]
+            .as_u64()
+            .is_some_and(|n| n >= 2)
+        {
+            return;
+        }
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(30),
+            "the parent and its Lua compute child did not become live: {status:#}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+/// Proves a caller-gone parent stop drained its Lua compute child without a
+/// second `jobs stop`, kept the parent's reason, and left no hidden work.
+pub fn assert_compute_child_stopped_with_parent(
+    project: &Path,
+    id: u64,
+    kind: &str,
+    json: impl Fn(&[&str]) -> (i32, Value),
+) {
+    let began = std::time::Instant::now();
+    let (listed, status) = loop {
+        let (_, listed) = json(&["jobs", "list"]);
+        let (_, status) = json(&["proxy", "status"]);
+        let stopped = listed["jobs"].as_array().is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row["id"] == id
+                    && row["kind"] == kind
+                    && row["state"] == "stopped"
+                    && row["reason"] == "caller-gone"
+            })
+        });
+        if stopped && status["proxy"]["health"]["stop"]["in_flight"] == 0 {
+            break (listed, status);
+        }
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(30),
+            "parent or compute child did not drain: jobs={listed:#} status={status:#}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    let rows = listed["jobs"].as_array().expect("jobs");
+    assert!(
+        rows.iter().all(|row| row["live"] != true),
+        "no parent or compute lifetime remains live: {listed:#}"
+    );
+    let dir = teapot_store::project::ProjectDir::new(project);
+    let conn = teapot_store::open::open_read(&dir).expect("reader");
+    let row = teapot_store::jobs::get(&conn, id)
+        .expect("read job")
+        .expect("job row");
+    assert_eq!(row.state, "stopped");
+    assert_eq!(row.end_reason.as_deref(), Some("caller-gone"));
+
+    let history: Vec<_> = status["proxy"]["health"]["stop"]["history"]
+        .as_array()
+        .expect("stop history")
+        .iter()
+        .filter(|stop| stop["job"] == id)
+        .collect();
+    assert_eq!(history.len(), 1, "{history:#?}");
+    assert_eq!(history[0]["reason"], "caller-gone", "{history:#?}");
+    assert!(
+        history[0]["cancelled"]
+            .as_array()
+            .expect("cancelled work")
+            .iter()
+            .any(|work| work["work"]["label"]
+                .as_str()
+                .is_some_and(|label| label.starts_with("lua job "))),
+        "the parent's one stop must include its Lua compute child: {history:#?}"
+    );
+}
+
+fn stop_evidence(project: &Path, id: u64) -> (Vec<String>, i64, i64) {
+    let dir = teapot_store::project::ProjectDir::new(project);
+    let conn = teapot_store::open::open_read(&dir).expect("reader");
+    let stops = teapot_store::audit::recent(&conn, 1000)
+        .expect("audit")
+        .into_iter()
+        .filter(|event| event.command == "stop")
+        .filter_map(|event| {
+            let args: Value = serde_json::from_str(&event.args).expect("audit args");
+            (args["job"] == id).then(|| event.reason.expect("stop reason"))
+        })
+        .collect();
+    let (flows, interrupted): (i64, i64) = conn
+        .query_row(
+            "SELECT count(*), count(t.tag) FROM flows f
+             LEFT JOIN flow_tags t ON t.flow_id = f.id AND t.tag = 'caller-gone'
+                                   AND f.state = 'interrupted'
+             WHERE f.job = ?1",
+            [i64::try_from(id).expect("SQLite job id")],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("job flow tags");
+    (stops, flows, interrupted)
+}
+
+pub fn assert_waited_job_stop_survives_restart(
+    project: &Path,
+    pass: &Path,
+    id: u64,
+    kind: &str,
+    json: impl Fn(&[&str]) -> (i32, Value),
+) {
+    let list = || json(&["jobs", "list", "--kind", kind]).1;
+    assert_eq!(wait_for_job(list, kind, "stopped"), id);
+    let row = assert_caller_gone(project, id, &list());
+    let (_, status) = json(&["proxy", "status"]);
+    let history: Vec<_> = status["proxy"]["health"]["stop"]["history"]
+        .as_array()
+        .expect("stop history")
+        .iter()
+        .filter(|stop| stop["job"] == id)
+        .collect();
+    assert_eq!(history.len(), 1, "{history:#?}");
+    assert_eq!(history[0]["reason"], "caller-gone", "{history:#?}");
+    assert!(
+        history[0]["cancelled"]
+            .as_array()
+            .expect("cancelled work")
+            .iter()
+            .any(|work| work["sent_before_stop"]
+                .as_u64()
+                .is_some_and(|bytes| bytes > 0)),
+        "{history:#?}"
+    );
+    let expected = (vec!["caller-gone".to_owned()], 1, 1);
+    let began = std::time::Instant::now();
+    loop {
+        let evidence = stop_evidence(project, id);
+        if evidence == expected {
+            break;
+        }
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(10),
+            "{kind} stop audit and interrupted flow evidence: {evidence:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let (exit, stopped) = json(&["proxy", "stop", "--timeout", "10"]);
+    assert_eq!(exit, 0, "{stopped:#}");
+    let (exit, started) = json(&[
+        "proxy",
+        "start",
+        "--detach",
+        "--listen",
+        "127.0.0.1:0",
+        "--pass",
+        &pass.to_string_lossy(),
+    ]);
+    assert_eq!(exit, 0, "{started:#}");
+    assert_eq!(assert_caller_gone(project, id, &list()), row);
+    assert_eq!(stop_evidence(project, id), expected);
+}
+
+#[test]
+fn waiting_scan_ends_when_caller_disconnects() {
+    let w = World::new(1_000);
+    let flow = w.import("/stall?phase=head&x=1");
+    let (_, status) = w.json(&["proxy", "status"]);
+    let socket = PathBuf::from(
+        status["proxy"]["engine"]["control_socket"]
+            .as_str()
+            .expect("socket"),
+    );
+    let (control, caller) = waiting_caller(
+        &socket,
+        "scan.start",
+        serde_json::json!({"target": flow.to_string(), "checks": "lab.gated", "wait": true, "rate": 1}),
+    );
+    let list = || w.json(&["jobs", "list", "--kind", "scan"]).1;
+    let id = wait_for_job(list, "scan", "running");
+    wait_for_first_request(|| w.requests());
+    control.shutdown(std::net::Shutdown::Both).expect("hang up");
+    caller.join().expect("caller");
+    assert_waited_job_stop_survives_restart(&w.project(), &w.pass_path(), id, "scan", |args| {
+        w.json(args)
+    });
+    assert_eq!(w.requests(), 1, "no later request reached the peer");
 }

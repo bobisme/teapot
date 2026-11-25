@@ -110,6 +110,8 @@ pub const SYNC_PERIOD: Duration = Duration::from_secs(1);
 
 /// The flow tag of originated work an operator stop cut.
 pub const OPERATOR_STOPPED_TAG: &str = "operator-stopped";
+/// The flow tag of work cut when its waiting caller disconnected.
+pub const CALLER_GONE_TAG: &str = "caller-gone";
 /// The flow tag of originated work cut before the window's end.
 pub const WINDOW_ENDING_TAG: &str = "window-ending";
 /// The flow tag of a job's work cut at its exhausted ceiling.
@@ -123,6 +125,10 @@ pub const JOB_BUDGET_TAG: &str = "job-budget";
 pub enum StopReason {
     /// `teapot stop` or the TUI stop key: one-shot.
     Operator,
+    /// A waiting caller disconnected: that job only.
+    CallerGone,
+    /// The engine is shutting down and ending its jobs.
+    EngineStopping,
     /// The pass was revoked: latched, resumable once the owner lifts it.
     PassRevoked,
     /// The window ended: latched, not resumable (a later `valid_until` is
@@ -146,8 +152,10 @@ pub enum StopReason {
 
 impl StopReason {
     /// Every reason.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::Operator,
+        Self::CallerGone,
+        Self::EngineStopping,
         Self::PassRevoked,
         Self::PassExpired,
         Self::PassChanged,
@@ -163,6 +171,8 @@ impl StopReason {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Operator => "operator",
+            Self::CallerGone => "caller-gone",
+            Self::EngineStopping => "engine-stopping",
             Self::PassRevoked => "pass-revoked",
             Self::PassExpired => "pass-expired",
             Self::PassChanged => "pass-changed",
@@ -193,6 +203,8 @@ impl StopReason {
     pub const fn tag(self) -> &'static str {
         match self {
             Self::Operator => OPERATOR_STOPPED_TAG,
+            Self::CallerGone => CALLER_GONE_TAG,
+            Self::EngineStopping => "engine-stopping",
             Self::PassExpired => PASS_WINDOW_ENDED_TAG,
             Self::PassRevoked | Self::PassChanged | Self::PassUnreadable | Self::PassInvalid => {
                 PASS_STOPPED_TAG
@@ -225,6 +237,21 @@ impl std::fmt::Display for StopReason {
 /// A job's identity, for job-scoped stops (`ceiling-reached`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct JobId(pub u64);
+
+/// The exact job life ticket present when an asynchronous reservation began.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct JobStopScope {
+    job: JobId,
+    ticket: u64,
+}
+
+/// The outcome of asking a row-less script to stop, including the exact work
+/// to wait on even if the job id gets reused.
+pub(crate) struct ScriptStop {
+    tickets: Vec<u64>,
+    pub(crate) reason: Option<StopReason>,
+    pub(crate) stopped_now: bool,
+}
 
 /// What kind of originated work a ticket holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -471,6 +498,8 @@ pub enum Resumed {
 /// What [`Ticket::on_interrupt`] runs once a stop reaches the work.
 pub type OnInterrupt = Box<dyn FnOnce(&Interruption) + Send>;
 
+type ClaimJobStop = Box<dyn Fn(StopReason, &str) -> bool + Send>;
+
 #[derive(Default)]
 struct CellState {
     interrupted: Option<Interruption>,
@@ -498,6 +527,12 @@ struct Cell {
     state: Mutex<CellState>,
 }
 
+struct PendingInterrupt {
+    interruption: Interruption,
+    waker: Option<Waker>,
+    on_interrupt: Option<OnInterrupt>,
+}
+
 impl Cell {
     fn lock(&self) -> MutexGuard<'_, CellState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -518,44 +553,104 @@ impl Cell {
         state.interrupted.clone()
     }
 
-    /// Cancels; `None` when it already was.
-    fn cancel(&self, reason: StopReason, message: &str, at: &str) -> Option<Cancelled> {
+    /// Sets the interruption before any tasks or callbacks are woken.
+    fn mark_interrupted(
+        &self,
+        reason: StopReason,
+        message: &str,
+        at: &str,
+    ) -> Option<PendingInterrupt> {
         let interruption = Interruption {
             reason,
             message: message.to_owned(),
             at: at.to_owned(),
             sent_before_stop: self.sent.load(Ordering::Acquire),
         };
-        let (waker, on_interrupt) = {
-            let mut state = self.lock();
-            if state.interrupted.is_some() {
-                return None;
-            }
-            state.interrupted = Some(interruption.clone());
-            (state.waker.take(), state.on_interrupt.take())
-        };
+        let mut state = self.lock();
+        if state.interrupted.is_some() {
+            return None;
+        }
+        state.interrupted = Some(interruption.clone());
+        Some(PendingInterrupt {
+            interruption,
+            waker: state.waker.take(),
+            on_interrupt: state.on_interrupt.take(),
+        })
+    }
+
+    fn notify(&self, pending: PendingInterrupt) -> Cancelled {
+        let PendingInterrupt {
+            interruption,
+            waker,
+            on_interrupt,
+        } = pending;
         if let Some(waker) = waker {
             waker.wake();
         }
         if let Some(on_interrupt) = on_interrupt {
             on_interrupt(&interruption);
         }
-        Some(Cancelled {
+        Cancelled {
             id: self.id,
             work: self.work.clone(),
-            sent_before_stop: self.sent.load(Ordering::Acquire),
-        })
+            sent_before_stop: interruption.sent_before_stop,
+        }
     }
 }
 
 /// The work registry: the generation lives under the same lock, so a ticket
 /// admitted while a stop runs is either cancelled by it or admitted under
 /// the new generation.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Registry {
     generation: u64,
     next: u64,
     live: BTreeMap<u64, Arc<Cell>>,
+    /// A tracked job can keep its first stop on tickets admitted while its
+    /// runner unwinds, including replay tickets that bypass `JobRef::admit`.
+    jobs: BTreeMap<JobId, JobLife>,
+}
+
+struct JobLife {
+    cell: Arc<Cell>,
+    /// Standalone jobs such as Lua scripts have a life ticket without a job row.
+    claim_stop: Option<ClaimJobStop>,
+}
+
+impl JobLife {
+    fn claim_stop(&self, reason: StopReason, message: &str) -> bool {
+        self.claim_stop.as_ref().map_or_else(
+            || self.cell.lock().interrupted.is_none(),
+            |claim| claim(reason, message),
+        )
+    }
+}
+
+enum StopScope {
+    AnyJob,
+    Tracked,
+    LifeTicket(u64),
+}
+
+impl Registry {
+    /// Mark every ticket before another stop can run or any callback
+    /// can cancel a job's region.
+    fn mark_interrupted(
+        &self,
+        reason: StopReason,
+        message: &str,
+        at: &str,
+        job: Option<JobId>,
+    ) -> Vec<(Arc<Cell>, PendingInterrupt)> {
+        self.live
+            .values()
+            .filter(|cell| job.is_none() || cell.work.job == job)
+            .filter_map(|cell| {
+                cell.mark_interrupted(reason, message, at)
+                    .map(|marked| (Arc::clone(cell), marked))
+            })
+            .collect()
+    }
 }
 
 struct Inner {
@@ -634,6 +729,20 @@ impl StopController {
     /// [`StopRefused`] while a pass stop is latched, or from the window's
     /// self-stop on (`window-ending`, bn-33l).
     pub fn admit(&self, work: Work) -> Result<Ticket, StopRefused> {
+        self.admit_work(work, None)
+    }
+
+    /// Admits the life ticket for a standalone job with no terminal row.
+    /// Its children can stop this job only for as long as this ticket lives.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::admit`].
+    pub fn admit_untracked_job(&self, job: JobId, work: Work) -> Result<Ticket, StopRefused> {
+        self.admit_work(work.in_job(job), Some(job))
+    }
+
+    fn admit_work(&self, work: Work, untracked_job: Option<JobId>) -> Result<Ticket, StopRefused> {
         self.sync();
         if let Some(stop) = self.inner.gate.latched_stop() {
             return Err(StopRefused::of(&stop));
@@ -644,15 +753,30 @@ impl StopController {
         }
         let cell = {
             let mut reg = locked(&self.inner.registry);
+            let interrupted = work.job.and_then(|id| reg.jobs.get(&id)).and_then(|life| {
+                life.cell.interrupted().map(|mut interruption| {
+                    interruption.sent_before_stop = 0;
+                    interruption
+                })
+            });
             reg.next += 1;
             let cell = Arc::new(Cell {
                 id: reg.next,
                 work,
                 generation: reg.generation,
                 sent: AtomicU64::new(0),
-                state: Mutex::new(CellState::default()),
+                state: Mutex::new(CellState {
+                    interrupted,
+                    ..CellState::default()
+                }),
             });
             reg.live.insert(cell.id, Arc::clone(&cell));
+            if let Some(job) = untracked_job {
+                reg.jobs.entry(job).or_insert_with(|| JobLife {
+                    cell: Arc::clone(&cell),
+                    claim_stop: None,
+                });
+            }
             cell
         };
         Ok(Ticket {
@@ -676,42 +800,154 @@ impl StopController {
     /// admitted at once. A pass reason given here is treated the same (the
     /// gate is what latches pass stops).
     pub fn stop(&self, reason: StopReason, message: impl Into<String>) -> StopRecord {
-        self.halt(reason, &message.into(), None)
+        let message = message.into();
+        let at = stamp(self.now());
+        let (generation, pending) = {
+            let mut reg = locked(&self.inner.registry);
+            for life in reg.jobs.values() {
+                life.claim_stop(reason, &message);
+            }
+            let pending = reg.mark_interrupted(reason, &message, &at, None);
+            reg.generation += 1;
+            self.inner
+                .generation
+                .store(reg.generation, Ordering::Release);
+            (reg.generation, pending)
+        };
+        self.record_stop(reason, message, at, generation, None, pending)
     }
 
     /// A job-scoped stop (`ceiling-reached`): cancels that job's tickets
-    /// only; the generation is unchanged.
+    /// only; the generation is unchanged. An already-ending tracked job
+    /// keeps its original end and returns `None`.
     pub fn stop_job(
         &self,
         job: JobId,
         reason: StopReason,
         message: impl Into<String>,
-    ) -> StopRecord {
-        self.halt(reason, &message.into(), Some(job))
+    ) -> Option<StopRecord> {
+        self.stop_scoped(job, reason, message.into(), StopScope::AnyJob)
     }
 
-    fn halt(&self, reason: StopReason, message: &str, job: Option<JobId>) -> StopRecord {
+    /// Stops a row-backed job only while its life ticket is registered and it has no end.
+    pub(crate) fn stop_running_job(
+        &self,
+        job: JobId,
+        reason: StopReason,
+        message: &str,
+    ) -> Option<StopRecord> {
+        self.stop_scoped(job, reason, message.to_owned(), StopScope::Tracked)
+    }
+
+    /// Selects and stops a standalone script under the same registry lock. A
+    /// losing stop keeps the reason on the life ticket. Older callers without
+    /// a life ticket can still stop matching work that is actually in flight.
+    pub(crate) fn stop_script(&self, job: JobId, message: &str) -> Option<ScriptStop> {
         let at = stamp(self.now());
-        let (generation, cells): (u64, Vec<Arc<Cell>>) = {
-            let mut reg = locked(&self.inner.registry);
-            if job.is_none() {
-                reg.generation += 1;
-                self.inner
-                    .generation
-                    .store(reg.generation, Ordering::Release);
-            }
-            let cells = reg
-                .live
-                .values()
-                .filter(|c| job.is_none() || c.work.job == job)
-                .cloned()
-                .collect();
-            (reg.generation, cells)
+        let (mut stopped, generation, pending) = {
+            let reg = locked(&self.inner.registry);
+            let work: Vec<_> = match reg.jobs.get(&job) {
+                Some(life) if life.claim_stop.is_none() => vec![&life.cell],
+                Some(_) => return None,
+                None => reg
+                    .live
+                    .values()
+                    .filter(|cell| cell.work.job == Some(job))
+                    .collect(),
+            };
+            let reason_of = |cell: &Cell| cell.lock().interrupted.as_ref().map(|i| i.reason);
+            let reason = reason_of(work.first()?)
+                .filter(|reason| work.iter().all(|cell| reason_of(cell) == Some(*reason)));
+            let stopped = ScriptStop {
+                tickets: work.iter().map(|cell| cell.id).collect(),
+                reason,
+                stopped_now: false,
+            };
+            let pending = if reason.is_some() {
+                Vec::new()
+            } else {
+                reg.mark_interrupted(StopReason::Operator, message, &at, Some(job))
+            };
+            (stopped, reg.generation, pending)
         };
+        if !pending.is_empty() {
+            stopped.reason = Some(StopReason::Operator);
+            stopped.stopped_now = true;
+            self.record_stop(
+                StopReason::Operator,
+                message.to_owned(),
+                at,
+                generation,
+                Some(job),
+                pending,
+            );
+        }
+        Some(stopped)
+    }
+
+    /// Whether the script lifetime or its unregistered tickets have left the engine.
+    pub(crate) fn script_ended(&self, stopped: &ScriptStop) -> bool {
+        let reg = locked(&self.inner.registry);
+        stopped.tickets.iter().all(|id| !reg.live.contains_key(id))
+    }
+
+    /// Takes a reservation's stop authority before it leaves the caller.
+    pub(crate) fn job_stop_scope(&self, job: JobId) -> Option<JobStopScope> {
+        let ticket = locked(&self.inner.registry).jobs.get(&job)?.cell.id;
+        Some(JobStopScope { job, ticket })
+    }
+
+    /// A reservation may stop only the exact job lifetime that queued it.
+    pub(crate) fn stop_reserved_job(&self, scope: JobStopScope, message: &str) {
+        self.stop_scoped(
+            scope.job,
+            StopReason::CeilingReached,
+            message.to_owned(),
+            StopScope::LifeTicket(scope.ticket),
+        );
+    }
+
+    fn stop_scoped(
+        &self,
+        job: JobId,
+        reason: StopReason,
+        message: String,
+        scope: StopScope,
+    ) -> Option<StopRecord> {
+        let at = stamp(self.now());
+        let (generation, pending) = {
+            let reg = locked(&self.inner.registry);
+            let life = reg.jobs.get(&job);
+            let claimed = match (scope, life) {
+                (StopScope::AnyJob, None) => true,
+                (StopScope::Tracked, Some(life)) if life.claim_stop.is_none() => false,
+                (StopScope::LifeTicket(ticket), Some(life)) if life.cell.id != ticket => false,
+                (_, Some(life)) => life.claim_stop(reason, &message),
+                (_, None) => false,
+            };
+            if !claimed {
+                return None;
+            }
+            let pending = reg.mark_interrupted(reason, &message, &at, Some(job));
+            (reg.generation, pending)
+        };
+        Some(self.record_stop(reason, message, at, generation, Some(job), pending))
+    }
+
+    fn record_stop(
+        &self,
+        reason: StopReason,
+        message: String,
+        at: String,
+        generation: u64,
+        job: Option<JobId>,
+        pending: Vec<(Arc<Cell>, PendingInterrupt)>,
+    ) -> StopRecord {
         // Every ticket is cancelled; internal work is not reported.
-        let cancelled: Vec<Cancelled> = cells
-            .iter()
-            .filter_map(|c| c.cancel(reason, message, &at).filter(|_| !c.work.internal))
+        let cancelled: Vec<Cancelled> = pending
+            .into_iter()
+            .map(|(cell, marked)| cell.notify(marked))
+            .filter(|cancelled| !cancelled.work.internal)
             .collect();
         tracing::warn!(
             reason = reason.as_str(),
@@ -721,7 +957,7 @@ impl StopController {
         );
         let record = StopRecord {
             reason,
-            message: message.to_owned(),
+            message,
             at,
             generation,
             job,
@@ -760,7 +996,7 @@ impl StopController {
             drop(seen);
             if fresh { latched.as_ref() } else { None }
         };
-        fresh.map(|stop| self.halt(StopReason::of_gate_stop(stop), &stop.refusal.line(), None))
+        fresh.map(|stop| self.stop(StopReason::of_gate_stop(stop), stop.refusal.line()))
     }
 
     /// The latched pass stop, as status shows it.
@@ -923,9 +1159,16 @@ pub struct Ticket {
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        locked(&self.controller.inner.registry)
-            .live
-            .remove(&self.cell.id);
+        let mut reg = locked(&self.controller.inner.registry);
+        reg.live.remove(&self.cell.id);
+        if let Some(job) = self.cell.work.job
+            && reg
+                .jobs
+                .get(&job)
+                .is_some_and(|life| life.cell.id == self.cell.id)
+        {
+            reg.jobs.remove(&job);
+        }
     }
 }
 
@@ -956,6 +1199,9 @@ impl Ticket {
             return Err(interruption);
         }
         if self.controller.generation() != self.cell.generation {
+            if let Some(interruption) = self.cell.interrupted() {
+                return Err(interruption);
+            }
             // Defensive: a stop moved the generation without reaching this
             // cell (it cannot, the registry lock orders them).
             let last = locked(&self.controller.inner.history).back().cloned();
@@ -963,7 +1209,9 @@ impl Ticket {
                 || (StopReason::Operator, String::new(), String::new()),
                 |r| (r.reason, r.message, r.at),
             );
-            self.cell.cancel(reason, &message, &at);
+            if let Some(marked) = self.cell.mark_interrupted(reason, &message, &at) {
+                self.cell.notify(marked);
+            }
             return Err(self.cell.interrupted().unwrap_or_else(|| Interruption {
                 reason,
                 message,
@@ -1004,6 +1252,27 @@ impl Ticket {
         };
         drop(state);
         f(&interruption);
+    }
+
+    /// Binds the life ticket to the job's terminal state. The claim runs
+    /// under the registry lock and may only update the terminal state.
+    pub(crate) fn bind_job_end(&self, claim: ClaimJobStop) {
+        let job = self
+            .cell
+            .work
+            .job
+            .expect("a job life ticket carries its job id");
+        let mut reg = locked(&self.controller.inner.registry);
+        if let Some(interruption) = self.cell.interrupted() {
+            claim(interruption.reason, &interruption.message);
+        }
+        reg.jobs.insert(
+            job,
+            JobLife {
+                cell: Arc::clone(&self.cell),
+                claim_stop: Some(claim),
+            },
+        );
     }
 
     /// Resolves when a stop reaches this work (module docs, step 3),

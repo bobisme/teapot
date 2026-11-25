@@ -782,7 +782,7 @@ fn a_job_at_its_ceiling_is_stopped_and_other_work_is_not() {
         let job = JobId(4);
         let in_job = world
             .stop
-            .admit(Work::new(WorkKind::Job, "scan").in_job(job))
+            .admit_untracked_job(job, Work::new(WorkKind::Job, "script"))
             .expect("admit");
         let other = world
             .stop

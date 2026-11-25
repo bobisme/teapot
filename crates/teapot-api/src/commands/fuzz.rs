@@ -206,7 +206,8 @@ pub struct FuzzStartArgs {
     /// Fuzz step N of this macro: the steps before it run first in the job
     /// (binding the values step N needs), step N's request is the one varied,
     /// and those values are substituted into each sent request. The target is
-    /// not given with `--macro`.
+    /// not given with `--macro`. A macro run waits even without `--wait`.
+    /// If the caller disconnects, the run stops.
     #[serde(default, rename = "macro")]
     pub macro_name: Option<String>,
     /// With `--macro`: the step whose request is fuzzed (from 1).
@@ -228,7 +229,7 @@ pub struct FuzzStartArgs {
     #[serde(default)]
     pub rate: Option<u32>,
     /// Wait for the run to end and print its result (Ctrl-C stops the
-    /// waiting, not the run: `teapot fuzz stop` stops it).
+    /// run).
     #[serde(default)]
     pub wait: bool,
     /// Show the positions, the request count and the units left under the
@@ -492,8 +493,8 @@ impl Command for FuzzStart {
     )
     .about(
         "Starts a job (`jobs list`; kind `fuzz`) that sends the request of a captured flow again and again with a payload \
-         written at each position you choose, and returns its job id at once; it runs in the engine. --wait follows it to \
-         the end; Ctrl-C stops the waiting, not the run (`teapot fuzz stop`). Positions: --at (repeat it for more: `query:id`, \
+         written at each position you choose. An ordinary run starts in the engine and returns its job id at once. \
+         --wait follows it to the end; Ctrl-C stops the run while waiting; `teapot fuzz stop` stops a detached run. Positions: --at (repeat it for more: `query:id`, \
          `json:user.role`, `header:X-Api`, `cookie:sid`, `path:2`, `class:query,body`, `all`) writes the \
          payload through the point writer, which escapes only what the location cannot carry (a space in a query, a quote in JSON) \
          and never touches `%` or `+`; or --raw-file FILE, a request template whose `§...§` pairs are the positions, written exactly as \
@@ -525,7 +526,7 @@ impl Command for FuzzStart {
          each one carries fresh single-use tokens. --macro-each once (default) runs the earlier steps once and again \
          whenever step N's answer class differs from the one the first request saw (an expired value); request runs \
          them again for every tested request. An earlier step that changes state needs --methods all, the same as a \
-         state-changing base request. Needs a running engine.",
+         state-changing base request. A macro run always waits for its result. Ctrl-C stops a macro run even without --wait. Needs a running engine.",
     )
     .mutating()
     .sends()

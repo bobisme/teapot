@@ -321,8 +321,7 @@ fn esc_on_the_note_hangs_up_says_what_it_means_and_shows_no_answer() {
             "{text}"
         );
 
-        // A job started with --wait: the note says the job goes on and how
-        // to stop it; Esc ends only the waiting.
+        // A job started with --wait ends when Esc hangs up the caller.
         run_line(&mut sim, "scan start --wait");
         assert!(
             engine.until(|s| s.waiting == 1),
@@ -337,7 +336,10 @@ fn esc_on_the_note_hangs_up_says_what_it_means_and_shows_no_answer() {
         assert!(sim.model().waits().settle(GUARD), "the wait ended");
         tick(&mut sim);
         let text = sim.screen(LARGE.0, LARGE.1).text();
-        assert!(text.contains("stopped waiting; the scan goes on"), "{text}");
+        assert!(
+            text.contains("stopped waiting; the scan was ended with it"),
+            "{text}"
+        );
         assert_eq!(engine.sent("scan.stop"), 0, "nothing stopped the scan");
         assert_eq!(engine.sent("stop"), 0);
     });
@@ -358,14 +360,16 @@ fn each_waiting_command_says_what_ending_its_wait_means() {
         ("fuzz.start", "fuzz run"),
     ] {
         let esc = note(command, json!({"wait": true})).expect("a note");
-        assert!(esc.contains(&format!("the {noun} goes on")), "{esc}");
-        assert!(esc.contains("Ctrl+x"), "{esc}");
+        assert!(esc.contains(&format!("end the {noun}")), "{esc}");
     }
-    // These run inside the wait in the engine: they end with it, and say so.
-    let fuzz_macro = note("fuzz.start", json!({"wait": true, "macro": "login"})).expect("a note");
+    let fuzz_macro = note("fuzz.start", json!({"macro": "login"})).expect("a note");
     assert!(fuzz_macro.contains("end the fuzz run"), "{fuzz_macro}");
+    assert!(note("fuzz.start", json!({"macro": "login", "dry_run": true})).is_none());
     let compare = note("authz.compare", json!({"wait": true})).expect("a note");
-    assert!(compare.contains("end the comparison"), "{compare}");
+    assert!(
+        compare.contains("the comparison keeps running"),
+        "{compare}"
+    );
     // bn-3li3: a read that waits for the lead rules changes nothing.
     let leads = note("leads.list", json!({"wait": true})).expect("a note");
     assert!(leads.contains("nothing changes"), "{leads}");

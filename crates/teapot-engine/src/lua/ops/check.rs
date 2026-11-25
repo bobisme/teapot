@@ -430,15 +430,6 @@ pub fn active_calls_of(job: crate::stop::JobId) -> usize {
     calls().values().filter(|a| a.run.job.id() == job).count()
 }
 
-/// The scan job the active call of Lua job `job` runs in, while it is
-/// registered (bn-8gw9): the runner admits the call's stop-path work in that
-/// job, so a check run is the scan's work, stopped with it and listed
-/// under it, not a job of its own.
-#[must_use]
-pub(crate) fn scan_job_of(job: JobId) -> Option<crate::stop::JobId> {
-    active(job).map(|a| a.run.job.id())
-}
-
 /// bn-34w5: the `not-in-check` refusal of an active check's direct send.
 ///
 /// `Some` when Lua job `job` runs an active check's `run(ctx)` and
@@ -496,18 +487,14 @@ pub fn not_in_check(api: &str) -> OpError {
 
 /// Takes the call out of the registry and cancels its Lua job, when
 /// [`run_active`] returns or its future is dropped.
-struct Registered<'a> {
+struct Registered {
     id: JobId,
-    engine: &'a EngineCtx,
-    done: bool,
+    child: Option<super::super::ParentedJob>,
 }
 
-impl Drop for Registered<'_> {
+impl Drop for Registered {
     fn drop(&mut self) {
         calls().remove(&self.id);
-        if !self.done {
-            self.engine.lua.cancel_job(self.id);
-        }
     }
 }
 
@@ -535,11 +522,7 @@ pub async fn run_active(cx: &Cx, engine: &EngineCtx, run: ActiveRun) -> ActiveOu
         state: Mutex::new(RunState::default()),
     });
     calls().insert(id, Arc::clone(&registered));
-    let mut guard = Registered {
-        id,
-        engine,
-        done: false,
-    };
+    let mut guard = Registered { id, child: None };
     let (tx, mut rx) = oneshot::channel::<JobResult>();
     let job = Job {
         id,
@@ -549,11 +532,13 @@ pub async fn run_active(cx: &Cx, engine: &EngineCtx, run: ActiveRun) -> ActiveOu
             let _ = tx.send_blocking(result);
         }),
     };
-    let result = match engine.lua.submit(job) {
+    let result = match engine.lua.submit_in_job(registered.run.job.id(), job) {
         Err(error) => Err(error),
-        Ok(()) => rx.recv(cx).await.unwrap_or(Err(JobError::Cancelled)),
+        Ok(child) => {
+            guard.child = Some(child);
+            rx.recv(cx).await.unwrap_or(Err(JobError::Cancelled))
+        }
     };
-    guard.done = true;
     drop(guard);
     let mut st = state(&registered);
     // bn-2evr: Lua hands the host a raised table as its text only. A run that

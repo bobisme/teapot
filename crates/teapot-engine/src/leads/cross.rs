@@ -47,11 +47,18 @@
 //! | candidates kept per script | [`MAX_CANDIDATES`] 256 | counted in `dropped.urls` |
 //! | scripts waiting to be judged | [`MAX_PENDING`] 64 | the oldest is dropped, its candidates counted in `dropped.urls` |
 //! | scripts judged per run | [`MAX_JUDGED`] 8, each at most 256 site-map lookups | the rest wait |
-//! | endpoints tracked | [`MAX_ENDPOINTS`] 2,000 | counted in `dropped.endpoints` |
+//! | endpoints tracked | [`MAX_ENDPOINTS`] 2,000 | oldest single-session endpoint evicted, or counted in `dropped.endpoints` |
 //! | parameters per endpoint | [`MAX_PARAMS`] 32 | counted in `dropped.params` |
 //! | sessions per parameter | [`MAX_SESSIONS`] 8 | counted in `dropped.sessions` |
 //! | values per session and parameter | [`MAX_VALUES`] 8 (their hashes) | counted in `dropped.values` |
 //! | leads raised per run | [`MAX_RAISE`] 64 | the rest wait for the next run |
+//!
+//! Multi-session endpoints are protected from eviction. If all 2,000 slots
+//! are protected, later endpoints are dropped and counted: multi-session
+//! traffic can pin the table. `teapot leads status` reports the current
+//! engine's tracked, single-session, evicted and dropped counts. The counts
+//! start at zero on restart and are recomputed from stored flows. The status
+//! exposes only aggregate counts.
 //!
 //! Each flow row is read once per engine start: the cursor is in memory, and
 //! a lead already in the store (by its merge key) is not raised again, so a
@@ -144,7 +151,7 @@ const SCRIPT_LIST: &[&str] = &[
 /// What a run did not do because of a bound: counted, never silent.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Dropped {
-    /// Endpoints past [`MAX_ENDPOINTS`].
+    /// Admission attempts dropped when every slot was protected at [`MAX_ENDPOINTS`].
     pub endpoints: u64,
     /// Parameters past [`MAX_PARAMS`].
     pub params: u64,
@@ -158,8 +165,8 @@ pub struct Dropped {
 }
 
 impl Dropped {
-    const fn add(&mut self, other: Self) {
-        self.endpoints += other.endpoints;
+    /// Endpoint drops are already recorded by `track_endpoint`.
+    const fn add_non_endpoint(&mut self, other: Self) {
         self.params += other.params;
         self.sessions += other.sessions;
         self.values += other.values;
@@ -184,6 +191,8 @@ pub struct Outcome {
     pub known: usize,
     /// New leads the leads engine dropped at its own cap.
     pub capped: usize,
+    /// Single-session endpoints evicted to admit new endpoints.
+    pub evicted_endpoints: u64,
     /// What the bounds dropped in this run.
     pub dropped: Dropped,
 }
@@ -261,6 +270,14 @@ impl Values {
 struct Tracked {
     endpoint: Endpoint,
     params: BTreeMap<(&'static str, String), Values>,
+    /// None after a second session has been observed; such entries are protected.
+    single_session: Option<SingleSession>,
+}
+
+#[derive(Debug)]
+struct SingleSession {
+    name: String,
+    last_flow: FlowId,
 }
 
 #[derive(Debug, Default)]
@@ -273,6 +290,9 @@ struct State {
     /// of theirs still waiting to be judged ([`Cross::settled`]).
     settled: u64,
     endpoints: HashMap<String, Tracked>,
+    /// One entry per single-session endpoint, ordered by most recent flow.
+    single_lru: BTreeSet<(u64, String)>,
+    evicted_endpoints: u64,
     /// `(shape key, location, name)` whose values changed since they were
     /// last judged.
     dirty: BTreeSet<(String, &'static str, String)>,
@@ -286,6 +306,19 @@ struct State {
 pub struct Cross {
     project: ProjectDir,
     state: Mutex<State>,
+}
+
+/// A value-free snapshot of endpoint admission since this worker started.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CapacityStatus {
+    /// Endpoint shapes currently tracked.
+    pub tracked: usize,
+    /// Tracked shapes eligible for eviction.
+    pub single_session: usize,
+    /// Single-session shapes evicted to make room.
+    pub evicted: u64,
+    /// Admission attempts dropped because all tracked shapes were protected.
+    pub dropped: u64,
 }
 
 impl std::fmt::Debug for Cross {
@@ -440,13 +473,26 @@ impl Cross {
         self.lock().totals
     }
 
+    /// A consistent, value-free snapshot of the capacity counters.
+    #[must_use]
+    pub fn capacity_status(&self) -> CapacityStatus {
+        let state = self.lock();
+        CapacityStatus {
+            tracked: state.endpoints.len(),
+            single_session: state.single_lru.len(),
+            evicted: state.evicted_endpoints,
+            dropped: state.totals.endpoints,
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Runs both rules on what is new, and hands the leads to `leads`
     /// (module docs, "Where it runs" and "Cost of one run"). `scope`: only
-    /// flows in scope count. Nothing is sent.
+    /// flows in scope count. Nothing is sent. Completed rows and their
+    /// bound losses are retained even when the run returns an error.
     ///
     /// # Errors
     ///
@@ -463,10 +509,7 @@ impl Cross {
         reader.set_scope(scope);
         let result = step(&mut state, &reader, leads);
         state.reader = Some(reader);
-        let out = result?;
-        state.totals.add(out.dropped);
-        drop(state);
-        Ok(out)
+        result
     }
 }
 
@@ -483,7 +526,11 @@ fn step(state: &mut State, reader: &FlowReader, leads: &Leads) -> Result<Outcome
         .map_err(|e| text(&e))?;
     let bound = u64::try_from(bound).unwrap_or(0);
     let newest = u64::try_from(newest).unwrap_or(0);
-    walk(state, reader, bound, &mut out)?;
+    let walk_result = walk(state, reader, bound, &mut out);
+    // The walk retains completed rows even when a later read fails. Keep
+    // their losses under the same lock before returning or judging leads.
+    state.totals.add_non_endpoint(out.dropped);
+    walk_result?;
     let caught_up = state.cursor >= bound && bound >= newest;
     raise_sessions(state, reader, leads, &mut out)?;
     judge_bundles(state, reader, leads, caught_up, &mut out)?;
@@ -583,8 +630,10 @@ fn walk(
             session_flow(state, reader, row, flow, session, &mut nodes, out)?;
         }
         if row.script {
-            script_flow(state, reader, row, flow, out)?;
+            script_flow(state, reader, row, flow, out);
         }
+        // A failed read of a later row must not replay an admission or touch.
+        state.cursor = flow.0;
     }
     state.cursor = reached;
     Ok(())
@@ -635,6 +684,60 @@ fn node_of(
     rows.next().transpose().map_err(|e| text(&e))
 }
 
+/// Admit or touch an endpoint in logarithmic time and bounded space.
+fn track_endpoint(
+    state: &mut State,
+    key: &str,
+    endpoint: &Endpoint,
+    session: &str,
+    flow: FlowId,
+    out: &mut Outcome,
+) -> bool {
+    if let Some(tracked) = state.endpoints.get_mut(key) {
+        if let Some(single) = &mut tracked.single_session {
+            state
+                .single_lru
+                .remove(&(single.last_flow.0, key.to_owned()));
+            if single.name == session {
+                single.last_flow = flow;
+                state.single_lru.insert((flow.0, key.to_owned()));
+            } else {
+                tracked.single_session = None;
+            }
+        }
+        return true;
+    }
+    if state.endpoints.len() >= MAX_ENDPOINTS {
+        let Some((_, victim)) = state.single_lru.pop_first() else {
+            out.dropped.endpoints += 1;
+            state.totals.endpoints += 1;
+            return false;
+        };
+        if let Some(old) = state.endpoints.remove(&victim) {
+            for (location, name) in old.params.keys() {
+                state
+                    .dirty
+                    .remove(&(victim.clone(), *location, name.clone()));
+            }
+        }
+        out.evicted_endpoints += 1;
+        state.evicted_endpoints += 1;
+    }
+    state.endpoints.insert(
+        key.to_owned(),
+        Tracked {
+            endpoint: endpoint.clone(),
+            params: BTreeMap::new(),
+            single_session: Some(SingleSession {
+                name: session.to_owned(),
+                last_flow: flow,
+            }),
+        },
+    );
+    state.single_lru.insert((flow.0, key.to_owned()));
+    true
+}
+
 /// Records the parameters of one session's flow.
 fn session_flow(
     state: &mut State,
@@ -683,18 +786,9 @@ fn session_flow(
     let Some(Some(endpoint)) = nodes.get(&key) else {
         return Ok(());
     };
-    if !state.endpoints.contains_key(&key) {
-        if state.endpoints.len() >= MAX_ENDPOINTS {
-            out.dropped.endpoints += 1;
-            return Ok(());
-        }
-        state.endpoints.insert(
-            key.clone(),
-            Tracked {
-                endpoint: endpoint.clone(),
-                params: BTreeMap::new(),
-            },
-        );
+    // The fallible row reads are complete before admission mutates state.
+    if !track_endpoint(state, &key, endpoint, session, flow, out) {
+        return Ok(());
     }
     let Some(tracked) = state.endpoints.get_mut(&key) else {
         return Ok(());
@@ -748,16 +842,10 @@ fn session_flow(
 }
 
 /// Notes the endpoints a script names, to judge them later.
-fn script_flow(
-    state: &mut State,
-    reader: &FlowReader,
-    row: &Row,
-    flow: FlowId,
-    out: &mut Outcome,
-) -> Result<(), CrossError> {
+fn script_flow(state: &mut State, reader: &FlowReader, row: &Row, flow: FlowId, out: &mut Outcome) {
     let host = host_for_url(&row.host);
     let Ok(base) = Url::parse(&format!("{}://{host}:{}{}", row.scheme, row.port, row.path)) else {
-        return Ok(());
+        return;
     };
     out.bodies += 1;
     let read = BodyRead {
@@ -765,16 +853,16 @@ fn script_flow(
         max_bytes: MAX_SCRIPT_BYTES.min(MAX_BODY_READ),
     };
     let Ok(Some(got)) = reader.read_body(flow, MessageKind::Response, read) else {
-        return Ok(());
+        return;
     };
     let script = String::from_utf8_lossy(&got.bytes);
     let (candidates, dropped) = candidates_of(&base, &script);
     out.dropped.urls += dropped;
     if candidates.is_empty() {
-        return Ok(());
+        return;
     }
     let Some(input) = Input::from_url(row.method.as_bytes(), &base) else {
-        return Ok(());
+        return;
     };
     let shape = shape::analyze(&input).shape;
     let endpoint = Endpoint {
@@ -796,7 +884,6 @@ fn script_flow(
         candidates,
         dropped,
     });
-    Ok(())
 }
 
 /// The endpoints of `base`'s own origin that `script` names, as site-map
@@ -1097,6 +1184,111 @@ mod tests {
     use std::fmt::Write as _;
 
     use super::*;
+
+    #[test]
+    fn endpoint_capacity_evicts_oldest_single_and_protects_multiple_sessions() {
+        let endpoint = Endpoint {
+            shape_key: String::new(),
+            scheme: "https".into(),
+            host: "example.com".into(),
+            port: 443,
+            method: "GET".into(),
+            template: "/".into(),
+        };
+        let mut state = State::default();
+        let mut out = Outcome::default();
+        for i in 0..MAX_ENDPOINTS {
+            assert!(track_endpoint(
+                &mut state,
+                &i.to_string(),
+                &endpoint,
+                "a",
+                FlowId(u64::try_from(i).expect("index fits") + 1),
+                &mut out
+            ));
+        }
+        // Touch the oldest and protect the next oldest with a second session.
+        assert!(track_endpoint(
+            &mut state,
+            "0",
+            &endpoint,
+            "a",
+            FlowId(2001),
+            &mut out
+        ));
+        assert!(track_endpoint(
+            &mut state,
+            "1",
+            &endpoint,
+            "b",
+            FlowId(2002),
+            &mut out
+        ));
+        state
+            .endpoints
+            .get_mut("2")
+            .expect("tracked")
+            .params
+            .insert(("query", "p".to_owned()), Values::default());
+        let victim_param = ("2".to_owned(), "query", "p".to_owned());
+        state.dirty.insert(victim_param.clone());
+        assert!(track_endpoint(
+            &mut state,
+            "new",
+            &endpoint,
+            "a",
+            FlowId(2003),
+            &mut out
+        ));
+        assert!(!state.endpoints.contains_key("2"));
+        assert!(!state.dirty.contains(&victim_param));
+        assert!(state.endpoints.contains_key("0") && state.endpoints.contains_key("1"));
+        assert_eq!((out.evicted_endpoints, out.dropped.endpoints), (1, 0));
+        assert_eq!(state.endpoints.len(), MAX_ENDPOINTS);
+        assert_eq!(state.single_lru.len(), MAX_ENDPOINTS - 1);
+
+        // A flood of second sessions makes every slot protected. New shapes
+        // are then dropped rather than evicting evidence of multiple sessions.
+        let keys: Vec<_> = state.endpoints.keys().cloned().collect();
+        for (offset, key) in keys.into_iter().enumerate() {
+            assert!(track_endpoint(
+                &mut state,
+                &key,
+                &endpoint,
+                "b",
+                FlowId(2004 + u64::try_from(offset).expect("index fits")),
+                &mut out
+            ));
+        }
+        assert!(state.single_lru.is_empty());
+        for (flow, session) in [(4004, "a"), (4005, "b")] {
+            assert!(!track_endpoint(
+                &mut state,
+                "overflow",
+                &endpoint,
+                session,
+                FlowId(flow),
+                &mut out
+            ));
+        }
+        assert_eq!((out.evicted_endpoints, out.dropped.endpoints), (1, 2));
+        assert_eq!(state.endpoints.len(), MAX_ENDPOINTS);
+        assert_eq!(state.evicted_endpoints, 1);
+        assert_eq!(state.totals.endpoints, 2);
+        let cross = Cross {
+            project: ProjectDir::new("."),
+            state: Mutex::new(state),
+        };
+        assert_eq!(
+            cross.capacity_status(),
+            CapacityStatus {
+                tracked: MAX_ENDPOINTS,
+                single_session: 0,
+                evicted: 1,
+                dropped: 2,
+            }
+        );
+    }
 
     #[test]
     fn words_only_prefixes() {

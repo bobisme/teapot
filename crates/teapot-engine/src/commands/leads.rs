@@ -54,10 +54,10 @@ use std::time::Duration;
 use teapot_api::commands::leads::{
     DEFAULT_LIMIT, LeadDetail, LeadDismissal, LeadDismissed, LeadEndpoint, LeadListRow, LeadPoint,
     LeadPromoted, LeadsDismiss, LeadsDismissArgs, LeadsList, LeadsListArgs, LeadsListed,
-    LeadsPromote, LeadsPromoteArgs, LeadsShow, LeadsShowArgs, MAX_FLOWS, MAX_LIMIT, MAX_TEXT,
-    WAIT_DEFAULT_SECS, WAIT_MAX_SECS,
+    LeadsPromote, LeadsPromoteArgs, LeadsShow, LeadsShowArgs, LeadsStatus, LeadsStatusResult,
+    MAX_FLOWS, MAX_LIMIT, MAX_TEXT, WAIT_DEFAULT_SECS, WAIT_MAX_SECS,
 };
-use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply};
+use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, NoArgs, Reply};
 use teapot_core::filter::error::nearest;
 use teapot_core::findings::{DismissScope, LeadState, PointRef};
 use teapot_store::annotate::Connection;
@@ -848,6 +848,45 @@ async fn promote_reply(
 }
 
 // ---- Handlers -------------------------------------------------------------------
+
+fn status_result(
+    follower: String,
+    capacity: Option<crate::leads::cross::CapacityStatus>,
+) -> LeadsStatusResult {
+    LeadsStatusResult {
+        follower,
+        endpoints_tracked: capacity.map(|c| c.tracked),
+        endpoints_limit: crate::leads::cross::MAX_ENDPOINTS,
+        endpoints_single_session: capacity.map(|c| c.single_session),
+        endpoints_evicted: capacity.map(|c| c.evicted),
+        endpoints_dropped: capacity.map(|c| c.dropped),
+        saturation_policy: "drop-new-endpoints".to_owned(),
+    }
+}
+
+impl Handler<Offline> for LeadsStatus {
+    fn run(
+        _: &Offline,
+        _: NoArgs,
+    ) -> impl Future<Output = Result<Reply<LeadsStatusResult>, CommandError>> + Send {
+        ready(Ok(Reply::new(status_result(
+            "not-running".to_owned(),
+            None,
+        ))))
+    }
+}
+
+impl Handler<EngineCtx> for LeadsStatus {
+    fn run(
+        ctx: &EngineCtx,
+        _: NoArgs,
+    ) -> impl Future<Output = Result<Reply<LeadsStatusResult>, CommandError>> + Send {
+        ready(Ok(Reply::new(status_result(
+            ctx.passive.status().state,
+            ctx.passive.cross_capacity(),
+        ))))
+    }
+}
 
 impl Handler<Offline> for LeadsList {
     fn run(

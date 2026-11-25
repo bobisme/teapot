@@ -35,7 +35,8 @@
 //! Without `--wait` the job starts and the command answers at once with the
 //! job id (`jobs list` follows it, `authz matrix` reads its rows as they are
 //! stored, one flow at a time). With `--wait` it answers when the job ends,
-//! with one row per flow and session.
+//! with up to 2,000 stored rows, one per flow and session. Ctrl-C ends the
+//! wait and the comparison keeps running in the engine.
 //!
 //! # Exit codes
 //!
@@ -145,8 +146,9 @@ pub struct AuthzCompareArgs {
     /// The job's request budget; default `[jobs] max-requests`.
     #[serde(default)]
     pub max_requests: Option<u64>,
-    /// Answer when the job ends, with every row; without it the command
-    /// answers at once with the job id.
+    /// Answer when the job ends with up to 2,000 stored rows. Without it
+    /// the command answers at once with the job id. Ctrl-C ends the wait
+    /// and the job keeps running.
     #[serde(default)]
     pub wait: bool,
     /// Count the flows, the requests and the units left; send nothing.
@@ -291,8 +293,9 @@ impl Command for AuthzCompare {
          By default only GET and HEAD go out and nothing asks for a confirmation: the level-2 line below is about `--methods all` only, \
          which sends state-changing requests again (off a terminal it needs --yes; the confirmation says how many are sent per session). Each flow costs 2 units plus one per session; --dry-run prints that count beside the \
          units left and sends nothing; --max-requests is the job's budget. \
-         Without --wait it answers at once with the job id; with --wait it answers when the job ends, one line per flow and session with the class, \
-         status, length and, for same and different, the `teapot flows diff` command. Results are stored for `authz matrix`; \
+         Without --wait it answers at once with the job id. With --wait it answers when the job ends with up to 2,000 stored rows, one per flow and session with the class, \
+         status, length and, for same and different, the `teapot flows diff` command. Ctrl-C ends the wait; the comparison keeps running. \
+         Results are stored for `authz matrix`; \
          rows hold codes, statuses and lengths, never response text or a credential value. \
          Exit 0 whatever the classes; exit 2 with --wait when the job was stopped; exit 4 when the run is refused. Needs a running engine.",
     )

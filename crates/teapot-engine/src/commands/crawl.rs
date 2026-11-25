@@ -733,8 +733,14 @@ fn start_error(e: &crate::jobs::StartError) -> CommandError {
 
 /// Starts the job from a task of the engine's runtime and answers its id
 /// (module docs).
-async fn spawn(ctx: &EngineCtx, prepared: Prepared, cx: &Cx) -> Result<u64, CommandError> {
-    let (tx, mut rx) = oneshot::channel::<Result<u64, CommandError>>();
+async fn spawn(
+    ctx: &EngineCtx,
+    prepared: Prepared,
+    cx: &Cx,
+    wait: bool,
+) -> Result<(u64, Option<crate::jobs::WaitOwner>), CommandError> {
+    let (tx, mut rx) =
+        oneshot::channel::<Result<(u64, Option<crate::jobs::WaitOwner>), CommandError>>();
     let jobs = ctx.jobs.clone();
     let sender = ctx.sessions.clone();
     let scope = ctx.scope.clone();
@@ -766,7 +772,8 @@ async fn spawn(ctx: &EngineCtx, prepared: Prepared, cx: &Cx) -> Result<u64, Comm
             first.started = Some(stamp(clock.now_utc()));
             first.units_left = allocator.left();
             let live = Live::register(id, first);
-            let _ = tx.send_blocking(Ok(id));
+            let owner = wait.then(|| crate::jobs::WaitOwner::new(&jobs, job.id()));
+            let _ = tx.send_blocking(Ok((id, owner)));
             let env = CrawlEnv {
                 sender: &sender,
                 scope: &scope,
@@ -1006,7 +1013,7 @@ async fn start(ctx: &EngineCtx, args: CrawlStartArgs) -> Result<Reply<CrawlRepor
     })?;
     let advice = prepared.advice.clone();
     let max_time = prepared.stored.settings.max_time_secs;
-    let id = spawn(ctx, prepared, &cx).await?;
+    let (id, mut owner) = spawn(ctx, prepared, &cx, args.wait).await?;
     let mut notes = advice;
     if args.wait {
         let dir: ProjectDir = existing(ctx)?;
@@ -1024,6 +1031,11 @@ async fn start(ctx: &EngineCtx, args: CrawlStartArgs) -> Result<Reply<CrawlRepor
     // is readable (bn-2tqj), so the row is there; the live-report fallback
     // that covered an unwritten row is gone (it could only hide a real
     // store error now).
+    // The bounded wait may return while the crawl is still running; the
+    // engine retains it as the command prepares its result.
+    if let Some(owner) = &mut owner {
+        owner.disarm();
+    }
     let report = report_of(ctx, id)?;
     if args.wait && report.reason.as_deref() == Some("session-logged-out") {
         let evidence = report.logged_out.as_ref().map_or_else(String::new, |l| {

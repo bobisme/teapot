@@ -7,9 +7,9 @@
                                                │
     ┌Waiting for a job─────────────────────────────────────────────────────┐
     │ waiting for the scan to end                                          │
-    │ The scan runs as a job in the engine; its result opens when it ends. │
-    │ Esc: stop waiting; the scan goes on (Ctrl+x stops every job, x in    │
-    │ the Jobs view stops one).                                            │
+    │ The scan runs while this wait is open; its result opens when it      │
+    │ ends.                                                                │
+    │ Esc: stop waiting and end the scan.                                  │
     │ Enter: keep waiting in the background; the answer opens when it      │
     │ comes.                                                               │
     │                                                                      │

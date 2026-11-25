@@ -1,0 +1,16 @@
+---
+source: crates/teapot/tests/cli/m5_guide.rs
+expression: body
+---
+{
+  "advice": [],
+  "leads": {
+    "endpoints_dropped": 0,
+    "endpoints_evicted": 0,
+    "endpoints_limit": 2000,
+    "endpoints_single_session": 0,
+    "endpoints_tracked": 0,
+    "follower": "running",
+    "saturation_policy": "drop-new-endpoints"
+  }
+}

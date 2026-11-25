@@ -95,8 +95,7 @@
 //!   is cancelled.
 //! - **Ceiling reached**: the reservation fails with hallpass's refusal
 //!   message, exit 4, reason `ceiling-reached`; for a job's draw
-//!   ([`Draw::in_job`]) the job is stopped with
-//!   [`StopController::stop_job`].
+//!   ([`Draw::in_job`]) the live job is stopped.
 //! - Spends run on the spend thread ([`thread`]), never on an async worker.
 //!
 //! Remaining units (what the ledger has left under the total loaded at
@@ -148,7 +147,7 @@ pub use thread::SpendThread;
 use crate::clock::SharedClock;
 use crate::gate::Gate;
 use crate::gate::watch::{self, Recheck};
-use crate::stop::{JobId, StopController, StopReason, StopRefused};
+use crate::stop::{JobId, JobStopScope, StopController, StopReason, StopRefused};
 
 /// The hallpass counter teapot spends.
 pub const COUNTER: &str = "requests";
@@ -196,7 +195,7 @@ impl Origin {
 pub struct Draw {
     /// Units wanted, all or none.
     pub units: u64,
-    /// The job, if any: an exhausted ceiling stops it.
+    /// The job, if any: an exhausted ceiling stops its live registration.
     pub job: Option<JobId>,
 }
 
@@ -500,7 +499,7 @@ impl Meter {
     /// blocks as needed (module docs). Runs on the spend thread, or on the
     /// caller in [`SpendOn::Caller`]. On success the `n` units are handed
     /// out; on failure nothing is.
-    pub(crate) fn fill(&self, n: u64, job: Option<JobId>) -> Result<(), AllocError> {
+    pub(crate) fn fill(&self, n: u64, job: Option<JobStopScope>) -> Result<(), AllocError> {
         let _one_at_a_time = locked(&self.spending);
         let mut claimed = 0;
         let result = self.fill_claiming(n, &mut claimed);
@@ -509,8 +508,7 @@ impl Meter {
             Err(ref error) => {
                 self.book().unclaim(claimed);
                 if let (AllocError::CeilingReached { message }, Some(job)) = (error, job) {
-                    self.stop
-                        .stop_job(job, StopReason::CeilingReached, message.clone());
+                    self.stop.stop_reserved_job(job, message);
                 }
             }
         }
@@ -901,13 +899,16 @@ impl Allocator {
         if n == 0 || meter.book().take(n) {
             return Ok(granted());
         }
+        // The worker may outlive its caller. Bind any ceiling stop to the
+        // job's life ticket before handing off the reservation.
+        let job = draw.job.and_then(|job| meter.stop.job_stop_scope(job));
         let Some(thread) = thread else {
-            return meter.fill(n, draw.job).map(|()| granted());
+            return meter.fill(n, job).map(|()| granted());
         };
         let (tx, mut rx) = oneshot::channel();
         thread.submit(thread::Job::Fill(thread::Request {
             wanted: n,
-            job: draw.job,
+            job,
             reply: tx,
         }))?;
         match rx.recv(cx).await {

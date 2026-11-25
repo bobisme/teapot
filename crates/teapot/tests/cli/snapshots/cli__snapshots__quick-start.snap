@@ -87,6 +87,7 @@ Commands:
   teapot leads list              List leads, ranked: what to look at next, with the command that follows it up
   teapot leads promote           Promote a lead to a finding, with your note
   teapot leads show              Show one lead: where, why it ranks, its flows and the command that follows it up
+  teapot leads status            Show cross-flow endpoint capacity and admission counters
   teapot lua eval                Run a Lua chunk once in the running engine and print what it returns
   teapot macros check            Check a macro against its recorded responses, sending nothing
   teapot macros create           Write a macro from captured flows
