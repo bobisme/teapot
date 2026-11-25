@@ -15,9 +15,7 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::pin::pin;
 use std::sync::{Arc, mpsc};
-use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use asupersync::Cx;
@@ -47,7 +45,7 @@ use teapot_lab::peer::Peer;
 use teapot_lab::pki::{LabPki, Variant};
 use teapot_lab::vnet::{NetStream, VirtualNet};
 use teapot_lua::access::ScriptStore;
-use teapot_lua::handoff::{HookOutcome, HookReply};
+use teapot_lua::handoff::HookOutcome;
 use teapot_store::backup::GcGate;
 use teapot_store::blob::BlobConfig;
 use teapot_store::budget::{CaptureHandle, CaptureSupervisor, SupervisorParts, SystemProbes};
@@ -59,7 +57,7 @@ use teapot_store::writer::WriterConfig;
 use teapot_testbed::endpoints::websocket::{encode_frame, parse_frame};
 use time::OffsetDateTime;
 
-use crate::lua_stage::{HANG_GUARD, ScriptHost, on_runtime};
+use crate::lua_stage::{HANG_GUARD, ScriptHost, on_runtime, wait_for_hook};
 
 const PROXY: &str = "127.0.0.1:8080";
 const ORIGIN: &str = "192.0.2.10:80";
@@ -94,7 +92,7 @@ struct Frozen(Arc<Lua>);
 
 impl HookService for Frozen {
     fn call<'a>(&'a self, cx: &'a Cx, request: HookRequest) -> HookFuture<'a> {
-        let reply = wait_frozen(self.0.hook().call(cx, request));
+        let reply = wait_for_hook(&self.0, cx, request);
         Box::pin(std::future::ready(reply))
     }
 
@@ -110,22 +108,6 @@ impl HookService for Frozen {
             .recv_timeout(HANG_GUARD)
             .expect("the hook thread never answered");
         done(outcome);
-    }
-}
-
-fn wait_frozen(call: impl Future<Output = HookReply>) -> HookReply {
-    let mut call = pin!(call);
-    let mut poll = Context::from_waker(Waker::noop());
-    let began = std::time::Instant::now();
-    loop {
-        if let Poll::Ready(reply) = call.as_mut().poll(&mut poll) {
-            return reply;
-        }
-        assert!(
-            began.elapsed() < HANG_GUARD,
-            "the hook thread never answered"
-        );
-        std::thread::sleep(Duration::from_micros(20));
     }
 }
 

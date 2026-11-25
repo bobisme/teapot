@@ -57,8 +57,8 @@ use teapot_store::config::lua::LuaConfig;
 
 use crate::lua_edit::RESPONSE;
 use crate::lua_stage::{
-    APP, APP_IP, HANG_GUARD, ScriptHost, Setup, Waiting, get, has_tag, head_of, on_runtime,
-    run_limited, scope, send, sock,
+    APP, APP_IP, Blocker, HANG_GUARD, HeldHook, ScriptHost, Setup, Waiting, get, has_tag, head_of,
+    on_runtime, run_limited, scope, send, sock, wait_for_thread,
 };
 
 // ---- the harness ------------------------------------------------------------------
@@ -182,36 +182,6 @@ impl Host {
 impl Drop for Host {
     fn drop(&mut self) {
         self.lua.stop();
-    }
-}
-
-/// Blocks the hook thread (a work item stuck in a native call, as a
-/// blocking call from a script would be) until dropped or released.
-struct Blocker(Option<mpsc::Sender<()>>);
-
-impl Blocker {
-    fn hold(lua: &Lua) -> Self {
-        let (release, wait) = mpsc::channel::<()>();
-        let (entered, on_thread) = mpsc::channel::<()>();
-        let work: Work = Box::new(move |_, _| {
-            let _ = entered.send(());
-            let _ = wait.recv();
-        });
-        assert!(lua.hook().try_run(work).is_ok(), "the blocker was queued");
-        on_thread
-            .recv_timeout(HANG_GUARD)
-            .expect("the hook thread took the blocker");
-        Self(Some(release))
-    }
-
-    fn release(&mut self) {
-        self.0.take();
-    }
-}
-
-impl Drop for Blocker {
-    fn drop(&mut self) {
-        self.release();
     }
 }
 
@@ -969,65 +939,63 @@ fn a_hook_thread_stuck_in_a_native_call_is_detached_at_stop_and_stop_returns() {
     blocker.release();
 }
 
-/// bn-2k43: while `Lua::stop` waits on a hook thread stuck in a native
-/// call, the runtime's only worker is free: a ticker task on the same
-/// one-worker runtime advances (counted, not timed), it is still ticking
-/// when stop returns, and stop has finished (hook thread `Detached`, the
-/// states stopped) before the awaiting task goes on.
+/// bn-2k43: a held stop operation lets work run on the only lab worker.
+/// Releasing the stop then detaches a hook stuck in its native call.
 #[test]
 fn stop_with_a_stuck_hook_thread_does_not_hold_the_runtime_worker() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Waker};
 
-    const TICKS: usize = 20;
+    use teapot_lab::driver::Lab;
+
+    const TICKS: u32 = 20;
     let host = Host::load(&[("a-fine", FINE)], &tight());
     let mut blocker = Blocker::hold(&host.lua);
-    let runtime = asupersync::runtime::RuntimeBuilder::new()
-        .worker_threads(1)
-        .build()
-        .expect("runtime");
-    let ticks = Arc::new(AtomicUsize::new(0));
-    let quit = Arc::new(AtomicBool::new(false));
     let lua = Arc::clone(&host.lua);
-    let (at_stop_end, ticked_while_stopping) = runtime.block_on({
-        let ticks = Arc::clone(&ticks);
-        let quit = Arc::clone(&quit);
-        async move {
-            let cx = asupersync::Cx::current().expect("cx");
-            let ticker = {
-                let ticks = Arc::clone(&ticks);
-                let quit = Arc::clone(&quit);
-                cx.spawn(move |tcx| async move {
-                    while !quit.load(Ordering::SeqCst) {
-                        asupersync::time::sleep(tcx.now(), Duration::from_millis(1)).await;
-                        ticks.fetch_add(1, Ordering::SeqCst);
-                    }
-                })
-                .expect("ticker")
-            };
-            let mut ticker = ticker;
-            // The ticker has started before stop begins.
-            while ticks.load(Ordering::SeqCst) < 1 {
-                asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
-            }
-            let before = ticks.load(Ordering::SeqCst);
-            let began = Instant::now();
-            let stopping = Arc::clone(&lua);
-            teapot_engine::lua::stop_off_worker(&cx, move || stopping.stop()).await;
-            // A hang guard only (rule 11): the bound is about 3 s.
-            assert!(began.elapsed() < HANG_GUARD, "stop outran its bound");
-            let after = ticks.load(Ordering::SeqCst);
-            // Stop has finished: the hook thread is gone (detached).
-            assert_eq!(lua.hook().stop(), StopOutcome::AlreadyStopped);
-            quit.store(true, Ordering::SeqCst);
-            let _ = ticker.join(&cx).await;
-            (after, after - before)
-        }
+    Lab::new("lua stop off worker").run(10, move |cx| async move {
+        let (release, wait) = mpsc::channel::<()>();
+        let (entered, active) = mpsc::channel();
+        let lab_thread = std::thread::current().id();
+        let stopping = Arc::clone(&lua);
+        let mut stop = pin!(teapot_engine::lua::stop_off_worker(&cx, move || {
+            assert_ne!(
+                std::thread::current().id(),
+                lab_thread,
+                "stop ran on the lab worker"
+            );
+            entered.send(()).expect("signal stop entry");
+            wait.recv().expect("release the stop");
+            stopping.stop();
+        }));
+
+        assert!(
+            stop.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending(),
+            "stop must yield the worker"
+        );
+        active
+            .recv_timeout(HANG_GUARD)
+            .expect("the stop entered its hold");
+        let before = cx.now();
+        let mut ticker = cx
+            .spawn(|tcx| async move {
+                for _ in 0..TICKS {
+                    asupersync::time::sleep(tcx.now(), Duration::from_millis(1)).await;
+                }
+            })
+            .expect("ticker");
+        ticker
+            .join(&cx)
+            .await
+            .expect("ticker advanced while stop waited");
+        wait_for_thread(stop, || release.send(()).expect("release stop"), "Lua stop");
+        let after = cx.now();
+
+        assert_eq!(lua.hook().stop(), StopOutcome::AlreadyStopped);
+        assert_eq!(after.duration_since(before), u64::from(TICKS) * 1_000_000);
     });
-    assert!(
-        ticked_while_stopping >= TICKS,
-        "the ticker advanced only {ticked_while_stopping} times while stop waited \
-         (a blocked worker would not tick at all); total {at_stop_end}"
-    );
     blocker.release();
 }
 
@@ -1042,35 +1010,24 @@ fn stop_with_a_stuck_hook_thread_does_not_hold_the_runtime_worker() {
 #[allow(clippy::too_many_lines, reason = "one scenario, step by step")]
 fn fifty_matching_flows_behind_a_stuck_hook_each_wait_one_deadline_and_only_the_staller_is_disabled()
  {
-    let marks = tempfile::tempdir().expect("tempdir");
-    let go = marks.path().join("go");
-    let stall = format!(
-        "local t = require('teapot')\nt.on('request', function(flow)\n  while not io.open({}) do end\nend)\n",
-        lua_path(&go)
-    );
+    const STALL: &str =
+        "local t = require('teapot')\nt.on('request', function()\n  teapot_lab_hold()\nend)";
     let zfine = "local t = require('teapot')\nt.on('request', function(flow)\n  flow.request.headers:set('X-Fine', '1')\nend)\n";
     let deadline = Duration::from_millis(100);
     let host = ScriptHost::load_with(
-        &[("astall", &stall), ("zfine", zfine)],
+        &[("astall", STALL), ("zfine", zfine)],
         LuaConfig {
             hook_deadline: deadline,
             hook_instructions: u64::MAX,
             ..LuaConfig::default()
         },
     );
-    // Put the thread in the staller first (a real-time flow that times out),
-    // so every lab flow below finds it held.
+    // The native entry hands the turn to the lab. The hook stays held
+    // independently of how quickly the real thread runs.
+    let hold = HeldHook::install(&host.lua);
     std::thread::scope(|s| {
         s.spawn(|| exchanges(&host.lua, &[REQUEST.to_vec()], RESPONSE));
-        wait_until("the staller to hold the thread", || {
-            // The staller is the first user script: after the bundled ones.
-            host.lua
-                .scripts()
-                .table
-                .running_script()
-                .and_then(|at| usize::try_from(at).ok())
-                == Some(teapot_lua::loader::bundled::ALL.len())
-        });
+        hold.wait_entered();
     });
     let setup = Setup {
         pass: false,
@@ -1151,10 +1108,13 @@ fn fifty_matching_flows_behind_a_stuck_hook_each_wait_one_deadline_and_only_the_
     // The thread is let go: the staller's call ends, and the 50 calls
     // queued behind it drain (each answers late; the staller, disabled
     // meanwhile, is skipped in them: bn-2eis).
-    std::fs::write(&go, "").expect("go");
-    wait_until("the queue to drain", || {
-        host.lua.scripts().table.running_script().is_none() && host.lua.hook().late_replies() >= 51
-    });
+    drop(hold);
+    drop(Blocker::hold(&host.lua));
+    assert!(host.lua.scripts().table.running_script().is_none());
+    assert!(
+        host.lua.hook().late_replies() >= 51,
+        "the held calls drained"
+    );
     let (ran, net) = run_limited(
         32,
         &Setup {
@@ -2043,9 +2003,7 @@ fn a_check_job_stuck_in_a_huge_compile_ends_with_an_error_and_the_next_job_runs(
 mod ws {
     use std::future::Future;
     use std::net::SocketAddr;
-    use std::pin::pin;
     use std::sync::{Arc, mpsc};
-    use std::task::{Context, Poll, Waker};
     use std::time::Duration;
 
     use asupersync::Cx;
@@ -2071,7 +2029,7 @@ mod ws {
     use teapot_lab::peer::Peer;
     use teapot_lab::vnet::{NetStream, VirtualNet};
     use teapot_lua::access::ScriptStore;
-    use teapot_lua::handoff::{HookOutcome, HookReply};
+    use teapot_lua::handoff::HookOutcome;
     use teapot_store::backup::GcGate;
     use teapot_store::blob::BlobConfig;
     use teapot_store::budget::{CaptureHandle, CaptureSupervisor, SupervisorParts, SystemProbes};
@@ -2082,7 +2040,7 @@ mod ws {
     use teapot_testbed::endpoints::websocket::{encode_frame, parse_frame};
     use time::OffsetDateTime;
 
-    use crate::lua_stage::{HANG_GUARD, ScriptHost};
+    use crate::lua_stage::{HANG_GUARD, ScriptHost, wait_for_hook};
 
     const PROXY: &str = "127.0.0.1:8080";
     const ORIGIN: &str = "192.0.2.10:80";
@@ -2105,7 +2063,7 @@ mod ws {
 
     impl HookService for Frozen {
         fn call<'a>(&'a self, cx: &'a Cx, request: HookRequest) -> HookFuture<'a> {
-            let reply = wait_frozen(self.0.hook().call(cx, request));
+            let reply = wait_for_hook(&self.0, cx, request);
             Box::pin(std::future::ready(reply))
         }
 
@@ -2121,22 +2079,6 @@ mod ws {
                 rx.recv_timeout(HANG_GUARD)
                     .expect("the hook thread answered"),
             );
-        }
-    }
-
-    fn wait_frozen(call: impl Future<Output = HookReply>) -> HookReply {
-        let mut call = pin!(call);
-        let mut poll = Context::from_waker(Waker::noop());
-        let began = std::time::Instant::now();
-        loop {
-            if let Poll::Ready(reply) = call.as_mut().poll(&mut poll) {
-                return reply;
-            }
-            assert!(
-                began.elapsed() < HANG_GUARD,
-                "the hook thread never answered"
-            );
-            std::thread::sleep(Duration::from_micros(20));
         }
     }
 

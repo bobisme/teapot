@@ -23,8 +23,8 @@ use teapot_lua::error::body_not_read;
 use teapot_store::config::lua::LuaConfig;
 
 use crate::lua_stage::{
-    APP, APP_IP, STAGING, STAGING_IP, ScriptHost, Setup, THIRD_IP, Waiting, get, has_tag, head_of,
-    header, post, run_limited, scope, send, sock,
+    APP, APP_IP, HeldHook, STAGING, STAGING_IP, ScriptHost, Setup, THIRD_IP, Waiting, get, has_tag,
+    head_of, header, post, run_limited, scope, send, sock,
 };
 
 fn setup(host: &ScriptHost) -> Setup<'_> {
@@ -457,6 +457,7 @@ end)
 #[test]
 fn a_headers_hook_is_held_to_the_instruction_limit_and_the_deadline() {
     const SPIN: &str = "local t = require('teapot')\nt.on('request_headers', { filter = 'path:/spin' }, function(flow)\n  flow.request.headers:set('X-Spun', '1')\n  while true do end\nend)\n";
+    const HELD: &str = "local t = require('teapot')\nt.on('request_headers', { filter = 'path:/spin' }, function(flow)\n  flow.request.headers:set('X-Spun', '1')\n  teapot_lab_hold()\nend)";
     // The instruction limit: the hook fails, the flow goes on unedited.
     let host = ScriptHost::load(&[("spin", SPIN)]);
     let (ran, net) = run_limited(6, &setup(&host), None, |_cx, net| async move {
@@ -474,20 +475,21 @@ fn a_headers_hook_is_held_to_the_instruction_limit_and_the_deadline() {
         "the failing hook's own edits are not kept"
     );
 
-    // The deadline: no instruction limit, the engine's own caller.
+    // The deadline: hold the hook after its edit, using the engine's caller.
     let deadline = Duration::from_millis(100);
     let host = ScriptHost::load_with(
-        &[("spin", SPIN)],
+        &[("spin", HELD)],
         LuaConfig {
             hook_deadline: deadline,
             hook_instructions: u64::MAX,
             ..LuaConfig::default()
         },
     );
+    let hold = HeldHook::install(&host.lua);
     let (ran, _net) = run_limited(
         7,
         &Setup {
-            waiting: Waiting::Real,
+            waiting: Waiting::Held(&hold),
             ..setup(&host)
         },
         None,
