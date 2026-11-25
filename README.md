@@ -139,6 +139,28 @@ teapot teaches its own use:
 
 Only test systems you are allowed to test.
 
+### HTTP/1 wire fidelity
+
+Normal HTTP/1 forwarding and parsed replay serialize each head, including
+unedited heads. The writer trims leading and trailing spaces and tabs from
+header values and writes `name: value`, with one space after the colon even
+for an empty value. Retained fields keep their order, casing and duplicates.
+The relay rejects obsolete request header folding and replaces each permitted
+response fold with one space, preserving other interior value bytes,
+including non-UTF-8 bytes. It rewrites routing, hop-by-hop and framing fields
+for the next hop.
+A buffered body's length determines the `Content-Length` when one is sent.
+
+The proxy records received head bytes within capture limits and records the
+serialized heads separately. For byte-level HTTP/1 requests, use
+`teapot requests send --raw-file ./request.http https://app.example.test`
+or `teapot flows replay FLOW_ID --raw-file ./request.http`. Both write the
+supplied request bytes directly, subject to the originated-send gate. To
+resend a reconstructible stored request, use `teapot flows replay FLOW_ID
+--as-sent`. It uses the stored upstream form when available, or the received
+form otherwise. Chunked and incomplete captures, imports, and
+clearance-bound flows are ineligible for exact stored replay.
+
 ## What keeps it inside the lines
 
 - **Scope.** teapot sends or edits a request only toward a host in scope. A

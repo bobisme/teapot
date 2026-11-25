@@ -11,8 +11,9 @@
 //! - `flow.response`: status, reason, version, `headers`, `trailers`, the
 //!   body and its readers, timing. `nil` when no response has arrived.
 //! - `headers`: `:get`, `:get_all`, `:has`, `:count`, `:names`, `:iter()`,
-//!   `pairs()` and `#`; names and values are exact bytes in wire order, with
-//!   casing and duplicates kept.
+//!   `pairs()` and `#`; parsed names and values are byte strings in wire
+//!   order, with casing and duplicates kept. HTTP/1 parsing removes edge
+//!   spaces and tabs from the values.
 //!
 //! Every byte string is a Lua string: binary safe, never converted lossily.
 //! Nothing here interprets captured data as anything but data: bodies and

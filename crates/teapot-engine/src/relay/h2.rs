@@ -1,5 +1,5 @@
-//! Each intercepted HTTP/2 stream runs the ordinary exchange and HTTP/1
-//! upstream connector. One connection owner drives and writes all frames.
+//! Each intercepted HTTP/2 stream runs the ordinary exchange and upstream
+//! connector. One connection owner drives and writes all client frames.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::{Future, poll_fn};
@@ -20,8 +20,9 @@ use teapot_core::codec::head::{Head, MessageKind, ParsedBy, Refusal, StartLine, 
 use teapot_core::codec::limits::Limits as CodecLimits;
 use teapot_core::codec::reader::{MessageReader, Step};
 use teapot_core::flow::{
-    Completeness, ConnectionFacts, FlowState, Headers, HttpVersion, RequestLine, Scheme, WireBytes,
+    Completeness, ConnectionFacts, FlowState, Headers, HttpVersion, Scheme, WireBytes,
 };
+use teapot_core::http2_translate;
 use teapot_store::record::{BodyContent, MessageKind as RecordKind};
 
 use crate::dispatch::{ConnContext, Ended, Failure, TimeoutKind};
@@ -50,29 +51,6 @@ fn wire(block: &HeaderBlock) -> Vec<u8> {
     bytes
 }
 
-const fn connection_header(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"connection" | b"proxy-connection" | b"keep-alive" | b"transfer-encoding" | b"upgrade"
-    )
-}
-
-fn token_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^`_|~".contains(&b)
-}
-
-fn valid_field(name: &[u8], value: &[u8]) -> bool {
-    !name.is_empty()
-        && name
-            .iter()
-            .all(|&b| !b.is_ascii_uppercase() && token_byte(b))
-        && !value.iter().any(|&b| (b < b' ' && b != b'\t') || b == 0x7f)
-        && !matches!(value.first(), Some(b' ' | b'\t'))
-        && !matches!(value.last(), Some(b' ' | b'\t'))
-        && (name != b"te" || value.eq_ignore_ascii_case(b"trailers"))
-        && !connection_header(name)
-}
-
 struct RequestHead {
     head: Head,
     framing: Framing,
@@ -93,7 +71,6 @@ fn request_head(
     let mut host = None;
     let mut length = None;
     let mut fields = Headers::default();
-    let mut cookies = Vec::new();
     for (index, h) in headers.into_iter().enumerate() {
         let value = raw.field_value(index, &h);
         match h.name.as_str() {
@@ -101,7 +78,12 @@ fn request_head(
             ":path" if path.is_none() => path = Some(h.value),
             ":scheme" if scheme.is_none() => scheme = Some(h.value),
             ":authority" if named.is_none() => named = Some(h.value),
-            _ if !valid_field(h.name.as_bytes(), value) => return Err(invalid),
+            _ if !http2_translate::valid_field(h.name.as_bytes(), value)
+                || http2_translate::connection_field(h.name.as_bytes())
+                || (h.name == "te" && !value.eq_ignore_ascii_case(b"trailers")) =>
+            {
+                return Err(invalid);
+            }
             "host" if host.is_none() && value.is_ascii() => host = Some(h.value),
             "host" => return Err(invalid),
             "content-length" => {
@@ -111,24 +93,24 @@ fn request_head(
                 length = Some(h.value.parse::<u64>().map_err(|_| invalid)?);
                 fields.push(h.name, h.value);
             }
-            "cookie" => cookies.push(value.to_vec()),
             _ => fields.push(h.name.as_bytes(), value),
         }
     }
     let method = method.ok_or(invalid)?;
     let path = path.ok_or(invalid)?;
     let form = TargetForm::of(path.as_bytes());
-    if method.eq_ignore_ascii_case("CONNECT")
-        || !method.bytes().all(token_byte)
-        || method.is_empty()
-        || scheme.as_deref() != Some("https")
-        || !matches!(form, TargetForm::Origin | TargetForm::Asterisk)
-        || !form.suits(method.as_bytes())
-        || !path.bytes().all(|b| b.is_ascii_graphic() && b != b'#')
-    {
+    if scheme.as_deref() != Some("https") {
         return Err(invalid);
     }
     let named = named.as_deref().or(host.as_deref()).ok_or(invalid)?;
+    let (mut line, fields) = http2_translate::request_to_http1(
+        method.as_bytes(),
+        path.as_bytes(),
+        named.as_bytes(),
+        &fields,
+    )
+    .map_err(|_| invalid)?;
+    line.version = version();
     let requested = authority(named.as_bytes(), Scheme::Https).map_err(|_| invalid)?;
     let same = |raw: &[u8]| authority(raw, Scheme::Https).is_ok_and(|other| other == requested);
     if host.as_deref().is_some_and(|host| !same(host.as_bytes())) {
@@ -140,10 +122,6 @@ fn request_head(
         .is_some_and(|tunnel| !same(tunnel.as_bytes()))
     {
         return Err(ErrorCode::RefusedStream);
-    }
-    fields.push("host", named);
-    if !cookies.is_empty() {
-        fields.push("cookie", cookies.join(b"; ".as_slice()));
     }
     let ended = raw.frames().first().is_some_and(|f| f.flags() & 1 != 0);
     if ended && length.is_some_and(|n| n != 0) {
@@ -157,14 +135,7 @@ fn request_head(
     Ok(RequestHead {
         head: Head {
             kind: MessageKind::Request,
-            start: StartLine::Request {
-                line: RequestLine {
-                    method: WireBytes::from(method.as_bytes()),
-                    target: WireBytes::from(path.as_bytes()),
-                    version: version(),
-                },
-                form,
-            },
+            start: StartLine::Request { line, form },
             headers: fields,
             raw: wire(raw),
             anomalies: Vec::new(),
@@ -180,12 +151,7 @@ fn trailers(headers: Vec<Header>, raw: &HeaderBlock) -> Result<Trailers, ErrorCo
     let mut fields = Headers::default();
     for (index, h) in headers.into_iter().enumerate() {
         let value = raw.field_value(index, &h);
-        if !valid_field(h.name.as_bytes(), value)
-            || matches!(
-                h.name.as_str(),
-                "content-length" | "host" | "te" | "trailer"
-            )
-        {
+        if !http2_translate::valid_trailer(h.name.as_bytes(), value) {
             return Err(ErrorCode::ProtocolError);
         }
         fields.push(h.name.as_bytes(), value);
@@ -375,7 +341,8 @@ impl StreamExchange {
             }
             MessageEvent::End(end) => {
                 let fields = match end.trailers {
-                    Some(t) => response_headers(&t.headers)?,
+                    Some(t) => http2_translate::http1_fields(&t.headers, true)
+                        .map_err(|_| reset_error())?,
                     None => Headers::default(),
                 };
                 self.send(Output::End(fields)).await
@@ -478,38 +445,8 @@ impl StreamExchange {
 }
 
 fn response_headers(headers: &Headers) -> io::Result<Headers> {
-    let mut output = Headers::default();
-    let nominated: Vec<_> = headers
-        .get_all(b"connection")
-        .flat_map(|v| v.split(|&b| b == b','))
-        .map(<[u8]>::trim_ascii)
-        .collect();
-    for field in headers {
-        let lower = field.name().to_ascii_lowercase();
-        if connection_header(&lower)
-            || nominated
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case(&lower))
-        {
-            continue;
-        }
-        // Strip HTTP/1 optional whitespace only. Other control characters
-        // must remain visible to field validation.
-        let value = field.value();
-        let start = value
-            .iter()
-            .position(|b| !matches!(b, b' ' | b'\t'))
-            .unwrap_or(value.len());
-        let end = value
-            .iter()
-            .rposition(|b| !matches!(b, b' ' | b'\t'))
-            .map_or(start, |i| i + 1);
-        let value = &value[start..end];
-        if !valid_field(&lower, value) {
-            return Err(reset_error());
-        }
-        output.push(lower, value);
-    }
+    let mut output = http2_translate::http1_fields(headers, false).map_err(|_| reset_error())?;
+    output.remove_all(b"te");
     Ok(output)
 }
 

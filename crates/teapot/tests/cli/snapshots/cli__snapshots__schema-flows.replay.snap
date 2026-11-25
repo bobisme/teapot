@@ -10,7 +10,7 @@ expression: pretty(schema)
         "properties": {
           "as_sent": {
             "default": false,
-            "description": "Send the stored bytes exactly as they were sent, uncorrected (plan\n6.2). Not with edits or `--request`.",
+            "description": "Send the stored upstream bytes, or the received bytes if unavailable.\nRequires an exact stored request and takes no edits.",
             "type": "boolean"
           },
           "body": {

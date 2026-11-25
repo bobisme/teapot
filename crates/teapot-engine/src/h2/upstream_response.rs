@@ -6,6 +6,7 @@ use teapot_core::codec::chunked::Trailers;
 use teapot_core::codec::framing::{Framing, decide_response};
 use teapot_core::codec::head::{Head, MessageKind, ParsedBy, Refusal, StartLine};
 use teapot_core::flow::{Headers, HttpVersion, StatusLine, WireBytes};
+use teapot_core::http2_translate::{connection_field, valid_field, valid_trailer};
 
 use super::driver::HeaderBlock;
 use super::upstream::ResponseEvent;
@@ -48,10 +49,11 @@ impl Validator {
     pub fn trailers(&mut self, fields: Vec<Header>, raw: &HeaderBlock) -> Result<(), &'static str> {
         let mut trailers = Headers::default();
         for (index, field) in fields.into_iter().enumerate() {
-            if matches!(field.name.as_str(), "content-length" | "host") {
-                return Err("HTTP/2 response trailer contains framing fields");
+            let value = raw.field_value(index, &field);
+            if !valid_trailer(field.name.as_bytes(), value) {
+                return Err("invalid HTTP/2 response trailer");
             }
-            append(&mut trailers, &field, raw.field_value(index, &field))?;
+            trailers.push(field.name.as_bytes(), value);
         }
         if !self.head_seen || self.forbidden || self.trailers.is_some() {
             return Err("unexpected HTTP/2 response trailers");
@@ -91,58 +93,10 @@ impl Validator {
             return Err("HTTP/2 response repeated its final head");
         }
         self.head_seen = true;
-        let mut status = None;
-        let mut regular = Headers::default();
-        let mut declared = None;
-        for (index, field) in headers.into_iter().enumerate() {
-            let value = raw.field_value(index, &field);
-            match field.name.as_str() {
-                ":status"
-                    if status.is_none()
-                        && value.len() == 3
-                        && value.iter().all(u8::is_ascii_digit) =>
-                {
-                    status = field.value.parse::<u16>().ok();
-                }
-                "content-length" => {
-                    if declared.is_some()
-                        || value.is_empty()
-                        || !value.iter().all(u8::is_ascii_digit)
-                    {
-                        return Err("invalid HTTP/2 response Content-Length");
-                    }
-                    declared = Some(
-                        field
-                            .value
-                            .parse::<u64>()
-                            .map_err(|_| "invalid HTTP/2 response Content-Length")?,
-                    );
-                    append(&mut regular, &field, value)?;
-                }
-                _ => append(&mut regular, &field, value)?,
-            }
+        let (head, status, declared) = parse_head(headers, raw)?;
+        if !(200..=599).contains(&status) {
+            return Err("invalid HTTP/2 final status");
         }
-        let status = status
-            .filter(|s| (200..=599).contains(s))
-            .ok_or("invalid HTTP/2 response status")?;
-        let head = Head {
-            kind: MessageKind::Response,
-            start: StartLine::Response {
-                line: StatusLine {
-                    version: HttpVersion::from_bytes(b"HTTP/2"),
-                    status,
-                    reason: WireBytes::from(""),
-                },
-            },
-            headers: regular,
-            raw: raw
-                .frames()
-                .iter()
-                .flat_map(|f| f.bytes().iter().copied())
-                .collect(),
-            anomalies: Vec::new(),
-            parsed_by: ParsedBy::Scanner(Refusal::Version),
-        };
         if status == 204 && declared.is_some() {
             return Err("HTTP/2 response status forbids Content-Length");
         }
@@ -161,29 +115,84 @@ impl Validator {
         };
         Ok(ResponseEvent::Head(Box::new(head), framing))
     }
+
+    pub fn interim(
+        &self,
+        headers: Vec<Header>,
+        raw: &HeaderBlock,
+    ) -> Result<ResponseEvent, &'static str> {
+        let (head, status, declared) = parse_head(headers, raw)?;
+        if self.head_seen
+            || !(100..200).contains(&status)
+            || status == 101
+            || declared.is_some()
+            || raw
+                .frames()
+                .first()
+                .is_some_and(|frame| frame.flags() & 1 != 0)
+        {
+            return Err("invalid HTTP/2 informational response");
+        }
+        Ok(ResponseEvent::Interim(Box::new(head)))
+    }
 }
 
-pub(super) fn valid_field(name: &[u8], value: &[u8]) -> bool {
-    !name.is_empty()
-        && name.iter().copied().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || b"!#$%&'*+-.^_\x60|~".contains(&b)
-        })
-        && !value.iter().any(|&b| (b < b' ' && b != b'\t') || b == 0x7f)
-        && !matches!(value.first(), Some(b' ' | b'\t'))
-        && !matches!(value.last(), Some(b' ' | b'\t'))
+fn parse_head(
+    headers: Vec<Header>,
+    raw: &HeaderBlock,
+) -> Result<(Head, u16, Option<u64>), &'static str> {
+    let mut status = None;
+    let mut regular = Headers::default();
+    let mut declared = None;
+    for (index, field) in headers.into_iter().enumerate() {
+        let value = raw.field_value(index, &field);
+        match field.name.as_str() {
+            ":status"
+                if status.is_none() && value.len() == 3 && value.iter().all(u8::is_ascii_digit) =>
+            {
+                status = field.value.parse::<u16>().ok();
+            }
+            "content-length" => {
+                if declared.is_some() || value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
+                    return Err("invalid HTTP/2 response Content-Length");
+                }
+                declared = Some(
+                    field
+                        .value
+                        .parse::<u64>()
+                        .map_err(|_| "invalid HTTP/2 response Content-Length")?,
+                );
+                append(&mut regular, &field, value)?;
+            }
+            _ => append(&mut regular, &field, value)?,
+        }
+    }
+    let status = status.ok_or("invalid HTTP/2 response status")?;
+    let head = Head {
+        kind: MessageKind::Response,
+        start: StartLine::Response {
+            line: StatusLine {
+                version: HttpVersion::from_bytes(b"HTTP/2"),
+                status,
+                reason: WireBytes::from(""),
+            },
+        },
+        headers: regular,
+        raw: raw
+            .frames()
+            .iter()
+            .flat_map(|f| f.bytes().iter().copied())
+            .collect(),
+        anomalies: Vec::new(),
+        parsed_by: ParsedBy::Scanner(Refusal::Version),
+    };
+    Ok((head, status, declared))
 }
 
 fn append(headers: &mut Headers, field: &Header, value: &[u8]) -> Result<(), &'static str> {
     if !valid_field(field.name.as_bytes(), value)
-        || matches!(
-            field.name.as_str(),
-            "connection"
-                | "proxy-connection"
-                | "keep-alive"
-                | "transfer-encoding"
-                | "upgrade"
-                | "te"
-        )
+        || connection_field(field.name.as_bytes())
+        || field.name == "te"
     {
         return Err("invalid HTTP/2 response field");
     }

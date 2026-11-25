@@ -23,6 +23,7 @@ use asupersync::io::AsyncReadExt;
 use asupersync::time::sleep;
 use hallpass::StateDir;
 use teapot_api::registry::{CommandError, Exit};
+use teapot_core::codec::raw::exact_request;
 use teapot_core::flow::{
     Body, BodyRef, Completeness, Delivery, Destination, Flow, FlowId, FlowState, Headers,
     HttpVersion, Origin, Provenance, Request, RequestLine, Response, Scheme, Timing, WireBytes,
@@ -37,6 +38,7 @@ use teapot_engine::gate::{Gate, GateSettings, RelayPolicy};
 use teapot_engine::obs::counters::Counters;
 use teapot_engine::relay::http1::RelayParts;
 use teapot_engine::relay::loop_guard::OwnListeners;
+use teapot_engine::replay::raw::record_of;
 use teapot_engine::replay::{
     HOST_NONCANONICAL_TAG, Message, OUTCOME_UNKNOWN_TAG, Outcome, ReplayClient, ReplayParts,
     ReplaySettings, Send as Replay, SendError,
@@ -1035,9 +1037,68 @@ fn a_followed_redirect_is_a_new_checked_flow_whose_parent_is_the_redirect() {
 }
 
 #[test]
+fn parsed_replay_serializes_original_and_edited_headers() {
+    let captured = b"POST /replay HTTP/1.1\r\nHost: app.example.test\r\n\
+        x-Odd: \tfirst \t\r\nX-Empty:\r\nX-Blank: \t \r\nX-Odd: \xff\t second \t\r\n\
+        Content-Length: 2\r\n\r\n";
+    let ran = run(
+        27,
+        &Heads::default(),
+        Setup::bound(scope(&[APP])),
+        move |cx, ctl| async move {
+            let request = record_of(captured, OffsetDateTime::UNIX_EPOCH).request;
+            let replay = replay_of(request.clone(), Some(b"ok"), APP, None);
+            let original = ctl.client.send(&cx, &replay).await.expect("original");
+
+            let mut edited = request;
+            edited.headers.set(b"X-Empty", b" \tnew \t".to_vec());
+            let replay = replay_of(edited, Some(b"longer"), APP, original.hops[0].flow);
+            ctl.client.send(&cx, &replay).await.expect("edited");
+
+            let folded = record_of(
+                b"GET / HTTP/1.1\r\nHost: app.example.test\r\nX-Fold: one\r\n two\r\n\r\n",
+                OffsetDateTime::UNIX_EPOCH,
+            )
+            .request;
+            let replay = replay_of(folded, None, APP, None);
+            ctl.client
+                .send(&cx, &replay)
+                .await
+                .expect_err("folded request")
+        },
+    );
+    assert!(matches!(ran.out, SendError::Unsendable(_)));
+    let seen = ran.net.handle(sock(APP_IP, 80)).requests();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(ran.stored.len(), 2);
+    assert_eq!(
+        seen[0].head,
+        b"POST /replay HTTP/1.1\r\nHost: app.example.test\r\n\
+          x-Odd: first\r\nX-Empty: \r\nX-Blank: \r\nX-Odd: \xff\t second\r\nContent-Length: 2\r\n\r\n"
+    );
+    assert_eq!(
+        seen[1].head,
+        b"POST /replay HTTP/1.1\r\nHost: app.example.test\r\n\
+          x-Odd: first\r\nX-Empty: new\r\nX-Blank: \r\nX-Odd: \xff\t second\r\nContent-Length: 6\r\n\r\n"
+    );
+    assert_eq!(seen[0].body, b"ok");
+    assert_eq!(seen[1].body, b"longer");
+    for (index, wire) in seen.iter().enumerate() {
+        let flow = ran.stored.flow(index);
+        assert_eq!(flow.request.raw_head.0, captured);
+        let sent = flow.request_sent.as_ref().expect("sent head");
+        assert_eq!(sent.raw_head.0, wire.head);
+        let exact = exact_request(sent, ran.stored.body(index, MessageKind::RequestSent))
+            .expect("the sent head and body can be replayed exactly");
+        assert_eq!(exact, [wire.head.as_slice(), wire.body.as_slice()].concat());
+    }
+}
+
+#[test]
 fn raw_bytes_are_written_exactly_and_a_noncanonical_host_is_tagged() {
     let heads = Heads::default();
-    let exact: &[u8] = b"GET /raw HTTP/1.1\r\nHost: APP.example.test.\r\nX-Odd :  spaced\r\n\r\n";
+    let exact: &[u8] = b"GET /raw HTTP/1.1\r\nHost: APP.example.test.\r\n\
+        X-Odd :  spaced \t\r\nX-Empty:\r\nx-odd: \xff\t \r\nX-Fold: one\r\n two\r\n\r\n";
     let ran = run(
         25,
         &heads,

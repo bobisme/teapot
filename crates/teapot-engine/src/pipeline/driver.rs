@@ -91,8 +91,8 @@ use teapot_core::codec::event::Event;
 use teapot_core::codec::framing::Framing;
 use teapot_core::codec::head::{Head, HeadOverLimit};
 use teapot_core::codec::serialize::{
-    BodyWriter, Forwarding, Message, NextHop, OutFraming, Persistence, WrittenHead, write_buffered,
-    write_head,
+    BodyWriter, Forwarding, Message, NextHop, OutFraming, Persistence, Start, WrittenHead,
+    write_buffered, write_head,
 };
 use teapot_core::flow::{
     Body, Completeness, ConnectionFacts, Delivery, Destination, FlowState, Headers, HttpVersion,
@@ -322,8 +322,8 @@ enum Phase {
     RespFraming,
     /// bn-175c: the first body pieces held for the stages' prefix.
     RespPrefix(PrefixHold),
-    RespBuffer(BodyBuffer),
-    RespStream(BodyWriter),
+    RespBuffer(ResponseBuffer),
+    RespStream(ResponseStream),
     /// Held by a stage (bn-1he), waiting for [`Input::Decision`].
     Held(HeldAt),
     /// Waiting for a Lua hook call's reply (bn-39op), [`Input::HookReply`].
@@ -379,6 +379,19 @@ struct PrefixHold {
     held: usize,
 }
 
+#[derive(Debug)]
+struct ResponseBuffer {
+    body: BodyBuffer,
+    run_stages: bool,
+}
+
+#[derive(Debug)]
+struct ResponseStream {
+    writer: BodyWriter,
+    /// The last fixed-length octet is also the HTTP/1.0 completion signal.
+    held: Option<u8>,
+}
+
 /// Byte counts of one streamed body.
 #[derive(Debug, Clone, Copy, Default)]
 struct Streamed {
@@ -388,6 +401,14 @@ struct Streamed {
     observed: u64,
     /// Bytes captured (at most the cap).
     captured: u64,
+}
+
+impl Streamed {
+    const EMPTY: Self = Self {
+        from: 0,
+        observed: 0,
+        captured: 0,
+    };
 }
 
 /// One exchange through the pipeline (module docs).
@@ -424,6 +445,7 @@ pub struct Exchange {
     working_response: Option<Response>,
     response_framing: Option<Framing>,
     response_stream: Streamed,
+    response_sent_stream: Streamed,
     // Bookkeeping.
     tags: Vec<String>,
     /// bn-2iph: the classify stage's verdict on the response, if any.
@@ -480,22 +502,15 @@ impl Exchange {
             original_destination: None,
             destination: None,
             request_framing: None,
-            request_stream: Streamed {
-                from: 0,
-                observed: 0,
-                captured: 0,
-            },
+            request_stream: Streamed::EMPTY,
             request_done: false,
             sent_request: None,
             client_asked_close: false,
             received_response: None,
             working_response: None,
             response_framing: None,
-            response_stream: Streamed {
-                from: 0,
-                observed: 0,
-                captured: 0,
-            },
+            response_stream: Streamed::EMPTY,
+            response_sent_stream: Streamed::EMPTY,
             tags: Vec::new(),
             challenge: None,
             tags_sent: 0,
@@ -1616,10 +1631,10 @@ impl Exchange {
         match next {
             OnConnect::SendBuffered => {
                 let body = self.working_body.clone();
-                let trailers = working
-                    .trailers
-                    .as_ref()
-                    .filter(|t| self.h2_stream.is_some() && !t.is_empty());
+                let trailers = match self.upstream_trailers(working.trailers.as_ref(), true) {
+                    Ok(fields) => fields,
+                    Err(reason) => return self.unsendable_request(reason),
+                };
                 let framing = self.buffered_request_framing(&working);
                 let forwarding = Forwarding {
                     next_hop: self.parts.next_hop,
@@ -1637,7 +1652,7 @@ impl Exchange {
                     Ok(len) => len,
                     Err(e) => return self.unsendable_request(&e.to_string()),
                 };
-                if let Err(e) = writer.finish(trailers, &mut bytes) {
+                if let Err(e) = writer.finish(trailers.as_ref(), &mut bytes) {
                     return self.unsendable_request(&e.to_string());
                 }
                 let sent = sent_request(&working, &written, &bytes[..head_len], now, true);
@@ -1651,7 +1666,7 @@ impl Exchange {
                         MessageKind::RequestSent,
                         body,
                         Completeness::Complete,
-                        trailers.cloned(),
+                        trailers,
                     );
                     self.capture(CaptureEvent::Body(Box::new(record)));
                 }
@@ -1724,21 +1739,28 @@ impl Exchange {
             }
             Event::End(end) => {
                 let mut bytes = Vec::new();
-                let trailers = end.trailers.as_ref().map(|t| t.headers.clone());
-                if writer.finish(trailers.as_ref(), &mut bytes).is_err() {
+                let received = end.trailers.as_ref().map(|t| &t.headers);
+                let sent = match self.upstream_trailers(received, false) {
+                    Ok(fields) => fields,
+                    Err(reason) => {
+                        self.close_streamed_request(Completeness::Interrupted, received, None);
+                        return self.unsendable_request(reason);
+                    }
+                };
+                if writer.finish(sent.as_ref(), &mut bytes).is_err() {
                     return self.interrupt("the request body did not fit its framing".to_owned());
                 }
                 if self.h2_upstream {
-                    self.out.push(Action::FinishUpstreamH2(trailers.clone()));
+                    self.out.push(Action::FinishUpstreamH2(sent.clone()));
                 } else {
                     self.write_upstream(bytes, 0..0);
                 }
                 self.request_done = true;
-                self.close_streamed_request(Completeness::Complete, trailers.as_ref());
+                self.close_streamed_request(Completeness::Complete, received, sent.as_ref());
                 self.phase = Phase::RespHead;
             }
             Event::Malformed(malformed) => {
-                self.close_streamed_request(Completeness::Interrupted, None);
+                self.close_streamed_request(Completeness::Interrupted, None, None);
                 let text = format!(
                     "{}, after part of it was forwarded",
                     request_malformed_text(&malformed)
@@ -1746,7 +1768,7 @@ impl Exchange {
                 self.refuse_request(400, "Bad Request", FlowState::Malformed, &text);
             }
             Event::Interrupted(_) => {
-                self.close_streamed_request(Completeness::Interrupted, None);
+                self.close_streamed_request(Completeness::Interrupted, None, None);
                 self.finish(
                     FlowState::Interrupted,
                     Some("the client closed inside the request body".to_owned()),
@@ -1769,13 +1791,35 @@ impl Exchange {
         }
     }
 
-    fn close_streamed_request(&mut self, completeness: Completeness, trailers: Option<&Headers>) {
+    fn upstream_trailers(
+        &self,
+        trailers: Option<&Headers>,
+        buffered: bool,
+    ) -> Result<Option<Headers>, &'static str> {
+        if self.h2_stream.is_none() {
+            return Ok(if buffered { None } else { trailers.cloned() });
+        }
+        trailers
+            .map(|fields| teapot_core::http2_translate::http1_fields(fields, true))
+            .transpose()
+            .map(|fields| fields.filter(|fields| !fields.is_empty()))
+    }
+
+    fn close_streamed_request(
+        &mut self,
+        completeness: Completeness,
+        received: Option<&Headers>,
+        sent: Option<&Headers>,
+    ) {
         let now = self.now();
         if let Some(received) = self.received.as_mut() {
             received.timing.body_done = Some(now);
         }
         let stream = self.request_stream;
-        for kind in [MessageKind::Request, MessageKind::RequestSent] {
+        for (kind, trailers) in [
+            (MessageKind::Request, received),
+            (MessageKind::RequestSent, sent),
+        ] {
             let record = streamed_record(kind, stream, completeness, now, trailers.cloned());
             self.capture(CaptureEvent::Body(Box::new(record)));
         }
@@ -1791,7 +1835,7 @@ impl Exchange {
         }
         // A final response before the upload ended: stop forwarding the
         // request; neither connection can be reused.
-        self.close_streamed_request(Completeness::Interrupted, None);
+        self.close_streamed_request(Completeness::Interrupted, None, None);
         self.client_asked_close = true;
         self.response_head(event);
     }
@@ -1892,7 +1936,20 @@ impl Exchange {
                 advertised_length: None,
             },
         };
-        let written = Message::of_head(head).and_then(|m| write_head(&m, &forwarding, &mut bytes));
+        let mut line = head
+            .start
+            .status_line()
+            .cloned()
+            .expect("informational status line");
+        if self.h2_upstream {
+            line.version = HttpVersion::Http11;
+        }
+        let message = Message {
+            start: Start::Response(&line),
+            headers: &head.headers,
+            anomalies: &head.anomalies,
+        };
+        let written = write_head(&message, &forwarding, &mut bytes);
         if written.is_err() {
             self.bad_gateway(
                 FlowState::Malformed,
@@ -1900,7 +1957,8 @@ impl Exchange {
             );
             return false;
         }
-        self.write_client(bytes);
+        // An informational head leaves room for a final local response.
+        self.out.push(Action::WriteClient(bytes));
         true
     }
 
@@ -2033,19 +2091,54 @@ impl Exchange {
             }
             _ => BodyPlan::NoBody,
         };
-        match plan {
-            BodyPlan::NoBody | BodyPlan::Buffer => {
-                self.phase = Phase::RespBuffer(BodyBuffer::new(self.parts.limits.buffer_limit));
+        let run_stages = if let BodyPlan::Stream(reason) = plan {
+            if wants && reason != StreamReason::NoConsumer {
+                self.tag(BODY_STAGES_SKIPPED_TAG);
+                self.tag_response_streamed();
+                self.flush_tags();
             }
-            BodyPlan::Stream(reason) => {
-                if wants && reason != StreamReason::NoConsumer {
-                    self.tag(BODY_STAGES_SKIPPED_TAG);
-                    self.tag_response_streamed();
-                    self.flush_tags();
-                }
-                self.start_response_stream(&[]);
+            if !self.needs_h2_http10_buffer() {
+                return self.start_response_stream(&[]);
             }
-        }
+            false
+        } else {
+            true
+        };
+        self.phase = Phase::RespBuffer(ResponseBuffer {
+            body: BodyBuffer::new(self.parts.limits.buffer_limit),
+            run_stages,
+        });
+    }
+
+    fn h2_http10(&self) -> bool {
+        self.h2_upstream && is_http10(self.received.as_ref())
+    }
+
+    fn needs_h2_http10_buffer(&self) -> bool {
+        // An HTTP/1.0 EOF cannot distinguish successful close-delimited
+        // delivery from an upstream reset. A zero-length head is itself a
+        // completion signal. Both have to wait for a validated HTTP/2 end.
+        self.h2_http10() && !matches!(self.response_framing, Some(Framing::FixedLength(n)) if n > 0)
+    }
+
+    fn response_piece(
+        &self,
+        stream: &mut ResponseStream,
+        data: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<usize, teapot_core::codec::serialize::BodyError> {
+        let sent = if self.h2_http10()
+            && let Some(Framing::FixedLength(n)) = self.response_framing
+            && stream.writer.body_bytes().saturating_add(data.len() as u64) == n
+            && let Some((&last, prefix)) = data.split_last()
+        {
+            stream.held = Some(last);
+            prefix
+        } else {
+            data
+        };
+        stream.writer.write(sent, out)?;
+        Ok(sent.len())
     }
 
     fn stage_outcome_on_response(&mut self, outcome: StageOutcome) -> bool {
@@ -2143,7 +2236,11 @@ impl Exchange {
         self.project_upstream_h2_response(&mut working);
         let persistence = self.client_persistence();
         let framing = match self.response_framing {
-            Some(Framing::FixedLength(_)) if self.h2_upstream => OutFraming::Chunked,
+            Some(Framing::FixedLength(_))
+                if self.h2_upstream && !is_http10(self.received.as_ref()) =>
+            {
+                OutFraming::Chunked
+            }
             Some(Framing::FixedLength(n)) => OutFraming::Length(n),
             Some(Framing::Chunked) if !is_http10(self.received.as_ref()) => OutFraming::Chunked,
             Some(Framing::Chunked | Framing::UntilClose) => OutFraming::UntilClose,
@@ -2179,10 +2276,13 @@ impl Exchange {
             }
         };
         let sent = sent_response(&working, &written, &bytes, now, false);
-        let mut writer = BodyWriter::new(framing);
-        if !prefix.is_empty() && writer.write(prefix, &mut bytes).is_err() {
+        let mut stream = ResponseStream {
+            writer: BodyWriter::new(framing),
+            held: None,
+        };
+        let Ok(sent_len) = self.response_piece(&mut stream, prefix, &mut bytes) else {
             return self.interrupt("the response body did not fit its framing".to_owned());
-        }
+        };
         self.write_client(bytes);
         self.capture(CaptureEvent::ResponseHead(
             MessageKind::ResponseSent,
@@ -2191,20 +2291,37 @@ impl Exchange {
         // Even when empty: the first piece opens the body in the store, so a
         // body that gets no byte before the flow ends (or the engine stops)
         // is recorded as an interrupted empty body, not as none (bn-2xer).
-        self.stream_response_chunk(prefix);
-        self.phase = Phase::RespStream(writer);
+        self.stream_response_chunk(MessageKind::Response, prefix);
+        self.stream_response_chunk(MessageKind::ResponseSent, &prefix[..sent_len]);
+        self.phase = Phase::RespStream(stream);
     }
 
     // ----- response body phase --------------------------------------------------
 
-    fn response_buffer(&mut self, mut buffer: BodyBuffer, event: Event) {
+    fn response_buffer(&mut self, mut buffer: ResponseBuffer, event: Event) {
         match event {
             Event::BodyChunk(data) => {
-                if buffer.push(&data).is_ok() {
+                if buffer.body.push(&data).is_ok() {
                     self.phase = Phase::RespBuffer(buffer);
+                } else if self.needs_h2_http10_buffer() {
+                    let mut record = self.buffered_record(
+                        MessageKind::Response,
+                        buffer.body.as_bytes(),
+                        Completeness::Interrupted,
+                        None,
+                    );
+                    record.observed_len = Some(
+                        (buffer.body.as_bytes().len() as u64).saturating_add(data.len() as u64),
+                    );
+                    self.capture(CaptureEvent::Body(Box::new(record)));
+                    self.bad_gateway(
+                        FlowState::Interrupted,
+                        "the HTTP/2 response exceeded the HTTP/1.0 buffering limit".to_owned(),
+                    );
                 } else {
-                    let mut prefix = buffer.into_bytes();
+                    let mut prefix = buffer.body.into_bytes();
                     self.response_stream.from = prefix.len() as u64;
+                    self.response_sent_stream.from = self.response_stream.from;
                     prefix.extend_from_slice(&data);
                     if self.parts.stages.wants_response_body() {
                         self.tag(BODY_STAGES_SKIPPED_TAG);
@@ -2214,11 +2331,11 @@ impl Exchange {
                     self.start_response_stream(&prefix);
                 }
             }
-            Event::End(end) => self.response_buffered_end(buffer.into_bytes(), &end),
+            Event::End(end) => self.response_buffered_end(buffer, &end),
             Event::Malformed(malformed) => {
                 let record = self.buffered_record(
                     MessageKind::Response,
-                    buffer.as_bytes(),
+                    buffer.body.as_bytes(),
                     Completeness::Interrupted,
                     None,
                 );
@@ -2229,7 +2346,7 @@ impl Exchange {
             Event::Interrupted(_) => {
                 let record = self.buffered_record(
                     MessageKind::Response,
-                    buffer.as_bytes(),
+                    buffer.body.as_bytes(),
                     Completeness::Interrupted,
                     None,
                 );
@@ -2243,7 +2360,8 @@ impl Exchange {
         }
     }
 
-    fn response_buffered_end(&mut self, bytes: Vec<u8>, end: &End) {
+    fn response_buffered_end(&mut self, buffer: ResponseBuffer, end: &End) {
+        let bytes = buffer.body.into_bytes();
         let has_body = !matches!(self.response_framing, Some(Framing::Empty) | None);
         let trailers = end.trailers.as_ref().map(|t| t.headers.clone());
         if has_body {
@@ -2264,7 +2382,12 @@ impl Exchange {
             return self.fail_closed("a response body without a response");
         };
         working.trailers.clone_from(&trailers);
-        self.response_stages_from(0, body);
+        if buffer.run_stages {
+            self.response_stages_from(0, body);
+        } else {
+            let working = working.clone();
+            self.write_buffered_response(working, body.as_deref());
+        }
     }
 
     /// The response body stages from `from` on (after a hold, the stage
@@ -2302,6 +2425,10 @@ impl Exchange {
                 }
             }
         }
+        self.write_buffered_response(working, body.as_deref());
+    }
+
+    fn write_buffered_response(&mut self, mut working: Response, body: Option<&[u8]>) {
         self.project_upstream_h2_response(&mut working);
         let now = self.now();
         let mut out = Vec::new();
@@ -2315,12 +2442,11 @@ impl Exchange {
                 );
             }
         };
-        let trailers = self
-            .h2_upstream
-            .then_some(working.trailers.as_ref())
+        let trailers = (self.h2_upstream || self.h2_stream.is_some())
+            .then(|| self.client_trailers(working.trailers.as_ref()))
             .flatten();
         let (written, head_len) =
-            match buffered_response(&message, body.as_deref(), trailers, persistence, &mut out) {
+            match buffered_response(&message, body, trailers.as_ref(), persistence, &mut out) {
                 Ok(written) => written,
                 Err(reason) => {
                     return self.bad_gateway(
@@ -2335,43 +2461,57 @@ impl Exchange {
             MessageKind::ResponseSent,
             Box::new(sent),
         ));
-        if let Some(body) = &body {
+        if let Some(body) = body {
             let record = self.buffered_record(
                 MessageKind::ResponseSent,
                 body,
                 Completeness::Complete,
-                trailers.cloned(),
+                trailers,
             );
             self.capture(CaptureEvent::Body(Box::new(record)));
         }
         self.complete();
     }
 
-    fn response_stream(&mut self, mut writer: BodyWriter, event: Event) {
+    fn response_stream(&mut self, mut stream: ResponseStream, event: Event) {
         match event {
             Event::BodyChunk(data) => {
                 let mut bytes = Vec::new();
-                if writer.write(&data, &mut bytes).is_err() {
+                let Ok(sent_len) = self.response_piece(&mut stream, &data, &mut bytes) else {
                     return self.interrupt("the response body did not fit its framing".to_owned());
-                }
+                };
                 self.write_client(bytes);
-                self.stream_response_chunk(&data);
-                self.phase = Phase::RespStream(writer);
+                self.stream_response_chunk(MessageKind::Response, &data);
+                self.stream_response_chunk(MessageKind::ResponseSent, &data[..sent_len]);
+                self.phase = Phase::RespStream(stream);
             }
             Event::End(end) => {
-                let trailers = end.trailers.as_ref().map(|t| t.headers.clone());
+                let trailers = end.trailers.as_ref().map(|t| &t.headers);
+                let mut sent = self.client_trailers(trailers);
                 let mut bytes = Vec::new();
-                if writer.finish(trailers.as_ref(), &mut bytes).is_err()
-                    && writer.finish(None, &mut bytes).is_err()
+                if stream
+                    .writer
+                    .write(stream.held.as_slice(), &mut bytes)
+                    .is_err()
                 {
                     return self.interrupt("the response body did not fit its framing".to_owned());
                 }
+                if stream.writer.finish(sent.as_ref(), &mut bytes).is_err() {
+                    sent = None;
+                    if stream.writer.finish(None, &mut bytes).is_err() {
+                        return self
+                            .interrupt("the response body did not fit its framing".to_owned());
+                    }
+                }
                 self.write_client(bytes);
-                self.close_streamed_response(Completeness::Complete, trailers.as_ref());
+                if let Some(held) = stream.held {
+                    self.stream_response_chunk(MessageKind::ResponseSent, &[held]);
+                }
+                self.close_streamed_response(Completeness::Complete, trailers, sent.as_ref());
                 self.complete();
             }
             Event::Malformed(malformed) => {
-                self.close_streamed_response(Completeness::Interrupted, None);
+                self.close_streamed_response(Completeness::Interrupted, None, None);
                 self.finish(
                     FlowState::Malformed,
                     Some(format!(
@@ -2381,33 +2521,53 @@ impl Exchange {
                 );
             }
             Event::Interrupted(_) => {
-                self.close_streamed_response(Completeness::Interrupted, None);
+                self.close_streamed_response(Completeness::Interrupted, None, None);
                 self.finish(
                     FlowState::Interrupted,
                     Some("the server closed inside the response body".to_owned()),
                 );
             }
-            other => self.misuse(&Phase::RespStream(writer), &Input::Response(other)),
+            other => self.misuse(&Phase::RespStream(stream), &Input::Response(other)),
         }
     }
 
-    fn stream_response_chunk(&mut self, data: &[u8]) {
-        let take = capped(
-            &mut self.response_stream,
-            self.parts.limits.capture_cap,
-            data,
-        );
+    fn stream_response_chunk(&mut self, kind: MessageKind, data: &[u8]) {
+        let stream = if kind == MessageKind::Response {
+            &mut self.response_stream
+        } else {
+            &mut self.response_sent_stream
+        };
+        let take = capped(stream, self.parts.limits.capture_cap, data);
         if take > 0 || data.is_empty() {
-            for kind in [MessageKind::Response, MessageKind::ResponseSent] {
-                self.capture(CaptureEvent::Chunk(kind, data[..take].to_vec()));
-            }
+            self.capture(CaptureEvent::Chunk(kind, data[..take].to_vec()));
         }
     }
 
-    fn close_streamed_response(&mut self, completeness: Completeness, trailers: Option<&Headers>) {
+    fn client_trailers(&self, trailers: Option<&Headers>) -> Option<Headers> {
+        if self.h2_stream.is_none() && !self.h2_upstream {
+            return trailers.cloned();
+        }
+        let trailers = trailers.filter(|fields| !fields.is_empty())?;
+        if is_http10(self.received.as_ref()) {
+            return None;
+        }
+        let head = &self.received_response.as_ref()?.headers;
+        teapot_core::http2_translate::http1_trailers(head, trailers)
+            .ok()
+            .filter(|fields| !fields.is_empty())
+    }
+
+    fn close_streamed_response(
+        &mut self,
+        completeness: Completeness,
+        received: Option<&Headers>,
+        sent: Option<&Headers>,
+    ) {
         let now = self.now();
-        let stream = self.response_stream;
-        for kind in [MessageKind::Response, MessageKind::ResponseSent] {
+        for (kind, stream, trailers) in [
+            (MessageKind::Response, self.response_stream, received),
+            (MessageKind::ResponseSent, self.response_sent_stream, sent),
+        ] {
             let record = streamed_record(kind, stream, completeness, now, trailers.cloned());
             self.capture(CaptureEvent::Body(Box::new(record)));
         }
@@ -2566,7 +2726,10 @@ impl Exchange {
     }
 
     fn abort(&mut self, phase: &Phase, reason: String, reply: Option<LocalReply>) {
+        let interrupted_h2_http10 =
+            self.h2_http10() && matches!(phase, Phase::RespBuffer(_) | Phase::RespStream(_));
         let state = if self.originated_written
+            || interrupted_h2_http10
             || matches!(phase, Phase::ReqStream(_) | Phase::RespStream(_))
         {
             FlowState::Interrupted
@@ -2582,6 +2745,23 @@ impl Exchange {
             }));
             self.phase = Phase::Done;
             return;
+        }
+        if interrupted_h2_http10 {
+            match phase {
+                Phase::RespStream(_) => {
+                    self.close_streamed_response(Completeness::Interrupted, None, None);
+                }
+                Phase::RespBuffer(buffer) => {
+                    let record = self.buffered_record(
+                        MessageKind::Response,
+                        buffer.body.as_bytes(),
+                        Completeness::Interrupted,
+                        None,
+                    );
+                    self.capture(CaptureEvent::Body(Box::new(record)));
+                }
+                _ => unreachable!("HTTP/1.0 response body phase"),
+            }
         }
         match reply {
             Some(reply) if !self.client_written => {

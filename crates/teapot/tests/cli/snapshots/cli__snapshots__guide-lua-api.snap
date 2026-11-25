@@ -117,7 +117,7 @@ flow.request.version  [both]
 
 flow.request.headers  [both]
   flow.request.headers
-  The header list (userdata): exact bytes, wire order, casing and duplicates kept.
+  Parsed header names and values as byte strings in wire order, with casing and duplicates kept. HTTP/1 values exclude leading and trailing spaces and tabs.
 
 flow.request.trailers  [both]
   flow.request.trailers
@@ -193,7 +193,7 @@ flow.response.version  [both]
 
 flow.response.headers  [both]
   flow.response.headers
-  The header list (userdata): exact bytes, wire order, casing and duplicates kept.
+  Parsed header names and values as byte strings in wire order, with casing and duplicates kept. HTTP/1 values exclude leading and trailing spaces and tabs.
 
 flow.response.trailers  [both]
   flow.response.trailers
