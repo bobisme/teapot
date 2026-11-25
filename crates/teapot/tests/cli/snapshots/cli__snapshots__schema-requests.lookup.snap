@@ -185,17 +185,17 @@ expression: pretty(schema)
         ]
       },
       "LookupAccounting": {
-        "description": "What a referenced send was charged, verified against the hallpass ledger\nat lookup time (bn-6e58).",
+        "description": "What a referenced operation was charged, verified against the hallpass ledger\nat lookup time (bn-6e58).",
         "properties": {
           "charges": {
-            "description": "The send's debits, first first.",
+            "description": "The operation's debits, first first.",
             "items": {
               "$ref": "#/$defs/LookupCharge"
             },
             "type": "array"
           },
           "established": {
-            "description": "True only when every debit the send recorded has exactly one\nmatching receipt in the ledger with the same sequence, digest and\namount, the ledger holds no debit of the send that the record lacks,\nand the record is final. False means the charge is NOT established:\ndo not take `units.charged` as the send's cost; `why` says what is\nmissing.",
+            "description": "True only when every debit the operation recorded has exactly one\nmatching receipt in the ledger with the same sequence, digest and\namount, the ledger holds no debit for the reference that the record lacks,\nand the record is final. False means the charge is NOT established:\ndo not take `units.charged` as the operation's cost; `why` says what is\nmissing.",
             "type": "boolean"
           },
           "message": {
@@ -218,7 +218,7 @@ expression: pretty(schema)
             "description": "Charged, used and unused units."
           },
           "why": {
-            "description": "The reason when not established: `no-pass` (the project had no pass:\nnothing was charged), `not-metered` (the pass sets no `requests`\nceiling: nothing was charged), `not-dedicated` (the send's units\nwere not recorded per reference), `receipt-error` (the pass, its\nledger or the witness could not be checked), `receipt-ambiguous`\n(a reference occurs more than once), `receipt-absent` (a recorded\ndebit is not in the ledger), `digest-differs`, `charge-differs` (the\nreceipt's sequence, counter or amount differs from the record),\n`record-incomplete` (the send has no recorded end, or the ledger\nholds a debit of it the record lacks). Null when established.",
+            "description": "The reason when not established: `no-pass` (the project had no pass:\nnothing was charged), `not-metered` (the pass sets no `requests`\nceiling: nothing was charged), `not-dedicated` (the operation's units\nwere not recorded per reference), `receipt-error` (the pass, its\nledger or the witness could not be checked), `receipt-ambiguous`\n(a reference occurs more than once), `receipt-absent` (a recorded\ndebit is not in the ledger), `digest-differs`, `charge-differs` (the\nreceipt's sequence, counter or amount differs from the record),\n`record-invalid` (a stored job debit is outside its deterministic\nproject/job/ordinal namespace, duplicated, or beyond its\ndurable high-water),\n`record-incomplete` (the operation has no recorded end, or the ledger\nholds a debit of it the record lacks). Null when established.",
             "type": [
               "string",
               "null"
@@ -234,10 +234,10 @@ expression: pretty(schema)
         "type": "object"
       },
       "LookupCharge": {
-        "description": "One hallpass debit of a referenced send, checked against the ledger\n(bn-6e58).",
+        "description": "One hallpass debit of a referenced operation, checked against the ledger\n(bn-6e58).",
         "properties": {
           "amount": {
-            "description": "Units debited: as recorded, or the receipt's when the send's record\ndid not get to name it; null when unknown.",
+            "description": "Units debited: as recorded, or the receipt's when the operation record\ndid not get to name it; null when unknown.",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -253,8 +253,8 @@ expression: pretty(schema)
             ]
           },
           "hop": {
-            "description": "The request it paid for: 0 for the first, then one more for each\nrequest after it, in the order sent (redirect hops, the retry after\na login).",
-            "format": "uint32",
+            "description": "The zero-based request/debit ordinal within the referenced operation.\nRequest lookups use send-hop order; job lookups use originated-request\norder.",
+            "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
@@ -281,15 +281,15 @@ expression: pretty(schema)
             ]
           },
           "recorded": {
-            "description": "True when the send's record names this debit; false when only the\nledger shows it (the record was cut short after hallpass recorded\nit).",
+            "description": "True when the operation record names this debit; false when only the\nledger shows it (the record was cut short after hallpass recorded it).",
             "type": "boolean"
           },
           "reference": {
-            "description": "The hallpass caller reference: `teapot/<project-id>/<REF>` for hop\n0, `teapot/<project-id>/<REF>/<hop>` after it (`#` and the SHA-256 of\nREF in place of a REF longer than 84 bytes).",
+            "description": "The exact hallpass caller reference for this debit. Its grammar is\nspecific to the command that created the debit.",
             "type": "string"
           },
           "sequence": {
-            "description": "The ledger sequence: as recorded, or the receipt's when the send's\nrecord did not get to name it; null when unknown.",
+            "description": "The ledger sequence: as recorded, or the receipt's when the operation\nrecord did not get to name it; null when unknown.",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -298,7 +298,7 @@ expression: pretty(schema)
             ]
           },
           "target": {
-            "description": "The target hallpass recorded with it (`ADDR:PORT/PROTO`); null when\nnone was (the destination was a host name).",
+            "description": "The target stored with the debit (`ADDR:PORT/PROTO`); null when none\nwas stored (for example, the destination was a host name).",
             "type": [
               "string",
               "null"
@@ -436,7 +436,7 @@ expression: pretty(schema)
         "type": "object"
       },
       "LookupPass": {
-        "description": "The pass a referenced send's units were debited against (bn-6e58).",
+        "description": "The pass a referenced operation's units were debited against (bn-6e58).",
         "properties": {
           "digest": {
             "description": "The digest the first debit was decided under; null when there was\nnone.",
@@ -461,10 +461,10 @@ expression: pretty(schema)
         "type": "object"
       },
       "LookupUnits": {
-        "description": "Units of a referenced send (bn-6e58).",
+        "description": "Units of a referenced operation (bn-6e58).",
         "properties": {
           "charged": {
-            "description": "Units the ledger charged to the send: the sum of the receipts'\n`receipt_amount` over its debits that hallpass's receipts show\nexactly once. Never taken from teapot's own row, the pass's totals or\nthe project's counters; null when a receipt could not be read or is\nambiguous, or a found receipt has no single `requests` amount.",
+            "description": "Units the ledger charged to the operation: the sum of the receipts'\n`receipt_amount` over its debits that hallpass's receipts show\nexactly once. Never taken from teapot's own row, the pass's totals or\nthe project's counters; null when a receipt could not be read or is\nambiguous, or a found receipt has no single `requests` amount.",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -482,7 +482,7 @@ expression: pretty(schema)
             ]
           },
           "used": {
-            "description": "Units its requests used (requests that left, or may have left, one\nper flow), from the send's record; null while the record does not\nsay (in progress, or cut short after admission).",
+            "description": "Units its requests used (requests that left, or may have left, one\nper flow), from the operation record; null while the record does not\nsay (in progress, or cut short after admission).",
             "format": "uint64",
             "minimum": 0,
             "type": [

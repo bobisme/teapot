@@ -934,7 +934,11 @@ fn a_job_get_with_an_unknown_outcome_is_retried_once_and_linked() {
     let ran = run(8, Some(LOGIN), RULE, PASSWORD, |cx, ctl| async move {
         let handle = ctl
             .jobs
-            .start(&cx, JobSpec::new("lab-crawl", json!({})))
+            .start(
+                &cx,
+                JobSpec::new("lab-crawl", json!({}))
+                    .reference("0123456789abcdef0123456789abcdef", "unknown-retry"),
+            )
             .await
             .expect("job");
         let job = handle.job_ref();
@@ -961,9 +965,10 @@ fn a_job_get_with_an_unknown_outcome_is_retried_once_and_linked() {
         .expect("sent");
         let id = handle.id().0;
         let _ = handle.finish(json!({}));
-        (sent, plain, state::counter("act_drop_get"), id)
+        let charges = ctl.records.get(id).expect("row").charges;
+        (sent, plain, state::counter("act_drop_get"), id, charges)
     });
-    let (sent, plain, gets, job) = ran.out;
+    let (sent, plain, gets, job, charges) = ran.out;
     // At the peer: the first and the one retry; the second unknown is final.
     assert_eq!(gets, 3, "two for the retried GET, one for the plain one");
     let retry = sent.unknown_retry.as_ref().expect("retried");
@@ -984,6 +989,17 @@ fn a_job_get_with_an_unknown_outcome_is_retried_once_and_linked() {
     assert_eq!(linked.flow.parent, Some(first), "linked to the first");
     assert!(linked.tagged(RETRY_UNKNOWN_TAG));
     assert!(drops.iter().all(|f| f.job == Some(job)), "all in the job");
+    assert_eq!(
+        charges.iter().map(|charge| charge.n).collect::<Vec<_>>(),
+        [0, 1, 2],
+        "the original, retry and unrelated request have distinct debits"
+    );
+    assert!(
+        charges
+            .windows(2)
+            .all(|pair| pair[0].reference != pair[1].reference),
+        "no retry reused a Hallpass reference: {charges:?}"
+    );
     assert_eq!(ran.units, 3);
 }
 

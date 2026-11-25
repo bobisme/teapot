@@ -42,10 +42,9 @@ use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use hallpass::{Digest, MAX_CALLER_REF};
-use teapot_store::send_refs::RefCharge;
 
 use super::{AllocError, Units};
-
+use crate::stop::JobId;
 /// The first segment of every reference teapot derives.
 pub const PREFIX: &str = "teapot/";
 /// The highest ordinal of a request in one send (a send makes at most 42:
@@ -59,6 +58,26 @@ pub const READABLE_MAX: usize = MAX_CALLER_REF - PREFIX.len() - PROJECT_ID_LEN -
 /// The note on every dedicated debit. Fixed text: never a label or anything
 /// captured.
 pub const NOTE: &str = "teapot: one request unit of a referenced send";
+/// The note on every referenced job debit.
+pub const JOB_NOTE: &str = "teapot: one request unit of a referenced job";
+
+/// One debit made for a dedicated unit. Its owner converts it to the
+/// persistent row type it owns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DedicatedCharge {
+    /// The ordinal in this reference.
+    pub n: u64,
+    /// The derived hallpass caller reference.
+    pub reference: String,
+    /// The ledger sequence.
+    pub seq: u64,
+    /// The pass digest Hallpass decided under.
+    pub digest: String,
+    /// Request units charged (always one).
+    pub amount: u64,
+    /// The target Hallpass recorded, when any.
+    pub target: Option<String>,
+}
 
 /// The hallpass caller reference of request `n` of the send with reference
 /// `reference` in project `project` (module docs).
@@ -77,9 +96,47 @@ pub fn derived_reference(project: &str, reference: &str, n: u32) -> String {
     }
 }
 
+/// The hallpass caller reference of request `n` of a referenced job.
+///
+/// The `job` segment prevents a job and a one-off send with the same caller
+/// reference from colliding; the ordinal is always present. Its durable
+/// range ends at [`teapot_store::jobs::MAX_CHARGE_ORDINAL`], because the
+/// exclusive high-water is a signed SQLite INTEGER.
+#[must_use]
+pub fn derived_job_reference(project: &str, reference: &str, n: u64) -> String {
+    format!("{}{n}", job_reference_prefix(project, reference))
+}
+
+pub(crate) fn job_reference_prefix(project: &str, reference: &str) -> String {
+    const JOB_PREFIX: &str = "job/";
+    const ORDINAL_SUFFIX: usize = 1 + 20; // `/` plus every decimal u64.
+    let readable =
+        MAX_CALLER_REF - PREFIX.len() - PROJECT_ID_LEN - 1 - JOB_PREFIX.len() - ORDINAL_SUFFIX;
+    let key = if reference.len() > readable {
+        let hex = Digest::of(reference.as_bytes()).to_string();
+        let hex = hex.trim_start_matches("sha256:");
+        let kept = readable.saturating_sub(1);
+        format!("#{}", &hex[..kept.min(hex.len())])
+    } else {
+        reference.to_owned()
+    };
+    format!("{PREFIX}{project}/{JOB_PREFIX}{key}/")
+}
+
 /// Where a recorded debit goes before its request may be dialled: the
 /// referenced send's write-ahead record (`send_refs.charges`).
 pub trait ChargeLog: Send + Sync {
+    /// Durably records that ordinal `n` is about to be debited. Job logs use
+    /// this as a receipt-lookup high-water mark; one-off sends are serial
+    /// and need no extra write.
+    fn attempting<'a>(
+        &'a self,
+        _cx: &'a asupersync::Cx,
+        _n: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
     /// Records `charge` durably.
     ///
     /// # Errors
@@ -88,16 +145,31 @@ pub trait ChargeLog: Send + Sync {
     fn charged<'a>(
         &'a self,
         cx: &'a asupersync::Cx,
-        charge: RefCharge,
+        charge: DedicatedCharge,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>;
 }
 
 struct Inner {
     project: String,
     reference: String,
-    /// The ordinal of the next debit.
-    next: Mutex<u32>,
+    /// Ordinals reserved for debit attempts. An ordinal is never reused:
+    /// cancellation can drop the waiter after Hallpass recorded its debit.
+    ordinals: Mutex<Ordinals>,
+    kind: Kind,
+    job: Option<JobId>,
     log: Box<dyn ChargeLog>,
+}
+
+#[derive(Debug, Default)]
+struct Ordinals {
+    next: u64,
+    exhausted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Send,
+    Job,
 }
 
 /// The dedicated units of one referenced send (module docs). Clones share
@@ -113,7 +185,22 @@ impl Dedicated {
         Self(Arc::new(Inner {
             project: project.to_owned(),
             reference: reference.to_owned(),
-            next: Mutex::new(0),
+            ordinals: Mutex::new(Ordinals::default()),
+            kind: Kind::Send,
+            job: None,
+            log,
+        }))
+    }
+
+    /// The units of the job with `reference` in `project`.
+    #[must_use]
+    pub fn for_job(project: &str, reference: &str, job: JobId, log: Box<dyn ChargeLog>) -> Self {
+        Self(Arc::new(Inner {
+            project: project.to_owned(),
+            reference: reference.to_owned(),
+            ordinals: Mutex::new(Ordinals::default()),
+            kind: Kind::Job,
+            job: Some(job),
             log,
         }))
     }
@@ -124,24 +211,87 @@ impl Dedicated {
         &self.0.reference
     }
 
-    /// The ordinal the next debit takes.
-    pub(crate) fn next(&self) -> u32 {
-        *self.0.next.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Reserves the next debit ordinal. It is consumed even when the caller
+    /// is cancelled or Hallpass refuses: only the ledger can establish
+    /// whether an asynchronous spend completed, so reuse would risk a
+    /// duplicate debit reference. Gaps are safe: jobs persist the attempted
+    /// high-water before spending, while serial one-off sends probe one past
+    /// their last recorded charge.
+    pub(crate) fn take(&self) -> Option<u64> {
+        self.take_many(1)?.pop()
     }
 
-    /// Ordinal `n` was taken: a debit under it was made, or may have been.
-    pub(crate) fn taken(&self, n: u32) {
-        let mut next = self.0.next.lock().unwrap_or_else(PoisonError::into_inner);
-        *next = (*next).max(n + 1);
+    /// Reserves `count` consecutive debit ordinals as one indivisible range.
+    ///
+    /// Compound jobs persist the exclusive end of this range before asking
+    /// Hallpass to commit the matching atomic reference batch. No concurrent
+    /// scalar debit can interleave an ordinal, and failure reserves no
+    /// partial range.
+    pub(crate) fn take_many(&self, count: usize) -> Option<Vec<u64>> {
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        let mut ordinals = self
+            .0
+            .ordinals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if ordinals.exhausted {
+            return None;
+        }
+        let last = match self.0.kind {
+            Kind::Send => u64::from(MAX_ORDINAL),
+            Kind::Job => teapot_store::jobs::MAX_CHARGE_ORDINAL,
+        };
+        let first = ordinals.next;
+        let count = u64::try_from(count).ok()?;
+        let end = first.checked_add(count.checked_sub(1)?)?;
+        if end > last {
+            ordinals.exhausted = true;
+            return None;
+        }
+        if end == last {
+            ordinals.exhausted = true;
+        } else {
+            ordinals.next = end + 1;
+        }
+        drop(ordinals);
+        Some((first..=end).collect())
     }
 
     /// The hallpass reference of debit `n`.
-    pub(crate) fn derived(&self, n: u32) -> String {
-        derived_reference(&self.0.project, &self.0.reference, n)
+    pub(crate) fn derived(&self, n: u64) -> Option<String> {
+        match self.0.kind {
+            Kind::Send => u32::try_from(n)
+                .ok()
+                .filter(|n| *n <= MAX_ORDINAL)
+                .map(|n| derived_reference(&self.0.project, &self.0.reference, n)),
+            Kind::Job => Some(derived_job_reference(&self.0.project, &self.0.reference, n)),
+        }
     }
 
-    pub(crate) async fn log(&self, cx: &asupersync::Cx, charge: RefCharge) -> Result<(), String> {
+    /// The fixed, non-captured note Hallpass records.
+    pub(crate) fn note(&self) -> &'static str {
+        match self.0.kind {
+            Kind::Send => NOTE,
+            Kind::Job => JOB_NOTE,
+        }
+    }
+
+    pub(crate) fn job(&self) -> Option<JobId> {
+        self.0.job
+    }
+
+    pub(crate) async fn log(
+        &self,
+        cx: &asupersync::Cx,
+        charge: DedicatedCharge,
+    ) -> Result<(), String> {
         self.0.log.charged(cx, charge).await
+    }
+
+    pub(crate) async fn attempting(&self, cx: &asupersync::Cx, n: u64) -> Result<(), String> {
+        self.0.log.attempting(cx, n).await
     }
 }
 
@@ -293,6 +443,21 @@ mod tests {
         assert_ne!(
             derived_reference(PROJECT, "order-7", 0),
             derived_reference(&"f".repeat(32), "order-7", 0)
+        );
+    }
+
+    #[test]
+    fn job_references_are_separate_and_fit_the_durable_ordinal_space() {
+        let longest = "z".repeat(128);
+        for n in [0, 1, 999, teapot_store::jobs::MAX_CHARGE_ORDINAL] {
+            let derived = derived_job_reference(PROJECT, &longest, n);
+            assert!(derived.len() <= MAX_CALLER_REF, "{derived}");
+            assert!(derived.contains("/job/#"), "{derived}");
+            assert!(derived.ends_with(&format!("/{n}")), "{derived}");
+        }
+        assert_ne!(
+            derived_job_reference(PROJECT, "order-7", 0),
+            derived_reference(PROJECT, "order-7", 0)
         );
     }
 }

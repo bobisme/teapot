@@ -456,7 +456,7 @@ pub struct LookupEvidence {
     pub engine_running: bool,
 }
 
-/// The pass a referenced send's units were debited against (bn-6e58).
+/// The pass a referenced operation's units were debited against (bn-6e58).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LookupPass {
     /// The pass's id.
@@ -468,24 +468,23 @@ pub struct LookupPass {
     pub digest: Option<String>,
 }
 
-/// One hallpass debit of a referenced send, checked against the ledger
+/// One hallpass debit of a referenced operation, checked against the ledger
 /// (bn-6e58).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LookupCharge {
-    /// The request it paid for: 0 for the first, then one more for each
-    /// request after it, in the order sent (redirect hops, the retry after
-    /// a login).
-    pub hop: u32,
-    /// The hallpass caller reference: `teapot/<project-id>/<REF>` for hop
-    /// 0, `teapot/<project-id>/<REF>/<hop>` after it (`#` and the SHA-256 of
-    /// REF in place of a REF longer than 84 bytes).
+    /// The zero-based request/debit ordinal within the referenced operation.
+    /// Request lookups use send-hop order; job lookups use originated-request
+    /// order.
+    pub hop: u64,
+    /// The exact hallpass caller reference for this debit. Its grammar is
+    /// specific to the command that created the debit.
     pub reference: String,
-    /// The ledger sequence: as recorded, or the receipt's when the send's
+    /// The ledger sequence: as recorded, or the receipt's when the operation
     /// record did not get to name it; null when unknown.
     pub sequence: Option<u64>,
     /// The pass digest of the debit; null when unknown.
     pub digest: Option<String>,
-    /// Units debited: as recorded, or the receipt's when the send's record
+    /// Units debited: as recorded, or the receipt's when the operation record
     /// did not get to name it; null when unknown.
     pub amount: Option<u64>,
     /// The `requests` units the receipt shows for this debit, when it is
@@ -493,12 +492,11 @@ pub struct LookupCharge {
     /// ambiguous, unreadable, another counter or several charges).
     /// `units.charged` is the sum of these.
     pub receipt_amount: Option<u64>,
-    /// The target hallpass recorded with it (`ADDR:PORT/PROTO`); null when
-    /// none was (the destination was a host name).
+    /// The target stored with the debit (`ADDR:PORT/PROTO`); null when none
+    /// was stored (for example, the destination was a host name).
     pub target: Option<String>,
-    /// True when the send's record names this debit; false when only the
-    /// ledger shows it (the record was cut short after hallpass recorded
-    /// it).
+    /// True when the operation record names this debit; false when only the
+    /// ledger shows it (the record was cut short after hallpass recorded it).
     pub recorded: bool,
     /// What hallpass's receipts say of the reference: `found` (exactly one
     /// debit), `absent` (none in the ledger's history), `ambiguous` (more
@@ -509,17 +507,17 @@ pub struct LookupCharge {
     pub matches: Vec<u64>,
 }
 
-/// Units of a referenced send (bn-6e58).
+/// Units of a referenced operation (bn-6e58).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LookupUnits {
-    /// Units the ledger charged to the send: the sum of the receipts'
+    /// Units the ledger charged to the operation: the sum of the receipts'
     /// `receipt_amount` over its debits that hallpass's receipts show
     /// exactly once. Never taken from teapot's own row, the pass's totals or
     /// the project's counters; null when a receipt could not be read or is
     /// ambiguous, or a found receipt has no single `requests` amount.
     pub charged: Option<u64>,
     /// Units its requests used (requests that left, or may have left, one
-    /// per flow), from the send's record; null while the record does not
+    /// per flow), from the operation record; null while the record does not
     /// say (in progress, or cut short after admission).
     pub used: Option<u64>,
     /// Charged and not used (a debit whose request was never written);
@@ -527,33 +525,36 @@ pub struct LookupUnits {
     pub unused: Option<u64>,
 }
 
-/// What a referenced send was charged, verified against the hallpass ledger
+/// What a referenced operation was charged, verified against the hallpass ledger
 /// at lookup time (bn-6e58).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LookupAccounting {
-    /// True only when every debit the send recorded has exactly one
+    /// True only when every debit the operation recorded has exactly one
     /// matching receipt in the ledger with the same sequence, digest and
-    /// amount, the ledger holds no debit of the send that the record lacks,
+    /// amount, the ledger holds no debit for the reference that the record lacks,
     /// and the record is final. False means the charge is NOT established:
-    /// do not take `units.charged` as the send's cost; `why` says what is
+    /// do not take `units.charged` as the operation's cost; `why` says what is
     /// missing.
     pub established: bool,
     /// The reason when not established: `no-pass` (the project had no pass:
     /// nothing was charged), `not-metered` (the pass sets no `requests`
-    /// ceiling: nothing was charged), `not-dedicated` (the send's units
+    /// ceiling: nothing was charged), `not-dedicated` (the operation's units
     /// were not recorded per reference), `receipt-error` (the pass, its
     /// ledger or the witness could not be checked), `receipt-ambiguous`
     /// (a reference occurs more than once), `receipt-absent` (a recorded
     /// debit is not in the ledger), `digest-differs`, `charge-differs` (the
     /// receipt's sequence, counter or amount differs from the record),
-    /// `record-incomplete` (the send has no recorded end, or the ledger
+    /// `record-invalid` (a stored job debit is outside its deterministic
+    /// project/job/ordinal namespace, duplicated, or beyond its
+    /// durable high-water),
+    /// `record-incomplete` (the operation has no recorded end, or the ledger
     /// holds a debit of it the record lacks). Null when established.
     pub why: Option<String>,
     /// One sentence: what the ledger shows.
     pub message: String,
     /// The pass the debits were made against; null when none.
     pub pass: Option<LookupPass>,
-    /// The send's debits, first first.
+    /// The operation's debits, first first.
     pub charges: Vec<LookupCharge>,
     /// Charged, used and unused units.
     pub units: LookupUnits,
@@ -638,7 +639,7 @@ impl Command for RequestsLookup {
          treat `units.charged` as the send's cost; `why` names what is missing \
          (`no-pass`, `not-metered`, `not-dedicated`, `receipt-error`, \
          `receipt-ambiguous`, `receipt-absent`, `digest-differs`, `charge-differs`, \
-         `record-incomplete`) and `message` says it in words. A CSRF source fetch or \
+         `record-invalid`, `record-incomplete`) and `message` says it in words. A CSRF source fetch or \
          a login's steps the session made are not in the accounting.",
     )
     .args(&[ArgHint::positional("ref")

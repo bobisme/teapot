@@ -605,12 +605,13 @@ const CRAWL_WALK: &[(&str, i32)] = &[
         0,
     ),
     (
-        "teapot crawl start https://app.example.test/ --mode http --session alice --max-requests 500",
+        "teapot crawl start https://app.example.test/ --mode http --session alice --max-requests 500 --ref guide-crawl",
         0,
     ),
     ("teapot crawl status --json", 0),
     // The crawl may have ended by itself: stop says so and exits 0 either way.
     ("teapot crawl stop", 0),
+    ("teapot jobs lookup guide-crawl", 0),
     ("teapot sitemap show app.example.test", 0),
     (
         "teapot crawl start https://app.example.test/ --session alice --wait",
@@ -665,7 +666,7 @@ fn the_crawl_guide_walks_from_the_scope_to_the_map_and_the_jobs() {
     // printed.
     let started = output_of(
         &ran,
-        "teapot crawl start https://app.example.test/ --mode http --session alice --max-requests 500",
+        "teapot crawl start https://app.example.test/ --mode http --session alice --max-requests 500 --ref guide-crawl",
     );
     let next = started
         .out
@@ -1167,6 +1168,7 @@ const PRINTED_TEMPLATES: &[(&str, &str)] = &[
         "teapot/tests/cli/m4_surface.rs",
     ),
     ("teapot jobs stop {}", "teapot/tests/cli/m4_surface.rs"),
+    ("teapot jobs lookup {}", "teapot/tests/cli/m4_surface.rs"),
     (
         "teapot macros check {}",
         "teapot/tests/cli/macros_record.rs",

@@ -65,6 +65,9 @@ Options:
           A raw request template file: each `§...§` pair is a position (the text
           between is its default). Written exactly: no escaping and no
           `Content-Length` correction.
+      --ref <REF>
+          A caller reference for this job. Each originated request is charged
+          as its own Hallpass debit and can be verified with `jobs lookup`.
       --session <NAME|anon|none>
           `NAME`: send as that session. `anon`: no credentials. `none`: the flow
           as recorded. Default: the project default session, else none.

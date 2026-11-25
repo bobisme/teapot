@@ -476,6 +476,9 @@ fn job(conn: &Connection, id: u64) {
             pass: None,
             max_requests: None,
             max_time: None,
+            reference: None,
+            accounting: None,
+            pass_path: None,
         },
     )
     .expect("job");

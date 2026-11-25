@@ -1270,14 +1270,11 @@ async fn run_step<R: NameResolve + 'static, D: Dial>(
         // count an underestimate after an earlier step has already sent.
         options = options.single_request();
     }
-    let answered = match env
-        .sender
-        .send(
-            cx,
-            SessionRequest::new(request, session.cloned()).with_options(options),
-        )
-        .await
-    {
+    let mut request = SessionRequest::new(request, session.cloned()).with_options(options);
+    // `in_job` supplies the admission/job context, but a compound caller's
+    // up-front reservation remains the unit source for this exact send.
+    request.send.units.clone_from(units);
+    let answered = match env.sender.send(cx, request).await {
         Ok(answered) => answered,
         Err(error) => {
             let e = CommandError::from(&error);

@@ -486,6 +486,11 @@ const STRUCTURAL_ONLY: &[(&str, &str)] = &[
         "requests.lookup",
         "succeeds only for a reference a send recorded, and a scratch project has none (its unknown-ref error is checked below); requests_ref.rs checks its real output in every state against this schema",
     ),
+    // bn-186x: jobs lookup.
+    (
+        "jobs.lookup",
+        "succeeds only for a reference a job recorded, and the scratch project has none; jobs.rs checks its real output and stable unknown/invalid-ref errors, while this module snapshots the complete schema",
+    ),
     // bn-1w9: flows diff.
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
     (
@@ -1822,6 +1827,10 @@ const SHOWS_CAPTURED: &[&str] = &[
 /// Every other command, and why it prints no captured bytes. A new command is
 /// in neither list until someone decides, and the test fails until then.
 const NO_CAPTURED: &[(&str, &str)] = &[
+    (
+        "jobs.lookup",
+        "a caller reference, fixed job kind/state/reason words, destination addresses, and Hallpass receipt facts; no peer payload bytes",
+    ),
     ("proxy.start", "engine facts and addresses"),
     ("proxy.stop", "engine facts"),
     ("proxy.status", "engine facts and counters"),

@@ -547,6 +547,7 @@ async fn fetch<R: Resolve + 'static, D: Dial>(
     let label = format!("CSRF source page for {}", original.send.label);
     send.label = label.chars().take(MAX_LABEL).collect();
     send.job = original.send.job;
+    send.units = original.send.units.clone();
     send.tags = vec![SOURCE_TAG.to_owned()];
     let job = original.options.job.as_ref().map(|j| &j.0);
     let admission = match job {

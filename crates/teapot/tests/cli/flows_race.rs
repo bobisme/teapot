@@ -662,7 +662,16 @@ url = "http://127.0.0.1:{port}{RACY}/cli-macro-1/redeem"
     assert_eq!(w.seen("GET /app/login"), 0, "a dry run sends nothing");
 
     let (exit, raced) = w.race(&[
-        "--macro", "coupon", "--step", "2", "--times", "10", "--once", "--yes",
+        "--macro",
+        "coupon",
+        "--step",
+        "2",
+        "--times",
+        "10",
+        "--ref",
+        "macro-atomic",
+        "--once",
+        "--yes",
     ]);
     assert_eq!(exit, 0, "{raced:#}");
     let r = &raced["raced"];
@@ -673,6 +682,13 @@ url = "http://127.0.0.1:{port}{RACY}/cli-macro-1/redeem"
     assert_eq!(w.seen("POST /app/race/coupon/cli-macro-1"), 10);
     assert!(r["successes"].as_u64().expect("count") > 1, "{raced:#}");
     assert_eq!(r["finding"]["check"], "race.condition", "{raced:#}");
+    let (exit, lookup) = w.json(&["jobs", "lookup", "macro-atomic"]);
+    assert_eq!(exit, 0, "{lookup:#}");
+    let accounting = &lookup["lookup"]["accounting"];
+    assert_eq!(accounting["established"], true, "{lookup:#}");
+    assert_eq!(accounting["units"]["charged"], 11, "{lookup:#}");
+    assert_eq!(accounting["units"]["used"], 11, "{lookup:#}");
+    assert_eq!(accounting["units"]["unused"], 0, "{lookup:#}");
 }
 
 /// A macro race over the ceiling counts the earlier steps too: 10 units
@@ -700,7 +716,17 @@ url = "http://127.0.0.1:{port}{RACY}/cli-macro-2/redeem"
 "#
     );
     w.macro_file("coupon", &steps);
-    let (exit, refused) = w.race(&["--macro", "coupon", "--step", "2", "--times", "10", "--yes"]);
+    let (exit, refused) = w.race(&[
+        "--macro",
+        "coupon",
+        "--step",
+        "2",
+        "--times",
+        "10",
+        "--ref",
+        "macro-refused",
+        "--yes",
+    ]);
     assert_eq!(exit, 4, "{refused:#}");
     assert_eq!(refused["error"]["reason"], "ceiling-reached", "{refused:#}");
     assert_eq!(w.seen("GET /app/login"), 0, "the earlier step did not run");

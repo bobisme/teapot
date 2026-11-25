@@ -16,6 +16,8 @@ Options:
       --max-requests <N>     The job's request budget; default `[jobs] max-requests`.
       --methods <METHODS>    `get` (default): only GET and HEAD are sent. `all`: every method,
                              state-changing ones included (level 2). [default: get] [possible values: get, all]
+      --ref <REF>            A caller reference for this comparison job. Each originated request
+                             is its own Hallpass debit, verified with `jobs lookup`.
       --reference <SESSION>  The session the references are sent as. Default: the session each
                              flow was recorded with (a flow with none is skipped).
       --sessions <SESSIONS>  The sessions to send as, comma-separated (`alice,bob,anon`); `anon`

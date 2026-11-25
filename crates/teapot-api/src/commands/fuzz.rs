@@ -149,6 +149,10 @@ pub mod reasons {
 /// Arguments of `teapot fuzz start`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct FuzzStartArgs {
+    /// A caller reference for this job. Each originated request is charged
+    /// as its own Hallpass debit and can be verified with `jobs lookup`.
+    #[serde(default, rename = "ref")]
+    pub job_reference: Option<String>,
     /// The flow whose request is varied: an id, `@last` or `@-n`. With
     /// `--raw-file`, a flow (its destination) or an `http(s)` URL (the
     /// destination; the request is the template). Left out with `--macro`,
@@ -568,6 +572,7 @@ impl Command for FuzzStart {
     ])
     .ascii_text()
     .args(&[
+        ArgHint::flag("ref").value_name("REF"),
         ArgHint::positional("target")
                 .redact(Redaction::Url).value_name("FLOW"),
         ArgHint::flag("at").value_name("SPEC"),

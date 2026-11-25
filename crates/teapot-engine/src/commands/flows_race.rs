@@ -486,7 +486,7 @@ fn start_error(e: &StartError) -> CommandError {
     error
 }
 
-fn spec(args: &FlowsRaceArgs, p: &Planned) -> JobSpec {
+fn spec(ctx: &EngineCtx, args: &FlowsRaceArgs, p: &Planned) -> JobSpec {
     let mut spec = JobSpec::new(
         JOB_KIND,
         json!({
@@ -502,6 +502,9 @@ fn spec(args: &FlowsRaceArgs, p: &Planned) -> JobSpec {
     );
     if let Some(SessionRef::Named(name)) = &p.chosen.reference {
         spec = spec.session(name.as_str());
+    }
+    if let Some(reference) = &args.job_reference {
+        spec = spec.reference(ctx.project_id.to_string(), reference);
     }
     spec
 }
@@ -875,22 +878,35 @@ async fn race_flows(
     })?;
     let job = ctx
         .jobs
-        .start(&cx, spec(&args, &planned))
+        .start(&cx, spec(ctx, &args, &planned))
         .await
         .map_err(|e| start_error(&e))?;
     out.job = Some(job.id().0);
     let sofar = || json!({"requested": planned.requested, "units": planned.units});
 
-    // A macro: every unit of the call is reserved before an earlier step
-    // runs and stays owned until the final race or the command ends. A pass
-    // with too few refuses it whole and nothing is sent; concurrent work
-    // cannot take the units between prep and release.
+    // A macro owns every unit before an earlier step runs and keeps them
+    // through the final race. Shared jobs reserve one allocator slice;
+    // referenced jobs atomically debit the complete distinct-reference
+    // batch. With too little ceiling either path sends and charges nothing.
     let reserved = if planned.mac.is_some() {
-        match ctx
-            .allocator
-            .reserve(&cx, Draw::units(planned.units).in_job(job.id()))
-            .await
-        {
+        let held = match job.units() {
+            UnitSource::Shared => {
+                ctx.allocator
+                    .reserve(&cx, Draw::units(planned.units).in_job(job.id()))
+                    .await
+            }
+            UnitSource::Dedicated(dedicated) => {
+                let count = usize::try_from(planned.units).map_err(|_| {
+                    CommandError::system(reason::INTERNAL, "the macro race unit count is too large")
+                })?;
+                let destinations = vec![None; count];
+                ctx.allocator
+                    .dedicated_batch(&cx, &dedicated, &destinations)
+                    .await
+            }
+            UnitSource::Reserved(reserved) => reserved.take(planned.units),
+        };
+        match held {
             Ok(held) => Some(ReservedUnits::new(held)),
             Err(e) => {
                 let mut error = CommandError::new(e.class(), e.reason(), e.to_string());

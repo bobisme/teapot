@@ -10,9 +10,10 @@
 //! The lab runtime starts no OS threads, so lab runs use
 //! [`SpendOn::Caller`]; the spend thread is tested on a real runtime.
 
+use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
@@ -21,12 +22,16 @@ use std::time::Duration;
 use asupersync::Cx;
 use asupersync::io::AsyncWriteExt;
 use hallpass::time::OffsetDateTime;
-use hallpass::{SpendOutcome, SpendRequest, StateDir};
+use hallpass::{
+    SpendChargesBatchOutcome, SpendChargesBatchRequest, SpendChargesOutcome, SpendChargesRequest,
+    SpendOutcome, SpendRequest, StateDir,
+};
 use proptest::prelude::*;
 use teapot_api::registry::{ErrorClass, Failure};
+use teapot_engine::allocator::dedicated::derived_job_reference;
 use teapot_engine::allocator::{
-    AllocError, Allocator, BLOCK, Book, COUNTER, Draw, Origin, Plan, SpendOn, Spender,
-    StateDirSpender, block_size, stranded,
+    AllocError, Allocator, BLOCK, Book, COUNTER, ChargeLog, Dedicated, DedicatedCharge, Draw,
+    Origin, Plan, SpendOn, Spender, StateDirSpender, block_size, stranded,
 };
 use teapot_engine::clock::SharedClock;
 use teapot_engine::gate::load::{self, PassLocation, PassSource};
@@ -360,6 +365,308 @@ fn two_concurrent_commands_share_one_block_on_the_spend_thread() {
     assert_eq!(status.left, Some(5000));
     drop(allocator);
     drop(rt);
+}
+
+#[derive(Debug)]
+struct HoldingCharges {
+    inner: StateDirSpender,
+    hold: Mutex<bool>,
+    held: Condvar,
+    entered: AtomicU64,
+}
+
+impl HoldingCharges {
+    const fn new(state: StateDir) -> Self {
+        Self {
+            inner: StateDirSpender(state),
+            hold: Mutex::new(true),
+            held: Condvar::new(),
+            entered: AtomicU64::new(0),
+        }
+    }
+
+    fn release(&self) {
+        *self.hold.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        self.held.notify_all();
+    }
+
+    fn wait(&self) {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        let mut hold = self.hold.lock().unwrap_or_else(PoisonError::into_inner);
+        while *hold {
+            let (next, timeout) = self
+                .held
+                .wait_timeout(hold, Duration::from_secs(30))
+                .unwrap_or_else(PoisonError::into_inner);
+            hold = next;
+            assert!(!timeout.timed_out(), "the test never released the debit");
+        }
+        drop(hold);
+    }
+}
+
+impl Spender for HoldingCharges {
+    fn spend(
+        &self,
+        pass: &Path,
+        request: &SpendRequest<'_>,
+        now: OffsetDateTime,
+    ) -> Result<SpendOutcome, hallpass::Error> {
+        self.inner.spend(pass, request, now)
+    }
+
+    fn spend_charges(
+        &self,
+        pass: &Path,
+        request: &SpendChargesRequest<'_>,
+        now: OffsetDateTime,
+    ) -> Result<SpendChargesOutcome, hallpass::Error> {
+        self.wait();
+        self.inner.spend_charges(pass, request, now)
+    }
+
+    fn spend_charges_batch(
+        &self,
+        pass: &Path,
+        request: &SpendChargesBatchRequest<'_>,
+        now: OffsetDateTime,
+    ) -> Result<SpendChargesBatchOutcome, hallpass::Error> {
+        self.wait();
+        self.inner.spend_charges_batch(pass, request, now)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ChargeRecorder(Arc<Mutex<Vec<DedicatedCharge>>>);
+
+impl ChargeLog for ChargeRecorder {
+    fn charged<'a>(
+        &'a self,
+        _cx: &'a Cx,
+        charge: DedicatedCharge,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(charge);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[derive(Debug)]
+struct RolledBackAttempt;
+
+impl ChargeLog for RolledBackAttempt {
+    fn attempting<'a>(
+        &'a self,
+        _cx: &'a Cx,
+        _n: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Err("injected rollback before durable acknowledgement".to_owned()) })
+    }
+
+    fn charged<'a>(
+        &'a self,
+        _cx: &'a Cx,
+        _charge: DedicatedCharge,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { panic!("Hallpass cannot run after a rolled-back intent") })
+    }
+}
+
+#[derive(Debug)]
+struct RefuseChargeRecord;
+
+impl ChargeLog for RefuseChargeRecord {
+    fn charged<'a>(
+        &'a self,
+        _cx: &'a Cx,
+        _charge: DedicatedCharge,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Err("injected atomic charge-record failure".to_owned()) })
+    }
+}
+
+#[test]
+fn a_rolled_back_charge_intent_never_reaches_hallpass() {
+    const PROJECT: &str = "0123456789abcdef0123456789abcdef";
+    let world = World::manual(&pass_text(Some("requests = 10"), false, ""));
+    let allocator = world.caller();
+    let units = Dedicated::for_job(
+        PROJECT,
+        "power-boundary",
+        JobId(1),
+        Box::new(RolledBackAttempt),
+    );
+    let destination = teapot_core::flow::Destination {
+        scheme: teapot_core::flow::Scheme::Http,
+        host: "192.0.2.20".to_owned(),
+        port: 81,
+    };
+    let rt = runtime::build(RuntimeSettings::new(1)).expect("runtime");
+    let error = rt.runtime.block_on(async move {
+        let cx = Cx::current().expect("cx");
+        allocator
+            .dedicated(&cx, &units, &destination)
+            .await
+            .expect_err("rolled-back intent")
+    });
+    assert!(matches!(error, AllocError::Unrecorded(_)), "{error:?}");
+    assert_eq!(world.ledger(), 0, "no debit crossed the failed intent");
+    assert!(!world.ledger_exists(), "Hallpass was never called");
+}
+
+#[test]
+fn an_atomic_batch_record_failure_returns_no_units_and_keeps_all_receipts_recoverable() {
+    const PROJECT: &str = "0123456789abcdef0123456789abcdef";
+    let world = World::manual(&pass_text(Some("requests = 10"), false, ""));
+    let allocator = world.caller();
+    let units = Dedicated::for_job(
+        PROJECT,
+        "batch-record-failure",
+        JobId(1),
+        Box::new(RefuseChargeRecord),
+    );
+    let destination = teapot_core::flow::Destination {
+        scheme: teapot_core::flow::Scheme::Http,
+        host: "192.0.2.20".to_owned(),
+        port: 81,
+    };
+    let rt = runtime::build(RuntimeSettings::new(1)).expect("runtime");
+    let error = rt.runtime.block_on(async move {
+        let cx = Cx::current().expect("cx");
+        let destinations = [Some(&destination), Some(&destination)];
+        allocator
+            .dedicated_batch(&cx, &units, &destinations)
+            .await
+            .expect_err("a caller must not receive any unit after its charge log fails")
+    });
+    assert!(matches!(error, AllocError::Unrecorded(_)), "{error:?}");
+    assert_eq!(
+        world.ledger(),
+        2,
+        "the complete atomic batch remains recoverable from Hallpass"
+    );
+}
+
+#[test]
+fn a_cancelled_dedicated_waiter_cannot_reuse_a_possibly_spent_ordinal() {
+    const PROJECT: &str = "0123456789abcdef0123456789abcdef";
+    let world = World::manual(&pass_text(Some("requests = 10"), false, ""));
+    let spender = Arc::new(HoldingCharges::new(world.state.clone()));
+    let allocator = world.allocator(Arc::clone(&spender) as Arc<dyn Spender>, SpendOn::Thread);
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let units = Dedicated::for_job(
+        PROJECT,
+        "cancelled",
+        JobId(1),
+        Box::new(ChargeRecorder(Arc::clone(&recorded))),
+    );
+    let destination = teapot_core::flow::Destination {
+        scheme: teapot_core::flow::Scheme::Http,
+        host: "192.0.2.20".to_owned(),
+        port: 81,
+    };
+    let rt = runtime::build(RuntimeSettings::new(2)).expect("runtime");
+    let second = rt.runtime.block_on(async move {
+        let cx = Cx::current().expect("cx");
+        let first_allocator = allocator.clone();
+        let first_units = units.clone();
+        let first_destination = destination.clone();
+        let mut first = cx
+            .spawn(move |tcx| async move {
+                first_allocator
+                    .dedicated(&tcx, &first_units, &first_destination)
+                    .await
+            })
+            .expect("spawn");
+        while spender.entered.load(Ordering::SeqCst) == 0 {
+            asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+        }
+        first.abort();
+        spender.release();
+        let _ = first.join(&cx).await;
+        allocator.dedicated(&cx, &units, &destination).await
+    });
+    assert!(
+        second.is_ok(),
+        "the next ordinal remains usable: {second:?}"
+    );
+    let recorded = recorded.lock().unwrap_or_else(PoisonError::into_inner);
+    let ordinals: std::collections::BTreeSet<u64> =
+        recorded.iter().map(|charge| charge.n).collect();
+    assert_eq!(ordinals.len(), recorded.len(), "no charge ordinal repeats");
+    assert!(
+        ordinals.contains(&1),
+        "the request after cancellation used a fresh ordinal: {recorded:?}"
+    );
+    drop(recorded);
+
+    let loaded = hallpass::load(&world.pass).expect("pass");
+    for n in 0..=1 {
+        let reference = derived_job_reference(PROJECT, "cancelled", n);
+        let receipt =
+            hallpass::evidence::lookup_receipt(&loaded, &world.state, &reference).expect("receipt");
+        assert_eq!(receipt.result, "found", "ordinal {n}: {receipt:?}");
+        assert_eq!(receipt.matches.len(), 1, "ordinal {n}: {receipt:?}");
+    }
+}
+
+#[test]
+fn a_cancelled_atomic_batch_waiter_cannot_reuse_any_possibly_spent_ordinal() {
+    const PROJECT: &str = "0123456789abcdef0123456789abcdef";
+    let world = World::manual(&pass_text(Some("requests = 10"), false, ""));
+    let spender = Arc::new(HoldingCharges::new(world.state.clone()));
+    let allocator = world.allocator(Arc::clone(&spender) as Arc<dyn Spender>, SpendOn::Thread);
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let units = Dedicated::for_job(
+        PROJECT,
+        "cancelled-batch",
+        JobId(1),
+        Box::new(ChargeRecorder(Arc::clone(&recorded))),
+    );
+    let destination = teapot_core::flow::Destination {
+        scheme: teapot_core::flow::Scheme::Http,
+        host: "192.0.2.20".to_owned(),
+        port: 81,
+    };
+    let rt = runtime::build(RuntimeSettings::new(2)).expect("runtime");
+    let second = rt.runtime.block_on(async move {
+        let cx = Cx::current().expect("cx");
+        let first_allocator = allocator.clone();
+        let first_units = units.clone();
+        let first_destination = destination.clone();
+        let mut first = cx
+            .spawn(move |tcx| async move {
+                let destinations = [Some(&first_destination), Some(&first_destination)];
+                first_allocator
+                    .dedicated_batch(&tcx, &first_units, &destinations)
+                    .await
+            })
+            .expect("spawn");
+        while spender.entered.load(Ordering::SeqCst) == 0 {
+            asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+        }
+        first.abort();
+        spender.release();
+        let _ = first.join(&cx).await;
+        allocator.dedicated(&cx, &units, &destination).await
+    });
+    assert!(
+        second.is_ok(),
+        "the next ordinal remains usable: {second:?}"
+    );
+    let recorded = recorded.lock().unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(
+        recorded.iter().map(|charge| charge.n).collect::<Vec<_>>(),
+        [2],
+        "the cancelled batch owns ordinals 0 and 1 even though its waiter could not record them"
+    );
+    assert_eq!(
+        world.ledger(),
+        3,
+        "the batch and later scalar debit are distinct"
+    );
 }
 
 /// One command of the property test: reservations of these sizes, each

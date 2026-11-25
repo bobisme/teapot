@@ -25,14 +25,27 @@
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
+
+use crate::send_refs::Accounting;
 
 /// The `end_reason` of a row [`interrupt_running`] ended.
 pub const ENGINE_CRASHED: &str = "engine-crashed";
 
 /// Rows [`list`] returns at most, whatever the caller asks.
 pub const LIST_MAX: usize = 10_000;
+
+/// Largest exclusive dedicated-charge high-water SQLite can store.
+///
+/// A charge attempt persists `ordinal + 1` before Hallpass is called, so the
+/// largest admissible ordinal is one less than this value. The public job
+/// accounting contract must not claim the full `u64` domain: SQLite INTEGER
+/// rows are signed 64-bit values.
+pub const MAX_CHARGE_NEXT: u64 = i64::MAX as u64;
+
+/// Largest dedicated-charge ordinal whose exclusive high-water is durable.
+pub const MAX_CHARGE_ORDINAL: u64 = MAX_CHARGE_NEXT - 1;
 
 /// A job's state: `running`, then exactly one end state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -156,6 +169,29 @@ pub struct NewJob {
     pub max_requests: Option<u64>,
     /// The time budget.
     pub max_time: Option<Duration>,
+    /// The caller's opaque job reference, when this is an attributed job.
+    pub reference: Option<String>,
+    /// Where a referenced job's units come from.
+    pub accounting: Option<Accounting>,
+    /// The pass file whose receipts verify dedicated debits.
+    pub pass_path: Option<String>,
+}
+
+/// One dedicated Hallpass debit of a referenced job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobCharge {
+    /// Ordinal in the job, starting at zero.
+    pub n: u64,
+    /// Derived Hallpass caller reference.
+    pub reference: String,
+    /// Ledger sequence.
+    pub seq: u64,
+    /// Pass digest Hallpass decided under.
+    pub digest: String,
+    /// Requests charged (one).
+    pub amount: u64,
+    /// Target Hallpass recorded, when any.
+    pub target: Option<String>,
 }
 
 /// How a job ended.
@@ -207,6 +243,17 @@ pub struct JobRow {
     pub end_reason: Option<String>,
     /// The result.
     pub result: Option<serde_json::Value>,
+    /// The caller's job reference.
+    pub reference: Option<String>,
+    /// How its units were accounted.
+    pub accounting: Option<Accounting>,
+    /// The pass file used to verify receipts.
+    pub pass_path: Option<String>,
+    /// Dedicated debits recorded before their requests were dialled.
+    pub charges: Vec<JobCharge>,
+    /// Ordinals below this value may have reached Hallpass. Written before
+    /// each debit so receipt lookup survives cancellation.
+    pub charge_next: u64,
 }
 
 /// What [`list`] returns.
@@ -264,6 +311,17 @@ pub fn insert(conn: &Connection, job: &NewJob) -> Result<(), JobsError> {
             "a job's scope is a JSON array and its settings a JSON object".to_owned(),
         ));
     }
+    if let Some(reference) = &job.reference
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE reference = ?1)",
+            [reference],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Err(JobsError::Invalid(format!(
+            "job reference `{reference}` is already in use"
+        )));
+    }
     let max_time = job
         .max_time
         .map(|d| {
@@ -275,8 +333,8 @@ pub fn insert(conn: &Connection, job: &NewJob) -> Result<(), JobsError> {
         .transpose()?;
     conn.execute(
         "INSERT INTO jobs (id, kind, state, instance, started_at, session, scope, settings, \
-         pass_id, pass_digest, max_requests, max_time_ns) \
-         VALUES (?1, ?2, 'running', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+         pass_id, pass_digest, max_requests, max_time_ns, reference, accounting, pass_path) \
+         VALUES (?1, ?2, 'running', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             int("id", job.id)?,
             job.kind,
@@ -291,9 +349,97 @@ pub fn insert(conn: &Connection, job: &NewJob) -> Result<(), JobsError> {
                 .map(|n| int("max_requests", n))
                 .transpose()?,
             max_time,
+            job.reference,
+            job.accounting.as_ref().map(Accounting::as_str),
+            job.pass_path,
         ],
     )?;
     Ok(())
+}
+
+/// Appends one dedicated debit to a referenced job. The writer calls this
+/// before the unit is returned to its requester, so the request cannot be
+/// dialled without its charge being durable.
+///
+/// # Errors
+///
+/// The row is absent or unreferenced, or SQLite/JSON serialization fails.
+pub fn charge(conn: &Connection, id: u64, charge: &JobCharge) -> Result<(), JobsError> {
+    let changed = conn.execute(
+        "UPDATE jobs SET charges = json_insert(charges, '$[#]', json(?2)) \
+         WHERE id = ?1 AND reference IS NOT NULL",
+        params![int("id", id)?, serde_json::to_string(charge)?],
+    )?;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(JobsError::Invalid(format!(
+            "job {id} has no referenced row to record a charge"
+        )))
+    }
+}
+
+/// Advances the exclusive high-water mark of debit ordinals that may reach
+/// Hallpass. The writer makes this durable before the debit starts.
+///
+/// The project store normally uses WAL `synchronous=NORMAL`, whose commits
+/// survive process failure but can be lost with power or the kernel. Hallpass
+/// fsyncs a debit before returning, so this one intent write temporarily uses
+/// `FULL`: its WAL commit is synced before the acknowledgement that permits
+/// Hallpass to run. Restoring the connection's prior mode happens only after
+/// that commit. Calling this inside a transaction is refused because SQLite
+/// cannot strengthen `synchronous` mid-transaction.
+///
+/// # Errors
+///
+/// The row is absent or unreferenced, the ordinal does not fit SQLite, or
+/// SQLite fails.
+pub fn charge_attempt(conn: &Connection, id: u64, next: u64) -> Result<(), JobsError> {
+    if next > MAX_CHARGE_NEXT {
+        return Err(JobsError::Invalid(format!(
+            "charge_next {next} exceeds the durable SQLite limit {MAX_CHARGE_NEXT}"
+        )));
+    }
+    if !conn.is_autocommit() {
+        return Err(JobsError::Invalid(
+            "a charge attempt must be its own durable transaction".to_owned(),
+        ));
+    }
+    let prior: i64 = conn.pragma_query_value(None, "synchronous", |row| row.get(0))?;
+    let raised = prior < 2; // SQLite: 0 OFF, 1 NORMAL, 2 FULL, 3 EXTRA.
+    if raised {
+        conn.pragma_update(None, "synchronous", "FULL")?;
+    }
+    let changed = conn.execute(
+        "UPDATE jobs SET charge_next = max(charge_next, ?2) \
+         WHERE id = ?1 AND reference IS NOT NULL",
+        params![int("id", id)?, int("charge_next", next)?],
+    );
+    let restored = if raised {
+        conn.pragma_update(None, "synchronous", prior)
+    } else {
+        Ok(())
+    };
+    let changed = match changed {
+        Ok(changed) => {
+            // A restore failure is fail-closed: the intent is durable, but
+            // its caller receives no acknowledgement and cannot spend.
+            restored?;
+            changed
+        }
+        Err(error) => {
+            // Best effort only; leaving FULL in force is safe.
+            let _ = restored;
+            return Err(error.into());
+        }
+    };
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(JobsError::Invalid(format!(
+            "job {id} has no referenced row to record a charge attempt"
+        )))
+    }
 }
 
 fn counter_params(c: &JobCounters) -> Result<[i64; 6], JobsError> {
@@ -436,7 +582,7 @@ pub fn nearest_ids(conn: &Connection, id: u64, n: usize) -> Result<Vec<u64>, Job
 
 const COLUMNS: &str = "id, kind, state, instance, started_at, ended_at, session, scope, settings, \
      pass_id, pass_digest, max_requests, max_time_ns, sent, refused, blocked, errors, units, \
-     own_traffic_refused, end_reason, result";
+     own_traffic_refused, end_reason, result, reference, accounting, pass_path, charges, charge_next";
 
 fn json(text: &str) -> serde_json::Value {
     // A value the table's json_valid check let in always parses; anything
@@ -447,6 +593,23 @@ fn json(text: &str) -> serde_json::Value {
 fn row_of(r: &Row<'_>) -> rusqlite::Result<JobRow> {
     let pass_id: Option<String> = r.get(9)?;
     let pass_digest: Option<String> = r.get(10)?;
+    let pass = pass_id
+        .zip(pass_digest)
+        .map(|(id, digest)| PassRef { id, digest });
+    let pass_path: Option<String> = r.get(23)?;
+    let accounting = match r.get::<_, Option<String>>(22)?.as_deref() {
+        Some("dedicated") => {
+            pass.as_ref()
+                .zip(pass_path.as_ref())
+                .map(|(pass, path)| Accounting::Dedicated {
+                    pass_id: pass.id.clone(),
+                    pass_path: path.clone(),
+                })
+        }
+        Some("no-pass") => Some(Accounting::NoPass),
+        Some("not-metered") => Some(Accounting::NotMetered),
+        _ => None,
+    };
     Ok(JobRow {
         id: uint(r.get(0)?),
         kind: r.get(1)?,
@@ -457,9 +620,7 @@ fn row_of(r: &Row<'_>) -> rusqlite::Result<JobRow> {
         session: r.get(6)?,
         scope: json(&r.get::<_, String>(7)?),
         settings: json(&r.get::<_, String>(8)?),
-        pass: pass_id
-            .zip(pass_digest)
-            .map(|(id, digest)| PassRef { id, digest }),
+        pass,
         max_requests: r.get::<_, Option<i64>>(11)?.map(uint),
         max_time_ns: r.get::<_, Option<i64>>(12)?.map(uint),
         counters: JobCounters {
@@ -472,7 +633,27 @@ fn row_of(r: &Row<'_>) -> rusqlite::Result<JobRow> {
         },
         end_reason: r.get(19)?,
         result: r.get::<_, Option<String>>(20)?.map(|t| json(&t)),
+        reference: r.get(21)?,
+        accounting,
+        pass_path,
+        charges: serde_json::from_str(&r.get::<_, String>(24)?).unwrap_or_default(),
+        charge_next: uint(r.get(25)?),
     })
+}
+
+/// One job by its caller reference.
+///
+/// # Errors
+///
+/// SQLite cannot read the job row.
+pub fn get_reference(conn: &Connection, reference: &str) -> Result<Option<JobRow>, JobsError> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {COLUMNS} FROM jobs WHERE reference = ?1"),
+            [reference],
+            row_of,
+        )
+        .optional()?)
 }
 
 /// One job by id.
@@ -546,7 +727,10 @@ pub fn list(conn: &Connection, filter: &JobFilter) -> Result<Vec<JobRow>, JobsEr
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex, PoisonError};
+
     use super::*;
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
     use serde_json::json;
     use time::macros::datetime;
 
@@ -571,6 +755,9 @@ mod tests {
             }),
             max_requests: Some(50),
             max_time: Some(Duration::from_secs(60)),
+            reference: None,
+            accounting: None,
+            pass_path: None,
         }
     }
 
@@ -633,6 +820,117 @@ mod tests {
     }
 
     #[test]
+    fn a_referenced_job_is_unique_and_keeps_large_ordinal_charges() {
+        let conn = conn();
+        let mut job = new_job(1, true);
+        job.reference = Some("nightly".to_owned());
+        job.accounting = Some(Accounting::Dedicated {
+            pass_id: "pass-1".to_owned(),
+            pass_path: "/tmp/engagement.pass.toml".to_owned(),
+        });
+        job.pass_path = Some("/tmp/engagement.pass.toml".to_owned());
+        insert(&conn, &job).expect("referenced job");
+        let debit = JobCharge {
+            n: 10_000,
+            reference: "teapot/project/job/nightly/10000".to_owned(),
+            seq: 42,
+            digest: "sha256:ab".to_owned(),
+            amount: 1,
+            target: Some("192.0.2.1:443/tcp".to_owned()),
+        };
+        charge_attempt(&conn, 1, 10_001).expect("attempt");
+        charge(&conn, 1, &debit).expect("charge");
+        let row = get_reference(&conn, "nightly")
+            .expect("lookup")
+            .expect("row");
+        assert_eq!(row.reference.as_deref(), Some("nightly"));
+        assert_eq!(row.charges, vec![debit]);
+        assert_eq!(row.charge_next, 10_001);
+
+        let mut duplicate = job;
+        duplicate.id = 2;
+        let error = insert(&conn, &duplicate).expect_err("duplicate reference");
+        assert!(error.to_string().contains("already in use"), "{error}");
+    }
+
+    #[test]
+    fn a_charge_attempt_is_full_synced_before_ack_and_restores_normal() {
+        let mut conn = conn();
+        let mut job = new_job(1, true);
+        job.reference = Some("durable".to_owned());
+        job.accounting = Some(Accounting::Dedicated {
+            pass_id: "pass-1".to_owned(),
+            pass_path: "/tmp/engagement.pass.toml".to_owned(),
+        });
+        job.pass_path = Some("/tmp/engagement.pass.toml".to_owned());
+        insert(&conn, &job).expect("referenced job");
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .expect("normal fixture");
+        let statements = Arc::new(Mutex::new(Vec::new()));
+        let traced = Arc::clone(&statements);
+        conn.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(move |event: TraceEvent<'_>| {
+                if let TraceEvent::Stmt(_, sql) = event {
+                    traced
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(sql.to_ascii_lowercase());
+                }
+            }),
+        )
+        .expect("trace");
+
+        charge_attempt(&conn, 1, 3).expect("durable intent");
+        let mode: i64 = conn
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .expect("restored mode");
+        assert_eq!(mode, 1, "the capture writer remains NORMAL");
+        assert_eq!(get(&conn, 1).expect("get").expect("row").charge_next, 3);
+        let statements = statements.lock().unwrap_or_else(PoisonError::into_inner);
+        let full = statements
+            .iter()
+            .position(|sql| sql.contains("pragma synchronous") && sql.contains("full"))
+            .expect("FULL before the intent");
+        let update = statements
+            .iter()
+            .position(|sql| sql.contains("update jobs set charge_next"))
+            .expect("intent update");
+        let normal = statements
+            .iter()
+            .enumerate()
+            .skip(update + 1)
+            .find(|(_, sql)| sql.contains("pragma synchronous") && sql.contains('1'))
+            .map(|(index, _)| index)
+            .expect("NORMAL after the intent");
+        assert!(full < update && update < normal, "{statements:?}");
+        drop(statements);
+    }
+
+    #[test]
+    fn a_charge_attempt_refuses_a_rollbackable_outer_transaction_and_u64_tail() {
+        let conn = conn();
+        let mut job = new_job(1, true);
+        job.reference = Some("bounded".to_owned());
+        insert(&conn, &job).expect("referenced job");
+        conn.execute_batch("BEGIN IMMEDIATE").expect("transaction");
+        let rollbackable = charge_attempt(&conn, 1, 1).expect_err("must be standalone");
+        assert!(
+            rollbackable.to_string().contains("own durable transaction"),
+            "{rollbackable}"
+        );
+        conn.execute_batch("ROLLBACK").expect("rollback");
+        assert_eq!(get(&conn, 1).expect("get").expect("row").charge_next, 0);
+
+        let too_large = charge_attempt(&conn, 1, MAX_CHARGE_NEXT + 1).expect_err("signed bound");
+        assert!(
+            too_large.to_string().contains("durable SQLite limit"),
+            "{too_large}"
+        );
+        assert_eq!(get(&conn, 1).expect("get").expect("row").charge_next, 0);
+    }
+
+    #[test]
     fn a_job_ends_once() {
         let conn = conn();
         insert(&conn, &new_job(1, true)).expect("insert");
@@ -676,7 +974,24 @@ mod tests {
         let mut conn = conn();
         assert_eq!(max_id(&conn).expect("max"), 0);
         insert(&conn, &new_job(3, true)).expect("insert");
-        insert(&conn, &new_job(41, true)).expect("insert");
+        let mut referenced = new_job(41, true);
+        referenced.reference = Some("crashed-run".to_owned());
+        referenced.accounting = Some(Accounting::Dedicated {
+            pass_id: "pass-1".to_owned(),
+            pass_path: "/tmp/engagement.pass.toml".to_owned(),
+        });
+        referenced.pass_path = Some("/tmp/engagement.pass.toml".to_owned());
+        insert(&conn, &referenced).expect("insert");
+        let debit = JobCharge {
+            n: 0,
+            reference: "teapot/project/job/crashed-run/0".to_owned(),
+            seq: 17,
+            digest: "sha256:crash".to_owned(),
+            amount: 1,
+            target: None,
+        };
+        charge_attempt(&conn, 41, 1).expect("attempt");
+        charge(&conn, 41, &debit).expect("charge");
         finish(
             &conn,
             3,
@@ -702,6 +1017,15 @@ mod tests {
         assert_eq!(row.state, "interrupted");
         assert_eq!(row.end_reason.as_deref(), Some(ENGINE_CRASHED));
         assert!(row.ended_at_ns.is_some());
+        assert_eq!(row.reference.as_deref(), Some("crashed-run"));
+        assert_eq!(row.charges, [debit]);
+        assert_eq!(row.charge_next, 1);
+        let mut reused = referenced;
+        reused.id = 42;
+        assert!(
+            insert(&conn, &reused).is_err(),
+            "a restart cannot reuse the crashed job's caller reference"
+        );
         assert_eq!(get(&conn, 3).expect("get").expect("row").state, "completed");
         // Listing, newest first, by state.
         let all = list(&conn, &JobFilter::default()).expect("list");

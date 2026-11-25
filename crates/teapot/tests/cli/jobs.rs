@@ -28,6 +28,7 @@ use teapot_api::registry::Handler as _;
 use teapot_engine::stop::{JobId, StopReason, Work, WorkKind};
 use teapot_store::jobs::{JobCounters, JobEnd, JobState, NewJob, finish, insert, record_counters};
 use teapot_store::project::ProjectDir;
+use teapot_store::send_refs::Accounting;
 use time::OffsetDateTime;
 use time::macros::datetime;
 
@@ -83,6 +84,9 @@ impl Fixture {
                 pass: None,
                 max_requests: Some(500),
                 max_time: Some(Duration::from_secs(600)),
+                reference: None,
+                accounting: None,
+                pass_path: None,
             },
         )
         .expect("insert");
@@ -142,6 +146,50 @@ impl Fixture {
             done(JobState::Stopped, Some("operator"), 3),
         );
         self.job(4, "crawl", None, 130, None);
+    }
+
+    /// Writes a completed referenced job made without a pass. The CLI must
+    /// keep its accounting explicitly unestablished instead of inferring a
+    /// charge from the job counters.
+    fn referenced(&self) {
+        let dir = ProjectDir::new(&self.root);
+        let acquired = dir.acquire("test").expect("acquire");
+        let conn = teapot_store::open::open_write(&dir, &acquired.lock).expect("open");
+        insert(
+            &conn,
+            &NewJob {
+                id: 9,
+                kind: "scan".to_owned(),
+                instance: "test-engine".to_owned(),
+                started_at: T0,
+                session: None,
+                scope: json!([]),
+                settings: json!({}),
+                pass: None,
+                max_requests: Some(10),
+                max_time: Some(Duration::from_secs(60)),
+                reference: Some("nightly".to_owned()),
+                accounting: Some(Accounting::NoPass),
+                pass_path: None,
+            },
+        )
+        .expect("job");
+        finish(
+            &conn,
+            9,
+            &JobEnd {
+                state: JobState::Completed,
+                ended_at: T0 + time::Duration::seconds(2),
+                reason: None,
+                result: json!({}),
+                counters: JobCounters {
+                    sent: 2,
+                    units: 2,
+                    ..JobCounters::default()
+                },
+            },
+        )
+        .expect("finish");
     }
 
     fn vars(&self) -> [(&'static str, PathBuf); 5] {
@@ -968,4 +1016,28 @@ fn stop_all_stops_every_running_job() {
     let stopped_list = fx.json(&["jobs", "list", "--state", "stopped"], 0);
     assert_eq!(ids(&stopped_list), [b, a]);
     engine.stop();
+}
+
+#[test]
+fn lookup_keeps_a_no_pass_job_explicitly_unestablished() {
+    let fx = Fixture::new();
+    fx.referenced();
+    let lookup = fx.json(&["jobs", "lookup", "nightly"], 0);
+    let job = &lookup["lookup"];
+    assert_eq!(job["ref"], "nightly");
+    assert_eq!(job["job"], 9);
+    assert_eq!(job["state"], "completed");
+    let accounting = &job["accounting"];
+    assert_eq!(accounting["established"], false, "{lookup:#}");
+    assert_eq!(accounting["why"], "no-pass");
+    assert_eq!(accounting["units"]["charged"], 0);
+    assert_eq!(accounting["units"]["used"], 2);
+    assert_eq!(accounting["units"]["unused"], 0);
+    let charges = accounting["charges"].as_array().expect("charges");
+    assert_eq!(charges.len(), 0);
+
+    let missing = fx.json(&["jobs", "lookup", "missing"], 1);
+    assert_eq!(missing["error"]["reason"], "unknown-ref");
+    let invalid = fx.json(&["jobs", "lookup", "not valid"], 1);
+    assert_eq!(invalid["error"]["reason"], "invalid-ref");
 }

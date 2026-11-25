@@ -23,7 +23,27 @@ fn version_nine_keeps_the_original_m6_migration() {
     assert_eq!(MIGRATIONS[8].sql, &[include_str!("../sql/v9_m6.sql")]);
 }
 
+fn assert_migrated_job_defaults(conn: &Connection) {
+    let row: (Option<String>, Option<String>, Option<String>, String, i64) = conn
+        .query_row(
+            "SELECT reference, accounting, pass_path, charges, charge_next FROM jobs WHERE id = 7",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .expect("v8 job");
+    assert_eq!(row, (None, None, None, "[]".to_owned(), 0));
+}
+
 #[test]
+#[allow(clippy::too_many_lines)] // One complete populated v8 migration and verification fixture.
 fn a_populated_v8_project_migrates_under_the_engine_lock_and_verifies() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let dir = ProjectDir::new(tmp.path());
@@ -50,7 +70,9 @@ fn a_populated_v8_project_migrates_under_the_engine_lock_and_verifies() {
          INSERT INTO flows (id, state, origin, provenance, started_at, websocket)
              VALUES (1, 'complete', 'proxy', 'relayed', 10, 1);
          INSERT INTO send_refs (ref, state, engine, recorded_at)
-             VALUES ('m5-record', 'recorded', 'i-1', 11);",
+             VALUES ('m5-record', 'recorded', 'i-1', 11);
+         INSERT INTO jobs (id, kind, state, instance, started_at, scope, settings)
+             VALUES (7, 'crawl', 'completed', 'i-1', 12, '[]', '{}');",
     )
     .expect("v8 rows");
     conn.execute(
@@ -100,6 +122,7 @@ fn a_populated_v8_project_migrates_under_the_engine_lock_and_verifies() {
         )
         .expect("v8 send reference");
     assert_eq!(state, "recorded");
+    assert_migrated_job_defaults(&conn);
     let flow = FlowReader::open(&dir)
         .expect("reader")
         .get(FlowId(1))

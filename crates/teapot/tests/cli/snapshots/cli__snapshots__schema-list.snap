@@ -702,6 +702,14 @@ expression: pretty(&listing)
       "summary": "List jobs: what is running, what ended and how"
     },
     {
+      "command": "jobs lookup",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "jobs.lookup",
+      "streaming": false,
+      "summary": "Look up a referenced job and verify what Hallpass charged it"
+    },
+    {
       "command": "jobs stop",
       "destructive": 1,
       "effect": "mutating",

@@ -143,7 +143,7 @@ use teapot_api::registry::{ErrorClass, Failure};
 use teapot_store::project::ProjectDir;
 
 pub use book::{BLOCK, Book, Plan, block_size};
-pub use dedicated::{ChargeLog, Dedicated, ReservedUnits, UnitSource};
+pub use dedicated::{ChargeLog, Dedicated, DedicatedCharge, ReservedUnits, UnitSource};
 pub use spender::{
     HallpassSpender, SpendChargesBatchOutcome, SpendChargesBatchRequest,
     SpendChargesBatchUnitOutcome, Spender, StateDirSpender,
@@ -626,6 +626,7 @@ impl Meter {
     pub(crate) fn debit(
         &self,
         caller_ref: &str,
+        note: &'static str,
         target: Option<Target>,
     ) -> Result<Debited, AllocError> {
         let _one_at_a_time = locked(&self.spending);
@@ -641,7 +642,7 @@ impl Meter {
         let mut digest_retried = false;
         for _ in 0..ATTEMPTS {
             let mut request = SpendChargesRequest::new(&charges);
-            request.policy.note = Some(dedicated::NOTE);
+            request.policy.note = Some(note);
             request.policy.expect_digest = self.gate.current_pass().map(|p| p.digest);
             request.policy.needed = PassDuration::ZERO;
             request.policy.target = target;
@@ -711,6 +712,137 @@ impl Meter {
         }
         Err(AllocError::Spend(
             "the pass kept changing during the debit".to_owned(),
+        ))
+    }
+
+    /// Atomically debits every referenced unit of one compound job.
+    ///
+    /// Hallpass commits either every distinct caller reference in one
+    /// ledger record or none of them. This runs under the allocator's spend
+    /// lock so scalar debits and shared-block fills cannot race its budget
+    /// observation.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one atomic Hallpass decision mirrors scalar debit's complete refusal handling"
+    )]
+    fn debit_batch(
+        &self,
+        caller_refs: &[String],
+        note: &'static str,
+        targets: &[Option<Target>],
+    ) -> Result<Vec<Debited>, AllocError> {
+        if caller_refs.len() != targets.len() || caller_refs.is_empty() {
+            return Err(AllocError::Spend(
+                "an atomic referenced-unit batch has inconsistent inputs".to_owned(),
+            ));
+        }
+        let wanted = u64::try_from(caller_refs.len()).map_err(|_| {
+            AllocError::Spend("an atomic referenced-unit batch is too large".to_owned())
+        })?;
+        let _one_at_a_time = locked(&self.spending);
+        if matches!(self.book().plan(wanted), Plan::Short) {
+            return Err(AllocError::CeilingReached {
+                message: self.book().short_message(wanted, 0),
+            });
+        }
+        let charges = [Charge {
+            counter: COUNTER,
+            amount: 1,
+        }];
+        let mut digest_retried = false;
+        for _ in 0..ATTEMPTS {
+            let mut units = Vec::with_capacity(caller_refs.len());
+            for (caller_ref, target) in caller_refs.iter().zip(targets) {
+                let mut request = SpendChargesRequest::new(&charges);
+                request.policy.note = Some(note);
+                request.policy.expect_digest = self.gate.current_pass().map(|p| p.digest);
+                request.policy.needed = PassDuration::ZERO;
+                request.policy.target = *target;
+                request.caller_ref = Some(caller_ref);
+                request.require_new_ref = true;
+                request.record_targets = target.is_some();
+                units.push(request);
+            }
+            let request = SpendChargesBatchRequest::new(&units);
+            let outcome = match self.spender.spend_charges_batch(
+                &self.pass,
+                &request,
+                self.clock.now_utc(),
+            ) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    tracing::warn!(error = %error, "a referenced job's atomic debit batch failed");
+                    self.judge_pass()?;
+                    return Err(AllocError::Spend(error.to_string()));
+                }
+            };
+            for warning in &outcome.warnings {
+                tracing::warn!("hallpass: {warning}");
+            }
+            self.book().observe(outcome.spent, outcome.total);
+            let Some(refusal) = outcome.refusal else {
+                if outcome.units.len() != caller_refs.len() {
+                    return Err(AllocError::Spend(
+                        "hallpass committed an atomic batch with an unexpected unit count"
+                            .to_owned(),
+                    ));
+                }
+                let digest = outcome.digest.to_string();
+                let pass_id = outcome.pass_id;
+                let mut debited = Vec::with_capacity(outcome.units.len());
+                for ((unit, caller_ref), target) in
+                    outcome.units.into_iter().zip(caller_refs).zip(targets)
+                {
+                    if unit.caller_ref != *caller_ref {
+                        return Err(AllocError::Spend(
+                            "hallpass committed an atomic batch in an unexpected reference order"
+                                .to_owned(),
+                        ));
+                    }
+                    debited.push(Debited {
+                        seq: unit.seq,
+                        digest: digest.clone(),
+                        pass_id: pass_id.clone(),
+                        target: target.map(|target| target.to_string()),
+                    });
+                }
+                tracing::debug!(
+                    units = debited.len(),
+                    "referenced job's units debited atomically"
+                );
+                return Ok(debited);
+            };
+            match refusal.code {
+                RefusalCode::PassChanged if !digest_retried => {
+                    digest_retried = true;
+                    self.judge_pass()?;
+                }
+                RefusalCode::CeilingReached => {
+                    return Err(AllocError::CeilingReached {
+                        message: refusal.message,
+                    });
+                }
+                RefusalCode::Revoked
+                | RefusalCode::Expired
+                | RefusalCode::NotYetValid
+                | RefusalCode::WindowTooShort
+                | RefusalCode::PassChanged => {
+                    self.judge_pass()?;
+                    return Err(AllocError::Refused {
+                        code: refusal.code,
+                        message: refusal.message,
+                    });
+                }
+                code => {
+                    return Err(AllocError::Refused {
+                        code,
+                        message: refusal.message,
+                    });
+                }
+            }
+        }
+        Err(AllocError::Spend(
+            "the pass kept changing during the atomic debit batch".to_owned(),
         ))
     }
 
@@ -946,21 +1078,29 @@ impl Allocator {
                 dedicated: true,
             });
         };
-        let n = units.next();
-        if n > dedicated::MAX_ORDINAL {
+        let Some(n) = units.take() else {
+            return Err(AllocError::Spend(
+                "a referenced job exhausted its request ordinal space".to_owned(),
+            ));
+        };
+        units
+            .attempting(cx, n)
+            .await
+            .map_err(AllocError::Unrecorded)?;
+        let Some(caller_ref) = units.derived(n) else {
             return Err(AllocError::Spend(format!(
                 "one referenced send asked for more than {} request units",
                 dedicated::MAX_ORDINAL + 1
             )));
-        }
-        let caller_ref = units.derived(n);
+        };
         let target = meter.target_of(destination);
         let result = match thread {
-            None => meter.debit(&caller_ref, target),
+            None => meter.debit(&caller_ref, units.note(), target),
             Some(thread) => {
                 let (tx, mut rx) = oneshot::channel();
                 thread.submit(thread::Job::Debit(thread::Debit {
                     caller_ref: caller_ref.clone(),
+                    note: units.note(),
                     target,
                     reply: tx,
                 }))?;
@@ -971,21 +1111,13 @@ impl Allocator {
                 }
             }
         };
-        match &result {
-            // Nothing was recorded: the ordinal is free for the next try.
-            Err(
-                AllocError::CeilingReached { .. }
-                | AllocError::Refused { .. }
-                | AllocError::Stopped(_)
-                | AllocError::Busy
-                | AllocError::Closed,
-            ) => {}
-            // Recorded, or it may have been (a failed append, a requester
-            // that stopped waiting): the ordinal is not used again.
-            _ => units.taken(n),
+        if let (Err(AllocError::CeilingReached { message }), Some(job)) = (&result, units.job()) {
+            meter
+                .stop
+                .stop_job(job, StopReason::CeilingReached, message.clone());
         }
         let debited = result?;
-        let charge = teapot_store::send_refs::RefCharge {
+        let charge = dedicated::DedicatedCharge {
             n,
             reference: caller_ref,
             seq: debited.seq,
@@ -999,6 +1131,123 @@ impl Allocator {
             .map_err(AllocError::Unrecorded)?;
         Ok(Units {
             left: 1,
+            meter: Some(Arc::clone(meter)),
+            dedicated: true,
+        })
+    }
+
+    /// Atomically debits `destinations.len()` units for a compound
+    /// referenced job and returns them as one owned reservation.
+    ///
+    /// The job's durable high-water is synced before Hallpass sees the
+    /// batch. Every committed receipt is then recorded before any unit is
+    /// returned, so a record failure or cancellation sends nothing and job
+    /// lookup can recover the complete charged range.
+    ///
+    /// # Errors
+    ///
+    /// The ordinal range or durable intent cannot be reserved, Hallpass
+    /// refuses or cannot decide the whole batch, the waiter is cancelled,
+    /// or a committed charge cannot be recorded.
+    pub async fn dedicated_batch(
+        &self,
+        cx: &Cx,
+        units: &Dedicated,
+        destinations: &[Option<&teapot_core::flow::Destination>],
+    ) -> Result<Units, AllocError> {
+        let count = destinations.len();
+        let count = u64::try_from(count).map_err(|_| {
+            AllocError::Spend("an atomic referenced-unit batch is too large".to_owned())
+        })?;
+        if count == 0 {
+            return Ok(Units {
+                left: 0,
+                meter: None,
+                dedicated: true,
+            });
+        }
+        let Mode::On { meter, thread } = &*self.mode else {
+            return Ok(Units {
+                left: count,
+                meter: None,
+                dedicated: true,
+            });
+        };
+        let batch_len = usize::try_from(count).map_err(|_| {
+            AllocError::Spend("an atomic referenced-unit batch is too large".to_owned())
+        })?;
+        let Some(ordinals) = units.take_many(batch_len) else {
+            return Err(AllocError::Spend(
+                "a referenced job exhausted its request ordinal space".to_owned(),
+            ));
+        };
+        let Some(&high) = ordinals.last() else {
+            return Err(AllocError::Spend(
+                "an atomic referenced-unit batch reserved no ordinal".to_owned(),
+            ));
+        };
+        units
+            .attempting(cx, high)
+            .await
+            .map_err(AllocError::Unrecorded)?;
+        let caller_refs: Vec<String> = ordinals
+            .iter()
+            .map(|&n| {
+                units.derived(n).ok_or_else(|| {
+                    AllocError::Spend("a referenced batch has an invalid ordinal".to_owned())
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let targets: Vec<Option<Target>> = destinations
+            .iter()
+            .map(|destination| destination.and_then(|destination| meter.target_of(destination)))
+            .collect();
+        let result = match thread {
+            None => meter.debit_batch(&caller_refs, units.note(), &targets),
+            Some(thread) => {
+                let (tx, mut rx) = oneshot::channel();
+                thread.submit(thread::Job::DebitBatch(thread::DebitBatch {
+                    caller_refs: caller_refs.clone(),
+                    note: units.note(),
+                    targets: targets.clone(),
+                    reply: tx,
+                }))?;
+                match rx.recv(cx).await {
+                    Ok(result) => result,
+                    Err(oneshot::RecvError::Cancelled) => Err(AllocError::Cancelled),
+                    Err(_) => Err(AllocError::Closed),
+                }
+            }
+        };
+        if let (Err(AllocError::CeilingReached { message }), Some(job)) = (&result, units.job()) {
+            meter
+                .stop
+                .stop_job(job, StopReason::CeilingReached, message.clone());
+        }
+        let debited = result?;
+        if debited.len() != ordinals.len() {
+            return Err(AllocError::Spend(
+                "an atomic referenced-unit batch returned an unexpected unit count".to_owned(),
+            ));
+        }
+        for ((n, reference), debit) in ordinals.into_iter().zip(caller_refs).zip(debited) {
+            units
+                .log(
+                    cx,
+                    dedicated::DedicatedCharge {
+                        n,
+                        reference,
+                        seq: debit.seq,
+                        digest: debit.digest,
+                        amount: 1,
+                        target: debit.target,
+                    },
+                )
+                .await
+                .map_err(AllocError::Unrecorded)?;
+        }
+        Ok(Units {
+            left: count,
             meter: Some(Arc::clone(meter)),
             dedicated: true,
         })

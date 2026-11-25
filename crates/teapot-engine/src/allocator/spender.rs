@@ -104,6 +104,17 @@ pub trait Spender: std::fmt::Debug + Send + Sync + 'static {
             "this spender reads no receipts".to_owned(),
         ))
     }
+
+    /// Reads one verified, witness-checked ledger snapshot for a job lookup.
+    ///
+    /// # Errors
+    ///
+    /// The ledger or its witness could not be checked.
+    fn ledger(&self, _loaded: &LoadedPass) -> Result<hallpass::LedgerView, hallpass::Error> {
+        Err(hallpass::Error::Usage(
+            "this spender reads no ledger".to_owned(),
+        ))
+    }
 }
 
 /// Production: `hallpass::spend`, with the witness in the state directory
@@ -146,6 +157,10 @@ impl Spender for HallpassSpender {
     ) -> Result<ReceiptLookup, hallpass::Error> {
         hallpass::evidence::lookup_receipt(loaded, &StateDir::from_env(), reference)
     }
+
+    fn ledger(&self, loaded: &LoadedPass) -> Result<hallpass::LedgerView, hallpass::Error> {
+        checked_ledger(loaded, &StateDir::from_env())
+    }
 }
 
 /// Hallpass accounting with the witness and lock in the given state directory
@@ -187,5 +202,100 @@ impl Spender for StateDirSpender {
         reference: &str,
     ) -> Result<ReceiptLookup, hallpass::Error> {
         hallpass::evidence::lookup_receipt(loaded, &self.0, reference)
+    }
+
+    fn ledger(&self, loaded: &LoadedPass) -> Result<hallpass::LedgerView, hallpass::Error> {
+        checked_ledger(loaded, &self.0)
+    }
+}
+
+fn checked_ledger(
+    loaded: &LoadedPass,
+    state: &StateDir,
+) -> Result<hallpass::LedgerView, hallpass::Error> {
+    let ledger = hallpass::read_ledger(loaded, state)?;
+    let detail = match &ledger.witness {
+        hallpass::WitnessStatus::Missing => Some(
+            "the ledger has no witness in this state directory, so lost or rewound receipts cannot be excluded"
+                .to_owned(),
+        ),
+        hallpass::WitnessStatus::NotChecked { reason } => Some(reason.clone()),
+        hallpass::WitnessStatus::Fresh
+        | hallpass::WitnessStatus::Matches
+        | hallpass::WitnessStatus::Extended { .. } => None,
+        _ => Some("the ledger witness status is not recognized; receipts cannot be trusted".to_owned()),
+    };
+    if let Some(detail) = detail {
+        return Err(hallpass::Error::WitnessUnavailable {
+            pass_id: loaded.pass.id.clone(),
+            dir: state.path().ok().map(Path::to_owned),
+            detail,
+        });
+    }
+    Ok(ledger)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use hallpass::time::macros::datetime;
+
+    use super::*;
+
+    const PASS: &str = r#"format = 1
+id = "missing-witness"
+name = "missing witness"
+
+[approval]
+owner = "Owner"
+reference = "test"
+operator = "tester"
+valid_from = "2029-12-31T00:00:00Z"
+valid_until = "2030-01-02T00:00:00Z"
+revoked = false
+
+[[destination]]
+label = "test"
+address = "192.0.2.1"
+protocol = "tcp"
+ports = [80]
+
+[ceilings]
+requests = 2
+"#;
+
+    #[test]
+    fn ledger_lookup_refuses_an_existing_ledger_without_its_witness() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pass_path = tmp.path().join("engagement.pass.toml");
+        std::fs::write(&pass_path, PASS).expect("pass");
+        std::fs::set_permissions(&pass_path, std::fs::Permissions::from_mode(0o600)).expect("mode");
+        let loaded = hallpass::load(&pass_path).expect("load");
+        let original = StateDir::new(tmp.path().join("original-state"));
+        let charges = [Charge {
+            counter: "requests",
+            amount: 1,
+        }];
+        let mut request = SpendChargesRequest::new(&charges);
+        request.caller_ref = Some("teapot/project/job/nightly/0");
+        request.require_new_ref = true;
+        hallpass::spend_charges_in(
+            &pass_path,
+            &request,
+            datetime!(2030-01-01 00:00:00 UTC),
+            &original,
+        )
+        .expect("spend");
+
+        let missing = StateDir::new(tmp.path().join("different-state"));
+        let error =
+            checked_ledger(&loaded, &missing).expect_err("missing witness must fail closed");
+        match error {
+            hallpass::Error::WitnessUnavailable { detail, .. } => {
+                assert!(detail.contains("no witness"), "{detail}");
+            }
+            other => panic!("expected witness error, got {other}"),
+        }
     }
 }

@@ -106,6 +106,10 @@ pub mod reasons {
 /// Arguments of `teapot flows race`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct FlowsRaceArgs {
+    /// A caller reference for this race job. Each race member and earlier
+    /// macro step is its own Hallpass debit, verified with `jobs lookup`.
+    #[serde(default, rename = "ref")]
+    pub job_reference: Option<String>,
     /// The flow whose request is raced: an id, `@last` or `@-n`. Not with
     /// `--macro`.
     #[serde(default)]
@@ -292,6 +296,7 @@ impl Command for FlowsRace {
     .bool_words(&[("success", "success", "-")])
     .ascii_text()
     .args(&[
+        ArgHint::flag("ref").value_name("REF"),
         ArgHint::positional("flow").value_name("FLOW"),
         ArgHint::flag("times").value_name("N"),
         ArgHint::flag("with")

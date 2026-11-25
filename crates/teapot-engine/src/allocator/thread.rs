@@ -46,10 +46,25 @@ pub(crate) struct Request {
 pub(crate) struct Debit {
     /// The hallpass caller reference.
     pub(crate) caller_ref: String,
+    /// Fixed text recorded with the debit.
+    pub(crate) note: &'static str,
     /// The target to record, if known.
     pub(crate) target: Option<hallpass::Target>,
     /// Where the answer goes.
     pub(crate) reply: oneshot::Sender<Result<Debited, AllocError>>,
+}
+
+/// One atomic batch of dedicated debits for a compound referenced job.
+#[derive(Debug)]
+pub(crate) struct DebitBatch {
+    /// Distinct caller references, in ordinal order.
+    pub(crate) caller_refs: Vec<String>,
+    /// Fixed text recorded with every debit.
+    pub(crate) note: &'static str,
+    /// The optional target recorded for each debit.
+    pub(crate) targets: Vec<Option<hallpass::Target>>,
+    /// Where the all-or-none answer goes.
+    pub(crate) reply: oneshot::Sender<Result<Vec<Debited>, AllocError>>,
 }
 
 /// One job for the thread.
@@ -59,6 +74,8 @@ pub(crate) enum Job {
     Fill(Request),
     /// A dedicated debit.
     Debit(Debit),
+    /// An atomic batch of dedicated debits.
+    DebitBatch(DebitBatch),
 }
 
 /// The running spend thread.
@@ -115,10 +132,18 @@ fn serve(meter: &Meter, rx: &Receiver<Job>) {
                 }
             }
             Job::Debit(job) => {
-                let result = meter.debit(&job.caller_ref, job.target);
+                let result = meter.debit(&job.caller_ref, job.note, job.target);
                 if job.reply.send_blocking(result).is_err() {
                     tracing::warn!(
                         "a referenced send stopped waiting for its debit; a debit made is charged to it and not used"
+                    );
+                }
+            }
+            Job::DebitBatch(job) => {
+                let result = meter.debit_batch(&job.caller_refs, job.note, &job.targets);
+                if job.reply.send_blocking(result).is_err() {
+                    tracing::warn!(
+                        "a referenced compound job stopped waiting for its atomic debit batch; any committed debits are charged to it and unused"
                     );
                 }
             }

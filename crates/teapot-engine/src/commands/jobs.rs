@@ -33,7 +33,7 @@
 //! row. The stop controller supplies its winning reason and the tickets to
 //! wait on. The result reports kind `script`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::time::Duration;
@@ -42,18 +42,22 @@ use asupersync::Cx;
 use asupersync::time::sleep;
 use hallpass::stamp;
 use teapot_api::commands::jobs::{
-    DEFAULT_LIST_LIMIT, ENDING, INTERRUPTED, JobListed, JobStopped, JobsList, JobsListArgs,
-    JobsStop, JobsStopArgs, JobsStopped, MAX_LIST_LIMIT, RUNNING, STOP_WAIT_SECS, StateFilter,
+    DEFAULT_LIST_LIMIT, ENDING, INTERRUPTED, JobListed, JobLookup, JobStopped, JobsList,
+    JobsListArgs, JobsLookup, JobsLookupArgs, JobsStop, JobsStopArgs, JobsStopped, MAX_LIST_LIMIT,
+    RUNNING, STOP_WAIT_SECS, StateFilter,
 };
+use teapot_api::commands::requests::{LookupAccounting, LookupCharge, LookupPass, LookupUnits};
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply, reason};
 use teapot_store::jobs::{self as store, ENGINE_CRASHED, JobFilter, JobRow, JobState};
 use teapot_store::open::{self, OpenError};
 use teapot_store::project::ProjectDir;
+use teapot_store::send_refs::Accounting;
 use time::OffsetDateTime;
 
 use super::Offline;
 use super::flows::shell_word;
 use super::projects::{ProjectCtx, existing};
+use crate::allocator::{HallpassSpender, Spender, dedicated};
 use crate::clock::{Clock as _, SharedClock};
 use crate::engine::EngineCtx;
 use crate::jobs::{ActiveJob, ChallengeNotices, JobCounters, Jobs};
@@ -264,6 +268,501 @@ mod rusqlite_alias {
 
 fn store_error(error: &store::JobsError) -> CommandError {
     CommandError::system("store-unreadable", error.to_string()).with_fix("teapot projects verify")
+}
+
+#[derive(Default)]
+struct Receipt {
+    found: Option<hallpass::LedgerDebit>,
+    matches: Vec<u64>,
+    inconclusive: bool,
+}
+
+impl Receipt {
+    fn record(&mut self, debit: hallpass::LedgerDebit) {
+        if self.matches.len() < hallpass::evidence::DETAIL_LIMIT {
+            self.matches.push(debit.seq);
+        }
+        self.found = (self.matches.len() == 1).then_some(debit);
+    }
+
+    const fn word(&self) -> &'static str {
+        if self.inconclusive {
+            return "error";
+        }
+        match self.matches.len() {
+            0 => "absent",
+            1 => "found",
+            _ => "ambiguous",
+        }
+    }
+
+    fn amount(&self) -> Option<u64> {
+        match self.found.as_ref()?.charges.as_slice() {
+            [one] if one.counter == crate::allocator::COUNTER => Some(one.amount),
+            _ => None,
+        }
+    }
+}
+
+/// One verified ledger snapshot supplies every receipt in this namespace.
+/// Its real entries, rather than the stored high-water, bound the work.
+fn job_receipts(
+    ledger: hallpass::LedgerView,
+    project: &str,
+    reference: &str,
+) -> Result<BTreeMap<u64, Receipt>, u64> {
+    if let Some(adoption) = ledger.unreconciled_adoption {
+        return Err(adoption);
+    }
+    let prefix = dedicated::job_reference_prefix(project, reference);
+    let mut by_ordinal = BTreeMap::<u64, Receipt>::new();
+    for debit in ledger.debits {
+        let Some(ordinal) = debit
+            .receipt
+            .as_ref()
+            .and_then(|receipt| receipt.caller_ref.as_deref())
+            .and_then(|reference| reference.strip_prefix(&prefix))
+        else {
+            continue;
+        };
+        if let Ok(n) = ordinal.parse::<u64>()
+            && ordinal == n.to_string()
+        {
+            by_ordinal.entry(n).or_default().record(debit);
+        }
+    }
+    for reconciliation in ledger.reconciliations {
+        for reference in reconciliation.references {
+            let Some(ordinal) = reference.strip_prefix(&prefix) else {
+                continue;
+            };
+            if let Ok(n) = ordinal.parse::<u64>()
+                && ordinal == n.to_string()
+            {
+                by_ordinal.entry(n).or_default().inconclusive = true;
+            }
+        }
+    }
+    Ok(by_ordinal)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AccountingProblem {
+    Inconclusive,
+    Ambiguous,
+    Absent,
+    DigestDiffers,
+    ChargeDiffers,
+    Unrecorded,
+    UsedExceedsCharged,
+}
+
+#[derive(Default)]
+struct AccountingFindings {
+    problems: BTreeSet<AccountingProblem>,
+}
+
+impl AccountingFindings {
+    fn unknown(&self) -> bool {
+        self.problems.contains(&AccountingProblem::Inconclusive)
+            || self.problems.contains(&AccountingProblem::Ambiguous)
+    }
+}
+
+fn recorded_charge(
+    charge: &teapot_store::jobs::JobCharge,
+    receipt: Receipt,
+    started_at_ns: i64,
+    findings: &mut AccountingFindings,
+) -> LookupCharge {
+    let word = receipt.word();
+    let amount = receipt.amount();
+    match word {
+        "absent" => {
+            findings.problems.insert(AccountingProblem::Absent);
+        }
+        "ambiguous" => {
+            findings.problems.insert(AccountingProblem::Ambiguous);
+        }
+        "error" => {
+            findings.problems.insert(AccountingProblem::Inconclusive);
+        }
+        _ => {}
+    }
+    if let Some(debit) = &receipt.found {
+        if debit.digest.to_string() != charge.digest {
+            findings.problems.insert(AccountingProblem::DigestDiffers);
+        }
+        if debit.seq != charge.seq
+            || amount != Some(charge.amount)
+            || debit.time.unix_timestamp_nanos() < i128::from(started_at_ns)
+        {
+            findings.problems.insert(AccountingProblem::ChargeDiffers);
+        }
+    }
+    LookupCharge {
+        hop: charge.n,
+        reference: charge.reference.clone(),
+        sequence: Some(charge.seq),
+        digest: Some(charge.digest.clone()),
+        amount: Some(charge.amount),
+        receipt_amount: amount,
+        target: charge.target.clone(),
+        recorded: true,
+        receipt: word.to_owned(),
+        matches: receipt.matches,
+    }
+}
+
+fn accounting_verdict(
+    findings: &AccountingFindings,
+    ended: bool,
+) -> (Option<&'static str>, String) {
+    match findings.problems.first() {
+        Some(AccountingProblem::Inconclusive) => (
+            Some("receipt-error"),
+            "Hallpass reconciliation says a job reference may be in lost ledger lines".to_owned(),
+        ),
+        Some(AccountingProblem::Ambiguous) => (
+            Some("receipt-ambiguous"),
+            "a job reference occurs more than once in the ledger".to_owned(),
+        ),
+        Some(AccountingProblem::Absent) => (
+            Some("receipt-absent"),
+            "a debit recorded by the job is absent from the ledger".to_owned(),
+        ),
+        Some(AccountingProblem::DigestDiffers) => (
+            Some("digest-differs"),
+            "a receipt's pass digest differs from the job record".to_owned(),
+        ),
+        Some(AccountingProblem::ChargeDiffers) => (
+            Some("charge-differs"),
+            "a receipt's sequence, counter or amount differs from the job record".to_owned(),
+        ),
+        Some(AccountingProblem::Unrecorded) => (
+            Some("record-incomplete"),
+            "the ledger holds a debit the job row did not record".to_owned(),
+        ),
+        Some(AccountingProblem::UsedExceedsCharged) => (
+            Some("charge-differs"),
+            "the job used more units than Hallpass receipts establish".to_owned(),
+        ),
+        None if !ended => (
+            Some("record-incomplete"),
+            "the job has no trustworthy final unit count".to_owned(),
+        ),
+        None => (
+            None,
+            "every job debit is present exactly once with the recorded sequence, digest and amount"
+                .to_owned(),
+        ),
+    }
+}
+
+fn project_id(conn: &rusqlite_alias::Connection) -> Option<String> {
+    conn.query_row("SELECT id FROM project WHERE singleton = 1", [], |r| {
+        r.get(0)
+    })
+    .ok()
+}
+
+/// Proves that every stored debit belongs to exactly this project/job
+/// namespace before any caller-controlled reference is handed to Hallpass.
+fn validate_charge_record<'a>(
+    conn: &rusqlite_alias::Connection,
+    row: &'a JobRow,
+) -> Result<(String, &'a str), String> {
+    let project = project_id(conn)
+        .ok_or_else(|| "the project id needed to derive charge references is missing".to_owned())?;
+    let reference = row
+        .reference
+        .as_deref()
+        .ok_or_else(|| "the dedicated job has no caller reference".to_owned())?;
+    if row.charge_next > teapot_store::jobs::MAX_CHARGE_NEXT {
+        return Err(format!(
+            "charge high-water {} exceeds the durable limit {}",
+            row.charge_next,
+            teapot_store::jobs::MAX_CHARGE_NEXT
+        ));
+    }
+    let mut ordinals = BTreeSet::new();
+    let mut references = BTreeSet::new();
+    let mut sequences = BTreeSet::new();
+    for charge in &row.charges {
+        if charge.n > teapot_store::jobs::MAX_CHARGE_ORDINAL {
+            return Err(format!(
+                "charge ordinal {} exceeds the durable limit {}",
+                charge.n,
+                teapot_store::jobs::MAX_CHARGE_ORDINAL
+            ));
+        }
+        if charge.n >= row.charge_next {
+            return Err(format!(
+                "charge ordinal {} is not below high-water {}",
+                charge.n, row.charge_next
+            ));
+        }
+        if !ordinals.insert(charge.n) {
+            return Err(format!("charge ordinal {} is duplicated", charge.n));
+        }
+        let expected = dedicated::derived_job_reference(&project, reference, charge.n);
+        if charge.reference != expected {
+            return Err(format!(
+                "charge ordinal {} has a caller reference outside this job namespace",
+                charge.n
+            ));
+        }
+        if !references.insert(charge.reference.as_str()) {
+            return Err(format!(
+                "charge ordinal {} repeats a caller reference",
+                charge.n
+            ));
+        }
+        if !sequences.insert(charge.seq) {
+            return Err(format!(
+                "charge ordinal {} repeats ledger sequence {}",
+                charge.n, charge.seq
+            ));
+        }
+        if charge.amount != 1 {
+            return Err(format!(
+                "charge ordinal {} records amount {}, not one request unit",
+                charge.n, charge.amount
+            ));
+        }
+    }
+    Ok((project, reference))
+}
+
+fn invalid_charge_record(
+    row: &JobRow,
+    pass: LookupPass,
+    used: Option<u64>,
+    message: &str,
+) -> LookupAccounting {
+    LookupAccounting {
+        established: false,
+        why: Some("record-invalid".to_owned()),
+        message: format!("the job's accounting record is invalid: {message}"),
+        pass: Some(pass),
+        charges: row
+            .charges
+            .iter()
+            .map(|charge| LookupCharge {
+                hop: charge.n,
+                reference: charge.reference.clone(),
+                sequence: Some(charge.seq),
+                digest: Some(charge.digest.clone()),
+                amount: Some(charge.amount),
+                receipt_amount: None,
+                target: charge.target.clone(),
+                recorded: true,
+                receipt: "error".to_owned(),
+                matches: Vec::new(),
+            })
+            .collect(),
+        units: LookupUnits {
+            charged: None,
+            used,
+            unused: None,
+        },
+    }
+}
+
+#[allow(clippy::too_many_lines)] // Receipt reconciliation is one ordered audit trail.
+fn job_accounting(
+    conn: &rusqlite_alias::Connection,
+    row: &JobRow,
+    used: Option<u64>,
+    receipts: &dyn Spender,
+) -> LookupAccounting {
+    let Some(accounting) = &row.accounting else {
+        return LookupAccounting {
+            established: false,
+            why: Some("not-dedicated".to_owned()),
+            message: "this job has no caller reference and used the shared block".to_owned(),
+            pass: None,
+            charges: Vec::new(),
+            units: LookupUnits {
+                charged: None,
+                used,
+                unused: None,
+            },
+        };
+    };
+    let (pass_id, pass_path) = match accounting {
+        Accounting::NoPass => {
+            return LookupAccounting {
+                established: false,
+                why: Some("no-pass".to_owned()),
+                message: "the project had no pass: no request unit was charged".to_owned(),
+                pass: None,
+                charges: Vec::new(),
+                units: LookupUnits {
+                    charged: Some(0),
+                    used,
+                    unused: Some(0),
+                },
+            };
+        }
+        Accounting::NotMetered => {
+            return LookupAccounting {
+                established: false,
+                why: Some("not-metered".to_owned()),
+                message: "the pass had no requests ceiling: no request unit was charged".to_owned(),
+                pass: None,
+                charges: Vec::new(),
+                units: LookupUnits {
+                    charged: Some(0),
+                    used,
+                    unused: Some(0),
+                },
+            };
+        }
+        Accounting::Dedicated { pass_id, pass_path } => (pass_id, pass_path),
+    };
+    let pass = LookupPass {
+        id: pass_id.clone(),
+        path: pass_path.clone(),
+        digest: row.charges.first().map(|c| c.digest.clone()),
+    };
+    let (project, reference) = match validate_charge_record(conn, row) {
+        Ok(validated) => validated,
+        Err(message) => return invalid_charge_record(row, pass, used, &message),
+    };
+    let unreadable = |message: String| LookupAccounting {
+        established: false,
+        why: Some("receipt-error".to_owned()),
+        message,
+        pass: Some(pass.clone()),
+        charges: row
+            .charges
+            .iter()
+            .map(|charge| LookupCharge {
+                hop: charge.n,
+                reference: charge.reference.clone(),
+                sequence: Some(charge.seq),
+                digest: Some(charge.digest.clone()),
+                amount: Some(charge.amount),
+                receipt_amount: None,
+                target: charge.target.clone(),
+                recorded: true,
+                receipt: "error".to_owned(),
+                matches: Vec::new(),
+            })
+            .collect(),
+        units: LookupUnits {
+            charged: None,
+            used,
+            unused: None,
+        },
+    };
+    let loaded = match hallpass::load(std::path::Path::new(pass_path)) {
+        Ok(loaded) if loaded.pass.id == *pass_id => loaded,
+        Ok(loaded) => {
+            return unreadable(format!(
+                "{pass_path} is now pass `{}`, not `{pass_id}` that the job was charged under",
+                loaded.pass.id
+            ));
+        }
+        Err(error) => {
+            return unreadable(format!(
+                "the pass the job was charged under cannot be read: {error}"
+            ));
+        }
+    };
+    let ledger = match receipts.ledger(&loaded) {
+        Ok(ledger) => ledger,
+        Err(error) => return unreadable(format!("hallpass could not check the receipts: {error}")),
+    };
+    let mut receipts = match job_receipts(ledger, &project, reference) {
+        Ok(receipts) => receipts,
+        Err(adoption) => {
+            return unreadable(format!(
+                "hallpass receipts are inconclusive after ledger adoption at sequence {adoption}; reconcile every reference from the run record before trusting job accounting"
+            ));
+        }
+    };
+    let mut findings = AccountingFindings::default();
+    let mut charges: Vec<LookupCharge> = row
+        .charges
+        .iter()
+        .map(|charge| {
+            recorded_charge(
+                charge,
+                receipts.remove(&charge.n).unwrap_or_default(),
+                row.started_at_ns,
+                &mut findings,
+            )
+        })
+        .collect();
+    for (n, receipt) in receipts {
+        let word = receipt.word();
+        if word == "ambiguous" {
+            findings.problems.insert(AccountingProblem::Ambiguous);
+        } else if word == "error" {
+            findings.problems.insert(AccountingProblem::Inconclusive);
+        }
+        let mut amount = receipt.amount();
+        if let Some(debit) = &receipt.found
+            && (debit.time.unix_timestamp_nanos() < i128::from(row.started_at_ns)
+                || amount != Some(1))
+        {
+            // A debit that predates the job or is for something other than
+            // one request unit cannot be attributed to the job.
+            findings.problems.insert(AccountingProblem::ChargeDiffers);
+            amount = None;
+        }
+        // This also detects a receipt beyond a lost or damaged high-water.
+        findings.problems.insert(AccountingProblem::Unrecorded);
+        charges.push(LookupCharge {
+            hop: n,
+            reference: dedicated::derived_job_reference(&project, reference, n),
+            sequence: receipt.found.as_ref().map(|debit| debit.seq),
+            digest: receipt.found.as_ref().map(|debit| debit.digest.to_string()),
+            amount,
+            receipt_amount: amount,
+            target: None,
+            recorded: false,
+            receipt: word.to_owned(),
+            matches: receipt.matches,
+        });
+    }
+    charges.sort_by_key(|charge| charge.hop);
+    let units_charged = (!findings.unknown())
+        .then(|| {
+            charges
+                .iter()
+                .filter(|c| c.receipt == "found")
+                .try_fold(0u64, |used, c| used.checked_add(c.receipt_amount?))
+        })
+        .flatten();
+    let unused = units_charged
+        .zip(used)
+        .and_then(|(charged, used)| charged.checked_sub(used));
+    let ended = row.state != RUNNING && row.state != INTERRUPTED;
+    if ended
+        && units_charged
+            .zip(used)
+            .is_some_and(|(charged, used)| used > charged)
+    {
+        findings
+            .problems
+            .insert(AccountingProblem::UsedExceedsCharged);
+    }
+    let (why, message) = accounting_verdict(&findings, ended);
+    LookupAccounting {
+        established: why.is_none(),
+        why: why.map(str::to_owned),
+        message,
+        pass: Some(pass),
+        charges,
+        units: LookupUnits {
+            charged: units_charged,
+            used,
+            unused,
+        },
+    }
 }
 
 /// The counters to show for the job of `row` (bn-2i7m): every status and
@@ -761,6 +1260,53 @@ fn stop_reply(
     reply.next("teapot jobs list")
 }
 
+fn lookup_job(
+    ctx: &impl JobsCtx,
+    args: &JobsLookupArgs,
+    receipts: &dyn Spender,
+) -> Result<Reply<JobLookup>, CommandError> {
+    teapot_api::commands::requests::check_ref(&args.reference)?;
+    let conn = open_store(ctx)?;
+    let Some(row) = store::get_reference(&conn, &args.reference).map_err(|e| store_error(&e))?
+    else {
+        return Err(CommandError::usage(
+            "unknown-ref",
+            format!(
+                "no job has reference `{}`; nothing was recorded under it",
+                esc(&args.reference)
+            ),
+        )
+        .with_fix("teapot jobs list"));
+    };
+    let live = ctx.live();
+    let active = active_of(live.as_ref());
+    let shown = listed(&row, live.as_ref(), &active);
+    let used = if shown.state == INTERRUPTED || shown.state == ENDING {
+        None
+    } else {
+        Some(counters_shown(&row, live.as_ref()).units)
+    };
+    let accounting = job_accounting(&conn, &row, used, receipts);
+    let established = accounting.established;
+    let mut reply = Reply::new(JobLookup {
+        reference: args.reference.clone(),
+        job: row.id,
+        kind: row.kind,
+        state: shown.state,
+        reason: shown.reason,
+        sent: shown.sent,
+        accounting,
+    });
+    if !established {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            "accounting-unestablished",
+            "the job's Hallpass charge is not established; read accounting.why and do not infer it from pass totals",
+        ));
+    }
+    Ok(reply)
+}
+
 macro_rules! handlers {
     ($ctx:ty) => {
         impl Handler<$ctx> for JobsList {
@@ -835,6 +1381,9 @@ mod challenge_tests {
                 pass: None,
                 max_requests: None,
                 max_time: None,
+                reference: None,
+                accounting: None,
+                pass_path: None,
             },
         )
         .expect("start row");
@@ -893,5 +1442,452 @@ mod challenge_tests {
                 "{name} must decorate implicit post-job error exits"
             );
         }
+    }
+}
+
+impl Handler<EngineCtx> for JobsLookup {
+    fn run(
+        ctx: &EngineCtx,
+        args: JobsLookupArgs,
+    ) -> impl Future<Output = Result<Reply<JobLookup>, CommandError>> + Send {
+        let receipts = ctx.allocator.spender();
+        std::future::ready(lookup_job(ctx, &args, receipts.as_ref()))
+    }
+}
+
+impl Handler<Offline> for JobsLookup {
+    fn run(
+        ctx: &Offline,
+        args: JobsLookupArgs,
+    ) -> impl Future<Output = Result<Reply<JobLookup>, CommandError>> + Send {
+        std::future::ready(lookup_job(ctx, &args, &HallpassSpender))
+    }
+}
+
+#[cfg(test)]
+mod accounting_tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    use hallpass::{Charge, SpendChargesRequest, StateDir};
+    use serde_json::json;
+    use teapot_store::jobs::{JobCharge, JobCounters, JobEnd, NewJob, PassRef};
+    use time::macros::datetime;
+
+    use super::*;
+    use crate::allocator::StateDirSpender;
+
+    const JOBS_PASS: &str = r#"format = 1
+id = "jobs-lookup"
+name = "jobs lookup"
+
+[approval]
+owner = "Owner"
+reference = "test"
+operator = "tester"
+valid_from = "2029-12-31T00:00:00Z"
+valid_until = "2030-01-02T00:00:00Z"
+revoked = false
+
+[[destination]]
+label = "test"
+address = "192.0.2.1"
+protocol = "tcp"
+ports = [80]
+
+[ceilings]
+requests = 10
+"#;
+
+    fn accounting_with_stored_charges(
+        high_water: u64,
+        used: u64,
+        stored: impl FnOnce(JobCharge, JobCharge) -> Vec<JobCharge>,
+    ) -> LookupAccounting {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pass_path = tmp.path().join("engagement.pass.toml");
+        std::fs::write(&pass_path, JOBS_PASS).expect("pass");
+        std::fs::set_permissions(&pass_path, std::fs::Permissions::from_mode(0o600)).expect("mode");
+        let loaded = hallpass::load(&pass_path).expect("load");
+        let state = StateDir::new(tmp.path().join("state"));
+        let spender = StateDirSpender(state.clone());
+        let project = "0123456789abcdef0123456789abcdef";
+        let now = datetime!(2030-01-01 00:00:00 UTC);
+        let make_debit = |reference: String, seconds: i64| {
+            let charges = [Charge {
+                counter: crate::allocator::COUNTER,
+                amount: 1,
+            }];
+            let mut request = SpendChargesRequest::new(&charges);
+            request.caller_ref = Some(&reference);
+            request.require_new_ref = true;
+            let outcome = hallpass::spend_charges_in(
+                &pass_path,
+                &request,
+                now + time::Duration::seconds(seconds),
+                &state,
+            )
+            .expect("spend");
+            JobCharge {
+                n: 0,
+                reference,
+                seq: outcome.seq.expect("sequence"),
+                digest: outcome.digest.to_string(),
+                amount: 1,
+                target: None,
+            }
+        };
+        let correct = make_debit(dedicated::derived_job_reference(project, "nightly", 0), 0);
+        let unrelated = make_debit(
+            dedicated::derived_job_reference(project, "someone-else", 0),
+            1,
+        );
+
+        let mut conn = rusqlite_alias::Connection::open_in_memory().expect("open");
+        teapot_store::schema::migrate(&mut conn).expect("schema");
+        conn.execute(
+            "INSERT INTO project (singleton, id, created_at) VALUES (1, ?1, 0)",
+            [project],
+        )
+        .expect("project");
+        store::insert(
+            &conn,
+            &NewJob {
+                id: 1,
+                kind: "scan".to_owned(),
+                instance: "test".to_owned(),
+                started_at: now,
+                session: None,
+                scope: json!([]),
+                settings: json!({}),
+                pass: Some(PassRef {
+                    id: loaded.pass.id.clone(),
+                    digest: loaded.digest.to_string(),
+                }),
+                max_requests: Some(10),
+                max_time: Some(Duration::from_secs(60)),
+                reference: Some("nightly".to_owned()),
+                accounting: Some(Accounting::Dedicated {
+                    pass_id: loaded.pass.id,
+                    pass_path: pass_path.to_string_lossy().into_owned(),
+                }),
+                pass_path: Some(pass_path.to_string_lossy().into_owned()),
+            },
+        )
+        .expect("job");
+        store::charge_attempt(&conn, 1, high_water).expect("attempt high-water");
+        for charge in stored(correct, unrelated) {
+            store::charge(&conn, 1, &charge).expect("stored charge");
+        }
+        store::finish(
+            &conn,
+            1,
+            &JobEnd {
+                state: JobState::Completed,
+                ended_at: now + time::Duration::seconds(2),
+                reason: None,
+                result: json!({}),
+                counters: JobCounters {
+                    sent: used,
+                    units: used,
+                    ..JobCounters::default()
+                },
+            },
+        )
+        .expect("finish");
+        let row = store::get_reference(&conn, "nightly")
+            .expect("lookup")
+            .expect("row");
+        job_accounting(&conn, &row, Some(row.counters.units), &spender)
+    }
+
+    #[test]
+    fn lookup_rejects_an_unrelated_valid_receipt_in_the_stored_job_namespace() {
+        let accounting = accounting_with_stored_charges(1, 1, |_, unrelated| vec![unrelated]);
+        assert!(!accounting.established);
+        assert_eq!(accounting.why.as_deref(), Some("record-invalid"));
+        assert_eq!(accounting.units.charged, None);
+        assert!(accounting.message.contains("ordinal 0"), "{accounting:?}");
+        assert!(
+            accounting.message.contains("outside this job namespace"),
+            "{accounting:?}"
+        );
+    }
+
+    #[test]
+    fn lookup_rejects_duplicate_stored_references_before_counting_the_receipt() {
+        let accounting =
+            accounting_with_stored_charges(1, 1, |correct, _| vec![correct.clone(), correct]);
+        assert!(!accounting.established);
+        assert_eq!(accounting.why.as_deref(), Some("record-invalid"));
+        assert_eq!(accounting.units.charged, None);
+        assert!(accounting.message.contains("duplicated"), "{accounting:?}");
+    }
+
+    #[test]
+    fn lookup_rejects_final_used_units_above_verified_charges() {
+        let accounting = accounting_with_stored_charges(1, 2, |correct, _| vec![correct]);
+        assert!(!accounting.established, "{accounting:?}");
+        assert_eq!(accounting.why.as_deref(), Some("charge-differs"));
+        assert!(accounting.message.contains("used more units"));
+        assert_eq!(accounting.units.charged, Some(1));
+        assert_eq!(accounting.units.used, Some(2));
+        assert_eq!(accounting.units.unused, None);
+    }
+
+    #[test]
+    fn lookup_recovers_receipts_beyond_a_lost_high_water() {
+        let accounting = accounting_with_stored_charges(0, 1, |_, _| vec![]);
+        assert!(!accounting.established, "{accounting:?}");
+        assert_eq!(accounting.why.as_deref(), Some("record-incomplete"));
+        assert_eq!(accounting.units.charged, Some(1));
+        assert_eq!(accounting.charges.len(), 1);
+        assert!(!accounting.charges[0].recorded);
+    }
+
+    fn accounting_after_lost_debit(reconcile: bool) -> LookupAccounting {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pass_path = tmp.path().join("engagement.pass.toml");
+        std::fs::write(&pass_path, JOBS_PASS).expect("pass");
+        std::fs::set_permissions(&pass_path, std::fs::Permissions::from_mode(0o600)).expect("mode");
+        let loaded = hallpass::load(&pass_path).expect("load");
+        let state = StateDir::new(tmp.path().join("state"));
+        let spender = StateDirSpender(state.clone());
+        let project = "0123456789abcdef0123456789abcdef";
+        let reference = "lost-batch";
+        let caller_ref = dedicated::derived_job_reference(project, reference, 0);
+        let now = datetime!(2030-01-01 00:00:00 UTC);
+        let charges = [Charge {
+            counter: crate::allocator::COUNTER,
+            amount: 1,
+        }];
+        let mut request = SpendChargesRequest::new(&charges);
+        request.caller_ref = Some(&caller_ref);
+        request.require_new_ref = true;
+        hallpass::spend_charges_in(&pass_path, &request, now, &state)
+            .expect("durable debit before the job record was lost");
+
+        let mut conn = rusqlite_alias::Connection::open_in_memory().expect("open");
+        teapot_store::schema::migrate(&mut conn).expect("schema");
+        conn.execute(
+            "INSERT INTO project (singleton, id, created_at) VALUES (1, ?1, 0)",
+            [project],
+        )
+        .expect("project");
+        store::insert(
+            &conn,
+            &NewJob {
+                id: 1,
+                kind: "race".to_owned(),
+                instance: "test".to_owned(),
+                started_at: now,
+                session: None,
+                scope: json!([]),
+                settings: json!({}),
+                pass: Some(PassRef {
+                    id: loaded.pass.id.clone(),
+                    digest: loaded.digest.to_string(),
+                }),
+                max_requests: Some(10),
+                max_time: Some(Duration::from_secs(60)),
+                reference: Some(reference.to_owned()),
+                accounting: Some(Accounting::Dedicated {
+                    pass_id: loaded.pass.id,
+                    pass_path: pass_path.to_string_lossy().into_owned(),
+                }),
+                pass_path: Some(pass_path.to_string_lossy().into_owned()),
+            },
+        )
+        .expect("job");
+        store::charge_attempt(&conn, 1, 1).expect("durable high-water");
+        store::finish(
+            &conn,
+            1,
+            &JobEnd {
+                state: JobState::Completed,
+                ended_at: now + time::Duration::seconds(3),
+                reason: None,
+                result: json!({}),
+                counters: JobCounters::default(),
+            },
+        )
+        .expect("finish");
+
+        std::fs::remove_file(hallpass::ledger_path(&pass_path)).expect("lose debit line");
+        let adoption = hallpass::adopt(
+            &pass_path,
+            "the durable ledger was lost after the job debit",
+            now + time::Duration::seconds(1),
+            &state,
+        )
+        .expect("adopt lost ledger");
+        if reconcile {
+            hallpass::reconcile_references(
+                &pass_path,
+                adoption.adoption.seq,
+                std::slice::from_ref(&caller_ref),
+                "the job run record lists every caller reference",
+                now + time::Duration::seconds(2),
+                &state,
+            )
+            .expect("reconcile lost reference");
+        }
+        let row = store::get_reference(&conn, reference)
+            .expect("lookup")
+            .expect("row");
+        job_accounting(&conn, &row, Some(0), &spender)
+    }
+
+    #[test]
+    fn lookup_refuses_to_establish_zero_after_an_unreconciled_lossy_adoption() {
+        let accounting = accounting_after_lost_debit(false);
+        assert!(!accounting.established, "{accounting:?}");
+        assert_eq!(accounting.why.as_deref(), Some("receipt-error"));
+        assert_eq!(accounting.units.charged, None);
+        assert!(accounting.message.contains("adoption"), "{accounting:?}");
+    }
+
+    #[test]
+    fn lookup_refuses_to_establish_zero_for_a_reconciled_lost_job_reference() {
+        let accounting = accounting_after_lost_debit(true);
+        assert!(!accounting.established, "{accounting:?}");
+        assert_eq!(accounting.why.as_deref(), Some("receipt-error"));
+        assert_eq!(accounting.units.charged, None);
+        assert_eq!(accounting.charges.len(), 1, "{accounting:?}");
+        assert_eq!(accounting.charges[0].receipt, "error");
+        assert!(!accounting.charges[0].recorded);
+    }
+
+    #[test]
+    fn lookup_work_is_bounded_by_ledger_size_when_high_water_is_huge() {
+        let accounting =
+            accounting_with_stored_charges(store::MAX_CHARGE_NEXT, 1, |correct, _| vec![correct]);
+        assert!(accounting.established, "{accounting:?}");
+        assert_eq!(accounting.units.charged, Some(1));
+        assert_eq!(accounting.charges.len(), 1);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // One three-debit recovery scenario and its final reconciliation.
+    fn lookup_finds_an_unrecorded_debit_then_establishes_it_when_recorded() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pass_path = tmp.path().join("engagement.pass.toml");
+        std::fs::write(&pass_path, JOBS_PASS).expect("pass");
+        std::fs::set_permissions(&pass_path, std::fs::Permissions::from_mode(0o600)).expect("mode");
+        let loaded = hallpass::load(&pass_path).expect("load");
+        let state = StateDir::new(tmp.path().join("state"));
+        let spender = StateDirSpender(state.clone());
+        let project = "0123456789abcdef0123456789abcdef";
+        let now = datetime!(2030-01-01 00:00:00 UTC);
+
+        let mut conn = rusqlite_alias::Connection::open_in_memory().expect("open");
+        teapot_store::schema::migrate(&mut conn).expect("schema");
+        conn.execute(
+            "INSERT INTO project (singleton, id, created_at) VALUES (1, ?1, 0)",
+            [project],
+        )
+        .expect("project");
+        store::insert(
+            &conn,
+            &NewJob {
+                id: 1,
+                kind: "scan".to_owned(),
+                instance: "test".to_owned(),
+                started_at: now,
+                session: None,
+                scope: json!([]),
+                settings: json!({}),
+                pass: Some(PassRef {
+                    id: loaded.pass.id.clone(),
+                    digest: loaded.digest.to_string(),
+                }),
+                max_requests: Some(10),
+                max_time: Some(Duration::from_secs(60)),
+                reference: Some("nightly".to_owned()),
+                accounting: Some(Accounting::Dedicated {
+                    pass_id: loaded.pass.id,
+                    pass_path: pass_path.to_string_lossy().into_owned(),
+                }),
+                pass_path: Some(pass_path.to_string_lossy().into_owned()),
+            },
+        )
+        .expect("job");
+        let mut debits = Vec::new();
+        for n in 0..3 {
+            let reference = dedicated::derived_job_reference(project, "nightly", n);
+            let charges = [Charge {
+                counter: crate::allocator::COUNTER,
+                amount: 1,
+            }];
+            let mut request = SpendChargesRequest::new(&charges);
+            request.caller_ref = Some(&reference);
+            request.require_new_ref = true;
+            let outcome = hallpass::spend_charges_in(
+                &pass_path,
+                &request,
+                now + time::Duration::seconds(i64::try_from(n).expect("small")),
+                &state,
+            )
+            .expect("spend");
+            debits.push(JobCharge {
+                n,
+                reference,
+                seq: outcome.seq.expect("sequence"),
+                digest: outcome.digest.to_string(),
+                amount: 1,
+                target: None,
+            });
+        }
+        store::charge_attempt(&conn, 1, 3).expect("attempt high-water");
+        store::finish(
+            &conn,
+            1,
+            &JobEnd {
+                state: JobState::Completed,
+                ended_at: now + time::Duration::seconds(2),
+                reason: None,
+                result: json!({}),
+                counters: JobCounters {
+                    sent: 1,
+                    units: 1,
+                    ..JobCounters::default()
+                },
+            },
+        )
+        .expect("finish");
+        let row = store::get_reference(&conn, "nightly")
+            .expect("lookup")
+            .expect("row");
+        let incomplete = job_accounting(&conn, &row, Some(1), &spender);
+        assert!(!incomplete.established);
+        assert_eq!(incomplete.why.as_deref(), Some("record-incomplete"));
+        assert_eq!(
+            (
+                incomplete.units.charged,
+                incomplete.units.used,
+                incomplete.units.unused,
+            ),
+            (Some(3), Some(1), Some(2))
+        );
+        assert_eq!(
+            incomplete
+                .charges
+                .iter()
+                .filter(|charge| !charge.recorded)
+                .count(),
+            3,
+            "every receipt survives even when the charge list rolled back completely"
+        );
+
+        store::charge(&conn, 1, &debits[0]).expect("recovered first record");
+        store::charge(&conn, 1, &debits[1]).expect("recovered record");
+        store::charge(&conn, 1, &debits[2]).expect("second recovered record");
+        let row = store::get_reference(&conn, "nightly")
+            .expect("lookup")
+            .expect("row");
+        let established = job_accounting(&conn, &row, Some(1), &spender);
+        assert!(established.established, "{established:?}");
+        assert_eq!(established.why, None);
+        assert!(established.charges.iter().all(|charge| charge.recorded));
     }
 }

@@ -153,8 +153,9 @@ pub mod region;
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use asupersync::Cx;
@@ -164,7 +165,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use teapot_api::registry::{Advice, AdviceLevel, ErrorClass, Failure};
 use teapot_store::config::jobs::JobLimits;
-use teapot_store::jobs::{JobEnd, NewJob, PassRef};
+use teapot_store::jobs::{JobCharge, JobEnd, NewJob, PassRef};
+use teapot_store::send_refs::Accounting;
 use time::OffsetDateTime;
 
 pub use budget::{Account, Budget, Exhausted, JobPlan, RefusedRequest};
@@ -176,7 +178,7 @@ pub use record::{JobRecords, MemoryRecords, RecordOp, RowAck, WriterRecords};
 pub use region::{JobRegion, RegionError};
 pub use teapot_store::jobs::{JobCounters, JobState};
 
-use crate::allocator::{Allocator, Draw};
+use crate::allocator::{Allocator, ChargeLog, Dedicated, DedicatedCharge, Draw, UnitSource};
 use crate::challenge::{Blocked, HostBlocks, HostVerdict};
 use crate::clock::SharedClock;
 use crate::gate::Gate;
@@ -266,6 +268,18 @@ pub struct JobSpec {
     /// `--concurrency`: requests at once per host, at most
     /// `[jobs] concurrency`.
     pub concurrency: Option<u32>,
+    /// An optional caller reference and the project id that namespaces its
+    /// Hallpass references.
+    pub reference: Option<JobReference>,
+}
+
+/// A caller-attributed job reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobReference {
+    /// The project's stable random id.
+    pub project: String,
+    /// The caller's opaque reference.
+    pub reference: String,
 }
 
 impl JobSpec {
@@ -280,6 +294,7 @@ impl JobSpec {
             max_time: None,
             rate: None,
             concurrency: None,
+            reference: None,
         }
     }
 
@@ -318,6 +333,16 @@ impl JobSpec {
         self.session = Some(name.into());
         self
     }
+
+    /// Attribute every originated request of this job to `reference`.
+    #[must_use]
+    pub fn reference(mut self, project: impl Into<String>, reference: impl Into<String>) -> Self {
+        self.reference = Some(JobReference {
+            project: project.into(),
+            reference: reference.into(),
+        });
+        self
+    }
 }
 
 /// A job could not start.
@@ -343,6 +368,12 @@ pub enum StartError {
     /// (exit 1).
     #[error(transparent)]
     Lane(#[from] LaneError),
+    /// A previous job in this project already owns the caller reference.
+    #[error("job reference `{0}` is already in use; nothing was sent")]
+    ReferenceInUse(String),
+    /// The caller reference is outside the shared reference grammar.
+    #[error("{0}")]
+    InvalidReference(String),
 }
 
 impl Failure for StartError {
@@ -350,7 +381,8 @@ impl Failure for StartError {
         match self {
             Self::Refused(e) => e.class(),
             Self::NotRecorded(_) | Self::RowLate(_) | Self::Region(_) => ErrorClass::System,
-            Self::Lane(_) => ErrorClass::Usage,
+            Self::Lane(_) | Self::InvalidReference(_) => ErrorClass::Usage,
+            Self::ReferenceInUse(_) => ErrorClass::Refused,
         }
     }
 
@@ -361,6 +393,8 @@ impl Failure for StartError {
             Self::RowLate(_) => "job-not-recorded",
             Self::Region(_) => "job-region",
             Self::Lane(e) => e.reason(),
+            Self::ReferenceInUse(_) => "ref-in-use",
+            Self::InvalidReference(_) => "invalid-ref",
         }
     }
 
@@ -371,6 +405,10 @@ impl Failure for StartError {
             Self::RowLate(_) => Some("teapot doctor".to_owned()),
             Self::Region(_) => None,
             Self::Lane(e) => Some(e.fix()),
+            Self::ReferenceInUse(reference) => Some(format!("teapot jobs lookup {reference}")),
+            Self::InvalidReference(_) => {
+                Some("use 1 to 128 bytes of A-Z a-z 0-9 . _ : -".to_owned())
+            }
         }
     }
 }
@@ -572,6 +610,10 @@ struct Shared {
     skipped: AtomicU64,
     /// The session it sends as (`JobSpec::session`), for its listeners.
     session: Option<String>,
+    /// The caller reference, when any.
+    reference: Option<String>,
+    /// Shared by every originated request of a referenced job.
+    units: Mutex<UnitSource>,
     /// Its open proxy listeners (bn-241n, `listener`).
     listeners: Mutex<Vec<(std::net::SocketAddr, Arc<crate::listener::ListenerStats>)>>,
     /// Automatic backend decisions made by sends in this job. Commands read
@@ -612,6 +654,10 @@ fn add_challenge_notices(
 impl Shared {
     fn account(&self) -> MutexGuard<'_, Account> {
         locked(&self.account)
+    }
+
+    fn units(&self) -> UnitSource {
+        locked(&self.units).clone()
     }
 
     /// A job listener opened (bn-241n): listed in the status until
@@ -661,6 +707,86 @@ impl Shared {
         let (state, reason) = end_of_stop(interruption.reason);
         self.end_with(state, reason, &interruption.message);
         self.region.cancel("the job was stopped");
+    }
+}
+
+/// Writes a referenced job's debit before the allocator hands its unit to
+/// the requester. A write failure ends and cancels the job: later work
+/// cannot make unrecorded debits and continue.
+struct JobChargeWriter {
+    records: Arc<dyn JobRecords>,
+    id: u64,
+    shared: Weak<Shared>,
+}
+
+impl JobChargeWriter {
+    fn write<'a>(
+        &'a self,
+        cx: &'a Cx,
+        op: RecordOp,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        let ack = self.records.write_acked(op);
+        let shared = self.shared.clone();
+        Box::pin(async move {
+            let result = match asupersync::time::timeout(cx.now(), START_ROW_WAIT, ack.wait()).await
+            {
+                Ok(result) => result,
+                Err(_) if matches!(ack.result(), Some(Ok(()))) => Ok(()),
+                Err(_) => Err(format!(
+                    "the job debit was not recorded within {} s",
+                    START_ROW_WAIT.as_secs()
+                )),
+            };
+            if let Err(error) = &result
+                && let Some(shared) = shared.upgrade()
+            {
+                shared.end_with(
+                    JobState::Failed,
+                    "charge-unrecorded",
+                    "a Hallpass debit could not be recorded in the job row; no request was sent",
+                );
+                shared.region.cancel("a job debit was not recorded");
+                tracing::warn!(job = shared.id.0, %error, "a referenced job debit was not recorded");
+            }
+            result
+        })
+    }
+}
+
+impl ChargeLog for JobChargeWriter {
+    fn attempting<'a>(
+        &'a self,
+        cx: &'a Cx,
+        n: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        self.write(
+            cx,
+            RecordOp::ChargeAttempt {
+                id: self.id,
+                next: n.saturating_add(1),
+            },
+        )
+    }
+
+    fn charged<'a>(
+        &'a self,
+        cx: &'a Cx,
+        charge: DedicatedCharge,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        self.write(
+            cx,
+            RecordOp::Charge {
+                id: self.id,
+                charge: JobCharge {
+                    n: charge.n,
+                    reference: charge.reference,
+                    seq: charge.seq,
+                    digest: charge.digest,
+                    amount: charge.amount,
+                    target: charge.target,
+                },
+            },
+        )
     }
 }
 
@@ -794,8 +920,13 @@ impl Jobs {
     /// # Errors
     ///
     /// [`StartError`]: nothing was recorded and nothing runs.
+    #[allow(clippy::too_many_lines)] // Admission, durable row, and handle setup are one transaction.
     pub async fn start(&self, cx: &Cx, spec: JobSpec) -> Result<JobHandle, StartError> {
         let parts = &self.inner.parts;
+        if let Some(reference) = &spec.reference {
+            teapot_api::commands::requests::check_ref(&reference.reference)
+                .map_err(|e| StartError::InvalidReference(e.message().to_owned()))?;
+        }
         let lane = self.inner.lanes.lane(spec.rate, spec.concurrency)?;
         parts.records.ready().map_err(StartError::NotRecorded)?;
         let id = JobId(crate::lua::next_job_id().0);
@@ -808,6 +939,20 @@ impl Jobs {
             .map_err(|e| StartError::Region(e.to_string()))?;
         let budget = Budget::of(&parts.limits, spec.max_requests, spec.max_time);
         let started_at = parts.clock.now_utc();
+        let accounting = spec
+            .reference
+            .as_ref()
+            .map(|_| match parts.gate.start_pass() {
+                None => Accounting::NoPass,
+                Some(_) if !parts.allocator.is_metered() => Accounting::NotMetered,
+                Some(start) => Accounting::Dedicated {
+                    pass_id: start.pass.id.clone(),
+                    pass_path: std::path::absolute(&start.path)
+                        .unwrap_or_else(|_| start.path.clone())
+                        .to_string_lossy()
+                        .into_owned(),
+                },
+            });
         let shared = Arc::new(Shared {
             id,
             kind: spec.kind.clone(),
@@ -821,6 +966,8 @@ impl Jobs {
             blocks: Mutex::new(HostBlocks::new(parts.challenge_host_limit)),
             skipped: AtomicU64::new(0),
             session: spec.session.clone(),
+            reference: spec.reference.as_ref().map(|r| r.reference.clone()),
+            units: Mutex::new(UnitSource::Shared),
             listeners: Mutex::new(Vec::new()),
             challenge_notices: Mutex::new(ChallengeNotices::default()),
         });
@@ -833,6 +980,11 @@ impl Jobs {
         } else {
             json!({ "value": spec.settings })
         };
+        let pass_path = accounting.as_ref().and_then(|a| match a {
+            Accounting::Dedicated { pass_path, .. } => Some(pass_path.clone()),
+            Accounting::NoPass | Accounting::NotMetered => None,
+        });
+        let reference = spec.reference.as_ref().map(|r| r.reference.clone());
         let ack = parts.records.write_acked(RecordOp::Start(Box::new(NewJob {
             id: id.0,
             kind: spec.kind,
@@ -847,12 +999,29 @@ impl Jobs {
             }),
             max_requests: Some(budget.max_requests),
             max_time: Some(budget.max_time),
+            reference,
+            accounting: accounting.clone(),
+            pass_path,
         })));
         // bn-2tqj: the id is not handed out before its row is readable.
         if let Err(error) = self.start_row(cx, &shared, &ack).await {
             shared.region.cancel("the job's row was not written");
             drop(life);
             return Err(error);
+        }
+        if let (Some(reference), Some(Accounting::Dedicated { .. })) =
+            (spec.reference.as_ref(), accounting.as_ref())
+        {
+            *locked(&shared.units) = UnitSource::Dedicated(Dedicated::for_job(
+                &reference.project,
+                &reference.reference,
+                id,
+                Box::new(JobChargeWriter {
+                    records: Arc::clone(&parts.records),
+                    id: id.0,
+                    shared: Arc::downgrade(&shared),
+                }),
+            ));
         }
         // Establish the end before publishing ticket interruptions.
         let weak = Arc::downgrade(&shared);
@@ -889,6 +1058,11 @@ impl Jobs {
     async fn start_row(&self, cx: &Cx, shared: &Shared, ack: &RowAck) -> Result<(), StartError> {
         match asupersync::time::timeout(cx.now(), START_ROW_WAIT, ack.wait()).await {
             Ok(Ok(())) => Ok(()),
+            Ok(Err(why)) if why.contains("job reference `") && why.contains("already in use") => {
+                Err(StartError::ReferenceInUse(
+                    shared.reference.clone().unwrap_or_default(),
+                ))
+            }
             Ok(Err(why)) => Err(StartError::NotRecorded(format!(
                 "job {}'s row was not written ({why}), so it did not start; nothing was sent",
                 shared.id.0
@@ -1531,6 +1705,37 @@ impl JobRef {
     #[must_use]
     pub fn draw(&self) -> Draw {
         Draw::one().in_job(self.shared.id)
+    }
+
+    /// The unit source every originated request of this job shares.
+    #[must_use]
+    pub fn units(&self) -> UnitSource {
+        self.shared.units()
+    }
+
+    /// Reserves or debits the one unit for an actual request of this job.
+    /// Referenced jobs make one dedicated Hallpass debit; other jobs use
+    /// the existing shared block allocator.
+    ///
+    /// # Errors
+    ///
+    /// Returns an allocation error when the shared budget or dedicated pass
+    /// refuses the request, or when its durable charge record cannot be written.
+    pub async fn unit(
+        &self,
+        cx: &Cx,
+        destination: &teapot_core::flow::Destination,
+    ) -> Result<crate::allocator::Units, crate::allocator::AllocError> {
+        match self.units() {
+            UnitSource::Shared => self.jobs.allocator().reserve(cx, self.draw()).await,
+            UnitSource::Dedicated(units) => {
+                self.jobs
+                    .allocator()
+                    .dedicated(cx, &units, destination)
+                    .await
+            }
+            UnitSource::Reserved(units) => units.take(1),
+        }
     }
 
     /// Admits one request to `target` (module docs): the job is not ended,
