@@ -528,6 +528,13 @@ pub fn fit(text: &str, width: usize, mark: Option<char>) -> String {
     out
 }
 
+/// Wrap one line of terminal text at display columns after escaping it.
+/// The caller bounds the input and handles explicit line breaks.
+pub(crate) fn wrap_escaped(text: &str, width: usize) -> Vec<String> {
+    let (escaped, _) = escape(text, text.len());
+    ftui_text::wrap_text(&escaped, width, ftui_text::WrapMode::WordChar)
+}
+
 /// Display columns of `text`, measured as toasts do.
 fn cols(text: &str) -> usize {
     Span::raw(text).width()
@@ -577,6 +584,12 @@ mod tests {
         assert_eq!(fit("a日本", 4, None), "a日…");
         // Combining marks take no column.
         assert_eq!(fit("e\u{301}x", 3, None), "e\u{301}x ");
+    }
+
+    #[test]
+    fn wrapping_counts_wide_characters_and_escapes() {
+        assert_eq!(wrap_escaped("start 日本 end", 8), ["start", "日本 end"]);
+        assert_eq!(wrap_escaped("abcd\u{1b} ef", 8), ["abcd\\x1b", "ef"]);
     }
 
     #[test]

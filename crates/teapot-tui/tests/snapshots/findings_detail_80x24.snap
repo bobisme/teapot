@@ -2,12 +2,12 @@
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
  critical 1 · high 2 · medium 1 · low 1 · info 1 · open · grouped
 CRITICAL · 1 finding
- #1      firm      sqli.error                  POST shop.test/login password
+ #1      firm      sqli.error             POST shop.test/login password
 HIGH · 2 findings
- #2      firm      xss.reflected          ×2   GET shop.test/search q
- #3      firm      cors.reflect                GET shop.test/api/me
+ #2      firm      xss.reflected          ×2 GET shop.test/search q
+ #3      firm      cors.reflect           GET shop.test/api/me
 MEDIUM · 1 finding
- #4      firm      cookie.no-httponly          GET shop.test/
+ #4      firm      cookie.no-httponly     GET shop.test/
 LOW · 1 finding
  Detail (Tab: its flows)
  #2 xss.reflected finding 2

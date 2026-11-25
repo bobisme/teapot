@@ -2,16 +2,16 @@
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
  critical 1 · high 2 · medium 1 · low 1 · info 1 · open · grouped
 CRITICAL · 1 finding                                                                    │ Detail (Tab: its flows)
- #1      firm      sqli.error                  POST shop.test/login password            │ #1 sqli.error finding 1
+ #1      firm      sqli.error             POST shop.test/login password                 │ #1 sqli.error finding 1
 HIGH · 2 findings                                                                       │ sqli.error · critical · firm · open
- #2      firm      xss.reflected          ×2   GET shop.test/search q                   │ POST https://shop.test:443/login
- #3      firm      cors.reflect                GET shop.test/api/me                     │ point: password (query, scalar)
+ #2      firm      xss.reflected          ×2 GET shop.test/search q                     │ POST https://shop.test:443/login
+ #3      firm      cors.reflect           GET shop.test/api/me                          │ point: password (query, scalar)
 MEDIUM · 1 finding                                                                      │ seen 2 times · first 2026-11-21T10:00:00Z · last 2026-11-22T10:00:00Z…
- #4      firm      cookie.no-httponly          GET shop.test/                           │ found as session alice
+ #4      firm      cookie.no-httponly     GET shop.test/                                │ found as session alice
 LOW · 1 finding                                                                         │
- #5      firm      headers.no-csp              GET shop.test/                           │ Description
+ #5      firm      headers.no-csp         GET shop.test/                                │ Description
 INFO · 1 finding                                                                        │   The search parameter is reflected into the page without encoding.
- #6      firm      tech.disclosure             GET shop.test/                           │
+ #6      firm      tech.disclosure        GET shop.test/                                │
                                                                                         │ Remediation
                                                                                         │   Encode the value for its HTML context before it is written.
                                                                                         │

@@ -1,0 +1,40 @@
+ teapot shop  proxy :8080  intercept -  1 findings
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
+ critical 0 · high 3 · medium 0 · low 0 · info 0 · all · grouped
+HIGH · 3 findings
+ #29     open      firm      disclosure.secret-github-token GET 127.0.0.1/app/passive/disclosure/se…
+ #42     fixed     firm      cmdi.time              ×2 GET 127.0.0.1/app/vuln/cmd/ping host
+ #43     dismissed firm      cmdi.time              POST 127.0.0.1/app/vuln/cmd/ping $.host
+
+
+
+
+
+
+
+
+
+
+
+
+ Detail (Tab: list)
+ Remediation
+   Do not concatenate input into a shell command. Invoke the program directly with an argument
+   vector and validate the argument against an allowlist.
+
+ Reproduction
+   state: not-minimised
+   reason: no-condition
+   verified: reproduces at 2026-11-23T04:52:20.135338824Z
+   v verifies it: one request (teapot findings repro 42 --verify)
+
+ Evidence (2 flows)
+   control flow 12310 (job 3)
+   baseline flow 12311 (job 3): session: alice · status: 200
+
+ Details
+   payload: <script>1</script>
+Tab detail · Enter flow · d dismiss · f fix · o reopen · v verify · x export · s state · u group
+
+ findings: showing all
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  Tab pane  BackTab pane  Enter open  d dismiss  ? help
