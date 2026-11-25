@@ -30,6 +30,7 @@ use time::OffsetDateTime;
 use crate::exit_codes::{code, stderr, stdout};
 use crate::flows::{project, spec};
 use crate::m5_surface::{Case, Surface};
+use crate::test_support::LockedWrongEngine;
 
 /// The surface of `findings list|show|dismiss` (`m5_surface.rs`).
 pub const SURFACE: Surface = Surface {
@@ -974,13 +975,15 @@ fn dismiss_writes_is_idempotent_and_a_refound_finding_stays_dismissed() {
 fn a_held_project_lock_stops_the_write_and_changes_nothing() {
     let w = World::new();
     seed_five(&w);
-    let dir = ProjectDir::new(&w.root);
-    // Another process holds the lock and answers on no control socket: the
-    // CLI does not take a second path to the database.
-    let held = dir.acquire("someone-else").expect("acquire");
+    // A mismatched engine answers while the real project lock stays held:
+    // the CLI does not take a second path to the database.
+    let held = LockedWrongEngine::start(
+        &w.root,
+        &w.root.parent().expect("project parent").join("run"),
+    );
     let (exit, v) = w.json(&["findings", "dismiss", "1", "--reason", "x"]);
     assert_eq!(exit, 2, "{v:#}");
-    assert_eq!(v["error"]["reason"], "engine-unreachable", "{v:#}");
+    assert_eq!(v["error"]["reason"], "wrong-engine", "{v:#}");
     drop(held);
     let (_, v) = w.json(&["findings", "show", "1"]);
     assert_eq!(v["finding"]["state"], "open");

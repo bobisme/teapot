@@ -21,7 +21,9 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        // Keep fixture paths tied to this build, not the caller's TMPDIR.
+        let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+        std::fs::create_dir(tmp.path().join("tmp")).expect("tmp");
         let root = tmp.path().join("p");
         let fixture = Self { tmp, root };
         let out = fixture.run(&["projects", "init"]);
@@ -48,6 +50,7 @@ impl Fixture {
             .arg("--project")
             .arg(&self.root)
             .env("HOME", &home)
+            .env("TMPDIR", self.tmp.path().join("tmp"))
             .env("XDG_DATA_HOME", home.join("data"))
             .env("XDG_STATE_HOME", home.join("state"))
             .env("XDG_RUNTIME_DIR", home.join("run"))
@@ -64,7 +67,40 @@ impl Fixture {
 
     /// Output with the temporary directory replaced, for snapshots.
     fn redact(&self, text: &str) -> String {
-        text.replace(self.root.to_string_lossy().as_ref(), "<project>")
+        let canonical_root = self.root.canonicalize().expect("canonical project");
+        let text = text
+            .replace(self.root.to_string_lossy().as_ref(), "<project>")
+            .replace(canonical_root.to_string_lossy().as_ref(), "<project>");
+
+        // The CLI sizes this header from the physical file paths. Recompute
+        // its padding after redaction so snapshots compare the stable
+        // placeholder path, independent of TMPDIR and symlink spelling.
+        let file_width = text
+            .lines()
+            .filter_map(|line| {
+                let start = line.find("<project>")?;
+                let path = &line[start..];
+                let end = path.find(".lua")? + ".lua".len();
+                Some(path[..end].chars().count())
+            })
+            .max();
+        let Some(file_width) = file_width else {
+            return text;
+        };
+        text.lines()
+            .map(|line| {
+                if line.starts_with("file") && line.trim_start_matches("file").trim() == "line" {
+                    format!(
+                        "file{}line",
+                        " ".repeat(file_width.saturating_add(2).saturating_sub(4))
+                    )
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + if text.ends_with('\n') { "\n" } else { "" }
     }
 
     fn text(&self, args: &[&str], want: i32) -> String {

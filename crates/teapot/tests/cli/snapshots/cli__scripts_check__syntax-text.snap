@@ -4,7 +4,7 @@ expression: "fx.text(&[\"scripts\", \"check\", \"broken\"], 3)"
 ---
 errors    1
 warnings  0
-file                                          line
+file                                  line
 <project>/.teapot/scripts/broken.lua  3
   severity  error
   code      syntax-error

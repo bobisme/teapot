@@ -10,10 +10,12 @@
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
+use asupersync::sync::Notify;
 
 use super::Request;
 
@@ -53,6 +55,27 @@ pub struct ConnRecord {
 #[derive(Clone, Debug, Default)]
 pub struct Recorder {
     conns: Arc<Mutex<Vec<Arc<Mutex<ConnRecord>>>>>,
+    request_gates: Arc<Mutex<Vec<Arc<RequestGateState>>>>,
+}
+
+/// A one-shot test gate for the next request whose `METHOD target` starts
+/// with a chosen prefix.
+///
+/// The server records and signals the matching request, then awaits
+/// [`RequestGate::release`] before dispatching it. This lets process tests
+/// establish an in-flight request without sleeping for an endpoint's fixed
+/// response delay.
+#[derive(Debug)]
+pub struct RequestGate {
+    state: Arc<RequestGateState>,
+}
+
+#[derive(Debug)]
+struct RequestGateState {
+    target_prefix: String,
+    entered: Mutex<bool>,
+    entered_cv: Condvar,
+    release: Notify,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -85,7 +108,25 @@ impl Recorder {
         }));
         conns.push(Arc::clone(&record));
         drop(conns);
-        ConnHandle { record }
+        ConnHandle {
+            record,
+            request_gates: Arc::clone(&self.request_gates),
+        }
+    }
+
+    /// Holds the next request whose recorded `METHOD target` starts with
+    /// `target_prefix`. Only tests that need an explicit in-flight request
+    /// should install a gate.
+    #[must_use]
+    pub fn hold_next_request(&self, target_prefix: impl Into<String>) -> RequestGate {
+        let state = Arc::new(RequestGateState {
+            target_prefix: target_prefix.into(),
+            entered: Mutex::new(false),
+            entered_cv: Condvar::new(),
+            release: Notify::new(),
+        });
+        lock(&self.request_gates).push(Arc::clone(&state));
+        RequestGate { state }
     }
 
     /// A snapshot of every connection so far, in order of acceptance.
@@ -117,17 +158,32 @@ impl Recorder {
 #[derive(Clone, Debug)]
 pub struct ConnHandle {
     record: Arc<Mutex<ConnRecord>>,
+    request_gates: Arc<Mutex<Vec<Arc<RequestGateState>>>>,
 }
 
 impl ConnHandle {
-    pub(crate) fn request(&self, req: &Request) {
+    pub(crate) async fn request(&self, req: &Request) {
         let target = format!("{} {}", req.method, req.target);
-        let mut r = lock(&self.record);
-        r.requests += 1;
-        if r.targets.len() < MAX_TARGETS {
-            r.targets.push(target);
+        {
+            let mut r = lock(&self.record);
+            r.requests += 1;
+            if r.targets.len() < MAX_TARGETS {
+                r.targets.push(target.clone());
+            }
         }
-        drop(r);
+
+        let gate = {
+            let mut gates = lock(&self.request_gates);
+            gates
+                .iter()
+                .position(|gate| target.starts_with(&gate.target_prefix))
+                .map(|at| gates.remove(at))
+        };
+        if let Some(gate) = gate {
+            *lock(&gate.entered) = true;
+            gate.entered_cv.notify_all();
+            gate.release.notified().await;
+        }
     }
 
     pub(crate) fn alpn(&self, protocol: Option<&[u8]>) {
@@ -146,6 +202,33 @@ impl ConnHandle {
 
     fn wrote(&self, n: usize) {
         lock(&self.record).bytes_out += n as u64;
+    }
+}
+
+impl RequestGate {
+    /// Waits for the matching request to reach the origin. `timeout` is only
+    /// a hang guard; the gate itself is an event, not a timed delay.
+    #[must_use]
+    pub fn wait_entered(&self, timeout: Duration) -> bool {
+        let entered = lock(&self.state.entered);
+        let (entered, _) = self
+            .state
+            .entered_cv
+            .wait_timeout_while(entered, timeout, |entered| !*entered)
+            .unwrap_or_else(PoisonError::into_inner);
+        *entered
+    }
+
+    /// Lets the held request proceed to endpoint dispatch.
+    pub fn release(&self) {
+        self.state.release.notify_one();
+    }
+}
+
+impl Drop for RequestGate {
+    fn drop(&mut self) {
+        // A failed assertion must not strand the testbed's connection task.
+        self.release();
     }
 }
 

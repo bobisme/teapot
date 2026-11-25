@@ -34,7 +34,7 @@ use asupersync::time::sleep;
 use asupersync::tls::TlsAcceptor;
 
 pub use loopback::{Listener, Options, StartError, Testbed};
-pub use record::{ConnHandle, ConnRecord, Counted, MAX_TARGETS, Recorder};
+pub use record::{ConnHandle, ConnRecord, Counted, MAX_TARGETS, Recorder, RequestGate};
 
 use crate::routes;
 
@@ -813,7 +813,7 @@ async fn serve_requests<S: Stream>(conn: &mut Conn<S>, record: &ConnHandle) {
             }
             Ok(None) | Err(_) => return,
         };
-        record.request(&req);
+        record.request(&req).await;
         match routes::dispatch(conn, &req).await {
             Ok(Next::KeepAlive) => {
                 if conn.skip_body(&req).await.is_err() {

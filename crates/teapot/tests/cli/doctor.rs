@@ -29,22 +29,24 @@ const IDS: [&str; 14] = [
 ];
 
 struct World {
-    tmp: tempfile::TempDir,
+    _tmp: tempfile::TempDir,
+    home: PathBuf,
 }
 
 impl World {
     fn new() -> Self {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        fs::create_dir(tmp.path().join("bin")).expect("bin");
-        Self { tmp }
+        let (tmp, home) = crate::test_support::short_tempdir();
+        fs::create_dir(home.join("bin")).expect("bin");
+        fs::create_dir(home.join("tmp")).expect("tmp");
+        Self { _tmp: tmp, home }
     }
 
     fn home(&self) -> &Path {
-        self.tmp.path()
+        &self.home
     }
 
     fn project(&self) -> PathBuf {
-        self.tmp.path().join("acme")
+        self.home.join("acme")
     }
 
     /// Runs the binary with a private HOME, an empty PATH directory and no
@@ -54,6 +56,7 @@ impl World {
             .args(args)
             .env("HOME", self.home())
             .env("PATH", self.home().join("bin"))
+            .env("TMPDIR", self.home().join("tmp"))
             .env_remove("XDG_DATA_HOME")
             .env_remove("XDG_STATE_HOME")
             .env_remove("XDG_RUNTIME_DIR")
@@ -302,6 +305,7 @@ fn a_long_runtime_directory_fails_the_socket_path_check_and_text_fits_100_column
             .arg(&project)
             .env("HOME", world.home())
             .env("PATH", world.home().join("bin"))
+            .env("TMPDIR", world.home().join("tmp"))
             .env("XDG_RUNTIME_DIR", &long)
             .env_remove("XDG_DATA_HOME")
             .env_remove("XDG_STATE_HOME")

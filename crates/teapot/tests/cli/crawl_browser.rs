@@ -144,7 +144,8 @@ fn nothing(_path: &str) -> String {
 
 struct World {
     tmp: tempfile::TempDir,
-    run: tempfile::TempDir,
+    _run: tempfile::TempDir,
+    run_dir: PathBuf,
     ports: Vec<u16>,
     /// Playwright's browsers (the real HOME's), for the real tests.
     playwright: Option<PathBuf>,
@@ -165,13 +166,13 @@ impl World {
         display: Option<&'static str>,
     ) -> Self {
         let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
-        for dir in ["bin", "p", "fake-log"] {
+        for dir in ["bin", "p", "fake-log", "tmp"] {
             fs::create_dir(tmp.path().join(dir)).expect("dir");
         }
         // The runtime directory holds only sockets, and a socket path under
         // `target/` is longer than a Unix socket allows.
-        let run = tempfile::tempdir().expect("runtime dir");
-        fs::set_permissions(run.path(), fs::Permissions::from_mode(0o700)).expect("chmod");
+        let (run, run_dir) = crate::test_support::short_tempdir();
+        fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700)).expect("chmod");
         if fake {
             let exe = tmp.path().join("bin").join("chromium");
             // The browser runs with its profile as HOME: the log path is
@@ -182,7 +183,8 @@ impl World {
         }
         let world = Self {
             tmp,
-            run,
+            _run: run,
+            run_dir,
             ports: ports.to_vec(),
             playwright,
             display,
@@ -237,8 +239,9 @@ impl World {
             .arg("--project")
             .arg(self.root().join("p"))
             .env("HOME", self.root())
+            .env("TMPDIR", self.root().join("tmp"))
             .env("PATH", self.root().join("bin"))
-            .env("XDG_RUNTIME_DIR", self.run.path())
+            .env("XDG_RUNTIME_DIR", &self.run_dir)
             .env("XDG_DATA_HOME", self.root().join("data"))
             .env("XDG_STATE_HOME", self.root().join("state"))
             .env_remove("XDG_CACHE_HOME")

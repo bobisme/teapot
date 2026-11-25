@@ -96,6 +96,7 @@ mod sessions_check;
 mod sitemap;
 mod snapshots;
 mod stop;
+mod test_support;
 mod trust_suite;
 mod tui_quit;
 mod upstream;

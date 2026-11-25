@@ -76,9 +76,11 @@ fn ev(method: &str, params: &Value) -> Vec<u8> {
     frame(&json!({"method": method, "sessionId": "S1", "params": params}))
 }
 
-fn write_all(writer: &Mutex<PipeWriter>, bytes: &[u8]) {
+fn write_all(writer: &Mutex<Option<PipeWriter>>, bytes: &[u8]) {
     let mut w = writer.lock().unwrap_or_else(PoisonError::into_inner);
-    let _ = w.write_all(bytes);
+    if let Some(w) = w.as_mut() {
+        let _ = w.write_all(bytes);
+    }
 }
 
 /// The stub's state is gone or a zombie.
@@ -108,7 +110,22 @@ fn peer(
     child_messages: PipeWriter,
     seen: &Mutex<Vec<String>>,
 ) {
-    let writer = Mutex::new(child_messages);
+    let writer = Arc::new(Mutex::new(Some(child_messages)));
+    let watched = Arc::clone(&writer);
+    std::thread::spawn(move || {
+        // A real browser owns its pipe; this fake's peer is a separate
+        // thread, so close its end when the stub process actually exits.
+        for _ in 0..(HANG_GUARD.as_millis() / 20) {
+            if dead(pid) {
+                watched
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
     let mut reader = BufReader::new(child_commands);
     loop {
         let mut raw = Vec::new();
@@ -262,7 +279,9 @@ impl Launcher for Fake {
             Some(profile),
             clock,
         )
-        .with_procfs(procfs))
+        .with_procfs(procfs)
+        // The fake procfs never changes, so waiting cannot change its result.
+        .with_sandbox_settle(Duration::ZERO))
     }
 }
 

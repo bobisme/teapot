@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use crate::exit_codes::{code, stderr, stdout};
 use crate::findings::{World, advice, command_of, ids, run_printed, seed_five};
 use crate::m5_surface::{Case, Surface};
+use crate::test_support::LockedWrongEngine;
 
 /// The surface of `findings fix` and `findings reopen` (`m5_surface.rs`).
 pub const SURFACE: Surface = Surface {
@@ -425,13 +426,15 @@ fn a_hostile_reason_is_escaped_in_text_and_bounded() {
 
 #[test]
 fn a_held_project_lock_stops_the_write_and_changes_nothing() {
-    use teapot_store::project::ProjectDir;
     let w = World::new();
     seed_five(&w);
-    let dir = ProjectDir::new(&w.root);
-    let held = dir.acquire("someone-else").expect("acquire");
+    let held = LockedWrongEngine::start(
+        &w.root,
+        &w.root.parent().expect("project parent").join("run"),
+    );
     let (exit, v) = w.json(&["findings", "fix", "1", "--reason", "x"]);
     assert_eq!(exit, 2, "{v:#}");
+    assert_eq!(v["error"]["reason"], "wrong-engine", "{v:#}");
     drop(held);
     assert_eq!(shown(&w, "1")["state"], "open");
 }

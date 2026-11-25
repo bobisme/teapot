@@ -278,6 +278,7 @@ pub struct LiveBrowser {
     status: Option<ExitStatus>,
     guard: Arc<ProcGuard>,
     procfs: PathBuf,
+    sandbox_settle: Duration,
     profile: Option<Profile>,
     args: Vec<String>,
     executable: PathBuf,
@@ -441,6 +442,7 @@ impl LiveBrowser {
             status: None,
             guard,
             procfs: PathBuf::from("/proc"),
+            sandbox_settle: sandbox::SETTLE,
             profile,
             args: Vec::new(),
             executable: PathBuf::new(),
@@ -456,6 +458,14 @@ impl LiveBrowser {
     #[must_use]
     pub fn with_procfs(mut self, procfs: PathBuf) -> Self {
         self.procfs = procfs;
+        self
+    }
+
+    /// Sets the settling window for a fake browser whose procfs is controlled
+    /// by a test. Production browsers retain [`sandbox::SETTLE`].
+    #[must_use]
+    pub const fn with_sandbox_settle(mut self, settle: Duration) -> Self {
+        self.sandbox_settle = settle;
         self
     }
 
@@ -551,8 +561,8 @@ impl LiveBrowser {
     }
 
     /// Reads the renderers' seccomp modes, again and again for up to
-    /// [`sandbox::SETTLE`] while one has no filter (and, with `need_one`,
-    /// while none is visible). The report when it held;
+    /// [`sandbox::SETTLE`] by default while one has no filter (and, with
+    /// `need_one`, while none is visible). The report when it held;
     /// [`LaunchError::SandboxOff`] otherwise.
     ///
     /// # Errors
@@ -563,7 +573,7 @@ impl LiveBrowser {
             &self.procfs,
             self.pid(),
             need_one,
-            sandbox::SETTLE,
+            self.sandbox_settle,
             &*self.clock,
             &mut std::thread::sleep,
         );

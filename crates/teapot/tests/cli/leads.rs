@@ -38,6 +38,7 @@ use crate::exit_codes::{code, stderr, stdout};
 use crate::flows::{project, spec};
 use crate::json_schema::check;
 use crate::m5_surface::{Case, Surface};
+use crate::test_support::LockedWrongEngine;
 
 /// The surface of `leads list|show|dismiss|promote` (`m5_surface.rs`).
 pub const SURFACE: Surface = Surface {
@@ -843,13 +844,15 @@ fn dismiss_scopes_hide_what_they_cover_and_outlive_the_lead() {
 fn a_held_project_lock_stops_the_write_and_changes_nothing() {
     let w = World::new();
     seed_four(&w);
-    let dir = ProjectDir::new(&w.root);
-    // Another process holds the lock and answers on no control socket: the
-    // CLI does not take a second path to the database.
-    let held = dir.acquire("someone-else").expect("acquire");
+    // Another engine identity holds the lock while a mismatched identity
+    // answers immediately: the CLI does not take a second path to the DB.
+    let held = LockedWrongEngine::start(
+        &w.root,
+        &w.root.parent().expect("project parent").join("run"),
+    );
     let (exit, v) = w.json(&["leads", "dismiss", "1"]);
     assert_eq!(exit, 2, "{v:#}");
-    assert_eq!(v["error"]["reason"], "engine-unreachable", "{v:#}");
+    assert_eq!(v["error"]["reason"], "wrong-engine", "{v:#}");
     drop(held);
     let (_, v) = w.json(&["leads", "show", "1"]);
     assert_eq!(v["lead"]["state"], "open");
