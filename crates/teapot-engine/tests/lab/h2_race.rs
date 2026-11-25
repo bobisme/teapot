@@ -1,4 +1,7 @@
-//! HTTP/2 single-packet races at the native driver boundary (bn-sp8v).
+//! HTTP/2 single-write races at the native driver boundary (bn-sp8v).
+//!
+//! The deterministic transport proves one application write and the resulting
+//! HTTP/2 byte stream; it does not make claims about OS TCP segmentation.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::os::unix::fs::PermissionsExt;
@@ -469,7 +472,7 @@ fn twenty_stream_coupon_race_completes_only_after_one_twenty_frame_release() {
                 .expect("server task");
             let job = world
                 .jobs
-                .start(&cx, JobSpec::new(JOB_KIND, json!({})))
+                .start(&cx, JobSpec::new(JOB_KIND, json!({})).max_requests(20))
                 .await
                 .expect("job");
             let mut requests = vec![large_request_with_trailers(clock.now_utc())];
@@ -503,7 +506,10 @@ fn twenty_stream_coupon_race_completes_only_after_one_twenty_frame_release() {
             assert!(result.items.iter().all(|item| item.status == Some(200)));
             assert!(result.items.iter().all(|item| item.sent_bytes > 0));
             assert_eq!(net.dials_to(PEER).len(), 1, "one gated H2 connection");
-            assert_eq!(world.allocator.left(), Some(0));
+            assert_eq!(net.handle(PEER).accepted(), 1);
+            let counters = job.job_ref().counters();
+            assert_eq!((counters.sent, counters.units), (20, 20));
+            assert_eq!(world.allocator.left(), Some(0), "one pass unit per request");
             drop(job.finish(json!({})));
             drop(world.sender);
             peers.stop(&cx).await;
@@ -758,7 +764,7 @@ fn staging_deadline_before_terminal_write_is_definite_zero_and_refunds_rate_turn
 }
 
 #[test]
-fn stop_after_tls_connection_prevents_every_terminal_frame() {
+fn stop_after_the_peer_reads_a_request_head_prevents_every_completion() {
     let run = Lab::new("h2-race-stop")
         .workers(3)
         .max_steps(4_000_000)
@@ -777,13 +783,11 @@ fn stop_after_tls_connection_prevents_every_terminal_frame() {
             let world = world(dir.path(), &clock, &net, root, 20);
             let peers = net.start(&cx).expect("network");
             let server_clock = clock.clone();
-            let handshaken = Arc::new(AtomicBool::new(false));
-            let server_handshaken = Arc::clone(&handshaken);
+            let peer_stop = world.stop.clone();
             let mut server = cx
                 .spawn(move |_cx| async move {
                     let (socket, _) = listener.accept().await.expect("accept");
                     let tls = acceptor.accept(socket).await.expect("TLS");
-                    server_handshaken.store(true, Ordering::SeqCst);
                     let mut driver = Driver::server(
                         tls,
                         Limits::default(),
@@ -798,6 +802,10 @@ fn stop_after_tls_connection_prevents_every_terminal_frame() {
                         match event {
                             Event::Head { .. } => {
                                 heads += 1;
+                                if heads == 1 {
+                                    peer_stop
+                                        .stop(StopReason::Operator, "stop after staging begins");
+                                }
                             }
                             Event::End {
                                 outcome: StreamEnd::Complete,
@@ -815,24 +823,18 @@ fn stop_after_tls_connection_prevents_every_terminal_frame() {
                 .start(&cx, JobSpec::new(JOB_KIND, json!({})))
                 .await
                 .expect("job");
-            let sender = world.sender.clone();
-            let allocator = world.allocator.clone();
-            let jobref = job.job_ref();
-            let race_spec = spec(clock.now_utc(), 20);
-            let mut running = cx
-                .spawn(move |rcx| async move {
-                    race(&rcx, &sender, &allocator, &jobref, race_spec).await
-                })
-                .expect("race task");
-            while !handshaken.load(Ordering::SeqCst) {
-                yield_now().await;
-            }
-            world
-                .stop
-                .stop(StopReason::Operator, "stop before the H2 release write");
-            let result = running.join(&cx).await.expect("race task").expect("race");
+            let result = race(
+                &cx,
+                &world.sender,
+                &world.allocator,
+                &job.job_ref(),
+                spec(clock.now_utc(), 20),
+            )
+            .await
+            .expect("race");
             drop(world.sender);
-            let (_heads, completed) = server.join(&cx).await.expect("server");
+            let (heads, completed) = server.join(&cx).await.expect("server");
+            assert!(heads > 0, "the peer reached the stage that triggers stop");
             assert_eq!(completed, 0, "the peer saw no terminal END_STREAM");
             assert!(matches!(result.end, RaceEnd::Stopped { .. }), "{result:?}");
             assert_eq!(result.released, 0);
@@ -843,7 +845,7 @@ fn stop_after_tls_connection_prevents_every_terminal_frame() {
                     .iter()
                     .all(|item| item.state == ItemState::Stopped)
             );
-            assert_eq!(net.dials_to(PEER).len(), 1);
+            assert_eq!(net.handle(PEER).accepted(), 1);
             drop(job.finish(json!({})));
             peers.stop(&cx).await;
         });
@@ -870,8 +872,6 @@ fn peer_concurrent_stream_cap_refuses_the_whole_race_before_headers() {
             let world = world(dir.path(), &clock, &net, root, 20);
             let peers = net.start(&cx).expect("network");
             let server_clock = clock.clone();
-            let heads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let server_heads = Arc::clone(&heads);
             let mut server = cx
                 .spawn(move |_cx| async move {
                     let (socket, _) = listener.accept().await.expect("accept");
@@ -886,14 +886,20 @@ fn peer_concurrent_stream_cap_refuses_the_whole_race_before_headers() {
                         AllowAll,
                     );
                     driver.handshake().await.expect("handshake");
+                    let mut heads = 0;
+                    let mut completed = 0;
                     while let Some(event) = driver.next_event().await.expect("event") {
-                        if matches!(event, Event::Head { .. }) {
-                            server_heads.fetch_add(1, Ordering::SeqCst);
-                        }
-                        if matches!(event, Event::ConnectionEnd(_)) {
-                            break;
+                        match event {
+                            Event::Head { .. } => heads += 1,
+                            Event::End {
+                                outcome: StreamEnd::Complete,
+                                ..
+                            } => completed += 1,
+                            Event::ConnectionEnd(_) => break,
+                            _ => {}
                         }
                     }
+                    (heads, completed)
                 })
                 .expect("server task");
             let job = world
@@ -910,16 +916,142 @@ fn peer_concurrent_stream_cap_refuses_the_whole_race_before_headers() {
             )
             .await
             .expect("race result");
-            assert!(matches!(result.end, RaceEnd::Aborted { .. }), "{result:?}");
+            assert!(
+                matches!(&result.end, RaceEnd::Aborted { reason } if reason.contains("race-over-concurrent-streams")),
+                "{result:?}"
+            );
             assert_eq!(result.released, 0);
             assert_eq!(result.final_frames_in_one_write, 0);
-            assert_eq!(heads.load(Ordering::SeqCst), 0, "no request HEADERS");
-            assert_eq!(net.dials_to(PEER).len(), 1);
             assert_eq!(world.allocator.left(), Some(20), "no stream was charged");
             drop(job.finish(json!({})));
             drop(world.sender);
-            server.abort();
-            let _ = server.join(&cx).await;
+            let (heads, completed) = server.join(&cx).await.expect("peer drained to close");
+            assert_eq!((heads, completed), (0, 0), "no request reached the peer");
+            assert_eq!(net.handle(PEER).accepted(), 1);
+            assert_eq!(net.dials_to(PEER).len(), 1, "the group was never split");
+            peers.stop(&cx).await;
+        });
+    assert!(run.report.quiescent, "{:?}", run.report);
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the refusal, peer ledger and available retry budget form one witness"
+)]
+fn peer_refusal_after_completion_never_retries_a_stream() {
+    use asupersync::http::h2::ErrorCode;
+    use asupersync::net::tcp::TcpListenerApi;
+
+    let run = Lab::new("h2-race-no-retries")
+        .workers(3)
+        .max_steps(4_000_000)
+        .run(91, |cx| async move {
+            let dir = tempfile::tempdir().expect("fixture");
+            let clock = LabClock::default().shared();
+            let net = VirtualNet::new();
+            let listener = net.listen(PEER);
+            let pki = LabPki::new(91, clock.clone()).expect("lab PKI");
+            let root = pki.root().cert_der().to_vec();
+            let mut tls = pki.server_config(HOST, Variant::Valid).expect("server TLS");
+            tls.alpn_protocols = vec![b"h2".to_vec()];
+            let acceptor = TlsAcceptor::new(tls);
+            let world = world(dir.path(), &clock, &net, root, 4);
+            let peers = net.start(&cx).expect("network");
+            let server_clock = clock.clone();
+            let mut peer = cx
+                .spawn(move |_cx| async move {
+                    let (socket, _) = listener.accept().await.expect("accept");
+                    let mut driver = Driver::server(
+                        acceptor.accept(socket).await.expect("TLS"),
+                        Limits::default(),
+                        server_clock,
+                        NoopRecorder,
+                        AllowAll,
+                    );
+                    driver.handshake().await.expect("handshake");
+                    let mut heads = Vec::new();
+                    let mut completions = Vec::new();
+                    while let Some(event) = driver.next_event().await.expect("event") {
+                        match event {
+                            Event::Head {
+                                stream_id, headers, ..
+                            } => {
+                                let path =
+                                    headers.iter().find(|h| h.name == ":path").expect("path");
+                                heads.push((path.value.clone(), stream_id));
+                            }
+                            Event::End {
+                                stream_id,
+                                outcome: StreamEnd::Complete,
+                            } => {
+                                completions.push(stream_id);
+                                driver
+                                    .reset_stream(stream_id, ErrorCode::RefusedStream)
+                                    .await
+                                    .expect("refuse stream");
+                            }
+                            Event::ConnectionEnd(_) => break,
+                            _ => {}
+                        }
+                    }
+                    (heads, completions)
+                })
+                .expect("peer task");
+
+            let job = world
+                .jobs
+                .start(&cx, JobSpec::new(JOB_KIND, json!({})).max_requests(4))
+                .await
+                .expect("job");
+            let mut batch = spec(clock.now_utc(), 2);
+            for (request, path) in batch.requests.iter_mut().zip(["/health/a", "/health/b"]) {
+                let Message::Request { request, body } = &mut request.send.message else {
+                    unreachable!("the fixture is an HTTP request");
+                };
+                let line = request.line.as_mut().expect("request line");
+                line.method = WireBytes::from("GET");
+                line.target = WireBytes::from(path);
+                *body = None;
+            }
+            let result = race(&cx, &world.sender, &world.allocator, &job.job_ref(), batch)
+                .await
+                .expect("race settles");
+            assert_eq!(result.released, 2, "{result:?}");
+            assert!(
+                result
+                    .items
+                    .iter()
+                    .all(|item| item.state == ItemState::OutcomeUnknown),
+                "{result:?}"
+            );
+            assert_eq!(
+                world.allocator.left(),
+                Some(2),
+                "units available for a retry"
+            );
+            assert_eq!(
+                job.job_ref().counters().sent,
+                2,
+                "job budget also has two spare units"
+            );
+            drop(job.finish(json!({})));
+            drop(world.sender);
+            let (mut heads, mut completions) = peer.join(&cx).await.expect("peer drained to close");
+            heads.sort_unstable();
+            completions.sort_unstable();
+            assert_eq!(heads.len(), 2, "{heads:?}");
+            assert_eq!(heads[0].0, "/health/a");
+            assert_eq!(heads[1].0, "/health/b");
+            let mut expected = [heads[0].1, heads[1].1];
+            expected.sort_unstable();
+            assert_eq!(completions, expected, "each request completed exactly once");
+            assert_eq!(
+                net.handle(PEER).connections().len(),
+                1,
+                "no retry connection reached the peer"
+            );
+            assert_eq!(net.dials_to(PEER).len(), 1, "no retry dial was attempted");
             peers.stop(&cx).await;
         });
     assert!(run.report.quiescent, "{:?}", run.report);
@@ -1134,6 +1266,7 @@ fn nineteen_units_refuse_twenty_streams_before_any_connection() {
         let dir = tempfile::tempdir().expect("fixture");
         let clock = LabClock::default().shared();
         let net = VirtualNet::new();
+        let _listener = net.listen(PEER);
         let pki = LabPki::new(83, clock.clone()).expect("lab PKI");
         let world = world(dir.path(), &clock, &net, pki.root().cert_der().to_vec(), 19);
         let job = world
@@ -1150,9 +1283,20 @@ fn nineteen_units_refuse_twenty_streams_before_any_connection() {
         )
         .await
         .expect_err("whole-race refusal");
-        assert!(refused.to_string().contains("19"), "{refused}");
+        assert!(
+            matches!(
+                refused,
+                RaceError::Units {
+                    wanted: 20,
+                    left: Some(19),
+                    ..
+                }
+            ),
+            "{refused:?}"
+        );
         assert_eq!(world.allocator.left(), Some(19));
         net.assert_no_dials();
+        net.assert_untouched(PEER);
         drop(job.finish(json!({})));
     });
     assert!(run.report.quiescent, "{:?}", run.report);
@@ -1353,6 +1497,7 @@ fn second_members_final_candidate_refusal_preserves_units_and_dials_nothing() {
         let dir = tempfile::tempdir().expect("fixture");
         let clock = LabClock::default().shared();
         let net = VirtualNet::new();
+        let _listener = net.listen(PEER);
         let pki = LabPki::new(87, clock.clone()).expect("lab PKI");
         let request_candidates = Arc::new(AtomicUsize::new(0));
         let witness = Arc::clone(&request_candidates);
@@ -1390,6 +1535,7 @@ fn second_members_final_candidate_refusal_preserves_units_and_dials_nothing() {
         assert_eq!(world.allocator.left(), Some(2), "no unit was consumed");
         assert_eq!(request_candidates.load(Ordering::SeqCst), 2);
         net.assert_no_dials();
+        net.assert_untouched(PEER);
         let after_refusal = cx.now();
         let after_refusal_admission = job
             .job_ref()

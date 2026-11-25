@@ -14,7 +14,7 @@
 //! host (this test)
 //!  └ unshare -Urnpm --fork --kill-child --mount-proc sh lab.sh
 //!     └ ip link set lo up; unshare -U --map-user=UID role      uid UID again
-//!        ├ testbed (127.0.0.1, TLS offering h2) and a decoy testbed
+//!        ├ HTTP/1.1 testbed (127.0.0.1) and a decoy testbed
 //!        ├ UDP sinks for STUN and for the Alt-Svc QUIC port
 //!        └ teapot proxy start / browser --headless ... / proxy stop
 //! ```
@@ -28,8 +28,8 @@
 //! - HTTPS (and plain HTTP by a pinned name) loads with no certificate error
 //!   and is captured; the sandbox is on (seccomp 2); the Chromium build is
 //!   recorded.
-//! - The testbed's TLS offers `h2` first: teapot negotiates `http/1.1`
-//!   upstream, and the browser reports `http/1.1` too (plan 1.3, M1).
+//! - The broad lab uses HTTP/1.1 between Chromium and teapot and between
+//!   teapot and the testbed. A separate lab verifies HTTP/2 on both legs.
 //! - A WebSocket page works over `ws://` and `wss://`, and its messages are
 //!   captured (`ws_messages`).
 //! - An 8 MiB streamed response and a download work and are captured whole.
@@ -78,6 +78,8 @@ use crate::interop::{World, json_lines, pid_listens_on, processes_mentioning, wa
 
 /// Set to `interop-lab` in the role process.
 const ROLE_ENV: &str = "TEAPOT_INTEROP_ROLE";
+
+const HTTP2_PAGE: &str = "/interop/page?client=chromium-h2";
 
 /// Hang guard for the whole lab run.
 const RUN_GUARD: Duration = Duration::from_secs(600);
@@ -400,6 +402,88 @@ fn role_browser_lab() {
     fs::write(dir.join("result.json"), value.to_string()).expect("result");
 }
 
+/// The role for the focused real-Chromium HTTP/2 acceptance test.
+#[test]
+#[ignore = "a role of interop_lab::real_chromium_http2_in_a_private_network"]
+fn role_http2_browser_lab() {
+    let Some(dir) = role_dir() else { return };
+    let result = std::panic::catch_unwind(|| http2_lab_body(&dir));
+    let value = match result {
+        Ok(v) => v,
+        Err(e) => {
+            json!({"panic": e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_owned()))})
+        }
+    };
+    fs::write(dir.join("result.json"), value.to_string()).expect("result");
+}
+
+fn http2_lab_body(dir: &Path) -> Value {
+    let runtime = tempfile::Builder::new()
+        .prefix("tpi-h2-")
+        .tempdir()
+        .expect("runtime dir");
+    let world = World::at(dir).with_runtime(runtime.path());
+    let chrome = chromium().expect("chromium");
+    let version = Command::new(&chrome).arg("--version").output().map_or_else(
+        |_| String::new(),
+        |output| String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+    );
+    let testbed = Testbed::start_with(Options {
+        offer_h2: true,
+        ..Options::default()
+    })
+    .expect("HTTP/2 testbed");
+    let ca = dir.join("testbed-ca.pem");
+    fs::write(&ca, testbed.ca_pem()).expect("write testbed CA");
+    let pw = playwright_dir().expect("playwright");
+    world.config("[proxy]\nport = 0\nhttp2 = true\n");
+    world.start_engine(
+        &[("SSL_CERT_FILE", &ca), ("PLAYWRIGHT_BROWSERS_PATH", &pw)],
+        &[],
+    );
+    let page = browse(
+        &world,
+        &format!("https://{}{HTTP2_PAGE}", testbed.https_addr()),
+    );
+    world.stop_engine();
+    assert_eq!(page["exit"], 0, "browser run failed: {page:#}");
+    assert_eq!(
+        page["error"],
+        Value::Null,
+        "browser navigation failed: {page:#}"
+    );
+
+    let listed = world.run(&["flows", "list", "proto:h2", "--json"]);
+    assert_eq!(code(&listed), 0, "{}", stderr(&listed));
+    let list = json_lines(&stdout(&listed)).pop().expect("h2 list JSON");
+    let rows = list["flows"].as_array().expect("flow rows");
+    let page_id = rows
+        .iter()
+        .find(|row| row["path"] == "/interop/page")
+        .and_then(|row| row["id"].as_u64())
+        .unwrap_or_else(|| panic!("no HTTP/2 page flow: {page:#}\n{list:#}"));
+    let shown = world.run(&["flows", "show", &page_id.to_string(), "--json"]);
+    assert_eq!(code(&shown), 0, "{}", stderr(&shown));
+    let flow = json_lines(&stdout(&shown)).pop().expect("flow show JSON");
+    let target = format!("GET {HTTP2_PAGE}");
+    let page_alpn: Vec<_> = testbed
+        .recorder()
+        .connections()
+        .iter()
+        .filter(|connection| connection.tls && connection.targets.contains(&target))
+        .map(|connection| connection.alpn.clone())
+        .collect();
+    let run = json!({
+        "browser": page,
+        "flow": flow["flow"],
+        "page_alpn": page_alpn,
+        "chromium": chrome.display().to_string(),
+        "version": version,
+    });
+    testbed.shutdown();
+    run
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "one lab run, step by step, reads best in one place"
@@ -416,11 +500,7 @@ fn lab_body(dir: &Path) -> Value {
         |_| String::new(),
         |o| String::from_utf8_lossy(&o.stdout).trim().to_owned(),
     );
-    let testbed = Testbed::start_with(Options {
-        offer_h2: true,
-        ..Options::default()
-    })
-    .expect("testbed");
+    let testbed = Testbed::start().expect("HTTP/1.1 testbed");
     let decoy = Testbed::start().expect("decoy");
     let ca = dir.join("testbed-ca.pem");
     fs::write(&ca, testbed.ca_pem()).expect("ca");
@@ -431,6 +511,7 @@ fn lab_body(dir: &Path) -> Value {
     let project = world.project();
     let out = world.run(&["projects", "init", project.to_str().expect("utf-8")]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
+    world.config("[proxy]\nport = 0\nhttp2 = false\n");
     // bn-2bfz: accounts.google.com is the testbed too, for the section
     // that browses a table host.
     for pin in [
@@ -757,6 +838,7 @@ fn real_chromium_in_a_private_network() {
         alpn.iter().all(|a| a == "http/1.1"),
         "teapot chose another ALPN upstream: {alpn:?}"
     );
+    eprintln!("Chromium interop verified HTTP/1.1 on both legs");
     // WebSocket, both schemes, messages captured.
     assert_eq!(
         title("ws"),
@@ -800,7 +882,7 @@ fn real_chromium_in_a_private_network() {
     // The service worker's own fetch went through the proxy.
     assert!(title("sw").starts_with("sw:ok"), "{}", title("sw"));
     assert_eq!(flows_where(&result, |r| r[6] == "from=sw-install").len(), 1);
-    // QUIC off; WebRTC sends nothing.
+    // Chromium stays on HTTP/1.1 after the HTTP/3 advertisement.
     assert_eq!(
         title("altsvc"),
         "altsvc:ok:http/1.1,http/1.1,http/1.1,http/1.1"
@@ -1042,6 +1124,66 @@ fn role_playpen_origin() {
     for conn in listener.incoming().flatten() {
         std::thread::spawn(move || answer(conn));
     }
+}
+
+/// A focused Chromium check for HTTP/2 on the browser and testbed legs.
+#[test]
+#[ignore = "drives a real Chromium through HTTP/2 in a private network namespace"]
+fn real_chromium_http2_in_a_private_network() {
+    if let Some(why) = unavailable() {
+        skip_or_fail("interop_lab h2", &why);
+        return;
+    }
+    let dir = run_lab(
+        "chromium-h2",
+        "interop_lab::role_http2_browser_lab",
+        &["-Urnpm", "--fork", "--kill-child", "--mount-proc"],
+        |_| "ip link set lo up\ntest \"$(ip -o link show | wc -l)\" -eq 1".to_owned(),
+    );
+    let result: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("result.json")).expect("result"))
+            .expect("json");
+    assert_eq!(result["panic"], Value::Null, "the role failed: {result:#}");
+    assert!(
+        result["version"]
+            .as_str()
+            .is_some_and(|v| v.contains("Chrom")),
+        "{result:#}"
+    );
+    let browser = &result["browser"];
+    assert_eq!(browser["sandbox_verified"], true, "{result:#}");
+    assert_eq!(browser["profile_removed"], true, "{result:#}");
+    assert!(
+        browser["title"]
+            .as_str()
+            .is_some_and(|title| title.starts_with("page:ok:proto=h2:scheme=https::sub=200:")),
+        "{result:#}"
+    );
+    assert_eq!(result["flow"]["http_version"], "HTTP/2", "{result:#}");
+    let request_line = result["flow"]["request_head"]
+        .as_str()
+        .and_then(|head| head.lines().next());
+    assert_eq!(
+        request_line,
+        Some(format!("GET {HTTP2_PAGE} HTTP/2").as_str()),
+        "{result:#}"
+    );
+    assert!(
+        result["flow"]["response_head"]
+            .as_str()
+            .is_some_and(|head| head.starts_with("HTTP/2 200")),
+        "{result:#}"
+    );
+    let alpn = result["page_alpn"].as_array().expect("testbed page ALPN");
+    assert!(
+        !alpn.is_empty() && alpn.iter().all(|protocol| protocol == "h2"),
+        "testbed must record the browser page on HTTP/2: {result:#}"
+    );
+    eprintln!(
+        "Chromium used: {} ({}) verified HTTP/2 on both legs",
+        result["version"], result["chromium"]
+    );
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// The enforce lab's client role: `teapot browser` under the real playpen.

@@ -1,9 +1,13 @@
 #!/bin/sh
 # Interoperability runs with a real headless Chromium (bn-3mn, plan 14).
 #
-# The curl, Python, Node and Bun runs are ordinary tests and run in CI
-# (`just check`: crates/teapot/tests/cli/interop.rs). The Chromium runs are
-# manual, because they need:
+# `just check` runs the interop and m6_http2_interop CLI tests. They report
+# unavailable clients as SKIP. To require every HTTP/2 client case, install
+# curl built with HTTP/2, Python with httpx and h2, and Node with node:http2,
+# then run:
+#   TEAPOT_HTTP2_INTEROP_REQUIRE_ALL=1 cargo test -p teapot --test cli --locked m6_http2_interop -- --nocapture
+# The Chromium runs cover both legs with HTTP/1.1 in the WebSocket lab and
+# with HTTP/2 in the focused lab. They require:
 #   - a Chromium: Playwright's Chrome for Testing (~/.cache/ms-playwright, or
 #     $PLAYWRIGHT_BROWSERS_PATH) or one on PATH. Nothing is downloaded;
 #   - unprivileged user, network, PID and mount namespaces (`unshare -Urnpm`).
@@ -24,6 +28,7 @@
 # Chromium, point PLAYWRIGHT_BROWSERS_PATH at a directory holding only it.
 #
 # Usage: scripts/interop/chromium.sh [PLAYPEN]
+# Set TEAPOT_BROWSER_TESTS=1 to fail if a Chromium case cannot run.
 # Writes the log, which names the Chromium build used, to
 # target/interop/chromium-<UTC time>.log.
 set -eu
@@ -40,5 +45,5 @@ status=$?
 set -e
 cat "$log"
 echo "log: $log"
-grep -E '^(Chromium used|SKIP)' "$log" || true
+grep -E '^(Chromium used|Chromium interop verified|SKIP)' "$log" || true
 exit "$status"
