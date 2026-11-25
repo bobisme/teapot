@@ -207,6 +207,7 @@ impl ProxyAuth {
 pub struct UpstreamProxy {
     shown: String,
     host: WireHost,
+    port: u16,
     addrs: Vec<SocketAddr>,
     source: CandidateSource,
     auth: Option<ProxyAuth>,
@@ -238,6 +239,7 @@ impl UpstreamProxy {
         Ok(Self {
             shown: parsed.shown,
             host: parsed.host,
+            port,
             addrs: kept,
             source,
             auth,
@@ -248,6 +250,18 @@ impl UpstreamProxy {
     #[must_use]
     pub fn shown(&self) -> &str {
         &self.shown
+    }
+
+    /// Canonical configured proxy host or address.
+    #[must_use]
+    pub const fn host(&self) -> &WireHost {
+        &self.host
+    }
+
+    /// Configured proxy port.
+    #[must_use]
+    pub const fn port(&self) -> u16 {
+        self.port
     }
 
     /// The proxy's name, asked with each of its addresses; `None` for an

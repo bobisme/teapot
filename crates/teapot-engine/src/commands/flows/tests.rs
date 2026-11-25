@@ -964,7 +964,6 @@ fn clearance_replay_uses_only_the_current_manager_after_lifecycle_changes() {
     const CURRENT_AGENT: &str = "Current-Clearance-Agent/2";
     const REPLACEMENT_COOKIE: &str = "replacement-clearance-cookie";
     const REPLACEMENT_AGENT: &str = "Replacement-Clearance-Agent/3";
-    const EGRESS: &str = "203.0.113.25";
 
     let mut captured = flow(Spec {
         request_headers: vec![
@@ -991,13 +990,16 @@ fn clearance_replay_uses_only_the_current_manager_after_lifecycle_changes() {
         host: "app.example.test".to_owned(),
         port: 443,
     };
-    let egress = EGRESS.parse().expect("egress");
+    let egress = teapot_core::session::EgressIdentity::direct(
+        teapot_core::session::TransportGeneration::parse("00000000000000000000000000000001")
+            .expect("generation"),
+        teapot_core::flow::connection::UpstreamBackend::Native,
+    );
     let clearance =
         |cookie: &str,
          agent: &str,
          earned_at: OffsetDateTime,
-         expires_at: Option<OffsetDateTime>| teapot_core::session::Clearance {
-            host: "app.example.test".to_owned(),
+         expires_at: Option<OffsetDateTime>| crate::clearance::CapturedClearance {
             cookies: BTreeMap::from([(
                 "cf_clearance".to_owned(),
                 teapot_core::session::Secret::new(cookie),
@@ -1006,11 +1008,10 @@ fn clearance_replay_uses_only_the_current_manager_after_lifecycle_changes() {
             client_hints: BTreeMap::new(),
             earned_at,
             expires_at,
-            egress,
         };
     let manager = || {
         let manager = crate::clearance::Clearances::memory(crate::clock::SystemClock::shared());
-        manager.bind_egress_provider(Arc::new(crate::clearance::FixedEgress::new(egress)));
+        manager.bind_egress_provider(Arc::new(crate::clearance::FixedEgress::new(egress.clone())));
         manager
     };
     let apply = |manager: &crate::clearance::Clearances| {
@@ -1030,12 +1031,15 @@ fn clearance_replay_uses_only_the_current_manager_after_lifecycle_changes() {
 
     // An expired current row cannot restore the identity captured earlier.
     current
-        .replace(clearance(
-            CURRENT_COOKIE,
-            CURRENT_AGENT,
-            T0 - time::Duration::seconds(2),
-            Some(T0 - time::Duration::seconds(1)),
-        ))
+        .record(
+            &destination,
+            clearance(
+                CURRENT_COOKIE,
+                CURRENT_AGENT,
+                T0 - time::Duration::seconds(2),
+                Some(T0 - time::Duration::seconds(1)),
+            ),
+        )
         .expect("expired record");
     let (applied, expired) = apply(&current);
     assert!(applied.is_none());
@@ -1043,7 +1047,10 @@ fn clearance_replay_uses_only_the_current_manager_after_lifecycle_changes() {
     assert!(expired.headers.get(b"user-agent").is_none());
 
     current
-        .replace(clearance(CURRENT_COOKIE, CURRENT_AGENT, T0, None))
+        .record(
+            &destination,
+            clearance(CURRENT_COOKIE, CURRENT_AGENT, T0, None),
+        )
         .expect("current record");
     let (applied, first) = apply(&current);
     assert!(applied.is_some());
@@ -1058,12 +1065,15 @@ fn clearance_replay_uses_only_the_current_manager_after_lifecycle_changes() {
 
     // Replacement is whole-record and replay consults it afresh.
     current
-        .replace(clearance(
-            REPLACEMENT_COOKIE,
-            REPLACEMENT_AGENT,
-            T0 + time::Duration::seconds(1),
-            None,
-        ))
+        .record(
+            &destination,
+            clearance(
+                REPLACEMENT_COOKIE,
+                REPLACEMENT_AGENT,
+                T0 + time::Duration::seconds(1),
+                None,
+            ),
+        )
         .expect("replacement record");
     let (applied, replaced) = apply(&current);
     assert!(applied.is_some());

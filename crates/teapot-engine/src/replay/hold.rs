@@ -15,10 +15,13 @@
 //!    until all N have reached it, watching its own connection meanwhile: a
 //!    peer that closes, resets or answers before the release ends the whole
 //!    race (a request whose connection died is reported as withheld, never
-//!    as sent). When the last run arrives the rendezvous flips to released,
-//!    and each run writes its last byte.
+//!    as sent). Every exact clearance is revalidated after staging, and each
+//!    slot carries its expiry deadline into the rendezvous. When the last run
+//!    arrives, one locked decision checks every deadline against the shared
+//!    clock before flipping to released. An expired member aborts the whole
+//!    group; otherwise each run writes its last byte.
 //!
-//! The release is one flip of one flag; the runs are polled together by one
+//! The expiry check and release are one flip of one flag; the runs are polled together by one
 //! task ([`crate::race`]), so every last byte is written in one poll, with
 //! no other task between them. HTTP/2 uses the adjacent [`HeldFrames`]
 //! seam: one connection carries N streams and releases every encoded
@@ -42,6 +45,7 @@ use asupersync::Cx;
 use asupersync::bytes::BytesMut;
 use asupersync::sync::Notify;
 use asupersync::time::timeout;
+use time::OffsetDateTime;
 
 use crate::clock::SharedClock;
 use crate::h2::raw::RawFrame;
@@ -222,6 +226,8 @@ struct State {
     expected: usize,
     connected: usize,
     staged: usize,
+    staged_deadlines: Vec<Option<OffsetDateTime>>,
+    release_holds: usize,
     phase: Phase,
     reason: Option<String>,
     released_at: Option<Duration>,
@@ -256,6 +262,8 @@ impl Rendezvous {
                     expected: expected.max(1),
                     connected: 0,
                     staged: 0,
+                    staged_deadlines: Vec::with_capacity(expected.max(1)),
+                    release_holds: 0,
                     phase: Phase::Connecting,
                     reason: None,
                     released_at: None,
@@ -323,6 +331,25 @@ impl Rendezvous {
         self.state().step
     }
 
+    /// Number of members that have staged all but their held tail. This is a
+    /// synchronization witness for deterministic real-wire tests only.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn staged_for_test(&self) -> usize {
+        self.state().staged
+    }
+
+    /// Keep an otherwise-ready group at the atomic release decision. Dropping
+    /// the guard performs the same expiry check and release used in production.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn hold_release_for_test(&self) -> ReleaseGuard {
+        self.state().release_holds += 1;
+        ReleaseGuard {
+            rendezvous: self.clone(),
+        }
+    }
+
     /// Aborts the race: no last byte is written. The first reason wins; a
     /// released race stays released.
     pub fn abort(&self, reason: impl Into<String>) {
@@ -338,7 +365,7 @@ impl Rendezvous {
         self.inner.notify.notify_waiters();
     }
 
-    fn arrive(&self, point: Phase) {
+    fn arrive(&self, point: Phase, expires_at: Option<OffsetDateTime>) {
         {
             let mut state = self.state();
             if state.phase != point {
@@ -354,16 +381,55 @@ impl Rendezvous {
                 }
                 Phase::Staging => {
                     state.staged += 1;
-                    if state.staged >= state.expected {
-                        state.phase = Phase::Released;
-                        state.released_at = Some(self.inner.clock.monotonic());
-                        state.epoch += 1;
-                    }
+                    state.staged_deadlines.push(expires_at);
+                    Self::release_if_ready(&self.inner, &mut state);
                 }
                 Phase::Released | Phase::Aborted => return,
             }
+            drop(state);
         }
         self.inner.notify.notify_waiters();
+    }
+
+    fn release_if_ready(inner: &Inner, state: &mut State) {
+        if state.phase != Phase::Staging
+            || state.staged < state.expected
+            || state.release_holds != 0
+        {
+            return;
+        }
+        let now = inner.clock.now_utc();
+        if state
+            .staged_deadlines
+            .iter()
+            .flatten()
+            .any(|expires| *expires <= now)
+        {
+            state.phase = Phase::Aborted;
+            state.reason = Some("a clearance expired before the race release".to_owned());
+        } else {
+            state.phase = Phase::Released;
+            state.released_at = Some(inner.clock.monotonic());
+        }
+        state.epoch += 1;
+    }
+}
+
+/// Test synchronization guard returned by [`Rendezvous::hold_release_for_test`].
+#[doc(hidden)]
+pub struct ReleaseGuard {
+    rendezvous: Rendezvous,
+}
+
+impl Drop for ReleaseGuard {
+    fn drop(&mut self) {
+        {
+            let mut state = self.rendezvous.state();
+            state.release_holds = state.release_holds.saturating_sub(1);
+            Rendezvous::release_if_ready(&self.rendezvous.inner, &mut state);
+            drop(state);
+        }
+        self.rendezvous.inner.notify.notify_waiters();
     }
 }
 
@@ -430,7 +496,7 @@ impl HoldSlot {
         ticket: &Ticket,
         stream: &mut S,
     ) -> Result<(), Held> {
-        self.rendezvous.arrive(Phase::Connecting);
+        self.rendezvous.arrive(Phase::Connecting, None);
         let out = self
             .wait(cx, ticket, Phase::Connecting, CONNECT_WAIT, stream)
             .await;
@@ -440,7 +506,10 @@ impl HoldSlot {
         out
     }
 
-    /// The second point: all but the last byte is written. Waits for every
+    /// The second point: all but the last byte is written. `expires_at` is
+    /// the exact clearance deadline revalidated after staging. The final
+    /// member checks every supplied deadline in the same locked decision
+    /// that releases the group. Waits for every
     /// other request to be staged, at most [`STAGE_WAIT`], while reading
     /// `stream`: a byte or an end of stream from the server before the
     /// release aborts the race.
@@ -454,8 +523,9 @@ impl HoldSlot {
         cx: &Cx,
         ticket: &Ticket,
         stream: &mut S,
+        expires_at: Option<OffsetDateTime>,
     ) -> Result<(), Held> {
-        self.rendezvous.arrive(Phase::Staging);
+        self.rendezvous.arrive(Phase::Staging, expires_at);
         let out = self
             .wait(cx, ticket, Phase::Staging, STAGE_WAIT, stream)
             .await;

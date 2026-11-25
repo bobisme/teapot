@@ -33,6 +33,10 @@ CREATE INDEX ws_messages_received_hash ON ws_messages (received_hash)
 -- are JSON objects keyed by cookie or header name. Times are Unix nanos.
 CREATE TABLE clearances (
     host          TEXT PRIMARY KEY COLLATE NOCASE CHECK (length(host) > 0),
+    record_id     TEXT NOT NULL CHECK (
+        length(record_id) = 32
+        AND record_id NOT GLOB '*[^0-9a-f]*'
+    ),
     cookies       TEXT NOT NULL CHECK (json_valid(cookies) AND json_type(cookies) = 'object'),
     user_agent    TEXT NOT NULL,
     client_hints  TEXT NOT NULL CHECK (json_valid(client_hints) AND json_type(client_hints) = 'object'),

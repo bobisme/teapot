@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, Weak};
 
 use asupersync::Cx;
 use teapot_core::flow::connection::UpstreamBackend;
@@ -45,6 +45,7 @@ impl fmt::Display for Purpose {
 pub struct BackendChoice {
     rules: BTreeMap<HostPattern, UpstreamBackend>,
     overrides: RwLock<BTreeMap<WireHost, UpstreamBackend>>,
+    clearance_barrier: RwLock<Option<Weak<crate::clearance::EmissionBarrier>>>,
 }
 
 impl BackendChoice {
@@ -59,6 +60,15 @@ impl BackendChoice {
 
     /// Sets or removes a runtime override for exactly this canonical host.
     pub fn set_override(&self, host: WireHost, backend: Option<UpstreamBackend>) {
+        let barrier = self
+            .clearance_barrier
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(Weak::upgrade);
+        let _emission = barrier
+            .as_ref()
+            .map(crate::clearance::EmissionBarrier::write);
         let mut overrides = self
             .overrides
             .write()
@@ -68,6 +78,15 @@ impl BackendChoice {
         } else {
             overrides.remove(&host);
         }
+    }
+
+    /// Serialize live backend changes with any credential-bearing request
+    /// currently crossing its wire boundary.
+    pub(crate) fn bind_clearance_barrier(&self, barrier: &Arc<crate::clearance::EmissionBarrier>) {
+        *self
+            .clearance_barrier
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(barrier));
     }
 
     /// Overrides win first, then exact rules, then the most specific suffix.

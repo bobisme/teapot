@@ -38,7 +38,7 @@ use teapot_tui::bridge::{Bridge, Feed};
 use teapot_tui::overlays::request_editor::{self, send_call};
 use teapot_tui::render_backend::{Event, Key, KeyCode, LogBuffer, Simulator};
 
-use super::support::{LARGE, SMALL, assert_snapshot, done};
+use super::support::{LARGE, SMALL, assert_snapshot, done, long_scope_refusal};
 
 /// Hang guard for every wait: never a performance bound.
 const HANG: Duration = Duration::from_secs(60);
@@ -307,7 +307,7 @@ fn an_out_of_scope_refusal_opens_the_scope_dialog_and_escape_sends_nothing() {
     let (mut sim, _feed) = fake_app(&fake);
     fake.replay(Err(CommandError::refused(
         "out-of-scope",
-        "teapot sends its own requests, and requests it changed, only to hosts in scope; evil.test (the Host header) is out of scope, so the request to http://shop.example.test:80 was not sent",
+        "teapot sends its own requests, and requests it changed, only to hosts in scope; evil.test (the Host header) is out of scope, so the request to http://shop.example.test:80 was not sent.",
     )
     .with_fix("teapot scope add evil.test")));
     sim.key(Key::char('e'));
@@ -321,6 +321,16 @@ fn an_out_of_scope_refusal_opens_the_scope_dialog_and_escape_sends_nothing() {
     );
     sim.key(Key::new(KeyCode::Esc));
     assert_eq!(top(&sim), Some("editor"));
+    for (size, snapshot) in [
+        (SMALL, "request_editor_refused_80x24"),
+        (LARGE, "request_editor_refused_160x48"),
+    ] {
+        let screen = sim.screen(size.0, size.1);
+        let text = screen.text();
+        assert!(text.contains("sent."), "{text}");
+        assert!(text.contains("Fix: teapot scope add evil.test"), "{text}");
+        assert_snapshot(snapshot, &screen);
+    }
     assert_eq!(fake.calls("scope.add"), []);
     assert_eq!(fake.calls("flows.replay").len(), 1, "nothing more was sent");
     // Once the editor has a key again the refused text is dropped: the
@@ -328,6 +338,28 @@ fn an_out_of_scope_refusal_opens_the_scope_dialog_and_escape_sends_nothing() {
     sim.key(Key::new(KeyCode::Right));
     sim.send(teapot_tui::app::Msg::Action(request_editor::SEND_CONFIRMED));
     assert_eq!(fake.calls("flows.replay").len(), 1);
+}
+
+#[test]
+fn a_long_scope_fix_wraps_in_the_request_editor() {
+    let fake = Fake::default();
+    let (mut sim, _feed) = fake_app(&fake);
+    fake.replay(Err(long_scope_refusal()));
+    sim.key(Key::char('e'));
+    sim.key(ctrl('s'));
+    assert_eq!(top(&sim), Some("editor"));
+    let screen = sim.screen(SMALL.0, SMALL.1);
+    assert!(
+        screen.contains("Fix: teapot scope add"),
+        "{}",
+        screen.text()
+    );
+    assert!(
+        screen.contains("--path '/v1/orders/*'"),
+        "{}",
+        screen.text()
+    );
+    assert_snapshot("request_editor_long_fix_80x24", &screen);
 }
 
 #[test]

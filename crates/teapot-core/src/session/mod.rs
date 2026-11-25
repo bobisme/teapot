@@ -80,7 +80,7 @@ pub use origin::{MAX_ORIGIN_LEN, OriginError, OriginPattern};
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::IpAddr;
+use std::str::FromStr;
 
 use time::OffsetDateTime;
 
@@ -170,6 +170,8 @@ impl fmt::Debug for Secret {
 /// their values for persistence or use on a request.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Clearance {
+    /// Non-secret random identity of this exact credential record.
+    pub record_id: ClearanceRecordId,
     /// Canonical host the clearance belongs to.
     pub host: String,
     /// Cookies keyed by name.
@@ -182,8 +184,324 @@ pub struct Clearance {
     pub earned_at: OffsetDateTime,
     /// Earliest known expiry of the clearance credentials.
     pub expires_at: Option<OffsetDateTime>,
-    /// Egress address to which the clearance is bound.
-    pub egress: IpAddr,
+    /// Effective-egress binding evidence on which the clearance was earned.
+    pub egress: EgressIdentity,
+}
+
+/// Non-secret, cryptographically random identity of one clearance record.
+///
+/// A replacement always receives a new id, even when its host, expiry and
+/// egress are unchanged. Prepared requests carry this id so replacement or
+/// revoke-and-recreate cannot authorize bytes made from older credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ClearanceRecordId([u8; 16]);
+
+/// A persisted clearance record id was not in canonical lowercase hex.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the clearance record id is not canonical")]
+pub struct ClearanceRecordIdError;
+
+impl ClearanceRecordId {
+    /// Builds an id from 128 random bits supplied by the caller.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    /// Parses the canonical 32-lowercase-hex form.
+    ///
+    /// # Errors
+    ///
+    /// [`ClearanceRecordIdError`] when `text` is not canonical.
+    pub fn parse(text: &str) -> Result<Self, ClearanceRecordIdError> {
+        if text.len() != 32
+            || !text
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(ClearanceRecordIdError);
+        }
+        let mut bytes = [0_u8; 16];
+        for (at, byte) in bytes.iter_mut().enumerate() {
+            let pair = &text[at * 2..at * 2 + 2];
+            *byte = u8::from_str_radix(pair, 16).map_err(|_| ClearanceRecordIdError)?;
+        }
+        Ok(Self(bytes))
+    }
+}
+
+impl fmt::Display for ClearanceRecordId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for byte in self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl FromStr for ClearanceRecordId {
+    type Err = ClearanceRecordIdError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text)
+    }
+}
+
+/// Canonical, non-secret binding evidence for one outbound transport.
+///
+/// The current representation describes only facts teapot controls: a
+/// non-restartable transport generation, the selected upstream backend, and
+/// whether the request goes directly or through the configured, checked HTTP
+/// proxy addresses. It does not prove public egress, is not a public-IP guess,
+/// and constructing it never performs network discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct EgressIdentity {
+    generation: TransportGeneration,
+    route: EgressRoute,
+    backend: crate::flow::connection::UpstreamBackend,
+}
+
+/// One non-restartable transport-instance generation.
+///
+/// The engine creates this from its random 128-bit instance id. An opaque
+/// route identity that cannot prove effective public egress is valid only
+/// within this generation; durable records therefore fail closed after a
+/// restart or an explicit network-generation rollover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TransportGeneration([u8; 16]);
+
+/// The configured first hop represented by an [`EgressIdentity`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum EgressRoute {
+    /// Teapot dials the admitted destination itself.
+    Direct,
+    /// Teapot tunnels through this canonical, credential-free HTTP proxy.
+    HttpProxy {
+        /// Canonical proxy host or address.
+        host: crate::names::canonical::WireHost,
+        /// Explicit proxy port.
+        port: u16,
+        /// Exact checked proxy addresses this transport instance may dial.
+        addrs: Vec<std::net::SocketAddr>,
+    },
+}
+
+/// A persisted egress identity was not in the canonical representation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the egress binding evidence is not canonical")]
+pub struct EgressIdentityError;
+
+impl EgressIdentity {
+    const VERSION: &'static str = "egress-v2";
+
+    /// Identity for a direct route using `backend`.
+    #[must_use]
+    pub const fn direct(
+        generation: TransportGeneration,
+        backend: crate::flow::connection::UpstreamBackend,
+    ) -> Self {
+        Self {
+            generation,
+            route: EgressRoute::Direct,
+            backend,
+        }
+    }
+
+    /// Identity for the configured HTTP proxy route using `backend` and the
+    /// exact checked address sequence this transport may dial.
+    ///
+    /// `host` is canonicalized here. Credentials and paths are not accepted,
+    /// so neither can enter durable provenance or audit text.
+    ///
+    /// # Errors
+    ///
+    /// [`EgressIdentityError`] when the host, port or address sequence is not
+    /// canonical and bounded.
+    pub fn http_proxy(
+        generation: TransportGeneration,
+        host: &str,
+        port: u16,
+        addrs: &[std::net::SocketAddr],
+        backend: crate::flow::connection::UpstreamBackend,
+    ) -> Result<Self, EgressIdentityError> {
+        let host = crate::names::canonical::canonicalize_server_name(host.as_bytes())
+            .map_err(|_| EgressIdentityError)?;
+        Self::http_proxy_host(generation, host, port, addrs, backend)
+    }
+
+    /// Identity for an already-canonical configured HTTP proxy host.
+    ///
+    /// # Errors
+    ///
+    /// [`EgressIdentityError`] when the port/address sequence is invalid.
+    pub fn http_proxy_host(
+        generation: TransportGeneration,
+        host: crate::names::canonical::WireHost,
+        port: u16,
+        addrs: &[std::net::SocketAddr],
+        backend: crate::flow::connection::UpstreamBackend,
+    ) -> Result<Self, EgressIdentityError> {
+        if !matches!(
+            &host,
+            crate::names::canonical::WireHost::Name(_)
+                | crate::names::canonical::WireHost::Address(_)
+        ) || port == 0
+            || addrs.is_empty()
+            || addrs.len() > 32
+            || addrs.iter().any(|addr| addr.port() != port)
+        {
+            return Err(EgressIdentityError);
+        }
+        let mut addrs = addrs.to_vec();
+        for addr in &mut addrs {
+            addr.set_ip(addr.ip().to_canonical());
+        }
+        if addrs
+            .iter()
+            .enumerate()
+            .any(|(at, addr)| addrs[..at].contains(addr))
+        {
+            return Err(EgressIdentityError);
+        }
+        Ok(Self {
+            generation,
+            route: EgressRoute::HttpProxy { host, port, addrs },
+            backend,
+        })
+    }
+
+    /// Non-restartable transport generation represented by this identity.
+    #[must_use]
+    pub const fn generation(&self) -> TransportGeneration {
+        self.generation
+    }
+
+    /// Configured route represented by this identity.
+    #[must_use]
+    pub const fn route(&self) -> &EgressRoute {
+        &self.route
+    }
+
+    /// Upstream backend selected for the destination host.
+    #[must_use]
+    pub const fn backend(&self) -> crate::flow::connection::UpstreamBackend {
+        self.backend
+    }
+}
+
+impl fmt::Display for EgressIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.route {
+            EgressRoute::Direct => write!(
+                f,
+                "{}|{}|direct|{}",
+                Self::VERSION,
+                self.generation,
+                self.backend
+            ),
+            EgressRoute::HttpProxy { host, port, addrs } => {
+                let host = match host {
+                    crate::names::canonical::WireHost::Name(name) => name.to_string(),
+                    crate::names::canonical::WireHost::Address(address) => {
+                        address.to_canonical().to_string()
+                    }
+                };
+                write!(
+                    f,
+                    "{}|{}|http-proxy|{host}|{port}|{}|{}",
+                    Self::VERSION,
+                    self.generation,
+                    addrs
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    self.backend
+                )
+            }
+        }
+    }
+}
+
+impl FromStr for EgressIdentity {
+    type Err = EgressIdentityError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let fields = text.split('|').collect::<Vec<_>>();
+        let identity = match fields.as_slice() {
+            [version, generation, "direct", backend] if *version == Self::VERSION => Self::direct(
+                generation.parse()?,
+                backend.parse().map_err(|_| EgressIdentityError)?,
+            ),
+            [
+                version,
+                generation,
+                "http-proxy",
+                host,
+                port,
+                addrs,
+                backend,
+            ] if *version == Self::VERSION => {
+                let addrs = addrs
+                    .split(',')
+                    .map(|addr| addr.parse().map_err(|_| EgressIdentityError))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Self::http_proxy(
+                    generation.parse()?,
+                    host,
+                    port.parse().map_err(|_| EgressIdentityError)?,
+                    &addrs,
+                    backend.parse().map_err(|_| EgressIdentityError)?,
+                )?
+            }
+            _ => return Err(EgressIdentityError),
+        };
+        if identity.to_string() != text {
+            return Err(EgressIdentityError);
+        }
+        Ok(identity)
+    }
+}
+
+impl TransportGeneration {
+    /// Parses the engine's 32-lowercase-hex instance id.
+    ///
+    /// # Errors
+    ///
+    /// [`EgressIdentityError`] when `text` is not the canonical form.
+    pub fn parse(text: &str) -> Result<Self, EgressIdentityError> {
+        if text.len() != 32
+            || !text
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(EgressIdentityError);
+        }
+        let mut bytes = [0_u8; 16];
+        for (at, byte) in bytes.iter_mut().enumerate() {
+            let pair = &text[at * 2..at * 2 + 2];
+            *byte = u8::from_str_radix(pair, 16).map_err(|_| EgressIdentityError)?;
+        }
+        Ok(Self(bytes))
+    }
+}
+
+impl fmt::Display for TransportGeneration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for byte in self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl FromStr for TransportGeneration {
+    type Err = EgressIdentityError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text)
+    }
 }
 
 /// Legacy flow-tag prefix used before clearance provenance moved into the
@@ -224,35 +542,100 @@ pub fn strip_clearance_identity(headers: &mut Headers) {
 impl fmt::Debug for Clearance {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Clearance")
+            .field("record_id", &self.record_id)
             .field("host", &self.host)
             .field("earned_at", &self.earned_at)
             .field("expires_at", &self.expires_at)
+            .field("egress", &self.egress)
             .finish_non_exhaustive()
     }
 }
 
 #[cfg(test)]
 #[test]
-fn clearance_debug_omits_all_identity_values() {
+fn clearance_debug_omits_credentials_and_keeps_non_secret_egress() {
+    let generation =
+        TransportGeneration::parse("00000000000000000000000000000001").expect("generation");
     let clearance = Clearance {
+        record_id: ClearanceRecordId::from_bytes([1; 16]),
         host: "legacy.example.test".to_owned(),
         cookies: BTreeMap::from([("clearance".to_owned(), Secret::new("cookie-marker"))]),
         user_agent: Secret::new("identity-marker"),
         client_hints: BTreeMap::from([("Sec-CH-UA".to_owned(), Secret::new("hint-marker"))]),
         earned_at: OffsetDateTime::UNIX_EPOCH,
         expires_at: None,
-        egress: "192.0.2.11".parse().expect("fixture address"),
+        egress: EgressIdentity::direct(
+            generation,
+            crate::flow::connection::UpstreamBackend::Native,
+        ),
     };
     for shown in [format!("{clearance:?}"), format!("{clearance:#?}")] {
         assert!(shown.contains("legacy.example.test"));
-        for value in [
-            "cookie-marker",
-            "identity-marker",
-            "hint-marker",
-            "192.0.2.11",
-        ] {
+        for value in ["cookie-marker", "identity-marker", "hint-marker"] {
             assert!(!shown.contains(value), "{shown}");
         }
+        assert!(shown.contains("Direct"), "{shown}");
+        assert!(shown.contains("Native"), "{shown}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn clearance_record_id_has_one_canonical_non_secret_form() {
+    let id = ClearanceRecordId::from_bytes([0xab; 16]);
+    let text = "abababababababababababababababab";
+    assert_eq!(id.to_string(), text);
+    assert_eq!(text.parse::<ClearanceRecordId>(), Ok(id));
+    assert!(
+        "ABABABABABABABABABABABABABABABAB"
+            .parse::<ClearanceRecordId>()
+            .is_err()
+    );
+    assert!("abab".parse::<ClearanceRecordId>().is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn egress_identity_is_canonical_non_secret_and_round_trips() {
+    use crate::flow::connection::UpstreamBackend;
+
+    let generation =
+        TransportGeneration::parse("00000000000000000000000000000001").expect("generation");
+    let proxy = ["192.0.2.44:3128".parse().expect("proxy address")];
+    let proxy_v6 = ["[2001:db8::1]:8080".parse().expect("proxy address")];
+    let values = [
+        EgressIdentity::direct(generation, UpstreamBackend::Native),
+        EgressIdentity::http_proxy(
+            generation,
+            "Proxy.Example.Test",
+            3128,
+            &proxy,
+            UpstreamBackend::Impersonate,
+        )
+        .expect("proxy"),
+        EgressIdentity::http_proxy(
+            generation,
+            "2001:db8::1",
+            8080,
+            &proxy_v6,
+            UpstreamBackend::Native,
+        )
+        .expect("address"),
+    ];
+    for value in values {
+        let text = value.to_string();
+        assert_eq!(text.parse::<EgressIdentity>(), Ok(value));
+        assert!(!text.contains('@'));
+        assert!(!text.contains("password"));
+    }
+    for bad in [
+        "192.0.2.11",
+        "egress-v2|00000000000000000000000000000001|direct|NATIVE",
+        "egress-v2|00000000000000000000000000000001|http-proxy|Proxy.Example.Test|3128|192.0.2.44:3128|native",
+        "egress-v2|00000000000000000000000000000001|http-proxy|proxy.test|0|192.0.2.44:3128|native",
+        "egress-v2|00000000000000000000000000000001|http-proxy|user:password@proxy.test|3128|192.0.2.44:3128|native",
+    ] {
+        assert!(bad.parse::<EgressIdentity>().is_err(), "{bad}");
     }
 }
 

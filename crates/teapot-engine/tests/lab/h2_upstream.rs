@@ -1,5 +1,6 @@
 //! Native upstream TLS negotiation, multiplexing and admission through replay.
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
@@ -8,18 +9,22 @@ use std::time::Duration;
 use asupersync::Cx;
 use asupersync::http::h2::Header;
 use asupersync::tls::TlsAcceptor;
+use teapot_core::flow::connection::UpstreamBackend;
 use teapot_core::flow::{
     Destination, Headers, HttpVersion, Request, RequestLine, Scheme, Timing, WireBytes,
 };
 use teapot_core::scope::{Scope, ScopeEntry};
+use teapot_core::session::{EgressIdentity, Secret};
 use teapot_engine::allocator::{Allocator, SpendOn, StateDirSpender};
 use teapot_engine::capture::bus::{BusConfig, EventBus};
+use teapot_engine::clearance::{CapturedClearance, Clearances, FixedEgress, TransportGeneration};
 use teapot_engine::gate::load::{self, PassLocation, PassSource};
 use teapot_engine::gate::window::{RequestTime, Window};
 use teapot_engine::gate::{GateSettings, RelayPolicy};
 use teapot_engine::h2::driver::{AllowAll, Driver, Event, Limits, NoopRecorder};
 use teapot_engine::obs::counters::Counters;
 use teapot_engine::replay::{Message, ReplayClient, ReplayParts, ReplaySettings, Send};
+use teapot_engine::sessions::{SessionRequest, SessionSend, Sessions};
 use teapot_engine::stop::StopController;
 use teapot_engine::tls::client_config::{TrustSettings, UpstreamTls};
 use teapot_engine::tls::verify::InsecurePolicy;
@@ -183,6 +188,34 @@ fn h2_upstream_multiplexes_and_charges_every_stream_without_coalescing_names() {
             clock: clock.clone(),
             settings: ReplaySettings::new(TIMING),
         });
+        let clearances = Clearances::memory(clock.clone());
+        let generation =
+            TransportGeneration::parse("00000000000000000000000000000001").expect("generation");
+        clearances.bind_egress_provider(Arc::new(FixedEgress::new(EgressIdentity::direct(
+            generation,
+            UpstreamBackend::Native,
+        ))));
+        clearances
+            .record(
+                &Destination {
+                    scheme: Scheme::Https,
+                    host: ALLOWED.to_owned(),
+                    port: 443,
+                },
+                CapturedClearance {
+                    cookies: BTreeMap::from([(
+                        "cf_clearance".to_owned(),
+                        Secret::new("true-h2-clearance"),
+                    )]),
+                    user_agent: Secret::new("H2-Clearance/1"),
+                    client_hints: BTreeMap::new(),
+                    earned_at: clock.now_utc(),
+                    expires_at: None,
+                },
+            )
+            .expect("record clearance");
+        let sender = SessionSend::new(client.clone(), Sessions::new(clock.clone()))
+            .with_clearances(clearances);
 
         let server_clock = clock.clone();
         let mut server = cx
@@ -219,6 +252,15 @@ fn h2_upstream_multiplexes_and_charges_every_stream_without_coalescing_names() {
                                 .find(|h| h.name == ":authority")
                                 .expect("authority");
                             assert_eq!(authority.value, expected_name);
+                            if expected_name == ALLOWED {
+                                assert!(headers.iter().any(|header| {
+                                    header.name == "cookie"
+                                        && header.value.contains("cf_clearance=true-h2-clearance")
+                                }));
+                                assert!(headers.iter().any(|header| {
+                                    header.name == "user-agent" && header.value == "H2-Clearance/1"
+                                }));
+                            }
                             // Opaque values use never-indexed literals so their
                             // original octets remain in the captured HEADERS.
                             assert!(raw.frames().iter().any(|frame| {
@@ -260,10 +302,12 @@ fn h2_upstream_multiplexes_and_charges_every_stream_without_coalescing_names() {
         let now = clock.now_utc();
         let mut tasks = Vec::with_capacity(COUNT);
         for index in 0..COUNT {
-            let client = client.clone();
+            let sender = sender.clone();
             tasks.push(
                 cx.spawn(move |cx: Cx| async move {
-                    client.send(&cx, &send(ALLOWED, index, now)).await
+                    sender
+                        .send(&cx, SessionRequest::new(send(ALLOWED, index, now), None))
+                        .await
                 })
                 .expect("spawn client stream"),
             );
@@ -271,7 +315,7 @@ fn h2_upstream_multiplexes_and_charges_every_stream_without_coalescing_names() {
         let mut ids = Vec::with_capacity(COUNT);
         for mut task in tasks {
             let reply = task.join(&cx).await.expect("stream task").expect("reply");
-            let hop = reply.last().expect("one hop");
+            let hop = reply.replayed.last().expect("one hop");
             assert!(hop.outcome.is_complete());
             assert_eq!(hop.status, Some(200));
             assert!(hop.sent_bytes > 9);
@@ -308,8 +352,8 @@ fn h2_upstream_multiplexes_and_charges_every_stream_without_coalescing_names() {
             .sum::<u64>();
         let mut different_authority = send(DENIED, 0, now);
         different_authority.destination.host = ALLOWED.to_owned();
-        let error = client
-            .send(&cx, &different_authority)
+        let error = sender
+            .send(&cx, SessionRequest::new(different_authority, None))
             .await
             .expect_err("unlisted name");
         assert!(error.to_string().contains("name-not-listed"), "{error}");
@@ -326,11 +370,11 @@ fn h2_upstream_multiplexes_and_charges_every_stream_without_coalescing_names() {
             Some(COUNT as u64)
         );
 
-        let reply = client
-            .send(&cx, &send(OTHER, 0, now))
+        let reply = sender
+            .send(&cx, SessionRequest::new(send(OTHER, 0, now), None))
             .await
             .expect("listed second name");
-        assert_eq!(reply.last().expect("second hop").status, Some(200));
+        assert_eq!(reply.replayed.last().expect("second hop").status, Some(200));
         assert_eq!(net.dials_to(PEER).len(), 2);
         let mut raw = send(ALLOWED, 0, now);
         raw.message =
@@ -353,7 +397,7 @@ fn h2_upstream_multiplexes_and_charges_every_stream_without_coalescing_names() {
             "second authority starts a new connection"
         );
         assert!(observed.iter().flatten().all(|(_, bytes)| *bytes > 9));
-        drop(client);
+        drop(sender);
     });
     assert!(run.report.quiescent, "{:?}", run.report);
 }

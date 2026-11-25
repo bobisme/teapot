@@ -140,6 +140,9 @@ pub(crate) struct StreamAdmission {
     pub unit: Option<Units>,
     pub charge_required: bool,
     pub recheck: Option<GateRecheck>,
+    /// Exact clearance authorization, revalidated by the wire owner before
+    /// credential-bearing frames and held through their final write.
+    pub clearance: Option<crate::clearance::EmissionAuthorization>,
 }
 
 impl StreamAdmission {
@@ -208,6 +211,7 @@ impl Authorization {
             unit,
             charge_required,
             recheck: _,
+            clearance,
         } = self.stream;
         check_stop(ticket.as_deref())?;
         let authority = request.headers.authority();
@@ -258,14 +262,26 @@ impl Authorization {
                 return Err(Failure::Refused { code, message });
             }
         }
+        let clearance = clearance
+            .map(|authorization| authorization.acquire())
+            .transpose()
+            .map_err(|error| Failure::Refused {
+                code: error.code().to_owned(),
+                message: error.to_string(),
+            })?;
         debug_assert!(!charge_required || unit.as_ref().is_some_and(|unit| unit.left() == 1));
-        Ok(PreparedAuthorization { ticket, unit })
+        Ok(PreparedAuthorization {
+            ticket,
+            unit,
+            clearance,
+        })
     }
 }
 
 struct PreparedAuthorization {
     ticket: Option<Arc<Ticket>>,
     unit: Option<Units>,
+    clearance: Option<crate::clearance::EmissionLease>,
 }
 
 impl PreparedAuthorization {
@@ -990,6 +1006,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
         Ok(())
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one wire owner validates and opens one exact admitted HTTP/2 stream"
+    )]
     async fn open_pending(&mut self, cx: &Cx) -> Result<bool, DriverError> {
         if self.draining.load(Ordering::Acquire) || !self.driver.has_request_capacity() {
             return Ok(false);
@@ -1016,7 +1036,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
             }
         };
         authorization.commit();
-        let ticket = authorization.ticket;
+        let ticket = authorization.ticket.take();
+        let clearance_lease = authorization.clearance.take();
         let Request {
             headers,
             body,
@@ -1029,6 +1050,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
             end: Some(trailers),
             done: None,
         });
+        if let Some(lease) = &clearance_lease
+            && let Err(error) = lease.revalidate()
+        {
+            let _ = open.ready.send(
+                cx,
+                Err(Failure::Refused {
+                    code: error.code().to_owned(),
+                    message: error.to_string(),
+                }),
+            );
+            return Ok(true);
+        }
         self.driver.recorder_mut().opening = Some(WireRequest {
             sent: open.sent.clone(),
             ticket: ticket.clone(),
@@ -1038,6 +1071,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
             .driver
             .open_fields(headers.pseudo, &headers.regular, end)
             .await;
+        // Credential-bearing HEADERS have either crossed or failed. DATA and
+        // the response lifetime do not retain a clearance mutation lease.
+        drop(clearance_lease);
         self.driver.recorder_mut().opening = None;
         match result {
             Ok(id) => {
@@ -1235,8 +1271,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
 
         let mut staged = Vec::with_capacity(n);
         let mut ids = Vec::with_capacity(n);
-        for (request, inbox, sent, signal, authorization) in authorized {
-            let ticket = authorization.ticket;
+        let mut clearance_leases = Vec::with_capacity(n);
+        for (request, inbox, sent, signal, mut authorization) in authorized {
+            let ticket = authorization.ticket.take();
+            let clearance_lease = authorization.clearance.take();
+            if let Some(lease) = &clearance_lease
+                && let Err(error) = lease.revalidate()
+            {
+                settlement.send(
+                    cx,
+                    Err(Failure::Refused {
+                        code: error.code().to_owned(),
+                        message: error.to_string(),
+                    }),
+                );
+                return Ok(());
+            }
             let Request {
                 headers,
                 body,
@@ -1276,6 +1326,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
             );
             ids.push(id);
             staged.push((id, body, trailers));
+            clearance_leases.push(clearance_lease);
         }
 
         // Bodies are complete input here. Drive peer flow-control frames if
@@ -1412,6 +1463,39 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
                     written: Some(0),
                     attempted: 0,
                     reason: Some("the HTTP/2 race stopped before release".to_owned()),
+                    dispositions: vec![RaceDisposition::Withheld; n],
+                    released_at: None,
+                }),
+            );
+            return Ok(());
+        }
+
+        // Staging and peer readiness may cross a clearance deadline. Keep
+        // every exact-record lease alive and revalidate the entire group at
+        // the final all-or-none boundary before any END_STREAM is released.
+        if let Some(error) = clearance_leases
+            .iter()
+            .flatten()
+            .find_map(|lease| lease.revalidate().err())
+        {
+            let reason = format!("{}: {}", error.code(), error);
+            for id in ids.iter().copied() {
+                if self.streams.contains_key(&id) {
+                    self.driver.reset_stream(id, ErrorCode::Cancel).await?;
+                    self.remove(id);
+                }
+            }
+            self.draining.store(true, Ordering::Release);
+            settlement.send(
+                cx,
+                Ok(RaceReady {
+                    ids,
+                    final_frames: 0,
+                    released_streams: 0,
+                    ambiguous_streams: 0,
+                    written: Some(0),
+                    attempted: 0,
+                    reason: Some(reason),
                     dispositions: vec![RaceDisposition::Withheld; n],
                     released_at: None,
                 }),

@@ -24,6 +24,19 @@ pub const LARGE: (u16, u16) = (160, 48);
 /// The small screen every view must still work at.
 pub const SMALL: (u16, u16) = (80, 24);
 
+/// A host and origin-specific fix that each exceed the editor's inner width.
+pub const LONG_SCOPE_HOST: &str = "customer-onboarding-and-configuration-uploader.us-west-2.enterprise-regional-staging.example.test";
+
+pub fn long_scope_refusal() -> CommandError {
+    CommandError::refused(
+        "out-of-scope",
+        format!("{LONG_SCOPE_HOST} is in scope only for another scheme, port or path"),
+    )
+    .with_fix(format!(
+        "teapot scope add https://{LONG_SCOPE_HOST}:8443 --path '/v1/orders/*'"
+    ))
+}
+
 /// The app in a simulator, with its own log buffer.
 #[must_use]
 pub fn app() -> Simulator<App> {

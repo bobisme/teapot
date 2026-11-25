@@ -1,0 +1,24 @@
+ teapot  proxy offline  intercept on, 1 held
+ ┌Paused request #1 · flow #11 · http://shop.example.test:80──────────────────┐
+ │                                                                            │N
+ │ configuration-uploader.us-west-2.enterprise-regional-staging.example.test  │t
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │ }]}                                                                        │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │ ────────────────────────────────────────────────────────────────────────── │
+ │ Becomes originated, to a new destination: the scope and the pass check it, │
+ │ Not forwarded (out-of-scope, exit 4):                                      │
+ │ customer-onboarding-and-configuration-uploader.us-west-2.enterprise-region │
+ │ al-staging.example.test is in scope only for another scheme, port or path  │
+ │ Fix: teapot scope add                                                      │
+ │ https://customer-onboarding-and-configuration-uploader.us-west-2.enterpris │
+ │ e-regional-staging.example.test:8443 --path '/v1/orders/*'                 │
+ │ #1 is still paused, unless it left the queue.                              │
+ │ Ctrl+s forward edited (1 unit)  Ctrl+r original  F1 help  Esc close        │
+ └────────────────────────────────────────────────────────────────────────────┘
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

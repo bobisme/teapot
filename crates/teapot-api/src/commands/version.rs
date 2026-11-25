@@ -24,6 +24,13 @@ pub enum AnsweredBy {
     Engine,
 }
 
+/// Compile-time feature flags of the process answering `version`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BuildFeatures {
+    /// Whether the optional transport was compiled in.
+    pub impersonate: bool,
+}
+
 /// The result of `teapot version`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct VersionInfo {
@@ -35,12 +42,24 @@ pub struct VersionInfo {
     pub os: String,
     /// The CPU architecture the binary was built for.
     pub arch: String,
+    /// The Cargo target triple.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
     /// `debug` or `release`.
     pub profile: String,
     /// The git commit, when the build recorded one (`TEAPOT_GIT_COMMIT` at
     /// build time).
     #[serde(default)]
     pub commit: Option<String>,
+    /// Compile-time feature flags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features: Option<BuildFeatures>,
+    /// The asupersync version resolved in Cargo.lock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asupersync_version: Option<String>,
+    /// The ftui-core version resolved in Cargo.lock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ftui_version: Option<String>,
     /// Date of the bundled Public Suffix List (`YYYY-MM-DD`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_suffix_list_date: Option<String>,
@@ -54,12 +73,13 @@ pub struct VersionInfo {
 impl VersionInfo {
     /// This binary's build details, answered by `answered_by`.
     #[must_use]
-    pub fn this_build(answered_by: AnsweredBy) -> Self {
+    pub fn this_build(answered_by: AnsweredBy, features: BuildFeatures) -> Self {
         Self {
             version: BUILD_VERSION.to_owned(),
             protocol: PROTOCOL_VERSION,
             os: std::env::consts::OS.to_owned(),
             arch: std::env::consts::ARCH.to_owned(),
+            target: Some(env!("TEAPOT_BUILD_TARGET").to_owned()),
             profile: if cfg!(debug_assertions) {
                 "debug"
             } else {
@@ -67,6 +87,9 @@ impl VersionInfo {
             }
             .to_owned(),
             commit: option_env!("TEAPOT_GIT_COMMIT").map(str::to_owned),
+            features: Some(features),
+            asupersync_version: Some(env!("TEAPOT_ASUPERSYNC_VERSION").to_owned()),
+            ftui_version: Some(env!("TEAPOT_FTUI_VERSION").to_owned()),
             public_suffix_list_date: snapshot_date().map(str::to_owned),
             answered_by,
             engine: None,

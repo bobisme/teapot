@@ -1,0 +1,24 @@
+ teapot  proxy offline  intercept on, 1 held
+ ┌Paused request #1 · flow #11 · http://shop.example.test:80──────────────────┐
+ │ POST /v1/orders HTTP/1.1                                                   │N
+ │ Host: evil.test                                                            │t
+ │ Content-Type: application/json                                             │
+ │ Content-Length: 34                                                         │
+ │                                                                            │
+ │ {"items":[{"sku":"tea","qty":1}]}                                          │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │ ────────────────────────────────────────────────────────────────────────── │
+ │ Becomes originated, to a new destination: the scope and the pass check it, │
+ │ Not forwarded (out-of-scope, exit 4): teapot sends its own requests, and   │
+ │ requests it changed, only to hosts in scope; evil.test (the Host header)   │
+ │ is out of scope, so the request was not forwarded.                         │
+ │ Fix: teapot scope add evil.test                                            │
+ │ #1 is still paused.                                                        │
+ │ Ctrl+s forward edited (1 unit)  Ctrl+r original  F1 help  Esc close        │
+ └────────────────────────────────────────────────────────────────────────────┘
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

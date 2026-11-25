@@ -57,7 +57,7 @@ use teapot_api::commands::proxy::{
     ProxyStatus, ProxyStatusCommand, ProxyStop, ProxyStopArgs, ProxyStopped, StartState,
     StopSummary,
 };
-use teapot_api::commands::version::{AnsweredBy, Version, VersionInfo};
+use teapot_api::commands::version::{AnsweredBy, BuildFeatures, Version, VersionInfo};
 use teapot_api::registry::{
     Advice, AdviceLevel, AuditRecord, AuditSink as _, Client, ClientKind, CommandError,
     CommandInfo, Confirmation, Destructive, Envelope, ErrorClass, Exit, Handler, Items, NoArgs,
@@ -600,12 +600,16 @@ impl Handler<EngineCtx> for ProxyCaptureResume {
     }
 }
 
+const BUILD_FEATURES: BuildFeatures = BuildFeatures {
+    impersonate: cfg!(feature = "impersonate"),
+};
+
 impl Handler<EngineCtx> for Version {
     fn run(
         ctx: &EngineCtx,
         _args: NoArgs,
     ) -> impl Future<Output = Result<Reply<VersionInfo>, CommandError>> + Send {
-        let mut info = VersionInfo::this_build(AnsweredBy::Engine);
+        let mut info = VersionInfo::this_build(AnsweredBy::Engine, BUILD_FEATURES);
         info.engine = Some(engine_info(ctx));
         ready(Ok(Reply::new(info)))
     }
@@ -655,7 +659,10 @@ impl Handler<Offline> for Version {
         _ctx: &Offline,
         _args: NoArgs,
     ) -> impl Future<Output = Result<Reply<VersionInfo>, CommandError>> + Send {
-        ready(Ok(Reply::new(VersionInfo::this_build(AnsweredBy::Cli))))
+        ready(Ok(Reply::new(VersionInfo::this_build(
+            AnsweredBy::Cli,
+            BUILD_FEATURES,
+        ))))
     }
 }
 

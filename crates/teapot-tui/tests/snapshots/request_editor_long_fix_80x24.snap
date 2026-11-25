@@ -1,0 +1,24 @@
+ teapot  proxy ?  intercept -
+ ┌Edit request #1 · http://shop.example.test/v1/orders────────────────────────┐
+ │ POST /v1/orders HTTP/1.1                                                   │N
+ │ Host: shop.example.test                                                    │t
+ │ Content-Type: application/json                                             │
+ │ Content-Length: 34                                                         │
+ │                                                                            │
+ │ {"items":[{"sku":"tea","qty":1}]}                                          │
+ │                                                                            │
+ │                                                                            │t
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │ ── session: default (no session) ───────────────────────────────────────── │
+ │ Not sent (out-of-scope, exit 4):                                           │
+ │ customer-onboarding-and-configuration-uploader.us-west-2.enterprise-region │
+ │ al-staging.example.test is in scope only for another scheme, port or path  │
+ │ Fix: teapot scope add                                                      │
+ │ https://customer-onboarding-and-configuration-uploader.us-west-2.enterpris │
+ │ e-regional-staging.example.test:8443 --path '/v1/orders/*'                 │
+ │ Ctrl+s send (1 unit) to http://shop.example.test:80  Ctrl+d diff  Ctrl+p o │
+ └────────────────────────────────────────────────────────────────────────────┘
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

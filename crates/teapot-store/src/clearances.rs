@@ -13,7 +13,6 @@
 //! statements.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
 
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use teapot_core::names::canonical::{NameError, WireHost, canonicalize_server_name};
@@ -46,9 +45,12 @@ pub enum ClearanceError {
     /// An acquisition or expiry time does not fit the database representation.
     #[error("a clearance time is out of range")]
     Time,
-    /// The stored egress is not an IP address.
-    #[error("the clearance egress is not an IP address")]
+    /// The stored egress binding evidence is not canonical.
+    #[error("the clearance egress binding evidence is not canonical")]
     Egress,
+    /// The stored non-secret record id is not canonical.
+    #[error("the clearance record id is not canonical")]
+    RecordId,
     /// A credential map could not be encoded or decoded. serde's message
     /// carries syntax and position only, not the input text.
     #[error("the clearance {what} JSON is malformed: {message}")]
@@ -224,7 +226,6 @@ fn decode_map(what: &'static str, json: &str) -> Result<BTreeMap<String, Secret>
 /// valid and bounded.
 pub fn normalize(mut clearance: Clearance) -> Result<Clearance, ClearanceError> {
     clearance.host = canonical_host(&clearance.host)?;
-    clearance.egress = clearance.egress.to_canonical();
     clearance.client_hints = clearance
         .client_hints
         .into_iter()
@@ -242,20 +243,20 @@ fn row(row: &Row<'_>) -> Result<Clearance, ClearanceError> {
     let earned_at: i64 = row.get(4)?;
     let expires_at: Option<i64> = row.get(5)?;
     let egress: String = row.get(6)?;
+    let record_id: String = row.get(7)?;
     normalize(Clearance {
+        record_id: record_id.parse().map_err(|_| ClearanceError::RecordId)?,
         host,
         cookies: decode_map("cookies", &cookies)?,
         user_agent: Secret::new(user_agent),
         client_hints: decode_map("client hints", &client_hints)?,
         earned_at: time_from(earned_at)?,
         expires_at: expires_at.map(time_from).transpose()?,
-        egress: egress
-            .parse::<IpAddr>()
-            .map_err(|_| ClearanceError::Egress)?,
+        egress: egress.parse().map_err(|_| ClearanceError::Egress)?,
     })
 }
 
-const SELECT: &str = "SELECT host, cookies, user_agent, client_hints, earned_at, expires_at, egress \
+const SELECT: &str = "SELECT host, cookies, user_agent, client_hints, earned_at, expires_at, egress, record_id \
      FROM clearances";
 
 /// Inserts or atomically replaces the clearance for its canonical host.
@@ -271,15 +272,16 @@ pub fn replace(conn: &Connection, clearance: Clearance) -> Result<Clearance, Cle
     let hints = encode_map("client hints", &clearance.client_hints)?;
     conn.execute(
         "INSERT INTO clearances
-         (host, cookies, user_agent, client_hints, earned_at, expires_at, egress)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         (host, cookies, user_agent, client_hints, earned_at, expires_at, egress, record_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(host) DO UPDATE SET
            cookies = excluded.cookies,
            user_agent = excluded.user_agent,
            client_hints = excluded.client_hints,
            earned_at = excluded.earned_at,
            expires_at = excluded.expires_at,
-           egress = excluded.egress",
+           egress = excluded.egress,
+           record_id = excluded.record_id",
         params![
             clearance.host.as_str(),
             cookies,
@@ -288,6 +290,7 @@ pub fn replace(conn: &Connection, clearance: Clearance) -> Result<Clearance, Cle
             checked_time(clearance.earned_at)?,
             clearance.expires_at.map(checked_time).transpose()?,
             clearance.egress.to_string(),
+            clearance.record_id.to_string(),
         ],
     )?;
     Ok(clearance)
@@ -313,12 +316,14 @@ pub fn load(conn: &Connection, host: &str) -> Result<Option<Clearance>, Clearanc
                 row.get::<_, i64>(4)?,
                 row.get::<_, Option<i64>>(5)?,
                 row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
             ))
         })
         .optional()?;
     raw.map(
-        |(host, cookies, user_agent, hints, earned, expires, egress)| {
+        |(host, cookies, user_agent, hints, earned, expires, egress, record_id)| {
             normalize(Clearance {
+                record_id: record_id.parse().map_err(|_| ClearanceError::RecordId)?,
                 host,
                 cookies: decode_map("cookies", &cookies)?,
                 user_agent: Secret::new(user_agent),
@@ -409,7 +414,7 @@ pub fn count(conn: &Connection, now: OffsetDateTime) -> Result<u64, ClearanceErr
 }
 
 /// Validates every clearance row. The returned strings contain only a row
-/// ordinal and the error category; credential values and egress addresses are
+/// ordinal and the error category; credential values and egress provenance are
 /// never included.
 ///
 /// # Errors
@@ -428,6 +433,7 @@ pub fn verify(conn: &Connection) -> Result<Vec<String>, rusqlite::Error> {
                 ClearanceError::Invalid { what, .. } | ClearanceError::Json { what, .. } => what,
                 ClearanceError::Time => "time",
                 ClearanceError::Egress => "egress",
+                ClearanceError::RecordId => "record id",
                 ClearanceError::Sqlite(_) => "row",
             };
             problems.push(format!("clearance row {ordinal} has invalid {category}"));
@@ -450,6 +456,9 @@ mod tests {
 
     fn clearance(host: &str, marker: &str, expires: Option<i64>) -> Clearance {
         Clearance {
+            record_id: teapot_core::session::ClearanceRecordId::from_bytes(
+                [marker.as_bytes().first().copied().unwrap_or_default(); 16],
+            ),
             host: host.to_owned(),
             cookies: BTreeMap::from([(
                 "cf_clearance".to_owned(),
@@ -462,7 +471,13 @@ mod tests {
             )]),
             earned_at: at(10),
             expires_at: expires.map(at),
-            egress: "192.0.2.44".parse().expect("egress"),
+            egress: teapot_core::session::EgressIdentity::direct(
+                teapot_core::session::TransportGeneration::parse(
+                    "00000000000000000000000000000001",
+                )
+                .expect("generation"),
+                teapot_core::flow::connection::UpstreamBackend::Native,
+            ),
         }
     }
 
@@ -577,14 +592,14 @@ mod tests {
             .expect("ignore checks");
         conn.execute(
             "INSERT INTO clearances
-             (host, cookies, user_agent, client_hints, earned_at, expires_at, egress)
-             VALUES ('bad host', '{}', 'ok', '{}', 1, NULL, 'not-an-ip')",
+             (host, record_id, cookies, user_agent, client_hints, earned_at, expires_at, egress)
+             VALUES ('bad host', '00000000000000000000000000000000', '{}', 'ok', '{}', 1, NULL, 'route-secret-marker')",
             [],
         )
         .expect("plant malformed row");
         let problems = verify(&conn).expect("verify");
         assert_eq!(problems.len(), 1);
-        assert!(!format!("{problems:?}").contains("not-an-ip"));
+        assert!(!format!("{problems:?}").contains("route-secret-marker"));
     }
 
     #[test]

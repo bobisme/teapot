@@ -36,6 +36,7 @@ fn add_clearance(root: &Path) {
     teapot_store::clearances::replace(
         &conn,
         teapot_core::session::Clearance {
+            record_id: teapot_core::session::ClearanceRecordId::from_bytes([1; 16]),
             host: "app.example.test".to_owned(),
             cookies: std::collections::BTreeMap::from([(
                 "cf_clearance".to_owned(),
@@ -45,7 +46,13 @@ fn add_clearance(root: &Path) {
             client_hints: std::collections::BTreeMap::new(),
             earned_at: time::OffsetDateTime::from_unix_timestamp(10).expect("time"),
             expires_at: None,
-            egress: "192.0.2.44".parse().expect("egress"),
+            egress: teapot_core::session::EgressIdentity::direct(
+                teapot_core::session::TransportGeneration::parse(
+                    "00000000000000000000000000000001",
+                )
+                .expect("generation"),
+                teapot_core::flow::connection::UpstreamBackend::Native,
+            ),
         },
     )
     .expect("clearance");

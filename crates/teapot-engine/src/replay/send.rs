@@ -41,6 +41,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use asupersync::Cx;
+use asupersync::io::AsyncWriteExt as _;
 use asupersync::sync::Notify;
 use asupersync::time::{sleep, timeout};
 use teapot_core::codec::event::Event;
@@ -286,6 +287,7 @@ struct H2Submission {
     request: h2::Request,
     admission: h2::StreamAdmission,
     ticket: Arc<Ticket>,
+    expected_backend: Option<teapot_core::flow::connection::UpstreamBackend>,
 }
 
 struct H2Opened {
@@ -596,6 +598,36 @@ struct Exchanged {
 }
 
 impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
+    fn validate_clearance(
+        leg: &Leg<'_>,
+    ) -> Result<Option<teapot_core::session::EgressIdentity>, SendError> {
+        match (leg.clearance, leg.session) {
+            (Some(expected), Some(hook)) => hook
+                .0
+                .validate_hop(leg.destination, expected)
+                .map_err(SendError::Hook),
+            _ => Ok(None),
+        }
+    }
+
+    fn acquire_clearance(
+        leg: &Leg<'_>,
+    ) -> Result<Option<crate::clearance::EmissionLease>, SendError> {
+        match (leg.clearance, leg.emission) {
+            (None, None) => Ok(None),
+            (Some(_), Some(authorization)) => authorization.acquire().map(Some).map_err(|error| {
+                SendError::Hook(crate::replay::HookRefusal::new(
+                    error.code(),
+                    error.to_string(),
+                ))
+            }),
+            _ => Err(SendError::Hook(crate::replay::HookRefusal::new(
+                "clearance-validation-unavailable",
+                "the prepared clearance has no live validation source",
+            ))),
+        }
+    }
+
     /// One request on a fresh connection (module docs).
     #[allow(
         clippy::too_many_lines,
@@ -622,6 +654,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             hold,
             h2_race,
             offer,
+            ..
         } = *leg;
         // An H2 race is an exact transport contract, not an H2 preference.
         // The shared race boundary rejects h2c before admission; keep this
@@ -633,6 +666,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                     .to_owned(),
             ));
         }
+        let egress = Self::validate_clearance(leg)?;
         let target = target_of(destination).inspect_err(|e| {
             if let Some(hold) = hold {
                 hold.fail(e.to_string());
@@ -648,7 +682,20 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         };
         let connected =
             if offer.allows_http2() && !prepared.raw && destination.scheme == Scheme::Https {
-                Box::pin(self.connect_http2(cx, leg, &target, ticket, units, permit)).await?
+                Box::pin(
+                    self.connect_http2(
+                        cx,
+                        leg,
+                        &target,
+                        ticket,
+                        units,
+                        permit,
+                        egress
+                            .as_ref()
+                            .map(teapot_core::session::EgressIdentity::backend),
+                    ),
+                )
+                .await?
             } else {
                 let connect = self.connector.connect_request(
                     cx,
@@ -657,6 +704,9 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                     RequestHead::Prepared(&prepared.sent),
                     purpose,
                     false,
+                    egress
+                        .as_ref()
+                        .map(teapot_core::session::EgressIdentity::backend),
                 );
                 let conn = match ticket.cut(cx, connect).await {
                     Err(interruption) => {
@@ -677,6 +727,15 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 Transport::Http1(Box::new(conn))
             };
         let mut connected = connected;
+        // A held race must acquire every exact-record lease before any member
+        // can pass the all-connected rendezvous and stage bytes. If a writer
+        // queues between acquisitions, a later member refuses and dropping
+        // its slot aborts the already-leased members with zero bytes emitted.
+        let mut emission_lease = if hold.is_some() && matches!(&connected, Transport::Http1(_)) {
+            Self::acquire_clearance(leg)?
+        } else {
+            None
+        };
         if let Transport::Http1(conn) = &mut connected {
             if let Some(hold) = hold {
                 match hold.connected(cx, ticket, &mut conn.stream).await {
@@ -717,7 +776,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 http_version: stream_id.map(|_| FlowHttpVersion::Http2),
                 h2_stream: stream_id,
                 origin: provenance.origin(),
-                provenance: if clearance {
+                provenance: if clearance.is_some() {
                     Provenance::Clearance
                 } else {
                     provenance.policy()
@@ -771,9 +830,18 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         )
         .await;
 
+        // A provider/row may change while address resolution, connection
+        // setup, race rendezvous or capture bookkeeping awaited. HTTP/1
+        // acquires an exact-record lease for every request write/flush (and a
+        // race's staging plus release). HTTP/2 acquires the same lease in its
+        // wire owner after negotiation and before credential HEADERS.
+        if emission_lease.is_none() && matches!(&connected, Transport::Http1(_)) {
+            emission_lease = Self::acquire_clearance(leg)?;
+        }
         let exchanged = match connected {
             Transport::Http1(conn) => {
-                Box::pin(self.exchange_http1(cx, leg, ticket, *conn, now, &mut rec)).await
+                Box::pin(self.exchange_http1(cx, leg, ticket, *conn, now, &mut rec, emission_lease))
+                    .await?
             }
             Transport::Http2(stream, _, release) => {
                 let mut exchanged =
@@ -949,7 +1017,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             sent_bytes: written,
             elapsed: Duration::from_nanos(cx.now().as_nanos().saturating_sub(started.as_nanos())),
             tags: rec.tags,
-            clearance,
+            clearance: clearance.is_some(),
             blocked: challenge.map(crate::challenge::Blocked::from),
             location,
             released_at,
@@ -970,8 +1038,9 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
     }
 
     #[allow(
+        clippy::too_many_arguments,
         clippy::too_many_lines,
-        reason = "the normal H2 fallback and the exclusive race opening share request translation"
+        reason = "the checked hop, permit, unit and clearance backend share H2 request translation"
     )]
     async fn connect_http2(
         &self,
@@ -981,6 +1050,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         ticket: &Arc<Ticket>,
         units: &mut Option<Units>,
         permit: &Permit,
+        expected_backend: Option<teapot_core::flow::connection::UpstreamBackend>,
     ) -> Result<Transport<D::Stream>, SendError> {
         let prepared = leg.prepared;
         let headers = h2::request_headers(&prepared.sent, target.scheme)
@@ -1023,6 +1093,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                         authority.as_bytes(),
                     )
                 })),
+                clearance: leg.emission.cloned(),
             };
             let submission = H2Submission {
                 target: target.clone(),
@@ -1030,6 +1101,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 request,
                 admission,
                 ticket: ticket.clone(),
+                expected_backend,
             };
             if let Some(submissions) = slot.submit(submission) {
                 Box::pin(self.open_h2_race_group(cx, &slot.group, submissions)).await;
@@ -1050,6 +1122,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                     permit,
                     RequestHead::Prepared(&prepared.sent),
                     headers.authority(),
+                    expected_backend,
                 ),
             )
             .await
@@ -1087,7 +1160,9 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                             authority.as_bytes(),
                         )
                     })),
+                    clearance: leg.emission.cloned(),
                 };
+                Self::validate_clearance(leg)?;
                 let opened = self.connector.open_h2(cx, &conn, request, admission);
                 let stream = match ticket
                     .cut(cx, timeout(cx.now(), self.settings.time.head, opened))
@@ -1117,6 +1192,10 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         }
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the group-wide target, egress and pass checks stay adjacent to its sole dial and owner handoff"
+    )]
     async fn open_h2_race_group(
         &self,
         cx: &Cx,
@@ -1146,6 +1225,20 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             }
         }
         let first = &submissions[0];
+        let expected_backend = first.expected_backend;
+        if submissions
+            .iter()
+            .any(|submission| submission.expected_backend != expected_backend)
+        {
+            group.complete_error(&SendError::RaceAborted {
+                reason:
+                    "HTTP/2 race members selected different clearance egress backends before dial"
+                        .to_owned(),
+                flow: None,
+                written: 0,
+            });
+            return;
+        }
         let race_ticket = first.ticket.clone();
         let permits: Vec<Permit> = submissions
             .iter()
@@ -1161,6 +1254,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                     &permits,
                     &first.sent,
                     first.request.headers.authority(),
+                    expected_backend,
                 ),
             )
             .await;
@@ -1213,7 +1307,11 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "the wire stream, capture and exact emission lease belong to one HTTP/1 exchange"
+    )]
     async fn exchange_http1(
         &self,
         cx: &Cx,
@@ -1222,8 +1320,19 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         connected: Connected<D::Stream>,
         now: OffsetDateTime,
         rec: &mut Rec<'_>,
-    ) -> Exchanged {
+        emission_lease: Option<crate::clearance::EmissionLease>,
+    ) -> Result<Exchanged, SendError> {
         let Leg { prepared, hold, .. } = *leg;
+        if hold.is_none()
+            && let Some(lease) = &emission_lease
+        {
+            lease.revalidate().map_err(|error| {
+                SendError::Hook(crate::replay::HookRefusal::new(
+                    error.code(),
+                    error.to_string(),
+                ))
+            })?;
+        }
         // Write, in pieces, each checked and counted.
         let mut stream = connected.stream;
         let mut written = 0_usize;
@@ -1264,28 +1373,48 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 hold.fail(reason);
                 failed = Some(read);
             } else {
-                match hold.staged(cx, ticket, &mut stream).await {
-                    Ok(()) => {
-                        // The release: the last byte, now.
-                        let last = &prepared.bytes[staged_to..];
-                        match self
-                            .write_piece(cx, ticket, Some(hold), &mut stream, last)
-                            .await
-                        {
-                            Ok(()) => {
-                                written += last.len();
-                                released_at = Some(self.clock.monotonic());
-                                released_step = Some(hold.rendezvous().step());
+                let deadline = emission_lease
+                    .as_ref()
+                    .and_then(crate::clearance::EmissionLease::expires_at);
+                if let Some(lease) = &emission_lease
+                    && let Err(error) = lease.revalidate()
+                {
+                    let reason = format!("{}: {}", error.code(), error);
+                    hold.fail(reason.clone());
+                    failed = Some(Read::Withheld(reason));
+                }
+                if failed.is_none() {
+                    match hold.staged(cx, ticket, &mut stream, deadline).await {
+                        Ok(()) => {
+                            // The release: the last byte, now.
+                            let last = &prepared.bytes[staged_to..];
+                            match self
+                                .write_piece(cx, ticket, Some(hold), &mut stream, last)
+                                .await
+                            {
+                                Ok(()) => {
+                                    written += last.len();
+                                    released_at = Some(self.clock.monotonic());
+                                    released_step = Some(hold.rendezvous().step());
+                                }
+                                Err(read) => failed = Some(read),
                             }
-                            Err(read) => failed = Some(read),
+                        }
+                        Err(hold::Held::Stopped(interruption)) => {
+                            failed = Some(Read::Stopped(*interruption));
+                        }
+                        Err(hold::Held::Aborted(reason)) => {
+                            failed = Some(Read::Withheld(reason));
                         }
                     }
-                    Err(hold::Held::Stopped(interruption)) => {
-                        failed = Some(Read::Stopped(*interruption));
-                    }
-                    Err(hold::Held::Aborted(reason)) => failed = Some(Read::Withheld(reason)),
                 }
             }
+        }
+        if failed.is_none()
+            && written == prepared.bytes.len()
+            && let Err(read) = self.flush_request(cx, ticket, &mut stream).await
+        {
+            failed = Some(read);
         }
 
         let sent_at = self.clock.now_utc();
@@ -1304,6 +1433,10 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             sent_complete: written == prepared.bytes.len(),
             recorded_at: sent_at,
         };
+        // Every request byte (including a held race's release byte) has
+        // crossed or the bounded write failed. Response reading is outside
+        // the clearance mutation lease.
+        drop(emission_lease);
         Self::record_outbound(cx, rec, prepared, &outbound).await;
         let mut answer = Answer::default();
         let read = match failed {
@@ -1313,14 +1446,14 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                     .await
             }
         };
-        Exchanged {
+        Ok(Exchanged {
             outbound,
             answer,
             read,
             released_at,
             released_step,
             release_ambiguous,
-        }
+        })
     }
 
     async fn exchange_http2(
@@ -1468,6 +1601,28 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 ticket.sent(chunk.len() as u64);
                 Ok(())
             }
+        }
+    }
+
+    /// Flushes a complete credential-bearing request while its emission
+    /// lease is still held. This is especially important for TLS streams,
+    /// whose plaintext write may otherwise only reach an internal buffer.
+    async fn flush_request<S>(&self, cx: &Cx, ticket: &Ticket, stream: &mut S) -> Result<(), Read>
+    where
+        S: asupersync::io::AsyncWrite + Unpin + Send,
+    {
+        ticket.check().map_err(Read::Stopped)?;
+        let flush = timeout(cx.now(), self.settings.time.head, stream.flush());
+        match ticket.cut(cx, flush).await {
+            Err(interruption) => Err(Read::Stopped(interruption)),
+            Ok(Err(_)) => Err(Read::Unknown(format!(
+                "the server did not flush the request within {} s",
+                self.settings.time.head.as_secs()
+            ))),
+            Ok(Ok(Err(error))) => Err(Read::Unknown(format!(
+                "the connection failed while the request was flushed: {error}"
+            ))),
+            Ok(Ok(Ok(()))) => Ok(()),
         }
     }
 
