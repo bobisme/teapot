@@ -111,12 +111,22 @@ use teapot_core::filter::ast::{
     Pattern, Side, SizeTerm, StatusTest, StrField, StrTerm, StrTest, Term, TextTerm,
 };
 use teapot_core::filter::fields::REFUSED_PREFIX;
-use teapot_core::flow::{FlowState, Origin, Scheme};
+use teapot_core::flow::{FlowHttpVersion, FlowProtocol, FlowState, Origin, Scheme};
 use teapot_core::noise::NoiseClass;
 use teapot_core::scope::Scope;
 use teapot_core::shape::canonical_host;
 
 use crate::index::{BACKLOG_SQL, NOT_COVERED_SQL, fts_is_exact, fts_match};
+
+/// The recorded request version, with the same fallback as
+/// `Flow::request_http_version`. Compare the lossless start-line BLOB directly
+/// and return only known names. `(flow_id, kind)` is unique and indexed.
+pub(crate) const REQUEST_HTTP_VERSION: &str = "coalesce(flows.http_version, (SELECT CASE m.version \
+     WHEN CAST('HTTP/1.0' AS BLOB) THEN 'HTTP/1.0' \
+     WHEN CAST('HTTP/1.1' AS BLOB) THEN 'HTTP/1.1' \
+     WHEN CAST('HTTP/2' AS BLOB) THEN 'HTTP/2' END \
+     FROM messages AS m WHERE m.flow_id = flows.id AND m.kind = 'request' \
+     AND m.method IS NOT NULL AND m.target IS NOT NULL))";
 
 /// The `host_rev` column value for a host: ASCII lower-cased, then reversed
 /// character by character. The writer stores it beside `host`; the compiler
@@ -680,6 +690,7 @@ impl Builder<'_> {
                 let p = self.param(state.as_str().to_owned());
                 Cond::exact(Sql::expr(format!("flows.state = {p}")))
             }
+            Term::Proto(protocol) => Cond::exact(self.proto(*protocol)),
             Term::Noise(term) => Cond::exact(self.noise(*term)),
             Term::Tag(pattern) => {
                 let p = self.param(like_pattern(&pattern.text));
@@ -1222,6 +1233,27 @@ impl Builder<'_> {
                     ]),
                     sure,
                 }
+            }
+        }
+    }
+
+    /// `proto:` is exclusive. Comparisons produce false for a NULL version
+    /// so negation includes flows without a known protocol.
+    fn proto(&mut self, protocol: FlowProtocol) -> Sql {
+        match protocol {
+            FlowProtocol::WebSocket => Sql::expr("flows.websocket <> 0"),
+            FlowProtocol::Http1 => {
+                let v10 = self.param(FlowHttpVersion::Http1_0.as_str().to_owned());
+                let v11 = self.param(FlowHttpVersion::Http1_1.as_str().to_owned());
+                Sql::expr(format!(
+                    "(flows.websocket = 0 AND coalesce({REQUEST_HTTP_VERSION} IN ({v10}, {v11}), 0))"
+                ))
+            }
+            FlowProtocol::Http2 => {
+                let v2 = self.param(FlowHttpVersion::Http2.as_str().to_owned());
+                Sql::expr(format!(
+                    "(flows.websocket = 0 AND {REQUEST_HTTP_VERSION} IS {v2})"
+                ))
             }
         }
     }

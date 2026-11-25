@@ -1,0 +1,37 @@
+---
+source: crates/teapot/tests/cli/m6_http2_protocol.rs
+expression: pretty_json(&show_json)
+---
+{
+  "advice": [
+    {
+      "command": "teapot flows export 1 --as har --project <project>",
+      "level": "info",
+      "message": "teapot flows export 1 --as har --project <project>",
+      "type": "next"
+    }
+  ],
+  "flow": {
+    "error": null,
+    "h2_stream": 7,
+    "http_version": "HTTP/2",
+    "id": 1,
+    "method": "GET",
+    "origin": "proxy",
+    "parent": null,
+    "provenance": "relayed",
+    "reason": "OK",
+    "refused": null,
+    "request_head": "GET /stream/\u001b[2J\u202eid HTTP/2\nhost: api.example.com",
+    "response_head": "HTTP/2 200 OK\ncontent-type: text/plain",
+    "retried_as": null,
+    "sent_again": null,
+    "started_at": "2026-11-19T10:00:00Z",
+    "state": "complete",
+    "status": 200,
+    "tags": [],
+    "time_ms": 83,
+    "url": "https://api.example.com/stream/\u001b[2J\u202eid",
+    "websocket_messages": null
+  }
+}

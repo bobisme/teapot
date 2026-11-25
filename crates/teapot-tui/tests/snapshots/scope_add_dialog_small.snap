@@ -1,7 +1,7 @@
  teapot  proxy ?  intercept -
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
-             # Host       Path               St│ Request   Response   Timing   N
-             1 app.exampl /                 200│#1 GET https://app.example.com/
+             # Proto Host       Path         St│ Request   Response   Timing   N
+             1       app.exampl /           200│#1 GET https://app.example.com/
                                                │Not loaded: flow 1 does not exis
   ┌Add to scope──────────────────────────────────────────────────────────────┐
   │                                                                          │

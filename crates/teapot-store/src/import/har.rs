@@ -10,9 +10,10 @@
 //! - One [`Flow`] per entry, origin `import`, provenance `originated` (an
 //!   imported request was not relayed by teapot), no connection facts.
 //! - The method, URL (scheme, host, port, target), `httpVersion`, headers in
-//!   HAR order (duplicates and case kept) and timings. `httpVersion` values
-//!   other than `HTTP/1.0` and `HTTP/1.1` (`h2`, `http/2.0`) become `HTTP/1.1`:
-//!   teapot sends HTTP/1. HTTP/2 pseudo-headers (`:authority`) are dropped, and
+//!   HAR order (duplicates and case kept) and timings. The recognized HTTP
+//!   versions are `HTTP/1.0`, `HTTP/1.1` and `HTTP/2` (also `h2` and
+//!   `HTTP/2.0`). Unknown values use an HTTP/1.1 start line, as before.
+//!   HTTP/2 pseudo-headers (`:authority`) are dropped, and
 //!   so is a header whose name is not an HTTP token. CR, LF and NUL in a header
 //!   value are replaced by a space, so a hostile HAR cannot inject a header
 //!   when a flow is replayed. Both are counted in [`ParsedHar`].
@@ -50,9 +51,9 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use teapot_core::flow::{
-    Annotations, Body, BodyRef, Completeness, ConnectionFacts, Delivery, Destination, Flow, FlowId,
-    FlowState, Headers, HttpVersion, Origin, Provenance, Request, RequestLine, Response, Scheme,
-    StatusLine, Timing, WireBytes,
+    Annotations, Body, BodyRef, Completeness, ConnectionFacts, Delivery, Destination, Flow,
+    FlowHttpVersion, FlowId, FlowState, Headers, HttpVersion, Origin, Provenance, Request,
+    RequestLine, Response, Scheme, StatusLine, Timing, WireBytes,
 };
 use teapot_core::names::canonical::{WireHost, canonicalize_authority};
 use time::OffsetDateTime;
@@ -464,7 +465,7 @@ fn convert(
     };
     let req_body = request_body(request, &req_headers, limits);
     let mut flow = Flow {
-        http_version: None,
+        http_version: req_version,
         h2_stream: None,
         id: FlowId(0),
         state: FlowState::Complete,
@@ -477,7 +478,7 @@ fn convert(
             line: Some(RequestLine {
                 method: WireBytes(method.clone().into_bytes()),
                 target: WireBytes(target.into_bytes()),
-                version: req_version,
+                version: start_line_version(req_version),
             }),
             headers: req_headers,
             body: req_body,
@@ -633,11 +634,24 @@ fn port_of(authority: &str) -> Result<Option<u16>, String> {
         .map_err(|_| "the URL's port is not a number from 0 to 65535".to_owned())
 }
 
-fn version_of(message: &Value) -> HttpVersion {
-    match text_of(message, "httpVersion") {
-        Some(v) if v.eq_ignore_ascii_case("HTTP/1.0") => HttpVersion::Http10,
-        _ => HttpVersion::Http11,
+fn version_of(message: &Value) -> Option<FlowHttpVersion> {
+    let version = text_of(message, "httpVersion")?;
+    if version.eq_ignore_ascii_case("h2") || version.eq_ignore_ascii_case("HTTP/2.0") {
+        return Some(FlowHttpVersion::Http2);
     }
+    FlowHttpVersion::ALL
+        .iter()
+        .copied()
+        .find(|known| version.eq_ignore_ascii_case(known.as_str()))
+}
+
+fn start_line_version(version: Option<FlowHttpVersion>) -> HttpVersion {
+    HttpVersion::from_bytes(
+        version
+            .unwrap_or(FlowHttpVersion::Http1_1)
+            .as_str()
+            .as_bytes(),
+    )
 }
 
 #[derive(Default)]
@@ -961,7 +975,7 @@ fn response_of(
     };
     Ok(Some(Response {
         line: Some(StatusLine {
-            version: version_of(response),
+            version: start_line_version(version_of(response)),
             status,
             reason: WireBytes(
                 clean(text_of(response, "statusText").unwrap_or(""), 256).into_bytes(),

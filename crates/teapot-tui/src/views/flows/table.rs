@@ -1,4 +1,4 @@
-//! The flow table (plan 10.1, 10.2): columns `#  Method  Host  Path  St  Size
+//! The flow table (plan 10.1, 10.2): columns `#  Method  Proto  Host  Path  St  Size
 //! Type  Time` over the view store, typed sort keys, a clickable header,
 //! follow, selection and marks.
 //!
@@ -183,6 +183,7 @@ enum Column {
     Marks,
     Id,
     Method,
+    Proto,
     Host,
     Path,
     Status,
@@ -197,6 +198,7 @@ impl Column {
             Self::Marks => "",
             Self::Id => "#",
             Self::Method => "Method",
+            Self::Proto => "Proto",
             Self::Host => "Host",
             Self::Path => "Path",
             Self::Status => "St",
@@ -213,7 +215,7 @@ impl Column {
             Self::Status => Some(SortKey::Status),
             Self::Size => Some(SortKey::Size),
             Self::Time => Some(SortKey::Time),
-            Self::Marks | Self::Method | Self::Path | Self::Type => None,
+            Self::Marks | Self::Method | Self::Proto | Self::Path | Self::Type => None,
         }
     }
 
@@ -226,10 +228,11 @@ impl Column {
 const GAP: u16 = 1;
 
 /// Fixed widths; Host and Path share what is left.
-const FIXED: [(Column, u16); 7] = [
+const FIXED: [(Column, u16); 8] = [
     (Column::Marks, 3),
     (Column::Id, 10),
     (Column::Method, 7),
+    (Column::Proto, 5),
     (Column::Status, 3),
     (Column::Size, 7),
     (Column::Type, 6),
@@ -240,6 +243,8 @@ const FIXED: [(Column, u16); 7] = [
 /// this many columns between them.
 const DROP_ORDER: [Column; 4] = [Column::Type, Column::Time, Column::Size, Column::Method];
 const MIN_FLEX: u16 = 24;
+// Keep Proto in the 80-column split even when the list needs a scrollbar.
+const MIN_PROTO_FLEX: u16 = 20;
 
 /// Column widths for a row `width` columns wide: the columns shown, in order.
 fn columns(width: u16) -> Vec<(Column, u16)> {
@@ -256,14 +261,22 @@ fn columns(width: u16) -> Vec<(Column, u16)> {
         }
         fixed.retain(|(c, _)| *c != drop);
     }
+    if flex(&fixed) < MIN_PROTO_FLEX {
+        fixed.retain(|(c, _)| *c != Column::Proto);
+    }
     let rest = flex(&fixed);
-    let host = rest * 2 / 5;
-    let path = rest.saturating_sub(host);
     let width_of = |c: Column| fixed.iter().find(|(f, _)| *f == c).map(|(_, w)| *w);
+    // The protocol takes space from the path before shortening the host.
+    let protocol = width_of(Column::Proto).map_or(0, |w| w + GAP);
+    let host = u16::try_from((u32::from(rest) + u32::from(protocol)) * 2 / 5)
+        .unwrap_or(rest)
+        .min(rest);
+    let path = rest - host;
     let order = [
         Column::Marks,
         Column::Id,
         Column::Method,
+        Column::Proto,
         Column::Host,
         Column::Path,
         Column::Status,
@@ -801,6 +814,7 @@ impl FlowTable {
             style = style.patch(Role::Selected.style());
         }
         let text = |s: &'a Option<String>| clean(s.as_deref().unwrap_or(""));
+        let proto = row.proto.map_or("", |proto| proto.as_str());
         let cells = cols
             .iter()
             .map(|&(col, width)| {
@@ -819,15 +833,11 @@ impl FlowTable {
                             } else {
                                 ' '
                             },
-                            // A paused flow is not yet judged by any rule, so
-                            // the lead mark shares its cell.
-                            if intercepted {
-                                '‖'
-                            } else if row.has_lead {
-                                // bn-2nmj: the row says so (an open lead).
-                                '◆'
-                            } else {
-                                ' '
+                            // bn-2nmj: the pause mark takes precedence over an open lead.
+                            match (intercepted, row.has_lead) {
+                                (true, _) => '‖',
+                                (false, true) => '◆',
+                                (false, false) => ' ',
                             },
                         ]
                         .iter()
@@ -847,6 +857,7 @@ impl FlowTable {
                         },
                     ),
                     Column::Method => (text(&row.method), Role::Text),
+                    Column::Proto => (Cow::Borrowed(proto), Role::Muted),
                     Column::Host => (
                         text(&row.host),
                         if scoped {
@@ -1047,14 +1058,15 @@ mod tests {
 
     #[test]
     fn columns_fit_the_width_and_drop_the_least_useful_first() {
-        for width in [20u16, 40, 60, 80, 100, 160, 320] {
+        for width in [20u16, 40, 46, 60, 80, 100, 160, 320] {
             let cols = columns(width);
             let used: u16 = cols.iter().map(|(_, w)| *w).sum::<u16>()
                 + GAP * u16::try_from(cols.len() - 1).unwrap_or(0);
             assert!(used <= width, "{width}: {used}");
             assert!(cols.iter().any(|(c, _)| *c == Column::Path));
         }
-        assert_eq!(columns(160).len(), 9);
+        assert_eq!(columns(160).len(), 10);
+        assert!(columns(46).iter().any(|(c, _)| *c == Column::Proto));
         assert!(!columns(60).iter().any(|(c, _)| *c == Column::Type));
     }
 

@@ -335,6 +335,26 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "h2_stream": {
+            "description": "HTTP/2 stream ID on that leg, when known.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "http_version": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/FlowHttpVersion"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "HTTP version on the recorded request leg, including the handshake of\na WebSocket flow, when known."
+          },
           "id": {
             "description": "Flow ID.",
             "format": "uint64",
@@ -610,6 +630,14 @@ expression: pretty(schema)
           "tags"
         ],
         "type": "object"
+      },
+      "FlowHttpVersion": {
+        "enum": [
+          "HTTP/1.0",
+          "HTTP/1.1",
+          "HTTP/2"
+        ],
+        "type": "string"
       }
     },
     "additionalProperties": false,

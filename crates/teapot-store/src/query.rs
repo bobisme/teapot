@@ -107,15 +107,15 @@ use teapot_core::filter::eval::{
     BodySide, BodyText, FlowContext, MAX_BODY_TEXT, Matcher, Scratch, inline_body_text,
 };
 use teapot_core::flow::{
-    Annotations, Body, BodyHash, BodyRef, Completeness, ConnectionFacts, Flow, FlowId, FlowState,
-    Headers, Origin, Provenance, Request, Response, Timing, WireBytes,
+    Annotations, Body, BodyHash, BodyRef, Completeness, ConnectionFacts, Flow, FlowId,
+    FlowProtocol, FlowState, Headers, Origin, Provenance, Request, Response, Timing, WireBytes,
 };
 use teapot_core::noise::NoiseClass;
 use teapot_core::scope::Scope;
 use time::OffsetDateTime;
 
 use crate::blob::{BlobConfig, BlobError, BlobStore, Verify};
-use crate::filter_sql::{self, CompiledFilter};
+use crate::filter_sql::{self, CompiledFilter, REQUEST_HTTP_VERSION};
 use crate::open::{self, OpenError};
 use crate::project::ProjectDir;
 use crate::record::MessageKind;
@@ -406,6 +406,8 @@ pub struct Summary {
     pub time_ns: Option<u64>,
     /// A WebSocket flow.
     pub websocket: bool,
+    /// The protocol label of the recorded request leg.
+    pub proto: Option<FlowProtocol>,
     /// Why it failed.
     pub error: Option<String>,
     /// The session it was sent as.
@@ -446,19 +448,21 @@ impl Summary {
     }
 }
 
-/// The columns [`Summary::read`] reads, in order; the query appends `exact`
-/// and the sort key.
+/// The columns [`Summary::read`] reads, in order, before the request version.
+/// The query appends `exact` and the sort key.
 const SUMMARY_COLUMNS: &str = "flows.id, flows.state, flows.origin, flows.parent, \
      flows.started_at, flows.ended_at, flows.scheme, flows.host, flows.port, flows.method, \
      flows.path, flows.query, flows.status, flows.res_content_type, flows.req_size, \
      flows.res_size, flows.duration_ns, flows.websocket, flows.error, flows.session, flows.noise";
-const SUMMARY_LEN: usize = 21;
+const SUMMARY_LEN: usize = 22;
 
 impl Summary {
     fn read(r: &Row<'_>) -> rusqlite::Result<Self> {
         let u = |v: Option<i64>| v.and_then(|v| u64::try_from(v).ok());
         let u16_of = |v: Option<i64>| v.and_then(|v| u16::try_from(v).ok());
         let id: i64 = r.get(0)?;
+        let websocket = r.get::<_, i64>(17)? != 0;
+        let version = r.get::<_, Option<String>>(21)?.and_then(|v| v.parse().ok());
         Ok(Self {
             id: FlowId::from_rowid(id).unwrap_or(FlowId(0)),
             state: r.get(1)?,
@@ -477,7 +481,8 @@ impl Summary {
             req_size: u(r.get(14)?),
             res_size: u(r.get(15)?),
             time_ns: u(r.get(16)?),
-            websocket: r.get::<_, i64>(17)? != 0,
+            websocket,
+            proto: FlowProtocol::of(websocket, version),
             error: r.get(18)?,
             session: r.get(19)?,
             noise: r
@@ -1358,7 +1363,7 @@ fn list_sql(compiled: &CompiledFilter, opts: &ListOptions, access: Access) -> (S
         i64::try_from(opts.limit.saturating_add(opts.scan.flows)).unwrap_or(i64::MAX),
     ));
     let sql = format!(
-        "{}SELECT {SUMMARY_COLUMNS}, ({}) AS exact, {key} AS sort_key FROM flows{} \
+        "{}SELECT {SUMMARY_COLUMNS}, {REQUEST_HTTP_VERSION}, ({}) AS exact, {key} AS sort_key FROM flows{} \
          WHERE {} ORDER BY {order} LIMIT {limit}",
         compiled.with_clause(),
         compiled.sure(),

@@ -1114,6 +1114,29 @@ pub const TOPICS: &[Topic] = &[
     },
     // M6 (notes/m6-layout.md): one topic under its owner’s slot.
     // bn-2ytv: `http2`.
+    Topic {
+        name: "http2",
+        title: "Identify HTTP/2 flows and streams",
+        summary: "filter recorded traffic by protocol, inspect stream IDs, and export HAR",
+        steps: &[
+            step(
+                "List HTTP/2 flows with their protocol label",
+                "teapot flows list proto:h2 --fields id,proto,host,path",
+            ),
+            step(
+                "Use proto:h1 for HTTP/1.0 and HTTP/1.1, or proto:ws for recorded WebSocket upgrades",
+                "teapot flows list 'proto:h1 or proto:ws' --json",
+            ),
+            step(
+                "Read http_version and h2_stream when known. For relayed traffic these describe the client leg",
+                "teapot flows show @last --part headers --json",
+            ),
+            step(
+                "Export a redacted HAR with the HTTP version of the exported messages",
+                "teapot flows export proto:h2 --as har",
+            ),
+        ],
+    },
     // bn-2je8: `websocket`.
     // bn-lc16: `socks`.
     Topic {

@@ -1,0 +1,17 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: text
+---
+Identify HTTP/2 flows and streams
+
+1. List HTTP/2 flows with their protocol label
+   teapot flows list proto:h2 --fields id,proto,host,path
+
+2. Use proto:h1 for HTTP/1.0 and HTTP/1.1, or proto:ws for recorded WebSocket upgrades
+   teapot flows list 'proto:h1 or proto:ws' --json
+
+3. Read http_version and h2_stream when known. For relayed traffic these describe the client leg
+   teapot flows show @last --part headers --json
+
+4. Export a redacted HAR with the HTTP version of the exported messages
+   teapot flows export proto:h2 --as har

@@ -109,6 +109,8 @@ pub enum Term {
     Has(HasFlag),
     /// `state:live`, `state:complete`: the flow's state, not an HTTP status.
     State(crate::flow::FlowState),
+    /// `proto:h1`, `proto:h2`, `proto:ws`: the flow's protocol label.
+    Proto(crate::flow::FlowProtocol),
     /// `noise:static`, `noise:any`: the noise class given at capture.
     Noise(NoiseTerm),
     /// `tag:todo`. Tags arrive in a later milestone; the node is final.

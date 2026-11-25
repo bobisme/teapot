@@ -32,11 +32,11 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Map, Value, json};
-use teapot_core::flow::{Flow, Headers};
+use teapot_core::flow::{Flow, FlowHttpVersion, Headers};
 use time::OffsetDateTime;
 use time::format_description::well_known::{Rfc2822, Rfc3339};
 
-use super::msg::{Line, Msg, exchange};
+use super::msg::{Line, Msg, View, exchange};
 use super::redact::RedactMessage as _;
 use super::url::{self, locate, percent_decode, query_pairs};
 use super::{BodyPolicy, ExportError, ExportItem, ExportOptions, Rendered};
@@ -193,6 +193,7 @@ fn mime(headers: &Headers, lossy_seen: &mut bool) -> String {
 fn request_json(
     req: &Msg,
     flow: &Flow,
+    recorded_version: Option<FlowHttpVersion>,
     original: &Sizes,
     policy: BodyPolicy,
     notes: &mut Vec<String>,
@@ -201,9 +202,13 @@ fn request_json(
     let (method, version) = match &req.line {
         Line::Request {
             method, version, ..
-        } => (lossy(method, lossy_seen), lossy(version, lossy_seen)),
-        _ => (String::new(), String::new()),
+        } => (lossy(method, lossy_seen), version.as_slice()),
+        _ => (String::new(), &[][..]),
     };
+    let version = recorded_version.map_or_else(
+        || lossy(version, lossy_seen),
+        |version| version.as_str().to_owned(),
+    );
     let located = locate(req, flow.destination.as_ref());
     let url_text = match &located {
         Ok(w) => {
@@ -417,9 +422,17 @@ fn entry(item: &ExportItem<'_>, options: &ExportOptions) -> Result<Value, Export
         notes.extend(msg.notes.iter().cloned());
     }
     let mut lossy_seen = false;
+    // The flow metadata belongs to the recorded request. An upstream
+    // message may have crossed a protocol translation, so use its own line.
+    let recorded_version = match options.view {
+        View::Client => flow.http_version,
+        View::Upstream if flow.request_sent.is_none() => flow.http_version,
+        View::Upstream => None,
+    };
     let request = request_json(
         &req,
         flow,
+        recorded_version,
         &req_sizes,
         options.har_bodies,
         &mut notes,

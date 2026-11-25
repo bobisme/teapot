@@ -290,6 +290,14 @@ expression: pretty(schema)
         ],
         "type": "object"
       },
+      "FlowProtocol": {
+        "enum": [
+          "h1",
+          "h2",
+          "ws"
+        ],
+        "type": "string"
+      },
       "FlowRow": {
         "description": "One flow in a list: what `flows list` and `flows tail` print.",
         "properties": {
@@ -383,6 +391,18 @@ expression: pretty(schema)
               "integer",
               "null"
             ]
+          },
+          "proto": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/FlowProtocol"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Recorded request protocol: `h1`, `h2`, `ws`, or null when unknown."
           },
           "query": {
             "description": "Request query string.",

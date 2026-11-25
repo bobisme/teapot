@@ -11,7 +11,7 @@
 //! The value parsers at the bottom (status, size, duration) are pure functions
 //! so they can be tested on their own.
 
-use crate::flow::FlowState;
+use crate::flow::{FlowProtocol, FlowState};
 use crate::noise::NoiseClass;
 
 use super::ast::{CmpOp, Compare, HasFlag, IsFlag, NoiseTerm, Side, StatusTest};
@@ -49,6 +49,8 @@ pub enum FieldKind {
     Has,
     /// `state:`: the flow's state (`live`, `complete`, ...), not a status.
     State,
+    /// `proto:`: HTTP/1, HTTP/2, or a recorded WebSocket upgrade.
+    Proto,
     /// `noise:`: the noise class given at capture (`none`, `static`,
     /// `telemetry`, `browser`, `any`).
     Noise,
@@ -352,6 +354,12 @@ pub static FIELDS: &[FieldInfo] = &[
         "live",
     ),
     field(
+        "proto",
+        FieldKind::Proto,
+        "recorded flow protocol (h1, h2, ws)",
+        "h2",
+    ),
+    field(
         "noise",
         FieldKind::Noise,
         "the noise class given at capture: none, static, telemetry, browser, or any (every class but none; same as is:noise)",
@@ -423,6 +431,13 @@ pub static STATE_VALUES: &[(&str, FlowState)] = &[
     ("passthrough", FlowState::Passthrough),
     ("malformed", FlowState::Malformed),
     ("interrupted", FlowState::Interrupted),
+];
+
+/// The `proto:` values.
+pub static PROTO_VALUES: &[(&str, FlowProtocol)] = &[
+    (FlowProtocol::Http1.as_str(), FlowProtocol::Http1),
+    (FlowProtocol::Http2.as_str(), FlowProtocol::Http2),
+    (FlowProtocol::WebSocket.as_str(), FlowProtocol::WebSocket),
 ];
 
 /// The `noise:` values: every class, and `any`.

@@ -14,6 +14,7 @@ pub const SURFACES: &[&Surface] = &[
     &crate::m6_socks::SURFACE,
     // bn-hty8: HTTP protocol selectors (`m6_http2_replay.rs`).
     // bn-2ytv: Protocol output (`m6_http2_protocol.rs`).
+    &crate::m6_http2_protocol::SURFACE,
     // bn-sp8v: Race command protocol (`m6_http2_race.rs`).
     // bn-yzb1: Doctor target option (`m6_doctor_target.rs`).
 ];

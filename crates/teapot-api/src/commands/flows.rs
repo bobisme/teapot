@@ -22,6 +22,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use teapot_core::flow::{FlowHttpVersion, FlowProtocol};
 
 use crate::registry::{ArgHint, Command, CommandSpec, Example, PathForm, Streaming, ValueHint};
 
@@ -193,6 +194,9 @@ pub struct FlowRow {
     pub refused: Option<String>,
     /// A WebSocket flow.
     pub websocket: bool,
+    /// Recorded request protocol: `h1`, `h2`, `ws`, or null when unknown.
+    #[serde(default)]
+    pub proto: Option<FlowProtocol>,
     /// The flow this one was derived from (a replay).
     pub parent: Option<u64>,
     /// How the flow came to be: `proxy`, `replay`, `requests-send` and so on
@@ -310,7 +314,8 @@ impl Command for FlowsList {
              work is bounded per call, and when it stops early the reply says so \
              (`scan-stopped`) with the command that continues. Text shows the columns \
              of `--fields` (default: id method host path status size type time refused); \
-             --json has every field. With the engine running, the list first waits \
+             --json has every field. Use `--fields id,proto` to show the protocol in text. \
+             With the engine running, the list first waits \
              (at most one store batch) for what the engine has already captured, so a \
              flow whose client has its answer is there; one still in flight shows as \
              `state:live`. Read-only; works with no engine running.\n\n\
@@ -319,12 +324,14 @@ impl Command for FlowsList {
              searches the URL, headers and bodies; `field:value` tests one field; \
              `field~/regex/i` is a regular expression (`i`: ignore case). Fields: host, \
              status, method, path, url, scheme, port, type, size, req.size, res.size, time, \
-             header, req.header, res.header, body, req.body, res.body, is, has, state, noise, \
+             header, req.header, res.header, body, req.body, res.body, is, has, state, proto, noise, \
              tag, session, in. `host:example.com` includes its subdomains. `path:/admin` is a \
              prefix on a segment boundary (/admin, /admin/x; not /administrator) and \
              `path:/api/*` is a glob over the whole path. `status:` is the HTTP status \
              (`404`, `5xx`, `>=400`), never the flow's state: use `state:` (live, \
              intercepted, complete, error, passthrough, malformed, interrupted). \
+             `proto:h1` matches HTTP/1.0 and HTTP/1.1, `proto:h2` HTTP/2, and \
+             `proto:ws` recorded WebSocket upgrades. Upgraded flows match `proto:ws` only. \
              `is:` takes intercepted, replay, websocket, error, refused, noise, tls, \
              challenge (a bot-protection challenge, tagged `challenge`); \
              `has:` takes finding, response, body, cookie. `tag:` takes a tag name or glob: \
@@ -370,6 +377,10 @@ impl Command for FlowsList {
             Example::new("Flows teapot refused to send", "teapot flows list is:refused"),
             Example::new("The browser's own refused calls", "teapot flows list tag:browser-own"),
             Example::new("Flows still in flight", "teapot flows list state:live"),
+            Example::new(
+                "List HTTP/2 flows and their protocol",
+                "teapot flows list proto:h2 --fields id,proto,host,path",
+            ),
             Example::new(
                 "The first complete flow (skips error flows)",
                 "teapot flows list state:complete --order oldest --limit 1",
@@ -485,6 +496,13 @@ pub struct FlowDetail {
     pub state: String,
     /// What produced the flow (`proxy`, `replay`, ...).
     pub origin: String,
+    /// HTTP version on the recorded request leg, including the handshake of
+    /// a WebSocket flow, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_version: Option<FlowHttpVersion>,
+    /// HTTP/2 stream ID on that leg, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h2_stream: Option<u32>,
     /// The flow this one was derived from: a replay's original, a retry's
     /// first send, a redirect hop's request (bn-jo96); null otherwise (a
     /// macro step is built from its macro file, so its flow has none).
@@ -604,6 +622,8 @@ pub const SHOW_COLUMNS: &[&str] = &[
     "parent",
     "method",
     "url",
+    "http_version",
+    "h2_stream",
     "status",
     "reason",
     "refused",
@@ -635,7 +655,8 @@ impl Command for FlowsShow {
     type Output = FlowDetail;
     const SPEC: CommandSpec = CommandSpec::new("flows.show", "Show one flow", "flow")
         .about(
-            "Shows a flow's summary, heads and bodies. Bodies are decoded (gzip, br, \
+            "Shows a flow's summary, heads and bodies. The summary includes the recorded \
+             request's HTTP version and HTTP/2 stream ID when known. Bodies are decoded (gzip, br, \
              zstd, deflate) unless --stored, and cut at --max-body bytes: a cut, \
              capped or interrupted body is never presented as whole (`whole` is \
              false, a warning says why, and `rest` gives the command for more). \

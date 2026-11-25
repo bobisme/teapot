@@ -157,6 +157,46 @@ name_enum! {
     }
 }
 
+impl FlowHttpVersion {
+    /// A recognized version in a message's start line.
+    #[must_use]
+    pub fn from_start_line(version: &HttpVersion) -> Option<Self> {
+        match version.as_bytes() {
+            b"HTTP/1.0" => Some(Self::Http1_0),
+            b"HTTP/1.1" => Some(Self::Http1_1),
+            b"HTTP/2" => Some(Self::Http2),
+            _ => None,
+        }
+    }
+}
+
+name_enum! {
+    /// Protocol label used in flow lists and filters.
+    pub enum FlowProtocol {
+        /// HTTP/1.0 or HTTP/1.1.
+        Http1 = "h1",
+        /// HTTP/2.
+        Http2 = "h2",
+        /// A recorded WebSocket upgrade.
+        WebSocket = "ws",
+    }
+}
+
+impl FlowProtocol {
+    /// Classify the recorded request leg. A WebSocket upgrade takes precedence.
+    #[must_use]
+    pub const fn of(websocket: bool, version: Option<FlowHttpVersion>) -> Option<Self> {
+        if websocket {
+            return Some(Self::WebSocket);
+        }
+        match version {
+            Some(FlowHttpVersion::Http1_0 | FlowHttpVersion::Http1_1) => Some(Self::Http1),
+            Some(FlowHttpVersion::Http2) => Some(Self::Http2),
+            None => None,
+        }
+    }
+}
+
 name_enum! {
     /// The transport procedure selected for a race.
     #[derive(Default)]
@@ -218,6 +258,24 @@ pub struct Flow {
 }
 
 impl Flow {
+    /// The recorded request version, falling back to a recognized start line
+    /// for flows that predate the protocol column and HTTP/1 capture paths.
+    #[must_use]
+    pub fn request_http_version(&self) -> Option<FlowHttpVersion> {
+        self.http_version.or_else(|| {
+            self.request
+                .line
+                .as_ref()
+                .and_then(|line| FlowHttpVersion::from_start_line(&line.version))
+        })
+    }
+
+    /// The protocol label used for this flow in filters and lists.
+    #[must_use]
+    pub fn protocol(&self) -> Option<FlowProtocol> {
+        FlowProtocol::of(self.websocket.is_some(), self.request_http_version())
+    }
+
     /// Every anomaly on the flow's messages, in message order: request
     /// received, request sent, response received, response sent.
     pub fn anomalies(&self) -> impl Iterator<Item = &Anomaly> {

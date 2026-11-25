@@ -3,10 +3,13 @@
 
 use proptest::prelude::*;
 use serde_json::{Value, json};
-use teapot_core::flow::{Body, Completeness, Flow, FlowState, HttpVersion, Origin};
+use teapot_core::flow::{
+    Body, Completeness, Flow, FlowHttpVersion, FlowState, HttpVersion, Origin,
+};
 use time::macros::datetime;
 
 use super::{HarError, ImportLimits, ParsedHar, parse_bytes};
+use crate::export::msg::View;
 use crate::export::{Bodies, ExportItem, ExportOptions, Format, render};
 use crate::import::fixtures::cases;
 
@@ -423,17 +426,92 @@ fn headers_keep_their_order_and_lose_what_could_be_used_against_a_replay() {
 }
 
 #[test]
-fn http_two_is_recorded_as_one_one() {
+fn http_two_aliases_round_trip_as_the_canonical_version() {
     let mut e = entry("https://a.test/x");
     e["request"]["httpVersion"] = json!("h2");
     e["response"]["httpVersion"] = json!("http/2.0");
     let parsed = import(&har_of(&[e]));
-    let version = parsed.flows[0]
-        .request
-        .line
-        .as_ref()
-        .map(|l| l.version.clone());
-    assert_eq!(version, Some(HttpVersion::Http11));
+    let flow = &parsed.flows[0];
+    assert_eq!(flow.http_version, Some(FlowHttpVersion::Http2));
+    assert_eq!(flow.h2_stream, None);
+    let line = &flow.request.line.as_ref().expect("request line").version;
+    assert_eq!(line.as_bytes(), b"HTTP/2");
+    let response = flow.response.as_ref().expect("response");
+    let line = &response.line.as_ref().expect("status line").version;
+    assert_eq!(line.as_bytes(), b"HTTP/2");
+
+    let exported = export_har(&[flow]);
+    let document: Value = serde_json::from_slice(&exported).expect("exported HAR");
+    let e = &document["log"]["entries"][0];
+    assert_eq!(e["request"]["httpVersion"], "HTTP/2");
+    assert_eq!(e["response"]["httpVersion"], "HTTP/2");
+    assert_eq!(
+        parse_bytes(&exported, &ImportLimits::default(), FALLBACK)
+            .expect("round trip")
+            .flows[0]
+            .http_version,
+        Some(FlowHttpVersion::Http2),
+    );
+}
+
+#[test]
+fn har_does_not_relabel_either_leg_when_the_proxy_translated() {
+    let mut flow = fixture("get_auth");
+    flow.http_version = Some(FlowHttpVersion::Http2);
+    flow.h2_stream = Some(3);
+    // The recorded client's version lives in the flow metadata. The
+    // upstream messages remained HTTP/1, with their original line versions.
+    flow.request_sent = Some(flow.request.clone());
+    let mut response_sent = flow.response.clone().expect("response");
+    response_sent.line.as_mut().expect("status line").version = HttpVersion::from_bytes(b"HTTP/2");
+    flow.response_sent = Some(response_sent);
+
+    for (view, expected) in [(View::Client, "HTTP/2"), (View::Upstream, "HTTP/1.1")] {
+        let mut options = ExportOptions::for_format(Format::Har);
+        options.view = view;
+        let archive = render(
+            Format::Har,
+            &[ExportItem {
+                flow: &flow,
+                bodies: &Bodies::default(),
+            }],
+            &options,
+        )
+        .expect("export");
+        let document: Value = serde_json::from_slice(&archive.bytes).expect("exported HAR");
+        let entry = &document["log"]["entries"][0];
+        assert_eq!(entry["request"]["httpVersion"], expected);
+        assert_eq!(entry["response"]["httpVersion"], expected);
+        let imported =
+            parse_bytes(&archive.bytes, &ImportLimits::default(), FALLBACK).expect("import");
+        assert_eq!(imported.flows[0].http_version, expected.parse().ok());
+        assert_eq!(imported.flows[0].h2_stream, None);
+    }
+}
+
+#[test]
+fn hostile_har_version_remains_unrecorded_and_cannot_enter_the_start_line() {
+    let mut e = entry("https://a.test/x");
+    let hostile = json!("HTTP/2\r\nX-Injected: hi\u{1b}");
+    e["request"]["httpVersion"] = hostile.clone();
+    e["response"]["httpVersion"] = hostile;
+    let parsed = import(&har_of(&[e]));
+    let flow = &parsed.flows[0];
+    assert_eq!(flow.http_version, None);
+    assert_eq!(
+        flow.request.line.as_ref().expect("request line").version,
+        HttpVersion::Http11,
+    );
+    assert_eq!(
+        flow.response
+            .as_ref()
+            .expect("response")
+            .line
+            .as_ref()
+            .expect("status line")
+            .version,
+        HttpVersion::Http11,
+    );
 }
 
 #[test]
