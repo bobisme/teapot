@@ -710,11 +710,17 @@ fn store(tx: &crate::queue::Sender, flow: &Flow) -> FlowId {
 /// Runs `job` on the writer's connection and returns its answer.
 fn on_writer<R: Send + 'static>(
     writer: &Writer,
-    job: impl FnOnce(&mut Connection) -> R + Send + 'static,
+    job: impl FnOnce(&mut Connection) -> crate::writer::WriterJobOutcome<R> + Send + 'static,
 ) -> R {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let job = WriterJob::new(move |conn: &mut Connection, _| {
-        let _ = tx.send(job(conn));
+        let outcome = job(conn);
+        let _ = tx.send(outcome.value);
+        crate::writer::WriterJobOutcome {
+            value: (),
+            changes: outcome.changes,
+            invalidate: outcome.invalidate,
+        }
     });
     writer.request_job(job).map_err(|(e, _)| e).expect("job");
     rx.recv_timeout(Duration::from_secs(60)).expect("job ran")
@@ -792,10 +798,15 @@ fn flows_list_has_finding_returns_exactly_the_evidence_flows() {
         ),
     ];
     let recorded = on_writer(&writer, move |conn| {
-        reports
+        let changes = reports
+            .iter()
+            .flat_map(|f| f.evidence.iter().filter_map(|e| e.flow))
+            .collect();
+        let value = reports
             .iter()
             .map(|f| record(conn, &report(f, None, 0), &[]).expect("record").id)
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        crate::writer::WriterJobOutcome::changed(value, changes)
     });
     assert_eq!(recorded.len(), 4);
     let evidence = vec![f0, f2, f4];
@@ -807,6 +818,14 @@ fn flows_list_has_finding_returns_exactly_the_evidence_flows() {
 
     let reader = FlowReader::open(&dir).expect("reader");
     assert_eq!(ids(&reader, "has:finding"), evidence);
+    for id in &flows {
+        assert_eq!(
+            reader
+                .matches_id(*id, &parse("has:finding"))
+                .expect("individual lookup"),
+            evidence.contains(id)
+        );
+    }
     assert_eq!(ids(&reader, "not has:finding"), others);
     assert_eq!(ids(&reader, "has:finding status:200"), evidence);
     assert_eq!(

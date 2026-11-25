@@ -215,6 +215,17 @@ struct Store {
     dir: ProjectDir,
     _acquired: Acquired,
     supervisor: Option<CaptureSupervisor>,
+    changes: Arc<FlowChanges>,
+}
+
+#[derive(Default)]
+struct FlowChanges(std::sync::Mutex<Vec<teapot_core::flow::FlowId>>);
+
+impl teapot_store::queue::CommitWatch for FlowChanges {
+    fn commits_changed(&self) {}
+    fn flows_changed(&self, ids: &[teapot_core::flow::FlowId]) {
+        self.0.lock().expect("changes").extend_from_slice(ids);
+    }
 }
 
 impl Store {
@@ -244,11 +255,15 @@ impl Store {
             &acquired.lock,
         )
         .expect("supervisor");
+        let changes = Arc::new(FlowChanges::default());
+        let watch: Arc<dyn teapot_store::queue::CommitWatch> = changes.clone();
+        supervisor.handle().watch_commits(&watch);
         Self {
             _tmp: tmp,
             dir,
             _acquired: acquired,
             supervisor: Some(supervisor),
+            changes,
         }
     }
 
@@ -283,6 +298,7 @@ impl Store {
                 Ok((
                     r.get(0)?,
                     FlowRow {
+                        id: u64::try_from(r.get::<_, i64>(0)?).expect("flow id"),
                         state: r.get(1)?,
                         origin: r.get(2)?,
                         provenance: r.get(3)?,
@@ -316,6 +332,7 @@ impl Store {
 /// One flow as the store has it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FlowRow {
+    id: u64,
     state: String,
     origin: String,
     provenance: String,
@@ -419,6 +436,7 @@ struct Ran<T> {
     /// [`Store::sitemap`].
     sitemap: (usize, usize),
     net: VirtualNet,
+    changes: Vec<teapot_core::flow::FlowId>,
 }
 
 /// Runs `scenario` with a pass (relay `allow`), `scope`, `[jobs]` `limits`
@@ -596,11 +614,13 @@ where
         .output;
     let mut store = store;
     let flows = store.flows();
+    let changes = store.changes.0.lock().expect("changes").clone();
     Ran {
         out,
         flows,
         sitemap: store.sitemap(),
         net,
+        changes,
     }
 }
 
@@ -799,6 +819,11 @@ fn a_connect_off_scope_is_refused_before_the_200_and_nothing_is_dialled() {
     assert_eq!(outcome.counters.sent, 0);
     assert_eq!(ran.flows.len(), 1);
     assert_eq!(ran.flows[0].origin, "crawl");
+    assert!(
+        ran.changes
+            .contains(&teapot_core::flow::FlowId(ran.flows[0].id)),
+        "the job listener's direct writer records must be published after commit"
+    );
     assert!(
         ran.flows[0].refused_with("out-of-scope"),
         "{:?}",

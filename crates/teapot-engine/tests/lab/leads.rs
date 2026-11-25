@@ -58,7 +58,9 @@ impl World {
         f: impl FnOnce(&mut teapot_store::annotate::Connection) -> R + Send + 'static,
     ) -> R {
         self.handle()
-            .run_on_writer(move |conn, _, _, _| f(conn))
+            .run_on_writer(move |conn, _, _, _| {
+                teapot_store::writer::WriterJobOutcome::invalidated(f(conn))
+            })
             .expect("writer")
     }
 
@@ -108,6 +110,10 @@ fn world() -> World {
                           'elpmaxe.pohs', 443, 'GET', '/p/' || i, 200, 'none' FROM n;",
             )
             .expect("fixture");
+            teapot_store::writer::WriterJobOutcome::changed(
+                (),
+                (1..=6).map(teapot_core::flow::FlowId).collect(),
+            )
         })
         .expect("writer");
     let bus = EventBus::new(BusConfig::default(), Counters::shared());
@@ -992,6 +998,12 @@ mod cross_rules {
                     [id],
                 )
                 .expect("script content type");
+                teapot_store::writer::WriterJobOutcome::changed(
+                    (),
+                    vec![teapot_core::flow::FlowId(
+                        u64::try_from(id).expect("flow id"),
+                    )],
+                )
             })
             .expect("writer");
     }

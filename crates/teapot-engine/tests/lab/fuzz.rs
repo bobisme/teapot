@@ -633,6 +633,7 @@ async fn fuzz(cx: &Cx, ctl: &Ctl, plan: &Plan, max_requests: u64) -> (u64, RunOu
                 },
             )
             .expect("the job row");
+            teapot_store::writer::WriterJobOutcome::no_flow_change(())
         })
         .expect("writer");
     let sink = StoreSink::new(ctl.capture.clone()).with_simulated_scheduler();

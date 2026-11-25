@@ -263,7 +263,11 @@ impl StoreSink {
             let batch = Arc::clone(&rows);
             let done = self
                 .writer
-                .write(cx, move |conn| teapot_store::fuzz::insert(conn, &batch))
+                .write(cx, move |conn| {
+                    teapot_store::writer::WriterJobOutcome::no_flow_change(
+                        teapot_store::fuzz::insert(conn, &batch),
+                    )
+                })
                 .await
                 .map_err(|e| e.to_string())?;
             match done {

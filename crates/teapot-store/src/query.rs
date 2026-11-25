@@ -873,6 +873,24 @@ impl FlowReader {
         Ok(flow)
     }
 
+    /// Evaluate a filter for one current flow with the same scope, finding,
+    /// and stored-body context used by list queries.
+    ///
+    /// # Errors
+    /// The project or flow could not be read.
+    pub fn matches_id(&self, id: FlowId, filter: &Filter) -> Result<bool, QueryError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let flow = load::flow(&tx, &self.blobs, id, load::Depth::Filter)?;
+        let matched = flow.is_some_and(|flow| {
+            let context =
+                StoreContext::new(&tx, &self.blobs, self.scope.as_deref(), DEFAULT_BODY_BUDGET);
+            let mut scratch = Scratch::new();
+            Matcher::new(filter).matches_with(&mut scratch, &flow, &context)
+        });
+        tx.commit()?;
+        Ok(matched)
+    }
+
     /// bn-jo96: the lowest-id flow whose parent is `parent` and that has
     /// `tag` (a job's resend of an unknown outcome: `retry:outcome-unknown`).
     ///

@@ -52,16 +52,18 @@ fn job_rows_precede_fifo_control_jobs() {
     for n in 0..20 {
         let order = std::sync::Arc::clone(&order);
         shared
-            .request(Control::Job(WriterJob::new(move |_, _| {
+            .request(Control::Job(WriterJob::no_flow_change(move |_, _| {
                 order.lock().expect("order").push(n);
             })))
             .expect("queue job");
     }
     let priority_order = std::sync::Arc::clone(&order);
     shared
-        .request(Control::PriorityJob(WriterJob::new(move |_, _| {
-            priority_order.lock().expect("order").push(20);
-        })))
+        .request(Control::PriorityJob(WriterJob::no_flow_change(
+            move |_, _| {
+                priority_order.lock().expect("order").push(20);
+            },
+        )))
         .expect("queue row job");
     let mut conn = Connection::open_in_memory().expect("connection");
     for _ in 0..21 {
@@ -82,7 +84,7 @@ fn synchronous_and_async_callers_share_fifo_admission() {
     use std::pin::Pin;
     use std::task::{Context, Poll, Waker};
     let shared = std::sync::Arc::new(crate::queue::Shared::new(8, 1024, 0));
-    let job = || WriterJob::new(|_, _| {});
+    let job = || WriterJob::no_flow_change(|_, _| {});
     for _ in 0..crate::queue::MAX_CONTROL_JOBS {
         shared.request(Control::Job(job())).expect("fill queue");
     }
@@ -1300,6 +1302,107 @@ impl crate::queue::CommitWatch for WalSampler {
             self.shrinks.fetch_add(1, AtomicOrdering::Relaxed);
         }
     }
+}
+
+struct ChangedFlows {
+    dir: ProjectDir,
+    seen: std::sync::Mutex<Vec<(FlowId, bool)>>,
+}
+
+impl crate::queue::CommitWatch for ChangedFlows {
+    fn commits_changed(&self) {}
+
+    fn flows_changed(&self, flows: &[FlowId]) {
+        let reader = open_read(&self.dir).expect("reader after commit");
+        let mut seen = self.seen.lock().expect("changes");
+        for id in flows {
+            let exists = reader
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM flows WHERE id = ?1)",
+                    [id.to_rowid().expect("rowid")],
+                    |r| r.get(0),
+                )
+                .expect("flow exists");
+            seen.push((*id, exists));
+        }
+    }
+}
+
+#[test]
+fn committed_flow_notifications_are_readable_and_exclude_rejected_records() {
+    let (_tmp, dir, acquired) = project();
+    let writer =
+        Writer::start(&dir, &acquired.lock, config(), BlobConfig::default()).expect("start");
+    let watch = Arc::new(ChangedFlows {
+        dir,
+        seen: std::sync::Mutex::new(Vec::new()),
+    });
+    let dyn_watch: Arc<dyn crate::queue::CommitWatch> = watch.clone();
+    let tx = writer.sender();
+    tx.watch_commits(&dyn_watch);
+    let id = tx.start_flow_blocking(start()).expect("start flow");
+    tx.send_blocking(Record::FlowUpdate(Box::new(FlowUpdate::new(FlowId(
+        999_999,
+    )))))
+    .expect("queue rejected record");
+    writer.shutdown().expect("shutdown");
+    assert_eq!(*watch.seen.lock().expect("changes"), [(id, true)]);
+}
+
+#[test]
+fn committed_control_job_notifies_and_rolled_back_job_does_not() {
+    let (_tmp, dir, acquired) = project();
+    let writer =
+        Writer::start(&dir, &acquired.lock, config(), BlobConfig::default()).expect("start");
+    let tx = writer.sender();
+    let id = tx.start_flow_blocking(start()).expect("flow");
+    committed(&tx);
+    let watch = Arc::new(ChangedFlows {
+        dir,
+        seen: std::sync::Mutex::new(Vec::new()),
+    });
+    let dyn_watch: Arc<dyn crate::queue::CommitWatch> = watch.clone();
+    tx.watch_commits(&dyn_watch);
+    let (done, on_done) = std::sync::mpsc::sync_channel(1);
+    writer
+        .request_job(WriterJob::new(move |conn, _| {
+            let transaction = conn.transaction().expect("transaction");
+            transaction
+                .execute(
+                    "UPDATE flows SET note = 'committed' WHERE id = ?1",
+                    [id.to_rowid().expect("id")],
+                )
+                .expect("update");
+            transaction.commit().expect("commit");
+            done.send(()).expect("done");
+            WriterJobOutcome::changed((), vec![id])
+        }))
+        .map_err(|(error, _)| error)
+        .expect("job");
+    on_done
+        .recv_timeout(Duration::from_secs(60))
+        .expect("job committed");
+    let (done, on_done) = std::sync::mpsc::sync_channel(1);
+    writer
+        .request_job(WriterJob::new(move |conn, _| {
+            let transaction = conn.transaction().expect("transaction");
+            transaction
+                .execute(
+                    "UPDATE flows SET note = 'rolled back' WHERE id = ?1",
+                    [id.to_rowid().expect("id")],
+                )
+                .expect("update");
+            transaction.rollback().expect("rollback");
+            done.send(()).expect("done");
+            WriterJobOutcome::no_flow_change(())
+        }))
+        .map_err(|(error, _)| error)
+        .expect("job");
+    on_done
+        .recv_timeout(Duration::from_secs(60))
+        .expect("job rolled back");
+    writer.shutdown().expect("shutdown");
+    assert_eq!(*watch.seen.lock().expect("changes"), [(id, true)]);
 }
 
 /// bn-1rq: under sustained capture from several senders, with a reader

@@ -40,6 +40,38 @@ use time::OffsetDateTime;
 /// performance bound.
 const HANG_GUARD: Duration = Duration::from_secs(30);
 
+#[test]
+fn attach_events_do_not_use_legacy_ring_capacity() {
+    let (bus, _) = bus(4);
+    let mut legacy = bus.subscribe();
+    let (mut attach, _) = bus.subscribe_with_watermark(true);
+    for id in 1..=100 {
+        bus.publish_engine(EngineEvent::FlowChanged {
+            flows: vec![FlowId(id)],
+        });
+    }
+    assert!(
+        legacy.try_recv().is_none(),
+        "attach events must not fill legacy ring"
+    );
+    let mut saw_gap = false;
+    while let Some(item) = attach.try_recv() {
+        saw_gap |= matches!(item, Item::Gap(_));
+    }
+    assert!(
+        saw_gap,
+        "the bounded attach subscriber reports its own overflow"
+    );
+    bus.publish_engine(EngineEvent::LeadFlows {
+        flows: vec![FlowId(1)],
+    });
+    assert!(matches!(legacy.try_recv(), Some(Item::Event(_))));
+    assert!(
+        attach.try_recv().is_none(),
+        "legacy lead events must not fill the attach ring"
+    );
+}
+
 fn at() -> OffsetDateTime {
     OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_763_500_000)
 }

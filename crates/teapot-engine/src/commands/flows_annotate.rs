@@ -52,6 +52,7 @@ use teapot_store::lock::{EngineLock, LockError};
 use teapot_store::open::{self, OpenError};
 use teapot_store::query::{FlowReader, ListOptions};
 use teapot_store::selector::Selector;
+use teapot_store::writer::WriterJobOutcome;
 
 use super::Offline;
 use super::flows::{
@@ -76,7 +77,9 @@ trait Writes: ProjectCtx {
     /// Runs `job` where writes happen in this context.
     fn write<R: Send + 'static>(
         &self,
-        job: impl FnOnce(&mut Connection, Option<&mut BlobStore>, &GcGate, u32) -> R + Send + 'static,
+        job: impl FnOnce(&mut Connection, Option<&mut BlobStore>, &GcGate, u32) -> WriterJobOutcome<R>
+        + Send
+        + 'static,
     ) -> impl Future<Output = Result<R, CommandError>> + Send;
 
     /// Flows were deleted: tell whatever schedules collection.
@@ -88,7 +91,9 @@ trait Writes: ProjectCtx {
 impl Writes for Offline {
     fn write<R: Send + 'static>(
         &self,
-        job: impl FnOnce(&mut Connection, Option<&mut BlobStore>, &GcGate, u32) -> R + Send + 'static,
+        job: impl FnOnce(&mut Connection, Option<&mut BlobStore>, &GcGate, u32) -> WriterJobOutcome<R>
+        + Send
+        + 'static,
     ) -> impl Future<Output = Result<R, CommandError>> + Send {
         ready(existing(self).and_then(|dir| {
             let lock =
@@ -102,7 +107,8 @@ impl Writes for Offline {
                 Some(&mut store),
                 &GcGate::new(),
                 BudgetConfig::default().gc_rows,
-            ))
+            )
+            .value)
         }))
     }
 }
@@ -110,7 +116,9 @@ impl Writes for Offline {
 impl Writes for EngineCtx {
     async fn write<R: Send + 'static>(
         &self,
-        job: impl FnOnce(&mut Connection, Option<&mut BlobStore>, &GcGate, u32) -> R + Send + 'static,
+        job: impl FnOnce(&mut Connection, Option<&mut BlobStore>, &GcGate, u32) -> WriterJobOutcome<R>
+        + Send
+        + 'static,
     ) -> Result<R, CommandError> {
         let cx = super::writer::current_cx()?;
         crate::capture::writer_wait(&cx, self.capture.run_on_writer_async(job))
@@ -342,7 +350,11 @@ async fn tag(
     };
     let job_ids = ids.clone();
     let report = ctx
-        .write(move |conn, _, _, _| annotate::tag(conn, &job_ids, &add, &remove))
+        .write(move |conn, _, _, _| {
+            let result = annotate::tag(conn, &job_ids, &add, &remove);
+            let changed = if result.is_ok() { job_ids } else { Vec::new() };
+            WriterJobOutcome::changed(result, changed)
+        })
         .await?
         .map_err(|e| annotate_error(&e))?;
     let (flows, truncated) = listed(&ids);
@@ -397,7 +409,11 @@ async fn note(
     };
     let job_text = text.clone();
     let report = ctx
-        .write(move |conn, _, _, _| annotate::set_note(conn, id, job_text.as_deref()))
+        .write(move |conn, _, _, _| {
+            let result = annotate::set_note(conn, id, job_text.as_deref());
+            let changed = if result.is_ok() { vec![id] } else { Vec::new() };
+            WriterJobOutcome::changed(result, changed)
+        })
         .await?
         .map_err(|e| annotate_error(&e))?;
     Ok(Reply::new(FlowsNoted {
@@ -417,6 +433,22 @@ const fn collection_name(collection: &Collection) -> &'static str {
         Collection::Deferred { .. } => "deferred",
         Collection::Unavailable => "unavailable",
         Collection::Failed { .. } => "failed",
+    }
+}
+
+fn delete_outcome(
+    result: Result<DeleteReport, DeleteError>,
+    mut ids: Vec<FlowId>,
+) -> WriterJobOutcome<Result<DeleteReport, DeleteError>> {
+    match &result {
+        Ok(report) => match &report.affected_children {
+            Some(children) => {
+                ids.extend_from_slice(children);
+                WriterJobOutcome::changed(result, ids)
+            }
+            None => WriterJobOutcome::invalidated(result),
+        },
+        Err(_) => WriterJobOutcome::no_flow_change(result),
     }
 }
 
@@ -469,7 +501,7 @@ async fn delete(
         }
         return Ok(reply);
     }
-    let job_ids = ids;
+    let job_ids = ids.clone();
     let after_delete = ctx.after_delete();
     let report: DeleteReport = ctx
         .write(move |conn, store, gate, rows| {
@@ -477,7 +509,7 @@ async fn delete(
             if result.is_ok() {
                 after_delete();
             }
-            result
+            delete_outcome(result, job_ids)
         })
         .await?
         .map_err(|e| delete_error(&e))?;

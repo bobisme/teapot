@@ -84,7 +84,11 @@ impl fmt::Debug for WriterPersist {
 impl Persist for WriterPersist {
     fn write(&self, changes: Vec<Change>) -> Result<(), String> {
         self.0
-            .run_on_writer(move |conn, _, _, _| teapot_store::script_store::apply(conn, &changes))
+            .run_on_writer(move |conn, _, _, _| {
+                teapot_store::writer::WriterJobOutcome::no_flow_change(
+                    teapot_store::script_store::apply(conn, &changes),
+                )
+            })
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())
     }

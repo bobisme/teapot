@@ -285,7 +285,9 @@ impl SessionHost for EngineCtx {
         job: impl FnOnce(&mut Connection) -> R + Send + 'static,
     ) -> Result<R, CommandError> {
         self.capture
-            .run_on_writer_to_completion(move |conn, _blobs, _gate, _rows| job(conn))
+            .run_on_writer_to_completion(move |conn, _blobs, _gate, _rows| {
+                teapot_store::writer::WriterJobOutcome::no_flow_change(job(conn))
+            })
             .map_err(|e| match e {
                 GcError::WriterGone => CommandError::system(
                     "capture-not-running",

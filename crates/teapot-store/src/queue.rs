@@ -679,6 +679,31 @@ impl Shared {
         }
     }
 
+    pub(crate) fn notify_flow_changes(&self, flows: &[FlowId]) {
+        if flows.is_empty() {
+            return;
+        }
+        let live: Vec<Arc<dyn CommitWatch>> = {
+            let mut watchers = lock(&self.watchers);
+            watchers.retain(|w| w.strong_count() > 0);
+            watchers.iter().filter_map(Weak::upgrade).collect()
+        };
+        for watch in live {
+            watch.flows_changed(flows);
+        }
+    }
+
+    pub(crate) fn notify_flow_reset(&self) {
+        let live: Vec<Arc<dyn CommitWatch>> = {
+            let mut watchers = lock(&self.watchers);
+            watchers.retain(|w| w.strong_count() > 0);
+            watchers.iter().filter_map(Weak::upgrade).collect()
+        };
+        for watch in live {
+            watch.reset_required();
+        }
+    }
+
     /// Refuses new records and wakes everyone. Already queued records stay
     /// to be drained. No effect once failed.
     pub(crate) fn stop(&self) {
@@ -854,6 +879,10 @@ impl Sender {
 pub trait CommitWatch: std::marker::Send + Sync {
     /// A commit landed, or the writer failed or finished: check the marks.
     fn commits_changed(&self);
+    /// Flow rows changed in a committed writer batch.
+    fn flows_changed(&self, _flows: &[FlowId]) {}
+    /// Flow state may have changed outside the running writer; reload it.
+    fn reset_required(&self) {}
 }
 
 /// Where a [`CommitMark`] stands.
@@ -1063,7 +1092,7 @@ mod tests {
     #[test]
     fn controls_are_bounded_and_capture_gets_a_batch() {
         let tx = sender(8, usize::MAX);
-        let job = || crate::writer::WriterJob::new(|_, _| {});
+        let job = || crate::writer::WriterJob::no_flow_change(|_, _| {});
         for _ in 0..MAX_CONTROL_JOBS {
             tx.shared.request(Control::Job(job())).expect("room");
         }
@@ -1088,7 +1117,7 @@ mod tests {
     #[test]
     fn cancellation_removes_only_a_pending_control() {
         let tx = sender(8, usize::MAX);
-        let job = || crate::writer::WriterJob::new(|_, _| {});
+        let job = || crate::writer::WriterJob::no_flow_change(|_, _| {});
         let first = tx
             .shared
             .request_identified(Control::Job(job()))
@@ -1116,7 +1145,7 @@ mod tests {
             }
         }
         let tx = sender(8, usize::MAX);
-        let job = || Control::Job(crate::writer::WriterJob::new(|_, _| {}));
+        let job = || Control::Job(crate::writer::WriterJob::no_flow_change(|_, _| {}));
         for _ in 0..MAX_CONTROL_JOBS {
             tx.shared.request(job()).expect("room");
         }
@@ -1159,7 +1188,7 @@ mod tests {
     #[test]
     fn a_priority_flood_cannot_starve_an_ordinary_call() {
         let tx = sender(8, usize::MAX);
-        let job = || crate::writer::WriterJob::new(|_, _| {});
+        let job = || crate::writer::WriterJob::no_flow_change(|_, _| {});
         for _ in 0..8 {
             tx.shared
                 .request(Control::PriorityJob(job()))
@@ -1178,7 +1207,7 @@ mod tests {
     #[test]
     fn priority_waiters_also_enter_in_fifo_order() {
         let tx = sender(8, usize::MAX);
-        let job = || Control::PriorityJob(crate::writer::WriterJob::new(|_, _| {}));
+        let job = || Control::PriorityJob(crate::writer::WriterJob::no_flow_change(|_, _| {}));
         for _ in 0..MAX_PRIORITY_JOBS {
             tx.shared.request(job()).expect("fill priority");
         }

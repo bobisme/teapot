@@ -21,6 +21,13 @@ expression: pretty(schema)
             "description": "Count the matching flows instead of listing them.",
             "type": "boolean"
           },
+          "fence": {
+            "description": "Internal request for a writer-ordered attach fence.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "fields": {
             "default": [],
             "description": "Columns to show in text (the global `--fields`); checked against the\nrow's fields.",
@@ -34,6 +41,15 @@ expression: pretty(schema)
             "description": "Filter terms (`host:api.example.com status:5xx`); every term must\nmatch. No filter lists every flow. The grammar is in this command's\nhelp.",
             "items": {
               "type": "string"
+            },
+            "type": "array"
+          },
+          "ids": {
+            "description": "Internal bounded lookup of current rows for these IDs.",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
             },
             "type": "array"
           },

@@ -120,11 +120,13 @@ impl FindingsHost for EngineCtx {
         let cx = super::writer::current_cx()?;
         let findings = self.findings.clone();
         crate::capture::writer_wait(&cx, self.capture.run_on_writer_async(move |conn, _, _, _| {
-            let (out, changed) = job(conn)?;
-            if changed && let Err(e) = findings.refresh_counts_from(conn) {
-                tracing::warn!(error = %e, "findings: the open counts were not refreshed after a change");
-            }
-            Ok(out)
+            let result = job(conn).map(|(out, changed)| {
+                if changed && let Err(e) = findings.refresh_counts_from(conn) {
+                    tracing::warn!(error = %e, "findings: the open counts were not refreshed after a change");
+                }
+                out
+            });
+            teapot_store::writer::WriterJobOutcome::no_flow_change(result)
         }))
             .await
             .map_err(|e| match e {

@@ -55,23 +55,30 @@ impl<S: BlobSink> Run<S> {
             .collect();
         let mut budget = LIVE_BYTES_PER_COMMIT;
         for key in due {
-            self.savepoint(|run| run.keep_piece(key, &mut budget))?;
+            let mut changed = false;
+            if self.savepoint(|run| {
+                changed = run.keep_piece(key, &mut budget)?;
+                Ok(())
+            })? && changed
+            {
+                self.changed_flows.insert(key.0);
+            }
         }
         Ok(())
     }
 
     /// One body's piece: the bytes captured since its last piece (the first
     /// piece even when empty), and the length seen so far.
-    fn keep_piece(&mut self, key: BodyKey, budget: &mut usize) -> Result<(), Fault> {
+    fn keep_piece(&mut self, key: BodyKey, budget: &mut usize) -> Result<bool, Fault> {
         let Some(state) = self.pending.get(&key).copied() else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(open) = self.sink.open_body(key, state.kept, *budget)? else {
-            return Ok(());
+            return Ok(false);
         };
         let first = state.pieces == 0;
         if open.bytes.is_empty() && !first && open.observed_len == state.observed {
-            return Ok(());
+            return Ok(false);
         }
         let (flow, kind) = key;
         let flow_id = super::apply::int(flow.0)?;
@@ -85,7 +92,7 @@ impl<S: BlobSink> Run<S> {
                 .optional()?;
             // No head yet: nothing to attach to; the next commit tries again
             // (and the body's end is rejected if it never comes).
-            let Some(id) = found else { return Ok(()) };
+            let Some(id) = found else { return Ok(false) };
             id
         };
         let mut pieces = state.pieces;
@@ -121,7 +128,7 @@ impl<S: BlobSink> Run<S> {
             entry.observed = open.observed_len;
             entry.message = Some(message);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Deletes the pieces of a body that has just been stored whole (same

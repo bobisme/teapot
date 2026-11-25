@@ -72,7 +72,9 @@ fn read<R: Send + 'static>(
     f: impl FnOnce(&mut teapot_store::annotate::Connection) -> R + Send + 'static,
 ) -> R {
     capture
-        .run_on_writer(move |conn, _, _, _| f(conn))
+        .run_on_writer(move |conn, _, _, _| {
+            teapot_store::writer::WriterJobOutcome::invalidated(f(conn))
+        })
         .expect("writer")
 }
 

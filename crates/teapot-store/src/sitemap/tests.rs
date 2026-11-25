@@ -616,7 +616,7 @@ fn keys_of_another_version_rebuild_the_site_map_from_the_first_flow() {
     // Fake tables built by another key version: a node under `s0-`, the
     // watermark at the end, so nothing would be folded again without the
     // version check.
-    let job = WriterJob::new(|conn: &mut Connection, _| {
+    let job = WriterJob::no_flow_change(|conn: &mut Connection, _| {
         conn.execute(
             "INSERT INTO sitemap_nodes (shape_key, scheme, host, port, method, template, count) \
              VALUES ('s0-00000000000000000000000000000000', 'https', 'old.example', 443, 'GET', \
@@ -1363,7 +1363,7 @@ fn a_busy_job_slot_is_waited_for() {
     store(&writer.sender(), &get("/x/1", 200));
     // Hold the writer in a job while the follower starts: its work waits.
     let (release, wait_release) = std::sync::mpsc::channel::<()>();
-    let job = WriterJob::new(move |_: &mut Connection, _| {
+    let job = WriterJob::no_flow_change(move |_: &mut Connection, _| {
         let _ = wait_release.recv_timeout(Duration::from_secs(30));
     });
     writer.request_job(job).map_err(|(e, _)| e).expect("job");
@@ -1419,7 +1419,7 @@ fn progress_waits_for_the_watermark_and_ends_false_when_the_follower_ends() {
         s.queued_records == 0 && s.oldest_uncommitted.is_none()
     });
     let (release, wait_release) = std::sync::mpsc::channel::<()>();
-    let job = WriterJob::new(move |_: &mut Connection, _| {
+    let job = WriterJob::no_flow_change(move |_: &mut Connection, _| {
         let _ = wait_release.recv_timeout(Duration::from_secs(30));
     });
     writer.request_job(job).map_err(|(e, _)| e).expect("job");

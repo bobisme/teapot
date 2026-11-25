@@ -191,7 +191,9 @@ impl ChargeLog for ChargeWriter {
             writer_wait(
                 cx,
                 self.capture.run_on_writer_async(move |conn, _, _, _| {
-                    store::charge(conn, &reference, &charge)
+                    teapot_store::writer::WriterJobOutcome::no_flow_change(store::charge(
+                        conn, &reference, &charge,
+                    ))
                 }),
             )
             .await
@@ -240,7 +242,13 @@ impl Ledger {
         let written = writer_wait(
             cx,
             ctx.capture.run_on_writer_async(move |conn, _, _, _| {
-                store::record_with(conn, &owned, &engine, at, &accounting)
+                teapot_store::writer::WriterJobOutcome::no_flow_change(store::record_with(
+                    conn,
+                    &owned,
+                    &engine,
+                    at,
+                    &accounting,
+                ))
             }),
         )
         .await
@@ -275,8 +283,9 @@ impl Ledger {
         let at = ns(self.clock.now_utc());
         writer_wait(
             cx,
-            self.capture
-                .run_on_writer_async(move |conn, _, _, _| job(conn, &reference, at)),
+            self.capture.run_on_writer_async(move |conn, _, _, _| {
+                teapot_store::writer::WriterJobOutcome::no_flow_change(job(conn, &reference, at))
+            }),
         )
         .await
         .map_err(|e| writer_error(&e, what))?

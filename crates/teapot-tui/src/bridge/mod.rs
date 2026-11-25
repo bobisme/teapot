@@ -53,7 +53,7 @@
 pub mod store;
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -115,6 +115,9 @@ struct Counters {
     malformed: AtomicU64,
     last_flow_id: AtomicU64,
     intercept_notices: AtomicU64,
+    snapshot_pages: AtomicU64,
+    max_snapshot_frame: AtomicU64,
+    change_batches: AtomicU64,
 }
 
 /// What the UI side and the feeds share.
@@ -124,6 +127,8 @@ struct Shared {
     raised: Condvar,
     snapshot: Mutex<Option<Box<dyn Snapshot>>>,
     closed: AtomicBool,
+    /// Zero when idle; otherwise the number loaded so far plus one.
+    loading: AtomicUsize,
     counters: Counters,
 }
 
@@ -177,6 +182,12 @@ pub struct BridgeStats {
     /// Intercept notices taken in (and gaps, which may have hidden some):
     /// when it moves, the UI reads the intercept queue again.
     pub intercept_notices: u64,
+    /// Snapshot pages received since this bridge started.
+    pub snapshot_pages: u64,
+    /// Largest snapshot server-frame payload, in bytes.
+    pub max_snapshot_frame: u64,
+    /// Bounded batches of changed IDs re-read from the engine.
+    pub change_batches: u64,
 }
 
 /// The UI's end of the bridge: owns the [`FlowView`] the flow table draws.
@@ -200,6 +211,12 @@ impl fmt::Debug for Bridge {
 }
 
 impl Bridge {
+    /// Number of snapshot rows loaded so far, or None when loading is idle.
+    #[must_use]
+    pub fn loading(&self) -> Option<usize> {
+        self.shared.loading.load(Ordering::Relaxed).checked_sub(1)
+    }
+
     /// A bridge whose store keeps `capacity` rows, and the feed that writes
     /// into it.
     #[must_use]
@@ -210,6 +227,7 @@ impl Bridge {
             raised: Condvar::new(),
             snapshot: Mutex::new(None),
             closed: AtomicBool::new(false),
+            loading: AtomicUsize::new(0),
             counters: Counters::default(),
         });
         let id = SUB_ID_BASE | NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -341,6 +359,9 @@ impl Shared {
             malformed: get(&c.malformed),
             last_flow_id: get(&c.last_flow_id),
             intercept_notices: get(&c.intercept_notices),
+            snapshot_pages: get(&c.snapshot_pages),
+            max_snapshot_frame: get(&c.max_snapshot_frame),
+            change_batches: get(&c.change_batches),
         }
     }
 }
@@ -390,6 +411,71 @@ impl fmt::Debug for Feed {
 }
 
 impl Feed {
+    /// Record one completed snapshot page and its largest frame payload.
+    pub fn snapshot_page(&self, frame_bytes: usize) {
+        self.shared
+            .counters
+            .snapshot_pages
+            .fetch_add(1, Ordering::Relaxed);
+        self.shared.counters.max_snapshot_frame.fetch_max(
+            u64::try_from(frame_bytes).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Count a stream gap which causes the attach protocol to restart.
+    pub fn source_gap(&self) {
+        self.shared
+            .counters
+            .source_gaps
+            .fetch_add(1, Ordering::Relaxed);
+        self.shared
+            .counters
+            .intercept_notices
+            .fetch_add(1, Ordering::Relaxed);
+        self.shared.bump();
+    }
+    /// Reconcile one bounded lookup batch under a single store lock.
+    pub fn apply_changes(&self, ids: &[u64], rows: Vec<FlowRow>) {
+        let mut remaining: std::collections::HashSet<_> = ids.iter().copied().collect();
+        let mut store = lock(&self.shared.store);
+        let rows = rows
+            .into_iter()
+            .map(|row| {
+                remaining.remove(&row.id);
+                Arc::new(row)
+            })
+            .collect();
+        store.remove_many(&remaining);
+        store.upsert_many(rows);
+        drop(store);
+        self.shared
+            .counters
+            .change_batches
+            .fetch_add(1, Ordering::Relaxed);
+        self.shared.bump();
+    }
+    /// Publish the current snapshot loading progress.
+    pub fn set_loading(&self, loaded: Option<usize>) {
+        self.shared
+            .loading
+            .store(loaded.map_or(0, |n| n.saturating_add(1)), Ordering::Relaxed);
+        self.shared.bump();
+    }
+
+    /// Apply the current row of a changed flow, including final rows.
+    pub fn upsert(&self, row: FlowRow) {
+        lock(&self.shared.store).upsert(Arc::new(row));
+        self.shared.bump();
+    }
+
+    /// Remove a flow that was deleted or no longer matches the filter.
+    pub fn remove(&self, id: u64) {
+        if lock(&self.shared.store).remove(id) {
+            self.shared.bump();
+        }
+    }
+
     /// Appends `rows` (oldest first) to the store and raises a Dirty.
     pub fn commit(&self, rows: Vec<FlowRow>) {
         self.commit_rows(rows.into_iter().map(Arc::new).collect());
@@ -493,6 +579,15 @@ impl Feed {
         self.shared.bump();
     }
 
+    /// Signal an intercept queue change when rows are maintained separately.
+    pub fn notice_intercept(&self) {
+        self.shared
+            .counters
+            .intercept_notices
+            .fetch_add(1, Ordering::Relaxed);
+        self.shared.bump();
+    }
+
     /// bn-2nmj: a `lead` item: flow `flow`'s row, if the store holds it, now
     /// says `has_lead`. Raises a Dirty only when a row changed.
     pub fn lead(&self, flow: u64, has_lead: bool) {
@@ -569,6 +664,8 @@ impl ItemSink for Feed {
             Ok(TailItem::Intercept(notice)) => self.intercept(notice),
             // bn-2nmj: a row's lead mark changed after it was sent.
             Ok(TailItem::Lead(lead)) => self.lead(lead.flow, lead.has_lead),
+            // The attach follower owns these protocol frames.
+            Ok(TailItem::Ready { .. } | TailItem::Change { .. } | TailItem::Fence { .. }) => {}
             Err(e) => {
                 self.shared
                     .counters

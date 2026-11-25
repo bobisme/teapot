@@ -327,51 +327,71 @@ fn raise_job(
     Option<&mut teapot_store::blob::BlobStore>,
     &teapot_store::backup::GcGate,
     u32,
-) -> Result<RaiseOutcome, store::LeadError>
+) -> teapot_store::writer::WriterJobOutcome<Result<RaiseOutcome, store::LeadError>>
 + Send
 + 'static {
     move |conn, _, _, _| {
-        let mut open = open_lead_count(conn)?;
-        let mut out = RaiseOutcome::default();
-        // bn-2nmj: flows newly linked to a lead that is open.
         let mut marked: Vec<FlowId> = Vec::new();
-        for nl in &news {
-            let existing = store::get_by_key(conn, &nl.key())?;
-            if existing.is_none() && open >= MAX_LEADS {
-                out.capped += 1;
-                continue;
+        let result = (|| {
+            let mut open = open_lead_count(conn)?;
+            let mut out = RaiseOutcome::default();
+            // bn-2nmj: flows newly linked to a lead that is open.
+            for nl in &news {
+                let existing = store::get_by_key(conn, &nl.key())?;
+                if existing.is_none() && open >= MAX_LEADS {
+                    out.capped += 1;
+                    continue;
+                }
+                let linked_before = match &existing {
+                    Some(row) => store::flows_of(conn, row.id)?,
+                    None => Vec::new(),
+                };
+                let raised = store::raise(conn, nl)?;
+                if raised.new {
+                    open += 1;
+                }
+                if existing
+                    .as_ref()
+                    .is_some_and(|lead| lead.state == teapot_core::findings::LeadState::Open)
+                    && raised.state != teapot_core::findings::LeadState::Open
+                {
+                    marked.extend(linked_before.iter().copied());
+                }
+                if raised.state == teapot_core::findings::LeadState::Open && raised.flows_linked > 0
+                {
+                    let start = marked.len();
+                    marked.extend(
+                        nl.flows
+                            .iter()
+                            .copied()
+                            .filter(|f| !linked_before.contains(f)),
+                    );
+                    let linked_after = store::flows_of(conn, raised.id)?;
+                    marked.truncate(start);
+                    marked.extend(
+                        linked_after
+                            .into_iter()
+                            .filter(|f| !linked_before.contains(f)),
+                    );
+                }
+                out.raised.push(raised);
             }
-            let linked_before = match &existing {
-                Some(row) => store::flows_of(conn, row.id)?,
-                None => Vec::new(),
-            };
-            let raised = store::raise(conn, nl)?;
-            if raised.new {
-                open += 1;
-            }
-            if raised.state == teapot_core::findings::LeadState::Open && raised.flows_linked > 0 {
-                marked.extend(
-                    store::flows_of(conn, raised.id)?
-                        .into_iter()
-                        .filter(|f| !linked_before.contains(f)),
-                );
-            }
-            out.raised.push(raised);
-        }
-        // The rule's rarity changed if a new endpoint appeared;
-        // re-rank every open lead of the rule.
-        let rule_leads = store::list(
-            conn,
-            &store::LeadQuery {
-                states: &[teapot_core::findings::LeadState::Open],
-                rule: Some(&rule),
-                limit: MAX_LEADS,
-                ..store::LeadQuery::default()
-            },
-        )?;
-        rerank_leads(conn, &rule_leads)?;
-        Leads::publish_lead_flows(&bus, marked);
-        Ok(out)
+            // The rule's rarity changed if a new endpoint appeared;
+            // re-rank every open lead of the rule.
+            let rule_leads = store::list(
+                conn,
+                &store::LeadQuery {
+                    states: &[teapot_core::findings::LeadState::Open],
+                    rule: Some(&rule),
+                    limit: MAX_LEADS,
+                    ..store::LeadQuery::default()
+                },
+            )?;
+            rerank_leads(conn, &rule_leads)?;
+            Ok(out)
+        })();
+        Leads::publish_lead_flows(&bus, marked.clone());
+        teapot_store::writer::WriterJobOutcome::changed(result, marked)
     }
 }
 
@@ -491,9 +511,12 @@ impl Leads {
     pub fn rerank(&self) -> Result<usize, LeadsError> {
         let n = self
             .capture
-            .run_on_writer(move |conn, _, _, _| -> Result<usize, store::LeadError> {
-                let leads = open_leads(conn)?;
-                rerank_leads(conn, &leads)
+            .run_on_writer(move |conn, _, _, _| {
+                let result = (|| -> Result<usize, store::LeadError> {
+                    let leads = open_leads(conn)?;
+                    rerank_leads(conn, &leads)
+                })();
+                teapot_store::writer::WriterJobOutcome::no_flow_change(result)
             })
             .map_err(|e| writer_error(&e))??;
         Ok(n)
@@ -546,26 +569,41 @@ impl Leads {
         Option<&mut BlobStore>,
         &GcGate,
         u32,
-    ) -> Result<store::Dismissed, store::LeadError>
-    + Send
+    ) -> teapot_store::writer::WriterJobOutcome<
+        Result<store::Dismissed, store::LeadError>,
+    > + Send
     + 'static {
         let at = self.clock.now_utc();
         let bus = self.bus.clone();
         move |conn, _, _, _| {
-            let lead = store::get(conn, id)?.ok_or(store::LeadError::NotFound(id))?;
-            let dismissal = Dismissal::of_lead(&lead, scope, reason, at);
-            // The flows of the leads hidden by this dismissal can lose their mark.
-            let before = open_leads(conn)?;
-            let done = store::dismiss(conn, &dismissal)?;
-            if done.hidden > 0 {
-                let after: Vec<i64> = open_leads(conn)?.iter().map(|l| l.id).collect();
-                let mut flows = Vec::new();
-                for hidden in before.iter().filter(|l| !after.contains(&l.id)) {
-                    flows.extend(store::flows_of(conn, hidden.id)?);
+            let mut flows = Vec::new();
+            let result = (|| {
+                let lead = store::get(conn, id)?.ok_or(store::LeadError::NotFound(id))?;
+                let dismissal = Dismissal::of_lead(&lead, scope, reason, at);
+                // The flows of the leads hidden by this dismissal can lose their mark.
+                let before = open_leads(conn)?;
+                let before_flows: Vec<_> = before
+                    .iter()
+                    .map(|lead| store::flows_of(conn, lead.id).map(|flows| (lead.id, flows)))
+                    .collect::<Result<_, _>>()?;
+                let done = store::dismiss(conn, &dismissal)?;
+                if done.hidden > 0 {
+                    // Preserve all candidates if a later read fails after commit.
+                    flows = before_flows
+                        .iter()
+                        .flat_map(|(_, flows)| flows.iter().copied())
+                        .collect();
+                    let after: Vec<i64> = open_leads(conn)?.iter().map(|l| l.id).collect();
+                    flows = before_flows
+                        .into_iter()
+                        .filter(|(id, _)| !after.contains(id))
+                        .flat_map(|(_, flows)| flows)
+                        .collect();
                 }
-                Self::publish_lead_flows(&bus, flows);
-            }
-            Ok(done)
+                Ok(done)
+            })();
+            Self::publish_lead_flows(&bus, flows.clone());
+            teapot_store::writer::WriterJobOutcome::changed(result, flows)
         }
     }
 
@@ -607,42 +645,47 @@ impl Leads {
         Option<&mut BlobStore>,
         &GcGate,
         u32,
-    ) -> Result<store::Promoted, store::LeadError>
-    + Send
+    ) -> teapot_store::writer::WriterJobOutcome<
+        Result<store::Promoted, store::LeadError>,
+    > + Send
     + 'static {
         let at = self.clock.now_utc();
         let bus = self.bus.clone();
         let recorder = self.recorder.clone();
         move |conn, _, _, _| {
-            let lead = store::get(conn, id)?.ok_or(store::LeadError::NotFound(id))?;
-            let flows = store::flows_of(conn, id)?;
-            let scheme = store::scheme_of(conn, id)?;
-            let finding = finding_of_lead(&lead, &flows, scheme);
-            let report = sfindings::Report {
-                finding: &finding,
-                job: None,
-                at,
-            };
-            let promoted = store::promote(conn, id, &report, note.as_deref())?;
-            if lead.state == teapot_core::findings::LeadState::Open {
-                Self::publish_lead_flows(&bus, flows);
-            }
-            let counts = recorder
-                .refresh_counts_from(conn)
-                .unwrap_or_else(|_| recorder.counts());
-            bus.publish_engine(EngineEvent::FindingRecorded {
-                id: promoted.finding.id,
-                new: promoted.finding.new,
-                severity: PROMOTED_SEVERITY,
-                counts,
-            });
-            tracing::debug!(
-                lead = id,
-                finding = promoted.finding.id,
-                new = promoted.finding.new,
-                "lead promoted"
-            );
-            Ok(promoted)
+            let mut changed = Vec::new();
+            let result = (|| {
+                let lead = store::get(conn, id)?.ok_or(store::LeadError::NotFound(id))?;
+                let flows = store::flows_of(conn, id)?;
+                let scheme = store::scheme_of(conn, id)?;
+                let finding = finding_of_lead(&lead, &flows, scheme);
+                let report = sfindings::Report {
+                    finding: &finding,
+                    job: None,
+                    at,
+                };
+                let promoted = store::promote(conn, id, &report, note.as_deref())?;
+                // Promotion also adds finding evidence, even for a non-open lead.
+                changed = flows;
+                let counts = recorder
+                    .refresh_counts_from(conn)
+                    .unwrap_or_else(|_| recorder.counts());
+                bus.publish_engine(EngineEvent::FindingRecorded {
+                    id: promoted.finding.id,
+                    new: promoted.finding.new,
+                    severity: PROMOTED_SEVERITY,
+                    counts,
+                });
+                tracing::debug!(
+                    lead = id,
+                    finding = promoted.finding.id,
+                    new = promoted.finding.new,
+                    "lead promoted"
+                );
+                Ok(promoted)
+            })();
+            Self::publish_lead_flows(&bus, changed.clone());
+            teapot_store::writer::WriterJobOutcome::changed(result, changed)
         }
     }
 
@@ -653,7 +696,9 @@ impl Leads {
     /// [`LeadsError`].
     pub fn get(&self, id: i64) -> Result<Option<LeadRow>, LeadsError> {
         self.capture
-            .run_on_writer(move |conn, _, _, _| store::get(conn, id))
+            .run_on_writer(move |conn, _, _, _| {
+                teapot_store::writer::WriterJobOutcome::no_flow_change(store::get(conn, id))
+            })
             .map_err(|e| writer_error(&e))?
             .map_err(|e| LeadsError::Store(e.to_string()))
     }
@@ -665,8 +710,9 @@ impl Leads {
     ) -> Result<Option<LeadRow>, LeadsError> {
         crate::capture::writer_wait(
             cx,
-            self.capture
-                .run_on_writer_async(move |conn, _, _, _| store::get(conn, id)),
+            self.capture.run_on_writer_async(move |conn, _, _, _| {
+                teapot_store::writer::WriterJobOutcome::no_flow_change(store::get(conn, id))
+            }),
         )
         .await
         .map_err(|e| writer_error(&e))?
@@ -681,7 +727,12 @@ impl Leads {
     pub fn list(&self, query: store::LeadQuery<'_>) -> Result<Vec<LeadRow>, LeadsError> {
         let owned = OwnedQuery::from(&query);
         self.capture
-            .run_on_writer(move |conn, _, _, _| store::list(conn, &owned.as_query()))
+            .run_on_writer(move |conn, _, _, _| {
+                teapot_store::writer::WriterJobOutcome::no_flow_change(store::list(
+                    conn,
+                    &owned.as_query(),
+                ))
+            })
             .map_err(|e| writer_error(&e))?
             .map_err(|e| LeadsError::Store(e.to_string()))
     }

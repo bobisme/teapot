@@ -466,6 +466,9 @@ fn list(ctx: &impl ProjectCtx, args: &FlowsListArgs) -> Result<Reply<FlowsListed
         .with_fix("teapot flows list --limit 50"));
     }
     let filter = parse_filter(&args.filter, "list")?;
+    if !args.ids.is_empty() {
+        return list_ids(ctx, args, &filter);
+    }
     let after = args
         .after
         .as_deref()
@@ -555,6 +558,33 @@ fn list(ctx: &impl ProjectCtx, args: &FlowsListArgs) -> Result<Reply<FlowsListed
         Some(advice) => reply.advise(advice),
         None => reply,
     })
+}
+
+fn list_ids(
+    ctx: &impl ProjectCtx,
+    args: &FlowsListArgs,
+    filter: &Filter,
+) -> Result<Reply<FlowsListed>, CommandError> {
+    if args.ids.len() > 64 || args.count || args.after.is_some() {
+        return Err(CommandError::usage(
+            reason::INVALID_ARGUMENTS,
+            "flow ID lookup accepts at most 64 IDs and no cursor or count",
+        ));
+    }
+    let reader = open_reader(ctx)?;
+    let tail = Tail::new(reader, &args.filter, filter, None);
+    let mut rows = Vec::new();
+    for id in &args.ids {
+        if tail
+            .reader
+            .matches_id(FlowId(*id), filter)
+            .map_err(query_error)?
+            && let Some(found) = tail.stored_row_unfiltered(FlowId(*id))?
+        {
+            rows.push(found);
+        }
+    }
+    Ok(Reply::new(FlowsListed::Rows(rows)))
 }
 
 /// bn-32pm: a filter that is one bare word matched nothing, and the word
@@ -1939,6 +1969,14 @@ enum Sent {
     Gone,
 }
 
+fn send_tail_gap(items: &mut impl TailOut, gap: TailGap) -> Sent {
+    if items.put(&TailItem::Gap(gap)) {
+        Sent::Ok
+    } else {
+        Sent::Gone
+    }
+}
+
 impl<'a> Tail<'a> {
     fn new(
         reader: FlowReader,
@@ -1999,7 +2037,18 @@ impl<'a> Tail<'a> {
                 return Ok(None);
             }
         }
-        let marked = self.reader.flow_in_scope(&flow);
+        self.row_for_flow(&flow, id)
+    }
+
+    fn stored_row_unfiltered(&self, id: FlowId) -> Result<Option<FlowRow>, CommandError> {
+        let Some(flow) = self.reader.get(id).map_err(query_error)? else {
+            return Ok(None);
+        };
+        self.row_for_flow(&flow, id)
+    }
+
+    fn row_for_flow(&self, flow: &Flow, id: FlowId) -> Result<Option<FlowRow>, CommandError> {
+        let marked = self.reader.flow_in_scope(flow);
         let Some(s) = summary_of(&self.reader, id)? else {
             return Ok(None);
         };
@@ -2026,6 +2075,15 @@ impl<'a> Tail<'a> {
         } else {
             Sent::Ok
         })
+    }
+
+    /// Send a committed key; the subscriber re-reads it in bounded batches.
+    fn change(seq: u64, id: FlowId, items: &mut impl TailOut) -> Sent {
+        if items.put(&TailItem::Change { seq, flow: id.0 }) {
+            Sent::Ok
+        } else {
+            Sent::Gone
+        }
     }
 
     /// The finished flows with IDs in `from..=to`, ascending, at most `cap`
@@ -2369,6 +2427,40 @@ pub(crate) async fn run_tail<S: TailSource>(
         };
         let sent = match item {
             Item::Event(event) => match event.kind {
+                EventKind::Flow(_) | EventKind::Engine(EngineEvent::LeadFlows { .. })
+                    if args.watch_changes =>
+                {
+                    Sent::Ok
+                }
+                EventKind::Engine(EngineEvent::FlowChanged { flows }) if args.watch_changes => {
+                    let mut sent = Sent::Ok;
+                    for id in flows {
+                        sent = Tail::change(event.seq, id, &mut items);
+                        if !matches!(sent, Sent::Ok) {
+                            break;
+                        }
+                    }
+                    sent
+                }
+                EventKind::Engine(EngineEvent::SnapshotFence { token }) if args.watch_changes => {
+                    if items.put(&TailItem::Fence {
+                        seq: event.seq,
+                        token,
+                    }) {
+                        Sent::Ok
+                    } else {
+                        Sent::Gone
+                    }
+                }
+                EventKind::Engine(EngineEvent::FlowReset) if args.watch_changes => send_tail_gap(
+                    &mut items,
+                    TailGap {
+                        missed: 1,
+                        first: None,
+                        last: None,
+                        command: None,
+                    },
+                ),
                 EventKind::Flow(FlowEvent {
                     flow: FlowRef::Stored(id),
                     transition: FlowTransition::Finished { .. },
@@ -2383,6 +2475,15 @@ pub(crate) async fn run_tail<S: TailSource>(
                 }
                 _ => Sent::Ok,
             },
+            Item::Gap(gap) if args.watch_changes => send_tail_gap(
+                &mut items,
+                TailGap {
+                    missed: gap.missed,
+                    first: gap.flows.map(|r| r.0.0),
+                    last: gap.flows.map(|r| r.1.0),
+                    command: None,
+                },
+            ),
             Item::Gap(gap) => match tail.gap(&gap, args.recover, &mut items)? {
                 Sent::Ok if args.intercept => Tail::intercept_missed(&mut items),
                 other => other,
@@ -2466,10 +2567,13 @@ async fn tail_live(
     scope: Option<Arc<Scope>>,
     queue: Option<&InterceptQueue>,
     args: FlowsTailArgs,
-    items: impl TailOut,
+    mut items: impl TailOut,
 ) -> Result<Reply<TailEnd>, CommandError> {
     let (filter, since) = tail_args(&args)?;
-    let mut subscription = bus.subscribe();
+    for writer in &writers {
+        bus.watch(writer);
+    }
+    let (mut subscription, watermark) = bus.subscribe_with_watermark(args.watch_changes);
     let held: Vec<InterceptEvent> = match queue {
         Some(queue) if args.intercept => queue
             .list()
@@ -2482,7 +2586,7 @@ async fn tail_live(
             .collect(),
         _ => Vec::new(),
     };
-    if since.is_some() || !held.is_empty() {
+    if since.is_some() || !held.is_empty() || args.watch_changes {
         for writer in &writers {
             committed_so_far(writer).await;
         }
@@ -2492,6 +2596,14 @@ async fn tail_live(
     // changed while the tail runs applies to the next `flows tail`.
     if let Some(scope) = scope {
         reader.set_scope(scope);
+    }
+    if args.watch_changes && !items.put(&TailItem::Ready { watermark }) {
+        return Ok(Reply::new(TailEnd {
+            recovered: 0,
+            gaps: 0,
+            ended: "client-gone".to_owned(),
+            last: None,
+        }));
     }
     run_tail(
         &mut subscription,
@@ -2601,7 +2713,21 @@ macro_rules! flows_handlers {
                 args: FlowsListArgs,
             ) -> impl Future<Output = Result<Reply<FlowsListed>, CommandError>> + Send {
                 async move {
+                    if args.fence.as_deref() == Some(teapot_api::commands::flows::ATTACH_CAPABILITY)
+                    {
+                        return Ok(
+                            Reply::new(FlowsListed::Rows(Vec::new())).advise(Advice::new(
+                                AdviceLevel::Info,
+                                "attach-protocol-v1",
+                                "bounded attach change feed is supported",
+                            )),
+                        );
+                    }
                     ctx.settled().await;
+                    if let Some(token) = args.fence.as_deref() {
+                        ctx.fence(token).await?;
+                        return Ok(Reply::new(FlowsListed::Rows(Vec::new())));
+                    }
                     list(ctx, &args)
                 }
             }
@@ -2638,6 +2764,7 @@ macro_rules! flows_handlers {
 /// batch window). Offline there is nothing to wait for.
 pub(crate) trait Settle {
     fn settled(&self) -> impl Future<Output = ()> + Send;
+    fn fence(&self, token: &str) -> impl Future<Output = Result<(), CommandError>> + Send;
 
     /// bn-y9m6: the store writers [`Settle::settled`] waits for (none
     /// offline).
@@ -2645,6 +2772,12 @@ pub(crate) trait Settle {
 }
 
 impl Settle for Offline {
+    fn fence(&self, _token: &str) -> impl Future<Output = Result<(), CommandError>> + Send {
+        ready(Err(CommandError::system(
+            "engine-unreachable",
+            "attach fences require a running engine",
+        )))
+    }
     fn settled(&self) -> impl Future<Output = ()> + Send {
         ready(())
     }
@@ -2655,6 +2788,46 @@ impl Settle for Offline {
 }
 
 impl Settle for EngineCtx {
+    fn fence(&self, token: &str) -> impl Future<Output = Result<(), CommandError>> + Send {
+        let token = token.to_owned();
+        let capture = self.capture.clone();
+        let bus = self.bus.clone();
+        async move {
+            if token.len() > 64 {
+                return Err(CommandError::usage(
+                    reason::INVALID_ARGUMENTS,
+                    "attach fence token is too long",
+                ));
+            }
+            let cx = super::writer::current_cx()?;
+            let writer_bus = bus.clone();
+            let writer_token = token.clone();
+            let result = crate::capture::writer_wait(
+                &cx,
+                capture.run_on_writer_async(move |_, _, _, _| {
+                    writer_bus.publish_engine(EngineEvent::SnapshotFence {
+                        token: writer_token,
+                    });
+                    teapot_store::writer::WriterJobOutcome::no_flow_change(())
+                }),
+            )
+            .await;
+            if let Err(error) = result {
+                for sender in capture.commit_senders() {
+                    committed_so_far(&sender).await;
+                }
+                if !capture.fence_if_failed(|| {
+                    bus.publish_engine(EngineEvent::SnapshotFence { token });
+                }) {
+                    return Err(CommandError::system(
+                        "writer-unavailable",
+                        error.to_string(),
+                    ));
+                }
+            }
+            Ok(())
+        }
+    }
     fn settled(&self) -> impl Future<Output = ()> + Send {
         let writers = self.writers();
         async move {

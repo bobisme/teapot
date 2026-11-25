@@ -683,6 +683,16 @@ impl Model for App {
         });
         let keys = self.keymap.footer(&[self.shell.context()]);
         self.shell.draw_frame(surface, &areas, &keys);
+        if self.shell.status().is_none()
+            && let Some(loaded) = self.bridge.loading()
+        {
+            surface.line(
+                areas.status,
+                &crate::render_backend::Line::from_spans(vec![crate::render_backend::Span::raw(
+                    format!(" loading flows: {loaded} rows"),
+                )]),
+            );
+        }
         // bn-2dne: "N hidden (noise)" and its key, right of the status line.
         crate::views::flows::noise::draw(self, surface, areas.status);
         if let Some(row) = offer_row {

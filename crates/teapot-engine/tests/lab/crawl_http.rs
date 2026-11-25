@@ -589,6 +589,7 @@ where
     capture
         .run_on_writer(|conn, _, _, _| {
             teapot_store::sessions::create(conn, &alice()).expect("create");
+            teapot_store::writer::WriterJobOutcome::no_flow_change(())
         })
         .expect("writer");
     let sessions = Sessions::new(clock.clone());

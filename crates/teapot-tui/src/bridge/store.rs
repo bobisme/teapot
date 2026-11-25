@@ -74,6 +74,8 @@ pub struct ViewStore {
     epoch: u64,
     /// Unfinished rows: flow id to sequence number (module docs).
     provisional: HashMap<u64, u64>,
+    /// All rows, for idempotent live updates of both final and provisional flows.
+    by_id: HashMap<u64, u64>,
     /// Bumped by each in-place change.
     changes: u64,
 }
@@ -89,6 +91,7 @@ impl ViewStore {
             first_seq: 0,
             epoch: 0,
             provisional: HashMap::new(),
+            by_id: HashMap::new(),
             changes: 0,
         }
     }
@@ -239,8 +242,12 @@ impl ViewStore {
             let first = self.first_seq;
             self.provisional.retain(|_, seq| *seq >= first);
         }
+        let first = self.first_seq;
+        self.by_id.retain(|_, seq| *seq >= first);
         let start = self.rows.len().saturating_sub(appended);
         for (i, row) in self.rows.iter().enumerate().skip(start) {
+            self.by_id
+                .insert(row.id, self.first_seq.saturating_add(i as u64));
             if !is_final(&row.state) {
                 self.provisional
                     .insert(row.id, self.first_seq.saturating_add(i as u64));
@@ -279,6 +286,102 @@ impl ViewStore {
         self.track(incoming);
     }
 
+    /// Applies a current row from a change stream, replacing any older row
+    /// for the same flow, including an already final row.
+    pub fn upsert(&mut self, row: Row) {
+        self.upsert_many(vec![row]);
+    }
+
+    /// Apply a bounded batch in flow-ID order and retain the newest `cap`
+    /// IDs. Trimming after each batch gives the same selected IDs regardless
+    /// of how the change stream divided or coalesced those updates.
+    pub fn upsert_many(&mut self, rows: Vec<Row>) {
+        let mut fresh = Vec::new();
+        for row in rows {
+            if let Some(i) = self.by_id.get(&row.id).and_then(|&seq| self.index(seq)) {
+                let seq = self.first_seq.saturating_add(i as u64);
+                if is_final(&row.state) {
+                    self.provisional.remove(&row.id);
+                } else {
+                    self.provisional.insert(row.id, seq);
+                }
+                if self.rows[i] != row {
+                    self.rows[i] = row;
+                    self.changes = self.changes.wrapping_add(1);
+                }
+            } else {
+                fresh.push(row);
+            }
+        }
+        if fresh.is_empty() {
+            return;
+        }
+        fresh.sort_by_key(|row| row.id);
+        fresh.dedup_by_key(|row| row.id);
+        if self.rows.last().is_none_or(|last| last.id < fresh[0].id) && fresh.len() <= self.cap {
+            let dropped = self
+                .rows
+                .len()
+                .saturating_add(fresh.len())
+                .saturating_sub(self.cap);
+            if dropped > 0 {
+                self.rows.drain(..dropped);
+                self.first_seq = self.first_seq.saturating_add(dropped as u64);
+            }
+            self.append(fresh);
+            return;
+        }
+        let old = std::mem::take(&mut self.rows);
+        let mut old = old.into_iter().peekable();
+        let mut fresh = fresh.into_iter().peekable();
+        let mut merged = Vec::new();
+        while old.peek().is_some() || fresh.peek().is_some() {
+            let take_old = match (old.peek(), fresh.peek()) {
+                (Some(a), Some(b)) => a.id < b.id,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if let Some(row) = if take_old { old.next() } else { fresh.next() } {
+                merged.push(row);
+            }
+        }
+        let dropped = merged.len().saturating_sub(self.cap);
+        self.rows = merged.into_iter().skip(dropped).collect();
+        self.first_seq = self.first_seq.saturating_add(dropped as u64);
+        self.epoch = self.epoch.wrapping_add(1);
+        self.by_id.clear();
+        self.provisional.clear();
+        self.track(self.rows.len());
+    }
+
+    /// Removes a flow no longer present or no longer matching the filter.
+    /// Removing from the middle changes sequence positions, so readers rebuild.
+    pub fn remove(&mut self, id: u64) -> bool {
+        let Some(i) = self.by_id.get(&id).and_then(|&seq| self.index(seq)) else {
+            return false;
+        };
+        self.rows.remove(i);
+        self.epoch = self.epoch.wrapping_add(1);
+        self.by_id.clear();
+        self.provisional.clear();
+        self.track(self.rows.len());
+        true
+    }
+
+    /// Remove many missing rows with a single compaction and index rebuild.
+    pub fn remove_many(&mut self, ids: &std::collections::HashSet<u64>) -> bool {
+        let before = self.rows.len();
+        self.rows.retain(|row| !ids.contains(&row.id));
+        if self.rows.len() == before {
+            return false;
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        self.by_id.clear();
+        self.provisional.clear();
+        self.track(self.rows.len());
+        true
+    }
+
     /// Replaces every row (a new filter, or a snapshot after the engine's
     /// stream had a gap), keeping the newest `capacity`. Readers see a new
     /// epoch; the new rows' sequence numbers follow the old ones.
@@ -286,6 +389,7 @@ impl ViewStore {
         let start = self.end_seq();
         self.rows.clear();
         self.provisional.clear();
+        self.by_id.clear();
         self.first_seq = start;
         self.epoch = self.epoch.wrapping_add(1);
         self.append(rows);
@@ -396,6 +500,69 @@ mod tests {
 
     fn states(s: &ViewStore) -> Vec<(u64, String)> {
         s.rows().iter().map(|r| (r.id, r.state.clone())).collect()
+    }
+
+    #[test]
+    fn live_insert_order_is_independent_of_coalescing_and_trimming() {
+        let mut early = ViewStore::new(4);
+        let mut coalesced = ViewStore::new(4);
+        for store in [&mut early, &mut coalesced] {
+            store.replace(vec![row(1), row(2), row(3), row(4)]);
+            store.remove(2);
+        }
+        early.upsert(row(5));
+        early.upsert(row(6));
+        early.upsert(row(5));
+        coalesced.upsert(row(6));
+        coalesced.upsert(row(5));
+        assert_eq!(ids(early.rows()), ids(coalesced.rows()));
+        assert_eq!(ids(early.rows()), [3, 4, 5, 6]);
+        early.upsert(row(7));
+        coalesced.upsert(row(7));
+        assert_eq!(ids(early.rows()), [4, 5, 6, 7]);
+        assert_eq!(ids(early.rows()), ids(coalesced.rows()));
+    }
+
+    #[test]
+    fn old_and_new_matches_at_capacity_select_the_same_ids_in_any_batch_order() {
+        let mut early = ViewStore::new(4);
+        let mut coalesced = ViewStore::new(4);
+        for store in [&mut early, &mut coalesced] {
+            store.replace(vec![row(3), row(4), row(5), row(6)]);
+        }
+        early.upsert(row(1));
+        early.upsert(row(7));
+        coalesced.upsert(row(7));
+        coalesced.upsert(row(1));
+        assert_eq!(ids(early.rows()), [4, 5, 6, 7]);
+        assert_eq!(ids(early.rows()), ids(coalesced.rows()));
+    }
+
+    #[test]
+    fn change_stream_upserts_final_rows_and_deletes_without_stale_indexes() {
+        let mut s = ViewStore::new(4);
+        let mut c = Cursor::default();
+        s.append(vec![row(1), row(2), row(3)]);
+        c.sync(&s);
+        let mut updated = FlowRow::clone(&row(2));
+        updated.path = Some("/updated".to_owned());
+        s.upsert(Arc::new(updated.clone()));
+        assert_eq!(ids(s.rows()), [1, 2, 3]);
+        assert_eq!(s.rows()[1].path.as_deref(), Some("/updated"));
+        assert!(c.sync(&s).changed);
+        s.upsert(Arc::new(updated));
+        assert_eq!(c.sync(&s), Synced::default());
+        assert!(s.remove(1));
+        assert!(!s.remove(1));
+        assert!(c.sync(&s).reloaded);
+        s.upsert(in_state(2, INTERCEPTED));
+        assert!(s.set_state(2, LIVE));
+        s.upsert(row(2));
+        assert!(!s.set_state(2, INTERCEPTED));
+        assert_eq!(ids(s.rows()), [2, 3]);
+        s.append((4..8).map(row).collect());
+        s.upsert(row(2));
+        assert_eq!(s.rows().iter().filter(|r| r.id == 2).count(), 0);
     }
 
     #[test]

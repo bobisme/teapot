@@ -596,6 +596,7 @@ impl Writer {
             pending: BTreeMap::new(),
             uncommitted: 0,
             uncommitted_bytes: 0,
+            changed_flows: std::collections::BTreeSet::new(),
             guard: supervision.guard,
             noise: supervision.noise,
             late_logged: std::collections::BTreeSet::new(),
@@ -917,13 +918,72 @@ impl Drop for ControlGuard {
     }
 }
 
-type JobFn = dyn FnOnce(&mut Connection, Option<&mut BlobStore>) + Send;
+/// A writer job's value and the flow IDs changed by its committed work.
+pub struct WriterJobOutcome<T> {
+    /// The value returned to the caller.
+    pub value: T,
+    /// IDs to re-read; a missing row represents a deletion.
+    pub changes: Vec<teapot_core::flow::FlowId>,
+    /// A committed change cannot be represented by an exact bounded key set.
+    pub invalidate: bool,
+}
+
+impl<T> WriterJobOutcome<T> {
+    /// A job that cannot affect flows or their filter membership.
+    pub const fn no_flow_change(value: T) -> Self {
+        Self {
+            value,
+            changes: Vec::new(),
+            invalidate: false,
+        }
+    }
+
+    /// A job with the exact affected flow IDs.
+    pub const fn changed(value: T, changes: Vec<teapot_core::flow::FlowId>) -> Self {
+        Self {
+            value,
+            changes,
+            invalidate: false,
+        }
+    }
+
+    /// Force subscribers to reload when the affected keys cannot be known.
+    pub const fn invalidated(value: T) -> Self {
+        Self {
+            value,
+            changes: Vec::new(),
+            invalidate: true,
+        }
+    }
+}
+
+type JobFn = dyn FnOnce(&mut Connection, Option<&mut BlobStore>) -> WriterJobOutcome<()> + Send;
 
 impl WriterJob {
-    /// Wraps `job`.
+    /// Wraps a job that explicitly reports its committed flow changes.
+    /// An old unannotated closure is rejected at compile time:
+    ///
+    /// ```compile_fail
+    /// use teapot_store::writer::WriterJob;
+    /// let _ = WriterJob::new(|_, _| {});
+    /// ```
     #[must_use]
-    pub fn new(job: impl FnOnce(&mut Connection, Option<&mut BlobStore>) + Send + 'static) -> Self {
+    pub fn new(
+        job: impl FnOnce(&mut Connection, Option<&mut BlobStore>) -> WriterJobOutcome<()>
+        + Send
+        + 'static,
+    ) -> Self {
         Self(Box::new(job))
+    }
+
+    /// Construct a job explicitly known not to affect flow rows or filters.
+    pub fn no_flow_change(
+        job: impl FnOnce(&mut Connection, Option<&mut BlobStore>) + Send + 'static,
+    ) -> Self {
+        Self::new(move |conn, blobs| {
+            job(conn, blobs);
+            WriterJobOutcome::no_flow_change(())
+        })
     }
 }
 
@@ -1040,6 +1100,8 @@ struct Run<S> {
     uncommitted: u64,
     /// Their queue cost in bytes, for the budget guard.
     uncommitted_bytes: u64,
+    /// Flow IDs changed by accepted records in the current transaction.
+    changed_flows: std::collections::BTreeSet<teapot_core::flow::FlowId>,
     /// The budget guard (bn-ndu), when supervised.
     guard: Option<Arc<BudgetGuard>>,
     /// Where noise classes come from (bn-272e).
@@ -1107,7 +1169,11 @@ impl<S: BlobSink> Run<S> {
                 });
             }
             Control::Job(job) | Control::PriorityJob(job) => {
-                (job.0)(&mut self.conn, self.sink.blob_store());
+                let outcome = (job.0)(&mut self.conn, self.sink.blob_store());
+                self.shared.notify_flow_changes(&outcome.changes);
+                if outcome.invalidate {
+                    self.shared.notify_flow_reset();
+                }
             }
             Control::Index { batch, reply } => {
                 let started = Instant::now();
@@ -1222,7 +1288,9 @@ impl<S: BlobSink> Run<S> {
             self.transaction(|run| {
                 let keys: Vec<BodyKey> = run.pending.keys().copied().collect();
                 for key in keys {
-                    run.savepoint(|run| run.close_interrupted(key, None))?;
+                    if run.savepoint(|run| run.close_interrupted(key, None))? {
+                        run.changed_flows.insert(key.0);
+                    }
                 }
                 Ok(())
             })?;
@@ -1298,6 +1366,7 @@ impl<S: BlobSink> Run<S> {
         if out.is_err() {
             self.uncommitted = 0;
             self.uncommitted_bytes = 0;
+            self.changed_flows.clear();
             self.sink.unstage(0);
         }
         if out.is_err() && !self.conn.is_autocommit() {
@@ -1316,6 +1385,10 @@ impl<S: BlobSink> Run<S> {
         c.max_commit_us.fetch_max(micros, Ordering::Relaxed);
         c.committed_batches.fetch_add(1, Ordering::Relaxed);
         self.shared.committed();
+        let changes: Vec<_> = std::mem::take(&mut self.changed_flows)
+            .into_iter()
+            .collect();
+        self.shared.notify_flow_changes(&changes);
     }
 
     fn retry_busy(&self, sql: &str) -> Result<(), WriteError> {
@@ -1413,8 +1486,15 @@ impl<S: BlobSink> Run<S> {
     fn apply_queued(&mut self, queued: Queued) -> Result<(), WriteError> {
         self.uncommitted_bytes = self.uncommitted_bytes.saturating_add(queued.cost as u64);
         let item = queued.item;
+        let flow = match &item {
+            crate::queue::Item::Start(id, _) => Some(*id),
+            crate::queue::Item::Record(record) => record.flow(),
+        };
         if self.savepoint(|run| run.apply(item))? {
             self.uncommitted += 1;
+            if let Some(flow) = flow {
+                self.changed_flows.insert(flow);
+            }
         }
         Ok(())
     }

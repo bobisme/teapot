@@ -582,6 +582,58 @@ fn a_slow_client_is_told_about_the_gap() {
 }
 
 #[test]
+fn a_final_burst_reports_its_gap_while_the_stream_remains_open() {
+    let f = fixture(PROJECT);
+    let config = ServerConfig {
+        max_queued_items: 1024,
+        ..ServerConfig::default()
+    };
+    let engine = Engine::start(&f.paths, PROJECT, "inst-1", config);
+    let mut raw = Raw::open(f.paths.socket());
+    raw.hello();
+    raw.request(
+        1,
+        "test.tail",
+        json!({"count": 100_000, "hang": true}),
+        Confirmation::None,
+    );
+    let mut items = 0u64;
+    loop {
+        match raw.recv().expect("frame") {
+            ServerFrame::Item { .. } => items += 1,
+            ServerFrame::Gap { dropped, .. } => {
+                assert!(dropped > 0);
+                assert_eq!(items + dropped, 100_000);
+                break;
+            }
+            other => panic!("unexpected frame before gap: {other:?}"),
+        }
+    }
+    drop(raw);
+    drop(engine);
+}
+
+#[test]
+fn a_single_oversized_item_wakes_the_idle_stream_with_a_gap() {
+    let f = fixture(PROJECT);
+    let engine = Engine::start(&f.paths, PROJECT, "inst-1", ServerConfig::default());
+    let mut raw = Raw::open(f.paths.socket());
+    raw.hello();
+    raw.request(
+        1,
+        "test.tail",
+        json!({"count": 1, "pad": MAX_SERVER_FRAME + 1, "hang": true}),
+        Confirmation::None,
+    );
+    assert!(matches!(
+        raw.recv(),
+        Some(ServerFrame::Gap { dropped: 1, .. })
+    ));
+    drop(raw);
+    drop(engine);
+}
+
+#[test]
 fn hostile_frames_close_only_that_connection() {
     let f = fixture(PROJECT);
     let engine = Engine::start(&f.paths, PROJECT, "inst-1", ServerConfig::default());
