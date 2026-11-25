@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use teapot_api::commands::authz_compare::{AuthzCompared, ClassCounts, Methods};
 use teapot_api::commands::flows::FlowRow;
 use teapot_api::commands::leads::{
     LeadDetail, LeadDismissal, LeadDismissed, LeadEndpoint, LeadListRow, LeadPoint, LeadsListed,
@@ -54,6 +55,7 @@ struct Engine {
     refuse: std::collections::BTreeMap<String, CommandError>,
     /// The advice `leads list` carries (the lead-rules advice of bn-3li3).
     list_advice: Vec<Advice>,
+    comparison: Option<AuthzCompared>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -258,6 +260,11 @@ impl Engine {
                 self.show(id)
             }
             "leads.dismiss" => Ok(self.dismiss(&call.args)),
+            "authz.compare" => Ok(Envelope {
+                key: "comparison".into(),
+                advice: vec![Advice::next("teapot jobs list")],
+                ..envelope(to_value!(self.comparison.as_ref().expect("a comparison")))
+            }),
             "flows.list" => Ok(envelope(if call.args["count"] == json!(true) {
                 json!({"matched": 0, "at_most": 0, "complete": true})
             } else {
@@ -622,6 +629,72 @@ fn enter_puts_the_follow_up_on_the_command_line_and_does_not_run_it() {
         fake.calls("flows.show")[0].args.to_string().contains("42"),
         "{:?}",
         fake.calls("flows.show")
+    );
+}
+
+#[test]
+fn an_authz_follow_up_without_a_reference_explains_why_it_cannot_send() {
+    let fake = Fake::default();
+    fake.with(|e| {
+        e.rows.push(lead(
+            22,
+            "lead.admin-path",
+            5,
+            5.0,
+            "GET",
+            "/administrator",
+            None,
+            Some("teapot authz compare host:shop.test path:/administrator --sessions anon"),
+        ));
+        e.comparison = Some(AuthzCompared {
+            job: Some(12),
+            state: "running".to_owned(),
+            dry_run: false,
+            sessions: vec!["anon".to_owned()],
+            reference: None,
+            methods: Methods::Get,
+            matched: 6,
+            flows: 1,
+            not_taken: 0,
+            skipped_state_changing: 0,
+            skipped_no_reference: 1,
+            state_changing_per_session: 0,
+            units: 0,
+            units_left: None,
+            max_requests: 10_000,
+            within_ceiling: None,
+            sent: 0,
+            counts: ClassCounts::default(),
+            summary: "0 same, 0 different, 0 denied, 0 blocked, 0 skipped".to_owned(),
+            rows: Vec::new(),
+        });
+    });
+
+    let (mut sim, _feed) = opened(&fake);
+    key(&mut sim, KeyCode::Enter);
+    assert_eq!(sim.model().overlays().top(), Some("command"));
+    assert_eq!(fake.calls("authz.compare").len(), 0);
+    key(&mut sim, KeyCode::Enter);
+    assert_eq!(fake.calls("authz.compare").len(), 1);
+    assert_eq!(sim.model().overlays().top(), Some("result"));
+
+    let screen = sim.screen(SMALL.0, SMALL.1);
+    for text in [
+        "No requests to send",
+        "no reference session",
+        "with a named session",
+        "Enter full result",
+    ] {
+        assert!(screen.contains(text), "{}", screen.text());
+    }
+    assert!(!screen.contains("skipped_no_reference"));
+
+    key(&mut sim, KeyCode::Enter);
+    let screen = sim.screen(LARGE.0, LARGE.1);
+    assert!(
+        screen.contains("\"skipped_no_reference\": 1"),
+        "{}",
+        screen.text()
     );
 }
 

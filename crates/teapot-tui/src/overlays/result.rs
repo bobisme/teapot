@@ -18,6 +18,8 @@
 //! bn-29ty: the result of `crawl start`, `crawl status` and `crawl stop` is
 //! shown as one summary line first ([`crawl_line`]); Enter then shows the
 //! whole result, and the next step is `n` (or Enter again once it is shown).
+//! Comparisons that lack a reference for every selected flow also show
+//! their explanation before the full result (bn-nqg1).
 //! A command sent with `--wait` shows a [`waiting`] note until it answers
 //! (bn-f6h6: the wait takes in its own answer and closes its note). An
 //! advice whose message is its own command (a `next`) is printed once.
@@ -28,7 +30,7 @@ pub mod waiting;
 
 use std::cell::Cell;
 
-use teapot_api::commands::crawl::CrawlReport;
+use teapot_api::commands::{authz_compare, crawl::CrawlReport};
 use teapot_api::registry::{Advice, Confirmation, Exit, default_command, reason};
 
 use super::command_line::Request;
@@ -102,6 +104,13 @@ fn crawl_line(command: &str, value: &serde_json::Value) -> Option<String> {
     ))
 }
 
+fn authz_missing_reference(command: &str, value: &serde_json::Value) -> bool {
+    command == authz_compare::NAME
+        && value["flows"]
+            .as_u64()
+            .is_some_and(|flows| flows > 0 && value["skipped_no_reference"].as_u64() == Some(flows))
+}
+
 /// The result of one command, on the overlay stack.
 #[derive(Debug)]
 pub struct ResultView {
@@ -152,8 +161,18 @@ impl ResultView {
                         Role::Muted,
                     ));
                 }
-                if let Some(line) = crawl_line(&done.call.command, &envelope.value) {
-                    lines.push((line, Role::Text));
+                let summary = if authz_missing_reference(&done.call.command, &envelope.value) {
+                    Some((
+                        "No requests to send. The selected flows have no reference session. \
+                         Capture a matching request with a named session and retry."
+                            .to_owned(),
+                        Role::Warning,
+                    ))
+                } else {
+                    crawl_line(&done.call.command, &envelope.value).map(|line| (line, Role::Text))
+                };
+                if let Some(line) = summary {
+                    lines.push(line);
                     held = Some((lines.len(), body));
                 } else {
                     lines.extend(body);

@@ -10,16 +10,18 @@ use teapot_api::commands::findings::{FindingDetail, FindingListRow, MAX_EVIDENCE
 
 use super::{
     FindingsView, Focus, LIST_PANE, LIST_ROW, ListLine, MAX_LINKS, MAX_TEXT_CHARS, MAX_TEXT_LINES,
-    SEVERITIES, Section,
+    SEVERITIES, Section, StateFilter,
 };
 use crate::app::App;
-use crate::render_backend::grid::fit;
+use crate::render_backend::grid::{fit, wrap_escaped};
 use crate::render_backend::{Line, Rect, Role, Span, Surface};
 
 /// Characters of target text looked at for a question.
 const QUESTION_CHARS: usize = 200;
 /// Characters of an evidence note or a detail value shown on its line.
 const NOTE_CHARS: usize = 160;
+/// How far nested note metadata is expanded.
+const NOTE_DEPTH: usize = 3;
 /// Most entries of the check's own detail shown.
 const MAX_DETAIL_ENTRIES: usize = 12;
 /// Width from which the detail pane sits beside the list.
@@ -73,61 +75,48 @@ fn severity_role(severity: &str) -> Role {
     }
 }
 
-/// A JSON value on one line, cut to [`NOTE_CHARS`] characters.
-fn value_text(value: &Value) -> String {
+/// Flatten note metadata to plain text, with depth and size bounds on nested values.
+fn value_text(value: &Value, depth: usize) -> String {
     let text = match value {
-        Value::Null => String::new(),
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
+        Value::String(s) => return s.chars().take(NOTE_CHARS).collect(),
+        Value::Array(items) if depth > 0 => items
+            .iter()
+            .take(MAX_DETAIL_ENTRIES)
+            .map(|item| value_text(item, depth - 1))
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join(", "),
+        Value::Object(fields) if depth > 0 => fields
+            .iter()
+            .take(MAX_DETAIL_ENTRIES)
+            .filter_map(|(key, value)| {
+                let text = value_text(value, depth - 1);
+                (!text.is_empty()).then(|| {
+                    let key: String = key.chars().take(NOTE_CHARS).collect();
+                    format!("{key}: {text}")
+                })
+            })
+            .collect::<Vec<_>>()
+            .join(" · "),
+        Value::Null | Value::Array(_) | Value::Object(_) => String::new(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
     };
     text.chars().take(NOTE_CHARS).collect()
 }
 
-/// `text` as lines of at most `width` characters, broken at blanks where it
-/// can; at most [`MAX_TEXT_LINES`] lines read from [`MAX_TEXT_CHARS`]
-/// characters.
-fn wrap(text: &str, width: usize, out: &mut Vec<String>) {
-    let width = width.max(8);
-    let start = out.len();
+/// `text` wrapped at display columns, with bounds on input and output.
+fn wrap(text: &str, width: usize) -> Vec<String> {
     let bounded: String = text.chars().take(MAX_TEXT_CHARS).collect();
-    for source in bounded.split('\n') {
-        let mut cur = String::new();
-        let mut n = 0;
-        for word in source.split(' ') {
-            let len = word.chars().count();
-            if n > 0 && n + 1 + len > width {
-                out.push(std::mem::take(&mut cur));
-                n = 0;
-            }
-            if len > width {
-                let chars: Vec<char> = word.chars().collect();
-                for chunk in chars.chunks(width) {
-                    if n > 0 {
-                        out.push(std::mem::take(&mut cur));
-                    }
-                    cur = chunk.iter().collect();
-                    n = chunk.len();
-                    if n == width {
-                        out.push(std::mem::take(&mut cur));
-                        n = 0;
-                    }
-                }
-                continue;
-            }
-            if n > 0 {
-                cur.push(' ');
-                n += 1;
-            }
-            cur.push_str(word);
-            n += len;
-        }
-        out.push(cur);
-        if out.len() - start >= MAX_TEXT_LINES {
-            out.truncate(start + MAX_TEXT_LINES);
-            out.push("…".to_owned());
-            return;
-        }
+    let mut lines: Vec<_> = bounded
+        .split('\n')
+        .flat_map(|source| wrap_escaped(source, width.max(1)))
+        .take(MAX_TEXT_LINES + 1)
+        .collect();
+    if let Some(overflow) = lines.get_mut(MAX_TEXT_LINES) {
+        "…".clone_into(overflow);
     }
+    lines
 }
 
 /// One line of the detail pane.
@@ -155,10 +144,9 @@ fn section(lines: &mut Vec<DLine>, title: &str) {
 }
 
 fn text_lines(lines: &mut Vec<DLine>, text: &str, width: usize) {
-    let mut wrapped = Vec::new();
-    wrap(text, width.saturating_sub(2), &mut wrapped);
+    // Two columns here and the outer margin added by draw_detail.
     lines.extend(
-        wrapped
+        wrap(text, width.saturating_sub(3))
             .into_iter()
             .map(|l| DLine::plain(format!("  {l}"), Role::Text)),
     );
@@ -170,7 +158,8 @@ fn point_text(d: &FindingDetail) -> String {
         || "point: the endpoint as a whole".to_owned(),
         |p| {
             let mut text = format!("point: {}", p.name.as_deref().unwrap_or(&p.id));
-            let place: Vec<&str> = [p.location.as_deref(), p.class.as_deref()]
+            let class = p.class.as_deref().filter(|_| p.class != p.location);
+            let place: Vec<&str> = [p.location.as_deref(), class]
                 .into_iter()
                 .flatten()
                 .collect();
@@ -253,8 +242,12 @@ fn reproduction_lines(d: &FindingDetail, lines: &mut Vec<DLine>) {
             link: Some(0),
         });
     }
-    if let Some(note) = r.note.as_ref().map(value_text).filter(|n| !n.is_empty()) {
-        lines.push(DLine::plain(format!("  note: {note}"), Role::Muted));
+    if let Some(value) = &r.note {
+        let note = value_text(value, NOTE_DEPTH);
+        if !note.is_empty() {
+            let label = if value.is_object() { "" } else { "note: " };
+            lines.push(DLine::plain(format!("  {label}{note}"), Role::Muted));
+        }
     }
     lines.push(DLine::plain(
         format!(
@@ -289,7 +282,7 @@ fn evidence_lines(d: &FindingDetail, lines: &mut Vec<DLine>) {
         ),
     );
     for e in d.evidence.iter().take(MAX_EVIDENCE) {
-        let note = value_text(&e.note);
+        let note = value_text(&e.note, NOTE_DEPTH);
         let note = if note.is_empty() {
             String::new()
         } else {
@@ -338,7 +331,7 @@ fn detail_lines(d: &FindingDetail, width: usize) -> Vec<DLine> {
         section(&mut lines, "Details");
         for (key, value) in map.iter().take(MAX_DETAIL_ENTRIES) {
             lines.push(DLine::plain(
-                format!("  {key}: {}", value_text(value)),
+                format!("  {key}: {}", value_text(value, NOTE_DEPTH)),
                 Role::Text,
             ));
         }
@@ -353,35 +346,43 @@ fn muted(surface: &mut Surface<'_, '_>, area: Rect, text: &str, role: Role) {
     );
 }
 
-const fn row_cols(width: usize) -> (usize, usize, usize, usize) {
-    // id, confidence, check, group
-    if width < 70 {
-        (6, 0, 16, 3)
-    } else {
-        (7, 9, 22, 4)
+fn row_text(row: &FindingListRow, width: usize, show_state: bool) -> String {
+    let check_column: usize = if width < 70 { 16 } else { 22 };
+    let check_max = if width < 70 { 16 } else { 30 };
+    let id = format!("#{}", row.id);
+    let mut out = format!(" {} ", fit(&id, if width < 70 { 6 } else { 7 }, None));
+    if show_state {
+        let _ = write!(out, "{} ", fit(&row.state, 9, None));
     }
-}
-
-fn row_text(row: &FindingListRow, width: usize) -> String {
-    let (id_w, conf_w, check_w, group_w) = row_cols(width);
-    let mut out = String::from(" ");
-    out.push_str(&fit(&format!("#{}", row.id), id_w, None));
-    out.push(' ');
-    if conf_w > 0 {
-        out.push_str(&fit(&row.confidence, conf_w, None));
-        out.push(' ');
+    if width >= 70 && (!show_state || width >= 90) {
+        let _ = write!(out, "{} ", fit(&row.confidence, 9, None));
     }
-    out.push_str(&fit(&row.check, check_w, None));
-    out.push(' ');
     let group = if row.findings > 1 {
-        format!("×{}", row.findings)
+        format!("{} ", words(&format!("×{}", row.findings), 4))
     } else {
         String::new()
     };
-    out.push_str(&fit(&group, group_w, None));
-    out.push(' ');
-    let point = row.point.as_deref().map_or_default(|p| format!(" {p}"));
-    let _ = write!(out, "{} {}{}{point}", row.method, row.host, row.path);
+    // Reserve the point before fitting the endpoint so a long path cannot hide it.
+    let point = row.point.as_deref().map_or_else(String::new, |point| {
+        format!(" {}", words(point, width / if width < 45 { 8 } else { 4 }))
+    });
+    let used = Span::raw(out.as_str()).width()
+        + Span::raw(group.as_str()).width()
+        + Span::raw(point.as_str()).width();
+    let room = width.saturating_sub(used + 2);
+    let method = words(&row.method, room.saturating_sub(2).min(8));
+    let room = room - Span::raw(method.as_str()).width();
+    let check = words(&row.check, check_max.min(room.saturating_sub(1)));
+    let check_width = Span::raw(check.as_str()).width();
+    let endpoint = words(&format!("{}{}", row.host, row.path), room - check_width);
+    // Align short checks with room to spare. Give that padding to longer endpoints.
+    let padding = (room - check_width - Span::raw(endpoint.as_str()).width())
+        .min(check_column.saturating_sub(check_width));
+    let _ = write!(
+        out,
+        "{check}{:padding$} {group}{method} {endpoint}{point}",
+        ""
+    );
     out
 }
 
@@ -400,7 +401,14 @@ impl FindingsView {
                 }
                 (text, severity_role(SEVERITIES[s]))
             }
-            ListLine::Row(s, i) => (row_text(&self.sections[s].rows[i], width), Role::Text),
+            ListLine::Row(s, i) => (
+                row_text(
+                    &self.sections[s].rows[i],
+                    width,
+                    self.state == StateFilter::All,
+                ),
+                Role::Text,
+            ),
             ListLine::More(s) => {
                 let section = &self.sections[s];
                 let text = if section.loading {
@@ -468,12 +476,7 @@ impl FindingsView {
                     Role::Muted,
                 ),
             };
-            let mut wrapped = Vec::new();
-            wrap(
-                &text,
-                usize::from(area.width).saturating_sub(1),
-                &mut wrapped,
-            );
+            let wrapped = wrap(&text, usize::from(area.width).saturating_sub(1));
             for (i, line) in wrapped.iter().take(fits).enumerate() {
                 let y = u16::try_from(i).unwrap_or(0);
                 muted(surface, area.row(y), line, role);

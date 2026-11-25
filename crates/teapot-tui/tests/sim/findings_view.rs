@@ -22,6 +22,8 @@
 //! periodic re-read keeping the selection; the keys that reach the view.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read as _, Write as _};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -401,6 +403,33 @@ fn shop(fake: &Fake) {
     });
 }
 
+/// The narrow findings rows and their metadata from the M5 exit report.
+fn exit_findings(fake: &Fake) {
+    fake.with(|e| {
+        e.rows = vec![
+            row(29, "high", "disclosure.secret-github-token", "GET",
+                "/app/passive/disclosure/secret", None, 1),
+            row(42, "high", "cmdi.time", "GET", "/app/vuln/cmd/ping", Some("host"), 2),
+            row(43, "high", "cmdi.time", "POST", "/app/vuln/cmd/ping", Some("$.host"), 1),
+        ];
+        for row in &mut e.rows {
+            row["host"] = json!("127.0.0.1");
+        }
+        e.rows[1]["state"] = json!("fixed");
+        e.rows[2]["state"] = json!("dismissed");
+        let mut d = detail(&e.rows[1], 42, &[12310, 12311]);
+        d["point"]["class"] = json!("query");
+        d["remediation"] = json!("Do not concatenate input into a shell command. Invoke the program directly with an argument vector and validate the argument against an allowlist.");
+        d["reproduction"] = json!({"state": "not-minimised", "flow": null,
+            "note": {"reason": "no-condition"}, "verify": "reproduces",
+            "verified_at": "2026-11-23T04:52:20.135338824Z"});
+        d["evidence"][0]["role"] = json!("control");
+        d["evidence"][0]["note"] = json!({});
+        d["evidence"][1]["note"] = json!({"session": "alice", "status": 200});
+        e.details.insert(42, d);
+    });
+}
+
 fn flow_row(id: u64) -> teapot_api::commands::flows::FlowRow {
     serde_json::from_value(json!({
         "id": id, "state": "complete", "started_at": "2026-11-20T10:00:00Z",
@@ -529,6 +558,171 @@ fn the_detail_pane_has_the_finding_in_words() {
     assert!(words.contains("baseline flow 40"), "{words}");
     assert!(words.contains("payload: <script>1</script>"), "{words}");
     assert_snapshot("findings_detail_80x24", &sim.screen(SMALL.0, SMALL.1));
+}
+
+#[test]
+fn all_rows_show_state_and_keep_the_point_at_eighty_columns() {
+    let fake = Fake::default();
+    exit_findings(&fake);
+    let (mut sim, _feed) = opened(&fake);
+    sim.key(Key::char('s'));
+    sim.key(Key::char('s'));
+    let screen = sim.screen(SMALL.0, SMALL.1);
+    for (id, state, point) in [
+        (29, "open", ""),
+        (42, "fixed", "host"),
+        (43, "dismissed", "$.host"),
+    ] {
+        let prefix = format!("#{id} ");
+        let (_, y) = screen.find(&prefix).expect("finding row");
+        let row = screen.row(y);
+        assert!(
+            row.contains(state),
+            "state missing from {row}\n{}",
+            screen.text()
+        );
+        assert!(row.trim_end().ends_with(point), "point missing from {row}");
+    }
+    assert_snapshot("findings_all_80x24", &screen);
+    let screen = sim.screen(100, 40);
+    let (_, y) = screen.find("#29 ").expect("finding row");
+    assert!(
+        screen.row(y).contains("disclosure.secret-github-token"),
+        "{}",
+        screen.row(y)
+    );
+}
+
+#[test]
+fn detail_formats_metadata_deduplicates_the_point_and_wraps_remediation() {
+    let fake = Fake::default();
+    exit_findings(&fake);
+    let (mut sim, _feed) = opened(&fake);
+    sim.key(Key::char('s'));
+    sim.key(Key::char('s'));
+    key(&mut sim, KeyCode::Down);
+    assert_eq!(sim.model().findings().selected_id(), Some(42));
+    let summary = sim.screen(100, 40);
+    key(&mut sim, KeyCode::Tab);
+    let _ = sim.screen(100, 40);
+    key(&mut sim, KeyCode::PageDown);
+    let detail = sim.screen(100, 40);
+    let words = flat(&detail);
+    for expected in [
+        "with an argument vector and validate the argument against an allowlist.",
+        "reason: no-condition",
+        "control flow 12310 (job 3)",
+        "baseline flow 12311 (job 3): session: alice · status: 200",
+    ] {
+        assert!(
+            words.contains(expected),
+            "missing {expected:?} in {}",
+            detail.text()
+        );
+    }
+    assert!(
+        summary.contains("point: host (query)"),
+        "{}",
+        summary.text()
+    );
+    assert!(
+        !words.contains("{}") && !words.contains("{\""),
+        "{}",
+        detail.text()
+    );
+    assert_eq!(sim.model().findings().links(), vec![12310, 12311]);
+    assert_snapshot("findings_notes_100x40", &detail);
+}
+
+#[test]
+fn o_on_an_open_finding_reports_its_state_without_a_prompt_or_call() {
+    let fake = Fake::default();
+    exit_findings(&fake);
+    let (mut sim, _feed) = opened(&fake);
+    let calls = fake.all_calls().len();
+    sim.key(Key::char('o'));
+    assert_eq!(sim.model().overlays().top(), None);
+    assert!(
+        status(&sim).contains("finding #29 is already open"),
+        "{}",
+        status(&sim)
+    );
+    assert_eq!(fake.all_calls().len(), calls);
+    assert_eq!(sim.model().findings().selected_id(), Some(29));
+}
+
+const FINDINGS_PTY_CHILD: &str = "TEAPOT_TUI_FINDINGS_PTY_CHILD";
+
+#[test]
+fn pty_findings_child() {
+    if std::env::var_os(FINDINGS_PTY_CHILD).is_none() {
+        return;
+    }
+    let fake = Fake::default();
+    exit_findings(&fake);
+    let app = App::new(LogBuffer::default()).with_client(fake.handle());
+    teapot_tui::render_backend::run(app).expect("findings TUI runs on the pty");
+    assert_eq!(fake.calls("findings.reopen").len(), 0);
+}
+
+#[test]
+fn findings_state_and_points_paint_on_a_native_eighty_column_pty() {
+    let exe = std::env::current_exe().expect("test exe path");
+    let inner = "stty cols 80 rows 24 && exec timeout 12s \"$TEAPOT_FINDINGS_TEST_EXE\" \
+                 --exact findings_view::pty_findings_child --nocapture --test-threads=1";
+    let mut child = Command::new("script")
+        .args(["-qec", inner, "/dev/null"])
+        .env(FINDINGS_PTY_CHILD, "1")
+        .env("TEAPOT_FINDINGS_TEST_EXE", exe)
+        .env("TERM", "xterm-256color")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("script(1) is needed for the pty test");
+    let mut input = child.stdin.take().expect("piped input");
+    let mut output = child.stdout.take().expect("piped output");
+    // Wait for each state to paint before sending the next key.
+    let steps = [
+        ("Flows", b"5"),
+        ("HIGH · 1 finding", b"s"),
+        ("showing dismissed", b"s"),
+        ("open      disclosure", b"o"),
+        ("already open", b"q"),
+    ];
+    let mut next = 0;
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 4096];
+    loop {
+        let count = output.read(&mut chunk).expect("read pty output");
+        if count == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..count]);
+        if let Some((marker, key)) = steps.get(next)
+            && bytes.windows(marker.len()).any(|w| w == marker.as_bytes())
+        {
+            input.write_all(*key).expect("write pty input");
+            next += 1;
+        }
+    }
+    let status = child.wait().expect("wait for the findings pty child");
+    let seen = String::from_utf8_lossy(&bytes);
+    assert!(
+        status.success() && next == steps.len(),
+        "pty stopped at step {next}: {seen:?}"
+    );
+    assert!(
+        seen.contains("GET 127.0.0.1/app/vuln/cmd/ping host"),
+        "{seen:?}"
+    );
+    assert!(
+        seen.contains("POST 127.0.0.1/app/vuln/cmd/ping $.host"),
+        "{seen:?}"
+    );
+    for state in ["open      disclosure", "fixed     cmdi", "dismissed cmdi"] {
+        assert!(seen.contains(state), "missing {state:?}: {seen:?}");
+    }
+    assert!(!seen.contains("Open finding again"), "{seen:?}");
 }
 
 #[test]
@@ -796,6 +990,9 @@ fn an_empty_or_too_long_reason_sends_nothing_and_says_why() {
     assert!(flat(&sim.screen(SMALL.0, SMALL.1)).contains("a reason is required"));
     assert_eq!(fake.all_calls().len(), before, "the engine heard nothing");
     key(&mut sim, KeyCode::Esc);
+    sim.key(Key::char('s'));
+    assert_eq!(sim.model().findings().selected_id(), Some(7));
+    let before = fake.all_calls().len();
     sim.key(Key::char('o'));
     key(&mut sim, KeyCode::Enter);
     assert_eq!(sim.model().overlays().top(), Some("findings.reopen"));

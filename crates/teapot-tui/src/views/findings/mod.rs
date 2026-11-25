@@ -23,7 +23,8 @@
 //! are built when drawing, so 1,000 findings draw as many rows as fit.
 //! The first line counts the findings by severity, from the engine's count,
 //! whatever has been read. By default the open findings are listed; `s`
-//! cycles open, dismissed and all.
+//! cycles open, dismissed and all. In all, a row shows the state of its
+//! first finding.
 //!
 //! # The detail pane
 //!
@@ -1099,6 +1100,10 @@ pub fn reopen(app: &mut App) -> Cmd<Msg> {
     let Some(row) = chosen(app) else {
         return Cmd::None;
     };
+    if row.state == "open" {
+        app.show_result(Role::Muted, &format!("finding #{} is already open", row.id));
+        return Cmd::None;
+    }
     app.open(dialog::ReasonDialog::new(
         dialog::Purpose::Reopen,
         row.id,
