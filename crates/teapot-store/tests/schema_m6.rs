@@ -18,8 +18,7 @@ use teapot_store::writer::{Writer, WriterConfig};
 use time::OffsetDateTime;
 
 #[test]
-fn version_nine_is_the_one_m6_migration() {
-    assert_eq!(LATEST, 9, "M6 has one migration (notes/m6-layout.md)");
+fn version_nine_keeps_the_original_m6_migration() {
     assert_eq!(MIGRATIONS[8].version, 9);
     assert_eq!(MIGRATIONS[8].sql, &[include_str!("../sql/v9_m6.sql")]);
 }
@@ -79,14 +78,20 @@ fn a_populated_v8_project_migrates_under_the_engine_lock_and_verifies() {
         open_read(&dir),
         Err(OpenError::Schema(SchemaError::NeedsMigration {
             found: 8,
-            latest: 9
+            latest: LATEST
         }))
     ));
     drop(held);
     let acquired = dir.acquire("migration").expect("acquire migrates");
-    assert_eq!(acquired.migrated, Migrated { from: 8, to: 9 });
+    assert_eq!(
+        acquired.migrated,
+        Migrated {
+            from: 8,
+            to: LATEST
+        }
+    );
     let conn = open_write(&dir, &acquired.lock).expect("write connection checks the schema");
-    assert_eq!(schema::version(&conn).expect("version"), 9);
+    assert_eq!(schema::version(&conn).expect("version"), LATEST);
     let state: String = conn
         .query_row(
             "SELECT state FROM send_refs WHERE ref = 'm5-record'",

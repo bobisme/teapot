@@ -1111,7 +1111,14 @@ impl<S: BlobSink> Run<S> {
             }
             Control::Index { batch, reply } => {
                 let started = Instant::now();
-                let result = crate::index::apply_batch(&mut self.conn, &batch);
+                // Capture can arrive while this control is queued. Refuse
+                // larger index batches at dispatch, before opening a write
+                // transaction. The next writer turn goes to queued capture.
+                let result = if batch.is_backlog_sized() && self.shared.depth().records > 0 {
+                    Err(crate::index::ApplyError::CapturePressure)
+                } else {
+                    crate::index::apply_batch(&mut self.conn, &batch)
+                };
                 let _ = reply.try_send(crate::index::IndexReply {
                     result,
                     took: started.elapsed(),

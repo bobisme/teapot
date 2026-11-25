@@ -705,3 +705,113 @@ above the watermark in memory, so answers are right, only slower (for
 migrates a version 1 project with index rows and checks the data stays, the
 index starts again, the tables refuse phrases and answer trigram ANDs, the
 merge setting is stored and the forget triggers work.
+
+## Shared header index and pipelined build (bn-208i)
+
+The URL index keeps one URL per flow. The header dictionary keeps one row
+per distinct ASCII-folded name and value, with one link per flow and line.
+The link records the request side, the response side, or both. SQLite uses
+the covering link index for side-specific queries. Bare terms narrow with
+FTS5 and confirm the byte substring once per distinct line before following
+its links. Named header queries use the dictionary's name key and match the
+value as bytes. Exact header hits skip the residual evaluator. URL and body
+candidates for longer bare needles can still need residual evaluation.
+The body state index lets continuation and coverage checks seek to partial
+or cut bodies. [SQLite FTS5](https://www.sqlite.org/fts5.html)
+[SQLite query planner](https://sqlite.org/queryplanner.html)
+
+With an idle capture writer the indexer keeps at most one batch with the
+writer and prepares one successor. It uses the predicted watermark and body
+keys only if the writer acknowledges the predecessor's commit. Waiting and
+partial-body batches settle first. If capture saturates the writer, an
+enlarged batch is discarded after pacing or at writer dispatch if capture
+arrived while it was queued. The writer refuses it before opening a
+transaction. The next build uses the small limits even if capture has already
+drained, then normal backlog batching can resume. A capture record that
+arrives after dispatch can still wait for the in-flight transaction.
+An apply failure rolls back links, text and the watermark together and
+discards the successor. The next build reads the committed state. Body links
+resolve by hash and coding inside the write transaction, so a reused
+SQLite rowid cannot bind a flow to an unrelated body.
+
+The default batch budgets are 50 flows and 64 KiB of text under capture
+pressure, or 500 flows and 1 MiB of text when draining a backlog. Repeated
+header lines still count toward each batch's text budget. Each raw-head read
+stops at that budget plus at most one flow's heads and target. A batch can
+cross the text limit by one flow's heads, URL and one additional chunk per
+body. Body decoding keeps the existing per-body cap. The persistent
+dictionary grows with distinct lines and links. Deleting a flow removes
+its links, and the last link removes the line and its FTS entry.
+
+Version 10 migrates under the engine lock in one transaction. It rebuilds
+URL and header coverage from captured messages, clears the waiting set and
+resets the shared watermark. It retains the bodies, existing body IDs,
+chunks, and links. Until the rebuild catches up, query scan limits apply
+to the backlog and the evaluator checks it. A migration failure leaves the
+original v9 schema and watermark intact. The migration is forward-only.
+Restoring a pre-upgrade backup is required to return to a v9 binary.
+
+The differential tests compare indexed queries with the evaluator for
+duplicate headers, request and response sides, malformed UTF-8, embedded
+NUL and negation. The controlled writer test holds the first acknowledgement
+while the next build starts, aborts the first write after the derived rows
+are inserted, and checks that the retry applies every flow in order.
+The populated v9 fixture exercises migration failure, retry and clean-create
+schema parity. An oversize-head test confirms every flow advances and repeated
+lines still share one dictionary row.
+
+The scripted-load regression runs through the real writer and saturates
+capture after the indexer has selected a prepared successor. It tests both
+batch limits and the allowed single-flow text overrun. A second test queues
+capture while an enlarged index batch is waiting for dispatch. It observes
+one constrained rebuild from the original watermark and verifies the final
+index covers all captured flows.
+
+### Matched 100,000-flow benchmark
+
+On 2026-11-24, the same `store_100k` harness ran schema v9 at `b68aadc7`
+and v10 with the dispatch guard in sequence, using independent release
+build directories. Each run used 100,000 flows and the full body sizes
+(281 MB sent), eight unpaced capture threads, the default writer and
+indexer, one continuous reader, and a 2,500 MB scratch limit on NVMe. The
+host was a Threadripper 9970X with rustc 1.100.0 and bundled SQLite 3.54.1.
+Other work was running on the host. The one-minute load average at start
+was 18.94 for v9 and 7.81 for v10. CPU pressure `some` over the preceding
+60 seconds was 3.43% and 0.45%, respectively. This single pair measures the
+combined changes under that load.
+
+| Measurement | v9 | v10 |
+|---|---:|---:|
+| Capture to last commit | 19.36 s | 15.42 s |
+| Flows left to index after the last commit | 94,351 | 94,096 |
+| Drain after the last commit | 32.41 s | 28.78 s |
+| Drain throughput | 2,911 flows/s | 3,269 flows/s |
+| Capture start to searchable | 51.78 s | 44.20 s |
+| Index writer time / build time | 27.12 / 5.88 s | 22.39 / 8.20 s |
+| Longest index apply | 316.9 ms | 397.6 ms |
+| URL and header index pages | 103.1 MB | 43.9 MB |
+| Body text index pages | 184.5 MB | 184.4 MB |
+| `project.db` after shutdown | 705.4 MB | 648.5 MB |
+| Indexed flows / index errors | 100,000 / 0 | 100,000 / 0 |
+
+The URL and header index used 57% fewer bytes, and the database shrank 8%.
+The v10 drain took 3.63 s less in this pair and remained above the 10 s
+backlog-drain target. The full-body rate also remained below the earlier
+4,000 flows/s goal.
+
+Query times below are counts on the drained store. A residual check reads
+the flow and calls the in-memory evaluator. Both runs returned the same
+counts for all 21 benchmark filters. The project and its backup passed
+verification in both runs.
+
+| Filter | Matches | Cold count, v9 → v10 | Warm count, v9 → v10 | Residual checks, v9 → v10 |
+|---|---:|---:|---:|---:|
+| `header:authorization` | 3,845 | 468.65 → 142.04 ms | 31.09 → 6.74 ms | 3,845 → 0 |
+| `res.header:content-type` | 100,000 | 1,629.67 → 388.17 ms | 563.33 → 70.48 ms | 100,000 → 0 |
+| `content-type` | 100,000 | 1,684.57 → 421.65 ms | 563.38 → 84.38 ms | 100,000 → 0 |
+| `login` | 16,651 | 1,368.94 → 1,006.71 ms | 150.57 → 133.52 ms | 16,651 → 16,651 |
+
+The common header counts still exceeded 50 ms warm. Warm `list 100` for
+`res.header:content-type` went from 36.60 to 35.20 ms, and `content-type`
+went from 42.79 to 47.89 ms. The mixed URL, header and body term `login`
+still sent its candidates to the evaluator in both runs.

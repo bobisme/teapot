@@ -6,8 +6,6 @@
 //! - the URL as the evaluator builds it (absolute-form target as sent, or
 //!   `scheme://host[:port]target` from the destination, else the `Host`
 //!   header);
-//! - every header name and every value of the request and the response as
-//!   received, each on its own line, so no match spans two of them;
 //! - a body's text: content-decoded exactly as `filter::eval::inline_body_text`
 //!   does it (same "is it coded" rule, same decoders and limits), then made
 //!   UTF-8 with replacement characters.
@@ -31,6 +29,7 @@ pub(super) struct Destination {
 }
 
 /// Header names and values, one per line, ASCII lower-cased.
+#[cfg(test)]
 pub(super) fn header_text(headers: &Headers) -> String {
     let mut out = String::with_capacity(headers.blob_len());
     for header in headers {

@@ -21,6 +21,7 @@ use super::*;
 use crate::blob::BlobConfig;
 use crate::open::open_read;
 use crate::project::{Acquired, ProjectDir};
+use crate::query::{FlowReader, ScanLimits};
 use crate::record::{BodyEnd, FlowEnd, FlowStart, MessageHead, MessageKind, Record};
 use crate::writer::{Writer, WriterConfig};
 
@@ -537,6 +538,149 @@ fn a_body_shared_by_a_thousand_flows_is_indexed_once() {
 }
 
 #[test]
+fn shared_header_lines_are_byte_exact_by_side_and_collected_with_the_last_flow() {
+    let (_tmp, dir, acquired) = project();
+    let writer = start_writer(&dir, &acquired);
+    let tx = writer.sender();
+    let fixtures = [
+        flow(
+            request(
+                "/one",
+                &[
+                    ("X-Shared", b"Same Value"),
+                    ("x-shared", b"same value"),
+                    ("X-Mixed", b"bad\xff\0AfterNul"),
+                    ("X-Other", b"some other value"),
+                    ("Cookie", b"sid=request"),
+                ],
+                None,
+            ),
+            Some(response(&[("x-shared", b"SAME VALUE")], None)),
+        ),
+        flow(
+            request("/two", &[("X-Shared", b"different")], None),
+            Some(response(
+                &[("X-Shared", b"Same Value"), ("Cookie", b"wrong side")],
+                None,
+            )),
+        ),
+        flow(
+            request("/three", &[("X-Shared", b"same value")], None),
+            Some(response(&[("Set-Cookie", b"response")], None)),
+        ),
+    ];
+    for fixture in &fixtures {
+        store(&tx, fixture);
+    }
+    writer.shutdown().expect("committed fixtures");
+
+    let check = || {
+        let reader = FlowReader::open(&dir).expect("reader");
+        for source in [
+            "header:x-shared",
+            "req.header:x-shared=SaMe",
+            "res.header:x-shared=SaMe",
+            "header:x-shared=some",
+            "header:x-share",
+            "header:x-mixed=afternul",
+            "has:cookie",
+            "not has:cookie",
+            "afternul",
+            "not afternul",
+            "\"same value\"",
+            "\"bad�\"",
+        ] {
+            let filter = teapot_core::filter::parse(source).expect("filter");
+            let matcher = Matcher::new(&filter);
+            let want = fixtures
+                .iter()
+                .filter(|f| matcher.matches_default(f))
+                .count() as u64;
+            let count = reader.count(&filter, ScanLimits::default()).expect("count");
+            assert_eq!((count.matched, count.complete), (want, true), "{source}");
+        }
+    };
+
+    // The same query covers the unindexed rows before the engine catches up.
+    check();
+    let writer = start_writer(&dir, &acquired);
+    let indexer = start_indexer(&dir, &acquired, &writer, fast());
+    drain(&writer, &indexer);
+    check();
+    indexer.shutdown();
+    writer.shutdown().expect("writer");
+
+    let conn = crate::open::open_write(&dir, &acquired.lock).expect("open");
+    let id: i64 = conn
+        .query_row(
+            "SELECT id FROM header_lines WHERE name = CAST('x-shared' AS BLOB) \
+             AND value = CAST('same value' AS BLOB)",
+            [],
+            |r| r.get(0),
+        )
+        .expect("one normalized line");
+    let sides = |id| {
+        let mut stmt = conn
+            .prepare("SELECT flow_id, sides FROM header_links WHERE line_id = ? ORDER BY flow_id")
+            .expect("links");
+        stmt.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u8>(1)?)))
+            .expect("rows")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("links")
+    };
+    assert_eq!(sides(id), [(1, 3), (2, 2), (3, 1)]);
+    conn.execute("DELETE FROM flows WHERE id < 3", [])
+        .expect("delete first two users");
+    assert_eq!(sides(id), [(3, 1)]);
+    assert_eq!(text(&conn, "same value"), [FlowId(3)]);
+    conn.execute("DELETE FROM flows", [])
+        .expect("delete last user");
+    for table in ["header_lines", "header_links", "header_text"] {
+        assert_eq!(count(&conn, &format!("SELECT count(*) FROM {table}")), 0);
+    }
+    assert_eq!(text(&conn, "same value"), NONE);
+}
+
+#[test]
+fn an_oversize_header_batch_still_advances_every_flow() {
+    let (_tmp, dir, acquired) = project();
+    let writer = start_writer(&dir, &acquired);
+    let sender = writer.sender();
+    let header = format!("large-header-canary {}", "x".repeat(4096));
+    let fixture = flow(
+        request("/large-head", &[("X-Long", header.as_bytes())], None),
+        None,
+    );
+    for _ in 0..8 {
+        store(&sender, &fixture);
+    }
+    writer.shutdown().expect("committed fixtures");
+    let writer = start_writer(&dir, &acquired);
+    let indexer = start_indexer(
+        &dir,
+        &acquired,
+        &writer,
+        IndexerConfig {
+            batch_text_bytes: 1024,
+            backlog_batch_text_bytes: 1024,
+            backlog_batch_flows: 2,
+            ..fast()
+        },
+    );
+    drain(&writer, &indexer);
+    let status = indexer.status();
+    assert_eq!(
+        (status.indexed_flows, status.batches, status.watermark),
+        (8, 8, 8)
+    );
+    let conn = open_read(&dir).expect("read");
+    assert_eq!(count(&conn, "SELECT count(*) FROM header_lines"), 1);
+    assert_eq!(text(&conn, "large-header-canary").len(), 8);
+    indexer.shutdown();
+    writer.shutdown().expect("writer");
+}
+
+#[test]
 fn a_restart_resumes_from_the_watermark_without_duplicates_or_gaps() {
     let (_tmp, dir, acquired) = project();
     let small = IndexerConfig {
@@ -613,6 +757,289 @@ fn a_batch_built_on_an_old_watermark_is_refused() {
             found: 5
         })
     ));
+}
+
+struct ControlledSink {
+    submitted: std::sync::mpsc::Sender<(IndexBatch, std::sync::mpsc::SyncSender<IndexReply>)>,
+    building_ahead: std::sync::mpsc::Sender<()>,
+    submitted_once: AtomicBool,
+}
+
+impl IndexSink for ControlledSink {
+    fn submit(&self, batch: IndexBatch) -> Result<Receiver<IndexReply>, SubmitError> {
+        let (send, recv) = std::sync::mpsc::sync_channel(1);
+        self.submitted_once.store(true, AtomicOrdering::Release);
+        self.submitted
+            .send((batch, send))
+            .map_err(|_| SubmitError::WriterGone)?;
+        Ok(recv)
+    }
+
+    fn writer_load(&self) -> WriterLoad {
+        if self.submitted_once.load(AtomicOrdering::Acquire) {
+            let _ = self.building_ahead.send(());
+        }
+        WriterLoad::Idle
+    }
+}
+
+#[test]
+fn a_failed_predecessor_discards_the_prepared_successor_and_retries() {
+    let (_tmp, dir, acquired) = project();
+    let writer = start_writer(&dir, &acquired);
+    let tx = writer.sender();
+    for _ in 0..3 {
+        store(&tx, &page(b"shared body"));
+    }
+    writer.shutdown().expect("committed fixtures");
+    let mut conn = crate::open::open_write(&dir, &acquired.lock).expect("open");
+    conn.execute_batch(
+        "CREATE TEMP TRIGGER refuse_index BEFORE UPDATE ON index_state
+         BEGIN SELECT RAISE(ABORT, 'injected apply failure'); END;",
+    )
+    .expect("inject a failure after writing index rows");
+
+    let (submitted, batches) = std::sync::mpsc::channel();
+    let (building_ahead, building) = std::sync::mpsc::channel();
+    let indexer = Indexer::start(
+        &dir,
+        &acquired.lock,
+        ControlledSink {
+            submitted,
+            building_ahead,
+            submitted_once: AtomicBool::new(false),
+        },
+        IndexerConfig {
+            batch_flows: 1,
+            backlog_batch_flows: 1,
+            ..fast()
+        },
+    )
+    .expect("indexer");
+    let receive = || batches.recv_timeout(Duration::from_secs(2)).expect("batch");
+    let (first, reply) = receive();
+    assert_eq!((first.from, first.to), (0, 1));
+    // This event is only possible if the second build got as far as
+    // selecting its batch size while the first writer reply was held.
+    building
+        .recv_timeout(Duration::from_secs(2))
+        .expect("lookahead");
+    assert!(batches.try_recv().is_err(), "only one submitted batch");
+    let result = apply_batch(&mut conn, &first);
+    assert!(matches!(result, Err(ApplyError::Sqlite(_))));
+    assert_eq!(watermark(&conn).expect("watermark"), 0);
+    for table in [
+        "flow_text",
+        "header_lines",
+        "header_links",
+        "header_text",
+        "body_index",
+        "body_links",
+    ] {
+        assert_eq!(count(&conn, &format!("SELECT count(*) FROM {table}")), 0);
+    }
+    conn.execute_batch("DROP TRIGGER refuse_index")
+        .expect("remove fault");
+    reply
+        .send(IndexReply {
+            result,
+            took: Duration::ZERO,
+        })
+        .expect("ack failure");
+
+    for from in 0..3 {
+        let (batch, reply) = receive();
+        assert_eq!((batch.from, batch.to), (from, from + 1));
+        reply
+            .send(IndexReply {
+                result: Ok(apply_batch(&mut conn, &batch).expect("apply")),
+                took: Duration::ZERO,
+            })
+            .expect("ack success");
+    }
+    wait_until("indexer settled", || {
+        indexer.status().state == IndexerState::CaughtUp
+    });
+    indexer.shutdown();
+    assert_eq!(watermark(&conn).expect("watermark"), 3);
+    assert_eq!(count(&conn, "SELECT count(*) FROM header_lines"), 3);
+    assert_eq!(count(&conn, "SELECT count(*) FROM header_links"), 9);
+    assert_eq!(count(&conn, "SELECT count(*) FROM body_index"), 1);
+    assert_eq!(count(&conn, "SELECT count(*) FROM body_links"), 3);
+}
+
+struct ObservedSink {
+    writer: Sender,
+    submitted: std::sync::mpsc::Sender<(u64, u64, usize)>,
+    saturate_after_ready_selection: bool,
+    loads_after_first_submit: AtomicU64,
+}
+
+impl IndexSink for ObservedSink {
+    fn submit(&self, batch: IndexBatch) -> Result<Receiver<IndexReply>, SubmitError> {
+        let observed = (batch.from, batch.to, batch.text_bytes);
+        let reply = self.writer.submit(batch)?;
+        if self.saturate_after_ready_selection && observed.0 == 0 {
+            self.loads_after_first_submit
+                .store(1, AtomicOrdering::Relaxed);
+        }
+        self.submitted.send(observed).expect("observe submission");
+        Ok(reply)
+    }
+
+    fn writer_load(&self) -> WriterLoad {
+        if self.loads_after_first_submit.load(AtomicOrdering::Relaxed) == 0 {
+            return WriterLoad::Idle;
+        }
+        // The successor builds under idle limits and is selected while idle.
+        // The next observation is made inside pace(), where capture is queued.
+        match self
+            .loads_after_first_submit
+            .fetch_add(1, AtomicOrdering::Relaxed)
+        {
+            1 | 2 => WriterLoad::Idle,
+            _ => WriterLoad::Saturated,
+        }
+    }
+}
+
+#[test]
+fn a_prepared_successor_obeys_capture_limits_when_load_changes_while_pacing() {
+    for (batch_flows, batch_text_bytes) in [(1, 8192), (5, 1024)] {
+        let (_tmp, dir, acquired) = project();
+        let writer = start_writer(&dir, &acquired);
+        let sender = writer.sender();
+        let long_value = vec![b'x'; 1536];
+        for i in 0..12 {
+            let value = if i == 5 { &long_value[..] } else { b"short" };
+            let head = request("/limits-canary", &[("X-Limit", value)], None);
+            store(&sender, &flow(head, None));
+        }
+        writer.shutdown().expect("committed fixtures");
+
+        let writer = start_writer(&dir, &acquired);
+        let (submitted, batches) = std::sync::mpsc::channel();
+        let indexer = Indexer::start(
+            &dir,
+            &acquired.lock,
+            ObservedSink {
+                writer: writer.sender(),
+                submitted,
+                saturate_after_ready_selection: true,
+                loads_after_first_submit: AtomicU64::new(0),
+            },
+            IndexerConfig {
+                batch_flows,
+                batch_text_bytes,
+                backlog_batch_flows: 5,
+                backlog_batch_text_bytes: 8192,
+                ..fast()
+            },
+        )
+        .expect("indexer");
+        drain(&writer, &indexer);
+        let submissions: Vec<_> = batches.try_iter().collect();
+        let [
+            (first_from, first_to, _),
+            (next_from, next_to, next_bytes),
+            ..,
+        ] = submissions.as_slice()
+        else {
+            panic!("expected at least two submissions: {submissions:?}");
+        };
+        assert_eq!((*first_from, *first_to, *next_from, *next_to), (0, 5, 5, 6));
+        assert!(*next_bytes > 1024 && *next_bytes < 8192, "{submissions:?}");
+        let conn = open_read(&dir).expect("open");
+        assert_eq!(watermark(&conn).expect("watermark"), 12);
+        assert_eq!(text(&conn, "limits-canary").len(), 12);
+        assert_eq!(indexer.status().errors, 0);
+        indexer.shutdown();
+        writer.shutdown().expect("writer");
+    }
+}
+
+struct PausedCommit {
+    entered: std::sync::mpsc::SyncSender<()>,
+    resume: Mutex<Receiver<()>>,
+    paused: AtomicBool,
+}
+
+impl crate::queue::CommitWatch for PausedCommit {
+    fn commits_changed(&self) {
+        if !self.paused.swap(true, AtomicOrdering::Relaxed) {
+            self.entered.send(()).expect("notify test of commit");
+            let _ = self
+                .resume
+                .lock()
+                .expect("resume lock")
+                .recv_timeout(Duration::from_secs(30));
+        }
+    }
+}
+
+#[test]
+fn capture_queued_before_dispatch_causes_one_durable_constrained_rebuild() {
+    let (_tmp, dir, acquired) = project();
+    let writer = start_writer(&dir, &acquired);
+    let fixture = flow(request("/dispatch-canary", &[], None), None);
+    for _ in 0..12 {
+        store(&writer.sender(), &fixture);
+    }
+    writer.shutdown().expect("committed fixtures");
+
+    let writer = start_writer(&dir, &acquired);
+    let sender = writer.sender();
+    let (entered, committed) = std::sync::mpsc::sync_channel(1);
+    let (resume, resume_rx) = std::sync::mpsc::channel();
+    let watch: Arc<dyn crate::queue::CommitWatch> = Arc::new(PausedCommit {
+        entered,
+        resume: Mutex::new(resume_rx),
+        paused: AtomicBool::new(false),
+    });
+    sender.watch_commits(&watch);
+    store(&sender, &fixture);
+    committed
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer paused");
+
+    let (submitted, batches) = std::sync::mpsc::channel();
+    let indexer = Indexer::start(
+        &dir,
+        &acquired.lock,
+        ObservedSink {
+            writer: sender.clone(),
+            submitted,
+            // Keep reporting Idle so only the real dispatch guard can see
+            // the capture arriving after this batch entered the queue.
+            saturate_after_ready_selection: false,
+            loads_after_first_submit: AtomicU64::new(0),
+        },
+        IndexerConfig {
+            batch_flows: 1,
+            backlog_batch_flows: 5,
+            ..fast()
+        },
+    )
+    .expect("indexer");
+    let first = batches.recv_timeout(Duration::from_secs(5));
+    store(&sender, &fixture);
+    resume.send(()).expect("resume writer");
+    let (first_from, first_to, _) = first.expect("queued idle batch");
+    assert_eq!((first_from, first_to), (0, 5));
+    let (retry_from, retry_to, _) = batches
+        .recv_timeout(Duration::from_secs(5))
+        .expect("retried");
+    assert_eq!((retry_from, retry_to), (0, 1));
+    drain(&writer, &indexer);
+    let status = indexer.status();
+    assert_eq!(
+        (status.indexed_flows, status.errors, status.deferred),
+        (14, 0, 1)
+    );
+    let conn = open_read(&dir).expect("open");
+    assert_eq!(text(&conn, "dispatch-canary").len(), 14);
+    indexer.shutdown();
+    writer.shutdown().expect("writer");
 }
 
 #[test]
@@ -1473,8 +1900,6 @@ fn a_partial_body_left_by_a_restart_is_finished_without_duplicate_chunks() {
         flows: vec![FlowRow {
             id: i64::try_from(id.0).expect("id"),
             url: String::new(),
-            req: String::new(),
-            res: String::new(),
         }],
         bodies: vec![BodyRow {
             hash,

@@ -56,10 +56,10 @@ In the paths below, `core/`, `store/`, `engine/`, `api/`, `tui/` and
    an existing statement marks its edit point. If two bones must change an
    existing statement or match arm, apply the order in the sequential
    edits table.
-4. **One migration.** bn-24ce adds version 9. Before the first release that
-   carries it, coordinate additions with bn-24ce and the lead in
-   `v9_m6.sql` and update its test. Later migrations require the lead.
-   Keep the version 8 migration regression.
+4. **Schema.** bn-24ce adds version 9. Coordinate additions with the lead.
+   bn-208i uses a separate version 10 migration so existing version 9
+   projects can upgrade without changing their original schema contract.
+   Keep the version 8 and version 9 migration regressions.
 5. **Sending.** Scan, fuzz, race, minimise, active checks and repro verification
    use `ctx.sessions` and, inside a job, `JobRef::admit` before sending.
    Preserve the existing per-host and global limits. Refused sends cost no
@@ -275,7 +275,7 @@ bn-25os, bn-wru7, bn-pze0 and bn-1hh0 group the work and own no source files.
 
 | Bone | Work | Owns | Reads | Edit points | Dependencies |
 |---|---|---|---|---|---|
-| bn-208i | Text index | `store/index.rs`, `store/index/`, benchmarks | Baseline and writer | Writer apply, query tests and performance note | bn-24ce, bn-jrw3 |
+| bn-208i | Text index | `store/index.rs`, `store/index/`, benchmarks | Baseline and writer | Filter SQL, schema v10, query tests and performance note | bn-24ce, bn-jrw3 |
 | bn-38eu | Large refilter | `sim-tests/m6_refilter.rs`, `tui/bridge/store.rs` | Baseline, summaries and filter evaluator | TUI and store list query, performance note | bn-24ce, bn-jrw3 |
 | bn-2oa9 | Coded-body window | Flows show window and decoder tests | Decode limits, blobs and body view | `engine/commands/flows.rs` window, decode path and performance note | bn-24ce, bn-jrw3 |
 | bn-3ae3 | Key-to-paint | `notes/m2-tick.md` and pty harness changes | TUI input and paint boundary | TUI status/debug marker | bn-24ce |

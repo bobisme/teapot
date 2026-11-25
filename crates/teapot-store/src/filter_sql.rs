@@ -50,8 +50,9 @@
 //! | `shape:<key>` | `maybe` only: the key's node in `sitemap_nodes` gives scheme, host, port and method, looked up first and read through `flows_host` (below); `sure` is false (bn-ybs6, bn-2epn) | the shape also holds the path template and the parameter names, which only `teapot_core::shape` reads, so the evaluator decides every candidate row |
 //! | `has:response/body` | `messages` rows: exact | |
 //! | `tag:`, `session:` | `flow_tags` / `session` with `LIKE`: exact (whole value, ASCII case folded) | |
-//! | bare word, `body:` text | FTS5 (`flow_text`, `body_text`): exact on covered flows for a 3-character needle; longer needles are a trigram superset (`detail = column` keeps no positions), so only "maybe" | not covered ([`crate::index::NOT_COVERED_SQL`]; for the URL and header half of a bare word only the backlog, [`crate::index::BACKLOG_SQL`]), needles of 1-2 characters or over 1,024 bytes, needles with a newline or U+FFFD: unknown |
-//! | `url:`, `header:`, `has:cookie` | FTS5 superset (lower-cased text); not covered is the backlog only, never a body | case-sensitive or name/value structure the index does not keep: always checked in memory |
+//! | bare word, `body:` text | FTS5 (`flow_text`, `body_text`): exact on covered flows for a 3-character needle; longer needles are a trigram superset. A confirmed hit on a distinct header line is exact | the backlog and partially indexed bodies remain unknown. Needles of 1–2 characters, over 1,024 bytes, or with NUL are evaluated in memory |
+//! | `url:` | lower-cased FTS5 superset | URLs are matched case-sensitively by the evaluator |
+//! | `header:`, `has:cookie` | exact name, value and side tests against the shared header dictionary | flows still in the backlog are evaluated in memory |
 //! | any `~/regex/` | unknown (narrowed where cheap: a body regex needs a body) | SQLite has no regex |
 //! | `in:scope` | compiled with [`compile_with_scope`] and a non-empty scope: `maybe` is "has a destination", `sure` is false, so the evaluator decides each row in memory with the same scope (bn-1dh, no column); with [`compile`] or an empty scope: false, exact | scope changes at any time and every wire name of the row decides, so a stored flag would need a recompute on each change; narrowing `maybe` by the entries' hosts is a later step |
 //! | `noise:`, `is:noise` | `flows.noise`, the class the writer stored at capture; `none` also matches NULL (not classified yet): exact | |
@@ -115,7 +116,7 @@ use teapot_core::noise::NoiseClass;
 use teapot_core::scope::Scope;
 use teapot_core::shape::canonical_host;
 
-use crate::index::{BACKLOG_SQL, NOT_COVERED_SQL, fts_is_exact, fts_match, fts_match_in};
+use crate::index::{BACKLOG_SQL, NOT_COVERED_SQL, fts_is_exact, fts_match};
 
 /// The `host_rev` column value for a host: ASCII lower-cased, then reversed
 /// character by character. The writer stores it beside `host`; the compiler
@@ -878,25 +879,35 @@ impl Builder<'_> {
         let Some(phrase) = fts_match(needle) else {
             return Cond::unknown();
         };
-        let heads = self.set(&format!("flow_text\0{phrase}"), |b| {
+        let urls = self.set(&format!("flow_text\0{phrase}"), |b| {
             let p = b.param(phrase.clone());
             format!("SELECT rowid FROM flow_text WHERE flow_text MATCH {p}")
+        });
+        let headers = self.set(&format!("header_text\0{needle}"), |b| {
+            let query = b.param(phrase.clone());
+            let value = b.param(needle.as_bytes().to_ascii_lowercase());
+            // Refine candidates once per distinct line, before fanning out
+            // to its flows. BLOB matching preserves the evaluator's bytes.
+            format!(
+                "SELECT l.flow_id FROM header_text AS t \
+                 CROSS JOIN header_lines AS h ON h.id = t.rowid \
+                 CROSS JOIN header_links AS l ON l.line_id = h.id \
+                 WHERE header_text MATCH {query} \
+                 AND (instr(h.name, {value}) > 0 OR instr(h.value, {value}) > 0)"
+            )
         });
         let bodies = self.body_hits("", &phrase);
         let backlog = self.backlog();
         let nc = self.not_covered();
-        let maybe = self.union(&[&heads, &bodies, &nc]);
-        let sure = if reliable(needle) && fts_is_exact(needle) {
-            Sql::or([
-                Sql::and([in_set(&heads), in_set(&backlog).not()]),
-                Sql::and([in_set(&bodies), in_set(&nc).not()]),
-            ])
-        } else {
-            Sql::False
-        };
+        let maybe = self.union(&[&headers, &urls, &bodies, &nc]);
+        let mut sure = vec![in_set(&headers)];
+        if reliable(needle) && fts_is_exact(needle) {
+            sure.push(Sql::and([in_set(&urls), in_set(&backlog).not()]));
+            sure.push(Sql::and([in_set(&bodies), in_set(&nc).not()]));
+        }
         Cond {
             maybe: in_set(&maybe),
-            sure,
+            sure: Sql::or(sure),
         }
     }
 
@@ -912,9 +923,8 @@ impl Builder<'_> {
         })
     }
 
-    /// A superset from `flow_text` (a column-filtered FTS5 query): never
-    /// sure; flows not indexed yet are unknown.
-    fn flow_text_superset(&mut self, query: Option<String>) -> Cond {
+    /// A case-folded URL superset; the evaluator checks case and glob shape.
+    fn url_superset(&mut self, query: Option<String>) -> Cond {
         let Some(query) = query else {
             return Cond::unknown();
         };
@@ -971,17 +981,36 @@ impl Builder<'_> {
     }
 
     fn header(&mut self, term: &HeaderTerm) -> Cond {
-        let columns = match term.side {
-            Side::Request => "{req_headers}",
-            Side::Response => "{res_headers}",
-            Side::Either => "{req_headers res_headers}",
-        };
-        let parts: Vec<String> = std::iter::once(term.name.as_str())
-            .chain(term.value.as_deref())
-            .filter_map(|needle| fts_match_in(columns, needle))
-            .collect();
-        let query = (!parts.is_empty()).then(|| parts.join(" AND "));
-        self.flow_text_superset(query)
+        let hits = self.header_hits(term.side, &term.name, term.value.as_deref());
+        self.with_head_backlog(&hits)
+    }
+
+    fn header_hits(&mut self, side: Side, name: &str, value: Option<&str>) -> String {
+        self.set(&format!("header\0{side:?}\0{name:?}\0{value:?}"), |b| {
+            let name = b.param(name.as_bytes().to_ascii_lowercase());
+            let value = value.map_or_else(String::new, |value| {
+                let value = b.param(value.as_bytes().to_ascii_lowercase());
+                format!(" AND instr(h.value, {value}) > 0")
+            });
+            let side = match side {
+                Side::Request => " AND l.sides IN (1, 3)",
+                Side::Response => " AND l.sides IN (2, 3)",
+                Side::Either => "",
+            };
+            format!(
+                "SELECT l.flow_id FROM header_lines AS h JOIN header_links AS l \
+                 ON l.line_id = h.id WHERE h.name = {name}{value}{side}"
+            )
+        })
+    }
+
+    fn with_head_backlog(&mut self, hits: &str) -> Cond {
+        let backlog = self.backlog();
+        let maybe = self.union(&[hits, &backlog]);
+        Cond {
+            maybe: in_set(&maybe),
+            sure: in_set(hits),
+        }
     }
 
     fn str_term(&mut self, field: StrField, test: &StrTest) -> Cond {
@@ -1134,8 +1163,7 @@ impl Builder<'_> {
             .split('*')
             .filter(|s| fts_match(s).is_some())
             .max_by_key(|s| s.len());
-        let query = piece.and_then(|piece| fts_match_in("{url}", piece));
-        self.flow_text_superset(query)
+        self.url_superset(piece.and_then(fts_match))
     }
 
     fn is(&mut self, flag: IsFlag) -> Cond {
@@ -1244,11 +1272,12 @@ impl Builder<'_> {
                 "EXISTS (SELECT 1 FROM messages AS m WHERE m.flow_id = flows.id \
                  AND m.kind IN ('request', 'response') AND m.body_captured > 0)",
             )),
-            HasFlag::Cookie => self.flow_text_superset(
-                fts_match_in("{req_headers}", "cookie")
-                    .zip(fts_match_in("{res_headers}", "set-cookie"))
-                    .map(|(req, res)| format!("{req} OR {res}")),
-            ),
+            HasFlag::Cookie => {
+                let req = self.header_hits(Side::Request, "cookie", None);
+                let res = self.header_hits(Side::Response, "set-cookie", None);
+                let hits = self.union(&[&req, &res]);
+                self.with_head_backlog(&hits)
+            }
         }
     }
 }
