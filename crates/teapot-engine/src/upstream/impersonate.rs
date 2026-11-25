@@ -246,8 +246,8 @@ fn checked_scope(
         .line
         .as_ref()
         .ok_or("the request line is malformed")?;
-    if line.method.as_bytes() != b"GET" {
-        return Err("only bodyless GET requests are supported");
+    if !matches!(line.method.as_bytes(), b"GET" | b"HEAD") {
+        return Err("only bodyless GET and HEAD requests are supported");
     }
     if request.headers.count(b"upgrade") > 0
         || header_has_token(request, b"connection", b"upgrade")
@@ -310,6 +310,7 @@ fn checked_scope(
         .map_err(|_| "User-Agent or client hints name an unavailable browser profile")?;
     let scope = RequestScope {
         profile,
+        head: line.method.as_bytes() == b"HEAD",
         scheme: match checked.target().scheme {
             Scheme::Http => "http",
             Scheme::Https => "https",

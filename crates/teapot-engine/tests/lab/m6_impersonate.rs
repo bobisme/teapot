@@ -10,7 +10,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use asupersync::io::{AsyncReadExt, AsyncWriteExt};
 use asupersync::net::tcp::TcpListenerApi;
@@ -33,7 +33,9 @@ use teapot_core::session::{
 };
 use teapot_engine::allocator::Allocator;
 use teapot_engine::capture::bus::{BusConfig, EventBus, EventKind, FlowTransition, Item};
+use teapot_engine::challenge::{AUTO_IMPERSONATE_OFF, ChallengeSwitcher};
 use teapot_engine::clearance::{CapturedClearance, Clearances, ConfiguredEgress};
+use teapot_engine::commands::projects::EngineAudit;
 use teapot_engine::dispatch::{ConnContext, ConnSettings};
 use teapot_engine::gate::load::{self, PassLocation, PassSource};
 use teapot_engine::gate::window::{RequestTime, Window};
@@ -49,18 +51,29 @@ use teapot_engine::replay::{Message, ReplayClient, ReplayParts, ReplaySettings, 
 use teapot_engine::sessions::ListenerUse;
 use teapot_engine::sessions::stage::SessionStage;
 use teapot_engine::sessions::{SendOptions, SessionRequest, SessionSend, Sessions};
-use teapot_engine::stop::{StopController, StopReason};
+use teapot_engine::stop::{StopController, StopReason, WorkKind};
 use teapot_engine::tls::client_config::{TrustSettings, UpstreamTls};
 use teapot_engine::tls::verify::InsecurePolicy;
 use teapot_engine::upstream::backend::BackendChoice;
+use teapot_engine::upstream::dial::TcpDialer;
 use teapot_engine::upstream::impersonate::ImpersonateBackend;
 use teapot_lab::clock::{DEFAULT_BASE, LabClock, ManualClock};
 use teapot_lab::resolver::{ScriptedResolver, Step};
 use teapot_lab::vnet::VirtualNet;
+use teapot_store::audit::{self, Event};
+use teapot_store::backup::GcGate;
+use teapot_store::blob::BlobConfig;
+use teapot_store::budget::{CaptureHandle, CaptureSupervisor, SupervisorParts, SystemProbes};
+use teapot_store::config::budget::BudgetConfig;
+use teapot_store::config::challenge::ChallengeConfig;
 use teapot_store::config::jobs::JobLimits;
 use teapot_store::config::upstream::Upstream;
 use teapot_store::config::{Config, SECTIONS};
+use teapot_store::open::open_read;
+use teapot_store::project::{Acquired, ProjectDir};
 use teapot_store::record::MessageKind;
+use teapot_store::writer::WriterConfig;
+use time::OffsetDateTime;
 
 const HOST: &str = "profile.example.test";
 const FIREFOX_UA: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:151.0) Gecko/20100101 Firefox/151.0";
@@ -69,6 +82,65 @@ const REPLAY_TIME: RequestTime = RequestTime {
     head: Duration::from_millis(100),
     body_idle: Duration::from_secs(2),
 };
+
+struct AuditStore {
+    _tmp: tempfile::TempDir,
+    dir: ProjectDir,
+    _acquired: Acquired,
+    supervisor: Option<CaptureSupervisor>,
+}
+
+impl AuditStore {
+    fn start() -> Self {
+        let tmp = tempfile::tempdir().expect("audit store");
+        let dir = ProjectDir::new(tmp.path());
+        let acquired = dir.acquire("challenge-switch-test").expect("acquire store");
+        let supervisor = CaptureSupervisor::start(
+            SupervisorParts {
+                dir: dir.clone(),
+                writer: WriterConfig {
+                    batch_window: Duration::from_secs(30),
+                    ..WriterConfig::default()
+                },
+                blobs: BlobConfig::default(),
+                budget: BudgetConfig {
+                    max_store: 64 * 1024 * 1024,
+                    min_free: 16 * 1024 * 1024,
+                    check_interval: Duration::from_secs(600),
+                    ..BudgetConfig::default()
+                },
+                probes: Arc::new(SystemProbes),
+                clock: Arc::new(|| OffsetDateTime::UNIX_EPOCH + time::Duration::days(20_000)),
+                gate: GcGate::new(),
+            },
+            &acquired.lock,
+        )
+        .expect("start audit writer");
+        Self {
+            _tmp: tmp,
+            dir,
+            _acquired: acquired,
+            supervisor: Some(supervisor),
+        }
+    }
+
+    fn handle(&self) -> CaptureHandle {
+        self.supervisor.as_ref().expect("writer running").handle()
+    }
+
+    fn events(&self) -> Vec<Event> {
+        let conn = open_read(&self.dir).expect("audit reader");
+        audit::recent(&conn, 100).expect("audit rows")
+    }
+}
+
+impl Drop for AuditStore {
+    fn drop(&mut self) {
+        if let Some(supervisor) = self.supervisor.take() {
+            supervisor.shutdown().expect("audit writer shutdown");
+        }
+    }
+}
 
 fn backend_choice() -> Arc<BackendChoice> {
     let config = Config::parse_with(
@@ -102,6 +174,96 @@ fn serve_peer(listener: TcpListener) -> (mpsc::Receiver<Vec<u8>>, thread::JoinHa
         tx.send(request).expect("return peer request");
     });
     (rx, peer)
+}
+
+fn serve_challenge_then_ok(
+    listener: TcpListener,
+) -> (mpsc::Receiver<Vec<Vec<u8>>>, thread::JoinHandle<()>) {
+    let (requests_tx, requests_rx) = mpsc::sync_channel(1);
+    let peer = thread::spawn(move || {
+        let mut requests = Vec::new();
+        for response in [
+            b"HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".as_slice(),
+        ] {
+            let (mut stream, peer_address) = listener.accept().expect("checked connection");
+            assert!(peer_address.ip().is_loopback());
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .expect("peer timeout");
+            let mut request = Vec::new();
+            let mut piece = [0_u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut piece).expect("read request");
+                assert_ne!(read, 0, "request head ended early");
+                request.extend_from_slice(&piece[..read]);
+            }
+            requests.push(request);
+            stream.write_all(response).expect("write response");
+        }
+        requests_tx.send(requests).expect("return requests");
+    });
+    (requests_rx, peer)
+}
+
+/// Serves the planned responses, then keeps counting loopback connections
+/// briefly. An unsafe retry would therefore be observed in bytes instead of
+/// only inferred from the returned hop list.
+fn serve_responses_and_count(
+    listener: TcpListener,
+    responses: Vec<Vec<u8>>,
+) -> (mpsc::Receiver<Vec<Vec<u8>>>, thread::JoinHandle<()>) {
+    let (requests_tx, requests_rx) = mpsc::sync_channel(1);
+    let peer = thread::spawn(move || {
+        let mut requests = Vec::new();
+        for response in responses {
+            let (mut stream, peer_address) = listener.accept().expect("planned connection");
+            assert!(peer_address.ip().is_loopback());
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .expect("peer timeout");
+            let mut request = Vec::new();
+            let mut piece = [0_u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut piece).expect("read request");
+                assert_ne!(read, 0, "request head ended early");
+                request.extend_from_slice(&piece[..read]);
+            }
+            requests.push(request);
+            stream.write_all(&response).expect("write planned response");
+        }
+
+        listener.set_nonblocking(true).expect("counting listener");
+        let until = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < until {
+            match listener.accept() {
+                Ok((mut stream, peer_address)) => {
+                    assert!(peer_address.ip().is_loopback());
+                    let mut request = Vec::new();
+                    let mut piece = [0_u8; 1024];
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let read = stream.read(&mut piece).expect("read extra request");
+                        if read == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&piece[..read]);
+                    }
+                    requests.push(request);
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .expect("answer extra request");
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("count extra request: {error}"),
+            }
+        }
+        requests_tx.send(requests).expect("return requests");
+    });
+    (requests_rx, peer)
 }
 
 fn unbound(clock: teapot_engine::clock::SharedClock) -> Arc<Gate> {
@@ -149,7 +311,7 @@ names = ["{HOST}"]
     )
 }
 
-fn replay_request(address: SocketAddr, scheme: Scheme) -> Replay {
+fn replay_request_with_method(address: SocketAddr, scheme: Scheme, method: &str) -> Replay {
     let authority = format!("{HOST}:{}", address.port());
     let mut headers = Headers::default();
     headers.push("host", authority.as_bytes());
@@ -158,7 +320,7 @@ fn replay_request(address: SocketAddr, scheme: Scheme) -> Replay {
         Message::Request {
             request: Box::new(Request {
                 line: Some(RequestLine {
-                    method: WireBytes::from("GET"),
+                    method: WireBytes::from(method),
                     target: WireBytes::from("/controlled"),
                     version: HttpVersion::Http11,
                 }),
@@ -180,6 +342,10 @@ fn replay_request(address: SocketAddr, scheme: Scheme) -> Replay {
     )
 }
 
+fn replay_request(address: SocketAddr, scheme: Scheme) -> Replay {
+    replay_request_with_method(address, scheme, "GET")
+}
+
 fn replay_client(
     clock: teapot_engine::clock::SharedClock,
     gate: &Arc<Gate>,
@@ -188,6 +354,37 @@ fn replay_client(
     address: SocketAddr,
 ) -> ReplayClient<ScriptedResolver, VirtualNet> {
     replay_client_with_stop(clock, gate, backends, backend, address).0
+}
+
+fn tcp_replay_client(
+    clock: teapot_engine::clock::SharedClock,
+    gate: &Arc<Gate>,
+    backends: Arc<BackendChoice>,
+    backend: Arc<ImpersonateBackend>,
+    address: SocketAddr,
+) -> ReplayClient<ScriptedResolver, TcpDialer> {
+    gate.scope().replace(exact_scope());
+    let resolver = Arc::new(ScriptedResolver::new().script(HOST, [Step::answer([address.ip()])]));
+    let settings = ConnSettings::new(Duration::from_secs(2), Duration::from_secs(2));
+    let mut parts = RelayParts::new(Arc::clone(gate), Vec::new());
+    parts.backends = backends;
+    parts.impersonate = Some(backend);
+    parts.tls = Some(
+        UpstreamTls::new(clock.clone(), &TrustSettings::system()).expect("system trust roots"),
+    );
+    parts.insecure = InsecurePolicy::everywhere();
+    let connector = parts.connector(&clock, &resolver, &Arc::new(TcpDialer), &settings);
+    let stop = StopController::new((**gate).clone(), clock.clone());
+    ReplayClient::new(ReplayParts {
+        connector: Arc::new(connector),
+        window: Window::new((**gate).clone(), stop, clock.clone(), REPLAY_TIME),
+        gate: (**gate).clone(),
+        allocator: Allocator::off(),
+        capture: None,
+        bus: EventBus::new(BusConfig::default(), Counters::shared()),
+        clock,
+        settings: ReplaySettings::new(REPLAY_TIME),
+    })
 }
 
 fn replay_client_with_stop(
@@ -248,6 +445,67 @@ fn retry_jobs(clock: &teapot_engine::clock::SharedClock, gate: &Arc<Gate>) -> Jo
         records: MemoryRecords::new() as Arc<dyn JobRecords>,
         challenge_host_limit: 3,
     })
+}
+
+fn run_challenged_job_request(
+    address: SocketAddr,
+    method: &str,
+    follow: u8,
+) -> (
+    teapot_engine::sessions::SessionSent,
+    Vec<teapot_engine::challenge::SwitchNotice>,
+    UpstreamBackend,
+    Vec<Event>,
+) {
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let backends = Arc::new(BackendChoice::default());
+    let replay = tcp_replay_client(
+        clock.clone(),
+        &gate,
+        Arc::clone(&backends),
+        ImpersonateBackend::spawn("chrome-149", &[]).expect("impersonate backend"),
+        address,
+    );
+    let audit = AuditStore::start();
+    let switcher = ChallengeSwitcher::new(
+        ChallengeConfig::default(),
+        Arc::clone(&backends),
+        gate.scope().clone(),
+        Arc::new(EngineAudit::new(audit.handle())),
+        Arc::new(|| None),
+        clock.clone(),
+    );
+    let jobs = retry_jobs(&clock, &gate);
+    let sender = SessionSend::new(replay, Sessions::new(clock)).with_challenge_switch(switcher);
+    let (sent, notices) = on_runtime(move |cx| async move {
+        let handle = jobs
+            .start(&cx, JobSpec::new("scan", json!({})).max_requests(8))
+            .await
+            .expect("job starts");
+        let job = handle.job_ref();
+        let id = job.id().0;
+        let mut replay = replay_request_with_method(address, Scheme::Http, method);
+        replay.kind = WorkKind::Job;
+        replay.job = Some(job.id());
+        replay.follow = follow;
+        let sent = sender
+            .send(
+                &cx,
+                SessionRequest::new(replay, None)
+                    .with_options(SendOptions::default().in_job(job.clone())),
+            )
+            .await
+            .expect("challenged job request");
+        drop(job);
+        let _ = handle.finish(json!({}));
+        let notices = jobs.challenge_notices(id);
+        jobs.shutdown("challenge resend safety test complete");
+        (sent, notices)
+    });
+    let host = canonicalize_server_name(HOST.as_bytes()).expect("host");
+    let backend = backends.for_host(&host);
+    (sent, notices, backend, audit.events())
 }
 
 fn logged_out_sessions(clock: teapot_engine::clock::SharedClock) -> (Sessions, SessionRef) {
@@ -373,6 +631,252 @@ fn checked_loopback_request_uses_one_resolution_and_the_same_response_pipeline()
     );
     assert_eq!(queries.queries_for(HOST).len(), 1);
     peer.join().expect("peer thread");
+}
+
+#[test]
+fn first_native_challenge_switches_and_retries_one_job_request_on_loopback() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let (requests_rx, peer) = serve_challenge_then_ok(listener);
+
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let backends = Arc::new(BackendChoice::default());
+    let replay = tcp_replay_client(
+        clock.clone(),
+        &gate,
+        Arc::clone(&backends),
+        ImpersonateBackend::spawn("chrome-149", &[]).expect("impersonate backend"),
+        address,
+    );
+    let audit = AuditStore::start();
+    let switcher = ChallengeSwitcher::new(
+        ChallengeConfig::default(),
+        Arc::clone(&backends),
+        gate.scope().clone(),
+        Arc::new(EngineAudit::new(audit.handle())),
+        Arc::new(|| None),
+        clock.clone(),
+    );
+    let jobs = retry_jobs(&clock, &gate);
+    let sender = SessionSend::new(replay, Sessions::new(clock)).with_challenge_switch(switcher);
+    let (sent, notices, result) = on_runtime(move |cx| async move {
+        let handle = jobs
+            .start(&cx, JobSpec::new("crawl", json!({})).max_requests(4))
+            .await
+            .expect("job starts");
+        let job = handle.job_ref();
+        let id = job.id().0;
+        let mut replay = replay_request(address, Scheme::Http);
+        replay.kind = WorkKind::Job;
+        replay.job = Some(job.id());
+        let sent = sender
+            .send(
+                &cx,
+                SessionRequest::new(replay, None)
+                    .with_options(SendOptions::default().in_job(job.clone())),
+            )
+            .await
+            .expect("challenge retry result");
+        drop(job);
+        let outcome = handle.finish(json!({}));
+        let notices = jobs.challenge_notices(id);
+        jobs.shutdown("challenge retry test complete");
+        (sent, notices, outcome.result)
+    });
+    let hop = sent.replayed.hops.first().expect("retry hop");
+    assert_eq!(hop.status, Some(200), "retry answer: {hop:?}");
+    assert!(
+        hop.tags.iter().any(|tag| tag == "retry:challenge-backend"),
+        "retry flow tag: {hop:?}"
+    );
+    let host = canonicalize_server_name(HOST.as_bytes()).expect("host");
+    assert_eq!(
+        backends.for_host(&host),
+        UpstreamBackend::Impersonate,
+        "runtime choice"
+    );
+    let rows = audit.events();
+    assert_eq!(rows.len(), 1, "one switch audit row");
+    assert_eq!(rows[0].command, "challenge.auto-impersonate");
+    assert!(
+        rows[0].args.contains(AUTO_IMPERSONATE_OFF),
+        "durable row carries undo: {:?}",
+        rows[0]
+    );
+    assert_eq!(notices.len(), 1, "crawl command notice source");
+    let advice = teapot_engine::challenge::switch_advice(&notices[0]);
+    assert_eq!(advice.kind, "challenge-backend");
+    assert_eq!(advice.command.as_deref(), Some(AUTO_IMPERSONATE_OFF));
+    assert!(
+        result
+            .get("challenge_notices")
+            .is_some_and(|value| value.as_array().is_some_and(|rows| rows.len() == 1)),
+        "stored job result carries the notice: {result}"
+    );
+    let requests = requests_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("two peer requests");
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|request| request.starts_with(b"GET ")));
+    peer.join().expect("peer");
+}
+
+#[test]
+fn direct_head_challenge_switches_and_retries_exactly_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let challenge = b"HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+    let (requests_rx, peer) = serve_responses_and_count(listener, vec![challenge]);
+
+    let (sent, notices, backend, audits) = run_challenged_job_request(address, "HEAD", 0);
+    let requests = requests_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("counted HEAD requests");
+    peer.join().expect("peer");
+
+    assert_eq!(
+        requests.len(),
+        2,
+        "HEAD gets exactly one retry: sent={sent:?}, notices={notices:?}, audits={audits:?}"
+    );
+    assert!(requests.iter().all(|request| request.starts_with(b"HEAD ")));
+    assert_eq!(
+        sent.replayed.hops.first().and_then(|hop| hop.status),
+        Some(200)
+    );
+    assert_eq!(backend, UpstreamBackend::Impersonate);
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].switched());
+    assert_eq!(audits.len(), 1);
+}
+
+#[test]
+fn state_changing_challenges_switch_and_advise_without_resending_bytes() {
+    for method in ["POST", "PUT", "PATCH", "DELETE"] {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+        let address = listener.local_addr().expect("peer address");
+        let challenge = b"HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        let (requests_rx, peer) = serve_responses_and_count(listener, vec![challenge]);
+
+        let (sent, notices, backend, audits) = run_challenged_job_request(address, method, 0);
+        let requests = requests_rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap_or_else(|_| panic!("counted {method} requests"));
+        peer.join().expect("peer");
+
+        assert_eq!(requests.len(), 1, "{method} must not be resent");
+        assert!(requests[0].starts_with(format!("{method} ").as_bytes()));
+        assert_eq!(
+            sent.replayed.hops.first().and_then(|hop| hop.status),
+            Some(403),
+            "{method} keeps the challenged response"
+        );
+        assert_eq!(backend, UpstreamBackend::Impersonate, "{method} switch");
+        assert_eq!(notices.len(), 1, "{method} notice");
+        assert!(notices[0].switched(), "{method} switched notice");
+        assert_eq!(audits.len(), 1, "{method} audit");
+    }
+}
+
+#[test]
+fn later_redirect_challenge_switches_and_advise_without_replaying_the_chain() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let redirect = format!(
+        "HTTP/1.1 302 Found\r\nLocation: http://{HOST}:{}/challenged\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        address.port()
+    )
+    .into_bytes();
+    let challenge = b"HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+    let (requests_rx, peer) = serve_responses_and_count(listener, vec![redirect, challenge]);
+
+    let (sent, notices, backend, audits) = run_challenged_job_request(address, "GET", 1);
+    let requests = requests_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("counted redirect requests");
+    peer.join().expect("peer");
+
+    assert_eq!(requests.len(), 2, "redirect chain must not be replayed");
+    assert!(requests[0].starts_with(b"GET /controlled "));
+    assert!(requests[1].starts_with(b"GET /challenged "));
+    assert_eq!(sent.replayed.hops.len(), 2);
+    assert_eq!(
+        sent.replayed.hops.last().and_then(|hop| hop.status),
+        Some(403)
+    );
+    assert_eq!(backend, UpstreamBackend::Impersonate);
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].switched());
+    assert_eq!(audits.len(), 1);
+}
+
+#[test]
+fn a_non_job_origin_challenge_neither_audits_nor_switches() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let peer = thread::spawn(move || {
+        let (mut stream, peer_address) = listener.accept().expect("one checked connection");
+        assert!(peer_address.ip().is_loopback());
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("peer timeout");
+        let mut request = Vec::new();
+        let mut piece = [0_u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut piece).expect("read request");
+            assert_ne!(read, 0, "request head ended early");
+            request.extend_from_slice(&piece[..read]);
+        }
+        stream
+            .write_all(
+                b"HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .expect("write challenge");
+    });
+
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let backends = Arc::new(BackendChoice::default());
+    let replay = tcp_replay_client(
+        clock.clone(),
+        &gate,
+        Arc::clone(&backends),
+        ImpersonateBackend::spawn("chrome-149", &[]).expect("impersonate backend"),
+        address,
+    );
+    let audit = AuditStore::start();
+    let switcher = ChallengeSwitcher::new(
+        ChallengeConfig::default(),
+        Arc::clone(&backends),
+        gate.scope().clone(),
+        Arc::new(EngineAudit::new(audit.handle())),
+        Arc::new(|| None),
+        clock.clone(),
+    );
+    let jobs = retry_jobs(&clock, &gate);
+    let sender = SessionSend::new(replay, Sessions::new(clock)).with_challenge_switch(switcher);
+    let sent = on_runtime(move |cx| async move {
+        let handle = jobs
+            .start(&cx, JobSpec::new("internal", json!({})).max_requests(2))
+            .await
+            .expect("job starts");
+        let request = SessionRequest::new(replay_request(address, Scheme::Http), None)
+            .with_options(SendOptions::default().in_job(handle.job_ref()));
+        let sent = sender
+            .send(&cx, request)
+            .await
+            .expect("internal originated challenge");
+        let _ = handle.finish(json!({}));
+        jobs.shutdown("non-job challenge test complete");
+        sent
+    });
+    let hop = sent.replayed.hops.first().expect("challenge hop");
+    assert_eq!(hop.status, Some(403));
+    let host = canonicalize_server_name(HOST.as_bytes()).expect("host");
+    assert_eq!(backends.for_host(&host), UpstreamBackend::Native);
+    assert!(audit.events().is_empty(), "non-job audit row");
+    peer.join().expect("peer");
 }
 
 #[test]

@@ -852,6 +852,7 @@ pub struct SessionSend<R, D: Dial> {
     replay: ReplayClient<R, D>,
     sessions: Sessions,
     clearances: Option<crate::clearance::Clearances>,
+    challenge_switch: Option<crate::challenge::ChallengeSwitcher>,
     /// bn-k64x: the login hook and the login generations, shared by every
     /// clone (`login.rs`).
     logins: Arc<login::Logins<R, D>>,
@@ -866,6 +867,7 @@ impl<R, D: Dial> Clone for SessionSend<R, D> {
             replay: self.replay.clone(),
             sessions: self.sessions.clone(),
             clearances: self.clearances.clone(),
+            challenge_switch: self.challenge_switch.clone(),
             logins: Arc::clone(&self.logins),
             in_login: self.in_login,
         }
@@ -889,6 +891,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             replay,
             sessions,
             clearances: None,
+            challenge_switch: None,
             logins: Arc::new(login::Logins::default()),
             in_login: false,
         }
@@ -906,6 +909,15 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
     #[must_use]
     pub fn with_clearances(mut self, clearances: crate::clearance::Clearances) -> Self {
         self.clearances = Some(clearances);
+        self
+    }
+
+    /// Enables the audited first-challenge backend action for ordinary
+    /// originated sends. Tests and embedders that omit it retain detection
+    /// and tagging only.
+    #[must_use]
+    pub fn with_challenge_switch(mut self, switcher: crate::challenge::ChallengeSwitcher) -> Self {
+        self.challenge_switch = Some(switcher);
         self
     }
 
@@ -929,6 +941,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             replay: self.replay.with_response_timeout(wait),
             sessions: self.sessions.clone(),
             clearances: self.clearances.clone(),
+            challenge_switch: self.challenge_switch.clone(),
             logins: Arc::clone(&self.logins),
             in_login: self.in_login,
         }

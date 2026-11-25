@@ -64,6 +64,7 @@ use teapot_store::export::redact::Redactor;
 use teapot_store::macros::MacroDir;
 
 use super::flows_replay::{origin_text, read_file};
+use super::jobs::{challenge_error, challenge_result};
 use super::macros_run::{planned_step, step_run};
 use super::session_flag::{Chosen, choose, csrf_used, withheld_advice, withheld_headers};
 use crate::engine::EngineCtx;
@@ -481,10 +482,11 @@ async fn failed(
             ended.id, ended.state
         ),
     ));
-    match row.advice(ended.id) {
+    let error = match row.advice(ended.id) {
         Some(late) => error.with_advice(late),
         None => error,
-    }
+    };
+    challenge_error(ctx, ended.id, error)
 }
 
 /// The words of the confirmation (`Handler::confirm_detail`): the steps
@@ -684,10 +686,14 @@ pub(super) async fn replay_macro(
             ),
         ));
     }
-    Ok(match flow {
-        Some(flow) => answer.next(format!("teapot flows show {flow}")),
-        None => answer.next("teapot jobs list"),
-    })
+    challenge_result(
+        ctx,
+        ended.id,
+        Ok(match flow {
+            Some(flow) => answer.next(format!("teapot flows show {flow}")),
+            None => answer.next("teapot jobs list"),
+        }),
+    )
 }
 
 #[cfg(test)]

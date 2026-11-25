@@ -80,7 +80,9 @@ use time::OffsetDateTime;
 use super::Offline;
 use super::flows::{filter_error, open_reader, query_error, shell_word, written};
 use super::flows_replay::resolve;
-use super::jobs::{JobsCtx, Live as LiveJobs, counters_shown};
+use super::jobs::{
+    JobsCtx, Live as LiveJobs, challenge_advice, challenge_error, challenge_result, counters_shown,
+};
 use super::projects::existing;
 use crate::checks::passive::skipped_origin;
 use crate::clock::Clock as _;
@@ -1440,7 +1442,7 @@ async fn start(ctx: &EngineCtx, args: ScanStartArgs) -> Result<Reply<ScanReport>
     let fail_on = prepared.fail_on;
     let (id, mut owner) = spawn(ctx, prepared, &cx, args.wait).await?;
     if args.wait {
-        let dir: ProjectDir = existing(ctx)?;
+        let dir: ProjectDir = existing(ctx).map_err(|error| challenge_error(ctx, id, error))?;
         if !wait_end(&cx, &dir, id, max_time.saturating_add(WAIT_GRACE_SECS)).await {
             notes.push(Advice::new(
                 AdviceLevel::Warn,
@@ -1456,7 +1458,7 @@ async fn start(ctx: &EngineCtx, args: ScanStartArgs) -> Result<Reply<ScanReport>
     if let Some(owner) = &mut owner {
         owner.disarm();
     }
-    let report = report_of(ctx, id)?;
+    let report = report_of(ctx, id).map_err(|error| challenge_error(ctx, id, error))?;
     let mut reply = Reply::new(report.clone());
     if let Some(note) = method_advice(&report) {
         notes.push(note);
@@ -1481,13 +1483,27 @@ async fn start(ctx: &EngineCtx, args: ScanStartArgs) -> Result<Reply<ScanReport>
         reply = reply.advise(note);
     }
     if !args.wait {
-        return Ok(reply.next(format!("teapot scan status {id}")));
+        return challenge_result(ctx, id, Ok(reply.next(format!("teapot scan status {id}"))));
     }
-    let reply = gated(ctx, reply, &report, fail_on)?;
-    Ok(reply.next(format!("teapot findings list --job {id}")))
+    challenge_result(
+        ctx,
+        id,
+        gated(ctx, reply, &report, fail_on)
+            .map(|reply| reply.next(format!("teapot findings list --job {id}"))),
+    )
 }
 
 // ---- status -----------------------------------------------------------------------
+
+/// Every scan lifecycle reply passes through this one retained-notice seam.
+fn scan_reply(
+    ctx: &impl JobsCtx,
+    id: u64,
+    reply: Reply<ScanReport>,
+    next: String,
+) -> Reply<ScanReport> {
+    challenge_advice(ctx, id, reply).next(next)
+}
 
 /// The scan as its row and (if it runs here) its live report say.
 fn shown(row: &JobRow, live_jobs: Option<&LiveJobs<'_>>) -> ScanReport {
@@ -1645,7 +1661,12 @@ fn status(ctx: &impl JobsCtx, args: &ScanStatusArgs) -> Result<Reply<ScanReport>
     if let Some(note) = check_error_advice(&report) {
         reply = reply.advise(note);
     }
-    Ok(reply.next(format!("teapot findings list --job {id}")))
+    Ok(scan_reply(
+        ctx,
+        id,
+        reply,
+        format!("teapot findings list --job {id}"),
+    ))
 }
 
 // ---- stop -------------------------------------------------------------------------
@@ -1667,7 +1688,12 @@ async fn stop(ctx: &EngineCtx, args: ScanStopArgs) -> Result<Reply<ScanReport>, 
             "already-ended",
             format!("scan {id} already ended: {}; nothing to stop", report.state),
         ));
-        return Ok(reply.next(format!("teapot findings list --job {id}")));
+        return Ok(scan_reply(
+            ctx,
+            id,
+            reply,
+            format!("teapot findings list --job {id}"),
+        ));
     }
     let stopped = ctx.jobs.stop_job(JobId(id), "teapot scan stop").is_some();
     let dir: ProjectDir = existing(ctx)?;
@@ -1686,7 +1712,12 @@ async fn stop(ctx: &EngineCtx, args: ScanStopArgs) -> Result<Reply<ScanReport>, 
             ),
         ));
     }
-    Ok(reply.next(format!("teapot findings list --job {id}")))
+    Ok(scan_reply(
+        ctx,
+        id,
+        reply,
+        format!("teapot findings list --job {id}"),
+    ))
 }
 
 impl Handler<EngineCtx> for ScanStart {
@@ -1751,6 +1782,49 @@ impl Handler<Offline> for ScanStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_status_and_stop_all_use_the_retained_challenge_notice_seam() {
+        let notice = crate::challenge::SwitchNotice {
+            host: "app.example.test".to_owned(),
+            vendor: "cloudflare".to_owned(),
+            outcome: crate::challenge::SwitchOutcome::Switched,
+            undo: Some(crate::challenge::AUTO_IMPERSONATE_OFF.to_owned()),
+        };
+        let advice = crate::challenge::switch_advice(&notice);
+        assert_eq!(advice.kind, "challenge-backend");
+        assert_eq!(
+            advice.command.as_deref(),
+            Some(crate::challenge::AUTO_IMPERSONATE_OFF)
+        );
+
+        let source = include_str!("scan.rs");
+        for (name, start, end) in [
+            ("start", "async fn start(", "// ---- status"),
+            ("status", "fn status(", "// ---- stop"),
+            (
+                "stop",
+                "async fn stop(",
+                "impl Handler<EngineCtx> for ScanStart",
+            ),
+        ] {
+            let (_, tail) = source
+                .split_once(start)
+                .unwrap_or_else(|| panic!("scan {name} source start"));
+            let (body, _) = tail
+                .split_once(end)
+                .unwrap_or_else(|| panic!("scan {name} source end"));
+            let finalizer = if name == "start" {
+                "challenge_result("
+            } else {
+                "scan_reply("
+            };
+            assert!(
+                body.contains(finalizer),
+                "scan {name} must surface retained challenge advice and its undo command"
+            );
+        }
+    }
 
     #[test]
     fn the_target_is_a_flow_a_url_or_a_filter() {

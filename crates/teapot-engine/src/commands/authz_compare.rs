@@ -42,6 +42,7 @@ use teapot_store::config::Config;
 use teapot_store::config::authz::Authz;
 
 use super::flows::{filter_error, open_reader, written};
+use super::jobs::{challenge_error, challenge_result};
 use super::session_flag::choose;
 use crate::authz::{
     CompareEnv, RunOutcome, SelectOptions, Selection, StoreSink, Target, notes, run, select,
@@ -573,11 +574,15 @@ async fn compare(
     .await?;
     if args.wait {
         let Completed { targets, run, end } = finished_run.recv(&cx).await.map_err(|_| {
-            CommandError::system(
-                reason::INTERNAL,
-                format!("comparison job {id}'s task ended without a result"),
+            challenge_error(
+                ctx,
+                id,
+                CommandError::system(
+                    reason::INTERNAL,
+                    format!("comparison job {id}'s task ended without a result"),
+                )
+                .with_advice(Advice::next("teapot jobs list")),
             )
-            .with_advice(Advice::next("teapot jobs list"))
         })?;
         // bn-2tqj: `jobs list` shows the end once this answers.
         let late = ctx.jobs.end_written(&cx, id).await.advice(id);
@@ -587,19 +592,23 @@ async fn compare(
         // answer says so.
         let notice = behind_notice(ctx.discovery.progress(), newest, SITEMAP_WAIT).await;
         let seen = seen_in(ctx, &targets);
-        return finished(
-            out,
-            &targets,
-            &seen,
-            &run,
-            &end,
-            || read_rows(ctx, id, run.stored),
-            [late, notice],
+        return challenge_result(
+            ctx,
+            id,
+            finished(
+                out,
+                &targets,
+                &seen,
+                &run,
+                &end,
+                || read_rows(ctx, id, run.stored),
+                [late, notice],
+            ),
         );
     }
     out.job = Some(id);
     "running".clone_into(&mut out.state);
-    Ok(Reply::new(out)
+    challenge_result(ctx, id, Ok(Reply::new(out)
         .advise(Advice::new(
             AdviceLevel::Info,
             "running",
@@ -607,7 +616,7 @@ async fn compare(
                 "job {id} runs in the engine; its rows are stored one flow at a time; `teapot jobs list` shows when it ends, `--wait` waits for it"
             ),
         ))
-        .next("teapot jobs list"))
+        .next("teapot jobs list")))
 }
 
 struct Completed {

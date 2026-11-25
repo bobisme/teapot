@@ -211,6 +211,10 @@ pub const JOB_ROW_UNWRITTEN: &str = "job-row-unwritten";
 const END_ROWS_KEPT: usize = 256;
 /// Most stopped hosts listed in a job's result (`hosts_stopped`).
 pub const HOSTS_STOPPED_LISTED: usize = 100;
+/// Most automatic backend notices retained for one job and its command
+/// result. The switcher itself is bounded too; this keeps a broad crawl's
+/// report bounded independently.
+pub const CHALLENGE_NOTICES_LISTED: usize = 100;
 /// The reason of a request skipped because its job stopped work on the host.
 pub const HOST_BLOCKED: &str = "host-blocked";
 
@@ -534,6 +538,18 @@ struct End {
     message: String,
 }
 
+/// Bounded automatic backend decisions plus the decisions omitted from the
+/// bounded detail. The count makes overflow visible in results and envelopes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ChallengeNotices {
+    pub(crate) notices: Vec<crate::challenge::SwitchNotice>,
+    pub(crate) dropped: u64,
+    /// At least one omitted decision installed the audited override. The
+    /// bounded host details may not say so, therefore this bit preserves the
+    /// global undo obligation in the stored result and every later envelope.
+    pub(crate) dropped_switched: bool,
+}
+
 /// One job's live state, shared by its handle, its admissions, its stop
 /// callback and the status.
 #[derive(Debug)]
@@ -558,10 +574,39 @@ struct Shared {
     session: Option<String>,
     /// Its open proxy listeners (bn-241n, `listener`).
     listeners: Mutex<Vec<(std::net::SocketAddr, Arc<crate::listener::ListenerStats>)>>,
+    /// Automatic backend decisions made by sends in this job. Commands read
+    /// these back for their CLI/TUI envelope instead of relying on a hop a
+    /// crawl, fuzz or scan consumer has already reduced.
+    challenge_notices: Mutex<ChallengeNotices>,
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn add_challenge_notices(
+    shared: &Shared,
+    result: &mut serde_json::Map<String, Value>,
+) -> ChallengeNotices {
+    let summary = locked(&shared.challenge_notices).clone();
+    if !summary.notices.is_empty() && !result.contains_key("challenge_notices") {
+        result.insert("challenge_notices".to_owned(), json!(&summary.notices));
+    }
+    if summary.dropped > 0 && !result.contains_key("challenge_notices_dropped") {
+        result.insert(
+            "challenge_notices_dropped".to_owned(),
+            json!(summary.dropped),
+        );
+    }
+    if summary.dropped_switched {
+        result
+            .entry("challenge_notices_dropped_switched".to_owned())
+            .or_insert(serde_json::Value::Bool(true));
+        result
+            .entry("challenge_notices_dropped_undo".to_owned())
+            .or_insert_with(|| json!(crate::challenge::AUTO_IMPERSONATE_OFF));
+    }
+    summary
 }
 
 impl Shared {
@@ -636,6 +681,9 @@ struct Inner {
     active: Mutex<BTreeMap<u64, Arc<Shared>>>,
     /// The end rows not known written yet, by job ([`Jobs::end_written`]).
     end_rows: Mutex<BTreeMap<u64, (RowAck, JobCounters)>>,
+    /// Notices retained after a job leaves `active`, for its waited result or
+    /// a later status command in this engine life.
+    challenge_notices: Mutex<BTreeMap<u64, ChallengeNotices>>,
     started: AtomicU64,
     ended: AtomicU64,
 }
@@ -696,6 +744,7 @@ impl Jobs {
                 lanes,
                 active: Mutex::new(BTreeMap::new()),
                 end_rows: Mutex::new(BTreeMap::new()),
+                challenge_notices: Mutex::new(BTreeMap::new()),
                 started: AtomicU64::new(0),
                 ended: AtomicU64::new(0),
             }),
@@ -773,6 +822,7 @@ impl Jobs {
             skipped: AtomicU64::new(0),
             session: spec.session.clone(),
             listeners: Mutex::new(Vec::new()),
+            challenge_notices: Mutex::new(ChallengeNotices::default()),
         });
         let scope = serde_json::to_value(&*parts.scope.current())
             .ok()
@@ -1034,6 +1084,26 @@ impl Jobs {
         u64::try_from(locked(&self.inner.active).len()).unwrap_or(u64::MAX)
     }
 
+    /// Automatic backend notices emitted by job `id`, active or ended in
+    /// this engine life. Each host contributes at most one.
+    #[must_use]
+    pub fn challenge_notices(&self, id: u64) -> Vec<crate::challenge::SwitchNotice> {
+        self.challenge_notice_summary(id).notices
+    }
+
+    /// The bounded notices and the number omitted from that bound.
+    #[must_use]
+    pub(crate) fn challenge_notice_summary(&self, id: u64) -> ChallengeNotices {
+        let active = locked(&self.inner.active).get(&id).cloned();
+        if let Some(shared) = active {
+            return locked(&shared.challenge_notices).clone();
+        }
+        locked(&self.inner.challenge_notices)
+            .get(&id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// One counted event: the counters are written every
     /// [`COUNTERS_EVERY`] events.
     fn counted(&self, shared: &Shared) {
@@ -1097,6 +1167,7 @@ impl Jobs {
         if skipped > 0 && !result.contains_key("skipped_host_blocked") {
             result.insert("skipped_host_blocked".to_owned(), json!(skipped));
         }
+        let challenge_notices = add_challenge_notices(shared, &mut result);
         let result = Value::Object(result);
         let reason = (end.state != JobState::Completed).then(|| end.reason.clone());
         let outcome = JobOutcome {
@@ -1121,6 +1192,18 @@ impl Jobs {
             }),
         });
         self.keep_end_row(shared.id.0, ack, counters);
+        let mut retained = locked(&self.inner.challenge_notices);
+        while retained.len() >= END_ROWS_KEPT {
+            if let Some(oldest) = retained.keys().next().copied() {
+                retained.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        if !challenge_notices.notices.is_empty() || challenge_notices.dropped > 0 {
+            retained.insert(shared.id.0, challenge_notices);
+        }
+        drop(retained);
         locked(&self.inner.active).remove(&shared.id.0);
         self.inner.ended.fetch_add(1, Ordering::Relaxed);
         shared.region.cancel("the job ended");
@@ -1277,6 +1360,22 @@ impl JobRef {
     #[must_use]
     pub fn session(&self) -> Option<&str> {
         self.shared.session.as_deref()
+    }
+
+    /// Retains one automatic backend decision for the job's result and the
+    /// command envelope. The switcher already deduplicates by host; this
+    /// bound is a second defensive limit.
+    pub fn record_challenge_notice(&self, notice: crate::challenge::SwitchNotice) {
+        let mut notices = locked(&self.shared.challenge_notices);
+        if notices.notices.iter().any(|seen| seen.host == notice.host) {
+            return;
+        }
+        if notices.notices.len() < CHALLENGE_NOTICES_LISTED {
+            notices.notices.push(notice);
+        } else {
+            notices.dropped = notices.dropped.saturating_add(1);
+            notices.dropped_switched |= notice.switched();
+        }
     }
 
     /// Its budgets.

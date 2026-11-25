@@ -80,6 +80,57 @@ impl BackendChoice {
         }
     }
 
+    /// Changes an exact host from its live native choice to impersonate only
+    /// after `authorize` succeeds. The authorization callback runs while the
+    /// choice is locked and before the mutation. Its returned proof is held
+    /// through the mutation, so a scope read guard can serialize a live scope
+    /// decision with installing the override.
+    ///
+    /// Returns `Ok(false)` when the host no longer selects native.
+    ///
+    /// # Errors
+    ///
+    /// The error returned by `authorize`; no override is installed.
+    pub fn impersonate_if_native<A, E>(
+        &self,
+        host: WireHost,
+        authorize: impl FnOnce() -> Result<A, E>,
+    ) -> Result<bool, E> {
+        let barrier = self
+            .clearance_barrier
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(Weak::upgrade);
+        let _emission = barrier
+            .as_ref()
+            .map(crate::clearance::EmissionBarrier::write);
+        let mut overrides = self
+            .overrides
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let selected = overrides.get(&host).copied().unwrap_or_else(|| {
+            self.rules
+                .iter()
+                .filter(|(pattern, _)| pattern.matches(&host))
+                .max_by_key(|(pattern, _)| match pattern {
+                    HostPattern::Exact(_) => usize::MAX,
+                    HostPattern::SubdomainsOnly(name) | HostPattern::WithSubdomains(name) => {
+                        name.as_str().len()
+                    }
+                    _ => 0,
+                })
+                .map_or(UpstreamBackend::Native, |(_, backend)| *backend)
+        });
+        if selected != UpstreamBackend::Native {
+            return Ok(false);
+        }
+        let _authorization = authorize()?;
+        overrides.insert(host, UpstreamBackend::Impersonate);
+        drop(overrides);
+        Ok(true)
+    }
+
     /// Serialize live backend changes with any credential-bearing request
     /// currently crossing its wire boundary.
     pub(crate) fn bind_clearance_barrier(&self, barrier: &Arc<crate::clearance::EmissionBarrier>) {

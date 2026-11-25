@@ -154,6 +154,14 @@ pub struct Hop {
     pub elapsed: Duration,
     /// The tags put on the flow.
     pub tags: Vec<String>,
+    /// The actual backend recorded when this hop's connection was opened.
+    /// Internal retry policy uses this witness; command serialization reads
+    /// the stored flow's connection facts instead.
+    #[serde(skip)]
+    pub(crate) upstream_backend: Option<teapot_core::flow::connection::UpstreamBackend>,
+    /// First-challenge backend action to show in the command/TUI envelope.
+    #[serde(skip)]
+    pub(crate) challenge_notice: Option<crate::challenge::SwitchNotice>,
     /// Whether the hop's outgoing identity came from the clearance store.
     /// Kept out of command serialization; the stored flow provenance is the
     /// durable public record.

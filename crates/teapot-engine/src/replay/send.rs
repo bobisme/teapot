@@ -799,6 +799,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
 
         let now = self.clock.now_utc();
         let (facts, stream_id) = connected.facts();
+        let upstream_backend = facts.upstream_backend;
         let mut rec = Rec {
             capture: FlowCapture::new(
                 self.capture.as_ref().and_then(CaptureHandle::sender),
@@ -1094,6 +1095,8 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             sent_bytes_known,
             elapsed: Duration::from_nanos(cx.now().as_nanos().saturating_sub(started.as_nanos())),
             tags: rec.tags,
+            upstream_backend,
+            challenge_notice: None,
             clearance: clearance.is_some(),
             blocked: challenge.map(crate::challenge::Blocked::from),
             location,

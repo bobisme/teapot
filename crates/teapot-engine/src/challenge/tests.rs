@@ -3,15 +3,25 @@
 //! of `MessageReader`s cut at a chosen read size, on a clock the test moves.
 
 use std::sync::Arc;
+#[cfg(feature = "impersonate")]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "impersonate")]
+use std::sync::{Mutex, PoisonError};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use proptest::prelude::*;
+#[cfg(feature = "impersonate")]
+use teapot_api::registry::{AuditError, AuditRecord};
+use teapot_api::registry::{AuditSink, MemorySink};
 use teapot_core::codec::event::Event;
 use teapot_core::codec::limits::Limits;
 use teapot_core::codec::reader::{MessageReader, Step};
 use teapot_core::codec::serialize::NextHop;
 use teapot_core::flow::{ConnectionFacts, Headers, Response};
+use teapot_core::names::canonical::canonicalize_server_name;
+use teapot_core::scope::{Scope, ScopeEntry};
 use teapot_store::config::challenge::ChallengeConfig;
 use time::OffsetDateTime;
 use time::macros::datetime;
@@ -384,7 +394,300 @@ fn the_first_challenge_from_a_host_is_advised_once() {
     assert!(!c.first_from("app.example.test"));
     assert!(c.first_from("other.example.test"));
     let line = first_challenge_advice("app.example.test", "cloudflare");
-    assert!(line.contains("behind cloudflare") && line.contains("later version"));
+    assert!(line.contains("behind cloudflare") && line.contains("stays on the native backend"));
+}
+
+fn switcher(
+    config: ChallengeConfig,
+    in_scope: bool,
+    audit: Arc<dyn SwitchAudit>,
+) -> (
+    ChallengeSwitcher,
+    Arc<crate::upstream::backend::BackendChoice>,
+) {
+    let host = canonicalize_server_name(b"app.example.test").expect("canonical host");
+    let mut scope = Scope::default();
+    if in_scope {
+        assert_eq!(scope.add(ScopeEntry::exact(&host)), Ok(true));
+    }
+    let backends = Arc::new(crate::upstream::backend::BackendChoice::default());
+    let clock: SharedClock = Arc::new(StepClock::default());
+    (
+        ChallengeSwitcher::new(
+            config,
+            Arc::clone(&backends),
+            crate::gate::scope::ScopeSnapshot::new(scope),
+            audit,
+            Arc::new(|| None),
+            clock,
+        ),
+        backends,
+    )
+}
+
+struct ImmediateAudit(Arc<dyn AuditSink>);
+
+impl SwitchAudit for ImmediateAudit {
+    fn write_committed<'a>(
+        &'a self,
+        record: &'a teapot_api::registry::AuditRecord,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<(), teapot_api::registry::AuditError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(std::future::ready(self.0.write(record)))
+    }
+}
+
+fn immediate(audit: Arc<dyn AuditSink>) -> Arc<dyn SwitchAudit> {
+    Arc::new(ImmediateAudit(audit))
+}
+
+fn ready<F: std::future::Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let mut cx = Context::from_waker(Waker::noop());
+    match future.as_mut().poll(&mut cx) {
+        Poll::Ready(value) => value,
+        Poll::Pending => panic!("immediate audit waited"),
+    }
+}
+
+#[test]
+fn automatic_switch_is_scoped_once_and_audited_before_mutation() {
+    let audit = Arc::new(MemorySink::new());
+    let (switch, backends) = switcher(ChallengeConfig::default(), true, immediate(audit.clone()));
+    let notice = ready(switch.consider(
+        "app.example.test",
+        "cloudflare",
+        Some(teapot_core::flow::connection::UpstreamBackend::Native),
+        Some(teapot_core::flow::FlowId(42)),
+    ))
+    .expect("first native challenge notice");
+    #[cfg(feature = "impersonate")]
+    {
+        assert_eq!(notice.outcome, SwitchOutcome::Switched);
+        let host = canonicalize_server_name(b"app.example.test").expect("host");
+        assert_eq!(
+            backends.for_host(&host),
+            teapot_core::flow::connection::UpstreamBackend::Impersonate
+        );
+        let rows = audit.records();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].command, "challenge.auto-impersonate");
+        assert_eq!(rows[0].args["flow"], 42);
+        assert_eq!(rows[0].args["undo"], AUTO_IMPERSONATE_OFF);
+        assert!(
+            notice
+                .message()
+                .contains("live override remains until restart")
+        );
+    }
+    #[cfg(not(feature = "impersonate"))]
+    {
+        assert_eq!(notice.outcome, SwitchOutcome::Unavailable);
+        assert_eq!(audit.records().len(), 0);
+        let host = canonicalize_server_name(b"app.example.test").expect("host");
+        assert_eq!(
+            backends.for_host(&host),
+            teapot_core::flow::connection::UpstreamBackend::Native
+        );
+    }
+    assert!(
+        ready(switch.consider(
+            "app.example.test",
+            "cloudflare",
+            Some(teapot_core::flow::connection::UpstreamBackend::Native),
+            None,
+        ))
+        .is_none(),
+        "one action per host per engine"
+    );
+}
+
+#[test]
+fn config_off_and_out_of_scope_stay_native_without_an_audit_row() {
+    for (config, in_scope, outcome) in [
+        (
+            ChallengeConfig {
+                auto_impersonate: false,
+                ..ChallengeConfig::default()
+            },
+            true,
+            SwitchOutcome::Disabled,
+        ),
+        (ChallengeConfig::default(), false, SwitchOutcome::OutOfScope),
+    ] {
+        let audit = Arc::new(MemorySink::new());
+        let (switch, backends) = switcher(config, in_scope, immediate(audit.clone()));
+        let notice = ready(switch.consider(
+            "app.example.test",
+            "cloudflare",
+            Some(teapot_core::flow::connection::UpstreamBackend::Native),
+            None,
+        ))
+        .expect("notice");
+        assert_eq!(notice.outcome, outcome);
+        assert_eq!(audit.records().len(), 0);
+        let host = canonicalize_server_name(b"app.example.test").expect("host");
+        assert_eq!(
+            backends.for_host(&host),
+            teapot_core::flow::connection::UpstreamBackend::Native
+        );
+    }
+}
+
+#[test]
+fn a_challenge_observed_on_impersonate_never_oscillates_the_backend() {
+    let audit = Arc::new(MemorySink::new());
+    let (switch, backends) = switcher(ChallengeConfig::default(), true, immediate(audit.clone()));
+    let host = canonicalize_server_name(b"app.example.test").expect("host");
+    backends.set_override(
+        host.clone(),
+        Some(teapot_core::flow::connection::UpstreamBackend::Impersonate),
+    );
+
+    assert!(
+        ready(switch.consider(
+            "app.example.test",
+            "cloudflare",
+            Some(teapot_core::flow::connection::UpstreamBackend::Impersonate),
+            None,
+        ))
+        .is_none(),
+        "an impersonate challenge is observation only"
+    );
+    assert_eq!(audit.records().len(), 0);
+    assert_eq!(
+        backends.for_host(&host),
+        teapot_core::flow::connection::UpstreamBackend::Impersonate
+    );
+}
+
+#[cfg(feature = "impersonate")]
+#[derive(Debug)]
+struct FailingAudit;
+
+#[cfg(feature = "impersonate")]
+impl AuditSink for FailingAudit {
+    fn write(&self, _record: &AuditRecord) -> Result<(), AuditError> {
+        Err(AuditError("writer unavailable".to_owned()))
+    }
+}
+
+#[cfg(feature = "impersonate")]
+#[test]
+fn an_audit_failure_refuses_the_switch() {
+    let (switch, backends) = switcher(
+        ChallengeConfig::default(),
+        true,
+        immediate(Arc::new(FailingAudit)),
+    );
+    let notice = ready(switch.consider(
+        "app.example.test",
+        "cloudflare",
+        Some(teapot_core::flow::connection::UpstreamBackend::Native),
+        None,
+    ))
+    .expect("notice");
+    assert_eq!(notice.outcome, SwitchOutcome::AuditUnavailable);
+    let host = canonicalize_server_name(b"app.example.test").expect("host");
+    assert_eq!(
+        backends.for_host(&host),
+        teapot_core::flow::connection::UpstreamBackend::Native
+    );
+}
+
+#[cfg(feature = "impersonate")]
+#[derive(Debug, Default)]
+struct DelayedAudit {
+    released: AtomicBool,
+    writes: AtomicU64,
+    waiter: Mutex<Option<Waker>>,
+}
+
+#[cfg(feature = "impersonate")]
+impl DelayedAudit {
+    fn release(&self) {
+        self.released.store(true, Ordering::Release);
+        let waiter = self
+            .waiter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(waiter) = waiter {
+            waiter.wake();
+        }
+    }
+}
+
+#[cfg(feature = "impersonate")]
+impl SwitchAudit for DelayedAudit {
+    fn write_committed<'a>(
+        &'a self,
+        _record: &'a AuditRecord,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AuditError>> + Send + 'a>>
+    {
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        Box::pin(std::future::poll_fn(|cx| {
+            if self.released.load(Ordering::Acquire) {
+                Poll::Ready(Ok(()))
+            } else {
+                *self.waiter.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }))
+    }
+}
+
+#[cfg(feature = "impersonate")]
+#[test]
+fn scope_removed_while_audit_waits_refuses_the_override_and_retry_authority() {
+    let host = canonicalize_server_name(b"app.example.test").expect("canonical host");
+    let mut initial = Scope::default();
+    assert_eq!(initial.add(ScopeEntry::exact(&host)), Ok(true));
+    let scope = crate::gate::scope::ScopeSnapshot::new(initial);
+    let backends = Arc::new(crate::upstream::backend::BackendChoice::default());
+    let audit = Arc::new(DelayedAudit::default());
+    let switch = ChallengeSwitcher::new(
+        ChallengeConfig::default(),
+        Arc::clone(&backends),
+        scope.clone(),
+        audit.clone(),
+        Arc::new(|| None),
+        Arc::new(StepClock::default()),
+    );
+
+    let mut future = std::pin::pin!(switch.consider(
+        "app.example.test",
+        "cloudflare",
+        Some(teapot_core::flow::connection::UpstreamBackend::Native),
+        Some(teapot_core::flow::FlowId(43)),
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(future.as_mut().poll(&mut cx), Poll::Pending));
+    assert_eq!(audit.writes.load(Ordering::Relaxed), 1);
+
+    scope.replace(Scope::default());
+    audit.release();
+    let notice = match future.as_mut().poll(&mut cx) {
+        Poll::Ready(Some(notice)) => notice,
+        other => panic!("committed audit should complete the decision: {other:?}"),
+    };
+    assert_eq!(notice.outcome, SwitchOutcome::OutOfScope);
+    assert!(
+        !notice.switched(),
+        "the sender must not authorize its retry"
+    );
+    assert_eq!(notice.undo, None);
+    assert!(notice.message().contains("no longer in scope"));
+    assert_eq!(
+        backends.for_host(&host),
+        teapot_core::flow::connection::UpstreamBackend::Native
+    );
 }
 
 // ----- the prefix phase ------------------------------------------------------------

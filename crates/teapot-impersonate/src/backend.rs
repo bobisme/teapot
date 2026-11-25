@@ -444,12 +444,15 @@ fn token_major(value: &str, token: &str) -> Option<u16> {
 
 /// The complete, ordered request and TLS policy approved by an authorization gate.
 ///
-/// The HTTP method is structurally fixed to GET by this transport implementation.
+/// The HTTP method is structurally limited to bodyless GET or HEAD by this
+/// transport implementation.
 /// Debug output redacts every target and header value.
 #[derive(Clone, Eq, PartialEq)]
 pub struct RequestScope {
     /// Browser profile used for the TLS and HTTP/1 fingerprint.
     pub profile: BrowserProfile,
+    /// `true` for HEAD; `false` for GET.
+    pub head: bool,
     pub scheme: String,
     pub tls_server_name: String,
     pub checked_addr: SocketAddr,
@@ -465,6 +468,7 @@ impl fmt::Debug for RequestScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RequestScope")
             .field("profile", &self.profile)
+            .field("head", &self.head)
             .field("scheme", &self.scheme)
             .field("tls_server_name", &"<redacted>")
             .field("checked_addr", &self.checked_addr)
@@ -1342,8 +1346,12 @@ async fn send_one_inner(
     let url = checked_wire_uri(&request.scope)?;
 
     let mut order = wreq::header::OrigHeaderMap::new();
-    let mut builder = client
-        .get(url)
+    let builder = if request.scope.head {
+        client.head(url)
+    } else {
+        client.get(url)
+    };
+    let mut builder = builder
         .default_headers(false)
         .header("Host", request.scope.host_header.as_str())
         .header("User-Agent", request.scope.user_agent.as_str());
@@ -1874,6 +1882,7 @@ mod tests {
     fn ordinary_scope(address: SocketAddr) -> RequestScope {
         RequestScope {
             profile: BrowserProfile::Firefox(151),
+            head: false,
             scheme: "http".to_owned(),
             tls_server_name: "does-not-exist.invalid".to_owned(),
             checked_addr: address,
@@ -2219,6 +2228,7 @@ mod tests {
                 &gate,
                 RequestScope {
                     profile: BrowserProfile::Firefox(151),
+                    head: false,
                     scheme: "http".to_owned(),
                     tls_server_name: "does-not-exist.invalid".to_owned(),
                     checked_addr: address,
@@ -2347,6 +2357,7 @@ mod tests {
         let address = "127.0.0.1:9".parse().expect("literal address");
         let scope = RequestScope {
             profile: BrowserProfile::Firefox(151),
+            head: false,
             scheme: "http".to_owned(),
             tls_server_name: "bad.invalid".to_owned(),
             checked_addr: address,
@@ -2563,6 +2574,7 @@ mod tests {
         ] {
             let scope = RequestScope {
                 profile: BrowserProfile::Firefox(151),
+                head: false,
                 scheme: "http".to_owned(),
                 tls_server_name: "reserved.invalid".to_owned(),
                 checked_addr: address,
@@ -3210,6 +3222,7 @@ mod tests {
         ] {
             let scope = RequestScope {
                 profile: BrowserProfile::Firefox(151),
+                head: false,
                 scheme: "http".to_owned(),
                 tls_server_name: name.to_owned(),
                 checked_addr,

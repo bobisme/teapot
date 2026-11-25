@@ -94,6 +94,7 @@ fn serve_tls_once(server: Arc<ServerConfig>) -> (SocketAddr, thread::JoinHandle<
 fn request(gate: &AuthorizationGate, address: SocketAddr, insecure: bool) -> Request {
     let scope = RequestScope {
         profile: BrowserProfile::Chrome(149),
+        head: false,
         scheme: "https".to_owned(),
         tls_server_name: "parity.test".to_owned(),
         checked_addr: address,
@@ -262,6 +263,7 @@ fn checked_address_and_profile_control_the_client_hello() {
         let client = ImpersonateClient::spawn(gate.clone(), &[]).expect("spawn private worker");
         let scope = RequestScope {
             profile: BrowserProfile::Firefox(151),
+            head: false,
             scheme: "https".to_owned(),
             tls_server_name: "sni.test".to_owned(),
             checked_addr,
@@ -293,6 +295,7 @@ fn checked_address_and_profile_control_the_client_hello() {
         let client = ImpersonateClient::spawn(gate.clone(), &[]).expect("spawn Chrome worker");
         let scope = RequestScope {
             profile: BrowserProfile::Chrome(149),
+            head: false,
             scheme: "https".to_owned(),
             tls_server_name: "sni.test".to_owned(),
             checked_addr,

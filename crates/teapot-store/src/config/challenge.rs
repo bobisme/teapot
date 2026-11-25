@@ -7,6 +7,9 @@
 //!
 //! ```toml
 //! [challenge]
+//! # Switch an in-scope host from native to impersonate after its first
+//! # challenge. Set false when an engagement forbids fingerprint changes.
+//! auto-impersonate = true
 //! # A job stops work on a host after this many blocked responses in a row
 //! # (a challenge or an egress-blocked connect).
 //! host-limit = 3
@@ -59,7 +62,10 @@ pub struct Challenge {
     /// Extra cookie names which may be captured after a challenge from the
     /// named vendor. These extend, rather than replace, the bundled mapping.
     pub clearance_cookies: Option<BTreeMap<String, Vec<String>>>,
-    // bn-1mm4: Automatic backend choice, if enabled by the product decision.
+    // bn-1mm4: Automatic backend choice.
+    /// Switch an in-scope host from native to impersonate after its first
+    /// challenge. On by the adopted M6 product decision.
+    pub auto_impersonate: Option<bool>,
     // bn-33km: Job clearance settings, if enabled by the product decision.
     /// Consecutive blocked responses from one host after which a job stops
     /// work on that host.
@@ -134,6 +140,13 @@ impl SignatureEntry {
 impl Section for Challenge {
     const NAME: &'static str = "challenge";
     const KEYS: &'static [KeyInfo] = &[
+        KeyInfo::new(
+            "challenge.auto-impersonate",
+            "boolean",
+            Some("true"),
+            AtStart,
+            "Switch an in-scope host from native to impersonate after its first challenge; restart the engine after changing it",
+        ),
         KeyInfo::new(
             "challenge.host-limit",
             "integer",
@@ -249,6 +262,9 @@ pub struct BadChallengeConfig {
 /// The settings with defaults applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChallengeConfig {
+    /// Whether the first challenge may switch an in-scope native host to
+    /// the impersonate backend.
+    pub auto_impersonate: bool,
     /// Consecutive blocked responses that stop a job's work on a host.
     pub host_limit: u32,
     /// The longest a possible challenge is held for its body prefix.
@@ -258,6 +274,7 @@ pub struct ChallengeConfig {
 impl Default for ChallengeConfig {
     fn default() -> Self {
         Self {
+            auto_impersonate: true,
             host_limit: 3,
             prefix_wait: Duration::from_millis(200),
         }
@@ -390,6 +407,7 @@ impl Challenge {
         let host_limit = check("host-limit", self.host_limit, 3, HOST_LIMIT)?;
         let wait = check("prefix-wait-ms", self.prefix_wait_ms, 200, PREFIX_WAIT_MS)?;
         Ok(ChallengeConfig {
+            auto_impersonate: self.auto_impersonate.unwrap_or(true),
             host_limit: u32::try_from(host_limit).unwrap_or(u32::MAX),
             prefix_wait: Duration::from_millis(wait),
         })
@@ -424,6 +442,7 @@ mod tests {
         );
         let set = Challenge {
             clearance_cookies: None,
+            auto_impersonate: Some(false),
             host_limit: Some(5),
             prefix_wait_ms: Some(50),
             signatures: None,
@@ -431,6 +450,7 @@ mod tests {
         assert_eq!(
             set.resolve(),
             Ok(ChallengeConfig {
+                auto_impersonate: false,
                 host_limit: 5,
                 prefix_wait: Duration::from_millis(50),
             })
@@ -452,7 +472,9 @@ mod tests {
             assert!(bad.resolve().is_err(), "{bad:?}");
         }
         let parsed: Challenge =
-            toml::from_str("host-limit = 4\nprefix-wait-ms = 100\n").expect("parse");
+            toml::from_str("auto-impersonate = false\nhost-limit = 4\nprefix-wait-ms = 100\n")
+                .expect("parse");
+        assert_eq!(parsed.auto_impersonate, Some(false));
         assert_eq!(parsed.host_limit, Some(4));
         assert!(toml::from_str::<Challenge>("host-limt = 4\n").is_err());
     }

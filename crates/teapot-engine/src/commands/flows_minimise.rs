@@ -36,6 +36,7 @@ use teapot_store::record::MessageKind;
 
 use super::flows::{open_reader, written};
 use super::flows_replay::{destination, incomplete, resolve, stored_body};
+use super::jobs::challenge_result;
 use super::session_flag::{Chosen, choose};
 use crate::authz::is_safe_method;
 use crate::engine::EngineCtx;
@@ -586,7 +587,7 @@ async fn minimise(
     out.end = done.end.map(|e| e.as_str().to_owned());
     let ended = end_job(job, &out, &done);
     let late = ctx.jobs.end_written(&cx, ended.id).await.advice(ended.id);
-    finished(out, &planned, &done, &ended, late)
+    challenge_result(ctx, ended.id, finished(out, &planned, &done, &ended, late))
 }
 
 impl Handler<EngineCtx> for FlowsMinimise {
