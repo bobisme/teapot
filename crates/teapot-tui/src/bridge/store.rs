@@ -133,6 +133,10 @@ impl ViewStore {
         self.rows.get(self.index(seq)?)
     }
 
+    pub(super) fn row_by_id(&self, id: u64) -> Option<&Row> {
+        self.get(*self.by_id.get(&id)?)
+    }
+
     fn index(&self, seq: u64) -> Option<usize> {
         let i = usize::try_from(seq.checked_sub(self.first_seq)?).ok()?;
         (i < self.rows.len()).then_some(i)
@@ -235,15 +239,8 @@ impl ViewStore {
         changed
     }
 
-    /// Remembers the provisional rows among the last `appended` rows, and
-    /// forgets those trimmed from the front.
+    /// Remembers the provisional rows among the last `appended` rows.
     fn track(&mut self, appended: usize) {
-        if !self.provisional.is_empty() {
-            let first = self.first_seq;
-            self.provisional.retain(|_, seq| *seq >= first);
-        }
-        let first = self.first_seq;
-        self.by_id.retain(|_, seq| *seq >= first);
         let start = self.rows.len().saturating_sub(appended);
         for (i, row) in self.rows.iter().enumerate().skip(start) {
             self.by_id
@@ -251,6 +248,19 @@ impl ViewStore {
             if !is_final(&row.state) {
                 self.provisional
                     .insert(row.id, self.first_seq.saturating_add(i as u64));
+            }
+        }
+    }
+
+    /// Forget only the rows being trimmed, without scanning either index.
+    fn forget_front(&mut self, count: usize) {
+        for (i, row) in self.rows.iter().take(count).enumerate() {
+            let seq = self.first_seq.saturating_add(i as u64);
+            if self.by_id.get(&row.id) == Some(&seq) {
+                self.by_id.remove(&row.id);
+            }
+            if self.provisional.get(&row.id) == Some(&seq) {
+                self.provisional.remove(&row.id);
             }
         }
     }
@@ -274,8 +284,9 @@ impl ViewStore {
         let skipped = batch.len().saturating_sub(self.cap);
         let incoming = batch.len() - skipped;
         let mut dropped = 0;
-        if self.rows.len().saturating_add(incoming) > high_water(self.cap) {
+        if skipped > 0 || self.rows.len().saturating_add(incoming) > high_water(self.cap) {
             dropped = self.rows.len().saturating_sub(self.cap - incoming);
+            self.forget_front(dropped);
             self.rows.drain(..dropped);
         }
         self.rows.extend(batch.into_iter().skip(skipped));
@@ -325,6 +336,7 @@ impl ViewStore {
                 .saturating_add(fresh.len())
                 .saturating_sub(self.cap);
             if dropped > 0 {
+                self.forget_front(dropped);
                 self.rows.drain(..dropped);
                 self.first_seq = self.first_seq.saturating_add(dropped as u64);
             }
@@ -370,6 +382,9 @@ impl ViewStore {
 
     /// Remove many missing rows with a single compaction and index rebuild.
     pub fn remove_many(&mut self, ids: &std::collections::HashSet<u64>) -> bool {
+        if !ids.iter().any(|id| self.by_id.contains_key(id)) {
+            return false;
+        }
         let before = self.rows.len();
         self.rows.retain(|row| !ids.contains(&row.id));
         if self.rows.len() == before {
@@ -563,6 +578,99 @@ mod tests {
         s.append((4..8).map(row).collect());
         s.upsert(row(2));
         assert_eq!(s.rows().iter().filter(|r| r.id == 2).count(), 0);
+    }
+
+    #[test]
+    fn trim_forgets_only_removed_index_entries_and_missing_removals_are_noops() {
+        let mut s = ViewStore::new(4);
+        s.replace(vec![in_state(1, LIVE), row(2), row(3), row(4)]);
+        let mut c = Cursor::default();
+        c.sync(&s);
+        assert!(!s.remove_many(&std::collections::HashSet::new()));
+        assert!(!s.remove_many(&std::collections::HashSet::from([99])));
+        assert_eq!(c.sync(&s), Synced::default());
+
+        // Monotone live batches trim at capacity, not at high-water.
+        s.upsert_many(vec![row(5), row(6)]);
+        assert_eq!(ids(s.rows()), [3, 4, 5, 6]);
+        assert!(!s.set_state(1, INTERCEPTED));
+        assert!(!s.remove(2));
+        let changes = c.sync(&s);
+        assert_eq!(
+            (changes.added, changes.dropped, changes.reloaded),
+            (2, 2, false)
+        );
+        assert!(s.remove_many(&std::collections::HashSet::from([4, 99])));
+        assert_eq!(ids(s.rows()), [3, 5, 6]);
+        assert!(c.sync(&s).reloaded);
+    }
+
+    #[test]
+    fn trimming_an_older_duplicate_preserves_the_newer_index_entry() {
+        let mut s = ViewStore::new(4);
+        s.append(vec![row(1), row(2), row(1), row(3)]);
+        s.append(vec![row(4), row(5)]);
+        assert_eq!(ids(s.rows()), [1, 3, 4, 5]);
+        assert!(s.remove(1));
+        assert_eq!(ids(s.rows()), [3, 4, 5]);
+    }
+
+    #[test]
+    fn oversized_batch_removes_old_rows_and_preserves_sequence_and_indexes() {
+        let mut s = ViewStore::new(8);
+        s.append(vec![in_state(1, LIVE)]);
+        s.append((2..12).map(row).collect());
+        assert_eq!(ids(s.rows()), [4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(s.first_seq(), 3);
+        assert_eq!(s.end_seq(), 11);
+        assert!(!s.set_state(1, INTERCEPTED));
+        assert!(!s.remove(1));
+        assert!(s.remove(4));
+        assert_eq!(ids(s.rows()), [5, 6, 7, 8, 9, 10, 11]);
+    }
+
+    #[test]
+    #[ignore = "release-mode store apply measurement"]
+    fn measure_monotone_apply_at_100k() {
+        let mut s = ViewStore::new(100_000);
+        s.replace((0..100_000).map(row).collect());
+        let batches: Vec<Vec<Row>> = (0..1_500)
+            .map(|batch| {
+                let first = 100_000 + batch * 100;
+                (first..first + 100).map(row).collect()
+            })
+            .collect();
+        let epoch = s.epoch();
+        let start = std::time::Instant::now();
+        for batch in batches {
+            assert!(!s.remove_many(&std::collections::HashSet::new()));
+            s.upsert_many(batch);
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(s.epoch(), epoch);
+        assert_eq!(s.rows().len(), 100_000);
+        assert_eq!(s.by_id.len(), 100_000);
+        assert!(s.provisional.is_empty());
+        assert_eq!(s.first_seq(), 150_000);
+        assert!(
+            s.rows()
+                .iter()
+                .enumerate()
+                .all(|(i, r)| r.id == 150_000 + i as u64)
+        );
+        assert!(!s.remove(149_999));
+        assert!(s.remove(150_000));
+        if let Some(path) = std::env::var_os("TEAPOT_STORE_BENCH_LOG") {
+            use std::io::Write as _;
+
+            let mut log = std::fs::File::create_new(path).expect("create benchmark log");
+            writeln!(
+                log,
+                "100k store: 150000 rows in {elapsed:?}, {:.0} rows/s",
+                150_000.0 / elapsed.as_secs_f64()
+            )
+            .expect("write benchmark log");
+        }
     }
 
     #[test]

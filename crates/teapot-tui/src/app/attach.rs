@@ -49,7 +49,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use teapot_api::commands::clients::{self as clients_api, Attached};
-use teapot_api::commands::flows::{FlowRow, FlowsListed, FlowsTailArgs};
+use teapot_api::commands::flows::{ATTACH_BATCH_CAPABILITY, FlowRow, FlowsListed, FlowsTailArgs};
 use teapot_api::registry::{
     ClientKind, CommandError, Confirmation, Envelope, ItemSink, NoItems, StreamClosed,
 };
@@ -64,6 +64,8 @@ use crate::bridge::certified::{CertifiedRows, Ticket};
 #[cfg(test)]
 use crate::bridge::store::is_final;
 use crate::bridge::{Bridge, Feed, Snapshot};
+
+mod trace;
 
 /// How long to wait for the engine to give this TUI its client ID. A hang
 /// guard: the engine answers at once.
@@ -529,6 +531,7 @@ impl Plug {
 #[derive(Debug, Clone)]
 pub struct TailFilter {
     text: Arc<Mutex<Option<String>>>,
+    batch_changes: bool,
     restart: Arc<AtomicBool>,
     plug: Arc<Plug>,
     page_plug: Arc<Plug>,
@@ -607,9 +610,12 @@ impl TailFilter {
 
     /// Enable source certification and reload through a fresh stream/fence.
     pub fn enable_certified_rows(&self) {
+        let mut generation = lock(&self.generation);
         lock(&self.certified).enable();
         self.certification_enabled.store(true, Ordering::Release);
         self.restart.store(true, Ordering::Relaxed);
+        *generation = generation.wrapping_add(1);
+        drop(generation);
         self.plug.kick();
         self.page_plug.kick();
     }
@@ -812,12 +818,13 @@ impl CertifiedSource {
         endpoint: Endpoint,
         display: Option<ScopeRestart>,
     ) -> Result<Self, CommandError> {
-        verify_attach_capability(&endpoint)?;
+        let batch_changes = verify_attach_capability(&endpoint)?;
         let (bridge, feed) = Bridge::new(SNAPSHOT_ROWS);
         let stop = Arc::new(AtomicBool::new(false));
         let scope_plug = Arc::new(Plug::default());
         let filter = TailFilter {
             text: Arc::default(),
+            batch_changes,
             restart: Arc::default(),
             plug: Arc::new(Plug::default()),
             page_plug: Arc::new(Plug::default()),
@@ -992,7 +999,8 @@ impl Drop for Starting {
     }
 }
 
-fn verify_attach_capability(endpoint: &Endpoint) -> Result<(), CommandError> {
+/// Verify the required attach protocol and read its optional batching capability.
+fn verify_attach_capability(endpoint: &Endpoint) -> Result<bool, CommandError> {
     let capability = endpoint.call(
         "flows.list",
         &json!({"fence": teapot_api::commands::flows::ATTACH_CAPABILITY}),
@@ -1006,7 +1014,10 @@ fn verify_attach_capability(endpoint: &Endpoint) -> Result<(), CommandError> {
                 .iter()
                 .any(|advice| advice.kind == "attach-protocol-v1") =>
         {
-            Ok(())
+            Ok(reply
+                .advice
+                .iter()
+                .any(|advice| advice.kind == ATTACH_BATCH_CAPABILITY))
         }
         Err(error) if error.reason() != teapot_api::registry::reason::INVALID_ARGUMENTS => {
             Err(error)
@@ -1046,7 +1057,7 @@ impl Attachment {
         feed: Feed,
         filter: Option<String>,
     ) -> Result<Self, CommandError> {
-        verify_attach_capability(&endpoint)?;
+        let batch_changes = verify_attach_capability(&endpoint)?;
         let stop = Arc::new(AtomicBool::new(false));
         let plugs: [Arc<Plug>; 5] = std::array::from_fn(|_| Arc::new(Plug::default()));
         let selection = Selection::default();
@@ -1107,6 +1118,7 @@ impl Attachment {
         // The flows, under the applied filter.
         let filter = TailFilter {
             text: Arc::new(Mutex::new(filter.filter(|t| !t.trim().is_empty()))),
+            batch_changes,
             restart: Arc::default(),
             plug: Arc::clone(&plugs[1]),
             page_plug: Arc::clone(&plugs[2]),
@@ -1280,6 +1292,7 @@ struct PendingChanges {
     order: BTreeSet<(u64, u64)>,
     fence: Option<String>,
     fence_seq: Option<u64>,
+    received: u64,
 }
 
 impl PendingChanges {
@@ -1293,6 +1306,17 @@ impl PendingChanges {
 struct ChangeState {
     pending: Mutex<PendingChanges>,
     changed: Condvar,
+    trace: Option<trace::Trace>,
+}
+
+impl ChangeState {
+    fn invalidate(&self, filter: &TailFilter) {
+        let mut state = lock(&self.pending);
+        lock(&filter.certified).invalidate();
+        state.invalid = true;
+        drop(state);
+        self.changed.notify_all();
+    }
 }
 
 /// Read one bounded page at a time. The change sink stays active in the
@@ -1309,6 +1333,8 @@ fn load_pages(
     filter: &TailFilter,
     shared: &ChangeState,
 ) -> Result<(), CommandError> {
+    let trace = shared.trace.as_ref();
+    let started = trace.map(|_| Instant::now());
     let mut rows = Vec::new();
     let mut after: Option<String> = None;
     let mut page_limit = teapot_api::commands::flows::MAX_LIST_LIMIT;
@@ -1350,6 +1376,7 @@ fn load_pages(
             filter.page_plug.kick();
             return Ok(());
         }
+        let page_started = trace.map(|_| Instant::now());
         let envelope = match conn.call(
             "flows.list",
             &json!({"limit": page_limit, "order": "newest", "after": after, "filter": terms}),
@@ -1391,6 +1418,12 @@ fn load_pages(
         }
         page.truncate(SNAPSHOT_ROWS - rows.len());
         rows.append(&mut page);
+        if let Some(trace) = trace {
+            trace.event(
+                "page",
+                || json!({"elapsed_us": trace::elapsed_us(page_started), "rows": rows.len()}),
+            );
+        }
         feed.set_loading(Some(rows.len()));
         after = next_after;
         if rows.len() == SNAPSHOT_ROWS && after.is_some() {
@@ -1403,7 +1436,12 @@ fn load_pages(
     if !published {
         rows.reverse();
         let state = lock(&shared.pending);
-        if state.invalid || filter.restart.load(Ordering::Relaxed) || feed.is_closed() {
+        let current_generation = lock(&filter.generation);
+        if state.invalid
+            || *current_generation != generation
+            || filter.restart.load(Ordering::Relaxed)
+            || feed.is_closed()
+        {
             return Ok(());
         }
         let rows: Vec<_> = rows.into_iter().map(Arc::new).collect();
@@ -1417,6 +1455,7 @@ fn load_pages(
             }
         }
         feed.replace_rows(rows);
+        drop(current_generation);
     }
     let mut state = lock(&shared.pending);
     if state.invalid || filter.restart.load(Ordering::Relaxed) || feed.is_closed() {
@@ -1429,6 +1468,7 @@ fn load_pages(
     );
     state.fence = Some(fence.clone());
     drop(state);
+    let fence_started = trace.map(|_| Instant::now());
     let mut conn = endpoint.dial_registered(&filter.page_plug, &filter.restart)?;
     conn.call(
         "flows.list",
@@ -1449,6 +1489,9 @@ fn load_pages(
             }
             feed.set_loading(None);
             shared.changed.notify_all();
+            if let Some(trace) = trace {
+                trace.event("settled", || json!({"elapsed_us": trace::elapsed_us(started), "fence_us": trace::elapsed_us(fence_started), "pending": state.rows.len()}));
+            }
         }
         if state.rows.is_empty() {
             if !state.loading && filter.certification_enabled.load(Ordering::Acquire) {
@@ -1473,11 +1516,14 @@ fn load_pages(
             })
             .collect();
         drop(state);
+        let dial_started = trace.map(|_| Instant::now());
         let mut conn = endpoint.dial_registered(&filter.page_plug, &filter.restart)?;
+        let dial_us = trace::elapsed_us(dial_started);
         if lock(&shared.pending).invalid || filter.restart.load(Ordering::Relaxed) {
             filter.page_plug.kick();
             return Ok(());
         }
+        let lookup_started = trace.map(|_| Instant::now());
         let result = conn.call(
             "flows.list",
             &json!({"ids": ids, "filter": terms}),
@@ -1527,17 +1573,35 @@ fn load_pages(
                 "flow lookup returned an unrequested row",
             ));
         }
+        let lookup_us = trace::elapsed_us(lookup_started);
         let state = lock(&shared.pending);
-        if state.invalid || filter.restart.load(Ordering::Relaxed) || feed.is_closed() {
+        let current_generation = lock(&filter.generation);
+        if state.invalid
+            || *current_generation != generation
+            || filter.restart.load(Ordering::Relaxed)
+            || feed.is_closed()
+        {
             return Ok(());
         }
+        let apply_started = trace.map(|_| Instant::now());
+        let returned = rows.len();
         let rows: Vec<_> = rows.into_iter().map(Arc::new).collect();
         if filter.certification_enabled.load(Ordering::Acquire) {
             lock(&filter.certified).apply(&ids, &rows);
         }
-        feed.apply_change_rows(&ids, rows);
+        let final_ids = feed.apply_change_rows(&ids, rows, trace.is_some());
+        drop(current_generation);
+        let apply_us = trace::elapsed_us(apply_started);
+        let (pending, received, loading) = (state.rows.len(), state.received, state.loading);
         shared.changed.notify_all();
         drop(state);
+        if let Some(trace) = trace {
+            trace.event("batch", || {
+                json!({"dial_us": dial_us, "lookup_us": lookup_us, "apply_us": apply_us,
+                "pending": pending, "received": received, "loading": loading,
+                "requested": ids.len(), "returned": returned, "final_ids": final_ids})
+            });
+        }
     }
 }
 
@@ -1547,6 +1611,40 @@ struct ChangeFollow {
     feed: Feed,
     state: Arc<ChangeState>,
     loader: Option<JoinHandle<()>>,
+}
+
+impl ChangeFollow {
+    fn queue_changes(&self, seq: u64, flows: &[u64]) -> Result<(), StreamClosed> {
+        let mut state = lock(&self.state.pending);
+        if seq < state.watermark || seq < state.last_seq || state.invalid {
+            return Err(StreamClosed);
+        }
+        if self.filter.certification_enabled.load(Ordering::Acquire) {
+            lock(&self.filter.certified).changed();
+        }
+        state.last_seq = seq;
+        state.received = state.received.saturating_add(flows.len() as u64);
+        for &flow in flows {
+            if !state.rows.contains_key(&flow) && state.rows.len() == PENDING_MAX {
+                state.invalid = true;
+                drop(state);
+                if let Some(trace) = &self.state.trace {
+                    trace.event("gap", || json!({"source": "pending", "seq": seq}));
+                }
+                self.feed.source_gap();
+                self.filter.page_plug.kick();
+                self.state.changed.notify_all();
+                return Err(StreamClosed);
+            }
+            if let std::collections::hash_map::Entry::Vacant(entry) = state.rows.entry(flow) {
+                entry.insert(seq);
+                state.order.insert((seq, flow));
+            }
+        }
+        drop(state);
+        self.state.changed.notify_one();
+        Ok(())
+    }
 }
 
 impl ItemSink for ChangeFollow {
@@ -1563,6 +1661,9 @@ impl ItemSink for ChangeFollow {
                     state.watermark = watermark;
                     state.last_seq = watermark;
                 }
+                if let Some(trace) = &self.state.trace {
+                    trace.event("ready", || json!({"watermark": watermark}));
+                }
                 let (endpoint, feed, filter, state) = (
                     self.endpoint.clone(),
                     self.feed.clone(),
@@ -1572,35 +1673,17 @@ impl ItemSink for ChangeFollow {
                 self.loader = Some(thread::spawn(move || {
                     if let Err(e) = load_pages(&endpoint, &feed, &filter, &state) {
                         tracing::warn!(error = %e, "snapshot page failed; reconnecting");
-                        lock(&state.pending).invalid = true;
-                        state.changed.notify_all();
+                        state.invalidate(&filter);
                         filter.plug.kick();
                     }
                 }));
             }
-            Ok(TailItem::Change { seq, flow }) => {
-                let mut state = lock(&self.state.pending);
-                if self.filter.certification_enabled.load(Ordering::Acquire) {
-                    lock(&self.filter.certified).changed();
-                }
-                if seq < state.watermark || seq < state.last_seq || state.invalid {
-                    return Err(StreamClosed);
-                }
-                state.last_seq = seq;
-                if !state.rows.contains_key(&flow) && state.rows.len() == PENDING_MAX {
-                    state.invalid = true;
-                    drop(state);
-                    self.feed.source_gap();
-                    self.filter.page_plug.kick();
-                    self.state.changed.notify_all();
-                    return Err(StreamClosed);
-                }
-                if let std::collections::hash_map::Entry::Vacant(entry) = state.rows.entry(flow) {
-                    entry.insert(seq);
-                    state.order.insert((seq, flow));
-                }
-                drop(state);
-                self.state.changed.notify_one();
+            Ok(TailItem::Change { seq, flow }) => self.queue_changes(seq, &[flow])?,
+            Ok(TailItem::Changes { seq, flows })
+                if !flows.is_empty()
+                    && flows.len() <= teapot_api::commands::flows::MAX_CHANGE_BATCH =>
+            {
+                self.queue_changes(seq, &flows)?;
             }
             Ok(TailItem::Fence { seq, token }) => {
                 let mut state = lock(&self.state.pending);
@@ -1617,19 +1700,18 @@ impl ItemSink for ChangeFollow {
                     self.state.changed.notify_all();
                 }
             }
-            Ok(TailItem::Gap(_)) => {
-                lock(&self.filter.certified).invalidate();
+            Ok(TailItem::Gap(gap)) => {
+                self.state.invalidate(&self.filter);
+                if let Some(trace) = &self.state.trace {
+                    trace.event("gap", || json!({"source": "bus", "missed": gap.missed}));
+                }
                 self.feed.source_gap();
-                lock(&self.state.pending).invalid = true;
-                self.state.changed.notify_all();
                 self.filter.page_plug.kick();
                 return Err(StreamClosed);
             }
             Ok(TailItem::Intercept(_)) => self.feed.notice_intercept(),
             _ => {
-                lock(&self.filter.certified).invalidate();
-                lock(&self.state.pending).invalid = true;
-                self.state.changed.notify_all();
+                self.state.invalidate(&self.filter);
                 return Err(StreamClosed);
             }
         }
@@ -1704,20 +1786,25 @@ fn follow_once(
         // bn-s1oc: a pause, resume or drop reaches the view at once.
         intercept: true,
         watch_changes: true,
+        batch_changes: filter.batch_changes,
         ..FlowsTailArgs::default()
     };
     let args =
         serde_json::to_value(&args).map_err(|e| CommandError::system("internal", e.to_string()))?;
-    let state = Arc::new(ChangeState::default());
+    let state = Arc::new(ChangeState {
+        trace: trace::Trace::open(filter.certification_enabled.load(Ordering::Acquire)),
+        ..ChangeState::default()
+    });
     *lock(&filter.active) = Some(Arc::clone(&state));
     let gap_state = Arc::clone(&state);
     let gap_filter = filter.clone();
     let gap_feed = feed.clone();
-    let mut on_gap = move |_dropped: u64| {
+    let mut on_gap = move |dropped: u64| {
+        gap_state.invalidate(&gap_filter);
+        if let Some(trace) = &gap_state.trace {
+            trace.event("gap", || json!({"source": "socket", "missed": dropped}));
+        }
         gap_feed.source_gap();
-        lock(&gap_filter.certified).invalidate();
-        lock(&gap_state.pending).invalid = true;
-        gap_state.changed.notify_all();
         gap_filter.page_plug.kick();
         gap_filter.plug.kick();
     };
@@ -1735,10 +1822,14 @@ fn follow_once(
         &mut sink,
         &mut on_gap,
     );
-    lock(&filter.certified).invalidate();
+    state.invalidate(&filter);
+    if let Some(trace) = &state.trace {
+        trace.event(
+            "ended",
+            || json!({"received": lock(&state.pending).received}),
+        );
+    }
     *lock(&filter.active) = None;
-    lock(&state.pending).invalid = true;
-    state.changed.notify_all();
     filter.page_plug.kick();
     if let Some(loader) = sink.loader.take() {
         let _ = loader.join();
@@ -1905,6 +1996,45 @@ mod tests {
     }
 
     #[test]
+    fn attach_requests_batches_only_when_the_engine_advertises_them() {
+        for batched in [false, true] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let path = tmp.path().join("engine.sock");
+            let listener = UnixListener::bind(&path).expect("listen");
+            let server = thread::spawn(move || {
+                let (mut probe, request) = fake_request(&listener);
+                assert_eq!(request.command, "flows.list");
+                assert_eq!(
+                    request.args["fence"],
+                    teapot_api::commands::flows::ATTACH_CAPABILITY
+                );
+                let mut advice = vec![
+                    json!({"level": "info", "type": "attach-protocol-v1", "message": "attach"}),
+                ];
+                if batched {
+                    advice.push(json!({"level": "info", "type": ATTACH_BATCH_CAPABILITY, "message": "batches"}));
+                }
+                fake_done_with_advice(&mut probe, &request, &[], &advice);
+                let (mut tail, request) = fake_request(&listener);
+                assert_eq!(request.command, "flows.tail");
+                assert_eq!(request.args["watch_changes"], true);
+                assert_eq!(
+                    request.args.get("batch_changes"),
+                    batched.then_some(&Value::Bool(true))
+                );
+                fake_done(&mut tail, &request, &[], None);
+            });
+            let endpoint = fake_endpoint(path);
+            let (_bridge, feed) = Bridge::new(10);
+            let mut filter = change_sink(feed.clone(), Arc::default()).filter;
+            filter.batch_changes = verify_attach_capability(&endpoint).expect("attach capability");
+            let snapshot = SocketSnapshot::filtered(endpoint.clone(), filter.clone());
+            follow_once(&endpoint, &feed, &snapshot, &filter.plug).expect("tail");
+            server.join().expect("server");
+        }
+    }
+
+    #[test]
     fn capability_probe_preserves_an_unreachable_engine_error() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let (_bridge, feed) = Bridge::new(10);
@@ -1996,6 +2126,7 @@ mod tests {
             },
             filter: TailFilter {
                 text: Arc::default(),
+                batch_changes: false,
                 restart: Arc::default(),
                 plug: Arc::default(),
                 page_plug: Arc::default(),
@@ -2205,8 +2336,14 @@ mod tests {
         // deleted and 3 was inserted. Repeated changes coalesce to one key.
         sink.send(changed(10, 1)).expect("first update");
         sink.send(changed(11, 2)).expect("delete");
-        sink.send(changed(12, 1)).expect("finalize");
-        sink.send(changed(13, 3)).expect("insert");
+        sink.send(
+            serde_json::to_value(TailItem::Changes {
+                seq: 13,
+                flows: vec![3, 1, 3],
+            })
+            .expect("batch"),
+        )
+        .expect("batched finalize and insert");
         feed.replace(vec![paused_row(1), paused_row(2)]);
         let keys: Vec<_> = lock(&state.pending).order.iter().copied().collect();
         assert_eq!(keys, [(10, 1), (11, 2), (13, 3)]);

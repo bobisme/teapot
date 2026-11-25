@@ -1362,6 +1362,48 @@ fn small_bus() -> EventBus {
     )
 }
 
+#[test]
+fn attach_change_batches_preserve_fence_order_and_legacy_items() {
+    let project = Project::new();
+    let ids: Vec<_> = (1..=MAX_CHANGE_BATCH as u64 + 1).collect();
+    for batch_changes in [false, true] {
+        let bus = small_bus();
+        let (mut sub, _) = bus.subscribe_with_watermark(true);
+        bus.publish_engine(EngineEvent::FlowChanged {
+            flows: ids.iter().copied().map(FlowId).collect(),
+        });
+        bus.publish_engine(EngineEvent::SnapshotFence {
+            token: "fence".to_owned(),
+        });
+        bus.close();
+        let args = FlowsTailArgs {
+            watch_changes: true,
+            batch_changes,
+            ..FlowsTailArgs::default()
+        };
+        let (_, mut items) = tail_over(&bus, &mut sub, &project, &args);
+        let fence = items.pop().expect("fence follows changes");
+        assert_eq!(fence["item"], "fence");
+        assert_eq!(fence["token"], "fence");
+        assert!(
+            items
+                .iter()
+                .all(|item| item["seq"].as_u64() < fence["seq"].as_u64())
+        );
+        if batch_changes {
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0]["flows"], json!(&ids[..MAX_CHANGE_BATCH]));
+            assert_eq!(items[1]["flows"], json!(&ids[MAX_CHANGE_BATCH..]));
+        } else {
+            let sent: Vec<_> = items
+                .iter()
+                .map(|item| item["flow"].as_u64().expect("legacy item"))
+                .collect();
+            assert_eq!(sent, ids);
+        }
+    }
+}
+
 fn lead_items(items: &[Value]) -> Vec<(u64, bool)> {
     items
         .iter()

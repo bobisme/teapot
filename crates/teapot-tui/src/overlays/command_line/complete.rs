@@ -55,8 +55,7 @@ pub fn complete(
     let items = match at.slot? {
         Slot::Value(spec) | Slot::Positional(spec) => values(spec, current, seen)?,
         Slot::Flag(given) => info
-            .args()
-            .iter()
+            .cli_args()
             .filter(|a| a.position.is_none())
             .filter(|a| {
                 a.kind == teapot_api::registry::ArgKind::Repeated

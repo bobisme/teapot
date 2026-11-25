@@ -118,6 +118,8 @@ pub struct FlowsListArgs {
 
 /// Attach protocol capability probe, carried in the existing fence argument.
 pub const ATTACH_CAPABILITY: &str = "teapot-attach-capability-v1";
+/// Advice returned with the attach probe when batched changes are supported.
+pub const ATTACH_BATCH_CAPABILITY: &str = "attach-change-batches-v1";
 
 /// What an empty argument object deserializes to (`limit` 50, not 0): a
 /// client that builds its call with `..Default::default()` sends arguments
@@ -790,6 +792,10 @@ const fn default_true() -> bool {
 
 /// Arguments of `teapot flows tail`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent wire flags retain their existing defaults"
+)]
 pub struct FlowsTailArgs {
     /// Filter terms; only finished flows that match are sent.
     #[serde(default)]
@@ -817,7 +823,15 @@ pub struct FlowsTailArgs {
     /// Internal TUI subscription: send a ready barrier and current-row changes.
     #[serde(default)]
     pub watch_changes: bool,
+    /// Socket-only opt-in to `changes` items when `watch_changes` is true.
+    /// Omit it or set it to false to keep receiving single `change` items.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(extend("x-teapot-socket-only" = true))]
+    pub batch_changes: bool,
 }
+
+/// Maximum number of flow IDs in one attach change item.
+pub const MAX_CHANGE_BATCH: usize = 256;
 
 /// One streamed item of `flows tail`. The tag is `item` (`flow`, `gap`,
 /// `lead`, or with `--intercept` also `intercept`), not `type`, because a flow row has a
@@ -843,6 +857,13 @@ pub enum TailItem {
     Ready { watermark: u64 },
     /// A committed change; re-read the flow to obtain its current row.
     Change { seq: u64, flow: u64 },
+    /// Committed keys from the same writer event, before the next fence.
+    /// Only sent when the socket client requests batched changes.
+    Changes {
+        seq: u64,
+        #[schemars(length(min = 1, max = MAX_CHANGE_BATCH))]
+        flows: Vec<u64>,
+    },
     /// The writer has passed the named attach fence.
     Fence { seq: u64, token: String },
 }

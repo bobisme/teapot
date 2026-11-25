@@ -8,6 +8,11 @@ expression: pretty(schema)
       "FlowsTailArgs": {
         "description": "Arguments of `teapot flows tail`.",
         "properties": {
+          "batch_changes": {
+            "description": "Socket-only opt-in to `changes` items when `watch_changes` is true.\nOmit it or set it to false to keep receiving single `change` items.",
+            "type": "boolean",
+            "x-teapot-socket-only": true
+          },
           "fields": {
             "default": [],
             "description": "Columns to show in text (the global `--fields`).",
@@ -586,6 +591,36 @@ expression: pretty(schema)
               "item",
               "seq",
               "flow"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Committed keys from the same writer event, before the next fence.\nOnly sent when the socket client requests batched changes.",
+            "properties": {
+              "flows": {
+                "items": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "maxItems": 256,
+                "minItems": 1,
+                "type": "array"
+              },
+              "item": {
+                "const": "changes",
+                "type": "string"
+              },
+              "seq": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "item",
+              "seq",
+              "flows"
             ],
             "type": "object"
           },

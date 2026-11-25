@@ -273,7 +273,7 @@ fn build(segment: &'static str, node: &Node<'_>) -> Command {
         let spec = info.spec();
         // No `long_about`: it would switch `--help` to clap's long layout.
         cmd = cmd.about(spec.summary).after_help(command_help(info));
-        for arg in info.args() {
+        for arg in info.cli_args() {
             if argv::SHARED.contains(&arg.name.as_str()) {
                 continue;
             }

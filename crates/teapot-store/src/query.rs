@@ -785,6 +785,76 @@ impl FlowReader {
         Ok(page)
     }
 
+    /// Look up committed summaries and scope marks in the caller's ID order.
+    /// Only residual filters and scope marks need to read a flow's details.
+    ///
+    /// # Errors
+    /// SQLite errors or unreadable flows needed by the evaluator.
+    pub fn lookup_summaries(
+        &self,
+        ids: &[FlowId],
+        filter: &Filter,
+    ) -> Result<Vec<(Summary, Option<bool>)>, QueryError> {
+        let rowids: Vec<_> = ids
+            .iter()
+            .filter_map(|id| id.to_rowid().filter(|rowid| *rowid > 0))
+            .collect();
+        if rowids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let compiled = self.compile(&tx, filter)?;
+        let mut params = compiled.params().to_vec();
+        params.push(Value::Text(format!("{rowids:?}")));
+        let sql = format!(
+            "{}SELECT {SUMMARY_COLUMNS}, {REQUEST_HTTP_VERSION}, ({}) AS exact \
+             FROM json_each(?{}) AS requested CROSS JOIN flows ON flows.id = requested.value \
+             WHERE ({}) ORDER BY requested.key",
+            compiled.with_clause(),
+            compiled.sure(),
+            params.len(),
+            compiled.maybe(),
+        );
+        let needs_scope = self
+            .scope
+            .as_ref()
+            .is_some_and(|scope| !scope.entries().is_empty());
+        let matcher = Matcher::new(filter);
+        let mut scratch = Scratch::new();
+        let mut summaries = Vec::with_capacity(rowids.len());
+        {
+            let mut stmt = tx.prepare_cached(&sql)?;
+            let mut rows = bind(&mut stmt, &params)?;
+            while let Some(row) = rows.next()? {
+                let summary = Summary::read(row)?;
+                let exact: bool = row.get(SUMMARY_LEN)?;
+                let scope = if exact && !needs_scope {
+                    None
+                } else {
+                    let Some(flow) = load::flow(&tx, &self.blobs, summary.id, load::Depth::Filter)?
+                    else {
+                        continue;
+                    };
+                    if !exact {
+                        let context = StoreContext::new(
+                            &tx,
+                            &self.blobs,
+                            self.scope.as_deref(),
+                            DEFAULT_BODY_BUDGET,
+                        );
+                        if !matcher.matches_with(&mut scratch, &flow, &context) {
+                            continue;
+                        }
+                    }
+                    self.flow_in_scope(&flow)
+                };
+                summaries.push((summary, scope));
+            }
+        }
+        tx.commit()?;
+        Ok(summaries)
+    }
+
     /// How many flows match.
     ///
     /// # Errors

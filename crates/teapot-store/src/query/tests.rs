@@ -1365,6 +1365,8 @@ fn individual_filter_lookup_agrees_with_paged_queries() {
     let world = world(0x51a7, 40, 10);
     let mut reader = world.reader();
     reader.set_scope(Arc::new(test_scope()));
+    let mut requested: Vec<_> = world.flows.iter().rev().map(|(id, _)| *id).collect();
+    requested.extend([requested[0], FlowId(0), FlowId(u64::MAX)]);
     for src in [
         "",
         "tag:todo",
@@ -1386,6 +1388,19 @@ fn individual_filter_lookup_agrees_with_paged_queries() {
                 "{src}, {id}"
             );
         }
+        let expected: Vec<_> = requested
+            .iter()
+            .copied()
+            .filter(|id| listed.contains(id))
+            .map(|id| (id, reader.id_in_scope(id).expect("scope mark")))
+            .collect();
+        let actual: Vec<_> = reader
+            .lookup_summaries(&requested, &filter)
+            .expect("batch lookup")
+            .into_iter()
+            .map(|(summary, mark)| (summary.id, mark))
+            .collect();
+        assert_eq!(actual, expected, "{src}");
     }
 }
 

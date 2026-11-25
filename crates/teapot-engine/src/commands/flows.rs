@@ -68,8 +68,9 @@ use teapot_api::commands::flows::{
     BodyInfo, DEFAULT_EXPORT_LIMIT, DEFAULT_LIST_LIMIT, DEFAULT_MAX_BODY, ExportFormat, ExportPart,
     ExportResult, FlowCount, FlowDetail, FlowRow, FlowsExport, FlowsExportArgs, FlowsList,
     FlowsListArgs, FlowsListed, FlowsShow, FlowsShowArgs, FlowsTail, FlowsTailArgs,
-    MAX_EXPORT_LIMIT, MAX_LIST_LIMIT, MAX_SHOW_BODY, Order, Part, RequestRepresentation,
-    ResponseRepresentation, SortBy, TailEnd, TailGap, TailIntercept, TailItem, TailLead,
+    MAX_CHANGE_BATCH, MAX_EXPORT_LIMIT, MAX_LIST_LIMIT, MAX_SHOW_BODY, Order, Part,
+    RequestRepresentation, ResponseRepresentation, SortBy, TailEnd, TailGap, TailIntercept,
+    TailItem, TailLead,
 };
 use teapot_api::registry::{
     Advice, AdviceLevel, CommandError, Handler, Items, Reply, StreamHandler, reason,
@@ -572,18 +573,14 @@ fn list_ids(
         ));
     }
     let reader = open_reader(ctx)?;
-    let tail = Tail::new(reader, &args.filter, filter, None);
-    let mut rows = Vec::new();
-    for id in &args.ids {
-        if tail
-            .reader
-            .matches_id(FlowId(*id), filter)
-            .map_err(query_error)?
-            && let Some(found) = tail.stored_row_unfiltered(FlowId(*id))?
-        {
-            rows.push(found);
-        }
-    }
+    let ids: Vec<_> = args.ids.iter().copied().map(FlowId).collect();
+    let mut rows: Vec<_> = reader
+        .lookup_summaries(&ids, filter)
+        .map_err(query_error)?
+        .into_iter()
+        .map(|(summary, marked)| row(&summary, marked))
+        .collect();
+    mark_leads(&reader, &mut rows)?;
     Ok(Reply::new(FlowsListed::Rows(rows)))
 }
 
@@ -2091,13 +2088,6 @@ impl<'a> Tail<'a> {
         self.row_for_flow(&flow, id)
     }
 
-    fn stored_row_unfiltered(&self, id: FlowId) -> Result<Option<FlowRow>, CommandError> {
-        let Some(flow) = self.reader.get(id).map_err(query_error)? else {
-            return Ok(None);
-        };
-        self.row_for_flow(&flow, id)
-    }
-
     fn row_for_flow(&self, flow: &Flow, id: FlowId) -> Result<Option<FlowRow>, CommandError> {
         let marked = self.reader.flow_in_scope(flow);
         let Some(s) = summary_of(&self.reader, id)? else {
@@ -2126,15 +2116,6 @@ impl<'a> Tail<'a> {
         } else {
             Sent::Ok
         })
-    }
-
-    /// Send a committed key; the subscriber re-reads it in bounded batches.
-    fn change(seq: u64, id: FlowId, items: &mut impl TailOut) -> Sent {
-        if items.put(&TailItem::Change { seq, flow: id.0 }) {
-            Sent::Ok
-        } else {
-            Sent::Gone
-        }
     }
 
     /// The finished flows with IDs in `from..=to`, ascending, at most `cap`
@@ -2439,6 +2420,21 @@ fn tail_args(args: &FlowsTailArgs) -> Result<(Filter, Option<u64>), CommandError
     Ok((filter, since))
 }
 
+fn send_changes(items: &mut impl TailOut, seq: u64, ids: &[FlowId], batched: bool) -> Sent {
+    let sent = if batched {
+        ids.chunks(MAX_CHANGE_BATCH).all(|chunk| {
+            items.put(&TailItem::Changes {
+                seq,
+                flows: chunk.iter().map(|id| id.0).collect(),
+            })
+        })
+    } else {
+        ids.iter()
+            .all(|id| items.put(&TailItem::Change { seq, flow: id.0 }))
+    };
+    if sent { Sent::Ok } else { Sent::Gone }
+}
+
 /// Runs one `flows tail` over `source` (already subscribed) and the store;
 /// `held` are the flows paused when it subscribed (sent with `--intercept`).
 pub(crate) async fn run_tail<S: TailSource>(
@@ -2484,14 +2480,7 @@ pub(crate) async fn run_tail<S: TailSource>(
                     Sent::Ok
                 }
                 EventKind::Engine(EngineEvent::FlowChanged { flows }) if args.watch_changes => {
-                    let mut sent = Sent::Ok;
-                    for id in flows {
-                        sent = Tail::change(event.seq, id, &mut items);
-                        if !matches!(sent, Sent::Ok) {
-                            break;
-                        }
-                    }
-                    sent
+                    send_changes(&mut items, event.seq, &flows, args.batch_changes)
                 }
                 EventKind::Engine(EngineEvent::SnapshotFence { token }) if args.watch_changes => {
                     if items.put(&TailItem::Fence {
@@ -2766,15 +2755,24 @@ macro_rules! flows_handlers {
                 async move {
                     if args.fence.as_deref() == Some(teapot_api::commands::flows::ATTACH_CAPABILITY)
                     {
-                        return Ok(
-                            Reply::new(FlowsListed::Rows(Vec::new())).advise(Advice::new(
+                        return Ok(Reply::new(FlowsListed::Rows(Vec::new()))
+                            .advise(Advice::new(
                                 AdviceLevel::Info,
                                 "attach-protocol-v1",
                                 "bounded attach change feed is supported",
-                            )),
-                        );
+                            ))
+                            .advise(Advice::new(
+                                AdviceLevel::Info,
+                                teapot_api::commands::flows::ATTACH_BATCH_CAPABILITY,
+                                "batched attach changes are supported",
+                            )));
                     }
-                    ctx.settled().await;
+                    // Attach lookups originate in the committed change feed.
+                    // Hurrying a new writer commit per batch also competes
+                    // with the capture the follower is trying to keep up with.
+                    if args.ids.is_empty() || args.fence.is_some() {
+                        ctx.settled().await;
+                    }
                     if let Some(token) = args.fence.as_deref() {
                         ctx.fence(token).await?;
                         return Ok(Reply::new(FlowsListed::Rows(Vec::new())));
