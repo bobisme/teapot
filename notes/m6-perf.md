@@ -349,3 +349,371 @@ These are structural prerequisites, not evidence that any local fast path
 meets the 250 ms target. The dependency bone will establish a certified
 cache and the parity/race tests; this bone remains open for the integrated
 fast path and its measured after result.
+
+## Protocol and baseline pass (bn-2pxp)
+
+The 2026-11-25 protocol, legacy HTTP, and store runs measured product tree
+`29b923835c1e`. The simulator and Lua repeats use `909d2ab5580b`,
+which includes the `bn-1xjo` live TUI performance patch.
+
+### Machine and commands
+
+AMD Ryzen Threadripper 9970X with 32 physical cores and 64 hardware threads,
+125 GiB RAM, an ext4 workspace on NVMe, and Linux `7.2.8-arch1-2`. Builds
+used rustc `1.100.0`. The driver used Python `3.14.5`, `oha 1.14.0` and curl
+`8.22.0`. The dual-protocol fixture used Node `24.21.0` and OpenSSL `3.6.5`.
+
+Run from the repository root. The builds reuse one target directory and
+preserve both executables because they share Cargo's output path.
+
+```sh
+export CARGO_BUILD_JOBS=2
+export CMAKE_BUILD_PARALLEL_LEVEL=2
+mkdir -p target/m6-perf/bin target/m6-perf/build-tmp
+export TMPDIR="$PWD/target/m6-perf/build-tmp"
+cargo build --release --locked -p teapot -p teapot-testbed
+cp target/release/teapot target/m6-perf/bin/teapot-native
+cargo build --release --locked -p teapot --features impersonate
+cp target/release/teapot target/m6-perf/bin/teapot-feature
+sha256sum target/m6-perf/bin/* target/release/teapot-testbed
+```
+
+Run one family at a time with no build in progress. The driver prints JSON
+lines with each trial and Linux CPU pressure at the beginning and end. The
+Bash subshell stops at the first driver or log write failure and returns its
+nonzero status to the caller.
+
+```bash
+(
+  set -o pipefail
+  for family in http2 websocket tunnels backend; do
+    python3 crates/teapot/benches/m6-perf/run.py "$family" \
+      | tee "target/m6-perf/$family.jsonl" || exit "$?"
+  done
+)
+```
+
+The driver gives each case a fresh project and listener on `127.0.0.1` and
+checks the private TLS chain. Bulk scratch data stays under `target/m6-perf`.
+Only the short control-socket paths use `/tmp`. `--smoke` runs a smaller
+workload once and checks exact success counts in each throughput case. All
+rates below are medians of three trials unless otherwise noted.
+
+Release SHA-256 for the native binary was
+`791fd577f91355c5fa718f1f3a76307f58eab0bde4c4dff86dec9fc139772d97`.
+The testbed binary was
+`534f9c94e8f8adb4204f1502c860dcd1c3d12ba79ae0c014aca92e813df29dbb`.
+The HTTP/2, WebSocket, and tunnel families started at one-minute load averages
+of 7.27, 9.43, and 9.55. Linux CPU pressure `some avg10` was 0.00 at both ends
+of all three families. The raw JSON lines and the legacy HTTP output are in
+the `bn-2pxp` workspace under `target/m6-perf/`.
+
+### HTTP/2 and HTTP/1
+
+Each measurement uses the same TLS origin and 25-byte response. The HTTP/1
+end-to-end cases set `[proxy] http2 = false`. The translation and HTTP/2
+cases use the default config. The origin rejects requests that arrive on an
+unexpected upstream protocol. The harness also checks the downstream wire
+version in a stored flow and checks for an HTTP/2 stream ID in the H2 cases.
+
+One HTTP/2 connection is measured first with a 100-request burst at 100
+workers and then with 3,000 total requests at the same concurrency. The
+HTTP/1 comparator uses 100 sockets for equal request concurrency. The
+many-connection cases each use 16 sockets with one outstanding request per
+socket. Successful requests per second counts only HTTP 200 responses.
+
+| Protocol at client → origin | Connections × workers | Requests per trial | Successful requests/s (range) | Errors per trial |
+|---|---:|---:|---:|---:|
+| HTTP/1.1 → HTTP/1.1 | 1 × 1 | 3,000 | 11,904 (11,885–12,020) | 0, 0, 0 |
+| HTTP/2 → HTTP/2, one burst | 1 × 100 | 100 | 3,355 (3,261–3,389) | 0, 0, 0 |
+| HTTP/2 → HTTP/2, sustained | 1 × 100 | 3,000 | 11,341 (11,160–11,366) | 40, 51, 36 |
+| HTTP/1.1 → HTTP/1.1 | 100 × 1 | 3,000 | 10,783 (10,641–11,228) | 0, 0, 0 |
+| HTTP/1.1 → HTTP/1.1 | 16 × 1 | 3,000 | 10,708 (10,405–11,636) | 0, 0, 0 |
+| HTTP/1.1 → HTTP/2 | 16 × 1 | 3,000 | 10,677 (10,630–11,072) | 0, 0, 0 |
+| HTTP/2 → HTTP/2 | 16 × 1 | 3,000 | 10,719 (10,340–10,759) | 0, 0, 0 |
+
+All three single bursts completed. Their rate includes the TLS setup cost over
+only 100 requests. At equal sustained request concurrency, HTTP/2 delivered
+5.2% more successful requests/s on one connection than HTTP/1.1 on 100.
+However, 1.2–1.7% of the HTTP/2 requests failed with `http2 error` in `oha`.
+`bn-a9ab` tracks the reproducible reliability failure at the advertised stream
+limit. Both 16-connection protocols completed every request and their median
+rates were within 0.1%.
+
+### WebSocket
+
+One plain WebSocket with 4,000 64-byte text messages after an untimed warmup.
+The driver writes batches of 32 messages and verifies each echo's sequence and
+payload before writing the next batch. An enabled rule for the scoped loopback
+host checks an absent payload substring in both directions. The other case
+leaves the rules list empty. The reported rate counts round-trip echoes.
+
+| Rule set | Echoes/s (range) |
+|---|---:|
+| No rules | 501,993 (501,673–531,412) |
+| One payload rule that matches nothing | 372,293 (354,826–429,792) |
+
+The nonmatching rule cost 25.8% of median throughput. All echoes passed the
+payload and ordering check. `bn-5gxo` tracks the overhead.
+
+### SOCKS5 and HTTP CONNECT
+
+Curl opens up to eight connections at once for 256 HTTPS requests. Each request
+closes its connection. Both use the regular listener configured to pass through
+loopback tunnels and the same HTTP/1.1 TLS origin. Each case verifies 256
+status codes, negotiated versions, and response lengths. Throughput includes
+curl startup. The per-transfer median includes tunnel setup, TLS, and the GET.
+
+| Tunnel | Requests/s (range) | Median transfer time |
+|---|---:|---:|
+| HTTP CONNECT | 2,412 (2,236–2,539) | 2.87 ms |
+| SOCKS5 | 2,488 (2,456–2,592) | 2.74 ms |
+
+SOCKS5 delivered 3.2% more requests/s. Trial ranges overlapped, so treat the
+difference as a narrow loopback result.
+
+### Optional impersonation backend
+
+The feature binary SHA-256 was
+`9451606a54f269f12cbaf5036d227767dab407d2f1c425afc2a4f3ac3eec1e4c`.
+The family began at load averages 7.19/7.96/8.79 and CPU pressure `some
+avg10=0.00`. Each throughput trial used 2,000 HTTPS GETs with one downstream
+request in flight against the same HTTP/1.1 origin. The feature build selected
+native or impersonate for `localhost`, pinned to `127.0.0.1` in project
+configuration. The named fixture meets the alternate's DNS-name validation
+and uses the testbed's localhost certificate. The default build selecting
+native provides an additional comparator.
+
+| Build and backend | Requests/s (range) | Idle RSS | Peak RSS |
+|---|---:|---:|---:|
+| Default build, native | 15,040 (13,666–15,191) | 43,472 KiB | 63,108 KiB |
+| Feature build, native | 13,577 (13,265–13,845) | 47,560 KiB | 66,840 KiB |
+| Feature build, impersonate | 1,320 (1,134–1,346) | 47,712 KiB | 64,804 KiB |
+
+The captured response representation confirms which backend ran. Engine
+`VmRSS` was sampled after adding scope and `VmHWM` after the warmup and load.
+The feature build selecting native was 9.7% slower than the default build.
+Their trial ranges overlap. Enabling the feature raised median idle and peak
+RSS by 9.4% and 5.9% respectively.
+
+Selecting impersonate in the same feature build reduced serial throughput
+by 90.3% with similar RSS. The alternate constructs a checked `wreq` client
+per exchange, while native can reuse upstream connections. With eight
+concurrent callers, every overload probe returned 2 successes and 30 HTTP
+403 refusals out of 32. Captured errors identify the backend's busy guard.
+The alternate remains opt-in. `bn-3z0k` tracks profiling the serial cost
+under the existing authorization and single-request bound.
+
+### Pre-M6 baseline repeats
+
+The [pre-M6 baseline](m6-perf-baseline.md) was recorded under substantial CPU
+contention. Its percentages are descriptive. A comparison near a release
+threshold needs matching machine conditions.
+
+```sh
+# Keep the original workload and move only its bulk scratch onto NVMe.
+python3 notes/m6-perf-http.py --scratch target/m6-perf
+
+STORE_BENCH_SEGMENT=1000 STORE_BENCH_BODY_PERCENT=25 STORE_BENCH_MAX_MB=12000 \
+  cargo bench --locked -p teapot-store --bench store_100k
+STORE_BENCH_BODY_PERCENT=25 STORE_BENCH_MAX_MB=12000 \
+  cargo bench --locked -p teapot-store --bench store_100k
+
+cargo test --release --locked -p teapot-tui --test sim \
+  key_to_paint_at_100k_flows -- --ignored --nocapture
+
+# Prebuild with disk-backed TMPDIR. The run needs a short path for its sockets.
+cargo test --release --locked -p teapot-lua --test limiter_bench --no-run
+cargo test --release --locked -p teapot-engine --test lab_scripts --no-run
+env -u NO_COLOR -u LUA_BENCH_SECS -u LUA_BENCH_ROUNDS -u LUA_BENCH_ONLY \
+  -u LUA_BENCH_CALLS -u LUA_BENCH_PACED -u LUA_BENCH_CONFIG \
+  OHA=oha TMPDIR=/tmp just lua-bench
+```
+
+The legacy HTTP script reads `target/release/teapot`. Run it after the native
+build, or rebuild that target without features first.
+
+#### Full check
+
+The ledger-free `just check` run passed on the workstation described above
+with main at `044fd6c9bb00`, the workspace at `3f5211697da8`, and the previous
+draft of this report in the working tree. The parallel gate logged 5 s for
+lint, including formatting and strict workspace Clippy, and 59 s for the test
+half, including passing doctests. Nextest's default profile passed 6,312 of
+6,312 tests in 53.048 s, with 95 skipped. The logs are
+`3f521169-ledger-free-lint.log` and `3f521169-ledger-free-test.log` in
+`target/m6-perf/cr-3qf3cn/`.
+
+The final integration gate writes the post-edit exact-tree stamp to
+`target/.check-ok`. The final evidence preserves that stamp alongside its
+gate logs. The protocol, store, simulator, and Lua results retain their
+individual measurement revisions given above.
+
+The earlier gate on `b52db1173a8d` passed 6,303 tests in 65.860 s, with 95
+skipped, 6 s for lint and 76 s for the test half, including doctests. Its
+stamp recorded tree `5f2a53c0ed6552cb8b0654f2f5fca2c5ca6a4ee9`. The `b52db117`
+logs and stamp are in the same evidence directory.
+
+The pre-M6 command `NEXTEST_PROFILE=ci /usr/bin/time -f 'wall_seconds %e' just check`
+recorded 515.65 s of wall time, 76 s for lint, and 178.984 s for nextest, with
+5,844 tests and 89 skips. The current gate used the default profile and an
+existing target directory, and its preserved logs report component timings.
+A wall-time regression percentage requires paired runs with the same
+profile, cache conditions, host load, and whole-command timer.
+
+#### HTTP/1 relay, CPU and body windows
+
+The script started at load averages 9.55/9.59/9.18 with CPU pressure `some
+avg10=0.00`. It used the native binary, 500 requests at eight-way concurrency
+for each traffic case, and verified all status codes and decoded window bytes.
+
+| Legacy measure | Pre-M6 | `29b923835c1e` | Result |
+|---|---:|---:|---|
+| Plain HTTP, reused connections | 5,742.4 req/s | 66,076.5 req/s | Above 1,000 req/s floor |
+| Plain HTTP, new connections | 4,195.6 req/s | 21,553.1 req/s | Above 1,000 req/s floor |
+| TLS, reused connections | 4,426.9 req/s | 12,504.7 req/s | Above 1,000 req/s floor |
+| TLS, new connections | 1,583.5 req/s | 10,934.5 req/s | Above 1,000 req/s floor |
+| Idle engine CPU | 1.20% of one core | 1.20% | Flat |
+| Ten status calls plus GETs | 1.44% of one core | 1.73% | +20.1% relative, +0.29 points |
+| 4 KiB decoded window at 0 | 49.84 ms | 37.16 ms | Lower |
+| 4 KiB decoded window at 10,000,000 | 55.05 ms | 38.18 ms | Lower |
+| 4 KiB decoded window at 19,995,904 | 56.61 ms | 35.43 ms | Lower |
+
+`bn-1q9l` tracks the one adverse legacy HTTP comparison above 10%. The
+historical load was much higher and CPU accounting uses discrete ticks. A
+paired run with a longer CPU sample is needed to establish a regression. The
+relay rates and window timings also reflect the different loads. The decoded
+windows stayed flat across offsets on this run.
+
+#### Store at 100,000 flows
+
+Both `store_100k` runs used the 165 MB corpus at 25% body scale and eight
+capture threads. The segmented run began at load 8.12/7.91/8.68 and the
+unpaused run at 6.27/7.39/8.42. CPU pressure `some avg10` was 0.00 at both
+starts. The commands above preserve the 1,000-flow segmentation and disk
+guard of the pre-M6 run.
+
+| Store measure | Pre-M6 segmented | Current segmented | Pre-M6 unpaused | Current unpaused |
+|---|---:|---:|---:|---:|
+| Capture and final commit excluding drain/checkpoint pauses | 45.15 s | 15.96 s | 48.17 s | 26.55 s |
+| Capture throughput | 2,215 flows/s | 6,267 flows/s | 2,076 flows/s | 3,766 flows/s |
+| Deliberate pauses | 112.58 s | 26.59 s | 0 s | 0 s |
+| Indexed at final commit | 99,000 | 99,000 | 5,527 | 7,751 |
+| Drain after final commit | 0.88 s | 0.20 s | 109.56 s | 21.79 s |
+
+The unpaused writer reported 8,229 full-queue events, up 4.0% from 7,909.
+The index queue held 91,822 flows at commit compared with 93,012 in the
+baseline. The post-commit drain is much shorter under the current load. Only
+the segmented run cleared 5,000 flows/s, and its rate excludes pauses. The
+unpaused run still misses the sustained capture target.
+
+| Current mark | Result |
+|---|---|
+| T2, send-to-commit | Segmented p50/p95/p99/max 52.44/190.71/258.17/1,098.38 ms, compared with 131.97/638.29/788.17/1,291.83 ms before M6. The unpaused run reached 377.00/1,430.25/2,238.32/2,705.73 ms. |
+| T3, searchable backlog | Both runs observed and drained the backlog. In the unpaused run only 7.8% was indexed at final commit. |
+| T4, page/count within 50 ms warm and 500 ms cold | Segmented count cold/warm was 180.39/7.33 ms for `header:authorization`, 1,214.18/142.58 ms for `login`, and 3,151.47/333.94 ms for `body:"invalid credentials"`. Text counts still miss the budget. |
+| T5, all matches within 250 ms warm and 1 s cold | Segmented cold/warm was 707.9/171.3 ms for `host:*.target.test`, 1,151.0/140.5 ms for `login`, and 2,192.7/357.4 ms for `body:"invalid credentials"`. Broad text still takes longer than budget. |
+
+In the segmented run, project peak disk use was 515.3 MB and project plus
+backup was 984.2 MB, down from 564.3 MB and 1,094.9 MB. Cold backup took
+1.71 s and project verification took 5.84 s cold and 2.84 s warm, compared
+with 1.94 s and 15.59/8.95 s in the baseline. Both the project and its backup
+verified cleanly.
+
+| Body read p95, cold/warm | Pre-M6 segmented | Current segmented | Current unpaused |
+|---|---:|---:|---:|
+| Get one flow | 7.99/0.39 ms | 0.82/0.01 ms | 0.78/0.01 ms |
+| Read a decoded gzip response | 10.62/0.89 ms | 11.06/6.16 ms | 1.10/0.76 ms |
+
+The segmented warm gzip sample was 6.9× the historical p95, while the
+unpaused run of the same corpus measured a lower p95 than the baseline.
+`bn-1p8p` tracks a paired segmented repeat and profiling if it persists.
+This is a store reader sample. The decoded CLI windows above exercise a
+separate workload and improved at all offsets.
+
+#### TUI filter at 100,000 rows
+
+The release simulator test in the commands above passed on `909d2ab5580b`.
+The test executable SHA-256 was
+`cd18ab7e80e5bf3f998b1e916b5308665eb08ebc7fcbd013b9ddf4c06c1a0aac`.
+The run completed at load averages 8.70/10.37/10.25 with CPU pressure `some
+avg10=0.00`. It measured 360 keys and full 160×48 paints, followed by the
+worker-side rebuild with in-memory page responses.
+
+| Simulator measure | Pre-M6 | `909d2ab5580b` |
+|---|---:|---:|
+| Key-to-paint p95 | 6.876 ms | 0.629 ms |
+| Key-to-paint maximum | 18.164 ms | 0.810 ms |
+| Rebuild for 100,000 matches | 1.963 s | 630.449 ms |
+
+Key-to-paint cleared the 50 ms p95 budget. This simulator uses a separate
+workload from the live PTY and certified-refilter samples in the earlier
+sections.
+
+#### Lua baseline
+
+The pre-M6 baseline lacks a Lua measurement. M3 recorded the same workloads
+on this host and provides historical context. [M3 Lua timing](m3-exit.md#11-for-the-lead-session-two)
+
+The exact `just lua-bench` run on `909d2ab5580b` used the prebuilt release
+tests. The first attempt reached the loopback client, where `oha 1.14.0`
+rejected the inherited `NO_COLOR=1`. The command above clears that setting
+and uses the default workload knobs.
+
+The instruction limiter ran seven interleaved measurements per loop size.
+The table reports median time per call.
+
+| Loop iterations | Bare Lua | Lua with instruction limiter | Overhead |
+|---|---:|---:|---:|
+| 10 | 68 ns | 141 ns | +106.4% |
+| 250 | 955 ns | 2,342 ns | +145.3% |
+| 25,000 | 90,790 ns | 229,214 ns | +152.5% |
+| 250,000 | 909,201 ns | 2,314,010 ns | +154.5% |
+
+For the empty-hook round trip, p95 was 3.985–7.091 µs back to back and
+13.330–186.831 µs at 1 ms spacing across the three rounds. The high paced
+sample coincided with the one-minute load rising from 6.21 at hook startup
+to 15.43 at completion. The best two paced samples were 13.330 and 15.514 µs.
+
+The proxy run completed all eight scenarios in three interleaved rounds.
+Each round used a one-second warmup, six seconds at 50 connections for
+throughput, and six seconds at one connection for latency. Observed one-minute
+loads ranged from 8.10 to 17.39. CPU pressure `some avg10` was 0.00 at command
+start and end, with a 1.97 sample during the load windows. The CPU column
+includes the engine, origin and Lua threads. Rates and latencies are medians.
+
+| Scenario | Requests/s | Change from no scripts | p95 at one connection | CPU µs/request |
+|---|---:|---:|---:|---:|
+| No scripts | 8,792 | — | 120 µs | 254.0 |
+| Five unmatched hooks | 9,429 | +7.2% | 109 µs | 244.4 |
+| One matching empty hook | 8,136 | −7.5% | 149 µs | 293.7 |
+| Read request headers | 8,222 | −6.5% | 158 µs | 304.8 |
+| Edit one request header | 7,508 | −14.6% | 172 µs | 331.6 |
+| Replace response body | 9,100 | +3.5% | 140 µs | 281.9 |
+| Five matching empty hooks | 8,349 | −5.0% | 147 µs | 302.4 |
+| Five header edits | 7,200 | −18.1% | 194 µs | 362.5 |
+
+The empty hook added 29 µs at p95, within the earlier 200 µs target. The
+no-script throughput spread was 22% versus 5% for five unmatched hooks, so
+this shared-host run leaves the narrow 2% unmatched-hook target unqualified.
+The largest within-run throughput costs were one header edit and five
+header edits. Relative to M3, throughput fell by 13.0% for one empty hook,
+10.7% for reading headers, 10.3% for one header edit, 10.1% for five empty
+hooks, and 11.5% for five header edits. CPU per request was 31–43% higher
+across all eight scenarios. The load difference and the rise on the
+no-script control leave attribution open. `bn-1jc7` tracks a quiet paired
+repeat for those comparisons.
+
+The test executable hashes use SHA-256.
+
+- Instruction limiter `17c768ce56107b5532cbe86f755a6bcc513498fed51bc2ec48868355afeb9908`
+- Hook and proxy lab `e6faba1708824e53c81e8e6b1cbbb389300cf87e4873ed3eef1ab0873cc00ba2`
+
+#### Final-tree handoff
+
+The two store workloads can be repeated on the exact release revision with
+the commands above. Record that revision, the release binary hashes, and
+the host load beside the results. The simulator measures filtering and
+SQLite measures capture. Use the real PTY and live-bridge measurements to
+assess sustained row application.
+[TUI timing note](m2-tick.md)
