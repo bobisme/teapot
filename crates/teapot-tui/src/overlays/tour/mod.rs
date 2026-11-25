@@ -40,15 +40,17 @@ impl Modal<Msg> for Tour {
     fn view(&self, surface: &mut Surface<'_, '_>, screen: Rect) {
         let area = screen.centered(
             76.min(screen.width.saturating_sub(2)),
-            12.min(screen.height.saturating_sub(2)),
+            18.min(screen.height.saturating_sub(2)),
         );
         surface.fill(area, Style::new());
         let inner = surface.panel(area, "Tour", Style::new());
         let labels = [
-            "Pause and edit: i / teapot intercept queue resume <id> --request FILE",
-            "Replay a change: e / teapot flows replay <id> --request FILE",
-            "Finish a scan: a / teapot scan start <flow>",
-            "Record a finding: a / teapot scan start <flow>",
+            "Intercept login: i / teapot intercept queue resume ID --set form:next=/app/messages",
+            "Replay order: e / teapot flows replay ID --set json:items[0].qty=-1",
+            "Compare access: 4 then a / teapot authz compare FILTER --sessions bob,anon --wait",
+            "Scan a form: a / teapot scan start URL --wait --yes",
+            "Race coupon: : / teapot flows race ID --times 20 --once --yes",
+            "Read + export: 5 / teapot findings show ID; teapot findings export -o FILE",
         ];
         let mut rows: Vec<String> = labels
             .iter()

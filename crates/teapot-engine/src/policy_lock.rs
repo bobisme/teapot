@@ -534,7 +534,17 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "leads.promote",
         "records one finding from a lead with a note; it sends nothing and changes no pass, scope or what the proxy may reach, and the audit log keeps the record",
     ),
-    // bn-2zjr: findings export, if it is mutating (it writes a file only).
+    // bn-2zjr: findings export file. bn-1mdq: these reads are marked
+    // mutating so a successful action leaves the redacted, project-local
+    // witness used by the demo tour.
+    (
+        "findings.show",
+        "reads a stored finding and appends only a redacted action-audit row; changes no pass, scope or policy",
+    ),
+    (
+        "findings.export",
+        "reads stored findings, appends only a redacted action-audit row and may write an operator-chosen report file; changes no pass, scope or policy",
+    ),
     // M6 (notes/m6-layout.md): register each command under its own slot.
     // bn-2je8: WebSocket command declarations and handlers.
     // bn-3pxi: Loopback demo.

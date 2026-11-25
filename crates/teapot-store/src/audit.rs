@@ -111,6 +111,23 @@ pub fn recent(conn: &Connection, limit: u32) -> Result<Vec<Event>, AuditError> {
     rows.collect::<Result<_, _>>().map_err(AuditError::from)
 }
 
+/// Whether `command` has completed successfully at least once.
+///
+/// This reads only command identity and outcome; arguments and any values a
+/// command read or wrote are not exposed.
+///
+/// # Errors
+///
+/// [`AuditError`] when the query fails.
+pub fn succeeded(conn: &Connection, command: &str) -> Result<bool, AuditError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE command = ?1 AND exit_code = 0)",
+        [command],
+        |row| row.get(0),
+    )
+    .map_err(AuditError::from)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,6 +162,9 @@ mod tests {
         with_pass.reason = Some("policy-locked".to_owned());
         insert(&conn, &event("config.set")).expect("insert");
         insert(&conn, &with_pass).expect("insert");
+        assert!(succeeded(&conn, "config.set").expect("successful action"));
+        assert!(!succeeded(&conn, "pass.attach").expect("failed action"));
+        assert!(!succeeded(&conn, "findings.show").expect("missing action"));
         assert_eq!(
             recent(&conn, 10).expect("recent"),
             [event("config.set"), with_pass]

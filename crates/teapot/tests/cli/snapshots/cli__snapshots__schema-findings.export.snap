@@ -117,7 +117,7 @@ expression: pretty(schema)
   },
   "command": "findings export",
   "destructive": 1,
-  "effect": "read-only",
+  "effect": "mutating",
   "error": {
     "$defs": {
       "Advice": {

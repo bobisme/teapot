@@ -936,7 +936,7 @@ expression: pretty(&listing)
     {
       "command": "findings show",
       "destructive": 2,
-      "effect": "read-only",
+      "effect": "mutating",
       "name": "findings.show",
       "streaming": false,
       "summary": "Show one finding: where, how sure, its evidence flows and what to do next"
@@ -952,7 +952,7 @@ expression: pretty(&listing)
     {
       "command": "findings export",
       "destructive": 1,
-      "effect": "read-only",
+      "effect": "mutating",
       "name": "findings.export",
       "streaming": false,
       "summary": "Export findings as JSON, SARIF or Markdown, with the approval header"

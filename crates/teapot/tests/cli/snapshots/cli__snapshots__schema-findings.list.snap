@@ -373,9 +373,35 @@ expression: pretty(schema)
         ],
         "type": "object"
       },
+      "FindingsActivity": {
+        "description": "Successful report-reading actions recorded without finding contents or\nreport bytes.",
+        "properties": {
+          "exported": {
+            "description": "A `findings export` call successfully produced a report.",
+            "type": "boolean"
+          },
+          "shown": {
+            "description": "A `findings show` call successfully read one finding.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "shown",
+          "exported"
+        ],
+        "type": "object"
+      },
       "FindingsListed": {
         "description": "What `findings list` returns.",
         "properties": {
+          "activity": {
+            "$ref": "#/$defs/FindingsActivity",
+            "default": {
+              "exported": false,
+              "shown": false
+            },
+            "description": "Successful report-reading actions recorded in this project."
+          },
           "counts": {
             "$ref": "#/$defs/SeverityCounts",
             "description": "The matches by severity."

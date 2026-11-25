@@ -211,8 +211,43 @@ pub struct FindingsListed {
     pub failing: Option<u64>,
     /// More rows follow: the `next-page` advice has the command.
     pub more: bool,
+    /// Successful report-reading actions recorded in this project.
+    #[serde(default)]
+    pub activity: FindingsActivity,
     /// The page.
     pub rows: Vec<FindingListRow>,
+}
+
+/// Successful report-reading actions recorded without finding contents or
+/// report bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FindingsActivity {
+    /// A `findings show` call successfully read one finding.
+    pub shown: bool,
+    /// A `findings export` call successfully produced a report.
+    pub exported: bool,
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::{FindingsActivity, FindingsListed};
+    use serde_json::json;
+
+    #[test]
+    fn old_findings_list_reply_defaults_missing_activity() {
+        let old = json!({
+            "grouped": true,
+            "total": 0,
+            "groups": 0,
+            "counts": {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0},
+            "failing": null,
+            "more": false,
+            "rows": []
+        });
+        let reply: FindingsListed =
+            serde_json::from_value(old).expect("legacy findings.list reply");
+        assert_eq!(reply.activity, FindingsActivity::default());
+    }
 }
 
 /// `teapot findings list`.
@@ -433,11 +468,16 @@ impl Command for FindingsShow {
          roles (`evidence`, `baseline`, `control`, `reference`) as ids: `teapot flows show \
          <id>` reads one. Text is a page of at most 80 columns; --json has every field. \
          The store holds text the recorder redacted; free text and JSON of the finding \
-         are masked again at print time. `--values` prints the stored text without that \
+         are masked again at print time. A successful read is recorded in the project's \
+         audit log without finding contents, so the demo tour can observe the action. \
+         `--values` prints the stored text without that \
          second mask: it is destructive level 2 (off a terminal it needs `--yes`) and \
          recorded in the audit log without any value. An unknown id is an error with \
-         `teapot findings list` as the fix. Read-only; works with or without a running engine.",
+         `teapot findings list` as the fix. The finding contents are read-only; works with \
+         or without a running engine.",
     )
+    .mutating()
+    .offline()
     .document("text")
     .destructive(Destructive::Confirm)
     .args(&[ArgHint::positional("target")

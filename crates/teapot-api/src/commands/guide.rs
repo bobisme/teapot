@@ -54,20 +54,96 @@ const fn step(comment: &'static str, command: &'static str) -> Step {
 
 /// Every recipe, in the order `teapot guide` lists them.
 pub const TOPICS: &[Topic] = &[
-    // bn-3pxi: the launcher path. bn-1mdq expands this into the complete
-    // guided tour after the overlay and its item table land.
+    // bn-1mdq: the demo tour. The launcher supplies the origin and project;
+    // examples use placeholders rather than implying a fixed port or path.
     Topic {
         name: "demo",
         title: "Practice against the bundled local app",
-        summary: "start the loopback-only practice target and inspect what it captures",
+        summary: "start the loopback-only practice target and work through the tour",
         steps: &[
             step(
-                "Start the local app and print its URL, project and proxy; it stays up until stopped",
+                "Start the demo in one terminal; leave it running. Its JSON names the project, loopback URL and proxy. In the commands below replace PROJECT with that project and ORIGIN with the URL's http://127.0.0.1:PORT (without /app/demo). Use the proxy address for browser traffic; no external target is needed. In another terminal run teapot --project PROJECT --tour; Esc closes the checklist and Ctrl-P then 'Open the project tour' reopens it",
                 "teapot demo --print-url --json",
             ),
             step(
-                "After the demo stops, inspect the project it printed",
-                "teapot flows list --project /home/me/.local/share/teapot/demo-1 --json",
+                "Add a rule for login POSTs. After enabling it, fetch ORIGIN/app/login through the printed proxy with curl --noproxy '' -x http://PROXY and extract the hidden csrf_token value. In a background curl POST through that proxy send form fields username=bob, password=bob-pass-1, csrf_token=TOKEN, next=/app/account and save response headers to a private file. It waits in the queue; use the queue's id below",
+                "teapot intercept rules add 'path:/app/login method:POST' --project PROJECT",
+            ),
+            step(
+                "Enable interception before submitting the form",
+                "teapot intercept on --project PROJECT",
+            ),
+            step(
+                "Wait for the held login and read its id",
+                "teapot intercept queue list --wait --json --project PROJECT",
+            ),
+            step(
+                "Edit the destination and forward it; replace the example 1 with the held id",
+                "teapot intercept queue resume 1 --set form:next=/app/messages --project PROJECT",
+            ),
+            step(
+                "Stop pausing requests before the other exercises",
+                "teapot intercept off --project PROJECT",
+            ),
+            step(
+                "Create an order flow with a JSON body; remember its id for the next command's example 1",
+                "teapot requests send POST ORIGIN/v1/orders --header 'Content-Type: application/json' --body '{\"items\":[{\"qty\":1}]}' --project PROJECT",
+            ),
+            step(
+                "Replay the order with a negative quantity; replace the example 1 with the returned flow id",
+                "teapot flows replay 1 --set json:items[0].qty=-1 --project PROJECT",
+            ),
+            step(
+                "Capture a deterministic IDOR request: the fixed demo step keeps deliberately varying fields stable while Alice's record is returned to Bob",
+                "teapot requests send GET 'ORIGIN/app/race/record-idor/alice?as=bob&step=2' --project PROJECT",
+            ),
+            step(
+                "From the login response's Set-Cookie header copy only the sid value (without sid= or attributes) to a private absolute-path file",
+                "teapot sessions create bob --origin ORIGIN --domain 127.0.0.1 --cookie sid=@/absolute/path/sid.txt --project PROJECT",
+            ),
+            step(
+                "Compare the captured endpoint with Bob as the reference and anonymously",
+                "teapot authz compare 'path:/app/race/record-idor/*' --reference bob --sessions bob,anon --wait --project PROJECT",
+            ),
+            step(
+                "Inspect the comparison",
+                "teapot authz matrix --project PROJECT",
+            ),
+            step(
+                "Capture a form to scan",
+                "teapot requests send GET 'ORIGIN/app/vuln/xss/html?page=1' --project PROJECT",
+            ),
+            step(
+                "Run a scan against that loopback URL and wait",
+                "teapot scan start 'ORIGIN/app/vuln/xss/html?page=1' --wait --yes --project PROJECT",
+            ),
+            step(
+                "Capture a coupon request with a fresh id; remember it for the race command's example 1. The next step resets the practice app so the captured coupon is unused for the race",
+                "teapot requests send POST ORIGIN/app/race/coupon/tour/redeem --project PROJECT",
+            ),
+            step(
+                "Reset the local practice app's state (including its sessions and coupons); this leaves captured flows intact",
+                "teapot requests send POST ORIGIN/app/_reset --project PROJECT",
+            ),
+            step(
+                "Race the captured coupon flow, not the reset flow; replace the example 1 with its flow id",
+                "teapot flows race 1 --times 20 --once --yes --project PROJECT",
+            ),
+            step(
+                "List findings and choose an id",
+                "teapot findings list --project PROJECT",
+            ),
+            step(
+                "Read that finding; replace the example 1 with the chosen finding id",
+                "teapot findings show 1 --project PROJECT",
+            ),
+            step(
+                "Export the report",
+                "teapot findings export --as markdown --output /absolute/path/report.md --project PROJECT",
+            ),
+            step(
+                "When finished, stop the demo and its loopback target",
+                "teapot proxy stop --project PROJECT",
             ),
         ],
     },
