@@ -15,9 +15,9 @@ use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
 use teapot_core::filter::Filter;
 use teapot_core::filter::eval::{DefaultContext, Matcher, ScopedContext};
 use teapot_core::flow::{
-    Annotations, Body, ConnectionFacts, Destination, Flow, FlowId, FlowState, Headers, HttpVersion,
-    Origin, Provenance, Request, RequestLine, Response, Scheme, StatusLine, Timing, TlsFacts,
-    WireBytes, WsDirection, WsMessage, WsOpcode, WsProvenance,
+    Annotations, Body, ConnectionFacts, Destination, Flow, FlowHttpVersion, FlowId, FlowState,
+    Headers, HttpVersion, Origin, Provenance, Request, RequestLine, Response, Scheme, StatusLine,
+    Timing, TlsFacts, WireBytes, WsDirection, WsMessage, WsOpcode, WsProvenance,
 };
 use time::OffsetDateTime;
 
@@ -1113,6 +1113,95 @@ fn every_example_returns_the_evaluators_set() {
     );
 }
 
+#[test]
+fn protocol_filters_agree_on_recorded_legacy_and_unknown_versions() {
+    use FlowHttpVersion::{Http1_1, Http2};
+    use FlowProtocol::{Http1, WebSocket};
+
+    let (tmp, dir, acquired) = project();
+    let writer = start_writer(&dir, &acquired);
+    let tx = writer.sender();
+    let mut rng = Rng(0x5eed_0002);
+    let cases = [
+        (None, Some(HttpVersion::Http10), false, Some(Http1)),
+        (None, Some(HttpVersion::Http11), true, Some(WebSocket)),
+        (
+            Some(Http2),
+            Some(HttpVersion::Http11),
+            false,
+            Some(FlowProtocol::Http2),
+        ),
+        (
+            Some(Http1_1),
+            Some(HttpVersion::from_bytes(b"HTTP/2")),
+            false,
+            Some(Http1),
+        ),
+        (
+            None,
+            Some(HttpVersion::from_bytes(b"HTTP/2")),
+            false,
+            Some(FlowProtocol::Http2),
+        ),
+        (
+            None,
+            Some(HttpVersion::from_bytes(b"HTTP/2\x1b\xff")),
+            false,
+            None,
+        ),
+        (None, None, false, None),
+    ];
+    let mut flows = Vec::new();
+    let mut expected = Vec::new();
+    for (http_version, version, websocket, protocol) in cases {
+        let mut flow = random_flow(&mut rng);
+        flow.http_version = http_version;
+        flow.h2_stream = (http_version == Some(Http2)).then_some(3);
+        flow.request.line = version.map(|version| RequestLine {
+            method: WireBytes::from("GET"),
+            target: WireBytes::from("/"),
+            version,
+        });
+        flow.websocket = websocket.then(Vec::new);
+        assert_eq!(flow.protocol(), protocol);
+        let id = store(&tx, &flow);
+        flows.push((id, flow));
+        expected.push((id, protocol));
+    }
+    committed(&writer);
+    let world = World {
+        _tmp: tmp,
+        dir,
+        _acquired: acquired,
+        writer,
+        flows,
+    };
+    let reader = world.reader();
+    let page = reader
+        .list(
+            &parse(""),
+            &ListOptions {
+                order: Order::OldestFirst,
+                ..ListOptions::default()
+            },
+        )
+        .expect("protocol summary");
+    let actual: Vec<_> = page.flows.iter().map(|s| (s.id, s.proto)).collect();
+    assert_eq!(actual, expected);
+    for src in [
+        "proto:h1",
+        "proto:h2",
+        "proto:ws",
+        "not proto:h2",
+        "not (proto:h1 or proto:h2 or proto:ws)",
+        "(proto:h1 or proto:h2) not proto:ws",
+        "proto:h2 method:get",
+    ] {
+        assert!(crate::filter_sql::compile(&parse(src)).is_exact(), "{src}");
+        check(&world, &reader, src, true);
+    }
+}
+
 /// A random filter from the grammar: terms from a vocabulary that hits what
 /// the flows hold and its edges, combined with and, or, not, `-` and
 /// parentheses.
@@ -1178,6 +1267,9 @@ fn filter_strategy() -> impl Strategy<Value = String> {
             Just("is:error"),
             Just("is:websocket"),
             Just("is:tls"),
+            Just("proto:h1"),
+            Just("proto:h2"),
+            Just("proto:ws"),
             Just("has:response"),
             Just("has:body"),
             Just("has:cookie"),

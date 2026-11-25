@@ -46,6 +46,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use teapot_api::commands::flows::{BodyInfo, FlowDetail};
 use teapot_api::registry::CommandError;
+use teapot_core::flow::FlowProtocol;
 
 use super::body::{self, Body, Content, FoldPoint};
 use super::tokenize;
@@ -547,7 +548,7 @@ impl MessagePane {
     }
 }
 
-/// `#12 GET https://example.com/x → 200 OK · 83 ms`, from the loaded detail
+/// `#12 h2 GET https://example.com/x → 200 OK · 83 ms`, from the loaded detail
 /// or, while it loads, the table's row.
 fn summary(row: &Row, shown: Option<&Prepared>) -> Line<'static> {
     let (method, url, status, reason, time) = shown.map_or_else(
@@ -577,11 +578,19 @@ fn summary(row: &Row, shown: Option<&Prepared>) -> Line<'static> {
             )
         },
     );
-    let mut pieces = vec![
-        Piece::new(format!("#{} ", row.id), Class::Muted),
+    let protocol = shown
+        .and_then(|p| {
+            FlowProtocol::of(p.detail.websocket_messages.is_some(), p.detail.http_version)
+        })
+        .or(row.proto);
+    let mut pieces = vec![Piece::new(format!("#{} ", row.id), Class::Muted)];
+    if let Some(protocol) = protocol {
+        pieces.push(Piece::new(format!("{protocol} "), Class::Muted));
+    }
+    pieces.extend([
         Piece::new(format!("{method} "), Class::Method),
         Piece::new(url, Class::Target),
-    ];
+    ]);
     if let Some(status) = status {
         pieces.push(Piece::new(" → ", Class::Muted));
         let class = match status {
@@ -626,6 +635,12 @@ fn facts(d: &FlowDetail, tab: Tab) -> Vec<(Pieces, Option<FoldPoint>)> {
             ));
             out.push(field("state", d.state.clone()));
             out.push(field("origin", d.origin.clone()));
+            if let Some(version) = d.http_version {
+                out.push(field("version", version.to_string()));
+            }
+            if let Some(stream) = d.h2_stream {
+                out.push(field("h2 stream", stream.to_string()));
+            }
             if let Some(p) = &d.provenance {
                 out.push(field("provenance", p.clone()));
             }

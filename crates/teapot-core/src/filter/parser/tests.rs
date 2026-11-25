@@ -81,6 +81,26 @@ fn plan_example_lines_parse_together() {
 }
 
 #[test]
+fn protocol_accepts_only_the_three_fixed_labels() {
+    use crate::flow::FlowProtocol;
+
+    for (src, protocol) in [
+        ("proto:h1", FlowProtocol::Http1),
+        ("proto:H2", FlowProtocol::Http2),
+        ("PROTO:ws", FlowProtocol::WebSocket),
+    ] {
+        assert_eq!(term(src), Term::Proto(protocol));
+    }
+    for src in ["proto:h3", "proto:h*", "proto:>h1", "proto:\"h2\u{1b}\""] {
+        assert!(matches!(err(src).kind, ErrorKind::InvalidValue { .. }));
+    }
+    assert!(matches!(
+        err("proto~/h.*/").kind,
+        ErrorKind::RegexNotAllowed { .. }
+    ));
+}
+
+#[test]
 fn terms_have_the_right_types() {
     assert!(matches!(term("login"), Term::Text(t) if t.text == "login" && !t.phrase));
     assert!(matches!(term(r#""a b""#), Term::Text(t) if t.text == "a b" && t.phrase));

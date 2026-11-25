@@ -100,7 +100,8 @@ use super::fields::{
 };
 use super::glob::Glob;
 use crate::flow::{
-    Body, BodyRef, Destination, Flow, FlowState, Headers, Origin, Request, Response, Scheme,
+    Body, BodyRef, Destination, Flow, FlowProtocol, FlowState, Headers, Origin, Request, Response,
+    Scheme,
 };
 use crate::noise::NoiseClass;
 
@@ -461,6 +462,7 @@ enum Leaf {
     Is(IsFlag),
     Has(HasFlag),
     State(FlowState),
+    Proto(FlowProtocol),
     Noise(NoiseTerm),
     Tag(StrCheck),
     Session(StrCheck),
@@ -530,7 +532,12 @@ fn cost(node: &Node) -> u8 {
             Leaf::Head(HeadLeaf::Str(..) | HeadLeaf::Header { .. })
             | Leaf::Tag(_)
             | Leaf::Session(_) => 2,
-            Leaf::InScope | Leaf::Is(_) | Leaf::Has(_) | Leaf::State(_) | Leaf::Noise(_) => 1,
+            Leaf::InScope
+            | Leaf::Is(_)
+            | Leaf::Has(_)
+            | Leaf::State(_)
+            | Leaf::Proto(_)
+            | Leaf::Noise(_) => 1,
             Leaf::Head(HeadLeaf::Method(_) | HeadLeaf::Port(_))
             | Leaf::Status(_)
             | Leaf::Size(_)
@@ -572,6 +579,7 @@ fn lower_term(term: &Term) -> Leaf {
         Term::Is(flag) => Leaf::Is(*flag),
         Term::Has(flag) => Leaf::Has(*flag),
         Term::State(state) => Leaf::State(*state),
+        Term::Proto(protocol) => Leaf::Proto(*protocol),
         Term::Noise(noise) => Leaf::Noise(*noise),
         Term::Tag(pattern) => Leaf::Tag(lower_pattern(pattern, NAME_RULES)),
         Term::Session(pattern) => Leaf::Session(lower_pattern(pattern, NAME_RULES)),
@@ -903,6 +911,7 @@ fn eval_leaf<C: FlowContext + ?Sized>(leaf: &Leaf, view: &mut View<'_, C>) -> bo
         Leaf::Is(flag) => eval_is(*flag, view),
         Leaf::Has(flag) => eval_has(*flag, view),
         Leaf::State(state) => view.flow.state == *state,
+        Leaf::Proto(protocol) => flow.protocol() == Some(*protocol),
         Leaf::Noise(term) => term.matches(view.ctx.noise(flow)),
         Leaf::Tag(check) => flow
             .annotations

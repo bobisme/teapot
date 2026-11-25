@@ -1,0 +1,25 @@
+---
+source: crates/teapot/tests/cli/m6_http2_protocol.rs
+expression: text
+---
+id             1
+state          complete
+parent         -
+method         GET
+url            https://api.example.com/stream/\x1b[2J\u{202e}id
+http_version   HTTP/2
+h2_stream      7
+status         200
+reason         OK
+refused        -
+time_ms        83
+error          -
+sent_again     -
+tags           -
+request_head
+  GET /stream/\x1b[2J\u{202e}id HTTP/2
+  host: api.example.com
+response_head
+  HTTP/2 200 OK
+  content-type: text/plain
+Next: teapot flows export 1 --as har --project <project>

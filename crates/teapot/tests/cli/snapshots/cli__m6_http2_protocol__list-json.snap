@@ -1,0 +1,43 @@
+---
+source: crates/teapot/tests/cli/m6_http2_protocol.rs
+expression: pretty_json(&list_json)
+---
+{
+  "advice": [
+    {
+      "command": "teapot flows show 1 --project <project>",
+      "level": "info",
+      "message": "teapot flows show 1 --project <project>",
+      "type": "next"
+    }
+  ],
+  "flows": [
+    {
+      "content_type": "text/plain",
+      "error": null,
+      "has_lead": false,
+      "host": "api.example.com",
+      "id": 1,
+      "length": 3,
+      "method": "GET",
+      "noise": "none",
+      "origin": "proxy",
+      "parent": null,
+      "path": "/stream/\u001b[2J\u202eid",
+      "port": 443,
+      "proto": "h2",
+      "query": null,
+      "refused": null,
+      "request_length": null,
+      "scheme": "https",
+      "size": "3",
+      "started_at": "2026-11-19T10:00:00Z",
+      "state": "complete",
+      "status": 200,
+      "time": "83ms",
+      "time_ms": 83,
+      "type": "text",
+      "websocket": false
+    }
+  ]
+}

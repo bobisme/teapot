@@ -1,6 +1,6 @@
  teapot  proxy ?  intercept -
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
-             # Host       Path               St│ Request   Response   Timing   N
+             # Proto Host       Path         St│ Request   Response   Timing   N
                                                │No flow selected
                 ╭────────────────── Commands ──────────────────╮
                 │>zebra quokka                                 │

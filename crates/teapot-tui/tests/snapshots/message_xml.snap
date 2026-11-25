@@ -1,7 +1,7 @@
  teapot  proxy ?  intercept -
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
-             # Method  Host              Path                         St    Size Type      Time│ Request   Response   Timing   Notes
-             7 GET     api.example.com   /v1/orders/7                200   1.2kb json      83ms│#7 GET https://api.example.com/v1/orders/7 → 200 OK · 83 ms
+             # Method  Proto Host              Path                   St    Size Type      Time│ Request   Response   Timing   Notes
+             7 GET           api.example.com   /v1/orders/7          200   1.2kb json      83ms│#7 GET https://api.example.com/v1/orders/7 → 200 OK · 83 ms
                                                                                                │HTTP/1.1 200 OK
                                                                                                │Content-Type: application/xml
                                                                                                │Content-Length: 105

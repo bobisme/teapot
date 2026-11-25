@@ -467,6 +467,7 @@ One language for the TUI filter bar, `flows list`, intercept rules, rule matchin
 login                          bare word: search URL, headers and bodies
 host:api.example.com           field match (glob)
 status:5xx  status:>=400       classes and comparisons
+proto:h1  proto:h2  proto:ws   recorded request protocol
 method:post  path:/admin/*     
 req.header:authorization       header present;  req.header:content-type=json  value contains
 res.body:"stack trace"         body contains (quoted phrase)
@@ -477,6 +478,7 @@ a b        AND                 a or b      OR          -a  /  not a      NOT    
 ```
 
 - Compiles to a predicate over a flow, and where possible to SQL so history queries stay fast. Body search uses the FTS index.
+- `proto:h1` matches HTTP/1.0 and HTTP/1.1, `proto:h2` matches HTTP/2, and `proto:ws` matches recorded WebSocket upgrades. The protocol labels are mutually exclusive. For relayed traffic the HTTP version describes the client request. For teapot-originated traffic it describes the upstream request. An older flow can use its recorded request line as evidence for the version.
 - Text search does not look inside binary bodies (decided 2026-11-19, bn-qui): a body whose decoded bytes sniff as binary or as an image (magic number, a NUL, or more than 1 in 20 control characters; the bytes decide, not the declared type) never matches a bare word or a `body:` term, plain or regular expression. `has:body` and `size:` still count it. One function in teapot-core (`filter::eval::is_binary_body`) is the rule for the evaluator and the store's index alike.
 - On the command line `not a` is the form to use, because a leading `-` reads as a flag. `--filter '<expr>'` takes any expression, `-a` included, and the TUI filter bar accepts both.
 - The TUI offers completion for field names and for values seen in the project (hosts, tags, sessions).

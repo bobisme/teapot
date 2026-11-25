@@ -20,7 +20,7 @@
 //! `req.header:`, `req.body:`, `req.size:`), a term that reads the request too
 //! (`header:`, `body:` and a bare word: write `res.header:` or `res.body:`),
 //! and a term about the flow rather than the response (`is:`, `has:`,
-//! `state:`, `noise:`, `tag:`, `session:`, `in:scope`, `time:`, `size:`, which
+//! `state:`, `proto:`, `noise:`, `tag:`, `session:`, `in:scope`, `time:`, `size:`, which
 //! is not known while a body is still read).
 //!
 //! # Bounds and cost
@@ -248,6 +248,7 @@ fn check(expr: &Expr, source: &str, needs_body: &mut bool) -> Result<(), RuleErr
             | Term::Is(_)
             | Term::Has(_)
             | Term::State(_)
+            | Term::Proto(_)
             | Term::Noise(_)
             | Term::Tag(_)
             | Term::Session(_)

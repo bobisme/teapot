@@ -1,0 +1,7 @@
+---
+source: crates/teapot/tests/cli/m6_http2_protocol.rs
+expression: text
+---
+id  proto  path
+1   h2     /stream/\x1b[2J\u{202e}id
+Next: teapot flows show 1 --project <project>
