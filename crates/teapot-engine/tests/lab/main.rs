@@ -121,6 +121,7 @@ mod m6_clearance_capture;
 mod m6_clearance_containment;
 mod m6_clearance_jobs;
 mod m6_containment;
+mod m6_demo_containment;
 mod m6_impersonate;
 mod m6_race_containment;
 mod m6_socks;

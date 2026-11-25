@@ -87,6 +87,7 @@ use super::pool::{Pool, PoolKey, PoolLimits, ProxyHop, TlsParams};
 use super::proxy::{UpstreamProxy, open_tunnel};
 use super::resolve::{Resolve, ResolveError};
 use crate::clock::SharedClock;
+use crate::demo_containment::{DemoEgressPolicy, DemoEgressRefusal, REFUSAL_CODE};
 use crate::gate::decide::Permit;
 use crate::h2::{driver::Limits as H2Limits, upstream as h2};
 use crate::stop::Ticket;
@@ -166,6 +167,8 @@ pub struct ConnectorSettings {
     pub max_candidates: usize,
     /// Pool bounds.
     pub pool: PoolLimits,
+    /// The immutable demo-only egress boundary. Disabled for ordinary engines.
+    pub demo_egress: DemoEgressPolicy,
 }
 
 impl Default for ConnectorSettings {
@@ -176,6 +179,7 @@ impl Default for ConnectorSettings {
             enforced: false,
             max_candidates: DEFAULT_MAX_CANDIDATES,
             pool: PoolLimits::default(),
+            demo_egress: DemoEgressPolicy::default(),
         }
     }
 }
@@ -313,6 +317,34 @@ impl ConnectRecord {
             Admission::Refuse { code, message } => Some((c.addr, code.as_str(), message.as_str())),
             Admission::Allow { .. } => None,
         })
+    }
+
+    /// The refusal consumers should publish as the request's stable reason.
+    ///
+    /// Demo containment takes priority over resolver order: an earlier pass
+    /// or loop-guard refusal must not hide a later candidate that proves the
+    /// immutable demo boundary stopped an alternate backend. Other refusals
+    /// retain their existing target-then-proxy candidate order.
+    #[must_use]
+    pub fn reported_refusal(&self) -> Option<(&str, &str)> {
+        let candidates = || {
+            self.candidates
+                .iter()
+                .chain(self.via.iter().flat_map(|via| via.candidates.iter()))
+        };
+        candidates()
+            .find_map(|candidate| match &candidate.admission {
+                Admission::Refuse { code, message } if code == REFUSAL_CODE => {
+                    Some((code.as_str(), message.as_str()))
+                }
+                Admission::Refuse { .. } | Admission::Allow { .. } => None,
+            })
+            .or_else(|| {
+                candidates().find_map(|candidate| match &candidate.admission {
+                    Admission::Refuse { code, message } => Some((code.as_str(), message.as_str())),
+                    Admission::Allow { .. } => None,
+                })
+            })
     }
 }
 
@@ -455,6 +487,56 @@ pub struct ConnectError {
     pub kind: ConnectErrorKind,
     /// What was tried.
     pub record: Box<ConnectRecord>,
+}
+
+#[cfg(test)]
+pub(crate) fn mixed_demo_refusal_for_test() -> ConnectError {
+    let target = Target::new(
+        Scheme::Http,
+        WireHost::Address("127.0.0.1".parse().expect("loopback")),
+        80,
+    );
+    let earlier = "127.0.0.2:80".parse().expect("earlier address");
+    let demo = "127.0.0.1:80".parse().expect("demo address");
+    ConnectError {
+        kind: ConnectErrorKind::Refused {
+            target: target.to_string(),
+            refusals: vec![
+                (earlier, "loop-detected".to_owned()),
+                (demo, REFUSAL_CODE.to_owned()),
+            ],
+        },
+        record: Box::new(ConnectRecord {
+            target,
+            resolved_at: Some(Duration::ZERO),
+            candidates: vec![
+                CandidateRecord {
+                    addr: earlier,
+                    source: CandidateSource::System,
+                    admission: Admission::Refuse {
+                        code: "loop-detected".to_owned(),
+                        message: "earlier unrelated refusal".to_owned(),
+                    },
+                },
+                CandidateRecord {
+                    addr: demo,
+                    source: CandidateSource::System,
+                    admission: Admission::Refuse {
+                        code: REFUSAL_CODE.to_owned(),
+                        message: "alternate backend refused by demo containment".to_owned(),
+                    },
+                },
+            ],
+            dropped_candidates: 0,
+            attempts: Vec::new(),
+            connected: None,
+            destination: None,
+            reused: false,
+            tls: None,
+            elapsed: Duration::ZERO,
+            via: None,
+        }),
+    }
 }
 
 /// An upstream stream: plain TCP (or the lab's virtual stream) or TLS over it.
@@ -756,6 +838,49 @@ fn fail(kind: ConnectErrorKind, mut record: ConnectRecord, elapsed: Duration) ->
     ConnectError {
         kind,
         record: Box::new(record),
+    }
+}
+
+fn apply_demo_containment(
+    policy: DemoEgressPolicy,
+    addr: SocketAddr,
+    admission: Admission,
+) -> Admission {
+    if admission.is_allowed()
+        && let Err(refusal) = policy.check_resolved(addr)
+    {
+        return demo_refusal(refusal);
+    }
+    admission
+}
+
+fn demo_refusal(refusal: DemoEgressRefusal) -> Admission {
+    Admission::Refuse {
+        code: refusal.code().to_owned(),
+        message: refusal.message(),
+    }
+}
+
+fn record_demo_refusal(candidates: &mut [CandidateRecord], refusal: DemoEgressRefusal) {
+    if let Some(candidate) = candidates
+        .iter_mut()
+        .find(|candidate| candidate.addr == refusal.addr())
+    {
+        candidate.admission = demo_refusal(refusal);
+    }
+}
+
+fn record_demo_backend_refusal(record: &mut ConnectRecord, selected: UpstreamBackend) {
+    let message = format!(
+        "demo containment refused upstream backend '{selected}': only the native backend may connect"
+    );
+    for candidate in &mut record.candidates {
+        if candidate.admission.is_allowed() {
+            candidate.admission = Admission::Refuse {
+                code: REFUSAL_CODE.to_owned(),
+                message: message.clone(),
+            };
+        }
     }
 }
 
@@ -1199,12 +1324,16 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         let mut allowed: Vec<(SocketAddr, Option<String>)> = Vec::new();
         for ip in addrs {
             let addr = SocketAddr::new(ip, target.port);
-            let mut admission = self.admit.admit(&Candidate {
+            let mut admission = apply_demo_containment(
+                self.native.settings.demo_egress,
                 addr,
-                name,
-                source,
-                request: permit,
-            });
+                self.admit.admit(&Candidate {
+                    addr,
+                    name,
+                    source,
+                    request: permit,
+                }),
+            );
             if let Admission::Allow { destination } = &admission {
                 let expected = destination.clone();
                 for member in batch_permits.into_iter().flatten().skip(1) {
@@ -1254,6 +1383,23 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         };
 
         let selected = self.choice.for_host(&target.host);
+        if self.native.settings.demo_egress.is_loopback_only()
+            && selected != UpstreamBackend::Native
+        {
+            record_demo_backend_refusal(&mut record, selected);
+            let refusals = record
+                .refused()
+                .map(|(addr, code, _)| (addr, code.to_owned()))
+                .collect();
+            return Err(fail(
+                ConnectErrorKind::Refused {
+                    target: label,
+                    refusals,
+                },
+                record,
+                elapsed(),
+            ));
+        }
         if expected_backend.is_some_and(|expected| expected != selected) {
             return Err(fail(ConnectErrorKind::BackendRequest, record, elapsed()));
         }
@@ -1308,12 +1454,16 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
                 };
                 let mut permitted = Vec::new();
                 for &addr in proxy.addrs() {
-                    let admission = self.admit.admit(&Candidate {
+                    let admission = apply_demo_containment(
+                        self.native.settings.demo_egress,
                         addr,
-                        name: proxy.name(),
-                        source: proxy.source(),
-                        request: None,
-                    });
+                        self.admit.admit(&Candidate {
+                            addr,
+                            name: proxy.name(),
+                            source: proxy.source(),
+                            request: None,
+                        }),
+                    );
                     if admission.is_allowed() {
                         permitted.push(Some(ProxyHop {
                             addr,
@@ -1546,6 +1696,21 @@ impl<D: Dial> NativeBackend<D> {
             }
             let limit = self.settings.attempt_timeout.min(remaining);
             let at = elapsed();
+            if let Err(refusal) = self.settings.demo_egress.check_before_dial(*addr) {
+                record_demo_refusal(&mut record.candidates, refusal);
+                let refusals = record
+                    .refused()
+                    .map(|(addr, code, _)| (addr, code.to_owned()))
+                    .collect();
+                return Err(fail(
+                    ConnectErrorKind::Refused {
+                        target: label,
+                        refusals,
+                    },
+                    record,
+                    elapsed(),
+                ));
+            }
             let dial = pin!(self.dialer.dial(cx, *addr, limit));
             let result = asupersync::time::timeout(cx.now(), limit, dial).await;
             let outcome = match result {
@@ -1745,6 +1910,24 @@ impl<D: Dial> NativeBackend<D> {
             }
             let limit = self.settings.attempt_timeout.min(remaining);
             let at = elapsed();
+            if let Err(refusal) = self.settings.demo_egress.check_before_dial(hop) {
+                if let Some(via) = record.via.as_mut() {
+                    record_demo_refusal(&mut via.candidates, refusal);
+                }
+                let refusals = record.via.as_ref().map_or_else(Vec::new, |via| {
+                    via.candidates
+                        .iter()
+                        .filter_map(|candidate| match &candidate.admission {
+                            Admission::Refuse { code, .. } => Some((candidate.addr, code.clone())),
+                            Admission::Allow { .. } => None,
+                        })
+                        .collect()
+                });
+                return Err(ConnectErrorKind::ProxyRefused {
+                    proxy: proxy.shown().to_owned(),
+                    refusals,
+                });
+            }
             let dial = pin!(self.dialer.dial(cx, hop, limit));
             let result = asupersync::time::timeout(cx.now(), limit, dial).await;
             let (outcome, stream) = match result {
@@ -1781,6 +1964,13 @@ impl<D: Dial> NativeBackend<D> {
             };
             if let Some(rec) = record.via.as_mut() {
                 rec.used = Some(hop);
+            }
+            if let Err(refusal) = self.settings.demo_egress.check_before_dial(target) {
+                record_demo_refusal(&mut record.candidates, refusal);
+                return Err(ConnectErrorKind::Refused {
+                    target: target.to_string(),
+                    refusals: vec![(target, refusal.code().to_owned())],
+                });
             }
             // The exchange gets what is left of this attempt's bound.
             let left = limit.saturating_sub(elapsed().saturating_sub(at));

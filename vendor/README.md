@@ -1,5 +1,38 @@
 # vendor/
 
+## ftui-core
+
+A local patch of the crates.io `ftui-core` 0.7.0 package for bn-32iq. The
+snapshot was extracted from Cargo's package archive whose SHA-256 is the
+checksum recorded for `ftui-core` in the original, crates.io-based
+`Cargo.lock` before this path override was added:
+
+    87fc55a9f0b062eb7e00f3b1b7b0cbbdfa22016fde90ebd23535ac6e86e92558
+
+The current lockfile intentionally has no registry source or checksum for
+`ftui-core`, because `[patch.crates-io]` resolves it to this local directory.
+
+The published probe opens `/dev/tty` through a `BufReader`. When a terminal
+reply and the user's next key arrive in one kernel read, the reply parser
+returns while the key is still inside the reader's private buffer; dropping
+the reader drops the key. `src/caps_probe.rs` differs only by reading directly
+from the nonblocking tty descriptor, so bytes after the reply remain queued
+for the runtime input source. `crates/teapot-tui/tests/backend_pty.rs` proves
+the real failure boundary by sending a synchronized-output reply and `q` in
+one pty write and requiring the model to act on `q`.
+
+`Cargo.toml` also has an empty `[workspace]` appended. As with hallpass below,
+this prevents Cargo from assigning the path dependency to the surrounding
+Maw checkout when formatting or testing it. The root `Cargo.toml` excludes the
+directory and patches only `ftui-core`; every other frankentui crate remains
+the locked crates.io 0.7.0 package.
+
+The declared `LicenseRef-MIT-OpenAI-Anthropic-Rider` and its notice handling
+are unchanged and remain covered by `deny.toml`, `about.toml`, `about.hbs` and
+`docs/licensing.md`. Remove this snapshot when a reviewed frankentui release
+contains the same fix; opening an upstream issue or pull request still needs
+the owner's approval.
+
 ## hallpass
 
 A read-only snapshot of `hallpass`, the engagement-rules library teapot's pass

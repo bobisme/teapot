@@ -26,13 +26,13 @@ use teapot_core::flow::{Completeness, Destination, FlowId, FlowState, Request, R
 
 use crate::allocator::AllocError;
 use crate::challenge::Blocked;
+use crate::demo_containment::REFUSAL_CODE;
 use crate::gate::refusal::Refusal;
 use crate::gate::window::Refused;
 use crate::relay::loop_guard::LOOP_DETECTED;
 use crate::stop::Interruption;
 use crate::upstream::connector::{ConnectError, ConnectErrorKind};
 use crate::upstream::egress::EGRESS_BLOCKED;
-use crate::upstream::gate_hook::Admission;
 
 /// The tag on a flow whose request was written but whose answer is not
 /// known (module docs).
@@ -316,14 +316,8 @@ impl SendError {
             ConnectErrorKind::Refused { .. } | ConnectErrorKind::ProxyRefused { .. } => {
                 let code = error
                     .record
-                    .candidates
-                    .iter()
-                    .chain(error.record.via.iter().flat_map(|v| v.candidates.iter()))
-                    .find_map(|c| match &c.admission {
-                        Admission::Refuse { code, .. } => Some(static_code(code)),
-                        Admission::Allow { .. } => None,
-                    })
-                    .unwrap_or(ADDRESS_REFUSED);
+                    .reported_refusal()
+                    .map_or(ADDRESS_REFUSED, |(code, _)| static_code(code));
                 Self::AddressRefused { code, message }
             }
             ConnectErrorKind::NativeRequired { .. } => Self::AddressRefused {
@@ -378,12 +372,13 @@ pub(super) fn static_code(code: &str) -> &'static str {
         H::NameRequired,
         H::NameNotListed,
     ];
-    const TEAPOT: [&str; 5] = [
+    const TEAPOT: [&str; 6] = [
         "name-not-canonical",
         "name-unreadable",
         "pass-required",
         LOOP_DETECTED,
         EGRESS_BLOCKED,
+        REFUSAL_CODE,
     ];
     KNOWN
         .iter()
@@ -445,3 +440,20 @@ impl std::fmt::Display for Outcome {
 }
 
 impl std::error::Error for Outcome {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_reports_demo_backend_refusal_ahead_of_earlier_candidate_refusal() {
+        let error = crate::upstream::connector::mixed_demo_refusal_for_test();
+        assert!(matches!(
+            SendError::connect(&error),
+            SendError::AddressRefused {
+                code: REFUSAL_CODE,
+                ..
+            }
+        ));
+    }
+}
