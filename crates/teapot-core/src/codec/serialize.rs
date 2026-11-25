@@ -18,9 +18,11 @@
 //!   authority (userinfo removed), in the position and casing of the first
 //!   `Host`, later ones removed (RFC 9112 3.2.2): the host teapot checked is
 //!   the host the next hop routes by. `CONNECT` targets and `*` are kept.
-//! - **Headers** in their order, with their casing and duplicates, as
-//!   `name: value` CRLF. A response value's obsolete folds (`OWS CRLF RWS`)
-//!   become one SP (RFC 9112 5.2).
+//! - **Headers** kept for the next hop retain order, casing and duplicates.
+//!   A response value's obsolete folds (`OWS CRLF RWS`) become one SP
+//!   (RFC 9112 5.2). The writer removes leading and trailing SP/HTAB from
+//!   values, including edits, and writes `name: value` CRLF with one space
+//!   after the colon even when the value is empty.
 //! - **Hop-by-hop headers** (RFC 9110 7.6.1) are removed: `Connection`,
 //!   `Proxy-Connection`, `Keep-Alive`, `TE`, `Upgrade` (kept when an upgrade
 //!   is relayed), `Proxy-Authorization`, `Proxy-Authenticate`,
@@ -443,11 +445,17 @@ pub fn write_head(
     }
     let mut headers = Headers::with_capacity(lines.len());
     for (name, value) in lines {
+        let trimmed = trim_ows(&value);
         out.extend_from_slice(name);
         out.extend_from_slice(b": ");
-        out.extend_from_slice(&value);
+        out.extend_from_slice(trimmed);
         out.extend_from_slice(b"\r\n");
-        headers.push(name, value.into_owned());
+        let stored = if trimmed.len() == value.len() {
+            value.into_owned()
+        } else {
+            trimmed.to_vec()
+        };
+        headers.push(name, stored);
     }
     out.extend_from_slice(b"\r\n");
     Ok(WrittenHead {

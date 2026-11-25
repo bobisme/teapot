@@ -15,14 +15,14 @@ use asupersync::io::{AsyncReadExt, AsyncWriteExt};
 use asupersync::signal::ShutdownController;
 use asupersync::time::sleep;
 use asupersync::tls::{TlsConnector, TlsStream};
-use teapot_core::flow::{Delivery, FlowHttpVersion, FlowId, FlowState};
+use teapot_core::flow::{Delivery, FlowHttpVersion, FlowId, FlowState, Headers as Fields};
 use teapot_core::scope::{Scope, ScopeEntry};
 use teapot_engine::connect::ESTABLISHED;
 use teapot_engine::dispatch::{ConnContext, ConnSettings, Dispatcher, MinterSlot};
 use teapot_engine::engine::NoResolver;
 use teapot_engine::gate::scope::ScopeSnapshot;
 use teapot_engine::h2::driver::{
-    AllowAll, DeadlineKind, Driver, Event, Limits, NoopRecorder, StreamEnd,
+    AllowAll, DeadlineKind, Driver, Event, HeaderBlock, Limits, NoopRecorder, StreamEnd,
 };
 use teapot_engine::h2::raw::{FrameReader, encode};
 use teapot_engine::intercept::{Intercept, queue::Decision};
@@ -48,7 +48,7 @@ use teapot_store::record::MessageKind;
 use teapot_store::writer::WriterConfig;
 use time::OffsetDateTime;
 
-const HOST: &str = "192.0.2.20";
+pub const HOST: &str = "192.0.2.20";
 const ORIGIN: &str = "192.0.2.20:443";
 const PROXY: &str = "127.0.0.1:8080";
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -57,7 +57,7 @@ fn addr(s: &str) -> SocketAddr {
     s.parse().expect("socket address")
 }
 
-fn headers(method: &str, path: &str) -> Vec<Header> {
+pub fn headers(method: &str, path: &str) -> Vec<Header> {
     vec![
         Header::new(":method", method),
         Header::new(":scheme", "https"),
@@ -67,14 +67,19 @@ fn headers(method: &str, path: &str) -> Vec<Header> {
 }
 
 #[derive(Default)]
-struct Origin {
-    requests: Mutex<Vec<Vec<u8>>>,
-    uploads: Mutex<Vec<Vec<u8>>>,
+pub struct Origin {
+    pub(super) requests: Mutex<Vec<Vec<u8>>>,
+    pub(super) uploads: Mutex<Vec<Vec<u8>>>,
+    pub(super) h2_fields: Mutex<Fields>,
+    pub(super) h2_trailers: Mutex<Fields>,
+    pub(super) h2_body_octets: AtomicUsize,
+    pub(super) h2_response_ready: AtomicBool,
+    pub(super) h2_release_response: AtomicBool,
     head_octets: AtomicUsize,
     first_event_seen: AtomicBool,
 }
 
-type Client = TlsStream<NetStream>;
+pub type Client = TlsStream<NetStream>;
 
 async fn serve_h2_origin(
     witness: &Origin,
@@ -84,7 +89,10 @@ async fn serve_h2_origin(
     assert_eq!(tls.alpn_protocol(), Some(HTTP_2));
     let mut server = Driver::server(tls, Limits::default(), origin_clock, NoopRecorder, AllowAll);
     server.handshake().await.expect("upstream SETTINGS");
+    let mut wire_fields = veilway_hpack::Decoder::new();
     let mut body = Vec::new();
+    let mut head_request = false;
+    let mut request_path = String::new();
     let stream_id = loop {
         match server
             .next_event()
@@ -92,24 +100,46 @@ async fn serve_h2_origin(
             .expect("upstream event")
             .expect("connection")
         {
-            Event::Head { headers, .. } => {
+            Event::Head {
+                stream_id,
+                headers,
+                raw,
+                ..
+            } => {
                 let path = headers
                     .iter()
                     .find(|h| h.name == ":path")
                     .expect("origin path");
+                head_request = headers
+                    .iter()
+                    .any(|h| h.name == ":method" && h.value == "HEAD");
+                request_path.clone_from(&path.value);
                 witness
                     .requests
                     .lock()
                     .expect("request list")
                     .push(path.value.as_bytes().to_vec());
+                record_wire_fields(&mut wire_fields, &raw, &witness.h2_fields);
+                if headers
+                    .iter()
+                    .any(|h| h.name == "expect" && h.value == "100-continue")
+                {
+                    for code in ["103", "100"] {
+                        server
+                            .send_headers(stream_id, vec![Header::new(":status", code)], false)
+                            .await
+                            .expect("informational response");
+                    }
+                }
             }
-            Event::BodyChunk { bytes, .. } => body.extend_from_slice(&bytes),
-            Event::Trailers { headers, .. } => {
-                assert!(
-                    headers
-                        .iter()
-                        .any(|h| h.name == "x-client-trailer" && h.value == "finished")
-                );
+            Event::BodyChunk { bytes, .. } => {
+                witness
+                    .h2_body_octets
+                    .fetch_add(bytes.len(), Ordering::Release);
+                body.extend_from_slice(&bytes);
+            }
+            Event::Trailers { raw, .. } => {
+                record_wire_fields(&mut wire_fields, &raw, &witness.h2_trailers);
             }
             Event::End {
                 stream_id,
@@ -118,24 +148,81 @@ async fn serve_h2_origin(
             _ => {}
         }
     };
-    // Use the exact peer octets for the response, including opaque fields the
-    // native text-valued Header could not express by itself.
-    let (mut tls, _, _) = server.into_parts();
+    let (tls, _, _) = server.into_parts();
+    if let Some(case) = request_path.strip_prefix("/http10/") {
+        serve_h2_completion(tls, stream_id, case, witness).await;
+        return;
+    }
+    write_h2_origin_response(tls, stream_id, &request_path, head_request, body.len()).await;
+    if !head_request && request_path != "/empty" {
+        witness.uploads.lock().expect("upload list").push(body);
+    }
+}
+
+async fn write_h2_origin_response(
+    mut tls: Client,
+    stream_id: u32,
+    request_path: &str,
+    head_request: bool,
+    upload_len: usize,
+) {
+    // The peer's native text-valued Header cannot express these opaque octets.
     let mut encoder = veilway_hpack::Encoder::new();
-    let head = encoder.encode([
+    let empty_response = request_path == "/empty";
+    if head_request || empty_response {
+        let fields = if empty_response {
+            vec![(b":status".as_slice(), b"204".as_slice())]
+        } else {
+            vec![
+                (b":status".as_slice(), b"200".as_slice()),
+                (b"content-length", b"42"),
+            ]
+        };
+        let head = Frame::Headers(HeadersFrame::new(
+            stream_id,
+            Bytes::from(encoder.encode(fields)),
+            true,
+            true,
+        ));
+        tls.write_all(encode(&head).expect("wire frame").bytes())
+            .await
+            .expect("empty response");
+        tls.flush().await.expect("flush empty response");
+        return;
+    }
+    let grpc = request_path.starts_with("/rpc?");
+    let (response, length) = if grpc {
+        (b"\x00\x00\x00\x00\x02OK".as_slice(), b"7".as_slice())
+    } else {
+        (b"OK".as_slice(), b"2".as_slice())
+    };
+    let mut fields = vec![
         (b":status".as_slice(), b"200".as_slice()),
-        (b"content-length", b"2"),
+        (b"content-length", length),
         (b"x-opaque", b"\xe9"),
         (b"x-utf8", b"\xc3\xa9"),
-    ]);
-    let size = body.len().to_string();
-    let trailers = encoder.encode([
+    ];
+    if grpc {
+        fields.push((b"content-type", b"application/grpc"));
+    }
+    let head = encoder.encode(fields);
+    let size = upload_len.to_string();
+    let mut trailers = vec![
         (b"x-upload-size".as_slice(), size.as_bytes()),
         (b"x-opaque-trailer", b"\xe9"),
-    ]);
+        (b"grpc-status", b"0"),
+    ];
+    if grpc {
+        trailers.push((b"proxy-authentication-info", b"hop-local"));
+    }
+    let trailers = encoder.encode(trailers);
     for frame in [
         Frame::Headers(HeadersFrame::new(stream_id, Bytes::from(head), false, true)),
-        Frame::Data(DataFrame::new(stream_id, Bytes::from_static(b"OK"), false)),
+        Frame::Data(DataFrame::new(
+            stream_id,
+            Bytes::from_static(response),
+            false,
+        )),
         Frame::Headers(HeadersFrame::new(
             stream_id,
             Bytes::from(trailers),
@@ -148,7 +235,78 @@ async fn serve_h2_origin(
             .expect("origin response");
     }
     tls.flush().await.expect("origin response flush");
-    witness.uploads.lock().expect("upload list").push(body);
+}
+
+async fn serve_h2_completion(mut tls: Client, stream_id: u32, case: &str, witness: &Origin) {
+    let mut encoder = veilway_hpack::Encoder::new();
+    let mut fields = vec![
+        (b":status".as_slice(), b"200".as_slice()),
+        (b"content-type", b"text/event-stream"),
+    ];
+    let body = if case.starts_with("fixed-") {
+        fields.push((b"content-length", b"6"));
+        b"abcdef".as_slice()
+    } else if case.starts_with("zero-") {
+        fields.push((b"content-length", b"0"));
+        b"".as_slice()
+    } else if case == "unknown-over-limit" {
+        b"abcdef".as_slice()
+    } else {
+        b"abc".as_slice()
+    };
+    let head = Frame::Headers(HeadersFrame::new(
+        stream_id,
+        Bytes::from(encoder.encode(fields)),
+        false,
+        true,
+    ));
+    tls.write_all(encode(&head).expect("wire head").bytes())
+        .await
+        .expect("open response");
+    if !body.is_empty() {
+        let data = Frame::Data(DataFrame::new(stream_id, Bytes::from_static(body), false));
+        tls.write_all(encode(&data).expect("wire DATA").bytes())
+            .await
+            .expect("response DATA without END_STREAM");
+    }
+    tls.flush().await.expect("flush open response");
+    witness.h2_response_ready.store(true, Ordering::Release);
+    let cx = asupersync::Cx::current().expect("lab context");
+    while !witness.h2_release_response.load(Ordering::Acquire) {
+        sleep(cx.now(), Duration::from_millis(1)).await;
+    }
+    if case.ends_with("-end") {
+        let trailers = encoder.encode([(b"x-complete".as_slice(), b"yes".as_slice())]);
+        let end = Frame::Headers(HeadersFrame::new(
+            stream_id,
+            Bytes::from(trailers),
+            true,
+            true,
+        ));
+        tls.write_all(encode(&end).expect("wire trailers").bytes())
+            .await
+            .expect("successful END_STREAM with trailers");
+        tls.flush().await.expect("flush trailers");
+    }
+    tls.shutdown().await.expect("close upstream connection");
+}
+
+fn record_wire_fields(
+    decoder: &mut veilway_hpack::Decoder<'_>,
+    raw: &HeaderBlock,
+    witness: &Mutex<Fields>,
+) {
+    // The proxy emits unpadded HEADERS without priority. Read their HPACK
+    // payload directly so the peer's text header representation is irrelevant.
+    let payload: Vec<_> = raw
+        .frames()
+        .iter()
+        .flat_map(|frame| frame.payload().iter().copied())
+        .collect();
+    let mut fields = witness.lock().expect("HTTP/2 peer fields");
+    for (name, value) in decoder.decode(&payload).expect("exact HPACK fields") {
+        fields.push(name, value);
+    }
 }
 
 async fn serve_origin(cx: &asupersync::Cx, witness: &Origin, tls: &mut TlsStream<NetStream>) {
@@ -166,10 +324,17 @@ async fn serve_origin(cx: &asupersync::Cx, witness: &Origin, tls: &mut TlsStream
     let large_trailer = head.starts_with(b"GET /large-trailer ");
     let opaque = head.starts_with(b"GET /opaque ");
     let upload = head.starts_with(b"PUT /upload");
+    let continue_upload = head.starts_with(b"PUT /upload-continue ");
     witness.requests.lock().expect("requests").push(head);
+    if continue_upload {
+        tls.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .await
+            .expect("interim response");
+        tls.flush().await.expect("flush interim");
+    }
     if upload {
         let mut wire = Vec::new();
-        while !wire.ends_with(b"0\r\nx-finish: sent\r\n\r\n") {
+        while !wire.ends_with(b"\r\n\r\n") {
             let mut b = [0];
             if tls.read(&mut b).await.unwrap_or(0) == 0 {
                 return;
@@ -178,7 +343,10 @@ async fn serve_origin(cx: &asupersync::Cx, witness: &Origin, tls: &mut TlsStream
         }
         witness.uploads.lock().expect("uploads").push(wire);
     }
-    if large_head {
+    if continue_upload {
+        tls.write_all(b"HTTP/1.1 200 OK\r\nConnection: x-drop, close\r\nTransfer-Encoding: chunked\r\nTrailer: grpc-status, x-drop\r\n\r\n2\r\nOK\r\n0\r\ngrpc-status: 0\r\nx-drop: no\r\n\r\n")
+            .await.expect("reply with trailers");
+    } else if large_head {
         let reply = format!(
             "HTTP/1.1 200 OK\r\nX-Large: {}\r\nContent-Length: 0\r\n\r\n",
             "a".repeat(1100)
@@ -267,7 +435,7 @@ fn proxy_context(
     (ctx, intercept)
 }
 
-fn run<F, Fut>(enabled: bool, capture: Option<CaptureHandle>, scenario: F) -> Arc<Origin>
+pub fn run<F, Fut>(enabled: bool, capture: Option<CaptureHandle>, scenario: F) -> Arc<Origin>
 where
     F: FnOnce(Client, Intercept, Arc<Origin>) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
@@ -289,6 +457,24 @@ where
     F: FnOnce(Client, Intercept, Arc<Origin>) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
+    run_with_versions(enabled, capture, h2_origin, false, scenario)
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one fixture serves both protocol combinations"
+)]
+pub fn run_with_versions<F, Fut>(
+    enabled: bool,
+    capture: Option<CaptureHandle>,
+    h2_origin: bool,
+    h1_client: bool,
+    scenario: F,
+) -> Arc<Origin>
+where
+    F: FnOnce(Client, Intercept, Arc<Origin>) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
     let origin = Arc::new(Origin::default());
     let upstream = Arc::clone(&origin);
     let run = Lab::new("h2-client")
@@ -302,7 +488,7 @@ where
                 .server_config(HOST, Variant::Valid)
                 .expect("origin TLS configuration");
             if h2_origin {
-                origin_config.alpn_protocols = vec![HTTP_2.to_vec(), HTTP_1_1.to_vec()];
+                origin_config.alpn_protocols = vec![HTTP_2.to_vec()];
             }
             let accept = asupersync::tls::TlsAcceptor::new(origin_config);
             let origin_clock = clock.clone();
@@ -361,7 +547,11 @@ where
                 .expect("CONNECT reply");
             assert_eq!(&established, ESTABLISHED);
             let mut tls = proxy_pki.client_config().expect("client roots");
-            tls.alpn_protocols = vec![HTTP_2.to_vec(), HTTP_1_1.to_vec()];
+            tls.alpn_protocols = if h1_client {
+                vec![HTTP_1_1.to_vec()]
+            } else {
+                vec![HTTP_2.to_vec(), HTTP_1_1.to_vec()]
+            };
             let client = TlsConnector::new(tls)
                 .connect(HOST, client)
                 .await
@@ -383,7 +573,7 @@ where
     origin
 }
 
-fn h2(client: Client) -> Driver<Client> {
+pub fn h2(client: Client) -> Driver<Client> {
     assert_eq!(client.alpn_protocol(), Some(HTTP_2));
     Driver::client(
         client,
@@ -402,7 +592,7 @@ async fn next(driver: &mut Driver<Client>) -> Event {
         .expect("connected")
 }
 
-fn capture_store() -> (tempfile::TempDir, Acquired, ProjectDir, CaptureSupervisor) {
+pub fn capture_store() -> (tempfile::TempDir, Acquired, ProjectDir, CaptureSupervisor) {
     let dir = tempfile::tempdir().expect("store directory");
     let project = ProjectDir::new(dir.path());
     let acquired = project.acquire("h2-client-lab").expect("acquire");
@@ -523,14 +713,17 @@ fn translated_requests(origin: &Origin) {
     );
 }
 
-fn stored(project: &ProjectDir) -> Vec<teapot_core::flow::Flow> {
+pub fn stored(project: &ProjectDir, h2_client: bool) -> Vec<teapot_core::flow::Flow> {
     let db = open_read(project).expect("open store");
     let mut query = db
-        .prepare("SELECT id FROM flows WHERE h2_stream IS NOT NULL ORDER BY id")
+        .prepare(
+            "SELECT id FROM flows WHERE (h2_stream IS NOT NULL) = ?1 \
+             AND method IS NOT 'CONNECT' ORDER BY id",
+        )
         .expect("flow ids");
     let reader = FlowReader::open(project).expect("reader");
     query
-        .query_map((), |row| row.get::<_, i64>(0))
+        .query_map([h2_client], |row| row.get::<_, i64>(0))
         .expect("records")
         .map(|id| {
             reader
@@ -580,7 +773,7 @@ fn response_field_limits_settle_only_the_affected_stream() {
         }
     });
     store.shutdown().expect("commit capture");
-    let flows = stored(&project);
+    let flows = stored(&project, true);
     assert_eq!(flows.len(), 3);
     for flow in flows {
         match flow.request.line.as_ref().expect("line").target.as_bytes() {
@@ -642,7 +835,7 @@ fn uploads_with_declared_lengths_preserve_trailers_and_delivery() {
         ]
     );
     store.shutdown().expect("commit capture");
-    let flows = stored(&project);
+    let flows = stored(&project, true);
     assert_eq!(flows.len(), 2);
     for flow in flows {
         assert_eq!(flow.state, FlowState::Complete);
@@ -684,7 +877,7 @@ fn uploads_with_declared_lengths_preserve_trailers_and_delivery() {
 }
 
 fn captured_flows(project: &ProjectDir) {
-    let flows = stored(project);
+    let flows = stored(project, true);
     assert_eq!(flows.len(), 20);
     for flow in flows {
         assert_eq!(flow.state, FlowState::Complete);
@@ -841,7 +1034,7 @@ fn opaque_and_utf8_octets_survive_indexing_forwarding_and_capture() {
     }
     drop(requests);
     store.shutdown().expect("commit capture");
-    let flows = stored(&project);
+    let flows = stored(&project, true);
     assert_eq!(flows.len(), 2);
     for flow in flows {
         for fields in [
@@ -988,6 +1181,14 @@ fn upstream_h2_relay_preserves_data_and_trailers() {
     assert_eq!(
         *origin.uploads.lock().expect("origin upload"),
         vec![b"request body".to_vec()]
+    );
+    assert_eq!(
+        origin
+            .h2_trailers
+            .lock()
+            .expect("origin trailers")
+            .get(b"x-client-trailer"),
+        Some(b"finished".as_slice())
     );
     store.shutdown().expect("capture committed");
     let reader = FlowReader::open(&project).expect("reader");

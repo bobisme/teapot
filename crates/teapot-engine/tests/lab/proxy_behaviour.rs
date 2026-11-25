@@ -84,13 +84,16 @@ use asupersync::io::{AsyncReadExt, AsyncWriteExt};
 use asupersync::signal::ShutdownController;
 use asupersync::time::sleep;
 use teapot_core::flow::FlowId;
+use teapot_core::scope::{Scope, ScopeEntry};
 use teapot_engine::connect::ESTABLISHED;
 use teapot_engine::dispatch::{ConnContext, ConnSettings, Dispatcher, MinterSlot};
 use teapot_engine::engine::NoResolver;
 use teapot_engine::gate::{Gate, GateSettings};
 use teapot_engine::listener::{self, ListenerStats, RegionMode, ServeConfig, StatsSnapshot};
 use teapot_engine::obs::counters::CountersSnapshot;
-use teapot_engine::pipeline::stage::{Stage, StageSlot, Stages};
+use teapot_engine::pipeline::stage::{
+    RequestEdit, ResponseEdit, Stage, StageOutcome, StageSlot, Stages,
+};
 use teapot_engine::relay::http1::RelayParts;
 use teapot_engine::relay::streaming::StreamSettings;
 use teapot_engine::relay::timeouts::RelayTimeouts;
@@ -393,6 +396,7 @@ struct Opts {
     tls: Option<Pki>,
     /// Pipeline stages; with [`wants_bodies`] request bodies are buffered.
     stages: Option<Stages>,
+    scope_origin: bool,
 }
 
 /// A stage that wants both bodies whole, so they are buffered.
@@ -548,6 +552,13 @@ where
             let listener = net.listen(addr(PROXY));
             let clock = LabClock::default().shared();
             let gate = Arc::new(Gate::unbound(opts.gate, clock.clone()));
+            if opts.scope_origin {
+                let mut scope = Scope::default();
+                scope
+                    .add(ScopeEntry::parse("192.0.2.10").expect("scope entry"))
+                    .expect("add scope");
+                gate.scope().replace(scope);
+            }
             let tls = opts.tls.as_ref().map(|pki| {
                 UpstreamTls::new(
                     clock.clone(),
@@ -814,6 +825,101 @@ fn proxy_authorization_and_hop_by_hop_headers_never_reach_the_other_side() {
     assert_eq!(flow.msg("response_sent").raw_head, head_of(&ran.out));
     assert_eq!(flow.body("response").bytes, b"ok");
     assert_eq!(flow.body("response_sent").bytes, b"ok");
+}
+
+/// The relay serializes even an unedited head, but records both wire heads.
+#[test]
+fn whitespace_and_empty_values_are_normalized_and_both_wires_recorded() {
+    let request = b"GET / HTTP/1.1\r\nHost: 192.0.2.10\r\n\
+        x-Odd-CASE:  spaced \t\r\nX-Empty:\r\nX-Blank: \t \r\nX-Odd-Case:\t\xff\t z \t\r\n\r\n";
+    let response = b"HTTP/1.1 200 OK\r\nX-Odd:  answer \t\r\nX-Empty:\r\nX-Blank: \t \r\n\
+        x-odd: \x80 \t\r\nX-Fold: one \t\r\n\ttwo\r\nContent-Length: 2\r\n\r\nok";
+    let net = VirtualNet::new();
+    origin_answers(&net, ORIGIN, response);
+    let ran = go(
+        92,
+        &net,
+        Opts::default(),
+        true,
+        send_and_read_until(request.to_vec(), b"ok"),
+    )
+    .output;
+    let upstream = &ran.origin(0).received;
+    assert_eq!(
+        upstream,
+        b"GET / HTTP/1.1\r\nHost: 192.0.2.10\r\n\
+          x-Odd-CASE: spaced\r\nX-Empty: \r\nX-Blank: \r\nX-Odd-Case: \xff\t z\r\n\r\n"
+    );
+    assert_eq!(
+        ran.out,
+        b"HTTP/1.1 200 OK\r\nX-Odd: answer\r\nX-Empty: \r\nX-Blank: \r\n\
+          x-odd: \x80\r\nX-Fold: one two\r\nContent-Length: 2\r\n\r\nok"
+    );
+    let flow = ran.flow();
+    assert_eq!(flow.msg("request").raw_head, request);
+    assert_eq!(&flow.msg("request_sent").raw_head, upstream);
+    assert_eq!(flow.msg("response").raw_head, head_of(response));
+    assert_eq!(flow.msg("response_sent").raw_head, head_of(&ran.out));
+}
+
+#[derive(Debug)]
+struct EditHeaders;
+impl Stage for EditHeaders {
+    fn name(&self) -> &'static str {
+        "edit-headers"
+    }
+    fn request_headers(&self, edit: &mut RequestEdit<'_>) -> StageOutcome {
+        edit.headers_mut().set(b"X-Change", b" \tnew \t".to_vec());
+        StageOutcome::Continue
+    }
+    fn response_headers(&self, edit: &mut ResponseEdit<'_>) -> StageOutcome {
+        edit.headers_mut().set(b"X-Change", b" \tnew \t".to_vec());
+        StageOutcome::Continue
+    }
+}
+
+#[test]
+fn edited_heads_keep_received_bytes_and_serialize_the_edits() {
+    let request = b"GET / HTTP/1.1\r\nHost: 192.0.2.10\r\nX-Change:  old \t\r\n\r\n";
+    let response = b"HTTP/1.1 200 OK\r\nX-Change:  old \t\r\nContent-Length: 2\r\n\r\nok";
+    let net = VirtualNet::new();
+    origin_answers(&net, ORIGIN, response);
+    let stages = Stages::new(vec![(StageSlot::Rules, Arc::new(EditHeaders))]);
+    let ran = go(
+        93,
+        &net,
+        Opts {
+            stages: Some(stages),
+            scope_origin: true,
+            ..Opts::default()
+        },
+        true,
+        send_and_read_until(request.to_vec(), b"ok"),
+    )
+    .output;
+    let upstream = &ran.origin(0).received;
+    assert_eq!(
+        upstream,
+        b"GET / HTTP/1.1\r\nHost: 192.0.2.10\r\nX-Change: new\r\n\r\n"
+    );
+    assert_eq!(
+        ran.out,
+        b"HTTP/1.1 200 OK\r\nX-Change: new\r\nContent-Length: 2\r\n\r\nok"
+    );
+    let flow = ran.flow();
+    assert_eq!(flow.msg("request").raw_head, request);
+    assert_eq!(&flow.msg("request_sent").raw_head, upstream);
+    assert_eq!(flow.msg("response").raw_head, head_of(response));
+    assert_eq!(flow.msg("response_sent").raw_head, head_of(&ran.out));
+}
+
+#[test]
+fn folded_request_is_refused_and_its_received_head_is_recorded() {
+    let request = b"GET / HTTP/1.1\r\nHost: 192.0.2.10\r\nX-Fold: one\r\n two\r\n\r\n";
+    let ran = refused(94, request);
+    assert!(text(&ran.out).starts_with("HTTP/1.1 400 "));
+    assert_eq!(ran.flow().msg("request").raw_head, request);
+    assert!(!ran.flow().kinds().contains(&"request_sent"));
 }
 
 /// Origin form with a `Host` and absolute form with a different `Host`: both

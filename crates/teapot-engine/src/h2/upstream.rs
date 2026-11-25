@@ -16,12 +16,7 @@ use asupersync::http::h2::{ErrorCode, Header};
 use asupersync::io::{AsyncRead, AsyncWrite};
 use asupersync::runtime::yield_now;
 use asupersync::types::Time;
-use teapot_core::codec::{
-    body::End,
-    event::Event as CodecEvent,
-    framing::Framing,
-    head::{Head, TargetForm},
-};
+use teapot_core::codec::{body::End, event::Event as CodecEvent, framing::Framing, head::Head};
 use teapot_core::flow::Headers;
 
 use super::driver::{
@@ -96,6 +91,31 @@ impl RequestFields {
     pub fn authority(&self) -> &str {
         &self.pseudo[2].value
     }
+
+    pub fn new(
+        fields: teapot_core::http2_translate::RequestFields,
+        scheme: teapot_core::flow::Scheme,
+    ) -> Self {
+        Self {
+            pseudo: vec![
+                Header::new(":method", fields.method),
+                Header::new(":scheme", scheme.as_str()),
+                Header::new(":authority", fields.authority),
+                Header::new(":path", fields.path),
+            ],
+            regular: fields.regular,
+        }
+    }
+
+    // The flow's semantic request headers include the authority as Host.
+    pub fn capture_headers(&self) -> Headers {
+        let mut headers = Headers::with_capacity(self.regular.len() + 1);
+        headers.push("host", self.authority());
+        for field in &self.regular {
+            headers.push(field.name(), field.value());
+        }
+        headers
+    }
 }
 
 /// Converts a prepared origin-form request into the exact outgoing H2 fields.
@@ -104,63 +124,12 @@ pub(crate) fn request_headers(
     scheme: teapot_core::flow::Scheme,
 ) -> Result<RequestFields, &'static str> {
     let line = request.line.as_ref().ok_or("missing request line")?;
-    let method = std::str::from_utf8(line.method.as_bytes()).map_err(|_| "invalid method")?;
-    let path = std::str::from_utf8(line.target.as_bytes()).map_err(|_| "invalid path")?;
-    let form = TargetForm::of(path.as_bytes());
-    if method.eq_ignore_ascii_case("CONNECT")
-        || !matches!(form, TargetForm::Origin | TargetForm::Asterisk)
-        || !form.suits(method.as_bytes())
-        || !path
-            .bytes()
-            .all(|byte| byte.is_ascii_graphic() && byte != b'#')
-    {
-        return Err("HTTP/2 requests need an origin-form path or OPTIONS *");
-    }
-    let mut host = request.headers.get_all(b"host");
-    let authority = host.next().ok_or("HTTP/2 requires an authority")?;
-    if host.next().is_some() {
-        return Err("HTTP/2 requires a single authority");
-    }
-    let authority = std::str::from_utf8(authority).map_err(|_| "invalid HTTP/2 authority")?;
-    let pseudo = vec![
-        Header::new(":method", method),
-        Header::new(":scheme", scheme.as_str()),
-        Header::new(":authority", authority),
-        Header::new(":path", path),
-    ];
-    Ok(RequestFields {
-        pseudo,
-        regular: regular_headers(&request.headers, false)?,
-    })
+    let fields = teapot_core::http2_translate::prepared_request(line, &request.headers)?;
+    Ok(RequestFields::new(fields, scheme))
 }
 
 pub(crate) fn request_trailers(headers: &Headers) -> Result<Headers, &'static str> {
-    regular_headers(headers, true)
-}
-
-fn regular_headers(headers: &Headers, trailers: bool) -> Result<Headers, &'static str> {
-    let mut out = Headers::default();
-    for field in headers {
-        let name = field.name().to_ascii_lowercase();
-        let value = field.value();
-        match name.as_slice() {
-            b"host" if !trailers => continue,
-            b"te" if !trailers && value.eq_ignore_ascii_case(b"trailers") => {}
-            b"host" | b"content-length" if trailers => {
-                return Err("HTTP/2 trailer contains a framing field");
-            }
-            b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding"
-            | b"upgrade" | b"te" => {
-                return Err("HTTP/2 request contains a connection-specific field");
-            }
-            _ if !super::upstream_response::valid_field(&name, value) => {
-                return Err("HTTP/2 request contains an invalid field");
-            }
-            _ => {}
-        }
-        out.push(name, value.to_vec());
-    }
-    Ok(out)
+    teapot_core::http2_translate::http1_fields(headers, true)
 }
 
 type GateRecheck = Box<dyn FnOnce(&str) -> Result<Permit, crate::gate::Refusal> + Send>;
@@ -327,6 +296,7 @@ fn race_owner_terminated(reason: &str) -> DriverError {
 
 #[derive(Debug)]
 pub(crate) enum ResponseEvent {
+    Interim(Box<Head>),
     Head(Box<Head>, Framing),
     Data(BytesMut),
     End(Result<Box<End>, Failure>),
@@ -335,6 +305,11 @@ pub(crate) enum ResponseEvent {
 impl ResponseEvent {
     pub fn enqueue(self, events: &mut VecDeque<CodecEvent>) -> Result<(), Failure> {
         match self {
+            Self::Interim(head) => events.extend([
+                CodecEvent::Head(head),
+                CodecEvent::Framing(Framing::Empty),
+                CodecEvent::End(Box::default()),
+            ]),
             Self::Head(head, framing) => {
                 events.extend([CodecEvent::Head(head), CodecEvent::Framing(framing)]);
             }
@@ -381,6 +356,7 @@ pub(crate) struct Sent {
     pub body_bytes: usize,
     pub body_done: bool,
     pub head_done: bool,
+    pub trailers: Option<Headers>,
     closing_headers: bool,
 }
 
@@ -578,6 +554,12 @@ pub(crate) enum RaceDisposition {
     Released,
     Ambiguous,
     Withheld,
+}
+
+fn record_race_trailers(sent: &SentState, trailers: &Headers, disposition: RaceDisposition) {
+    if disposition == RaceDisposition::Released && !trailers.is_empty() {
+        locked(sent).trailers = Some(trailers.clone());
+    }
 }
 
 enum Command {
@@ -859,6 +841,7 @@ struct Active {
     ticket: Option<Arc<Ticket>>,
     inbox: Arc<Inbox>,
     signal: mpsc::Sender<()>,
+    sent: SentState,
     upload: Option<Upload>,
     local_ended: bool,
     response: Validator,
@@ -1064,6 +1047,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
                         ticket,
                         inbox: open.inbox,
                         signal: open.signal,
+                        sent: open.sent,
                         upload,
                         local_ended: end,
                         response: Validator::new(method),
@@ -1284,6 +1268,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
                     ticket,
                     inbox,
                     signal,
+                    sent,
                     upload: None,
                     local_ended: false,
                     response: Validator::new(method),
@@ -1472,11 +1457,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
                 }
             }
         }
-        for (id, disposition) in ids.iter().zip(&dispositions) {
+        for ((id, _, trailers), disposition) in staged.iter().zip(&dispositions) {
             if *disposition != RaceDisposition::Withheld
                 && let Some(stream) = self.streams.get_mut(id)
             {
                 stream.local_ended = true;
+                // Only a completely accepted terminal frame proves that its
+                // trailer fields were sent. A write error is ambiguous.
+                record_race_trailers(&stream.sent, trailers, *disposition);
             }
         }
         self.draining.store(true, Ordering::Release);
@@ -1558,6 +1546,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
                         }
                         result => result?,
                     }
+                    locked(&stream.sent).trailers = Some(trailers);
                 }
                 stream.local_ended = true;
             }
@@ -1597,6 +1586,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
                     self.driver.defer_receive_capacity(id)?;
                 }
                 (id, stream.response.head(headers, &raw).map(Some))
+            }
+            Event::Head {
+                stream_id: id,
+                headers,
+                raw,
+                informational: true,
+                ..
+            } => {
+                let Some(stream) = self.streams.get(&id) else {
+                    return Ok(());
+                };
+                (id, stream.response.interim(headers, &raw).map(Some))
             }
             Event::BodyChunk {
                 stream_id: id,
@@ -1699,6 +1700,20 @@ mod race_result_tests {
     use asupersync::lab::{LabConfig, run_async_under_lab_with_config};
 
     use super::*;
+
+    #[test]
+    fn race_trailer_capture_requires_a_confirmed_terminal_frame() {
+        let mut trailers = Headers::default();
+        trailers.push("x-proof", "value");
+        for disposition in [RaceDisposition::Withheld, RaceDisposition::Ambiguous] {
+            let sent = SentState::default();
+            record_race_trailers(&sent, &trailers, disposition);
+            assert!(locked(&sent).trailers.is_none());
+        }
+        let sent = SentState::default();
+        record_race_trailers(&sent, &trailers, RaceDisposition::Released);
+        assert_eq!(locked(&sent).trailers.as_ref(), Some(&trailers));
+    }
 
     struct OwnerSocketDrop(Arc<AtomicBool>);
 

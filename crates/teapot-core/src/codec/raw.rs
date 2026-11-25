@@ -1,6 +1,6 @@
 //! Raw writer: the bytes it is given, exactly, with no correction (plan 6.2).
 //!
-//! Raw send (`flows replay --raw`, `requests send --raw`, the smuggling
+//! Raw send (`flows replay --raw-file`, `requests send --raw-file`, the smuggling
 //! toolkit) writes deliberately odd messages: a wrong `Content-Length`, both
 //! `Content-Length` and `Transfer-Encoding`, folded or broken header lines.
 //! This module never parses, checks or fixes them; where the bytes go and

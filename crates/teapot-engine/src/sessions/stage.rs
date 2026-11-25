@@ -8,8 +8,8 @@
 //!
 //! Only the flows of a job listener bound to a session
 //! (`Sessions::bind_listener`, bn-241n) are touched: the main listener is
-//! never bound, so relayed traffic passes through untouched, byte for
-//! byte, whatever sessions exist (the lead decision, plan 6.5). With no
+//! never bound, so the session stage makes no edits to its relayed traffic,
+//! whatever sessions exist (the lead decision, plan 6.5). With no
 //! listener bound the stage takes no lock and reads nothing but one atomic
 //! count. On a bound listener the stage applies the session to the request
 //! in the headers phase as `SessionSend` does (cookies by cookie matching,

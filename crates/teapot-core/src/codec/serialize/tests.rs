@@ -89,9 +89,8 @@ fn corpus() -> Vec<(String, Vec<u8>)> {
 }
 
 /// Every corpus head: well-formed heads (no anomaly) round-trip to the same
-/// start line and headers, and to the same bytes when nothing hop-by-hop
-/// had to change. Odd heads are either refused or written so that the
-/// written head parses with no anomaly at all.
+/// start line and field values after next-hop rewrites. Odd heads are either
+/// refused or written without the original syntax anomalies.
 #[test]
 fn corpus_round_trip() {
     let mut round_tripped = 0;
@@ -127,14 +126,11 @@ fn corpus_round_trip() {
                 expected.push("Connection", "keep-alive");
             }
             assert_eq!(again.headers, expected, "{name}");
-            // An empty reason phrase is written after its required SP.
-            let empty_reason = head
-                .start
-                .status_line()
-                .is_some_and(|l| l.reason.as_bytes().is_empty());
-            if expected == head.headers && !empty_reason {
-                assert_eq!(text(&out), text(&raw), "{name}: bytes");
-            }
+            assert_eq!(
+                write(&again, &forwarding),
+                Ok(out),
+                "{name}: serialized bytes"
+            );
             round_tripped += 1;
         } else if let Ok(out) = result {
             let again = parse(kind, &out);
@@ -1030,25 +1026,6 @@ fn check_written(out: &[u8], written: &WrittenHead, forwarding: &Forwarding) {
     }
 }
 
-/// Headers with values trimmed of SP and HTAB, as the parser reads them.
-fn trimmed(headers: &Headers) -> Vec<(Vec<u8>, Vec<u8>)> {
-    headers
-        .iter()
-        .map(|h| {
-            let v = h.value();
-            let start = v
-                .iter()
-                .position(|&b| b != b' ' && b != b'\t')
-                .unwrap_or(v.len());
-            let end = v
-                .iter()
-                .rposition(|&b| b != b' ' && b != b'\t')
-                .map_or(start, |i| i + 1);
-            (h.name().to_vec(), v[start..end].to_vec())
-        })
-        .collect()
-}
-
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(1024))]
 
@@ -1068,7 +1045,7 @@ proptest! {
         if let Ok(written) = write_head(&message, &forwarding, &mut out) {
             check_written(&out, &written, &forwarding);
             let again = parse(MessageKind::Request, &out);
-            prop_assert_eq!(trimmed(&again.headers), trimmed(&written.headers));
+            prop_assert_eq!(again.headers, written.headers);
         } else {
             prop_assert!(out.is_empty());
         }
@@ -1088,7 +1065,7 @@ proptest! {
         if let Ok(written) = write_head(&message, &forwarding, &mut out) {
             check_written(&out, &written, &forwarding);
             let again = parse(MessageKind::Response, &out);
-            prop_assert_eq!(trimmed(&again.headers), trimmed(&written.headers));
+            prop_assert_eq!(again.headers, written.headers);
         } else {
             prop_assert!(out.is_empty());
         }

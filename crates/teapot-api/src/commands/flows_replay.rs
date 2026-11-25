@@ -16,8 +16,8 @@
 //!
 //! `--raw` is the global flag that turns terminal escaping off (plan 7.2;
 //! lead decision 2026-11-20). Raw sends are `--raw-file FILE` (a file's
-//! bytes, as on `requests send`) and `--as-sent` (the flow's stored bytes,
-//! exactly as they were sent).
+//! bytes, as on `requests send`) and `--as-sent` (the flow's stored upstream
+//! bytes, or received bytes if no upstream form was stored).
 //!
 //! # Exit codes (lead decision 2026-11-20)
 //!
@@ -111,8 +111,8 @@ pub struct FlowsReplayArgs {
     /// corrected; `--set`, `--header` and `--body` apply after it.
     #[serde(default)]
     pub request: Option<String>,
-    /// Send the stored bytes exactly as they were sent, uncorrected (plan
-    /// 6.2). Not with edits or `--request`.
+    /// Send the stored upstream bytes, or the received bytes if unavailable.
+    /// Requires an exact stored request and takes no edits.
     #[serde(default)]
     pub as_sent: bool,
     /// Send the bytes of this file exactly, uncorrected, to the flow's
@@ -335,10 +335,11 @@ impl Command for FlowsReplay {
              remove), --header 'Name: value' ('Name:' removes), --body TEXT|@FILE|-, \
              applied --body first, then each --set, then each --header; a coded body \
              is decoded to be edited and sent uncompressed, and Content-Length is \
-             corrected. --request FILE|- sends a whole edited request. --as-sent \
-             sends the stored bytes exactly as they were sent, uncorrected (refused for a \
-             chunked body or an imported flow, which keep no exact bytes); \
-             --raw-file FILE sends a file's bytes to the flow's destination. --times \
+             corrected. --request FILE|- sends a whole edited request. Parsed replay \
+             serializes the head and trims spaces and tabs from the edges of field values. \
+             --as-sent sends the stored upstream bytes (or the received bytes if unavailable) \
+             when they can be reconstructed exactly. It refuses clearance-bound flows. \
+             --raw-file FILE sends a file's bytes directly. --times \
              N sends N copies one after another, with every unit reserved first. \
              --follow N follows redirects, each hop checked. Every request goes \
              through the stop, the window, scope, the pass and the requests ceiling \

@@ -18,8 +18,8 @@
 //!
 //! A raw send is never followed through redirects, and only its first
 //! response is read: bytes past it (a pipelined second response) are not
-//! recorded. bn-2tc's `--raw` and bn-21q's `flows replay --raw` reach this
-//! through [`super::Message::Raw`].
+//! recorded. `requests send --raw-file` and `flows replay --raw-file` reach
+//! this through [`super::Message::Raw`].
 //!
 //! Owner: bn-2gv.
 

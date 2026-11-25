@@ -1048,7 +1048,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                     cx,
                     target,
                     permit,
-                    &prepared.sent,
+                    RequestHead::Prepared(&prepared.sent),
                     headers.authority(),
                 ),
             )
@@ -1347,6 +1347,9 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 Ok(Err(_)) => break Read::Unknown("HTTP/2 response timed out".to_owned()),
                 Ok(Ok(event)) => event,
             };
+            if matches!(event, h2::ResponseEvent::Interim(_)) {
+                continue;
+            }
             if let Err(error) = event.enqueue(&mut reader) {
                 break h2_read_error(error);
             }
@@ -1365,14 +1368,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             line.version = HttpVersion::from_bytes(b"HTTP/2");
         }
         sent.raw_head = WireBytes(wire.raw_head);
-        if wire.body_done {
-            sent.trailers = prepared
-                .given
-                .trailers
-                .as_ref()
-                .filter(|trailers| !trailers.is_empty())
-                .map(|trailers| h2::request_trailers(trailers).expect("validated at stream open"));
-        }
+        sent.trailers = wire.trailers;
         sent.timing = Timing {
             start: now,
             headers_done: wire.head_done.then(|| self.clock.now_utc()),

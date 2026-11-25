@@ -137,7 +137,7 @@ fn h2_upstream_multiplexes_and_charges_every_stream_without_coalescing_names() {
         let mut server_tls = pki
             .server_config(ALLOWED, Variant::Valid)
             .expect("server TLS");
-        server_tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        server_tls.alpn_protocols = vec![b"h2".to_vec()];
         let acceptor = TlsAcceptor::new(server_tls);
 
         let stop = StopController::new(gate.clone(), clock.clone());
@@ -248,6 +248,11 @@ fn h2_upstream_multiplexes_and_charges_every_stream_without_coalescing_names() {
                         .iter()
                         .all(|conn| conn.active_streams() == 0)
                 );
+                let (socket, _) = listener.accept().await.expect("raw sender TLS attempt");
+                assert!(
+                    acceptor.accept(socket).await.is_err(),
+                    "raw send must offer only HTTP/1.1"
+                );
                 observed
             })
             .expect("spawn server");
@@ -327,6 +332,20 @@ fn h2_upstream_multiplexes_and_charges_every_stream_without_coalescing_names() {
             .expect("listed second name");
         assert_eq!(reply.last().expect("second hop").status, Some(200));
         assert_eq!(net.dials_to(PEER).len(), 2);
+        let mut raw = send(ALLOWED, 0, now);
+        raw.message =
+            Message::Raw(format!("GET /raw HTTP/1.1\r\nHost: {ALLOWED}\r\n\r\n").into_bytes());
+        let error = client
+            .send(&cx, &raw)
+            .await
+            .expect_err("HTTP/1-only raw send");
+        assert!(
+            error
+                .to_string()
+                .contains("the peer rejected HTTP/1.1 ALPN and may require HTTP/2"),
+            "{error}"
+        );
+        assert_eq!(net.dials_to(PEER).len(), 3);
         let observed = server.join(&cx).await.expect("server ended");
         assert_eq!(observed[0].len(), COUNT);
         assert_eq!(

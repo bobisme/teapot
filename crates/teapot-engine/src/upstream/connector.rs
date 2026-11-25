@@ -76,7 +76,7 @@ use teapot_core::codec::serialize::{Forwarding, Message, write_head};
 use teapot_core::flow::connection::{
     CertificateDer as FlowCert, Scheme, ServerTls, TlsFacts, UpstreamBackend, Verification,
 };
-use teapot_core::flow::{Request, WireBytes};
+use teapot_core::flow::{HttpVersion, Request, WireBytes};
 use teapot_core::names::canonical::{CanonicalName, WireHost};
 
 use super::backend::{Backend, BackendChoice, BackendOpen, Purpose};
@@ -653,6 +653,10 @@ impl<'a> RequestHead<'a> {
             Self::Relay(request, forwarding) => {
                 let mut request = request.clone();
                 crate::websocket::handshake::strip_extension_offer(&mut request.headers);
+                let line = request.line.as_mut()?;
+                if line.version.as_bytes() == b"HTTP/2" {
+                    line.version = HttpVersion::Http11;
+                }
                 let message = Message::of_request(&request).ok()?;
                 let mut head = Vec::new();
                 let written = write_head(&message, &forwarding, &mut head).ok()?;
@@ -848,7 +852,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         cx: &Cx,
         target: &Target,
         permit: &Permit,
-        request: &Request,
+        request: RequestHead<'_>,
         authority: &str,
     ) -> Result<Negotiated<D::Stream>, ConnectError> {
         if !permit.covers_h2_authority(authority.as_bytes()) {
@@ -864,7 +868,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
                 target,
                 target.needs_tls(),
                 Some(permit),
-                Some(RequestHead::Prepared(request)),
+                Some(request),
                 Purpose::Http,
                 (target.needs_tls()
                     && self.choice.for_host(&target.host) == UpstreamBackend::Native)
@@ -1847,6 +1851,19 @@ impl<D: Dial> NativeBackend<D> {
             }
             Ok(Err(TlsError::Io(e))) if e.kind() == io::ErrorKind::Interrupted => {
                 Err(Box::new((Handshake::Cancelled, Some(record))))
+            }
+            // asupersync reports rustls handshake alerts as display strings.
+            Ok(Err(TlsError::Handshake(reason)))
+                if !http2
+                    && reason
+                        == rustls::Error::AlertReceived(
+                            rustls::AlertDescription::NoApplicationProtocol,
+                        )
+                        .to_string() =>
+            {
+                let reason = "the peer rejected HTTP/1.1 ALPN and may require HTTP/2".to_owned();
+                record.error = Some(reason.clone());
+                Err(Box::new((Handshake::Failed(reason), Some(record))))
             }
             Ok(Err(e)) => {
                 record.error = Some(e.to_string());

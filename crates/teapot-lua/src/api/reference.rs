@@ -177,7 +177,7 @@ pub const REFERENCE: &[ApiEntry] = &[
     crate::flow::read::entry(
         "flow.request.headers",
         "flow.request.headers",
-        "The header list (userdata): exact bytes, wire order, casing and duplicates kept.",
+        "Parsed header names and values as byte strings in wire order, with casing and duplicates kept. HTTP/1 values exclude leading and trailing spaces and tabs.",
     ),
     crate::flow::read::entry(
         "flow.request.trailers",
@@ -272,7 +272,7 @@ pub const REFERENCE: &[ApiEntry] = &[
     crate::flow::read::entry(
         "flow.response.headers",
         "flow.response.headers",
-        "The header list (userdata): exact bytes, wire order, casing and duplicates kept.",
+        "Parsed header names and values as byte strings in wire order, with casing and duplicates kept. HTTP/1 values exclude leading and trailing spaces and tabs.",
     ),
     crate::flow::read::entry(
         "flow.response.trailers",
