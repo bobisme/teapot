@@ -2562,6 +2562,9 @@ fn a_job_row_precedes_concurrent_writer_calls_after_a_capture_batch() {
         pass: None,
         max_requests: None,
         max_time: None,
+        reference: None,
+        accounting: None,
+        pass_path: None,
     })));
     while capture
         .status()
@@ -2647,6 +2650,9 @@ fn queued_job_rows_go_to_the_store_writer_in_one_trip() {
         pass: None,
         max_requests: None,
         max_time: None,
+        reference: None,
+        accounting: None,
+        pass_path: None,
     };
     let starts: Vec<RowAck> = (1..=STARTS)
         .map(|id| records.write_acked(RecordOp::Start(Box::new(job(id)))))

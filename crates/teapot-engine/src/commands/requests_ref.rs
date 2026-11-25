@@ -78,7 +78,7 @@ use time::format_description::well_known::Rfc3339;
 use super::Offline;
 use super::findings::reader;
 use super::projects::existing;
-use crate::allocator::{ChargeLog, Dedicated, Spender, UnitSource, dedicated};
+use crate::allocator::{ChargeLog, Dedicated, DedicatedCharge, Spender, UnitSource, dedicated};
 use crate::capture::writer_wait;
 use crate::clock::SharedClock;
 use crate::engine::EngineCtx;
@@ -184,10 +184,19 @@ impl ChargeLog for ChargeWriter {
     fn charged<'a>(
         &'a self,
         cx: &'a Cx,
-        charge: RefCharge,
+        charge: DedicatedCharge,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         let reference = self.reference.clone();
         Box::pin(async move {
+            let charge = RefCharge {
+                n: u32::try_from(charge.n)
+                    .map_err(|_| "a referenced send's debit ordinal did not fit u32".to_owned())?,
+                reference: charge.reference,
+                seq: charge.seq,
+                digest: charge.digest,
+                amount: charge.amount,
+                target: charge.target,
+            };
             writer_wait(
                 cx,
                 self.capture.run_on_writer_async(move |conn, _, _, _| {
@@ -755,7 +764,7 @@ fn check_recorded(
 /// A recorded debit as the lookup lists it, its receipt not read yet.
 fn charge_as_recorded(recorded: &RefCharge) -> LookupCharge {
     LookupCharge {
-        hop: recorded.n,
+        hop: u64::from(recorded.n),
         reference: recorded.reference.clone(),
         sequence: Some(recorded.seq),
         digest: Some(recorded.digest.clone()),
@@ -812,7 +821,7 @@ fn probe_unrecorded(
         };
         found.problems.insert(Problem::Unrecorded);
         extra.push(LookupCharge {
-            hop: n,
+            hop: u64::from(n),
             reference,
             sequence,
             digest,

@@ -26,6 +26,7 @@ use asupersync::time::sleep;
 use hallpass::StateDir;
 use serde_json::json;
 use teapot_core::dirs::Env;
+use teapot_core::flow::{Destination, Scheme};
 use teapot_engine::allocator::{Allocator, SpendOn, StateDirSpender};
 use teapot_engine::clock::SharedClock;
 use teapot_engine::engine::{self, EngineOptions};
@@ -33,7 +34,8 @@ use teapot_engine::gate::load::{self, PassLocation, PassSource};
 use teapot_engine::gate::window::{RequestTime, Window};
 use teapot_engine::gate::{Gate, GateSettings, RelayPolicy};
 use teapot_engine::jobs::{
-    JobHandle, JobRecords, JobSpec, JobState, Jobs, JobsParts, MemoryRecords, RequestTarget,
+    JobHandle, JobRecords, JobSpec, JobState, Jobs, JobsParts, MemoryRecords, RecordOp,
+    RequestTarget, RowAck,
 };
 use teapot_engine::stop::{Interruption, StopController, StopReason, Ticket};
 use teapot_engine::upstream::dial::Dial;
@@ -103,6 +105,10 @@ pub struct World {
 }
 
 pub fn world(dir: &Path, text: &str, limits: JobLimits, metered: bool) -> World {
+    world_on(dir, text, limits, metered, SpendOn::Caller)
+}
+
+fn world_on(dir: &Path, text: &str, limits: JobLimits, metered: bool, spend_on: SpendOn) -> World {
     let clock: SharedClock = LabClock::default().shared();
     let path = dir.join("engagement.pass.toml");
     std::fs::write(&path, text).expect("write pass");
@@ -132,7 +138,7 @@ pub fn world(dir: &Path, text: &str, limits: JobLimits, metered: bool) -> World 
             &stop,
             &clock,
             Arc::new(StateDirSpender(state)),
-            SpendOn::Caller,
+            spend_on,
         )
     } else {
         Allocator::off()
@@ -622,6 +628,328 @@ fn two_jobs_share_the_allocator_without_stranding_units() {
             Some(1000)
         );
     }
+}
+
+// ---- A referenced job debits each actual request, outside the shared block -----------
+
+#[test]
+fn a_referenced_job_records_one_distinct_receipt_per_actual_request() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().to_owned();
+    let pass = path.join("engagement.pass.toml");
+    let state = StateDir::new(path.join("state").join("hallpass"));
+    let net = net();
+    let run = Lab::new("referenced job debits")
+        .max_steps(MAX_STEPS)
+        .run(0, move |cx| async move {
+            let peers = net.start(&cx).expect("peers");
+            let w = world(
+                &path,
+                &pass_text(OPEN, Some("requests = 20")),
+                JobLimits::default(),
+                true,
+            );
+            let job = w
+                .jobs
+                .start(
+                    &cx,
+                    JobSpec::new("crawl", json!({"name": "attributed"}))
+                        .reference("0123456789abcdef0123456789abcdef", "nightly"),
+                )
+                .await
+                .expect("start");
+            let destination = Destination {
+                scheme: Scheme::Http,
+                host: "192.0.2.30".to_owned(),
+                port: 80,
+            };
+            for n in 0..3 {
+                let admission = job
+                    .admit(&cx, format!("request {n}"), &target())
+                    .await
+                    .expect("admit");
+                let mut unit = job.unit(&cx, &destination).await.expect("dedicated unit");
+                unit.use_one().expect("one unit");
+                send(&cx, &net, admission.ticket(), addr(HTTP))
+                    .await
+                    .expect("send");
+                admission.sent();
+            }
+            let id = job.id().0;
+            let outcome = job.finish(json!({}));
+            peers.stop(&cx).await;
+            (outcome, w.records.get(id).expect("row"))
+        });
+    let (outcome, row) = run.output;
+    assert_eq!((outcome.counters.sent, outcome.counters.units), (3, 3));
+    assert_eq!(row.charges.len(), 3);
+    for (n, charge) in row.charges.iter().enumerate() {
+        assert_eq!(charge.n, n as u64);
+        assert!(charge.reference.contains("/job/nightly/"), "{charge:?}");
+    }
+    let loaded = hallpass::load(&pass).expect("pass");
+    for charge in &row.charges {
+        let receipt = hallpass::evidence::lookup_receipt(&loaded, &state, &charge.reference)
+            .expect("receipt");
+        assert_eq!(receipt.result, "found", "{receipt:?}");
+        assert_eq!(receipt.matches.len(), 1, "{receipt:?}");
+    }
+}
+
+#[test]
+fn concurrent_referenced_job_requests_take_distinct_debit_ordinals() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().to_owned();
+    let pass = path.join("engagement.pass.toml");
+    let state = StateDir::new(path.join("state").join("hallpass"));
+    let rt = teapot_engine::runtime::build(teapot_engine::runtime::RuntimeSettings::new(2))
+        .expect("runtime");
+    let row = rt.runtime.block_on(async move {
+        let cx = Cx::current().expect("cx");
+        let w = world_on(
+            &path,
+            &pass_text(OPEN, Some("requests = 20")),
+            JobLimits::default(),
+            true,
+            SpendOn::Thread,
+        );
+        let job = w
+            .jobs
+            .start(
+                &cx,
+                JobSpec::new("scan", json!({}))
+                    .reference("0123456789abcdef0123456789abcdef", "parallel"),
+            )
+            .await
+            .expect("start");
+        let job_ref = job.job_ref();
+        let destination = Destination {
+            scheme: Scheme::Http,
+            host: "192.0.2.30".to_owned(),
+            port: 80,
+        };
+        let mut tasks = Vec::new();
+        for _ in 0..2 {
+            let job = job_ref.clone();
+            let destination = destination.clone();
+            tasks.push(
+                cx.spawn(move |tcx| async move {
+                    let mut unit = job.unit(&tcx, &destination).await?;
+                    unit.use_one()
+                })
+                .expect("spawn"),
+            );
+        }
+        for mut task in tasks {
+            task.join(&cx)
+                .await
+                .expect("join")
+                .expect("distinct dedicated unit");
+        }
+        let id = job.id().0;
+        let _ = job.finish(json!({}));
+        w.records.get(id).expect("row")
+    });
+    let mut ordinals = row
+        .charges
+        .iter()
+        .map(|charge| charge.n)
+        .collect::<Vec<_>>();
+    ordinals.sort_unstable();
+    assert_eq!(ordinals, [0, 1]);
+    assert_eq!(row.charge_next, 2);
+    let loaded = hallpass::load(&pass).expect("pass");
+    for charge in &row.charges {
+        let receipt = hallpass::evidence::lookup_receipt(&loaded, &state, &charge.reference)
+            .expect("receipt");
+        assert_eq!(receipt.result, "found", "{receipt:?}");
+        assert_eq!(receipt.matches.len(), 1, "{receipt:?}");
+    }
+}
+
+#[test]
+fn a_referenced_job_stops_when_its_dedicated_ceiling_is_exhausted() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().to_owned();
+    let run = Lab::new("referenced job ceiling").run(0, move |cx| async move {
+        let w = world(
+            &path,
+            &pass_text(OPEN, Some("requests = 1")),
+            JobLimits::default(),
+            true,
+        );
+        let job = w
+            .jobs
+            .start(
+                &cx,
+                JobSpec::new("fuzz", json!({}))
+                    .reference("0123456789abcdef0123456789abcdef", "one-unit"),
+            )
+            .await
+            .expect("start");
+        let destination = Destination {
+            scheme: Scheme::Http,
+            host: "192.0.2.30".to_owned(),
+            port: 80,
+        };
+        let mut first = job.unit(&cx, &destination).await.expect("first unit");
+        first.use_one().expect("use first");
+        let second = job.unit(&cx, &destination).await.expect_err("ceiling");
+        let ending = job.ending();
+        let id = job.id().0;
+        let outcome = job.finish(json!({}));
+        (second, ending, outcome, w.records.get(id).expect("row"))
+    });
+    let (second, ending, outcome, row) = run.output;
+    assert!(matches!(
+        second,
+        teapot_engine::allocator::AllocError::CeilingReached { .. }
+    ));
+    assert_eq!(ending, Some(JobState::PassStop));
+    assert_eq!(outcome.reason.as_deref(), Some("ceiling-reached"));
+    assert_eq!(row.charge_next, 2);
+    assert_eq!(
+        row.charges.len(),
+        1,
+        "only the successful debit is a charge"
+    );
+}
+
+#[derive(Debug)]
+struct RefuseChargeRecords {
+    rows: Arc<MemoryRecords>,
+}
+
+impl JobRecords for RefuseChargeRecords {
+    fn ready(&self) -> Result<(), String> {
+        self.rows.ready()
+    }
+
+    fn write(&self, op: RecordOp) {
+        self.rows.write(op);
+    }
+
+    fn write_acked(&self, op: RecordOp) -> RowAck {
+        if matches!(op, RecordOp::Charge { .. }) {
+            RowAck::settled(Err("injected charge-row failure".to_owned()))
+        } else {
+            self.rows.write_acked(op)
+        }
+    }
+
+    fn flush(&self, within: Duration) -> bool {
+        self.rows.flush(within)
+    }
+
+    fn failures(&self) -> u64 {
+        self.rows.failures()
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // One containment scenario from debit through receipt lookup.
+fn an_unrecorded_job_debit_ends_the_job_before_any_request_can_continue() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().to_owned();
+    let pass = path.join("engagement.pass.toml");
+    let state = StateDir::new(path.join("state").join("hallpass"));
+    let run = Lab::new("failed job charge record contains the job").run(0, move |cx| async move {
+        let clock: SharedClock = LabClock::default().shared();
+        std::fs::write(&pass, pass_text(OPEN, Some("requests = 20"))).expect("pass");
+        std::fs::set_permissions(&pass, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let gate = load::open(
+            Some(&PassLocation {
+                path: pass.clone(),
+                source: PassSource::Flag,
+            }),
+            GateSettings {
+                relay: RelayPolicy::Block,
+                required: false,
+            },
+            clock.clone(),
+        );
+        let stop = StopController::new(gate.clone(), clock.clone());
+        let allocator = Allocator::with(
+            &gate,
+            &stop,
+            &clock,
+            Arc::new(StateDirSpender(state.clone())),
+            SpendOn::Caller,
+        );
+        let rows = MemoryRecords::new();
+        let records: Arc<dyn JobRecords> = Arc::new(RefuseChargeRecords {
+            rows: Arc::clone(&rows),
+        });
+        let jobs = Jobs::new(JobsParts {
+            stop: stop.clone(),
+            window: Window::new(gate.clone(), stop, clock.clone(), RequestTime::default()),
+            allocator,
+            clock,
+            gate: gate.clone(),
+            scope: gate.scope().clone(),
+            instance: "lab".to_owned(),
+            limits: JobLimits::default(),
+            records,
+            challenge_host_limit: 3,
+        });
+        let job = jobs
+            .start(
+                &cx,
+                JobSpec::new("crawl", json!({}))
+                    .reference("0123456789abcdef0123456789abcdef", "contained"),
+            )
+            .await
+            .expect("start");
+        let destination = Destination {
+            scheme: Scheme::Http,
+            host: "192.0.2.30".to_owned(),
+            port: 80,
+        };
+        let error = job
+            .unit(&cx, &destination)
+            .await
+            .expect_err("record failure");
+        assert!(matches!(
+            error,
+            teapot_engine::allocator::AllocError::Unrecorded(_)
+        ));
+        assert_eq!(job.ending(), Some(JobState::Failed));
+        assert!(job.admit(&cx, "second", &target()).await.is_err());
+        let id = job.id().0;
+        let outcome = job.finish(json!({}));
+        (outcome, rows.get(id).expect("row"), pass, state)
+    });
+    let (outcome, row, pass, state) = run.output;
+    assert_eq!(outcome.state, JobState::Failed);
+    assert_eq!((outcome.counters.sent, outcome.counters.units), (0, 0));
+    assert!(
+        row.charges.is_empty(),
+        "the injected writer refused the charge"
+    );
+    assert_eq!(
+        row.charge_next, 1,
+        "the receipt lookup range was durable before Hallpass was called"
+    );
+    let loaded = hallpass::load(&pass).expect("pass");
+    let reference = teapot_engine::allocator::dedicated::derived_job_reference(
+        "0123456789abcdef0123456789abcdef",
+        "contained",
+        0,
+    );
+    let receipt = hallpass::evidence::lookup_receipt(&loaded, &state, &reference).expect("receipt");
+    assert_eq!(receipt.result, "found", "the one debit is recoverable");
+    let next = teapot_engine::allocator::dedicated::derived_job_reference(
+        "0123456789abcdef0123456789abcdef",
+        "contained",
+        1,
+    );
+    assert_eq!(
+        hallpass::evidence::lookup_receipt(&loaded, &state, &next)
+            .expect("next receipt")
+            .result,
+        "absent",
+        "containment prevents a second unrecorded debit"
+    );
 }
 
 // ---- The real engine: proxy status, engine stop, kill -9 and restart ------------------

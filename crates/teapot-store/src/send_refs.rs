@@ -130,7 +130,8 @@ pub struct RefHop {
 }
 
 /// Where a referenced send's request units come from (bn-6e58).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Accounting {
     /// Each unit is its own hallpass debit against this pass.
     Dedicated {
@@ -153,6 +154,21 @@ impl Accounting {
             Self::Dedicated { .. } => "dedicated",
             Self::NoPass => "no-pass",
             Self::NotMetered => "not-metered",
+        }
+    }
+
+    /// A stored word. Dedicated pass identity is supplied by the row's
+    /// separate columns, so this placeholder is replaced by its reader.
+    #[must_use]
+    pub fn parse(word: &str) -> Option<Self> {
+        match word {
+            "dedicated" => Some(Self::Dedicated {
+                pass_id: String::new(),
+                pass_path: String::new(),
+            }),
+            "no-pass" => Some(Self::NoPass),
+            "not-metered" => Some(Self::NotMetered),
+            _ => None,
         }
     }
 }

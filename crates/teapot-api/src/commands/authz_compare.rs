@@ -124,6 +124,10 @@ pub enum Methods {
 /// Arguments of `teapot authz compare`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct AuthzCompareArgs {
+    /// A caller reference for this comparison job. Each originated request
+    /// is its own Hallpass debit, verified with `jobs lookup`.
+    #[serde(default, rename = "ref")]
+    pub job_reference: Option<String>,
     /// Filter terms selecting the flows (`host:app.example.test`,
     /// `shape:s1-...`); every term must match. The flows this command sent
     /// itself are never selected.
@@ -310,6 +314,7 @@ impl Command for AuthzCompare {
     ])
     .ascii_text()
     .args(&[
+        ArgHint::flag("ref").value_name("REF"),
         ArgHint::positional("filter").value_name("FILTER"),
         ArgHint::flag("sessions").value_name("SESSIONS"),
         ArgHint::flag("reference").value_name("SESSION"),

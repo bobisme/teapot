@@ -87,7 +87,7 @@ use teapot_core::flow::{Destination, FlowId, Origin};
 
 pub use teapot_core::flow::RaceProtocol;
 
-use crate::allocator::{AllocError, Allocator, Draw, ReservedUnits};
+use crate::allocator::{AllocError, Allocator, Draw, ReservedUnits, UnitSource};
 use crate::jobs::lanes::HostKey;
 use crate::jobs::{Admission, AdmitError, GroupError, JobRef, RequestTarget};
 use crate::replay::hold::{self, Phase, Rendezvous};
@@ -568,6 +568,10 @@ pub(crate) async fn race_reserved<R: Resolve + 'static, D: Dial>(
     race_with_reserved(cx, sender, allocator, job, spec, Some(reserved)).await
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "race admission, atomic units, both transports, and settlement stay in protocol order"
+)]
 async fn race_with_reserved<R: Resolve + 'static, D: Dial>(
     cx: &Cx,
     sender: &SessionSend<R, D>,
@@ -611,15 +615,25 @@ async fn race_with_reserved<R: Resolve + 'static, D: Dial>(
     }
     // Every check of every request first; nothing is reserved or spent.
     let checked = check_all(sender, job, requests, &label, protocol)?;
-    // All N units, or the race is refused whole.
+    // Shared or explicitly reserved jobs retain the old all-N reservation
+    // before host admission. A referenced job waits until every race member
+    // has passed checks and group admission, then commits all N distinct
+    // references in one Hallpass batch. A refusal therefore charges zero
+    // and no connection is opened.
+    let source = job.units();
     let mut units = match reserved {
-        Some(reserved) => reserved.take(n as u64),
-        None => {
-            allocator
-                .reserve(cx, Draw::units(n as u64).in_job(job.id()))
-                .await
-        }
+        Some(reserved) => Some(reserved.take(n as u64)),
+        None => match &source {
+            UnitSource::Shared => Some(
+                allocator
+                    .reserve(cx, Draw::units(n as u64).in_job(job.id()))
+                    .await,
+            ),
+            UnitSource::Reserved(reserved) => Some(reserved.take(n as u64)),
+            UnitSource::Dedicated(_) => None,
+        },
     }
+    .transpose()
     .map_err(|error| RaceError::Units {
         wanted: n as u64,
         left: reserved
@@ -638,6 +652,25 @@ async fn race_with_reserved<R: Resolve + 'static, D: Dial>(
     let lane = job.timing_lane(cx, label.clone(), &target, span).await?;
     let relayed_before = lane.relayed_seen();
     let (admissions, slot) = lane.admit_group(cx, label.clone(), wanted).await?;
+    if units.is_none()
+        && let UnitSource::Dedicated(dedicated) = &source
+    {
+        let destinations: Vec<_> = checked
+            .iter()
+            .map(|request| Some(&request.send().destination))
+            .collect();
+        units = Some(
+            allocator
+                .dedicated_batch(cx, dedicated, &destinations)
+                .await
+                .map_err(|error| RaceError::Units {
+                    wanted: n as u64,
+                    left: allocator.left(),
+                    error,
+                })?,
+        );
+    }
+    let mut units = units.expect("every race unit source is resolved before dial");
     // Connect, stage, release. HTTP/1 has N connections and one rendezvous;
     // HTTP/2 has N slots coordinated onto one fresh connection whose encoded
     // END_STREAM frames share one write.
@@ -705,6 +738,7 @@ fn check_all<R: Resolve + 'static, D: Dial>(
         request.send.origin = Origin::Race;
         request.send.kind = WorkKind::Job;
         request.send.job = Some(job.id());
+        request.send.units = job.units();
         // A raced request is never followed and never retried.
         request.send.follow = 0;
         request.send.keep_answer = true;

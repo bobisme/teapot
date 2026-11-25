@@ -337,6 +337,10 @@ impl SessionRequest {
     /// With `options`.
     #[must_use]
     pub fn with_options(mut self, options: SendOptions) -> Self {
+        if let Some(job) = options.job.as_ref().map(|job| &job.0) {
+            self.send.job = Some(job.id());
+            self.send.units = job.units();
+        }
         self.options = options;
         self
     }

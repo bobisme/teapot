@@ -711,7 +711,7 @@ impl JobTraffic {
         // connection is made (`JobSend::connected`), as the replay client
         // does: a refusal at the dial (a DNS answer that moved off the pass
         // between this check and the connector's) gives it back.
-        let reserved = match ctx.allocator.reserve(cx, self.job.draw()).await {
+        let reserved = match self.job.unit(cx, destination).await {
             Ok(units) if units.left() > 0 => Ok(units),
             Ok(_) => Err(crate::allocator::AllocError::Exhausted),
             Err(e) => Err(e),

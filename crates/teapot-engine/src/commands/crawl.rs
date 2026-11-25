@@ -511,6 +511,9 @@ fn prepare(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Prepared, CommandEr
     if let Some(s) = &chosen.reference {
         spec = spec.session(s.as_str());
     }
+    if let Some(reference) = &args.job_reference {
+        spec = spec.reference(ctx.project_id.to_string(), reference);
+    }
     Ok(Prepared {
         stored,
         plan: CrawlPlan {

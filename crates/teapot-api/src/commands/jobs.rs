@@ -26,7 +26,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::registry::{ArgHint, Command, CommandSpec, Example};
+use crate::commands::requests::LookupAccounting;
+use crate::registry::{ArgHint, Command, CommandSpec, Example, Redaction};
 
 /// Rows `jobs list` shows when `--limit` is not given.
 pub const DEFAULT_LIST_LIMIT: u32 = 50;
@@ -217,6 +218,69 @@ impl Command for JobsList {
         ),
         Example::new("Stop a running one", "teapot jobs stop 3"),
     ]);
+}
+
+/// Arguments of `teapot jobs lookup REF`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct JobsLookupArgs {
+    /// The caller reference given to the job's `--ref`.
+    #[serde(rename = "ref")]
+    pub reference: String,
+}
+
+/// A referenced job and its verified Hallpass accounting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct JobLookup {
+    /// The caller's reference.
+    #[serde(rename = "ref")]
+    pub reference: String,
+    /// The stored job id.
+    pub job: u64,
+    /// `scan`, `fuzz`, `crawl`, `authz-compare` or `race`.
+    pub kind: String,
+    /// The job's state.
+    pub state: String,
+    /// Stable end reason, when any.
+    pub reason: Option<String>,
+    /// Requests the job sent.
+    pub sent: u64,
+    /// What Hallpass charged, verified from its receipts now.
+    pub accounting: LookupAccounting,
+}
+
+/// `teapot jobs lookup REF`.
+#[derive(Debug)]
+pub struct JobsLookup;
+
+impl Command for JobsLookup {
+    type Args = JobsLookupArgs;
+    type Output = JobLookup;
+    const SPEC: CommandSpec = CommandSpec::new(
+        "jobs.lookup",
+        "Look up a referenced job and verify what Hallpass charged it",
+        "lookup",
+    )
+    .about(
+        "Reads the job row and Hallpass receipts without sending anything. `accounting` \
+         lists one derived reference per originated request and reports `charged` only \
+         from matching ledger receipts, `used` from the ended job's final counters, and \
+         `unused`. It is established only when the job ended and every recorded debit \
+         occurs exactly once with the same sequence, digest and amount, with no \
+         unrecorded debit found. A running, interrupted or damaged record says \
+         `established: false` and names why; never infer cost from pass totals.",
+    )
+    .args(&[ArgHint::positional("ref")
+        .redact(Redaction::Kept)
+        .value_name("REF")])
+    .facts_as_lines()
+    .examples(&[Example::new(
+        "The verified accounting fields and stable failure reasons",
+        "teapot jobs lookup --help",
+    )])
+    .workflow(&[Example::new(
+        "Verify a referenced job after it ends",
+        "teapot jobs lookup nightly-scan --json",
+    )]);
 }
 
 /// Arguments of `teapot jobs stop`.

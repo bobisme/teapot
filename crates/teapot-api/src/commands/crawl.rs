@@ -156,6 +156,10 @@ impl RobotsChoice {
 /// Arguments of `teapot crawl start`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct CrawlStartArgs {
+    /// A caller reference for this job. Each originated request is charged
+    /// as its own Hallpass debit and can be verified with `jobs lookup`.
+    #[serde(default, rename = "ref")]
+    pub job_reference: Option<String>,
     /// The URL to start from (`http` or `https`, in scope).
     #[serde(default)]
     pub url: Option<String>,
@@ -721,6 +725,7 @@ impl Command for CrawlStart {
     ])
     .ascii_text()
     .args(&[
+        ArgHint::flag("ref").value_name("REF"),
         ArgHint::positional("url")
                 .redact(Redaction::Url).value_name("URL"),
         ArgHint::flag("from").value_name("FILTER"),

@@ -97,6 +97,10 @@ pub mod reasons {
     reason = "independent command-line switches, each a flag of the CLI"
 )]
 pub struct ScanStartArgs {
+    /// A caller reference for this job. Each originated request is charged
+    /// as its own Hallpass debit and can be verified with `jobs lookup`.
+    #[serde(default, rename = "ref")]
+    pub job_reference: Option<String>,
     /// What to scan: a flow (`412`, `@last`), a URL (the flows under that
     /// prefix), or a filter of `flows list`. Default: every in-scope flow.
     #[serde(default)]
@@ -659,6 +663,7 @@ impl Command for ScanStart {
     ])
     .ascii_text()
     .args(&[
+        ArgHint::flag("ref").value_name("REF"),
         ArgHint::positional("target")
                 .redact(Redaction::Url).value_name("FILTER|URL|FLOW"),
         ArgHint::flag("checks").value_name("IDS"),

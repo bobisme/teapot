@@ -202,6 +202,8 @@ pub const ALL: &[Describe] = &[
     // M4 (notes/m4-layout.md): each bone adds its lines directly under its own slot.
     // bn-19mi: jobs list|stop.
     CommandInfo::of::<jobs::JobsList>,
+    // bn-186x: referenced job Hallpass accounting.
+    CommandInfo::of::<jobs::JobsLookup>,
     CommandInfo::of::<jobs::JobsStop>,
     // bn-ybs6: sitemap show.
     CommandInfo::of::<sitemap::SitemapShow>,

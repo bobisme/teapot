@@ -47,6 +47,9 @@ Options:
           standard).
       --rate <PER_SEC>
           Requests a second to one host, at most `[jobs] rate`.
+      --ref <REF>
+          A caller reference for this job. Each originated request is charged
+          as its own Hallpass debit and can be verified with `jobs lookup`.
       --session <NAME|anon|none>
           `NAME`: scan as that session. `anon`: with no credentials. `none`:
           the requests as recorded. Default: the project default, else none.

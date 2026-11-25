@@ -41,6 +41,14 @@ expression: pretty(schema)
             "default": "get",
             "description": "`get` (default): only GET and HEAD are sent. `all`: every method,\nstate-changing ones included (level 2)."
           },
+          "ref": {
+            "default": null,
+            "description": "A caller reference for this comparison job. Each originated request\nis its own Hallpass debit, verified with `jobs lookup`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "reference": {
             "default": null,
             "description": "The session the references are sent as. Default: the session each\nflow was recorded with (a flow with none is skipped).",

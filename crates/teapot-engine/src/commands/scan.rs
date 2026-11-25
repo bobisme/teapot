@@ -1042,6 +1042,9 @@ fn finish(
     if let Some(s) = &chosen.reference {
         spec = spec.session(s.as_str());
     }
+    if let Some(reference) = &args.job_reference {
+        spec = spec.reference(ctx.project_id.to_string(), reference);
+    }
     Ok(Prepared {
         report: report.clone(),
         job: ScanJob {
@@ -1885,6 +1888,11 @@ mod tests {
             counters: teapot_store::jobs::JobCounters::default(),
             end_reason: None,
             result: None,
+            reference: None,
+            accounting: None,
+            pass_path: None,
+            charges: Vec::new(),
+            charge_next: 0,
         };
         for checked in [0, 1] {
             let mut report = empty(&row);

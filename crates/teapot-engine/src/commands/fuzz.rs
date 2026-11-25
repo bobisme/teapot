@@ -920,6 +920,9 @@ async fn prepare(ctx: &EngineCtx, args: &FuzzStartArgs) -> Result<Prepared, Comm
     if let Some(secs) = args.max_time {
         spec = spec.max_time(Duration::from_secs(secs));
     }
+    if let Some(reference) = &args.job_reference {
+        spec = spec.reference(ctx.project_id.to_string(), reference);
+    }
     // bn-2b2e: `--preset content` builds `positions` and `lists` in `content_inputs`.
     // bn-2ouu: `--macro NAME --step N` runs the earlier steps before the job.
     Ok(Prepared {
@@ -1095,6 +1098,9 @@ fn prepare_macro(
     }
     if let Some(secs) = args.max_time {
         spec = spec.max_time(Duration::from_secs(secs));
+    }
+    if let Some(reference) = &args.job_reference {
+        spec = spec.reference(ctx.project_id.to_string(), reference);
     }
     let listed = format!("{} {}", clip(&method), clip(&path));
     Ok(Prepared {

@@ -29,6 +29,23 @@ ALTER TABLE ws_messages ADD COLUMN received_stream_from INTEGER
 CREATE INDEX ws_messages_received_hash ON ws_messages (received_hash)
     WHERE received_hash IS NOT NULL;
 
+-- bn-186x: caller-attributed jobs. A reference is unique in one project;
+-- each actual originated request is a separate Hallpass debit recorded in
+-- `charges` before that request can be dialled. Old and unreferenced jobs
+-- keep all five columns at their defaults.
+ALTER TABLE jobs ADD COLUMN reference TEXT
+    CHECK (reference IS NULL OR length(reference) BETWEEN 1 AND 128);
+ALTER TABLE jobs ADD COLUMN accounting TEXT
+    CHECK (accounting IS NULL OR accounting IN ('dedicated', 'no-pass', 'not-metered'));
+ALTER TABLE jobs ADD COLUMN pass_path TEXT;
+ALTER TABLE jobs ADD COLUMN charges TEXT NOT NULL DEFAULT '[]'
+    CHECK (json_valid(charges) AND json_type(charges) = 'array');
+ALTER TABLE jobs ADD COLUMN charge_next INTEGER NOT NULL DEFAULT 0
+    -- Exclusive high-water. The largest admissible ordinal is one less
+    -- than SQLite's signed INTEGER maximum.
+    CHECK (charge_next BETWEEN 0 AND 9223372036854775807);
+CREATE UNIQUE INDEX jobs_reference ON jobs (reference) WHERE reference IS NOT NULL;
+
 -- Private credential state shared by sessions. Cookies and client hints
 -- are JSON objects keyed by cookie or header name. Times are Unix nanos.
 CREATE TABLE clearances (

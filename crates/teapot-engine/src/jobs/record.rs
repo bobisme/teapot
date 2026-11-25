@@ -48,7 +48,7 @@ use std::time::Duration;
 // dependency of its own.
 use teapot_store::annotate::Connection;
 use teapot_store::budget::{CaptureHandle, CaptureState};
-use teapot_store::jobs::{self as rows, JobCounters, JobEnd, NewJob};
+use teapot_store::jobs::{self as rows, JobCharge, JobCounters, JobEnd, NewJob};
 use teapot_store::project::ProjectDir;
 use time::OffsetDateTime;
 
@@ -63,6 +63,20 @@ pub enum RecordOp {
         id: u64,
         /// Its counters now.
         counters: JobCounters,
+    },
+    /// One referenced job debit, durable before its request may dial.
+    Charge {
+        /// The job.
+        id: u64,
+        /// What Hallpass recorded.
+        charge: JobCharge,
+    },
+    /// Advances the exclusive ordinal high-water before a debit starts.
+    ChargeAttempt {
+        /// The job.
+        id: u64,
+        /// The first ordinal not yet attempted.
+        next: u64,
     },
     /// The end: state, reason, result, final counters. Written once.
     Finish {
@@ -292,6 +306,8 @@ fn apply_trip(ops: Vec<(RecordOp, Option<RowAck>)>, capture: &CaptureHandle, fai
         .map(|op| match op {
             RecordOp::Start(_) => "start",
             RecordOp::Counters { .. } => "counters",
+            RecordOp::Charge { .. } => "charge",
+            RecordOp::ChargeAttempt { .. } => "charge-attempt",
             RecordOp::Finish { .. } => "end",
         })
         .collect();
@@ -326,6 +342,8 @@ pub fn apply(conn: &Connection, op: &RecordOp) -> Result<(), rows::JobsError> {
     match op {
         RecordOp::Start(job) => rows::insert(conn, job),
         RecordOp::Counters { id, counters } => rows::record_counters(conn, *id, counters).map(drop),
+        RecordOp::Charge { id, charge } => rows::charge(conn, *id, charge),
+        RecordOp::ChargeAttempt { id, next } => rows::charge_attempt(conn, *id, *next),
         RecordOp::Finish { id, end } => rows::finish(conn, *id, end).map(drop),
     }
 }
@@ -377,6 +395,10 @@ pub struct MemoryRow {
     pub counters: JobCounters,
     /// The end, once written.
     pub end: Option<JobEnd>,
+    /// Dedicated debits, in write order.
+    pub charges: Vec<JobCharge>,
+    /// Exclusive high-water of debit ordinals attempted.
+    pub charge_next: u64,
 }
 
 impl MemoryRow {
@@ -454,6 +476,8 @@ impl JobRecords for MemoryRecords {
                         job: *job,
                         counters: JobCounters::default(),
                         end: None,
+                        charges: Vec::new(),
+                        charge_next: 0,
                     },
                 )
                 .is_none()
@@ -461,6 +485,20 @@ impl JobRecords for MemoryRecords {
             RecordOp::Counters { id, counters } => match rows.get_mut(&id) {
                 Some(row) if row.end.is_none() => {
                     row.counters = counters;
+                    true
+                }
+                _ => false,
+            },
+            RecordOp::Charge { id, charge } => match rows.get_mut(&id) {
+                Some(row) if row.job.reference.is_some() => {
+                    row.charges.push(charge);
+                    true
+                }
+                _ => false,
+            },
+            RecordOp::ChargeAttempt { id, next } => match rows.get_mut(&id) {
+                Some(row) if row.job.reference.is_some() => {
+                    row.charge_next = row.charge_next.max(next);
                     true
                 }
                 _ => false,

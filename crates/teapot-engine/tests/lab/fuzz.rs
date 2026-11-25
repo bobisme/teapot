@@ -630,6 +630,9 @@ async fn fuzz(cx: &Cx, ctl: &Ctl, plan: &Plan, max_requests: u64) -> (u64, RunOu
                     pass: None,
                     max_requests: None,
                     max_time: None,
+                    reference: None,
+                    accounting: None,
+                    pass_path: None,
                 },
             )
             .expect("the job row");

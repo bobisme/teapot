@@ -109,6 +109,14 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "ref": {
+            "default": null,
+            "description": "A caller reference for this job. Each originated request is charged\nas its own Hallpass debit and can be verified with `jobs lookup`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "session": {
             "default": null,
             "description": "`NAME`: scan as that session. `anon`: with no credentials. `none`:\nthe requests as recorded. Default: the project default, else none.",

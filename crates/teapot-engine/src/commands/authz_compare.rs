@@ -222,7 +222,7 @@ fn start_error(e: &StartError) -> CommandError {
     error
 }
 
-fn spec(args: &AuthzCompareArgs, p: &Planned) -> JobSpec {
+fn spec(ctx: &EngineCtx, args: &AuthzCompareArgs, p: &Planned) -> JobSpec {
     let mut spec = JobSpec::new(
         JOB_KIND,
         json!({
@@ -236,6 +236,9 @@ fn spec(args: &AuthzCompareArgs, p: &Planned) -> JobSpec {
     );
     if let Some(n) = args.max_requests {
         spec = spec.max_requests(n);
+    }
+    if let Some(reference) = &args.job_reference {
+        spec = spec.reference(ctx.project_id.to_string(), reference);
     }
     spec
 }
@@ -554,7 +557,7 @@ async fn compare(
     let cx = Cx::current().ok_or_else(|| {
         CommandError::system(reason::INTERNAL, "authz compare has no runtime context")
     })?;
-    let job_spec = spec(&args, &planned);
+    let job_spec = spec(ctx, &args, &planned);
     let Planned {
         candidates,
         selection,

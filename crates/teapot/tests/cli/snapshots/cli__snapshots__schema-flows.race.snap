@@ -39,6 +39,14 @@ expression: pretty(schema)
             "description": "Say the action should succeed once: more than one success is then a\n`race.condition` finding.",
             "type": "boolean"
           },
+          "ref": {
+            "default": null,
+            "description": "A caller reference for this race job. Each race member and earlier\nmacro step is its own Hallpass debit, verified with `jobs lookup`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "session": {
             "default": null,
             "description": "`NAME`: send as that session. `anon`: with no credentials. `none`:\nthe request as recorded. Default: the project default, else none.",

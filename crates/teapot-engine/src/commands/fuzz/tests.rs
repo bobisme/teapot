@@ -133,6 +133,11 @@ fn row(state: &str, reason: Option<&str>) -> JobRow {
         },
         end_reason: reason.map(str::to_owned),
         result: None,
+        reference: None,
+        accounting: None,
+        pass_path: None,
+        charges: Vec::new(),
+        charge_next: 0,
     }
 }
 

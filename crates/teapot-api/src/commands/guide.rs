@@ -855,13 +855,18 @@ pub const TOPICS: &[Topic] = &[
             ),
             step(
                 "Crawl as a session; the job id comes back at once",
-                "teapot crawl start https://app.example.test/ --mode http --session alice --max-requests 500",
+                "teapot crawl start https://app.example.test/ --mode http --session alice --max-requests 500 --ref guide-crawl",
             ),
             step(
                 "Its progress: pages, frontier, shapes, refused, avoided, units",
                 "teapot crawl status --json",
             ),
             step("Stop it", "teapot crawl stop"),
+            // bn-186x: referenced job accounting.
+            step(
+                "Verify every Hallpass debit the referenced crawl made, including charged, used and unused units",
+                "teapot jobs lookup guide-crawl",
+            ),
             step("What it found", "teapot sitemap show app.example.test"),
             // bn-3572, bn-2jcp: the mode guess.
             step(

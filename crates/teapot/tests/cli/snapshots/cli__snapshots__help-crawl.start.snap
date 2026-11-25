@@ -27,6 +27,8 @@ Options:
       --rate <PER_SEC>            Requests a second to one host, at most `[jobs] rate`. The crawl is
                                   sequential (one request at a time), so this is a ceiling, not a
                                   concurrency.
+      --ref <REF>                 A caller reference for this job. Each originated request is charged
+                                  as its own Hallpass debit and can be verified with `jobs lookup`.
       --robots <list|follow>      `list` (default `[crawl] robots`): `robots.txt` Disallow paths are
                                   listed, not fetched; `follow`: fetched. Never obeyed as a rule. [possible values: list, follow]
       --session <NAME|anon|none>  `NAME`: crawl as that session. `anon`: no credentials. `none`: no

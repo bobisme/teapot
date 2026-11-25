@@ -367,6 +367,7 @@ type Sender = SessionSend<ScriptedResolver, Wire>;
 struct Ctl {
     sender: Sender,
     jobs: Jobs,
+    records: Arc<MemoryRecords>,
     stop: StopController,
     allocator: Allocator,
     wire: Wire,
@@ -382,6 +383,17 @@ impl Ctl {
             .start(cx, JobSpec::new(JOB_KIND, json!({})))
             .await
             .expect("start the race job")
+    }
+
+    async fn referenced_job(&self, cx: &Cx, reference: &str) -> JobHandle {
+        self.jobs
+            .start(
+                cx,
+                JobSpec::new(JOB_KIND, json!({}))
+                    .reference("0123456789abcdef0123456789abcdef", reference),
+            )
+            .await
+            .expect("start the referenced race job")
     }
 }
 
@@ -531,6 +543,7 @@ where
             let ctl = Ctl {
                 sender: sender.clone(),
                 jobs,
+                records,
                 stop,
                 allocator: allocator.clone(),
                 wire,
@@ -854,6 +867,130 @@ fn with_19_units_left_a_race_of_20_is_refused_and_nothing_reaches_the_peer() {
     assert_eq!(dials, 19);
     assert_eq!(peer.accepted(), 19);
     assert_eq!(ran.left, Some(0));
+}
+
+#[test]
+fn a_referenced_race_commits_every_member_as_one_admitted_batch() {
+    let ran = run(
+        31,
+        Opts {
+            ceiling: Some(3),
+            ..Opts::peer(Peer::http(HttpPeer::new().respond(OK)))
+        },
+        |cx, ctl| async move {
+            let job = ctl.referenced_job(&cx, "atomic-three").await;
+            let id = job.id().0;
+            let result = race(
+                &cx,
+                &ctl.sender,
+                &ctl.allocator,
+                &job.job_ref(),
+                RaceSpec::copies(&post(POST_TARGET), 3, "referenced race"),
+            )
+            .await
+            .expect("the complete referenced batch is admitted");
+            drop(job.finish(json!({})));
+            let row = ctl.records.get(id).expect("job row");
+            (result, row, ctl.wire.dials.load(Ordering::SeqCst))
+        },
+    );
+    let (result, row, dials) = ran.out;
+    assert_eq!(result.released, 3);
+    assert_eq!(dials, 3);
+    assert_eq!(row.charge_next, 3);
+    assert_eq!(row.charges.len(), 3);
+    assert_eq!(
+        row.charges
+            .iter()
+            .map(|charge| charge.n)
+            .collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+    assert!(
+        row.charges
+            .windows(2)
+            .all(|pair| pair[1].seq == pair[0].seq + 1),
+        "one atomic batch owns a contiguous logical sequence range: {:?}",
+        row.charges
+    );
+    assert_eq!(ran.left, Some(0));
+}
+
+#[test]
+fn a_referenced_race_over_the_ceiling_charges_zero_and_dials_nothing() {
+    let ran = run(
+        32,
+        Opts {
+            ceiling: Some(2),
+            ..Opts::peer(Peer::http(HttpPeer::new().respond(OK)))
+        },
+        |cx, ctl| async move {
+            let job = ctl.referenced_job(&cx, "atomic-refused").await;
+            let id = job.id().0;
+            let refused = race(
+                &cx,
+                &ctl.sender,
+                &ctl.allocator,
+                &job.job_ref(),
+                RaceSpec::copies(&post(POST_TARGET), 3, "referenced race"),
+            )
+            .await
+            .expect_err("the whole referenced batch is refused");
+            drop(job.finish(json!({})));
+            let row = ctl.records.get(id).expect("job row");
+            let peer = ctl.peer.expect("peer");
+            peer.assert_untouched();
+            ctl.net.assert_no_dials();
+            (refused, row, ctl.wire.dials.load(Ordering::SeqCst))
+        },
+    );
+    let (refused, row, dials) = ran.out;
+    assert!(matches!(refused, RaceError::Units { .. }), "{refused:?}");
+    assert_eq!(dials, 0);
+    assert_eq!(
+        row.charge_next, 3,
+        "the durable recovery bound covers the attempted batch"
+    );
+    assert!(
+        row.charges.is_empty(),
+        "an atomic refusal records no paid prefix"
+    );
+    assert_eq!(ran.left, Some(2));
+}
+
+#[test]
+fn a_referenced_race_rejected_by_group_admission_never_reaches_hallpass() {
+    let ran = run(
+        33,
+        Opts {
+            ceiling: Some(3),
+            limits: JobLimits {
+                max_requests: 2,
+                ..JobLimits::default()
+            },
+            ..Opts::peer(Peer::http(HttpPeer::new().respond(OK)))
+        },
+        |cx, ctl| async move {
+            let job = ctl.referenced_job(&cx, "admission-refused").await;
+            let id = job.id().0;
+            let refused = race(
+                &cx,
+                &ctl.sender,
+                &ctl.allocator,
+                &job.job_ref(),
+                RaceSpec::copies(&post(POST_TARGET), 3, "referenced race"),
+            )
+            .await
+            .expect_err("the group cannot be admitted");
+            drop(job.finish(json!({})));
+            (refused, ctl.records.get(id).expect("job row"))
+        },
+    );
+    let (refused, row) = ran.out;
+    assert!(matches!(refused, RaceError::Group(_)), "{refused:?}");
+    assert_eq!(row.charge_next, 0);
+    assert_eq!(row.charges.len(), 0);
+    assert_eq!(ran.left, Some(3));
 }
 
 #[test]
