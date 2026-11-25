@@ -97,6 +97,9 @@ pub enum Collection {
 pub struct DeleteReport {
     /// Flow rows deleted.
     pub flows: u64,
+    /// Surviving children whose parent was cleared, or `None` if the
+    /// bounded change set would be too large and subscribers must reload.
+    pub affected_children: Option<Vec<FlowId>>,
     /// The collection after.
     pub collection: Collection,
 }
@@ -159,9 +162,31 @@ pub fn delete_flows(
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
-    let flows = {
+    let (flows, affected_children) = {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         check(&tx, &ids)?;
+        let mut children = Some(Vec::new());
+        {
+            let mut query = tx.prepare_cached("SELECT id FROM flows WHERE parent = ?1")?;
+            for id in &ids {
+                let rowid = i64::try_from(id.0).map_err(|_| DeleteError::NoSuchFlow(*id))?;
+                let rows = query.query_map([rowid], |row| row.get::<_, i64>(0))?;
+                for row in rows {
+                    if let Some(child) = FlowId::from_rowid(row?)
+                        && ids.binary_search(&child).is_err()
+                        && let Some(found) = &mut children
+                    {
+                        found.push(child);
+                        if ids.len() + found.len() > DELETE_MAX {
+                            children = None;
+                        }
+                    }
+                }
+                if children.is_none() {
+                    break;
+                }
+            }
+        }
         let mut deleted = 0u64;
         {
             let mut delete = tx.prepare_cached("DELETE FROM flows WHERE id = ?1")?;
@@ -171,12 +196,16 @@ pub fn delete_flows(
             }
         }
         tx.commit()?;
-        deleted
+        (deleted, children)
     };
     let collection = store.map_or(Collection::Unavailable, |store| {
         collect(conn, store, gate, gc_rows.max(1))
     });
-    Ok(DeleteReport { flows, collection })
+    Ok(DeleteReport {
+        flows,
+        affected_children,
+        collection,
+    })
 }
 
 /// Collection passes until one finds fewer rows than the batch.
@@ -388,7 +417,8 @@ mod tests {
         f.conn
             .execute("UPDATE flows SET parent = 1 WHERE id = 2", [])
             .expect("parent");
-        f.delete(&[1]).expect("delete");
+        let report = f.delete(&[1]).expect("delete");
+        assert_eq!(report.affected_children, Some(vec![FlowId(2)]));
         let parent: Option<i64> = f
             .conn
             .query_row("SELECT parent FROM flows WHERE id = 2", [], |r| r.get(0))

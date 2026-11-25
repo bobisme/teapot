@@ -1230,6 +1230,7 @@ impl SitemapSink for Sender {
         let job = WriterJob::new(move |conn: &mut Connection, _| {
             // The follower may have stopped waiting; that is fine.
             let _ = reply.try_send(work.run(conn));
+            crate::writer::WriterJobOutcome::no_flow_change(())
         });
         match self.shared.request(Control::Job(job)) {
             Ok(()) => Ok(rx),

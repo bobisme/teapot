@@ -2053,7 +2053,7 @@ fn a_reference_waits_for_the_writer_and_errors_past_the_bound_instead_of_answeri
     let (release, held) = mpsc::channel::<()>();
     project
         .writer
-        .request_job(WriterJob::new(move |_, _| {
+        .request_job(WriterJob::no_flow_change(move |_, _| {
             let _ = started_tx.send(());
             let _ = held.recv();
         }))

@@ -1360,6 +1360,35 @@ fn test_scope() -> teapot_core::scope::Scope {
     scope
 }
 
+#[test]
+fn individual_filter_lookup_agrees_with_paged_queries() {
+    let world = world(0x51a7, 40, 10);
+    let mut reader = world.reader();
+    reader.set_scope(Arc::new(test_scope()));
+    for src in [
+        "",
+        "tag:todo",
+        "state:live",
+        "status:200",
+        "in:scope",
+        "has:finding",
+        "body:hello",
+        "host:example.com",
+    ] {
+        let filter = parse(src);
+        let listed: HashSet<_> = all_ids(&reader, &filter, Order::OldestFirst)
+            .into_iter()
+            .collect();
+        for (id, _) in &world.flows {
+            assert_eq!(
+                reader.matches_id(*id, &filter).expect("lookup"),
+                listed.contains(id),
+                "{src}, {id}"
+            );
+        }
+    }
+}
+
 impl World {
     /// The evaluator's answer with `scope`, ascending.
     fn want_in(&self, filter: &Filter, scope: &teapot_core::scope::Scope) -> Vec<FlowId> {

@@ -901,6 +901,15 @@ struct Outbox {
 }
 
 impl Outbox {
+    fn drop_item(&mut self) {
+        self.dropped = self.dropped.saturating_add(1);
+        // A dropped item may be the only output from a command that then
+        // waits indefinitely. Wake the pump even when no frame was queued.
+        if let Some(waker) = self.waker.take() {
+            waker.wake();
+        }
+    }
+
     fn push(&mut self, frame: Vec<u8>) {
         self.bytes += frame.len();
         self.frames.push_back(frame);
@@ -944,12 +953,12 @@ impl ItemSink for SocketSink {
         let mut out = self.outbox.lock().unwrap_or_else(PoisonError::into_inner);
         let Ok(frame) = frame else {
             // An item too large for a frame is dropped and reported as a gap.
-            out.dropped += 1;
+            out.drop_item();
             return Ok(());
         };
         // Room for the item and a gap frame in front of it.
         if out.frames.len() + 2 > out.max_items || out.bytes + frame.len() > out.max_bytes {
-            out.dropped += 1;
+            out.drop_item();
             return Ok(());
         }
         out.flush_gap();
@@ -1092,6 +1101,12 @@ fn pump<W: AsyncWrite + Unpin>(
     loop {
         if writing.is_none() {
             let mut out = outbox.lock().unwrap_or_else(PoisonError::into_inner);
+            // A producer may overflow once and then remain idle forever.
+            // Report those drops after the already-queued frames drain,
+            // without waiting for another item or the command to finish.
+            if out.frames.is_empty() {
+                out.flush_gap();
+            }
             let next = out.frames.pop_front();
             if let Some(frame) = &next {
                 out.bytes -= frame.len();

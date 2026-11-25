@@ -51,6 +51,11 @@ expression: pretty(schema)
               "string",
               "null"
             ]
+          },
+          "watch_changes": {
+            "default": false,
+            "description": "Internal TUI subscription: send a ready barrier and current-row changes.",
+            "type": "boolean"
           }
         },
         "type": "object"
@@ -537,6 +542,73 @@ expression: pretty(schema)
             },
             "required": [
               "item"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The subscriber is registered; snapshot pages may now begin.",
+            "properties": {
+              "item": {
+                "const": "ready",
+                "type": "string"
+              },
+              "watermark": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "item",
+              "watermark"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A committed change; re-read the flow to obtain its current row.",
+            "properties": {
+              "flow": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "item": {
+                "const": "change",
+                "type": "string"
+              },
+              "seq": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "item",
+              "seq",
+              "flow"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The writer has passed the named attach fence.",
+            "properties": {
+              "item": {
+                "const": "fence",
+                "type": "string"
+              },
+              "seq": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "token": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "item",
+              "seq",
+              "token"
             ],
             "type": "object"
           }

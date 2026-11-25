@@ -12,14 +12,11 @@
 //!   first item is this TUI's client ID (`tui-1`); the engine forgets the
 //!   client when that request ends, so a TUI that quits or dies is gone
 //!   from `teapot clients list` at once.
-//! - **the flow stream**: a thread that reloads the view store with the
-//!   newest rows (`flows list`, the [`Snapshot`]) and follows `flows tail
-//!   --since` into the bridge's [`Feed`]. A gap frame from the socket (the
-//!   engine dropped items for this slow reader) reloads the store through
-//!   the snapshot ([`Feed::gap`]); a dropped connection reconnects, reloads
-//!   and follows again from [`Feed::resume_since`]. It asks for intercept
-//!   notices (`--intercept`, bn-s1oc), so a paused flow is a row at once and
-//!   the queue is read again on each pause and release ([`Feed::intercept`]).
+//! - **the flow stream**: subscribes before paging the newest 100,000 rows,
+//!   queues bounded committed change keys, re-reads those keys in batches,
+//!   and waits for a writer-ordered fence before reporting the load complete.
+//!   A stream gap, full queue, disconnect or filter change restarts the load.
+//!   Intercept notices still signal the queue to be re-read.
 //! - **the selection**: [`Selection`], a latest-wins slot a thread publishes
 //!   with `clients select`, so `@sel` names what this TUI has selected.
 //! - **commands**: [`AttachedClient`], a [`CommandClient`] that opens one
@@ -38,11 +35,13 @@
 //!
 //! Owner: bn-1nb.
 
+use std::collections::{BTreeSet, HashMap};
+#[cfg(test)]
 use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -50,7 +49,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use teapot_api::commands::clients::{self as clients_api, Attached};
-use teapot_api::commands::flows::{FlowRow, FlowsListed, FlowsTailArgs, TailGap};
+use teapot_api::commands::flows::{FlowRow, FlowsListed, FlowsTailArgs};
 use teapot_api::registry::{
     ClientKind, CommandError, Confirmation, Envelope, ItemSink, NoItems, StreamClosed,
 };
@@ -61,6 +60,7 @@ use teapot_api::socket::protocol::Hello;
 
 use super::App;
 use super::client::{Call, Cancel, CommandClient};
+#[cfg(test)]
 use crate::bridge::store::is_final;
 use crate::bridge::{Feed, Snapshot};
 
@@ -70,7 +70,7 @@ pub const ATTACH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The most rows the store is reloaded with (`flows list` pages of
 /// [`teapot_api::commands::flows::MAX_LIST_LIMIT`]).
-pub const SNAPSHOT_ROWS: usize = 10_000;
+pub const SNAPSHOT_ROWS: usize = 100_000;
 
 /// How long the flow stream waits before it reconnects.
 const RECONNECT: Duration = Duration::from_millis(250);
@@ -92,6 +92,33 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    /// Register the stream before the handshake so detach can interrupt it.
+    fn dial_registered(
+        &self,
+        plug: &Plug,
+        restart: &AtomicBool,
+    ) -> Result<Connection, CommandError> {
+        let stream = UnixStream::connect(&self.socket).map_err(|source| {
+            CommandError::from(ClientError::Connect {
+                path: self.socket.clone(),
+                source,
+            })
+        })?;
+        let handle = stream
+            .try_clone()
+            .map_err(|e| CommandError::from(ClientError::Io(e)))?;
+        plug.set(handle);
+        if restart.load(Ordering::Relaxed) {
+            plug.kick();
+        }
+        let hello = Hello::new(ClientKind::Tui, Some(self.project.to_string()));
+        let conn = Connection::handshake(stream, &self.socket, &hello, &ClientConfig::default())
+            .map_err(CommandError::from)?;
+        check_welcome(conn.welcome(), &self.project, Some(&self.instance))
+            .map_err(|e| CommandError::from(ClientError::Handshake(e)))?;
+        Ok(conn)
+    }
+
     /// A new handshaken connection as the TUI, and a second handle on its
     /// stream, to shut it down from another thread.
     ///
@@ -377,7 +404,7 @@ impl Selection {
     }
 
     /// The publishing thread's loop.
-    fn publish_loop(&self, endpoint: &Endpoint, client: &str) {
+    fn publish_loop(&self, endpoint: &Endpoint, client: &str, stop: &AtomicBool, plug: &Plug) {
         loop {
             let (flow, version) = {
                 let slot = self
@@ -392,12 +419,14 @@ impl Selection {
                 }
                 (slot.flow, slot.version)
             };
-            let sent = endpoint.call(
-                clients_api::SELECT,
-                &json!({"id": client, "flow": flow}),
-                Confirmation::None,
-                &mut NoItems,
-            );
+            let sent = endpoint.dial_registered(plug, stop).and_then(|mut conn| {
+                conn.call(
+                    clients_api::SELECT,
+                    &json!({"id": client, "flow": flow}),
+                    Confirmation::None,
+                    &mut NoItems,
+                )
+            });
             if let Err(e) = &sent {
                 tracing::warn!(error = %e, "the selection was not published");
             }
@@ -454,6 +483,7 @@ pub struct TailFilter {
     text: Arc<Mutex<Option<String>>>,
     restart: Arc<AtomicBool>,
     plug: Arc<Plug>,
+    page_plug: Arc<Plug>,
 }
 
 impl TailFilter {
@@ -470,6 +500,7 @@ impl TailFilter {
         }
         self.restart.store(true, Ordering::Relaxed);
         self.plug.kick();
+        self.page_plug.kick();
     }
 
     /// The text followed now.
@@ -500,14 +531,17 @@ impl ItemSink for FirstItem {
 /// Flow IDs already in the view store, so a reload and the tail never put a
 /// flow there twice. Bounded: the oldest are forgotten first.
 #[derive(Debug, Default)]
+#[cfg(test)]
 struct Seen {
     ids: HashSet<u64>,
     order: VecDeque<u64>,
 }
 
 /// The most IDs [`Seen`] keeps.
+#[cfg(test)]
 const SEEN_MAX: usize = 2 * SNAPSHOT_ROWS;
 
+#[cfg(test)]
 impl Seen {
     /// Only finished rows count as seen: a row still live or paused is
     /// provisional in the store, and its finished row from the tail must
@@ -535,25 +569,12 @@ impl Seen {
     }
 }
 
+#[cfg(test)]
 type SharedSeen = Arc<Mutex<Seen>>;
-
-/// The snapshot the feed reloads through on a gap: [`SocketSnapshot`],
-/// remembering what it loaded.
-struct TrackedSnapshot {
-    inner: SocketSnapshot,
-    seen: SharedSeen,
-}
-
-impl Snapshot for TrackedSnapshot {
-    fn newest(&self, limit: usize) -> Result<Vec<FlowRow>, CommandError> {
-        let rows = self.inner.newest(limit)?;
-        lock(&self.seen).reset(&rows);
-        Ok(rows)
-    }
-}
 
 /// Reloads the store from the engine, with no flow item or intercept notice
 /// committed in between (the tail's sink waits for the lock).
+#[cfg(test)]
 fn reconcile(feed: &Feed, snapshot: &dyn Snapshot, seen: &Mutex<Seen>) -> Result<(), CommandError> {
     let mut seen = lock(seen);
     let rows = snapshot.newest(SNAPSHOT_ROWS)?;
@@ -570,11 +591,13 @@ fn reconcile(feed: &Feed, snapshot: &dyn Snapshot, seen: &Mutex<Seen>) -> Result
 /// is: an intercept notice too, or a reload that read the engine before a
 /// flow was paused and replaced the store after its notice put the paused
 /// row there would drop the row (bn-1mdh).
+#[cfg(test)]
 struct Follow {
     feed: Feed,
     seen: SharedSeen,
 }
 
+#[cfg(test)]
 impl ItemSink for Follow {
     fn send(&mut self, item: Value) -> Result<(), StreamClosed> {
         let kind = item.get("item").and_then(Value::as_str);
@@ -612,8 +635,61 @@ pub struct Attachment {
     filter: TailFilter,
     stop: Arc<AtomicBool>,
     feed: Feed,
-    plugs: [Arc<Plug>; 2],
+    plugs: [Arc<Plug>; 5],
     threads: Vec<JoinHandle<()>>,
+}
+
+/// Owns every resource acquired during startup until Attachment takes over.
+struct Starting {
+    stop: Arc<AtomicBool>,
+    feed: Feed,
+    selection: Selection,
+    plugs: [Arc<Plug>; 5],
+    threads: Vec<JoinHandle<()>>,
+    armed: bool,
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.stop.store(true, Ordering::Relaxed);
+        self.feed.close();
+        self.selection.close();
+        for plug in &self.plugs {
+            plug.pull();
+        }
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn verify_attach_capability(endpoint: &Endpoint) -> Result<(), CommandError> {
+    let capability = endpoint.call(
+        "flows.list",
+        &json!({"fence": teapot_api::commands::flows::ATTACH_CAPABILITY}),
+        Confirmation::None,
+        &mut NoItems,
+    );
+    match capability {
+        Ok(reply)
+            if reply
+                .advice
+                .iter()
+                .any(|advice| advice.kind == "attach-protocol-v1") =>
+        {
+            Ok(())
+        }
+        Err(error) if error.reason() != teapot_api::registry::reason::INVALID_ARGUMENTS => {
+            Err(error)
+        }
+        _ => Err(CommandError::system(
+            "attach-protocol-unsupported",
+            "the engine does not support bounded TUI attach; restart it with the same teapot build",
+        )),
+    }
 }
 
 impl Attachment {
@@ -640,16 +716,25 @@ impl Attachment {
         feed: Feed,
         filter: Option<String>,
     ) -> Result<Self, CommandError> {
+        verify_attach_capability(&endpoint)?;
         let stop = Arc::new(AtomicBool::new(false));
-        let plugs = [Arc::new(Plug::default()), Arc::new(Plug::default())];
-        let mut threads = Vec::new();
+        let plugs: [Arc<Plug>; 5] = std::array::from_fn(|_| Arc::new(Plug::default()));
+        let selection = Selection::default();
+        let mut starting = Starting {
+            stop: Arc::clone(&stop),
+            feed: feed.clone(),
+            selection: selection.clone(),
+            plugs: plugs.clone(),
+            threads: Vec::new(),
+            armed: true,
+        };
 
         // The registration.
         let (mut conn, handle) = endpoint.dial()?;
         plugs[0].set(handle);
         let (tx, rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel::<Result<Envelope, CommandError>>();
-        threads.push(spawn("teapot-tui-attach", move || {
+        starting.threads.push(spawn("teapot-tui-attach", move || {
             let result = conn.call(
                 clients_api::ATTACH,
                 &json!({}),
@@ -674,13 +759,19 @@ impl Attachment {
             .client;
 
         // The selection.
-        let selection = Selection::default();
         {
-            let (selection, endpoint, client) =
-                (selection.clone(), endpoint.clone(), client.clone());
-            threads.push(spawn("teapot-tui-selection", move || {
-                selection.publish_loop(&endpoint, &client);
-            })?);
+            let (selection, endpoint, client, stop, plug) = (
+                selection.clone(),
+                endpoint.clone(),
+                client.clone(),
+                Arc::clone(&stop),
+                Arc::clone(&plugs[3]),
+            );
+            starting
+                .threads
+                .push(spawn("teapot-tui-selection", move || {
+                    selection.publish_loop(&endpoint, &client, &stop, &plug);
+                })?);
         }
 
         // The flows, under the applied filter.
@@ -688,24 +779,20 @@ impl Attachment {
             text: Arc::new(Mutex::new(filter.filter(|t| !t.trim().is_empty()))),
             restart: Arc::default(),
             plug: Arc::clone(&plugs[1]),
+            page_plug: Arc::clone(&plugs[2]),
         };
-        let seen = SharedSeen::default();
         {
-            let (endpoint, feed, stop, filter, seen) = (
+            let (endpoint, feed, stop, filter, plug) = (
                 endpoint.clone(),
                 feed.clone(),
                 Arc::clone(&stop),
                 filter.clone(),
-                Arc::clone(&seen),
+                Arc::clone(&plugs[4]),
             );
-            threads.push(spawn("teapot-tui-scope", move || {
-                watch_scope(&endpoint, &feed, &stop, &filter, &seen);
+            starting.threads.push(spawn("teapot-tui-scope", move || {
+                watch_scope(&endpoint, &feed, &stop, &filter, &plug);
             })?);
         }
-        feed.set_snapshot(TrackedSnapshot {
-            inner: SocketSnapshot::filtered(endpoint.clone(), filter.clone()),
-            seen: Arc::clone(&seen),
-        });
         {
             let (endpoint, feed, stop, filter) = (
                 endpoint.clone(),
@@ -713,11 +800,13 @@ impl Attachment {
                 Arc::clone(&stop),
                 filter.clone(),
             );
-            threads.push(spawn("teapot-tui-flows", move || {
-                follow(&endpoint, &feed, &stop, &filter, &seen);
+            starting.threads.push(spawn("teapot-tui-flows", move || {
+                follow(&endpoint, &feed, &stop, &filter);
             })?);
         }
         tracing::info!(client = %client, socket = %endpoint.socket.display(), "attached");
+        let threads = std::mem::take(&mut starting.threads);
+        starting.armed = false;
         Ok(Self {
             endpoint,
             client,
@@ -801,22 +890,24 @@ fn watch_scope(
     feed: &Feed,
     stop: &AtomicBool,
     filter: &TailFilter,
-    seen: &Mutex<Seen>,
+    plug: &Plug,
 ) {
-    let snapshot = SocketSnapshot::filtered(endpoint.clone(), filter.clone());
     let mut last: Option<Value> = None;
     while !stop.load(Ordering::Relaxed) && !feed.is_closed() {
         let now = endpoint
-            .call("scope.list", &json!({}), Confirmation::None, &mut NoItems)
+            .dial_registered(plug, stop)
+            .and_then(|mut conn| {
+                conn.call("scope.list", &json!({}), Confirmation::None, &mut NoItems)
+            })
             .ok()
             .map(|e| e.value);
         if let Some(now) = now {
             // The first look reloads too: the scope may have changed since
             // the flow stream's first reload.
-            if last.as_ref().is_none_or(|before| *before != now)
-                && let Err(e) = reconcile(feed, &snapshot, seen)
-            {
-                tracing::warn!(error = %e, "the flow view was not reloaded after a scope change");
+            if last.as_ref().is_none_or(|before| *before != now) {
+                filter.restart.store(true, Ordering::Relaxed);
+                filter.plug.kick();
+                filter.page_plug.kick();
             }
             last = Some(now);
         }
@@ -829,20 +920,319 @@ fn watch_scope(
     }
 }
 
-/// The flow stream: reload, follow, and on any end reconnect, until
-/// stopped.
-fn follow(
+/// A bounded set of keys collected until their current rows can be re-read.
+const PENDING_MAX: usize = 100_000;
+const LOOKUP_BATCH: usize = 64;
+static NEXT_FENCE: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+struct PendingChanges {
+    loading: bool,
+    invalid: bool,
+    watermark: u64,
+    last_seq: u64,
+    rows: HashMap<u64, u64>,
+    order: BTreeSet<(u64, u64)>,
+    fence: Option<String>,
+    fence_seq: Option<u64>,
+}
+
+impl PendingChanges {
+    fn ready_through_fence(&self) -> bool {
+        self.fence_seq
+            .is_some_and(|fence| self.order.first().is_none_or(|(seq, _)| *seq > fence))
+    }
+}
+
+#[derive(Default)]
+struct ChangeState {
+    pending: Mutex<PendingChanges>,
+    changed: Condvar,
+}
+
+/// Read one bounded page at a time. The change sink stays active in the
+/// calling thread; it never waits for the socket page query.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the loader's ordered snapshot, fence and reconciliation form one protocol"
+)]
+fn load_pages(
     endpoint: &Endpoint,
     feed: &Feed,
-    stop: &Arc<AtomicBool>,
     filter: &TailFilter,
-    seen: &SharedSeen,
-) {
+    shared: &ChangeState,
+) -> Result<(), CommandError> {
+    let mut rows = Vec::new();
+    let mut after: Option<String> = None;
+    let mut page_limit = teapot_api::commands::flows::MAX_LIST_LIMIT;
+    let terms = filter.terms();
+    feed.set_loading(Some(0));
+    loop {
+        if lock(&shared.pending).invalid
+            || filter.restart.load(Ordering::Relaxed)
+            || feed.is_closed()
+        {
+            return Ok(());
+        }
+        let mut conn = endpoint.dial_registered(&filter.page_plug, &filter.restart)?;
+        if filter.restart.load(Ordering::Relaxed) || lock(&shared.pending).invalid {
+            filter.page_plug.kick();
+            return Ok(());
+        }
+        let envelope = match conn.call(
+            "flows.list",
+            &json!({"limit": page_limit, "order": "newest", "after": after, "filter": terms}),
+            Confirmation::None,
+            &mut NoItems,
+        ) {
+            Ok(envelope) => envelope,
+            Err(_)
+                if page_limit > 1
+                    && !filter.restart.load(Ordering::Relaxed)
+                    && !lock(&shared.pending).invalid =>
+            {
+                // A page can exceed the transport frame bound when captured
+                // request lines are unusually large; retry the same cursor.
+                page_limit /= 2;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        feed.snapshot_page(conn.max_frame_bytes());
+        let listed: FlowsListed = serde_json::from_value(envelope.value)
+            .map_err(|e| CommandError::system("malformed-reply", format!("flows list: {e}")))?;
+        let FlowsListed::Rows(mut page) = listed else {
+            return Err(CommandError::system(
+                "malformed-reply",
+                "flows list did not return rows",
+            ));
+        };
+        page.truncate(100_000 - rows.len());
+        rows.append(&mut page);
+        feed.set_loading(Some(rows.len()));
+        after = envelope
+            .advice
+            .iter()
+            .find(|a| a.kind == "next-page")
+            .and_then(|a| a.message.strip_prefix("after "))
+            .map(str::to_owned);
+        if after.is_none() || rows.len() == 100_000 {
+            break;
+        }
+    }
+    rows.reverse();
+    let mut state = lock(&shared.pending);
+    if state.invalid || filter.restart.load(Ordering::Relaxed) || feed.is_closed() {
+        return Ok(());
+    }
+    feed.replace(rows);
+    let fence = format!(
+        "{}-{}",
+        std::process::id(),
+        NEXT_FENCE.fetch_add(1, Ordering::Relaxed)
+    );
+    state.fence = Some(fence.clone());
+    drop(state);
+    let mut conn = endpoint.dial_registered(&filter.page_plug, &filter.restart)?;
+    conn.call(
+        "flows.list",
+        &json!({"fence": fence}),
+        Confirmation::None,
+        &mut NoItems,
+    )?;
+    let mut lookup_limit = LOOKUP_BATCH;
+    loop {
+        let mut state = lock(&shared.pending);
+        if state.invalid || filter.restart.load(Ordering::Relaxed) || feed.is_closed() {
+            return Ok(());
+        }
+        if state.loading && state.ready_through_fence() {
+            state.loading = false;
+            feed.set_loading(None);
+            shared.changed.notify_all();
+        }
+        if state.rows.is_empty() {
+            let (next, _) = shared
+                .changed
+                .wait_timeout(state, Duration::from_millis(50))
+                .unwrap_or_else(PoisonError::into_inner);
+            drop(next);
+            continue;
+        }
+        let keys: Vec<_> = state.order.iter().take(lookup_limit).copied().collect();
+        let ids: Vec<_> = keys
+            .iter()
+            .copied()
+            .map(|key @ (_, id)| {
+                state.order.remove(&key);
+                state.rows.remove(&id);
+                id
+            })
+            .collect();
+        drop(state);
+        let mut conn = endpoint.dial_registered(&filter.page_plug, &filter.restart)?;
+        if lock(&shared.pending).invalid || filter.restart.load(Ordering::Relaxed) {
+            filter.page_plug.kick();
+            return Ok(());
+        }
+        let result = conn.call(
+            "flows.list",
+            &json!({"ids": ids, "filter": terms}),
+            Confirmation::None,
+            &mut NoItems,
+        );
+        let envelope = match result {
+            Ok(envelope) => envelope,
+            Err(error) if lookup_limit > 1 => {
+                let mut state = lock(&shared.pending);
+                if state.invalid || filter.restart.load(Ordering::Relaxed) {
+                    return Err(error);
+                }
+                for (seq, id) in keys {
+                    if let Some(&newer) = state.rows.get(&id) {
+                        if seq < newer {
+                            state.order.remove(&(newer, id));
+                            state.rows.insert(id, seq);
+                            state.order.insert((seq, id));
+                        }
+                    } else {
+                        if state.rows.len() == PENDING_MAX {
+                            state.invalid = true;
+                            return Err(error);
+                        }
+                        state.rows.insert(id, seq);
+                        state.order.insert((seq, id));
+                    }
+                }
+                drop(state);
+                lookup_limit /= 2;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let listed: FlowsListed = serde_json::from_value(envelope.value)
+            .map_err(|e| CommandError::system("malformed-reply", format!("flows list: {e}")))?;
+        let FlowsListed::Rows(rows) = listed else {
+            return Err(CommandError::system(
+                "malformed-reply",
+                "flow lookup did not return rows",
+            ));
+        };
+        if rows.iter().any(|row| !ids.contains(&row.id)) {
+            return Err(CommandError::system(
+                "malformed-reply",
+                "flow lookup returned an unrequested row",
+            ));
+        }
+        let state = lock(&shared.pending);
+        if state.invalid || filter.restart.load(Ordering::Relaxed) || feed.is_closed() {
+            return Ok(());
+        }
+        feed.apply_changes(&ids, rows);
+        drop(state);
+    }
+}
+
+struct ChangeFollow {
+    endpoint: Endpoint,
+    filter: TailFilter,
+    feed: Feed,
+    state: Arc<ChangeState>,
+    loader: Option<JoinHandle<()>>,
+}
+
+impl ItemSink for ChangeFollow {
+    fn send(&mut self, item: Value) -> Result<(), StreamClosed> {
+        use teapot_api::commands::flows::TailItem;
+        if self.feed.is_closed() {
+            return Err(StreamClosed);
+        }
+        match serde_json::from_value::<TailItem>(item) {
+            Ok(TailItem::Ready { watermark }) if self.loader.is_none() => {
+                {
+                    let mut state = lock(&self.state.pending);
+                    state.loading = true;
+                    state.watermark = watermark;
+                    state.last_seq = watermark;
+                }
+                let (endpoint, feed, filter, state) = (
+                    self.endpoint.clone(),
+                    self.feed.clone(),
+                    self.filter.clone(),
+                    Arc::clone(&self.state),
+                );
+                self.loader = Some(thread::spawn(move || {
+                    if let Err(e) = load_pages(&endpoint, &feed, &filter, &state) {
+                        tracing::warn!(error = %e, "snapshot page failed; reconnecting");
+                        lock(&state.pending).invalid = true;
+                        state.changed.notify_all();
+                        filter.plug.kick();
+                    }
+                }));
+            }
+            Ok(TailItem::Change { seq, flow }) => {
+                let mut state = lock(&self.state.pending);
+                if seq < state.watermark || seq < state.last_seq || state.invalid {
+                    return Err(StreamClosed);
+                }
+                state.last_seq = seq;
+                if !state.rows.contains_key(&flow) && state.rows.len() == PENDING_MAX {
+                    state.invalid = true;
+                    drop(state);
+                    self.feed.source_gap();
+                    self.filter.page_plug.kick();
+                    self.state.changed.notify_all();
+                    return Err(StreamClosed);
+                }
+                if let std::collections::hash_map::Entry::Vacant(entry) = state.rows.entry(flow) {
+                    entry.insert(seq);
+                    state.order.insert((seq, flow));
+                }
+                drop(state);
+                self.state.changed.notify_one();
+            }
+            Ok(TailItem::Fence { seq, token }) => {
+                let mut state = lock(&self.state.pending);
+                if seq < state.last_seq || state.invalid {
+                    return Err(StreamClosed);
+                }
+                state.last_seq = seq;
+                let ours = state.fence.as_deref() == Some(token.as_str());
+                if ours {
+                    state.fence_seq = Some(seq);
+                }
+                drop(state);
+                if ours {
+                    self.state.changed.notify_all();
+                }
+            }
+            Ok(TailItem::Gap(_)) => {
+                self.feed.source_gap();
+                lock(&self.state.pending).invalid = true;
+                self.state.changed.notify_all();
+                self.filter.page_plug.kick();
+                return Err(StreamClosed);
+            }
+            Ok(TailItem::Intercept(_)) => self.feed.notice_intercept(),
+            _ => {
+                lock(&self.state.pending).invalid = true;
+                self.state.changed.notify_all();
+                return Err(StreamClosed);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The flow stream: reload, follow, and on any end reconnect, until
+/// stopped.
+fn follow(endpoint: &Endpoint, feed: &Feed, stop: &Arc<AtomicBool>, filter: &TailFilter) {
     let snapshot = SocketSnapshot::filtered(endpoint.clone(), filter.clone());
     let mut warned = false;
     while !stop.load(Ordering::Relaxed) && !feed.is_closed() {
+        feed.set_loading(Some(0));
         filter.restart.store(false, Ordering::Relaxed);
-        match follow_once(endpoint, feed, &snapshot, &filter.plug, seen) {
+        match follow_once(endpoint, feed, &snapshot, &filter.plug) {
             Ok(()) => warned = false,
             Err(e) => {
                 if !warned {
@@ -854,6 +1244,7 @@ fn follow(
         if stop.load(Ordering::Relaxed) {
             return;
         }
+        feed.set_loading(Some(0));
         // A new filter starts over at once; anything else waits a little.
         if !filter.restart.load(Ordering::Relaxed) {
             thread::sleep(RECONNECT);
@@ -866,10 +1257,15 @@ fn follow_once(
     feed: &Feed,
     snapshot: &SocketSnapshot,
     plug: &Plug,
-    seen: &SharedSeen,
 ) -> Result<(), CommandError> {
-    let (mut conn, handle) = endpoint.dial()?;
-    plug.set(handle);
+    let mut conn = endpoint.dial_registered(
+        plug,
+        &snapshot
+            .filter
+            .as_ref()
+            .ok_or_else(|| CommandError::system("internal", "missing tail filter"))?
+            .restart,
+    )?;
     // bn-2dne: a filter set before the plug had this connection (the noise
     // hiding is set at start-up) could not kick it: start over now, so the
     // store never keeps rows the new filter hides.
@@ -880,34 +1276,39 @@ fn follow_once(
     {
         return Ok(());
     }
-    // What is stored now, then everything after it. The engine's tail waits
-    // for the writer's commits before it replays (bn-hg6e), so a flow that
-    // finished just before the connect is not lost and needs no second load;
-    // a flow paused between this load and the tail's subscription comes as
-    // a `held` notice at the tail's start (bn-1mdh).
-    reconcile(feed, snapshot, seen)?;
+    let filter = snapshot
+        .filter
+        .as_ref()
+        .ok_or_else(|| CommandError::system("internal", "missing tail filter"))?
+        .clone();
     let args = FlowsTailArgs {
         filter: snapshot.terms(),
-        since: Some(feed.resume_since().unwrap_or(0).to_string()),
-        recover: true,
+        since: None,
+        recover: false,
         // bn-s1oc: a pause, resume or drop reaches the view at once.
         intercept: true,
+        watch_changes: true,
         ..FlowsTailArgs::default()
     };
     let args =
         serde_json::to_value(&args).map_err(|e| CommandError::system("internal", e.to_string()))?;
+    let state = Arc::new(ChangeState::default());
+    let gap_state = Arc::clone(&state);
+    let gap_filter = filter.clone();
     let gap_feed = feed.clone();
-    let mut on_gap = move |dropped: u64| {
-        gap_feed.gap(&TailGap {
-            missed: dropped,
-            first: None,
-            last: None,
-            command: None,
-        });
+    let mut on_gap = move |_dropped: u64| {
+        gap_feed.source_gap();
+        lock(&gap_state.pending).invalid = true;
+        gap_state.changed.notify_all();
+        gap_filter.page_plug.kick();
+        gap_filter.plug.kick();
     };
-    let mut sink = Follow {
+    let mut sink = ChangeFollow {
+        endpoint: endpoint.clone(),
+        filter: filter.clone(),
         feed: feed.clone(),
-        seen: Arc::clone(seen),
+        state: Arc::clone(&state),
+        loader: None,
     };
     let result = conn.invoke_observing(
         "flows.tail",
@@ -916,6 +1317,12 @@ fn follow_once(
         &mut sink,
         &mut on_gap,
     );
+    lock(&state.pending).invalid = true;
+    state.changed.notify_all();
+    filter.page_plug.kick();
+    if let Some(loader) = sink.loader.take() {
+        let _ = loader.join();
+    }
     match result {
         Ok(Ok(_)) | Err(ClientError::StreamClosed) => Ok(()),
         Ok(Err(e)) => Err(e),
@@ -971,7 +1378,105 @@ impl App {
 mod tests {
     use super::*;
     use crate::bridge::Bridge;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
     use teapot_api::commands::flows::{TailIntercept, TailItem};
+    use teapot_api::registry::Exit;
+    use teapot_api::socket::protocol::{
+        ClientFrame, FrameDecoder, MAX_CLIENT_FRAME, MAX_SERVER_FRAME, RequestFrame, ServerFrame,
+        Welcome, decode, encode,
+    };
+
+    const TEST_PROJECT: &str = "0123456789abcdef0123456789abcdef";
+
+    fn fake_request(listener: &UnixListener) -> (UnixStream, RequestFrame) {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut decoder = FrameDecoder::new(MAX_CLIENT_FRAME);
+        let mut read_frame = |stream: &mut UnixStream| loop {
+            if let Some(bytes) = decoder.next_frame().expect("frame") {
+                break decode::<ClientFrame>(&bytes, MAX_CLIENT_FRAME).expect("decode");
+            }
+            let mut bytes = [0; 4096];
+            let n = stream.read(&mut bytes).expect("read");
+            assert!(n > 0, "client disconnected");
+            decoder.push(&bytes[..n]).expect("buffer");
+        };
+        assert!(matches!(read_frame(&mut stream), ClientFrame::Hello(_)));
+        let welcome = ServerFrame::Welcome(Welcome {
+            protocol: 1,
+            build: "test".into(),
+            project: TEST_PROJECT.into(),
+            instance: "test".into(),
+            pid: 1,
+        });
+        stream
+            .write_all(&encode(&welcome, MAX_SERVER_FRAME).expect("welcome"))
+            .expect("write");
+        let ClientFrame::Request(request) = read_frame(&mut stream) else {
+            panic!("request")
+        };
+        (stream, request)
+    }
+
+    #[test]
+    fn an_older_engine_without_attach_capability_is_refused() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("engine.sock");
+        let listener = UnixListener::bind(&path).expect("listen");
+        let server = thread::spawn(move || {
+            let (mut stream, request) = fake_request(&listener);
+            assert_eq!(request.command, "flows.list");
+            // An older engine ignores the new field and returns a normal list.
+            fake_done(&mut stream, &request, &[], None);
+        });
+        let (_bridge, feed) = Bridge::new(10);
+        let Err(error) = Attachment::start(fake_endpoint(path), feed) else {
+            panic!("old engine was accepted");
+        };
+        assert_eq!(error.reason(), "attach-protocol-unsupported");
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn capability_probe_preserves_an_unreachable_engine_error() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (_bridge, feed) = Bridge::new(10);
+        let Err(error) = Attachment::start(fake_endpoint(tmp.path().join("missing.sock")), feed)
+        else {
+            panic!("missing engine was accepted");
+        };
+        assert_eq!(
+            error.reason(),
+            teapot_api::socket::protocol::reason::ENGINE_UNREACHABLE
+        );
+    }
+
+    fn fake_done(
+        stream: &mut UnixStream,
+        request: &RequestFrame,
+        rows: &[FlowRow],
+        after: Option<&str>,
+    ) {
+        let advice = after.map_or_else(Vec::new, |cursor| {
+            vec![json!({"level":"info", "type":"next-page", "message":format!("after {cursor}")})]
+        });
+        let frame = ServerFrame::Done {
+            id: request.id,
+            exit: Exit::Success,
+            body: json!({"flows": rows, "advice": advice}),
+        };
+        stream
+            .write_all(&encode(&frame, MAX_SERVER_FRAME).expect("done"))
+            .expect("write");
+    }
+
+    fn fake_endpoint(path: PathBuf) -> Endpoint {
+        Endpoint {
+            socket: path,
+            project: ProjectKey::parse(TEST_PROJECT).expect("key"),
+            instance: "test".into(),
+        }
+    }
 
     /// A snapshot that reads nothing, and returns only once released: a
     /// reload that read the engine before the flow was paused.
@@ -1004,6 +1509,512 @@ mod tests {
             row: Some(Box::new(row)),
         }))
         .expect("an item")
+    }
+
+    fn change_sink(feed: Feed, state: Arc<ChangeState>) -> ChangeFollow {
+        ChangeFollow {
+            endpoint: Endpoint {
+                socket: PathBuf::from("/unused"),
+                project: ProjectKey::parse("0123456789abcdef0123456789abcdef").expect("key"),
+                instance: "test".to_owned(),
+            },
+            filter: TailFilter {
+                text: Arc::default(),
+                restart: Arc::default(),
+                plug: Arc::default(),
+                page_plug: Arc::default(),
+            },
+            feed,
+            state,
+            loader: None,
+        }
+    }
+
+    fn changed(seq: u64, flow: u64) -> Value {
+        serde_json::to_value(TailItem::Change { seq, flow }).expect("change")
+    }
+
+    fn paused_row(id: u64) -> FlowRow {
+        match serde_json::from_value::<TailItem>(paused_notice(id)).expect("notice") {
+            TailItem::Intercept(notice) => *notice.row.expect("row"),
+            _ => panic!("intercept"),
+        }
+    }
+
+    #[test]
+    fn changes_during_pages_coalesce_by_id_and_apply_current_rows_in_sequence() {
+        let (bridge, feed) = Bridge::new(10);
+        let state = Arc::new(ChangeState::default());
+        {
+            let mut pending = lock(&state.pending);
+            pending.loading = true;
+            pending.watermark = 10;
+            pending.last_seq = 10;
+        }
+        let mut sink = change_sink(feed.clone(), Arc::clone(&state));
+        // The snapshot's two pages saw 1 and 2 before 1 finalized, 2 was
+        // deleted and 3 was inserted. Repeated changes coalesce to one key.
+        sink.send(changed(10, 1)).expect("first update");
+        sink.send(changed(11, 2)).expect("delete");
+        sink.send(changed(12, 1)).expect("finalize");
+        sink.send(changed(13, 3)).expect("insert");
+        feed.replace(vec![paused_row(1), paused_row(2)]);
+        let keys: Vec<_> = lock(&state.pending).order.iter().copied().collect();
+        assert_eq!(keys, [(10, 1), (11, 2), (13, 3)]);
+        let mut finished = paused_row(1);
+        finished.state = "complete".to_owned();
+        feed.apply_changes(&[2, 1, 3], vec![finished, paused_row(3)]);
+        assert_eq!(
+            bridge
+                .rows()
+                .iter()
+                .map(|r| (r.id, r.state.as_str()))
+                .collect::<Vec<_>>(),
+            [(1, "complete"), (3, "intercepted")]
+        );
+        lock(&state.pending).fence = Some("f".to_owned());
+        sink.send(
+            serde_json::to_value(TailItem::Fence {
+                seq: 14,
+                token: "f".to_owned(),
+            })
+            .expect("fence"),
+        )
+        .expect("fence received");
+        assert_eq!(lock(&state.pending).fence_seq, Some(14));
+    }
+
+    #[test]
+    fn overflow_and_gap_invalidate_the_whole_subscription() {
+        let (_bridge, feed) = Bridge::new(10);
+        let state = Arc::new(ChangeState::default());
+        {
+            let mut pending = lock(&state.pending);
+            pending.loading = true;
+            for id in 0..PENDING_MAX as u64 {
+                pending.rows.insert(id, 0);
+                pending.order.insert((0, id));
+            }
+        }
+        let mut sink = change_sink(feed.clone(), Arc::clone(&state));
+        assert!(sink.send(changed(1, PENDING_MAX as u64)).is_err());
+        assert!(lock(&state.pending).invalid);
+        let other = Arc::new(ChangeState::default());
+        let mut sink = change_sink(feed, Arc::clone(&other));
+        let gap = TailItem::Gap(teapot_api::commands::flows::TailGap {
+            missed: 1,
+            first: None,
+            last: None,
+            command: None,
+        });
+        assert!(sink.send(serde_json::to_value(gap).expect("gap")).is_err());
+        assert!(lock(&other.pending).invalid);
+    }
+
+    #[test]
+    fn post_fence_activity_does_not_delay_completion() {
+        let mut pending = PendingChanges {
+            loading: true,
+            fence_seq: Some(10),
+            ..PendingChanges::default()
+        };
+        pending.rows.insert(1, 9);
+        pending.order.insert((9, 1));
+        pending.rows.insert(2, 11);
+        pending.order.insert((11, 2));
+        assert!(!pending.ready_through_fence());
+        pending.rows.remove(&1);
+        pending.order.remove(&(9, 1));
+        assert!(pending.ready_through_fence());
+    }
+
+    #[test]
+    fn recovery_during_a_page_discards_it_and_restarts_from_a_fresh_boundary() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("engine.sock");
+        let listener = UnixListener::bind(&path).expect("listen");
+        let (entered, on_entered) = mpsc::channel();
+        let (release, on_release) = mpsc::channel();
+        let (fence, on_fence) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (page, _) = fake_request(&listener);
+            entered.send(()).expect("page entered");
+            on_release
+                .recv_timeout(Duration::from_secs(60))
+                .expect("reset");
+            drop(page);
+            let (mut page, request) = fake_request(&listener);
+            fake_done(&mut page, &request, &[paused_row(2)], None);
+            let (mut marker, request) = fake_request(&listener);
+            fence
+                .send(request.args["fence"].as_str().expect("token").to_owned())
+                .expect("token");
+            fake_done(&mut marker, &request, &[], None);
+        });
+        let (bridge, feed) = Bridge::new(10);
+        feed.replace(vec![paused_row(99)]);
+        let state = Arc::new(ChangeState::default());
+        let mut sink = change_sink(feed.clone(), Arc::clone(&state));
+        let filter = sink.filter.clone();
+        let (endpoint, worker_feed, worker_state, worker_filter) = (
+            fake_endpoint(path),
+            feed.clone(),
+            Arc::clone(&state),
+            filter,
+        );
+        let first = thread::spawn(move || {
+            load_pages(&endpoint, &worker_feed, &worker_filter, &worker_state)
+        });
+        on_entered
+            .recv_timeout(Duration::from_secs(60))
+            .expect("page entered");
+        let reset = TailItem::Gap(teapot_api::commands::flows::TailGap {
+            missed: 1,
+            first: None,
+            last: None,
+            command: None,
+        });
+        assert!(
+            sink.send(serde_json::to_value(reset).expect("reset"))
+                .is_err()
+        );
+        release.send(()).expect("release");
+        let _ = first.join().expect("first loader");
+        assert_eq!(
+            bridge.rows().iter().map(|row| row.id).collect::<Vec<_>>(),
+            [99]
+        );
+        let state = Arc::new(ChangeState::default());
+        lock(&state.pending).loading = true;
+        let mut sink = change_sink(feed.clone(), Arc::clone(&state));
+        let (endpoint, worker_feed, worker_state, worker_filter) = (
+            fake_endpoint(tmp.path().join("engine.sock")),
+            feed,
+            Arc::clone(&state),
+            sink.filter.clone(),
+        );
+        let second = thread::spawn(move || {
+            load_pages(&endpoint, &worker_feed, &worker_filter, &worker_state)
+        });
+        let token = on_fence
+            .recv_timeout(Duration::from_secs(60))
+            .expect("fence");
+        sink.send(serde_json::to_value(TailItem::Fence { seq: 1, token }).expect("fence"))
+            .expect("fence delivered");
+        let (guard, wait) = state
+            .changed
+            .wait_timeout_while(lock(&state.pending), Duration::from_secs(60), |s| s.loading)
+            .expect("wait");
+        assert!(!wait.timed_out(), "fresh snapshot did not finish");
+        drop(guard);
+        assert_eq!(
+            bridge.rows().iter().map(|row| row.id).collect::<Vec<_>>(),
+            [2]
+        );
+        lock(&state.pending).invalid = true;
+        state.changed.notify_all();
+        let _ = second.join().expect("second loader");
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn loading_finishes_through_the_fence_while_later_changes_remain() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("engine.sock");
+        let listener = UnixListener::bind(&path).expect("listen");
+        let (fence, on_fence) = mpsc::channel();
+        let (marker_release, on_marker_release) = mpsc::channel();
+        let (first, on_first) = mpsc::channel();
+        let (first_release, on_first_release) = mpsc::channel();
+        let (second, on_second) = mpsc::channel();
+        let (second_release, on_second_release) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut page, request) = fake_request(&listener);
+            fake_done(&mut page, &request, &[], None);
+            let (mut marker, request) = fake_request(&listener);
+            fence
+                .send(request.args["fence"].as_str().expect("token").to_owned())
+                .expect("token");
+            on_marker_release
+                .recv_timeout(Duration::from_secs(60))
+                .expect("release marker");
+            fake_done(&mut marker, &request, &[], None);
+            let (mut lookup, request) = fake_request(&listener);
+            assert_eq!(request.args["ids"], json!([1]));
+            first.send(()).expect("first lookup");
+            on_first_release
+                .recv_timeout(Duration::from_secs(60))
+                .expect("release first");
+            fake_done(&mut lookup, &request, &[paused_row(1)], None);
+            let (mut lookup, request) = fake_request(&listener);
+            second.send(()).expect("second lookup");
+            on_second_release
+                .recv_timeout(Duration::from_secs(60))
+                .expect("release second");
+            fake_done(&mut lookup, &request, &[], None);
+        });
+        let (bridge, feed) = Bridge::new(100);
+        let state = Arc::new(ChangeState::default());
+        lock(&state.pending).loading = true;
+        let mut sink = change_sink(feed.clone(), Arc::clone(&state));
+        let (endpoint, worker_feed, worker_state, filter) = (
+            fake_endpoint(path),
+            feed.clone(),
+            Arc::clone(&state),
+            sink.filter.clone(),
+        );
+        let worker =
+            thread::spawn(move || load_pages(&endpoint, &worker_feed, &filter, &worker_state));
+        let token = on_fence
+            .recv_timeout(Duration::from_secs(60))
+            .expect("fence");
+        sink.send(changed(1, 1)).expect("before fence");
+        sink.send(serde_json::to_value(TailItem::Fence { seq: 2, token }).expect("fence"))
+            .expect("fence delivered");
+        marker_release.send(()).expect("release marker");
+        on_first
+            .recv_timeout(Duration::from_secs(60))
+            .expect("first lookup");
+        for id in 2..=70 {
+            sink.send(changed(id + 1, id)).expect("after fence");
+        }
+        first_release.send(()).expect("release first");
+        on_second
+            .recv_timeout(Duration::from_secs(60))
+            .expect("second lookup");
+        assert!(
+            bridge.loading().is_none(),
+            "later changes must not delay the initial fence"
+        );
+        assert!(
+            !lock(&state.pending).rows.is_empty(),
+            "later work is still pending"
+        );
+        feed.close();
+        second_release.send(()).expect("release second");
+        let _ = worker.join().expect("worker");
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn pages_racing_commits_reconcile_before_the_fence() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("engine.sock");
+        let listener = UnixListener::bind(&path).expect("listen");
+        let (paused, on_paused) = mpsc::channel();
+        let (release, on_release) = mpsc::channel();
+        let (fence, on_fence) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut first, request) = fake_request(&listener);
+            fake_done(&mut first, &request, &[paused_row(2)], Some("2"));
+            let (mut second, request) = fake_request(&listener);
+            paused.send(()).expect("paused");
+            on_release
+                .recv_timeout(Duration::from_secs(60))
+                .expect("release");
+            fake_done(&mut second, &request, &[paused_row(1)], None);
+            let (mut marker, request) = fake_request(&listener);
+            let token = request.args["fence"]
+                .as_str()
+                .expect("fence token")
+                .to_owned();
+            fence.send(token).expect("fence observed");
+            fake_done(&mut marker, &request, &[], None);
+            let (mut lookup, request) = fake_request(&listener);
+            assert_eq!(request.args["ids"], json!([1, 2, 3]));
+            let mut finalized = paused_row(1);
+            finalized.state = "complete".into();
+            fake_done(&mut lookup, &request, &[finalized, paused_row(3)], None);
+        });
+        let (bridge, feed) = Bridge::new(10);
+        let state = Arc::new(ChangeState::default());
+        {
+            let mut pending = lock(&state.pending);
+            pending.loading = true;
+            pending.watermark = 10;
+            pending.last_seq = 10;
+        }
+        let mut sink = change_sink(feed.clone(), Arc::clone(&state));
+        let (endpoint, filter, worker_state) =
+            (fake_endpoint(path), sink.filter.clone(), Arc::clone(&state));
+        let worker_feed = feed;
+        let worker =
+            thread::spawn(move || load_pages(&endpoint, &worker_feed, &filter, &worker_state));
+        on_paused
+            .recv_timeout(Duration::from_secs(60))
+            .expect("page paused");
+        sink.send(changed(10, 1)).expect("update before page");
+        sink.send(changed(11, 2)).expect("delete after page");
+        sink.send(changed(12, 1)).expect("finalize");
+        sink.send(changed(13, 3)).expect("insert");
+        release.send(()).expect("release page");
+        let token = on_fence
+            .recv_timeout(Duration::from_secs(60))
+            .expect("fence requested");
+        sink.send(serde_json::to_value(TailItem::Fence { seq: 14, token }).expect("fence"))
+            .expect("fence delivered");
+        let (state_guard, wait) = state
+            .changed
+            .wait_timeout_while(lock(&state.pending), Duration::from_secs(60), |s| s.loading)
+            .expect("wait");
+        assert!(!wait.timed_out(), "reconciliation did not finish");
+        drop(state_guard);
+        assert_eq!(
+            bridge
+                .rows()
+                .iter()
+                .map(|r| (r.id, r.state.as_str()))
+                .collect::<Vec<_>>(),
+            [(1, "complete"), (3, "intercepted")]
+        );
+        lock(&state.pending).invalid = true;
+        state.changed.notify_all();
+        worker.join().expect("worker").expect("load");
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn failed_page_preserves_the_previous_view() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("engine.sock");
+        let listener = UnixListener::bind(&path).expect("listen");
+        let server = thread::spawn(move || {
+            let (mut first, request) = fake_request(&listener);
+            fake_done(&mut first, &request, &[paused_row(2)], Some("2"));
+            let (second, _) = fake_request(&listener);
+            drop(second);
+        });
+        let (bridge, feed) = Bridge::new(10);
+        feed.replace(vec![paused_row(9)]);
+        let state = ChangeState::default();
+        let sink = change_sink(feed.clone(), Arc::new(ChangeState::default()));
+        assert!(load_pages(&fake_endpoint(path), &feed, &sink.filter, &state).is_err());
+        assert_eq!(bridge.rows().iter().map(|r| r.id).collect::<Vec<_>>(), [9]);
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn changing_filter_cancels_a_page_stalled_in_handshake() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("engine.sock");
+        let listener = UnixListener::bind(&path).expect("listen");
+        let (accepted, on_accepted) = mpsc::channel();
+        let (release, on_release) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (_stream, _) = listener.accept().expect("accept");
+            accepted.send(()).expect("accepted");
+            on_release
+                .recv_timeout(Duration::from_secs(60))
+                .expect("release server");
+        });
+        let (_bridge, feed) = Bridge::new(10);
+        let state = Arc::new(ChangeState::default());
+        let sink = change_sink(feed, state);
+        let filter = sink.filter;
+        let worker_filter = filter.clone();
+        let endpoint = fake_endpoint(path);
+        let (done, on_done) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let result = endpoint.dial_registered(&worker_filter.page_plug, &worker_filter.restart);
+            done.send(result.is_err()).expect("worker result");
+        });
+        on_accepted
+            .recv_timeout(Duration::from_secs(60))
+            .expect("connection accepted");
+        filter.set(Some("tag:changed".to_owned()));
+        assert!(
+            on_done
+                .recv_timeout(Duration::from_secs(60))
+                .expect("dial cancelled")
+        );
+        release.send(()).expect("release server");
+        worker.join().expect("worker");
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn disconnected_tail_reconnects_and_reloads_from_a_new_fence() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("engine.sock");
+        let listener = UnixListener::bind(&path).expect("listen");
+        let (step, on_step) = mpsc::channel();
+        let (release, on_release) = mpsc::channel();
+        let server = thread::spawn(move || {
+            for id in [1, 2] {
+                let (mut tail, request) = fake_request(&listener);
+                assert_eq!(request.command, "flows.tail");
+                let item = ServerFrame::Item {
+                    id: request.id,
+                    item: serde_json::to_value(TailItem::Ready { watermark: 0 }).expect("ready"),
+                };
+                tail.write_all(&encode(&item, MAX_SERVER_FRAME).expect("frame"))
+                    .expect("ready");
+                let (mut page, page_request) = fake_request(&listener);
+                fake_done(&mut page, &page_request, &[paused_row(id)], None);
+                let (mut marker, marker_request) = fake_request(&listener);
+                let token = marker_request.args["fence"]
+                    .as_str()
+                    .expect("token")
+                    .to_owned();
+                let item = ServerFrame::Item {
+                    id: request.id,
+                    item: serde_json::to_value(TailItem::Fence { seq: 0, token }).expect("fence"),
+                };
+                tail.write_all(&encode(&item, MAX_SERVER_FRAME).expect("frame"))
+                    .expect("fence");
+                fake_done(&mut marker, &marker_request, &[], None);
+                step.send(id).expect("step");
+                on_release
+                    .recv_timeout(Duration::from_secs(60))
+                    .expect("release");
+            }
+        });
+        let (mut bridge, feed) = Bridge::new(10);
+        let state = Arc::new(ChangeState::default());
+        let sink = change_sink(feed.clone(), state);
+        let filter = sink.filter;
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let (worker_stop, worker_filter, worker_feed) =
+            (Arc::clone(&stop_flag), filter.clone(), feed.clone());
+        let worker = thread::spawn(move || {
+            follow(
+                &fake_endpoint(path),
+                &worker_feed,
+                &worker_stop,
+                &worker_filter,
+            );
+        });
+        for id in [1, 2] {
+            assert_eq!(
+                on_step
+                    .recv_timeout(Duration::from_secs(60))
+                    .expect("server step"),
+                id
+            );
+            let started = std::time::Instant::now();
+            loop {
+                bridge.on_dirty();
+                if bridge.loading().is_none()
+                    && bridge.rows().iter().map(|row| row.id).collect::<Vec<_>>() == [id]
+                {
+                    break;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(60),
+                    "reload hang guard"
+                );
+                thread::yield_now();
+            }
+            if id == 2 {
+                stop_flag.store(true, Ordering::Relaxed);
+                feed.close();
+                filter.plug.pull();
+                filter.page_plug.pull();
+            }
+            release.send(()).expect("release server");
+        }
+        worker.join().expect("follower");
+        server.join().expect("server");
     }
 
     /// bn-1mdh: a command naming `@sel` is not sent before the engine has

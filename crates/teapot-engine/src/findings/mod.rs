@@ -336,7 +336,11 @@ const fn invalid(field: &'static str, problem: &'static str) -> RecordError {
 }
 
 /// One write for the store writer, run again when the job's row is missing.
-type WriteFn<R> = Arc<dyn Fn(&mut Connection) -> Result<R, FindingError> + Send + Sync>;
+type WriteFn<R> = Arc<
+    dyn Fn(&mut Connection) -> teapot_store::writer::WriterJobOutcome<Result<R, FindingError>>
+        + Send
+        + Sync,
+>;
 
 /// Refuses what cannot be kept: ids that are empty, malformed or too long.
 fn validate(check: &CheckInfo, report: &CheckReport) -> Result<(), RecordError> {
@@ -417,7 +421,9 @@ impl Recorder {
         let counts = self
             .writer
             .capture
-            .run_on_writer(move |conn, _, _, _| open_counts(conn))
+            .run_on_writer(move |conn, _, _, _| {
+                teapot_store::writer::WriterJobOutcome::no_flow_change(open_counts(conn))
+            })
             .map_err(|e| writer_error(&e))?
             .map_err(store_error)?;
         self.set_counts(counts);
@@ -460,17 +466,32 @@ impl Recorder {
                 job,
                 at,
             };
-            let recorded = store::record(conn, &report, &tests)?;
-            let raised = !recorded.new && store::raise_confidence(conn, recorded.id, f.confidence)?;
-            let counts = open_counts(conn)?;
-            *live_counts.lock().unwrap_or_else(PoisonError::into_inner) = counts;
-            bus.publish_engine(EngineEvent::FindingRecorded {
-                id: recorded.id,
-                new: recorded.new,
-                severity: f.severity,
-                counts,
-            });
-            Ok((recorded, raised))
+            let recorded = match store::record(conn, &report, &tests) {
+                Ok(recorded) => recorded,
+                Err(error) => {
+                    return teapot_store::writer::WriterJobOutcome::no_flow_change(Err(error));
+                }
+            };
+            let changed = f
+                .evidence
+                .iter()
+                .filter(|e| e.role == teapot_core::findings::EvidenceRole::Evidence)
+                .filter_map(|e| e.flow)
+                .collect();
+            let result = (|| {
+                let raised =
+                    !recorded.new && store::raise_confidence(conn, recorded.id, f.confidence)?;
+                let counts = open_counts(conn)?;
+                *live_counts.lock().unwrap_or_else(PoisonError::into_inner) = counts;
+                bus.publish_engine(EngineEvent::FindingRecorded {
+                    id: recorded.id,
+                    new: recorded.new,
+                    severity: f.severity,
+                    counts,
+                });
+                Ok((recorded, raised))
+            })();
+            teapot_store::writer::WriterJobOutcome::changed(result, changed)
         });
         let ((recorded, raised), attempts) = self.write(cx, job, write).await?;
         tracing::debug!(
@@ -516,7 +537,11 @@ impl Recorder {
         }
         let job = tests.iter().find_map(|t| t.job);
         let tests = Arc::new(tests);
-        let write = Arc::new(move |conn: &mut Connection| store::record_tests(conn, &tests));
+        let write = Arc::new(move |conn: &mut Connection| {
+            teapot_store::writer::WriterJobOutcome::no_flow_change(store::record_tests(
+                conn, &tests,
+            ))
+        });
         let (n, _) = self.write(cx, job, write).await?;
         Ok(n)
     }

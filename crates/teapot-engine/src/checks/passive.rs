@@ -850,11 +850,11 @@ async fn write_watermark(cx: &Cx, ctx: &EngineCtx, to: u64) -> bool {
     let written = crate::capture::writer_wait(
         cx,
         ctx.capture.run_on_writer_async(move |conn, _, _, _| {
-            conn.execute(
+            teapot_store::writer::WriterJobOutcome::no_flow_change(conn.execute(
                 "UPDATE passive_state SET watermark = ?1 WHERE singleton = 1 AND watermark < ?1",
                 [to],
             )
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string()))
         }),
     )
     .await;

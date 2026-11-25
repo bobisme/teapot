@@ -567,6 +567,7 @@ impl HeldRows {
             self.capture
                 .run_on_writer(move |conn, _, _, _| {
                     teapot_store::jobs::insert(conn, &job).expect("job row");
+                    teapot_store::writer::WriterJobOutcome::no_flow_change(())
                 })
                 .expect("writer");
             ack.settle(Ok(()));
@@ -2453,6 +2454,7 @@ fn pending_writer_call_does_not_block_a_single_runtime_worker() {
         holder_capture.run_on_writer(move |_, _, _, _| {
             held_tx.send(()).expect("signal held");
             release_rx.recv().expect("release");
+            teapot_store::writer::WriterJobOutcome::no_flow_change(())
         })
     });
     held_rx
@@ -2461,7 +2463,9 @@ fn pending_writer_call_does_not_block_a_single_runtime_worker() {
     let run = Lab::new("writer-single-worker")
         .workers(1)
         .run(7, move |cx| async move {
-            let mut call = Box::pin(capture.run_on_writer_async(|_, _, _, _| ()));
+            let mut call = Box::pin(capture.run_on_writer_async(|_, _, _, _| {
+                teapot_store::writer::WriterJobOutcome::no_flow_change(())
+            }));
             std::future::poll_fn(|task_cx| {
                 assert!(
                     call.as_mut().poll(task_cx).is_pending(),
@@ -2520,9 +2524,11 @@ fn a_job_row_precedes_concurrent_writer_calls_after_a_capture_batch() {
     let mut calls: Vec<_> = (0..CALLS)
         .map(|_| {
             Box::pin(capture.run_on_writer_async(|conn, _, _, _| {
-                teapot_store::jobs::get(conn, 1)
-                    .expect("read row")
-                    .is_some()
+                teapot_store::writer::WriterJobOutcome::no_flow_change(
+                    teapot_store::jobs::get(conn, 1)
+                        .expect("read row")
+                        .is_some(),
+                )
             }))
         })
         .collect();
@@ -2537,6 +2543,7 @@ fn a_job_row_precedes_concurrent_writer_calls_after_a_capture_batch() {
     let marker = Arc::clone(&cancelled_ran);
     let mut cancelled = Box::pin(capture.run_on_writer_async(move |_, _, _, _| {
         marker.fetch_add(1, Ordering::Relaxed);
+        teapot_store::writer::WriterJobOutcome::no_flow_change(())
     }));
     assert!(cancelled.as_mut().poll(&mut task_cx).is_pending());
     drop(cancelled);
@@ -2623,6 +2630,7 @@ fn queued_job_rows_go_to_the_store_writer_in_one_trip() {
             capture.run_on_writer(move |_, _, _, _| {
                 held_tx.send(()).expect("held");
                 released.recv().expect("released");
+                teapot_store::writer::WriterJobOutcome::no_flow_change(())
             })
         })
     };
@@ -2677,14 +2685,16 @@ fn queued_job_rows_go_to_the_store_writer_in_one_trip() {
     );
     let states = capture
         .run_on_writer(|conn, _, _, _| {
-            (1..=STARTS)
-                .map(|id| {
-                    teapot_store::jobs::get(conn, id)
-                        .expect("read")
-                        .expect("a row")
-                        .state
-                })
-                .collect::<Vec<_>>()
+            teapot_store::writer::WriterJobOutcome::no_flow_change(
+                (1..=STARTS)
+                    .map(|id| {
+                        teapot_store::jobs::get(conn, id)
+                            .expect("read")
+                            .expect("a row")
+                            .state
+                    })
+                    .collect::<Vec<_>>(),
+            )
         })
         .expect("read on the writer");
     assert_eq!(states[0], "completed");

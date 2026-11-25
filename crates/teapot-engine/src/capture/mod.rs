@@ -58,7 +58,7 @@ impl EvidenceWriter {
     pub(crate) async fn write<R: Send + 'static>(
         &self,
         cx: &asupersync::Cx,
-        job: impl FnOnce(&mut Connection) -> R + Send + 'static,
+        job: impl FnOnce(&mut Connection) -> teapot_store::writer::WriterJobOutcome<R> + Send + 'static,
     ) -> Result<R, GcError> {
         if self.simulated_scheduler {
             // All virtual workers run on the test driver thread. Complete

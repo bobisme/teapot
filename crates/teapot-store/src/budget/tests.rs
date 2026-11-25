@@ -641,6 +641,23 @@ fn approaching_the_budget_warns_and_collects() {
 /// are never given out again, and new flows are captured.
 #[test]
 fn resume_after_space_is_freed_continues_flow_ids_and_captures_again() {
+    #[derive(Default)]
+    struct Watch {
+        resets: AtomicU64,
+        flows: Mutex<Vec<FlowId>>,
+    }
+    impl crate::queue::CommitWatch for Watch {
+        fn commits_changed(&self) {}
+        fn flows_changed(&self, flows: &[FlowId]) {
+            self.flows
+                .lock()
+                .expect("watch lock")
+                .extend_from_slice(flows);
+        }
+        fn reset_required(&self) {
+            self.resets.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     let rig = rig();
     let sup = rig.start_custom(
         WriterConfig {
@@ -650,6 +667,9 @@ fn resume_after_space_is_freed_continues_flow_ids_and_captures_again() {
         budget(),
     );
     let handle = sup.handle();
+    let watch = Arc::new(Watch::default());
+    let commit_watch: Arc<dyn crate::queue::CommitWatch> = watch.clone();
+    handle.watch_commits(&commit_watch);
     assert!(matches!(
         sup.resume(&rig.acquired.lock),
         Err(ResumeError::NotFailed("capturing"))
@@ -675,6 +695,7 @@ fn resume_after_space_is_freed_continues_flow_ids_and_captures_again() {
     // Still full: refused, and the failure is unchanged.
     rig.clock.0.fetch_add(10, Ordering::Relaxed);
     let err = sup.resume(&rig.acquired.lock).expect_err("still full");
+    assert!(watch.resets.load(Ordering::Relaxed) >= 1);
     assert!(
         matches!(err, ResumeError::StillExhausted(BudgetLimit::Store { .. })),
         "{err}"
@@ -708,6 +729,9 @@ fn resume_after_space_is_freed_continues_flow_ids_and_captures_again() {
     let id = send_flow(&tx, unique(9));
     assert_eq!(id, FlowId(7));
     wait_until("the new flow", || committed(&handle) == 4);
+    wait_until("the resumed writer notifies the existing watcher", || {
+        watch.flows.lock().expect("watch lock").contains(&id)
+    });
     assert_eq!(count(&reader, "SELECT count(*) FROM flows"), 5);
     assert_eq!(count(&reader, "SELECT max(id) FROM flows"), 7);
     assert!(sup.shutdown().expect("clean").is_some());
@@ -1015,7 +1039,7 @@ fn submit_reply<R: Send + 'static>(
     work: impl FnOnce() -> R + Send + 'static,
 ) -> (ControlGuard, Receiver<R>) {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let job = crate::writer::WriterJob::new(move |_, _| {
+    let job = crate::writer::WriterJob::no_flow_change(move |_, _| {
         let _ = tx.try_send(work());
     });
     let admission = capture

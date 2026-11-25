@@ -1312,7 +1312,9 @@ fn every_cookie_learned_before_an_engine_stop_is_in_project_db() {
             // must not bring it back.
             ctl.capture
                 .run_on_writer(|conn, _, _, _| {
-                    teapot_store::sessions::remove(conn, &name("bob")).expect("remove")
+                    teapot_store::writer::WriterJobOutcome::no_flow_change(
+                        teapot_store::sessions::remove(conn, &name("bob")).expect("remove"),
+                    )
                 })
                 .expect("writer");
             ctl.sender
@@ -1351,6 +1353,7 @@ fn alice_and_bob_rows(capture: &CaptureHandle) -> Vec<Session> {
             for session in &create {
                 teapot_store::sessions::create(conn, session).expect("create");
             }
+            teapot_store::writer::WriterJobOutcome::no_flow_change(())
         })
         .expect("writer");
     rows

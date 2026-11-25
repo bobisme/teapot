@@ -10,16 +10,17 @@ Arguments:
   [FILTER]...  Filter terms; only finished flows that match are sent.
 
 Options:
-      --intercept   Also send an `intercept` item each time a flow is paused or leaves the
-                    intercept queue, and at the start one `held` item for each flow
-                    already paused (default off, so existing readers see only `flow` and
-                    `gap` items).
-      --max <MAX>   Stop after this many flows.
-      --recover     Re-read flows a slow reader missed from the store (default on); off,
-                    only the gap is reported. [default: true]
-      --since <ID>  Send the finished flows after this flow ID first (at most 1000), then
-                    the new ones. `0` replays from the first flow.
-  -h, --help        Print help
+      --intercept      Also send an `intercept` item each time a flow is paused or leaves the
+                       intercept queue, and at the start one `held` item for each flow
+                       already paused (default off, so existing readers see only `flow` and
+                       `gap` items).
+      --max <MAX>      Stop after this many flows.
+      --recover        Re-read flows a slow reader missed from the store (default on); off,
+                       only the gap is reported. [default: true]
+      --since <ID>     Send the finished flows after this flow ID first (at most 1000), then
+                       the new ones. `0` replays from the first flow.
+      --watch-changes  Internal TUI subscription: send a ready barrier and current-row changes.
+  -h, --help           Print help
 
 Global options: --project, --format/--json, --fields, --no-header, --raw, --quiet and --no-color apply; the engine flags (--pass, --enforce, --lock-policy), --yes and --dry-run do not (see `teapot --help`).
 

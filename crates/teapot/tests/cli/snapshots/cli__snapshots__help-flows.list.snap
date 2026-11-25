@@ -15,6 +15,8 @@ Options:
       --after <CURSOR>  Continue after this cursor, from the `next-page` advice of the call
                         before (same filter, sort and order).
       --count           Count the matching flows instead of listing them.
+      --fence <FENCE>   Internal request for a writer-ordered attach fence.
+      --ids <IDS>       Internal bounded lookup of current rows for these IDs.
   -n, --limit <LIMIT>   Most rows, 1 to 1000. [default: 50]
       --order <ORDER>   `newest` (default) or `oldest` first. [default: newest] [possible values: newest, oldest]
       --sort <SORT>     What to order by: `id`, `time`, `size` or `status` (flows in flight last). [default: id] [possible values: id, time, size, status]

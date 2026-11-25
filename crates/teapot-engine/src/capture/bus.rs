@@ -100,7 +100,7 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::Waker;
 
 use teapot_core::flow::{Completeness, FlowId, FlowState};
@@ -260,6 +260,15 @@ pub enum EngineEvent {
         /// Open findings by severity after the write.
         counts: crate::findings::FindingCounts,
     },
+    /// Stored flow rows or their filter membership changed in a writer job.
+    FlowChanged {
+        /// IDs whose current state must be re-read.
+        flows: Vec<FlowId>,
+    },
+    /// A writer-ordered marker for an attaching flow view.
+    SnapshotFence { token: String },
+    /// Recovery may have changed rows outside the writer feed.
+    FlowReset,
     // bn-2nmj: the leads engine publishes this one after a commit.
     /// The lead mark of these stored flows may have changed: a lead was
     /// raised on them, or dismissed or promoted. At most
@@ -352,7 +361,15 @@ impl Gap {
     fn add(&mut self, event: &Event) {
         self.missed += 1;
         self.last_seq = event.seq;
-        if matches!(event.kind, EventKind::Engine(EngineEvent::LeadFlows { .. })) {
+        if matches!(
+            event.kind,
+            EventKind::Engine(
+                EngineEvent::LeadFlows { .. }
+                    | EngineEvent::FlowChanged { .. }
+                    | EngineEvent::SnapshotFence { .. }
+                    | EngineEvent::FlowReset
+            )
+        ) {
             self.lead_marks = true;
         }
         if let EventKind::Flow(FlowEvent {
@@ -461,6 +478,7 @@ impl SlotState {
 /// One subscriber's ring.
 pub(super) struct Slot {
     pub(super) id: u64,
+    attach: bool,
     pub(super) state: Mutex<SlotState>,
     pub(super) notice: Condvar,
     notify: Option<Notify>,
@@ -474,10 +492,11 @@ pub(super) enum Woken {
 }
 
 impl Slot {
-    fn new(id: u64, capacity: usize, wake: Wake, notify: Option<Notify>) -> Self {
+    fn new(id: u64, capacity: usize, wake: Wake, notify: Option<Notify>, attach: bool) -> Self {
         let capacity = capacity.max(2);
         Self {
             id,
+            attach,
             state: Mutex::new(SlotState {
                 ring: VecDeque::with_capacity(capacity.min(DEFAULT_SUBSCRIBER_CAPACITY)),
                 capacity,
@@ -492,6 +511,19 @@ impl Slot {
 
     /// Offers one event: into the ring, or counted into the gap. O(1).
     fn offer(&self, event: Event, counters: &Counters, numbers: &Stats) {
+        let attach_only = matches!(
+            event.kind,
+            EventKind::Engine(
+                EngineEvent::FlowChanged { .. }
+                    | EngineEvent::SnapshotFence { .. }
+                    | EngineEvent::FlowReset
+            )
+        );
+        if (attach_only && !self.attach)
+            || (self.attach && !attach_only && !matches!(event.kind, EventKind::Intercept(_)))
+        {
+            return;
+        }
         bump(&numbers.offers);
         let mut state = lock(&self.state);
         if state.closed {
@@ -659,18 +691,24 @@ impl Core {
         inner.hold.push_back(Held { kind, mark });
     }
 
-    fn subscribe(&self, wake: Wake, notify: Option<Notify>) -> Arc<Slot> {
+    fn subscribe(&self, wake: Wake, notify: Option<Notify>, attach: bool) -> (Arc<Slot>, u64) {
         let mut inner = lock(&self.inner);
         let id = inner.next_sub;
         inner.next_sub += 1;
-        let slot = Arc::new(Slot::new(id, self.config.subscriber_capacity, wake, notify));
+        let slot = Arc::new(Slot::new(
+            id,
+            self.config.subscriber_capacity,
+            wake,
+            notify,
+            attach,
+        ));
         if self.closed.load(Ordering::Acquire) {
             slot.close();
         } else {
             inner.subs.push(Arc::clone(&slot));
             self.active.store(inner.subs.len(), Ordering::Release);
         }
-        slot
+        (slot, inner.next_seq)
     }
 
     pub(super) fn unsubscribe(&self, id: u64) {
@@ -706,6 +744,34 @@ impl CommitWatch for Core {
     }
 }
 
+/// The supervisor's durable change feed is distinct from the per-flow
+/// commit-mark watcher, which only releases legacy held events.
+struct ChangeWatch(Weak<Core>);
+
+impl CommitWatch for ChangeWatch {
+    fn commits_changed(&self) {}
+
+    fn flows_changed(&self, flows: &[FlowId]) {
+        let Some(core) = self.0.upgrade() else {
+            return;
+        };
+        for chunk in flows.chunks(256) {
+            core.publish(
+                EventKind::Engine(EngineEvent::FlowChanged {
+                    flows: chunk.to_vec(),
+                }),
+                None,
+            );
+        }
+    }
+
+    fn reset_required(&self) {
+        if let Some(core) = self.0.upgrade() {
+            core.publish(EventKind::Engine(EngineEvent::FlowReset), None);
+        }
+    }
+}
+
 impl Drop for Core {
     fn drop(&mut self) {
         self.close();
@@ -716,6 +782,7 @@ impl Drop for Core {
 #[derive(Clone)]
 pub struct EventBus {
     core: Arc<Core>,
+    changes: Arc<ChangeWatch>,
 }
 
 impl std::fmt::Debug for EventBus {
@@ -727,25 +794,30 @@ impl std::fmt::Debug for EventBus {
 }
 
 impl EventBus {
+    /// Observe flow changes from the capture supervisor across writer restarts.
+    pub fn watch_capture(&self, capture: &teapot_store::budget::CaptureHandle) {
+        let watch: Arc<dyn CommitWatch> = self.changes.clone();
+        capture.watch_commits(&watch);
+    }
     /// A bus that counts dropped events in `counters`.
     #[must_use]
     pub fn new(config: BusConfig, counters: Arc<Counters>) -> Self {
-        Self {
-            core: Arc::new(Core {
-                active: AtomicUsize::new(0),
-                closed: AtomicBool::new(false),
-                config,
-                inner: Mutex::new(Inner {
-                    subs: Vec::new(),
-                    hold: VecDeque::new(),
-                    next_seq: 0,
-                    next_sub: 0,
-                }),
-                counters,
-                stats: Stats::default(),
-                next_uncaptured: AtomicU64::new(1),
+        let core = Arc::new(Core {
+            active: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+            config,
+            inner: Mutex::new(Inner {
+                subs: Vec::new(),
+                hold: VecDeque::new(),
+                next_seq: 0,
+                next_sub: 0,
             }),
-        }
+            counters,
+            stats: Stats::default(),
+            next_uncaptured: AtomicU64::new(1),
+        });
+        let changes = Arc::new(ChangeWatch(Arc::downgrade(&core)));
+        Self { core, changes }
     }
 
     /// True while someone subscribes. One atomic load: check it before
@@ -809,17 +881,27 @@ impl EventBus {
     /// A subscriber for an async task.
     #[must_use]
     pub fn subscribe(&self) -> Subscription {
-        let slot = self.core.subscribe(Wake::Task(None), None);
+        let (slot, _) = self.core.subscribe(Wake::Task(None), None, false);
         Subscription::new(slot, Arc::downgrade(&self.core))
+    }
+
+    /// Subscribe and return the first sequence that can be delivered.
+    #[must_use]
+    pub fn subscribe_with_watermark(&self, attach: bool) -> (Subscription, u64) {
+        let (slot, watermark) = self.core.subscribe(Wake::Task(None), None, attach);
+        (
+            Subscription::new(slot, Arc::downgrade(&self.core)),
+            watermark,
+        )
     }
 
     /// A subscriber for a plain thread, with an optional hook called when a
     /// notice is raised ([`Notify`]).
     #[must_use]
     pub fn subscribe_thread(&self, notify: Option<Notify>) -> ThreadSubscription {
-        let slot = self
+        let (slot, _) = self
             .core
-            .subscribe(Wake::Thread { outstanding: false }, notify);
+            .subscribe(Wake::Thread { outstanding: false }, notify, false);
         ThreadSubscription::new(slot, Arc::downgrade(&self.core))
     }
 

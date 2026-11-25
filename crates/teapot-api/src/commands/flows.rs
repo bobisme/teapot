@@ -107,7 +107,16 @@ pub struct FlowsListArgs {
     /// row's fields.
     #[serde(default)]
     pub fields: Vec<String>,
+    /// Internal bounded lookup of current rows for these IDs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ids: Vec<u64>,
+    /// Internal request for a writer-ordered attach fence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence: Option<String>,
 }
+
+/// Attach protocol capability probe, carried in the existing fence argument.
+pub const ATTACH_CAPABILITY: &str = "teapot-attach-capability-v1";
 
 /// What an empty argument object deserializes to (`limit` 50, not 0): a
 /// client that builds its call with `..Default::default()` sends arguments
@@ -123,6 +132,8 @@ impl Default for FlowsListArgs {
             after: None,
             count: false,
             fields: Vec::new(),
+            ids: Vec::new(),
+            fence: None,
         }
     }
 }
@@ -723,6 +734,9 @@ pub struct FlowsTailArgs {
     /// `gap` items).
     #[serde(default)]
     pub intercept: bool,
+    /// Internal TUI subscription: send a ready barrier and current-row changes.
+    #[serde(default)]
+    pub watch_changes: bool,
 }
 
 /// One streamed item of `flows tail`. The tag is `item` (`flow`, `gap`,
@@ -745,6 +759,12 @@ pub enum TailItem {
     /// the one field, for a reader that holds the row; `flows tail` prints
     /// nothing for it in text.
     Lead(TailLead),
+    /// The subscriber is registered; snapshot pages may now begin.
+    Ready { watermark: u64 },
+    /// A committed change; re-read the flow to obtain its current row.
+    Change { seq: u64, flow: u64 },
+    /// The writer has passed the named attach fence.
+    Fence { seq: u64, token: String },
 }
 
 /// A `lead` item of `flows tail` (bn-2nmj): flow `flow` now has, or no

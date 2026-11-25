@@ -1175,6 +1175,7 @@ pub fn run(
     let conn_gate = Arc::new(gate.clone());
     // bn-32s: the event bus, shared by the connections and the commands.
     let bus = EventBus::new(BusConfig::default(), Arc::clone(&counters));
+    bus.watch_capture(&capture);
     let log_file = log.as_ref().map(|l| l.file().path.clone());
     // M2 start-up steps (notes/m2-layout.md): one call per bone under its slot.
     // bn-1ih: the stop controller (`crate::stop`).

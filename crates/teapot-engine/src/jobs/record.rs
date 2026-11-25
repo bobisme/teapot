@@ -296,9 +296,11 @@ fn apply_trip(ops: Vec<(RecordOp, Option<RowAck>)>, capture: &CaptureHandle, fai
         })
         .collect();
     let applied = capture.run_priority_on_writer(move |conn, _, _, _| {
-        ops.iter()
-            .map(|op| apply(conn, op).map_err(|e| e.to_string()))
-            .collect::<Vec<_>>()
+        teapot_store::writer::WriterJobOutcome::no_flow_change(
+            ops.iter()
+                .map(|op| apply(conn, op).map_err(|e| e.to_string()))
+                .collect::<Vec<_>>(),
+        )
     });
     let results = match applied {
         Ok(results) => results,
@@ -511,8 +513,9 @@ pub struct AtStart {
 /// largest id is read on a read-only connection.
 #[must_use]
 pub fn at_start(capture: &CaptureHandle, project: &ProjectDir, now: OffsetDateTime) -> AtStart {
-    let done = match capture.run_on_writer(move |conn, _, _, _| rows::interrupt_running(conn, now))
-    {
+    let done = match capture.run_on_writer(move |conn, _, _, _| {
+        teapot_store::writer::WriterJobOutcome::no_flow_change(rows::interrupt_running(conn, now))
+    }) {
         Ok(Ok(done)) => Some(AtStart {
             interrupted: done.rows,
             max_id: done.max_id,

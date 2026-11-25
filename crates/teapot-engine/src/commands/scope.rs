@@ -73,6 +73,8 @@ impl ScopeCtx for Offline {}
 impl ScopeCtx for EngineCtx {
     fn put_in_force(&self, scope: &Scope) {
         self.scope.replace(scope.clone());
+        self.bus
+            .publish_engine(crate::capture::bus::EngineEvent::FlowReset);
     }
 }
 

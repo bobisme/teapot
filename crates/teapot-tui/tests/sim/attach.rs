@@ -68,16 +68,24 @@ struct Running {
 
 impl Running {
     fn start(root: &Path) -> Self {
+        Self::start_with_runtime(root, &root.join("run"))
+    }
+
+    fn start_with_runtime(root: &Path, runtime: &Path) -> Self {
+        Self::start_with_config(root, runtime, "")
+    }
+
+    fn start_with_config(root: &Path, runtime: &Path, extra: &str) -> Self {
         let project = root.join("p");
         std::fs::create_dir_all(project.join(".teapot")).expect("project dir");
-        std::fs::create_dir_all(root.join("run")).expect("run dir");
+        std::fs::create_dir_all(runtime).expect("run dir");
         std::fs::write(
             project.join(".teapot/config.toml"),
-            "[proxy]\nport = 0\nworkers = 2\n",
+            format!("[proxy]\nport = 0\nworkers = 2\n{extra}"),
         )
         .expect("config");
         let env = Env::new()
-            .with("XDG_RUNTIME_DIR", root.join("run"))
+            .with("XDG_RUNTIME_DIR", runtime)
             .with("XDG_DATA_HOME", root.join("data"))
             .with("XDG_STATE_HOME", root.join("state"));
         let mut options = EngineOptions::new(ProjectDir::new(&project), env);
@@ -89,7 +97,13 @@ impl Running {
                 tx.send(started.clone()).expect("send started");
             })
         });
-        let started = rx.recv_timeout(HANG).expect("the engine started");
+        let started = match rx.recv_timeout(HANG) {
+            Ok(started) => started,
+            Err(error) => panic!(
+                "the engine did not start: {error}; thread: {:?}",
+                thread.join()
+            ),
+        };
         Self {
             started,
             thread: Some(thread),
@@ -305,6 +319,309 @@ fn an_attached_view_holds_what_is_stored_and_what_arrives() {
     });
     drop(attached);
     served.join().expect("origin");
+}
+
+#[test]
+fn committed_tags_notes_and_deletes_refresh_the_attached_filter() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (origin, served) = origin(1);
+    let engine = Running::start(tmp.path());
+    engine.get(origin, "/tagged");
+    let id = engine.stored(1)[0];
+    let (mut bridge, feed) = Bridge::new(100);
+    let attached = Attachment::start_with(engine.endpoint(), feed, Some("tag:keep".to_owned()))
+        .expect("attach");
+    until("initial snapshot and fence", || {
+        bridge.on_dirty();
+        bridge.stats().snapshot_pages > 0 && bridge.loading().is_none()
+    });
+    assert_eq!(bridge.rows(), []);
+    engine
+        .cli(
+            "flows.tag",
+            &json!({"target": id.to_string(), "tags": ["keep"]}),
+        )
+        .expect("tag");
+    until("added tag matches", || {
+        bridge.on_dirty();
+        bridge.rows().iter().any(|r| r.id == id)
+    });
+    engine
+        .cli(
+            "flows.tag",
+            &json!({"target": id.to_string(), "tags": ["keep"], "remove": true}),
+        )
+        .expect("remove tag");
+    until("removed tag leaves view", || {
+        bridge.on_dirty();
+        bridge.rows().is_empty()
+    });
+    let before = bridge.stats().change_batches;
+    engine
+        .cli(
+            "flows.note",
+            &json!({"flow": id.to_string(), "text": "reviewed"}),
+        )
+        .expect("note");
+    until("note change re-read", || {
+        bridge.stats().change_batches > before
+    });
+    engine
+        .cli(
+            "flows.tag",
+            &json!({"target": id.to_string(), "tags": ["keep"]}),
+        )
+        .expect("tag again");
+    until("tag matches again", || {
+        bridge.on_dirty();
+        bridge.rows().iter().any(|r| r.id == id)
+    });
+    let mut conn = Connection::connect(
+        &engine.started.control_socket,
+        &Hello::new(ClientKind::Cli, Some(engine.started.project_id.to_string())),
+        &ClientConfig::default(),
+    )
+    .expect("socket");
+    conn.call(
+        "flows.delete",
+        &json!({"target": id.to_string()}),
+        Confirmation::Yes,
+        &mut CollectItems::default(),
+    )
+    .expect("delete");
+    until("deleted flow leaves view", || {
+        bridge.on_dirty();
+        bridge.rows().is_empty()
+    });
+    drop(attached);
+    served.join().expect("origin");
+}
+
+#[test]
+fn a_readable_capture_failed_engine_can_finish_attaching() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let engine = Running::start_with_config(
+        tmp.path(),
+        &tmp.path().join("run"),
+        "\n[budget]\nmax-store-mib = 16\ncheck-ms = 100\n",
+    );
+    let (origin, served) = origin(1);
+    engine.get(origin, "/before-failure");
+    let id = engine.stored(1)[0];
+    let blobs = engine.started.engine.project.blobs_dir();
+    std::fs::create_dir_all(&blobs).expect("blob directory");
+    let padding = std::fs::File::create(blobs.join("budget-test-padding")).expect("padding");
+    padding.set_len(20 * 1024 * 1024).expect("sparse padding");
+    until("capture failed", || {
+        matches!(
+            engine.started.engine.capture.state(),
+            teapot_store::budget::CaptureState::CaptureFailed(_)
+        )
+    });
+    let (mut bridge, feed) = Bridge::new(100);
+    let attached = Attachment::start(engine.endpoint(), feed).expect("attach to failed capture");
+    until("failed capture snapshot completes", || {
+        bridge.on_dirty();
+        bridge.stats().snapshot_pages > 0
+            && bridge.loading().is_none()
+            && bridge.rows().iter().any(|r| r.id == id)
+    });
+    drop(attached);
+    drop(padding);
+    served.join().expect("origin");
+}
+
+#[test]
+fn deleting_a_parent_refreshes_its_surviving_child() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let project = ProjectDir::new(tmp.path().join("p"));
+    let acquired = project.acquire("seed-parent").expect("seed project");
+    let conn = teapot_store::open::open_write(&project, &acquired.lock).expect("write project");
+    conn.execute_batch("INSERT INTO flows (id,state,origin,provenance,started_at,method,path,noise) VALUES (1,'complete','proxy','relayed',0,'GET','/parent','none'), (2,'complete','proxy','relayed',0,'GET','/child','none'); UPDATE flows SET parent=1 WHERE id=2;").expect("seed parent and child");
+    drop(conn);
+    drop(acquired);
+    let engine = Running::start(tmp.path());
+    let (mut bridge, feed) = Bridge::new(100);
+    let attached = Attachment::start(engine.endpoint(), feed).expect("attach");
+    until("parent and child loaded", || {
+        bridge.on_dirty();
+        bridge.loading().is_none()
+            && bridge
+                .rows()
+                .iter()
+                .any(|r| r.id == 2 && r.parent == Some(1))
+    });
+    let mut conn = Connection::connect(
+        &engine.started.control_socket,
+        &Hello::new(ClientKind::Cli, Some(engine.started.project_id.to_string())),
+        &ClientConfig::default(),
+    )
+    .expect("socket");
+    conn.call(
+        "flows.delete",
+        &json!({"target": "1"}),
+        Confirmation::Yes,
+        &mut CollectItems::default(),
+    )
+    .expect("delete parent");
+    until("child parent cleared", || {
+        bridge.on_dirty();
+        !bridge.rows().iter().any(|r| r.id == 1)
+            && bridge
+                .rows()
+                .iter()
+                .any(|r| r.id == 2 && r.parent.is_none())
+    });
+    drop(attached);
+}
+
+#[test]
+fn imported_flows_reach_an_already_attached_view() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let engine = Running::start(tmp.path());
+    let (mut bridge, feed) = Bridge::new(100);
+    let attached = Attachment::start(engine.endpoint(), feed).expect("attach");
+    until("initial snapshot and fence", || {
+        bridge.on_dirty();
+        bridge.stats().snapshot_pages > 0 && bridge.loading().is_none()
+    });
+    let file = tmp.path().join("one.har");
+    let har = json!({"log": {"version":"1.2", "creator":{"name":"test","version":"1"}, "entries":[{
+        "startedDateTime":"2026-11-19T10:00:00Z", "time":10,
+        "request":{"method":"GET","url":"http://example.test/imported","httpVersion":"HTTP/1.1","headers":[],"queryString":[],"cookies":[],"headersSize":-1,"bodySize":0},
+        "response":{"status":200,"statusText":"OK","httpVersion":"HTTP/1.1","headers":[],"cookies":[],"content":{"size":2,"mimeType":"text/plain","text":"ok"},"redirectURL":"","headersSize":-1,"bodySize":2},
+        "cache":{},"timings":{"send":1,"wait":8,"receive":1}
+    }]}});
+    std::fs::write(&file, serde_json::to_vec(&har).expect("HAR")).expect("write HAR");
+    let result = engine
+        .cli("flows.import", &json!({"file": file.to_string_lossy()}))
+        .expect("import");
+    let id = result.value["first_flow"].as_u64().expect("imported flow");
+    until("imported flow appears", || {
+        bridge.on_dirty();
+        bridge.rows().iter().any(|row| row.id == id)
+    });
+    assert_eq!(bridge.rows().iter().filter(|row| row.id == id).count(), 1);
+    drop(attached);
+}
+
+#[test]
+fn a_refused_connect_reaches_an_already_attached_view() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let engine = Running::start(tmp.path());
+    let (mut bridge, feed) = Bridge::new(100);
+    let attached = Attachment::start(engine.endpoint(), feed).expect("attach");
+    until("initial snapshot and fence", || {
+        bridge.on_dirty();
+        bridge.stats().snapshot_pages > 0 && bridge.loading().is_none()
+    });
+    let target = engine.started.listener;
+    let mut stream = TcpStream::connect(target).expect("proxy");
+    stream.set_read_timeout(Some(HANG)).expect("hang guard");
+    write!(
+        stream,
+        "CONNECT {target} HTTP/1.1\r\nhost: {target}\r\nconnection: close\r\n\r\n"
+    )
+    .expect("CONNECT");
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).expect("response");
+    assert!(response.starts_with(b"HTTP/1.1 403"));
+    let id = engine.stored(1)[0];
+    until("refusal arrives", || {
+        bridge.on_dirty();
+        bridge
+            .rows()
+            .iter()
+            .any(|row| row.id == id && row.state == "error")
+    });
+    drop(attached);
+}
+
+/// Release measurement: this writes and loads 100k rows, so it is deliberately
+/// ignored in routine tests. Run explicitly with `--release --ignored`.
+#[test]
+#[ignore = "100k persisted-flow release measurement"]
+fn release_attach_one_hundred_thousand_persisted_flows() {
+    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    let tmp = tempfile::Builder::new()
+        .prefix("attach-100k-")
+        .tempdir_in(target)
+        .expect("project on ext4");
+    let runtime = tempfile::Builder::new()
+        .prefix("tp-")
+        .tempdir_in("/tmp")
+        .expect("short socket directory");
+    let project = ProjectDir::new(tmp.path().join("p"));
+    let acquired = project.acquire("seed-100k").expect("seed project");
+    let conn = teapot_store::open::open_write(&project, &acquired.lock).expect("write project");
+    conn.execute_batch("BEGIN; WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000) INSERT INTO flows (id,state,origin,provenance,started_at,scheme,host,host_rev,port,method,path,status,noise) SELECT i,'complete','proxy','relayed',0,'http','example.test','tset.elpmaxe',80,'GET','/seed',200,'none' FROM n; COMMIT;").expect("seed 100k flows");
+    drop(conn);
+    drop(acquired);
+    let engine = Running::start_with_runtime(tmp.path(), runtime.path());
+    let (mut bridge, feed) = Bridge::new(100_000);
+    let began = Instant::now();
+    let attached = Attachment::start(engine.endpoint(), feed).expect("attach");
+    until("100k snapshot and fence", || {
+        bridge.on_dirty();
+        bridge.stats().snapshot_pages >= 100
+            && bridge.loading().is_none()
+            && bridge.rows().len() == 100_000
+    });
+    let elapsed = began.elapsed();
+    let ids: std::collections::HashSet<_> = bridge.rows().iter().map(|row| row.id).collect();
+    assert_eq!(ids.len(), 100_000);
+    assert!((1..=100_000).all(|id| ids.contains(&id)));
+    let stats = bridge.stats();
+    assert!(stats.max_snapshot_frame <= MAX_SERVER_FRAME as u64);
+    let memory = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let rss = memory
+        .lines()
+        .find(|line| line.starts_with("VmRSS:"))
+        .unwrap_or("VmRSS unavailable");
+    let hwm = memory
+        .lines()
+        .find(|line| line.starts_with("VmHWM:"))
+        .unwrap_or("VmHWM unavailable");
+    eprintln!(
+        "100k attach: {:?}; pages {}; max server-frame payload {} bytes; {}; {}; project {}; socket {}",
+        elapsed,
+        stats.snapshot_pages,
+        stats.max_snapshot_frame,
+        rss,
+        hwm,
+        project.root().display(),
+        engine.started.control_socket.display()
+    );
+    attached.tail_filter().set(Some("tag:bulk".to_owned()));
+    until("empty bulk filter is ready", || {
+        bridge.on_dirty();
+        bridge.stats().snapshot_pages > stats.snapshot_pages
+            && bridge.loading().is_none()
+            && bridge.rows().is_empty()
+    });
+    let tagged = engine
+        .cli(
+            "flows.tag",
+            &json!({"target": "host:example.test", "tags": ["bulk"]}),
+        )
+        .expect("bulk tag");
+    assert_eq!(tagged.value["count"], json!(100_000));
+    until("100k bulk change reconciled after idle", || {
+        bridge.on_dirty();
+        bridge.loading().is_none() && bridge.rows().len() == 100_000
+    });
+    assert_eq!(
+        bridge
+            .rows()
+            .iter()
+            .map(|row| row.id)
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        100_000
+    );
+    drop(attached);
+    drop(engine);
+    let _retained_project = tmp.keep();
 }
 
 /// The view's flow IDs after a Dirty.

@@ -837,6 +837,7 @@ struct Inner {
 struct Core {
     state: CaptureState,
     writer: Option<Writer>,
+    commit_watches: Vec<std::sync::Weak<dyn crate::queue::CommitWatch>>,
     /// The failed writer's numbers, kept for status after it is joined.
     last_stats: Option<WriterStats>,
     /// The writer a resume took out and is shutting down: its last batch may
@@ -856,6 +857,19 @@ struct Core {
 }
 
 impl Inner {
+    fn notify_flow_reset(&self) {
+        let watches: Vec<_> = {
+            let mut core = self.core();
+            core.commit_watches.retain(|watch| watch.strong_count() > 0);
+            core.commit_watches
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .collect()
+        };
+        for watch in watches {
+            watch.reset_required();
+        }
+    }
     fn core(&self) -> MutexGuard<'_, Core> {
         // Nothing panics while holding it; every update leaves it whole.
         self.core.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1080,6 +1094,26 @@ impl fmt::Debug for CaptureHandle {
 }
 
 impl CaptureHandle {
+    /// Watch the current and every subsequently resumed writer.
+    pub fn watch_commits(&self, watch: &Arc<dyn crate::queue::CommitWatch>) {
+        let mut core = self.inner.core();
+        core.commit_watches.retain(|w| w.strong_count() > 0);
+        let weak = Arc::downgrade(watch);
+        if !core
+            .commit_watches
+            .iter()
+            .any(|w| std::sync::Weak::ptr_eq(w, &weak))
+        {
+            core.commit_watches.push(weak);
+        }
+        if let Some(writer) = &core.writer {
+            writer.sender().watch_commits(watch);
+        }
+        if let Some(sender) = &core.draining {
+            sender.watch_commits(watch);
+        }
+    }
+
     /// A sender to the running writer, for one new flow. `None` while
     /// capture is off: relay the flow without capture (it is counted in
     /// [`CaptureStatus::flows_not_captured`]).
@@ -1127,6 +1161,28 @@ impl CaptureHandle {
             .collect()
     }
 
+    /// Publish a fence while capture is failed and every old writer mark is
+    /// settled. Holding the state lock prevents resume from beginning between
+    /// the check and the publication; recovery subsequently emits a reset.
+    pub fn fence_if_failed(&self, publish: impl FnOnce()) -> bool {
+        let mut core = self.inner.core();
+        self.inner.observe_writer(&mut core);
+        if !matches!(core.state, CaptureState::CaptureFailed(_)) {
+            return false;
+        }
+        let settled = core
+            .writer
+            .iter()
+            .map(Writer::sender)
+            .chain(core.draining.clone())
+            .all(|sender| !matches!(sender.mark().state(), crate::queue::MarkState::Pending));
+        if settled {
+            publish();
+        }
+        drop(core);
+        settled
+    }
+
     /// The capture state.
     #[must_use]
     pub fn state(&self) -> CaptureState {
@@ -1159,7 +1215,12 @@ impl CaptureHandle {
     /// [`GcError::Timeout`] when the writer does not answer in time.
     pub fn run_on_writer<R: Send + 'static>(
         &self,
-        job: impl FnOnce(&mut rusqlite::Connection, Option<&mut BlobStore>, &GcGate, u32) -> R
+        job: impl FnOnce(
+            &mut rusqlite::Connection,
+            Option<&mut BlobStore>,
+            &GcGate,
+            u32,
+        ) -> crate::writer::WriterJobOutcome<R>
         + Send
         + 'static,
     ) -> Result<R, GcError> {
@@ -1176,7 +1237,12 @@ impl CaptureHandle {
     /// disconnect instead of producing a timeout.
     pub fn run_on_writer_to_completion<R: Send + 'static>(
         &self,
-        job: impl FnOnce(&mut rusqlite::Connection, Option<&mut BlobStore>, &GcGate, u32) -> R
+        job: impl FnOnce(
+            &mut rusqlite::Connection,
+            Option<&mut BlobStore>,
+            &GcGate,
+            u32,
+        ) -> crate::writer::WriterJobOutcome<R>
         + Send
         + 'static,
     ) -> Result<R, GcError> {
@@ -1190,7 +1256,12 @@ impl CaptureHandle {
     /// Returns a writer error if the writer is unavailable or times out.
     pub fn run_priority_on_writer<R: Send + 'static>(
         &self,
-        job: impl FnOnce(&mut rusqlite::Connection, Option<&mut BlobStore>, &GcGate, u32) -> R
+        job: impl FnOnce(
+            &mut rusqlite::Connection,
+            Option<&mut BlobStore>,
+            &GcGate,
+            u32,
+        ) -> crate::writer::WriterJobOutcome<R>
         + Send
         + 'static,
     ) -> Result<R, GcError> {
@@ -1199,7 +1270,12 @@ impl CaptureHandle {
 
     fn run_on_writer_inner<R: Send + 'static>(
         &self,
-        job: impl FnOnce(&mut rusqlite::Connection, Option<&mut BlobStore>, &GcGate, u32) -> R
+        job: impl FnOnce(
+            &mut rusqlite::Connection,
+            Option<&mut BlobStore>,
+            &GcGate,
+            u32,
+        ) -> crate::writer::WriterJobOutcome<R>
         + Send
         + 'static,
         priority: bool,
@@ -1210,7 +1286,13 @@ impl CaptureHandle {
         let rows = self.inner.budget.gc_rows;
         let job = crate::writer::WriterJob::new(
             move |conn: &mut rusqlite::Connection, store: Option<&mut BlobStore>| {
-                let _ = tx.try_send(job(conn, store, &gate, rows));
+                let outcome = job(conn, store, &gate, rows);
+                let _ = tx.try_send(outcome.value);
+                crate::writer::WriterJobOutcome {
+                    value: (),
+                    changes: outcome.changes,
+                    invalidate: outcome.invalidate,
+                }
             },
         );
         let admission = {
@@ -1240,7 +1322,12 @@ impl CaptureHandle {
     /// Returns [`GcError::WriterGone`] when the writer is unavailable.
     pub async fn run_on_writer_async<R: Send + 'static>(
         &self,
-        job: impl FnOnce(&mut rusqlite::Connection, Option<&mut BlobStore>, &GcGate, u32) -> R
+        job: impl FnOnce(
+            &mut rusqlite::Connection,
+            Option<&mut BlobStore>,
+            &GcGate,
+            u32,
+        ) -> crate::writer::WriterJobOutcome<R>
         + Send
         + 'static,
     ) -> Result<R, GcError> {
@@ -1254,7 +1341,13 @@ impl CaptureHandle {
         let gate = self.inner.gate.clone();
         let rows = self.inner.budget.gc_rows;
         let job = crate::writer::WriterJob::new(move |conn, store| {
-            reply.send(Ok(job(conn, store, &gate, rows)));
+            let outcome = job(conn, store, &gate, rows);
+            reply.send(Ok(outcome.value));
+            crate::writer::WriterJobOutcome {
+                value: (),
+                changes: outcome.changes,
+                invalidate: outcome.invalidate,
+            }
         });
         let admission = {
             let mut core = self.inner.core();
@@ -1341,6 +1434,7 @@ impl CaptureSupervisor {
             core: Mutex::new(Core {
                 state: CaptureState::Capturing,
                 writer: None,
+                commit_watches: Vec::new(),
                 last_stats: None,
                 draining: None,
                 usage: None,
@@ -1488,6 +1582,14 @@ impl CaptureSupervisor {
         let mut core = self.inner.core();
         let (event, out) = match out {
             Ok((report, writer)) => {
+                core.commit_watches.retain(|w| w.strong_count() > 0);
+                for watch in core
+                    .commit_watches
+                    .iter()
+                    .filter_map(std::sync::Weak::upgrade)
+                {
+                    writer.sender().watch_commits(&watch);
+                }
                 core.writer = Some(writer);
                 core.warning = None;
                 core.resumes += 1;
@@ -1510,7 +1612,10 @@ impl CaptureSupervisor {
         last_flow: u64,
     ) -> Result<(ResumeReport, Writer), ResumeError> {
         let inner = &self.inner;
-        let recovery = match recovery::recover(&inner.dir, lock) {
+        let recovered = recovery::recover(&inner.dir, lock);
+        // Recovery may commit row changes even when a later step fails.
+        inner.notify_flow_reset();
+        let recovery = match recovered {
             Ok(report) => report,
             Err(err) => {
                 // A full disk can refuse recovery's own write: say the disk

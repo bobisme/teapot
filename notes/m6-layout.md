@@ -324,6 +324,15 @@ bn-25os, bn-wru7, bn-pze0 and bn-1hh0 group the work and own no source files.
 | bn-u4h5 | Run grouping | Run accounting and lookup tests | Verified send refs and jobs | Request refs, store and job accounting after design | — |
 | bn-186x | Job reference debits | Job refs and accounting tests | Dedicated allocator, receipts and budgets | Job handlers, allocator and store after earlier scan and race work | — |
 
+## bn-zff1 attach contract exception
+
+The 100k attach prerequisite crosses the existing TUI launch, flow tail,
+store paging, and flow-mutation boundaries. It changes the flow subscription
+and mutation notification contract together with the TUI bridge, rather than
+only raising the snapshot limit. This work precedes bn-38eu and bn-3ae3 and
+requires coordination at the existing engine flow and TUI attach edit points.
+It introduces no schema migration.
+
 ## Shared files
 
 | File | Slot group or edit point | Bones |

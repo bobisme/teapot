@@ -196,12 +196,12 @@ impl Persist for WriterPersist {
         let session = session.clone();
         self.capture
             .run_on_writer(move |conn, _, _, _| {
-                if create {
+                teapot_store::writer::WriterJobOutcome::no_flow_change(if create {
                     teapot_store::sessions::save(conn, &session).map(|()| true)
                 } else {
                     let name = session.name.clone();
                     teapot_store::sessions::update(conn, &name, |row| *row = session)
-                }
+                })
             })
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())
@@ -228,15 +228,17 @@ impl Persist for WriterPersist {
         let csrf = csrf.cloned();
         self.capture
             .run_on_writer(move |conn, _, _, _| {
-                teapot_store::sessions::update(conn, &name, |row| {
-                    row.jar = merge_jar(&row.jar, &changes);
-                    if let Some(csrf) = csrf {
-                        row.csrf = csrf;
-                    }
-                    if last_used > row.last_used_at {
-                        row.last_used_at = last_used;
-                    }
-                })
+                teapot_store::writer::WriterJobOutcome::no_flow_change(
+                    teapot_store::sessions::update(conn, &name, |row| {
+                        row.jar = merge_jar(&row.jar, &changes);
+                        if let Some(csrf) = csrf {
+                            row.csrf = csrf;
+                        }
+                        if last_used > row.last_used_at {
+                            row.last_used_at = last_used;
+                        }
+                    }),
+                )
             })
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())
@@ -245,7 +247,11 @@ impl Persist for WriterPersist {
     fn remove(&self, name: &SessionName) -> Result<(), String> {
         let name = name.clone();
         self.capture
-            .run_on_writer(move |conn, _, _, _| teapot_store::sessions::remove(conn, &name))
+            .run_on_writer(move |conn, _, _, _| {
+                teapot_store::writer::WriterJobOutcome::no_flow_change(
+                    teapot_store::sessions::remove(conn, &name),
+                )
+            })
             .map_err(|e| e.to_string())?
             .map(drop)
             .map_err(|e| e.to_string())
@@ -256,7 +262,9 @@ impl Persist for WriterPersist {
         let row = self
             .capture
             .run_on_writer_to_completion(move |conn, _, _, _| {
-                teapot_store::sessions::load(conn, &wanted)
+                teapot_store::writer::WriterJobOutcome::no_flow_change(
+                    teapot_store::sessions::load(conn, &wanted),
+                )
             })
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;

@@ -134,6 +134,7 @@ pub struct Connection {
     /// Set once the connection can no longer be used.
     broken: bool,
     deadline: Option<std::time::Instant>,
+    max_frame_bytes: usize,
 }
 
 /// Size of each read from the engine.
@@ -196,6 +197,7 @@ impl Connection {
             next_id: 1,
             broken: false,
             deadline: None,
+            max_frame_bytes: 0,
         };
         let busy = |e: ClientError| match e {
             ClientError::Io(e) if is_timeout(&e) => ClientError::Busy {
@@ -429,6 +431,7 @@ impl Connection {
         let mut scratch = vec![0u8; READ_CHUNK];
         loop {
             if let Some(frame) = self.decoder.next_frame()? {
+                self.max_frame_bytes = self.max_frame_bytes.max(frame.len());
                 return Ok(decode(&frame, MAX_SERVER_FRAME)?);
             }
             self.apply_deadline()?;
@@ -442,6 +445,12 @@ impl Connection {
             }
             self.decoder.push(&scratch[..n])?;
         }
+    }
+
+    /// Largest decoded server-frame payload read on this connection.
+    #[must_use]
+    pub const fn max_frame_bytes(&self) -> usize {
+        self.max_frame_bytes
     }
 }
 

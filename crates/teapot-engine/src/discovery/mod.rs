@@ -226,7 +226,7 @@ mod tests {
         let (started_tx, started) = mpsc::channel::<()>();
         let (release, held) = mpsc::channel::<()>();
         writer
-            .request_job(WriterJob::new(move |_, _| {
+            .request_job(WriterJob::no_flow_change(move |_, _| {
                 let _ = started_tx.send(());
                 // A hang guard, not a bound.
                 let _ = held.recv_timeout(Duration::from_secs(60));

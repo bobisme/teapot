@@ -480,7 +480,9 @@ impl Persistence {
     fn replace(&self, clearance: Clearance) -> Result<Clearance, MutationError> {
         self.capture
             .run_on_writer_to_completion(move |conn, _, _, _| {
-                teapot_store::clearances::replace(conn, clearance)
+                teapot_store::writer::WriterJobOutcome::no_flow_change(
+                    teapot_store::clearances::replace(conn, clearance),
+                )
             })
             .map_err(|_| MutationError::Unavailable)?
             .map_err(|_| MutationError::Store)
@@ -489,7 +491,9 @@ impl Persistence {
     fn revoke(&self, host: String) -> Result<bool, MutationError> {
         self.capture
             .run_on_writer_to_completion(move |conn, _, _, _| {
-                teapot_store::clearances::revoke(conn, &host)
+                teapot_store::writer::WriterJobOutcome::no_flow_change(
+                    teapot_store::clearances::revoke(conn, &host),
+                )
             })
             .map_err(|_| MutationError::Unavailable)?
             .map_err(|_| MutationError::Store)
@@ -980,7 +984,9 @@ fn apply_cookie_header(headers: &mut Headers, clearance: &BTreeMap<String, Secre
 pub fn start(project: &ProjectDir, capture: CaptureHandle, clock: SharedClock) -> Clearances {
     let now = clock.now_utc();
     match capture.run_on_writer_to_completion(move |conn, _, _, _| {
-        teapot_store::clearances::gc_expired(conn, now)
+        teapot_store::writer::WriterJobOutcome::no_flow_change(
+            teapot_store::clearances::gc_expired(conn, now),
+        )
     }) {
         Ok(Ok(_)) => {}
         Ok(Err(error)) => {
