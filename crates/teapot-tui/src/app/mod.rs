@@ -58,6 +58,8 @@ impl From<Event> for Msg {
 pub struct App {
     /// Overlays, confirm dialogs on top (see `crate::overlays`).
     overlays: ModalStack<Msg>,
+    // Opt-in PTY measurement counter; never enabled in normal output.
+    paint_keys: Option<u64>,
     /// The in-app log (bn-pcp's log view reads it).
     log: LogBuffer,
     // bn-3tu: the view store and bridge handle.
@@ -146,6 +148,9 @@ impl App {
             selection: None,
             tail_filter: None,
             overlays: ModalStack::new(),
+            paint_keys: (std::env::var_os("TEAPOT_DEBUG_PAINT").as_deref()
+                == Some(std::ffi::OsStr::new("1")))
+            .then_some(0),
             log,
             // bn-3tu: the view store and bridge handle.
             // bn-3gx: the Flows view.
@@ -418,11 +423,20 @@ impl App {
         &self.log
     }
 
+    const fn count_paint_key(&mut self, event: &Event) {
+        if matches!(event, Event::Key(_))
+            && let Some(keys) = &mut self.paint_keys
+        {
+            *keys = keys.saturating_add(1);
+        }
+    }
+
     #[allow(
         clippy::match_same_arms,
         reason = "one arm per bone's slot; each bone fills its own"
     )]
     fn on_event(&mut self, event: Event) -> Cmd<Msg> {
+        self.count_paint_key(&event);
         // bn-1vd: the stop key works in every state, over any overlay.
         if let Some(cmd) = actions::stop_key(self, &event) {
             return cmd;
@@ -726,6 +740,26 @@ impl Model for App {
         self.shell.draw_toasts(surface, areas.body);
 
         self.overlays.view(surface);
+
+        // Fixed width and location allow a PTY reader to distinguish this
+        // counter from user-controlled status text, even across overlays.
+        if let Some(keys) = self.paint_keys
+            && areas.status.width >= 22
+            && areas.status.height > 0
+        {
+            let (rows, epoch, next) = self
+                .bridge
+                .with_store(|store| (store.rows().len(), store.epoch(), store.end_seq()));
+            let gaps = self.bridge.stats().source_gaps;
+            let loading = u8::from(self.bridge.loading().is_some());
+            let marker = format!("K:{keys:020} R:{rows} E:{epoch} S:{next} G:{gaps} L:{loading} ");
+            surface.line(
+                Rect::new(areas.status.x, areas.status.y, areas.status.width, 1),
+                &crate::render_backend::Line::from_spans([crate::render_backend::Span::raw(
+                    marker,
+                )]),
+            );
+        }
     }
 
     // bn-3tu: the engine bridge's Dirty thread (same id every call).
@@ -733,5 +767,42 @@ impl Model for App {
         &self,
     ) -> Vec<Box<dyn crate::render_backend::subscription::Subscription<Msg>>> {
         vec![self.bridge.subscription()]
+    }
+}
+
+#[cfg(test)]
+mod paint_tests {
+    use super::*;
+    use crate::render_backend::{Key, Simulator};
+
+    #[test]
+    fn marker_counts_keys_through_overlays_and_survives_resizes() {
+        let mut app = App::new(LogBuffer::default());
+        app.paint_keys = Some(0);
+        let mut sim = Simulator::new(app);
+        assert!(
+            sim.screen(80, 24)
+                .contains("K:00000000000000000000 R:0 E:0 S:0")
+        );
+        sim.model_mut()
+            .confirm(Confirm::new("Quit", "Leave?", Msg::Quit));
+        sim.keys(&[Key::char('x'), Key::char('x'), Key::char('n')]);
+        let screen = sim.screen(40, 12);
+        assert!(screen.contains("K:00000000000000000003"), "{screen}");
+        sim.event(&Event::Resize {
+            width: 100,
+            height: 30,
+        });
+        assert!(sim.screen(100, 30).contains("K:00000000000000000003"));
+        assert!(!sim.screen(21, 12).contains("K:"));
+    }
+
+    #[test]
+    fn disabled_marker_does_not_appear() {
+        let mut app = App::new(LogBuffer::default());
+        app.paint_keys = None;
+        let mut sim = Simulator::new(app);
+        sim.key(Key::char('j'));
+        assert!(!sim.screen(80, 24).contains("K:000000000000000000"));
     }
 }
