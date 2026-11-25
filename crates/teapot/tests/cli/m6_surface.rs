@@ -11,6 +11,7 @@ pub const SURFACES: &[&Surface] = &[
     // bn-2je8: WebSocket commands (`m6_websocket.rs`).
     // bn-3pxi: Demo (`m6_demo.rs`).
     // bn-lc16: SOCKS tool options (`m6_socks.rs`).
+    &crate::m6_socks::SURFACE,
     // bn-hty8: HTTP protocol selectors (`m6_http2_replay.rs`).
     // bn-2ytv: Protocol output (`m6_http2_protocol.rs`).
     // bn-sp8v: Race command protocol (`m6_http2_race.rs`).

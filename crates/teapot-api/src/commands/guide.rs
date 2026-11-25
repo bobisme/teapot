@@ -1112,6 +1112,41 @@ pub const TOPICS: &[Topic] = &[
     // bn-2ytv: `http2`.
     // bn-2je8: `websocket`.
     // bn-lc16: `socks`.
+    Topic {
+        name: "socks",
+        title: "Run a tool through the SOCKS5 listener",
+        summary: "SOCKS5 CONNECT with proxy-side name resolution",
+        steps: &[
+            step(
+                "Start the regular listener. It defaults to loopback and accepts SOCKS5 CONNECT without authentication alongside HTTP",
+                "teapot proxy start --detach",
+            ),
+            step(
+                "Read proxy.engine.socks5 for the exact socks5h:// URL. The pass and pass.relay control admission of unchanged relayed SOCKS traffic; scope applies to originated or edited traffic",
+                "teapot proxy status --json",
+            ),
+            step(
+                "Use a destination permitted by your pass and relay policy. Curl prefers the HTTPS proxy variables, so remove them for this child to use ALL_PROXY. The h in socks5h asks teapot to resolve the name",
+                "teapot run -- env -u https_proxy -u HTTPS_PROXY curl https://example.com",
+            ),
+            step(
+                "Find the recorded traffic",
+                "teapot flows list host:example.com --json",
+            ),
+            step(
+                "Check listener availability and whether the unauthenticated listener is exposed on a non-loopback address",
+                "teapot doctor --json",
+            ),
+            step(
+                "Use the HTTP proxy only for one command",
+                "teapot run --no-socks -- curl https://example.com",
+            ),
+            step(
+                "Disable SOCKS5 detection in regular mode on the next start. Explicit socks5 mode serves SOCKS5 only",
+                "teapot config set proxy.socks false",
+            ),
+        ],
+    },
     // bn-yzb1: `bot-protection`.
     // bn-1mdq: `demo`.
 ];

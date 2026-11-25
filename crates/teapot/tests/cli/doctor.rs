@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::exit_codes::{code, stderr, stdout};
 
-const IDS: [&str; 13] = [
+const IDS: [&str; 14] = [
     "platform",
     "reactor",
     "directories",
@@ -19,6 +19,7 @@ const IDS: [&str; 13] = [
     "database",
     "ca",
     "engine",
+    "socks5",
     "pass",
     "disk",
     "playpen",

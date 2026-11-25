@@ -38,6 +38,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::future::{Future, ready};
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -62,6 +63,7 @@ use teapot_store::schema;
 use super::Offline;
 use crate::ca::authority::CaStore;
 use crate::clock::{SharedClock, SystemClock};
+use crate::dispatch::SocksDispatch;
 use crate::engine::EngineCtx;
 use crate::gate::load::{self as pass_load};
 use crate::runtime::{self, ReactorReport, ReactorVerdict, RuntimeError, RuntimeSettings};
@@ -300,6 +302,8 @@ pub struct EngineSelf {
     /// bn-240q: what is wrong with its Lua host (a stuck state replaced,
     /// abandoned threads, Lua off); `None` when nothing.
     pub lua: Option<String>,
+    /// The running main listener and its SOCKS dispatch settings.
+    pub(crate) socks: (SocketAddr, SocksDispatch),
 }
 
 /// Everything a check may look at.
@@ -400,6 +404,7 @@ pub const CHECKS: &[&dyn Check] = &[
     &Database,
     &CertificateAuthority,
     &EngineState,
+    &Socks,
     &PassFile,
     &Disk,
     &Playpen,
@@ -1002,6 +1007,64 @@ impl Check for EngineState {
     }
 }
 
+// -- SOCKS5
+
+#[derive(Debug, Clone, Copy)]
+struct Socks;
+
+impl Check for Socks {
+    fn id(&self) -> &'static str {
+        "socks5"
+    }
+
+    fn run(&self, cx: &DoctorCx) -> Outcome {
+        let (dispatch, address, endpoint) = cx.engine.as_ref().map_or_else(
+            || {
+                let proxy = cx.settings().proxy;
+                (
+                    SocksDispatch::for_listener(&proxy.mode, proxy.socks),
+                    proxy.address,
+                    format!("next start on {}", proxy.address),
+                )
+            },
+            |engine| {
+                let (listener, dispatch) = engine.socks;
+                (
+                    dispatch,
+                    listener.ip(),
+                    dispatch
+                        .url(listener)
+                        .unwrap_or_else(|| listener.to_string()),
+                )
+            },
+        );
+        socks_description(dispatch, address, &endpoint)
+    }
+}
+
+fn socks_description(dispatch: SocksDispatch, address: IpAddr, endpoint: &str) -> Outcome {
+    if dispatch == SocksDispatch::Off {
+        return Outcome::ok(format!(
+            "SOCKS5 disabled ({endpoint}). See teapot guide socks for regular mode and proxy.socks settings"
+        ));
+    }
+    let mode = match dispatch {
+        SocksDispatch::Only => "SOCKS5 only",
+        _ => "SOCKS5 and HTTP",
+    };
+    let detail = format!(
+        "{mode} ({endpoint}). SOCKS5 uses no authentication and supports CONNECT only. Configure tools with the socks5h:// URL from teapot proxy status --json"
+    );
+    if address.is_loopback() {
+        Outcome::ok(detail)
+    } else {
+        Outcome::warn(
+            format!("{detail}. {address} is a non-loopback bind"),
+            "teapot proxy stop && teapot proxy start --detach --listen 127.0.0.1:0",
+        )
+    }
+}
+
 // -- pass
 
 /// The pass file, if one is configured, loads.
@@ -1249,6 +1312,7 @@ impl DoctorHost for EngineCtx {
                 instance: self.instance.clone(),
                 // bn-240q.
                 lua: self.lua.host_problem(),
+                socks: (self.listener, self.socks),
             }),
             ca_store: Some(self.ca_store.clone()),
             system: Box::new(RealSystem),

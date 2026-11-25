@@ -23,6 +23,11 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "no_socks": {
+            "default": false,
+            "description": "Suppress both SOCKS5 proxy variables for the child.",
+            "type": "boolean"
+          },
           "pass": {
             "default": null,
             "description": "`--pass FILE` (global flag), for the engine this command starts.",
@@ -259,7 +264,7 @@ expression: pretty(schema)
             ]
           },
           "proxy": {
-            "description": "The proxy, `http://address:port`.",
+            "description": "The main proxy URL, `http://address:port` or `socks5h://address:port`\nin SOCKS-only mode. See `set` for every exported variable.",
             "type": "string"
           },
           "set": {
