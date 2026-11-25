@@ -4,7 +4,7 @@ expression: text
 ---
 errors    1
 warnings  0
-file                                          line
+file                                  line
 <project>/.teapot/scripts/orders.lua  2
   severity  error
   code      bad-filter

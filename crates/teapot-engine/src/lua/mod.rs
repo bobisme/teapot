@@ -266,6 +266,14 @@ impl Lua {
         &self.limits
     }
 
+    /// The current check state's successful queue admissions, for tests.
+    #[cfg(feature = "test-watchdog")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn check_jobs_sent_for_test(&self) -> Option<usize> {
+        self.check.current().map(|host| host.sent_for_test())
+    }
+
     /// Hook calls the hook thread matched again in the current set because
     /// they were planned against a set a reload replaced while they were
     /// queued (`teapot_lua::loader`; bn-3vtc, bn-2f2m). Counted for the

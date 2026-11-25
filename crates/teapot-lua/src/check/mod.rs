@@ -315,6 +315,8 @@ pub struct CheckHost {
     /// bn-pba0: what [`Canceller::cancel_with`] left for the thread.
     halts: Halts,
     queued: Arc<AtomicUsize>,
+    #[cfg(feature = "test-watchdog")]
+    sent_for_test: AtomicUsize,
     stopping: Arc<AtomicBool>,
     limit: usize,
     thread: Mutex<Option<(JoinHandle<()>, Receiver<()>)>>,
@@ -390,6 +392,8 @@ impl CheckHost {
             tx: Mutex::new(tx),
             halts,
             queued,
+            #[cfg(feature = "test-watchdog")]
+            sent_for_test: AtomicUsize::new(0),
             stopping,
             limit: limits.check_queue,
             thread: Mutex::new(Some((join, exit_rx))),
@@ -482,7 +486,17 @@ impl CheckHost {
             self.queued.fetch_sub(1, Ordering::AcqRel);
             return refuse(job, "the check thread has ended");
         }
+        #[cfg(feature = "test-watchdog")]
+        self.sent_for_test.fetch_add(1, Ordering::Release);
         Ok(())
+    }
+
+    /// Number of successfully queued jobs, for deterministic watchdog tests.
+    #[cfg(feature = "test-watchdog")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn sent_for_test(&self) -> usize {
+        self.sent_for_test.load(Ordering::Acquire)
     }
 
     /// Cancels `job`: its coroutine is dropped, its operations are cancelled

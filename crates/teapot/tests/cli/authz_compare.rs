@@ -711,9 +711,10 @@ fn without_wait_the_job_runs_in_the_engine_and_stores_its_rows() {
 #[test]
 fn waiting_authz_compare_outlives_a_disconnected_caller() {
     let w = World::new();
-    // The testbed writes part of this response immediately, then pauses
-    // before writing the rest. Disconnect while its first replay is in flight.
-    let flow = w.record("bob", "/slow?chunk=64&delay_ms=2000");
+    // Hold the first replay at the origin. Disconnect while it is in flight,
+    // then release it; later replays answer immediately.
+    let flow = w.record("bob", "/slow?chunk=64&delay_ms=0");
+    let first = w.testbed.recorder().hold_next_request("GET /slow");
     let before = w.testbed.recorder().request_count();
     let (exit, status) = w.json(&["proxy", "status"]);
     assert_eq!(exit, 0, "{status:#}");
@@ -733,10 +734,14 @@ fn waiting_authz_compare_outlives_a_disconnected_caller() {
         value
     };
     let id = crate::scan::wait_for_job(list, "authz-compare", "running");
-    crate::scan::wait_for_first_request(|| w.testbed.recorder().request_count() - before);
+    assert!(
+        first.wait_entered(GUARD),
+        "the first replay never reached the origin"
+    );
     assert_eq!(w.testbed.recorder().request_count(), before + 1);
     control.shutdown(std::net::Shutdown::Both).expect("hang up");
     caller.join().expect("caller");
+    first.release();
     assert_eq!(
         crate::scan::wait_for_job(list, "authz-compare", "completed"),
         id

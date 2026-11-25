@@ -13,8 +13,9 @@
 //! its own (this binary re-run with `--exact <name> --ignored`), which
 //! exits with the threads. Upstream and proxy bind 127.0.0.1. The hook test
 //! samples the watchdog on a manual clock after each FIFO hand-off. The
-//! check-job tests keep the real watchdog. Wall-time waits have a 30 s hang
-//! guard (WORKER rule 11).
+//! queued-job case uses a manual watchdog and a queue admission fence; the
+//! native-check case keeps the real watchdog. Wall-time waits have a 30 s
+//! hang guard (WORKER rule 11).
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -31,7 +32,7 @@ use teapot_api::socket::client::{ClientConfig, Connection};
 use teapot_api::socket::protocol::Hello;
 use teapot_core::dirs::Env;
 use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
-use teapot_engine::lua::watchdog::hook_bound;
+use teapot_engine::lua::watchdog::{CHECK_BOUND, hook_bound};
 use teapot_lab::clock::{DEFAULT_BASE, ManualClock};
 use teapot_lua::watchdog::TICK;
 use teapot_store::project::ProjectDir;
@@ -504,8 +505,25 @@ fn child_stuck_job() {
     };
     let scratch = Scratch::at(&dir);
     scratch.script("commands", COMMANDS);
-    scratch.script("spin", SPIN);
-    let running = Running::start(scratch.options());
+    let fifo = dir.join("blocked-check.fifo");
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        &fifo,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+    )
+    .expect("create blocked-check FIFO");
+    let path = serde_json::to_string(&fifo.to_string_lossy()).expect("FIFO path");
+    let close = format!(
+        "mt.__close = function() local f = io.open({path}, 'r'); if f then f:read(1); f:close() end end"
+    );
+    scratch.script(
+        "spin",
+        &SPIN.replace("mt.__close = function() while true do end end", &close),
+    );
+    let clock = ManualClock::new(DEFAULT_BASE);
+    let mut options = scratch.options();
+    options.lua_watchdog_clock = Some(clock.shared());
+    let running = Running::start(options);
     let started = running.started.clone();
     let ping = |started: &Started| call(started, "ok.ping", &json!({}));
     assert_eq!(ping(&started).expect("ping").value, json!("pong"));
@@ -514,13 +532,29 @@ fn child_stuck_job() {
         let started = started.clone();
         std::thread::spawn(move || call(&started, "spin.close", &json!({})))
     };
-    // The spinner trips its budget within about 0.1 s and sticks; a job
-    // sent now queues behind it.
-    std::thread::sleep(Duration::from_millis(500));
+    // The FIFO open confirms the budget-tripped close handler is blocked.
+    // Hold its writer open and wait for the second job to enter the queue.
+    let _blocked = hold_hook(&fifo);
+    let lua = &started.engine.lua;
+    assert_eq!(lua.sample_watchdog(), Some(0), "first observation");
+    let before = lua.check_jobs_sent_for_test().expect("check state");
     let queued = {
         let started = started.clone();
         std::thread::spawn(move || ping(&started))
     };
+    wait_for("the second check job to be queued", || {
+        lua.check_jobs_sent_for_test().is_some_and(|n| n > before)
+    });
+    let mut elapsed = Duration::ZERO;
+    while elapsed < CHECK_BOUND {
+        clock.advance(TICK);
+        elapsed += TICK;
+        assert_eq!(
+            lua.sample_watchdog(),
+            Some(usize::from(elapsed >= CHECK_BOUND)),
+            "{elapsed:?} since first observation"
+        );
+    }
     let stuck = spinner.join().expect("spinner").expect_err("stuck job");
     assert!(stuck.to_string().contains("got stuck"), "{stuck}");
     assert!(

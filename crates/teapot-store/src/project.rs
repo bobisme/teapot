@@ -698,13 +698,15 @@ mod tests {
 
     #[test]
     fn foreign_store_is_refused_when_found_upward() {
-        // `/` is owned by root; when tests run as root this cannot be shown.
-        if rustix::process::getuid().is_root() {
+        // The root owner can be an overflow UID in a user namespace.
+        let owner = fs::symlink_metadata("/").expect("root metadata").uid();
+        let me = rustix::process::getuid().as_raw();
+        if owner == me {
             return;
         }
         let err = check_owned(Path::new("/")).expect_err("not ours");
         assert!(
-            matches!(err, ProjectError::NotOwned { owner: 0, .. }),
+            matches!(err, ProjectError::NotOwned { owner: got, me: who, .. } if got == owner && who == me),
             "{err}"
         );
     }

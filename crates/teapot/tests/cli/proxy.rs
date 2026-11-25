@@ -32,6 +32,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::exit_codes::{code, stderr, stdout};
+use crate::test_support::LockedWrongEngine;
 
 /// Hang guard for one wait (an engine up, a line, a process gone): far
 /// above what it takes, so a slow machine never trips it.
@@ -724,15 +725,16 @@ fn a_foreground_engine_stops_cleanly_on_sigterm_and_on_sigint() {
 }
 
 #[test]
-fn a_held_project_without_an_answering_engine_is_exit_2_with_the_fix() {
+fn a_held_project_with_a_mismatched_engine_is_exit_2_with_the_fix() {
     let world = World::new();
     let out = world.run(&["projects", "init"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
-    // Something holds the engine lock but serves no socket.
-    let lock = EngineLock::acquire(&world.dir().lock_path(), "not-an-engine").expect("lock");
+    // The lock stays held, but another identity answers immediately. This is
+    // the same refusal path without waiting through real start-up grace.
+    let lock = LockedWrongEngine::start(&world.project(), &world.root().join("run"));
     let (exit, refused) = world.json(&["proxy", "start"]);
     assert_eq!(exit, 2, "{refused:#}");
-    assert_eq!(refused["error"]["reason"], "engine-unreachable");
+    assert_eq!(refused["error"]["reason"], "wrong-engine");
     assert_eq!(
         refused["error"]["fix"],
         format!("teapot proxy status{}", world.flag())

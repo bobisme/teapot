@@ -4,7 +4,7 @@ expression: "fx.text(&[\"scripts\", \"check\", \"orders\"], 3)"
 ---
 errors    2
 warnings  0
-file                                          line
+file                                  line
 <project>/.teapot/scripts/orders.lua  3
   severity  error
   code      unknown-option
