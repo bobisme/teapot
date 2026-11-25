@@ -1273,6 +1273,45 @@ pub const TOPICS: &[Topic] = &[
         ],
     },
     // bn-yzb1: `bot-protection`.
+    Topic {
+        name: "bot-protection",
+        title: "Diagnose bot protection without widening the test",
+        summary: "preflight one scoped target, then choose impersonation, manual clearance, or an owner allowlist",
+        steps: &[
+            step(
+                "Preview the defensive preflight. It reports one native GET and sends or spends nothing",
+                "teapot doctor --target https://app.example.test/ --dry-run --json",
+            ),
+            step(
+                "If scope refuses it, review the named host and add only that authorized target",
+                "teapot scope add app.example.test",
+            ),
+            step(
+                "Send the one native GET through the pass and classify any challenge. There are no redirects, retries, active payloads, or automatic solves",
+                "teapot doctor --target https://app.example.test/ --json",
+            ),
+            step(
+                "Only against an isolated hostname whose complete resolver answer is loopback, explicitly compare the optional browser-profile backend. Teapot resolves once, refuses mixed, non-loopback, incomplete or over-cap answers, pins one loopback address, and retains the hostname for TLS. It also refuses upstream-proxy mode because that would dial the proxy instead of the proved loopback address",
+                "teapot doctor --target https://localhost:8443/app/challenge/fingerprint --fingerprint-trial --json",
+            ),
+            step(
+                "The target diagnostic has one absolute deadline across resolution and all backend attempts, and closes a response body after 64 KiB. A later backend failure keeps earlier request evidence and says to inspect it before retrying",
+                "teapot flows list tag:doctor-target --json",
+            ),
+            step(
+                "An IP literal can run only the native preflight; its result explains that the optional comparison needs a hostname pinned only to loopback",
+                "teapot doctor --target https://127.0.0.1:8443/app/challenge/fingerprint --fingerprint-trial --json",
+            ),
+            step(
+                "When browser-profile transport is still challenged, obtain the authorized clearance manually; teapot does not solve it",
+                "teapot browser https://app.example.test/",
+            ),
+            step(
+                "Inspect the recorded challenge evidence. Active scan payloads can still be blocked after a successful preflight; the target owner must allowlist the authorized test source when that happens",
+                "teapot flows list tag:challenge --json",
+            ),
+        ],
+    },
     // bn-1mdq: `demo`.
 ];
 

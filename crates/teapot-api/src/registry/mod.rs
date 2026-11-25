@@ -155,7 +155,7 @@ impl Request {
 
 type Parsed = Box<dyn Any + Send>;
 type RunFuture<'a> = Pin<Box<dyn Future<Output = Result<Envelope, CommandError>> + Send + 'a>>;
-type ParseFn = fn(Value) -> Result<(Parsed, Destructive), serde_json::Error>;
+type ParseFn = fn(Value) -> Result<(Parsed, Destructive, Effect), serde_json::Error>;
 type RunFn<C> = for<'a> fn(&'a C, Parsed, &'a mut (dyn ItemSink + Send)) -> RunFuture<'a>;
 
 /// The advice type of a command's own confirmation text (bn-1ocx).
@@ -372,7 +372,7 @@ impl<C: Sync + 'static> Registry<C> {
         };
         let args = check_args(&entry.info, &request.args)?;
         let help = format!("teapot {} --help", entry.info.spec().words());
-        let (parsed, declared) = (entry.parse)(args).map_err(|e| {
+        let (parsed, declared, effect) = (entry.parse)(args).map_err(|e| {
             CommandError::usage(reason::INVALID_ARGUMENTS, e.to_string()).with_fix(help.clone())
         })?;
         // bn-29js: a context may lower the level, never raise it.
@@ -381,6 +381,7 @@ impl<C: Sync + 'static> Registry<C> {
             command: &entry.info,
             request,
             destructive,
+            effect,
         };
 
         let before = self
@@ -447,6 +448,7 @@ impl<C: Sync + 'static> Registry<C> {
             command: info,
             request,
             destructive,
+            effect: info.spec().effect,
         };
         let before = self
             .middleware
@@ -714,10 +716,11 @@ fn level<C: Sync + 'static, K: Handler<C>>(
         .map_or(declared, |args| K::confirm_level(ctx, args, declared))
 }
 
-fn parse<K: Command>(args: Value) -> Result<(Parsed, Destructive), serde_json::Error> {
+fn parse<K: Command>(args: Value) -> Result<(Parsed, Destructive, Effect), serde_json::Error> {
     let args: K::Args = serde_json::from_value(args)?;
     let level = K::destructive(&args).min(K::SPEC.destructive);
-    Ok((Box::new(args), level))
+    let effect = K::effect(&args);
+    Ok((Box::new(args), level, effect))
 }
 
 fn downcast<K: Command>(parsed: Parsed) -> Result<K::Args, CommandError> {

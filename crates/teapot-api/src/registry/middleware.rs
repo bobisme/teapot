@@ -85,6 +85,9 @@ pub struct Invocation<'a> {
     pub request: &'a Request,
     /// The destructive level of these arguments.
     pub destructive: Destructive,
+    /// The effect of these arguments, which may be narrower than the
+    /// command's maximum capability.
+    pub effect: super::Effect,
 }
 
 impl Invocation<'_> {
@@ -112,8 +115,7 @@ impl Invocation<'_> {
     /// --with-key`, which changes nothing but hands out the CA key).
     #[must_use]
     pub fn is_audited(&self) -> bool {
-        self.command.spec().effect == super::Effect::Mutating
-            || self.destructive > Destructive::Reversible
+        self.effect == super::Effect::Mutating || self.destructive > Destructive::Reversible
     }
 }
 

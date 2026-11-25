@@ -1651,6 +1651,11 @@ const COVERAGE: &[(&str, &str, &str)] = &[
         "teapot/tests/cli/macros_verify.rs",
         "dry_run_says_how_many_steps_change_state_and_sends_nothing",
     ),
+    (
+        "doctor",
+        "teapot/tests/cli/m6_doctor_target.rs",
+        "scope_refusal_and_dry_run_are_zero_traffic",
+    ),
 ];
 
 #[test]

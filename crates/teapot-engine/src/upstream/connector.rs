@@ -85,7 +85,7 @@ use super::egress::{Egress, classify_dial, resolve_message};
 use super::gate_hook::{Admission, Admit, Candidate, CandidateSource};
 use super::pool::{Pool, PoolKey, PoolLimits, ProxyHop, TlsParams};
 use super::proxy::{UpstreamProxy, open_tunnel};
-use super::resolve::{Resolve, ResolveError};
+use super::resolve::{Resolve, ResolveError, Resolved};
 use crate::clock::SharedClock;
 use crate::demo_containment::{DemoEgressPolicy, DemoEgressRefusal, REFUSAL_CODE};
 use crate::gate::decide::Permit;
@@ -1142,6 +1142,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         purpose: Purpose,
         use_pool: bool,
         expected_backend: Option<UpstreamBackend>,
+        pinned_addr: Option<SocketAddr>,
     ) -> Result<Connected<D::Stream>, ConnectError> {
         Box::pin(self.run(
             cx,
@@ -1151,8 +1152,21 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
             Some(request),
             purpose,
             expected_backend,
+            pinned_addr,
         ))
         .await
+    }
+
+    /// Resolves a name with the connector's exact production resolver
+    /// (`[hosts]` pins first), without dialing it.
+    pub(crate) async fn resolve_name(&self, cx: &Cx, name: &str) -> Result<Resolved, ResolveError> {
+        self.resolver.resolve(cx, name).await
+    }
+
+    /// Whether request connections would dial a configured upstream proxy.
+    #[must_use]
+    pub(crate) const fn has_upstream_proxy(&self) -> bool {
+        self.native.proxy.is_some()
     }
 
     /// Offers HTTP/2 over checked TLS, falling back to HTTP/1 when selected.
@@ -1185,6 +1199,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
                     .then_some(authority),
                 None,
                 expected_backend,
+                None,
             ),
         )
         .await
@@ -1229,6 +1244,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
             target.needs_tls().then_some(authority),
             Some(permits),
             expected_backend,
+            None,
         ))
         .await
     }
@@ -1342,7 +1358,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         // Boxed (bn-24i0): with the proxy hop, the five steps outgrew
         // `clippy::large_futures` in every caller; one allocation per
         // connect, next to a dial.
-        Box::pin(self.run(cx, target, true, None, None, Purpose::Tunnel, None)).await
+        Box::pin(self.run(cx, target, true, None, None, Purpose::Tunnel, None, None)).await
     }
 
     /// As [`Connector::connect`] for a request the gate's request-level
@@ -1358,7 +1374,17 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         target: &Target,
         permit: &Permit,
     ) -> Result<Connected<D::Stream>, ConnectError> {
-        Box::pin(self.run(cx, target, true, Some(permit), None, Purpose::Tunnel, None)).await
+        Box::pin(self.run(
+            cx,
+            target,
+            true,
+            Some(permit),
+            None,
+            Purpose::Tunnel,
+            None,
+            None,
+        ))
+        .await
     }
 
     /// As [`Connector::connect_fresh`] with the request's `permit`.
@@ -1372,7 +1398,17 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         target: &Target,
         permit: &Permit,
     ) -> Result<Connected<D::Stream>, ConnectError> {
-        Box::pin(self.run(cx, target, false, Some(permit), None, Purpose::Tunnel, None)).await
+        Box::pin(self.run(
+            cx,
+            target,
+            false,
+            Some(permit),
+            None,
+            Purpose::Tunnel,
+            None,
+            None,
+        ))
+        .await
     }
 
     /// As [`Connector::connect`] but never from the pool: the retry of a
@@ -1386,7 +1422,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         cx: &Cx,
         target: &Target,
     ) -> Result<Connected<D::Stream>, ConnectError> {
-        Box::pin(self.run(cx, target, false, None, None, Purpose::Tunnel, None)).await
+        Box::pin(self.run(cx, target, false, None, None, Purpose::Tunnel, None, None)).await
     }
 
     /// Gives a finished keep-alive connection back to the pool, under the key
@@ -1411,6 +1447,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         request: Option<RequestHead<'_>>,
         purpose: Purpose,
         expected_backend: Option<UpstreamBackend>,
+        pinned_addr: Option<SocketAddr>,
     ) -> Result<Connected<D::Stream>, ConnectError> {
         Box::pin(self.run_negotiated(
             cx,
@@ -1422,6 +1459,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
             None,
             None,
             expected_backend,
+            pinned_addr,
         ))
         .await
         .map(Negotiated::http1)
@@ -1439,6 +1477,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         h2_authority: Option<&str>,
         batch_permits: Option<&[Permit]>,
         expected_backend: Option<UpstreamBackend>,
+        pinned_addr: Option<SocketAddr>,
     ) -> Result<Negotiated<D::Stream>, ConnectError> {
         let start = cx.now();
         let elapsed = || since(start, cx.now());
@@ -1448,9 +1487,18 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
 
         // 1. Candidates.
         let name = target.name();
-        let (ips, source) = match &target.host {
-            WireHost::Address(ip) => (vec![*ip], CandidateSource::Literal),
-            WireHost::Name(n) => {
+        let (ips, source) = match (pinned_addr, &target.host) {
+            (Some(addr), _) if addr.port() != target.port || !addr.ip().is_loopback() => {
+                return Err(fail(ConnectErrorKind::BackendRequest, record, elapsed()));
+            }
+            (Some(addr), WireHost::Name(_)) if purpose == Purpose::Doctor => {
+                (vec![addr.ip()], CandidateSource::Pinned)
+            }
+            (Some(_), _) => {
+                return Err(fail(ConnectErrorKind::BackendRequest, record, elapsed()));
+            }
+            (None, WireHost::Address(ip)) => (vec![*ip], CandidateSource::Literal),
+            (None, WireHost::Name(n)) => {
                 let lookup = pin!(self.resolver.resolve(cx, n.as_str()));
                 match asupersync::time::timeout(cx.now(), overall, lookup).await {
                     Ok(Ok(resolved)) => (resolved.addrs, resolved.source.into()),
@@ -1472,9 +1520,9 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
                     }
                 }
             }
-            _ => return Err(fail(ConnectErrorKind::UnsupportedHost, record, elapsed())),
+            (None, _) => return Err(fail(ConnectErrorKind::UnsupportedHost, record, elapsed())),
         };
-        if name.is_some() {
+        if name.is_some() && pinned_addr.is_none() {
             record.resolved_at = Some(elapsed());
         }
         let mut addrs: Vec<IpAddr> = Vec::new();
@@ -1552,7 +1600,14 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
             return Err(fail(kind, record, elapsed()));
         };
 
-        let selected = self.choice.for_host(&target.host);
+        let selected = if purpose == Purpose::Doctor {
+            let Some(requested) = expected_backend else {
+                return Err(fail(ConnectErrorKind::BackendRequest, record, elapsed()));
+            };
+            requested
+        } else {
+            self.choice.for_host(&target.host)
+        };
         if self.native.settings.demo_egress.is_loopback_only()
             && selected != UpstreamBackend::Native
         {
@@ -1570,11 +1625,13 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
                 elapsed(),
             ));
         }
-        if expected_backend.is_some_and(|expected| expected != selected) {
+        if purpose != Purpose::Doctor
+            && expected_backend.is_some_and(|expected| expected != selected)
+        {
             return Err(fail(ConnectErrorKind::BackendRequest, record, elapsed()));
         }
         if selected != UpstreamBackend::Native
-            && (purpose != Purpose::Http || h2_authority.is_some())
+            && (!matches!(purpose, Purpose::Http | Purpose::Doctor) || h2_authority.is_some())
         {
             let kind = ConnectErrorKind::NativeRequired { purpose, selected };
             return Err(fail(kind, record, elapsed()));

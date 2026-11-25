@@ -1430,6 +1430,7 @@ where
                         purpose,
                         pooled,
                         expected_backend,
+                        None,
                     )
                     .await
                     .map(Negotiated::Http1)

@@ -244,6 +244,14 @@ mod registry_tests {
         "`t.http.send{session=...}` of a script names its own session per call (bn-1vwh, bn-33ca); it is not a command",
     )];
 
+    /// Commands that originate traffic but deliberately cannot carry a
+    /// session. Doctor constructs a fresh empty GET and must never turn a
+    /// diagnostic into a credentialed request.
+    const SENDS_WITHOUT_SESSION: &[(&str, &str)] = &[(
+        "doctor",
+        "doctor target sends a fresh header-minimal GET and deliberately never applies project or named session credentials",
+    )];
+
     #[test]
     fn the_senders_that_are_not_commands_are_explicit() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -277,13 +285,33 @@ mod registry_tests {
         }
         let missing: Vec<&str> = public
             .iter()
-            .filter(|i| i.spec().sends && !takes_session(i))
+            .filter(|i| {
+                i.spec().sends
+                    && !takes_session(i)
+                    && !SENDS_WITHOUT_SESSION
+                        .iter()
+                        .any(|(name, _)| *name == i.name())
+            })
             .map(teapot_api::registry::CommandInfo::name)
             .collect();
         assert!(
             missing.is_empty(),
             "{missing:?} send traffic and have no --session: add ArgHint::flag(\"session\") and the choice through commands::session_flag, or list the command in EXEMPT with the reason"
         );
+    }
+
+    #[test]
+    fn sending_commands_without_sessions_are_explicit_and_current() {
+        let public = teapot_api::commands::all().expect("declarations");
+        for (name, why) in SENDS_WITHOUT_SESSION {
+            assert!(!why.is_empty(), "{name} needs a reason");
+            let info = public.iter().find(|info| info.name() == *name).expect(name);
+            assert!(info.spec().sends, "{name} no longer declares .sends()");
+            assert!(
+                !takes_session(info),
+                "{name} gained --session; remove its exception"
+            );
+        }
     }
 
     #[test]

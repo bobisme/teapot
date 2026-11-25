@@ -296,7 +296,7 @@ expression: pretty(&listing)
     {
       "command": "doctor",
       "destructive": 1,
-      "effect": "read-only",
+      "effect": "mutating",
       "name": "doctor",
       "streaming": false,
       "summary": "Check the installation and say what is wrong"

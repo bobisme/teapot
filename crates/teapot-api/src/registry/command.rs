@@ -86,6 +86,14 @@ pub trait Command: Sized + 'static {
         let _ = args;
         Self::SPEC.destructive
     }
+
+    /// The effect of one invocation. Defaults to the command declaration;
+    /// override when an optional mode changes the outside world while the
+    /// ordinary command remains genuinely read-only.
+    fn effect(args: &Self::Args) -> Effect {
+        let _ = args;
+        Self::SPEC.effect
+    }
 }
 
 /// A command that yields a stream of items before its final envelope.
