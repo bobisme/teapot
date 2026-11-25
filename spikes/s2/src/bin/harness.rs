@@ -20,6 +20,7 @@
 //!   --wake                    sparse mode: measure produce-to-paint via --trace file
 //!   --trace PATH              trace file the TUI writes (wake mode)
 //!   --out PREFIX              write PREFIX.samples.csv, PREFIX.proc.csv, PREFIX.screen.txt
+//!   --paint-marker            enable teapot's opt-in paint counter
 //!   --term-program NAME       TERM_PROGRAM for the TUI (Ghostty: enables DEC 2026 sync output)
 
 use std::collections::BTreeMap;
@@ -48,6 +49,7 @@ struct Opts {
     trace: Option<String>,
     out: Option<String>,
     term_program: String,
+    paint_marker: bool,
     cmd: Vec<String>,
 }
 
@@ -65,6 +67,7 @@ fn parse() -> Opts {
         trace: None,
         out: None,
         term_program: "Ghostty".into(),
+        paint_marker: false,
         cmd: vec![],
     };
     let mut it = std::env::args().skip(1);
@@ -87,6 +90,7 @@ fn parse() -> Opts {
             "--trace" => o.trace = Some(v()),
             "--out" => o.out = Some(v()),
             "--term-program" => o.term_program = v(),
+            "--paint-marker" => o.paint_marker = true,
             other => panic!("unknown option {other}"),
         }
     }
@@ -100,10 +104,52 @@ struct Painted {
     /// Highest K seen on screen, and when.
     k: u64,
     k_ns: u64,
+    store: Option<StorePaint>,
     /// Wake mode: first time each flow id was seen on screen.
     ids: BTreeMap<u64, u64>,
     /// Frames delimited by DEC 2026 markers (0 = terminal sync not in use).
     sync_frames: u64,
+}
+
+#[derive(Clone, Copy)]
+struct StorePaint {
+    rows: u64,
+    epoch: u64,
+    end_seq: u64,
+    source_gaps: u64,
+    loading: u8,
+}
+
+impl StorePaint {
+    fn parse(marker: &str) -> Option<(u64, Option<Self>)> {
+        let marker = marker.strip_prefix("K:")?;
+        let (key, rest) = marker.split_once(' ').unwrap_or((marker, ""));
+        if key.len() != 20 || !key.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some((key.parse().ok()?, Self::parse_store(rest)))
+    }
+
+    fn parse_store(rest: &str) -> Option<Self> {
+        let mut fields = rest.split(' ');
+        Some(Self {
+            rows: fields.next()?.strip_prefix("R:")?.parse().ok()?,
+            epoch: fields.next()?.strip_prefix("E:")?.parse().ok()?,
+            end_seq: fields.next()?.strip_prefix("S:")?.parse().ok()?,
+            source_gaps: fields.next()?.strip_prefix("G:")?.parse().ok()?,
+            loading: fields.next()?.strip_prefix("L:")?.parse().ok()?,
+        })
+    }
+}
+
+const fn expected_paint_is_on_time(
+    observed_key: u64,
+    expected_key: u64,
+    painted_ns: u64,
+    sent_ns: u64,
+    deadline_ns: u64,
+) -> bool {
+    observed_key == expected_key && painted_ns >= sent_ns && painted_ns <= deadline_ns
 }
 
 struct Shared {
@@ -226,6 +272,12 @@ fn main() {
             ))
             .unwrap(),
         ));
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+        cmd.env("XDG_RUNTIME_DIR", runtime);
+    }
+    if o.paint_marker {
+        cmd.env("TEAPOT_DEBUG_PAINT", "1");
+    }
     // SAFETY: async-signal-safe calls only, in the child before exec.
     unsafe {
         cmd.pre_exec(move || {
@@ -257,12 +309,13 @@ fn main() {
 
     // Reader: drains the pty through the emulator, records paints.
     let rs = shared.clone();
-    let (cols, rows, wake) = (o.cols, o.rows, o.wake);
+    let (cols, rows, wake, require_sync) = (o.cols, o.rows, o.wake, o.paint_marker);
     let reader = thread::spawn(move || {
         let mut parser = vt100::Parser::new(rows, cols, 0);
         let mut buf = vec![0u8; 1 << 16];
         let status_row = rows - 2;
         let mut sync_seen = false;
+        let mut pending = Vec::new();
         loop {
             while rs.pause_read.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(5));
@@ -273,43 +326,42 @@ fn main() {
             };
             let t = mono_ns();
             rs.bytes.fetch_add(n as u64, Ordering::Relaxed);
-            // Split the chunk at DEC 2026 "end synchronized update" markers so a
-            // paint counts only once the frame that carries it is complete.
-            // Without sync output, every chunk end counts as a frame end.
+            // Keep a possible split DEC 2026 terminator across reads. A PTY
+            // read can end at any byte, including inside the escape sequence.
             const END: &[u8] = b"\x1b[?2026l";
-            let chunk = &buf[..n];
-            let mut segs: Vec<(&[u8], bool)> = vec![];
-            let mut from = 0;
-            let mut i = 0;
-            while i + END.len() <= chunk.len() {
-                if &chunk[i..i + END.len()] == END {
-                    segs.push((&chunk[from..i + END.len()], true));
-                    sync_seen = true;
-                    from = i + END.len();
-                    i = from;
-                } else {
-                    i += 1;
-                }
+            pending.extend_from_slice(&buf[..n]);
+            let mut segs: Vec<(Vec<u8>, bool)> = vec![];
+            while let Some(i) = pending.windows(END.len()).position(|w| w == END) {
+                segs.push((pending.drain(..i + END.len()).collect(), true));
+                sync_seen = true;
             }
-            if from < chunk.len() {
-                segs.push((&chunk[from..], !sync_seen));
+            let retain = (1..END.len())
+                .rev()
+                .find(|&len| pending.ends_with(&END[..len]))
+                .unwrap_or(0);
+            let ready = pending.len() - retain;
+            if ready > 0 {
+                segs.push((
+                    pending.drain(..ready).collect(),
+                    !sync_seen && !require_sync,
+                ));
             }
             for (seg, frame_end) in segs {
-                parser.process(seg);
+                parser.process(&seg);
                 if !frame_end {
                     continue;
                 }
                 let screen = parser.screen();
                 let line = screen.contents_between(status_row, 0, status_row, cols);
-                let k = line
-                    .find("K:")
-                    .and_then(|i| {
-                        line[i + 2..]
-                            .split(|c: char| !c.is_ascii_digit())
-                            .next()
-                            .and_then(|d| d.parse::<u64>().ok())
-                    })
-                    .unwrap_or(0);
+                let (k, store) = if require_sync {
+                    StorePaint::parse(&line).unwrap_or_default()
+                } else {
+                    let key = line
+                        .split_once("K:")
+                        .and_then(|(_, tail)| tail.split(|c: char| !c.is_ascii_digit()).next())
+                        .and_then(|digits| digits.parse::<u64>().ok());
+                    (key.unwrap_or(0), None)
+                };
                 if let Some(path) = rs.dump.lock().unwrap().take() {
                     let _ = std::fs::write(&path, screen.contents());
                 }
@@ -318,12 +370,17 @@ fn main() {
                 if k > p.k {
                     p.k = k;
                     p.k_ns = t;
+                    p.store = store;
                     rs.cv.notify_all();
                 }
                 if wake {
                     for r in 1..rows.saturating_sub(3) {
                         let l = screen.contents_between(r, 0, r, 12);
-                        if let Some(id) = l.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                        if let Some(id) = l
+                            .split_whitespace()
+                            .next()
+                            .and_then(|s| s.parse::<u64>().ok())
+                        {
                             p.ids.entry(id).or_insert(t);
                         }
                     }
@@ -359,7 +416,7 @@ fn main() {
     thread::sleep(Duration::from_secs_f64(o.warmup));
     let base_k = shared.painted.lock().unwrap().k;
     let mut expect_k = base_k;
-    let mut samples: Vec<(f64, f64, &'static str)> = vec![]; // (t_s, latency_ms, phase)
+    let mut samples = Vec::new();
     let mut missed = 0u64;
     let mut rng = Rng::new(42);
     let win_start = mono_ns();
@@ -403,13 +460,20 @@ fn main() {
                 "noread" => shared.pause_read.store(true, Ordering::Relaxed),
                 _ => {}
             }
-            eprintln!("harness: stall {} begins at {:.1}s", o.stall, (now - t_start) as f64 / 1e9);
+            eprintln!(
+                "harness: stall {} begins at {:.1}s",
+                o.stall,
+                (now - t_start) as f64 / 1e9
+            );
         }
         if stalled && now >= stall_end {
             stalled = false;
             stall_done = true;
             shared.pause_read.store(false, Ordering::Relaxed);
-            eprintln!("harness: stall ends at {:.1}s", (now - t_start) as f64 / 1e9);
+            eprintln!(
+                "harness: stall ends at {:.1}s",
+                (now - t_start) as f64 / 1e9
+            );
         }
         // During a UI or no-read stall, keys would only measure the stall.
         let keys_now = o.keys != "none" && !(stalled && (o.stall == "ui" || o.stall == "noread"));
@@ -426,23 +490,35 @@ fn main() {
             let deadline = t_send + 3_000_000_000;
             let mut p = shared.painted.lock().unwrap();
             while p.k < expect_k && mono_ns() < deadline && !shared.done.load(Ordering::Relaxed) {
-                p = shared.cv.wait_timeout(p, Duration::from_millis(50)).unwrap().0;
+                p = shared
+                    .cv
+                    .wait_timeout(p, Duration::from_millis(50))
+                    .unwrap()
+                    .0;
             }
-            if p.k >= expect_k {
+            let expected_paint = expected_paint_is_on_time(p.k, expect_k, p.k_ns, t_send, deadline);
+            if expected_paint || (!o.paint_marker && p.k >= expect_k) {
                 samples.push((
-                    (t_send - t_start) as f64 / 1e9,
+                    t_send - t_start,
                     (p.k_ns.saturating_sub(t_send)) as f64 / 1e6,
                     phase,
+                    p.store,
                 ));
             } else {
                 missed += 1;
-                expect_k = p.k; // resync
+                // A late key may still arrive. Continuing would associate its
+                // paint with a later write and produce false low latencies.
+                eprintln!(
+                    "harness: missing or unexpected key counter; stopping to avoid ambiguous correlation"
+                );
+                break;
             }
         }
         let gap = o.interval_ms / 2 + rng.below(o.interval_ms.max(1));
         thread::sleep(Duration::from_millis(gap));
     }
-    let win_end_s = (mono_ns() - t_start) as f64 / 1e9;
+    let finished = mono_ns();
+    let win_end_s = (finished - t_start) as f64 / 1e9;
     if let Some(prefix) = &o.out {
         *shared.dump.lock().unwrap() = Some(format!("{prefix}.screen.txt"));
     }
@@ -480,11 +556,25 @@ fn main() {
         }};
     }
     let rows_v = proc_rows.lock().unwrap().clone();
+    rep!("monotonic start ns: {t_start}");
+    rep!("measurement start ns: {win_start}");
+    rep!("measurement end ns: {finished}");
+    rep!("missed key paints: {missed}");
     rep!("cmd: {}", o.cmd.join(" "));
-    rep!("terminal: {}x{}  window: {:.1}s..{:.1}s  stall: {}", o.cols, o.rows, win_start_s, win_end_s, o.stall);
+    rep!(
+        "terminal: {}x{}  window: {:.1}s..{:.1}s  stall: {}",
+        o.cols,
+        o.rows,
+        win_start_s,
+        win_end_s,
+        o.stall
+    );
     if !o.wake && o.keys != "none" {
         let mut all: Vec<f64> = samples.iter().map(|s| s.1).collect();
-        rep!("{}  (timeouts>3s: {missed})", summarize("key-to-paint all", &mut all));
+        rep!(
+            "{}  (timeouts>3s: {missed})",
+            summarize("key-to-paint all", &mut all)
+        );
         for ph in ["pre-stall", "stall", "post-stall"] {
             let mut v: Vec<f64> = samples.iter().filter(|s| s.2 == ph).map(|s| s.1).collect();
             if !v.is_empty() {
@@ -492,11 +582,18 @@ fn main() {
             }
         }
     }
-    if let (Some(a), Some(b)) = (proc_at(&rows_v, win_start_s), proc_at(&rows_v, win_end_s - 1.0)) {
+    if let (Some(a), Some(b)) = (
+        proc_at(&rows_v, win_start_s),
+        proc_at(&rows_v, win_end_s - 1.0),
+    ) {
         let (ta, tb) = (&rows_v[a], &rows_v[b]);
         let secs = tb.0 - ta.0;
         let cpu = (tb.1 - ta.1) as f64 / hz / secs * 100.0;
-        rep!("cpu whole process over {:.1}s: {:.1}% of one core", secs, cpu);
+        rep!(
+            "cpu whole process over {:.1}s: {:.1}% of one core",
+            secs,
+            cpu
+        );
         let mut per: BTreeMap<String, f64> = BTreeMap::new();
         for (c, t) in &tb.3 {
             *per.entry(c.clone()).or_default() += *t as f64;
@@ -514,12 +611,23 @@ fn main() {
             }
         }
         rep!("cpu per thread:{s}");
-        rep!("cpu excluding synthetic engine threads (s2-producer, s2-writer): {ui_side:.1}% of one core");
+        rep!(
+            "cpu excluding synthetic engine threads (s2-producer, s2-writer): {ui_side:.1}% of one core"
+        );
     }
-    let rss: Vec<String> = rows_v.iter().map(|r| format!("{:.0}s:{}", r.0, r.2 / 1024)).collect();
+    let rss: Vec<String> = rows_v
+        .iter()
+        .map(|r| format!("{:.0}s:{}", r.0, r.2 / 1024))
+        .collect();
     rep!("rss MiB series: {}", rss.join(" "));
     if o.stall != "none" {
-        let at = |t: f64| rows_v.iter().filter(|r| r.0 <= t).last().map(|r| r.2 / 1024);
+        let at = |t: f64| {
+            rows_v
+                .iter()
+                .filter(|r| r.0 <= t)
+                .last()
+                .map(|r| r.2 / 1024)
+        };
         let ss = (stall_start - t_start) as f64 / 1e9;
         let se = (stall_end - t_start) as f64 / 1e9;
         let during_max = rows_v
@@ -546,7 +654,9 @@ fn main() {
         let mut v = vec![];
         for l in trace.lines() {
             let mut it = l.split_whitespace();
-            let (Some(id), Some(born)) = (it.next(), it.next()) else { continue };
+            let (Some(id), Some(born)) = (it.next(), it.next()) else {
+                continue;
+            };
             let (id, born): (u64, u64) = (id.parse().unwrap(), born.parse().unwrap());
             if let Some(seen) = p.ids.get(&id) {
                 v.push((seen.saturating_sub(born)) as f64 / 1e6);
@@ -556,9 +666,26 @@ fn main() {
     }
     if let Some(prefix) = &o.out {
         let mut f = std::fs::File::create(format!("{prefix}.samples.csv")).unwrap();
-        writeln!(f, "t_s,latency_ms,phase").unwrap();
+        writeln!(
+            f,
+            "t_s,latency_ms,phase,rows,store_epoch,end_seq,source_gaps,loading"
+        )
+        .unwrap();
         for s in &samples {
-            writeln!(f, "{:.3},{:.3},{}", s.0, s.1, s.2).unwrap();
+            let (elapsed_ns, latency_ms, phase, store) = s;
+            let seconds = elapsed_ns / 1_000_000_000;
+            let nanos = elapsed_ns % 1_000_000_000;
+            write!(f, "{seconds}.{nanos:09},{latency_ms:.3},{phase},").unwrap();
+            if let Some(store) = store {
+                writeln!(
+                    f,
+                    "{},{},{},{},{}",
+                    store.rows, store.epoch, store.end_seq, store.source_gaps, store.loading
+                )
+                .unwrap();
+            } else {
+                writeln!(f, ",,,,").unwrap();
+            }
         }
         let mut f = std::fs::File::create(format!("{prefix}.proc.csv")).unwrap();
         writeln!(f, "t_s,ticks,rss_kib").unwrap();
@@ -568,5 +695,44 @@ fn main() {
     }
     if let Some(prefix) = &o.out {
         std::fs::write(format!("{prefix}.txt"), &report).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StorePaint, expected_paint_is_on_time};
+
+    #[test]
+    fn paint_after_the_deadline_is_not_a_sample() {
+        assert!(expected_paint_is_on_time(47, 47, 4_000, 1_000, 4_000));
+        assert!(!expected_paint_is_on_time(47, 47, 4_001, 1_000, 4_000));
+        assert!(!expected_paint_is_on_time(47, 47, 999, 1_000, 4_000));
+        assert!(!expected_paint_is_on_time(48, 47, 2_000, 1_000, 4_000));
+    }
+
+    #[test]
+    fn paint_marker_must_start_at_the_fixed_cell() {
+        let text = "K:00000000000000000047 R:100000 E:1 S:150000 G:2 L:1 ";
+        let (key, store) = StorePaint::parse(text).unwrap();
+        let store = store.unwrap();
+        assert_eq!(
+            (
+                key,
+                store.rows,
+                store.epoch,
+                store.end_seq,
+                store.source_gaps,
+                store.loading
+            ),
+            (47, 100_000, 1, 150_000, 2, 1)
+        );
+        assert!(StorePaint::parse(&format!("server text {text}")).is_none());
+        assert!(StorePaint::parse("K:47 R:100000 E:1 S:150000").is_none());
+        assert!(
+            StorePaint::parse("K:00000000000000000047")
+                .unwrap()
+                .1
+                .is_none()
+        );
     }
 }
