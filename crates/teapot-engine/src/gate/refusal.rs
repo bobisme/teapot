@@ -184,6 +184,17 @@ impl Refusal {
     /// `192.0.2.9:443 refused (address-not-listed): ...; fix: ...`.
     #[must_use]
     pub fn line(&self) -> String {
+        let mut out = self.line_without_fix();
+        if let Some(fix) = &self.fix {
+            out.push_str("; fix: ");
+            out.push_str(fix);
+        }
+        out
+    }
+
+    /// The refusal line for output that carries recovery guidance separately.
+    #[must_use]
+    pub fn line_without_fix(&self) -> String {
         let mut out = String::new();
         if let Some(addr) = self.address {
             out.push_str(&addr.to_string());
@@ -197,10 +208,6 @@ impl Refusal {
         out.push_str(self.code.as_str());
         out.push_str("): ");
         out.push_str(&self.message);
-        if let Some(fix) = &self.fix {
-            out.push_str("; fix: ");
-            out.push_str(fix);
-        }
         out
     }
 

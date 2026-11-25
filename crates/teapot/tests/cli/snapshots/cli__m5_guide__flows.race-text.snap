@@ -2,31 +2,36 @@
 source: crates/teapot/tests/cli/m5_guide.rs
 expression: body
 ---
-dry_run            false
-earlier_steps      0
-finding            check=race.condition, id=1, new=true
-flow               <flow-1>
-host               http://TESTBED
-job                <job-1>
-macro              -
-method             POST
-once               true
-path               /app/race/coupon/guide-text/redeem
-relayed_during     0
+dry_run                    false
+earlier_steps              0
+final_frames_in_one_write  0
+finding                    check=race.condition, id=1, new=true
+flow                       <flow-1>
+host                       http://TESTBED
+job                        <job-1>
+macro                      -
+method                     POST
+once                       true
+path                       /app/race/coupon/guide-text/redeem
+protocol                   http1-last-byte
+relayed_during             0
+release_ambiguous          0
+release_bytes_attempted    0
+release_bytes_written      -
 release_spread_ns  0
-released           20
-requested          20
-session            name=-, source=none
-state              released
-state_changing     20
-step               -
-success_class      2xx
-successes          20
+released                   20
+requested                  20
+session                    name=-, source=none
+state                      released
+state_changing             20
+step                       -
+success_class              2xx
+successes                  20
 summary            <the groups, and 20 successes>
-units              20
-units_left         -
-with               -
-within_ceiling     -
+units                      20
+units_left                 -
+with                       -
+within_ceiling             -
 <groups: how the answers split by body depends on timing>
 Note: job <job-1> ended completed: 20 requests sent
 Warn: 20 of 20 concurrent requests succeeded for an action that should happen once: a race.condition finding was recorded

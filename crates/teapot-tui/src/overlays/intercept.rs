@@ -82,7 +82,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use teapot_api::commands::intercept::{
-    InterceptDirection, InterceptRuleRow, InterceptStatus, PausedDetail, PausedRow, QueueDecision,
+    InterceptDirection, InterceptRuleRow, InterceptStatus, PausedDetail, PausedRow,
+    QueueResumeReceipt,
 };
 use teapot_api::registry::CommandError;
 use teapot_core::scope::OutOfScope;
@@ -294,7 +295,7 @@ enum Arrival {
     Sent {
         hold: u64,
         text: Option<String>,
-        result: Result<Box<QueueDecision>, CommandError>,
+        result: Result<Box<QueueResumeReceipt>, CommandError>,
     },
 }
 

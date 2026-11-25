@@ -1491,7 +1491,7 @@ where
             ticket: fl.ticket.clone(),
             unit: units,
             charge_required,
-            recheck: Box::new(move |authority| {
+            recheck: Some(Box::new(move |authority| {
                 let query = GateQuery {
                     request: &request,
                     destination: &destination,
@@ -1503,7 +1503,7 @@ where
                 } else {
                     gate.permit_h2(&query, authority.as_bytes())
                 }
-            }),
+            })),
         };
         let request = h2_wire::Request {
             headers: plan.fields,

@@ -459,6 +459,22 @@ fn stop_and_resume_output_against_a_latched_pass_stop() {
     w.start(&["--pass", &pass]);
     w.write_pass(true, day());
     w.wait_latched("pass-revoked");
+    let (exit, stopped) = w.json(&["stop"]);
+    assert_eq!(exit, 0, "{stopped:#}");
+    let warning = &stopped["advice"][0];
+    assert_eq!(warning["type"], "pass-stop-latched", "{stopped:#}");
+    assert!(warning.get("command").is_none(), "{warning:#}");
+    let recovery = format!(
+        "once the owner restores approval, run `teapot resume --project {}`",
+        w.project().display(),
+    );
+    assert_eq!(stopped["stop"]["latched"]["fix"], recovery, "{stopped:#}");
+    let (exit, refused) = w.json(&["resume"]);
+    assert_eq!(exit, 4, "{refused:#}");
+    let message = refused["error"]["message"].as_str().expect("message");
+    assert!(!message.contains("fix:"), "{refused:#}");
+    assert_eq!(refused["error"]["reason"], "pass-revoked", "{refused:#}");
+    assert_eq!(refused["error"]["fix"], recovery, "{refused:#}");
     let shown = |args: &[&str]| {
         let out = w.run(args);
         format!(

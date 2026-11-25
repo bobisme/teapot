@@ -460,7 +460,7 @@ fn run(
     };
     let (words, look) = (info.spec().words(), info.spec().preview);
     let result = printed.result({
-        let mut items = PrintItems::new(stdout, &style);
+        let mut items = PrintItems::new(stdout, &style, info.spec().json_only_items);
         route::invoke(&mut *backend, call, &words, look, prompt, &mut items)
     });
     match result {

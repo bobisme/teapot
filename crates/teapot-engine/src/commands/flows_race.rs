@@ -12,10 +12,11 @@
 //!    needs (the requests, plus the steps before a macro step). `--dry-run`
 //!    stops here.
 //! 3. A job of kind `race`. For a macro the whole count is reserved and
-//!    given back (a refusal then costs nothing and runs no earlier step),
-//!    the earlier steps run in the job, and step N is built by the runner's
-//!    own step with a hook that keeps the built request and stops before the
-//!    step is admitted: the runner builds it, the race sends it.
+//!    remains owned by the call (a refusal then costs nothing and runs no
+//!    earlier step). The earlier steps draw from it in the job, and step N
+//!    is built by the runner's own step with a hook that keeps the built
+//!    request and stops before the step is admitted: the runner builds it,
+//!    the race sends it from the same reservation.
 //! 4. [`crate::race::race`] sends. The command ends the job with the result
 //!    and answers; `--once` records the finding through the recorder.
 //!
@@ -35,7 +36,7 @@ use teapot_api::registry::{
 use teapot_core::findings::{
     Confidence, Endpoint, Evidence, EvidenceRole, FindingSource, Severity, TestKind,
 };
-use teapot_core::flow::{Destination, FlowId, Request};
+use teapot_core::flow::{Destination, FlowHttpVersion, FlowId, RaceProtocol, Request};
 use teapot_core::macros::Macro;
 use teapot_core::session::SessionRef;
 use teapot_core::session::logged_out::{CompiledRule, MAX_BODY_PREFIX};
@@ -49,16 +50,19 @@ use super::flows::{open_reader, shell_word, written};
 use super::flows_minimise::request_body;
 use super::flows_replay::{destination, origin_text, resolve};
 use super::session_flag::{Chosen, choose};
-use crate::allocator::Draw;
+use crate::allocator::{Draw, ReservedUnits, UnitSource};
 use crate::authz::is_safe_method;
 use crate::engine::EngineCtx;
 use crate::findings::{CheckInfo, CheckReport};
 use crate::jobs::{JobHandle, JobOutcome, JobSpec, StartError};
 use crate::macros::run::{
     Built, Checked, MacroEnv, StoreSecrets, TAG_PREFIX, Variables, check, literal_destination,
-    run_edited_step, run_in_job,
+    run_edited_step, run_in_job_with_units,
 };
-use crate::race::{ItemState, MAX_RACE, MIN_RACE, RaceEnd, RaceError, RaceResult, RaceSpec, race};
+use crate::race::{
+    ItemState, MAX_RACE, MIN_RACE, RaceEnd, RaceError, RaceResult, RaceSpec, race, race_reserved,
+    require_supported_transport,
+};
 use crate::replay::{Message, Send};
 use crate::sessions::{SendOptions, SessionRequest};
 
@@ -100,6 +104,7 @@ struct Planned {
     mac: Option<MacroPlan>,
     times: u32,
     requested: usize,
+    protocol: RaceProtocol,
     method: String,
     path: String,
     host: String,
@@ -138,6 +143,14 @@ fn size_error(requested: usize, line: &str) -> CommandError {
         ),
     )
     .with_fix(line.to_owned())
+}
+
+fn race_protocol(args: &FlowsRaceArgs, recorded: Option<FlowHttpVersion>) -> RaceProtocol {
+    if args.http2 || recorded == Some(FlowHttpVersion::Http2) {
+        RaceProtocol::Http2SinglePacket
+    } else {
+        RaceProtocol::Http1LastByte
+    }
 }
 
 /// A send of `request` (flow `parent`) as the session.
@@ -211,6 +224,9 @@ async fn plan_flows(
             .map_or_default(|l| String::from_utf8_lossy(l.method.as_bytes()).into_owned())
     };
     let method = method_of(&main);
+    let protocol = race_protocol(args, main.http_version);
+    require_supported_transport(protocol, &main_destination)
+        .map_err(|error| CommandError::from(&error))?;
     let target = main.request.line.as_ref().map_or_else(String::new, |l| {
         String::from_utf8_lossy(l.target.as_bytes()).into_owned()
     });
@@ -248,6 +264,7 @@ async fn plan_flows(
         mac: None,
         times,
         requested,
+        protocol,
         method: shown(&method, 16),
         path: shown(&target, PATH_SHOWN),
         host: origin_text(&main_destination),
@@ -317,14 +334,25 @@ fn plan_macro(
     let earlier = (step - 1) as u64;
     let units = earlier + requested as u64;
     let (units_left, within_ceiling) = ceiling(ctx, units);
+    let protocol = if args.http2 {
+        RaceProtocol::Http2SinglePacket
+    } else {
+        RaceProtocol::Http1LastByte
+    };
+    let literal = literal_destination(raced);
+    if let Some(url) = &literal {
+        require_supported_transport(protocol, &url.destination)
+            .map_err(|error| CommandError::from(&error))?;
+    }
     Ok(Planned {
         flow: None,
         with: Vec::new(),
         times,
         requested,
+        protocol,
         method: shown(&raced.request.method, 16),
         path: shown(raced.request.url.as_str(), PATH_SHOWN),
-        host: literal_destination(raced).map_or_else(String::new, |u| origin_text(&u.destination)),
+        host: literal.map_or_else(String::new, |url| origin_text(&url.destination)),
         chosen,
         state_changing: earlier_changing + if raced_changes { requested as u64 } else { 0 },
         earlier,
@@ -376,6 +404,7 @@ fn base(args: &FlowsRaceArgs, p: &Planned) -> FlowRaced {
         job: None,
         state: "planned".to_owned(),
         dry_run: false,
+        protocol: p.protocol.as_str().to_owned(),
         flow: p.flow.map(|f| f.0),
         with: p.with.iter().map(|f| f.0).collect(),
         macro_name: p.mac.as_ref().map(|m| m.mac.name.clone()),
@@ -391,6 +420,10 @@ fn base(args: &FlowsRaceArgs, p: &Planned) -> FlowRaced {
         units_left: p.units_left,
         within_ceiling: p.within_ceiling,
         released: 0,
+        final_frames_in_one_write: 0,
+        release_ambiguous: 0,
+        release_bytes_written: None,
+        release_bytes_attempted: 0,
         release_spread_ns: None,
         relayed_during: 0,
         once: args.once,
@@ -464,6 +497,7 @@ fn spec(args: &FlowsRaceArgs, p: &Planned) -> JobSpec {
             "times": p.times,
             "once": args.once,
             "units": p.units,
+            "protocol": p.protocol.as_str(),
         }),
     );
     if let Some(SessionRef::Named(name)) = &p.chosen.reference {
@@ -590,6 +624,11 @@ fn stored(out: &FlowRaced) -> Value {
         "state": out.state,
         "requested": out.requested,
         "released": out.released,
+        "protocol": out.protocol,
+        "final_frames_in_one_write": out.final_frames_in_one_write,
+        "release_ambiguous": out.release_ambiguous,
+        "release_bytes_written": out.release_bytes_written,
+        "release_bytes_attempted": out.release_bytes_attempted,
         "units": out.units,
         "successes": out.successes,
         "groups": out.groups,
@@ -630,6 +669,11 @@ async fn record_finding(
         "successes": out.successes,
         "success_class": out.success_class,
         "released": out.released,
+        "protocol": out.protocol,
+        "final_frames_in_one_write": out.final_frames_in_one_write,
+        "release_ambiguous": out.release_ambiguous,
+        "release_bytes_written": out.release_bytes_written,
+        "release_bytes_attempted": out.release_bytes_attempted,
         "release_spread_ns": out.release_spread_ns,
         "relayed_during": out.relayed_during,
         "groups": out.groups.iter().map(|g| json!({
@@ -722,6 +766,7 @@ async fn macro_sends(
     cx: &Cx,
     job: &JobHandle,
     p: &Planned,
+    reserved: &ReservedUnits,
 ) -> Result<(Vec<SessionRequest>, Endpoint), CommandError> {
     let Some(plan) = &p.mac else {
         return Err(CommandError::system(reason::INTERNAL, "no macro to race"));
@@ -735,7 +780,7 @@ async fn macro_sends(
         lua: Some(&ctx.lua),
     };
     let variables = if plan.step > 1 {
-        let prep = Box::pin(run_in_job(
+        let prep = Box::pin(run_in_job_with_units(
             cx,
             &env,
             &job.job_ref(),
@@ -743,6 +788,7 @@ async fn macro_sends(
             session,
             Variables::new(),
             Some(plan.step - 1),
+            UnitSource::Reserved(reserved.clone()),
         ))
         .await;
         ctx.sessions.committed().await;
@@ -835,17 +881,17 @@ async fn race_flows(
     out.job = Some(job.id().0);
     let sofar = || json!({"requested": planned.requested, "units": planned.units});
 
-    // A macro: every unit of the call is counted before an earlier step
-    // runs, so a pass with too few refuses it whole and nothing is sent.
-    // The units are given back at once to the allocator's hand, where the
-    // steps and the race take them.
-    if planned.mac.is_some() {
+    // A macro: every unit of the call is reserved before an earlier step
+    // runs and stays owned until the final race or the command ends. A pass
+    // with too few refuses it whole and nothing is sent; concurrent work
+    // cannot take the units between prep and release.
+    let reserved = if planned.mac.is_some() {
         match ctx
             .allocator
             .reserve(&cx, Draw::units(planned.units).in_job(job.id()))
             .await
         {
-            Ok(held) => drop(held),
+            Ok(held) => Some(ReservedUnits::new(held)),
             Err(e) => {
                 let mut error = CommandError::new(e.class(), e.reason(), e.to_string());
                 if let Some(fix) = e.fix() {
@@ -854,9 +900,14 @@ async fn race_flows(
                 return Err(failed((ctx, &cx), job, error, sofar()).await);
             }
         }
-    }
+    } else {
+        None
+    };
     let (sends, endpoint) = if planned.mac.is_some() {
-        match macro_sends(ctx, &cx, &job, &planned).await {
+        let reserved = reserved
+            .as_ref()
+            .expect("a macro race has a whole-call reservation");
+        match macro_sends(ctx, &cx, &job, &planned, reserved).await {
             Ok(got) => got,
             Err(error) => return Err(failed((ctx, &cx), job, error, sofar()).await),
         }
@@ -878,15 +929,32 @@ async fn race_flows(
         },
         |f| format!("race of flow {f}"),
     );
-    let result = match Box::pin(race(
-        &cx,
-        &ctx.sessions,
-        ctx.jobs.allocator(),
-        &job.job_ref(),
-        RaceSpec::of(sends, label),
-    ))
-    .await
-    {
+    let mut race_spec = RaceSpec::of(sends, label);
+    race_spec.protocol = planned.protocol;
+    let raced = match reserved.as_ref() {
+        Some(reserved) => {
+            Box::pin(race_reserved(
+                &cx,
+                &ctx.sessions,
+                ctx.jobs.allocator(),
+                &job.job_ref(),
+                race_spec,
+                reserved,
+            ))
+            .await
+        }
+        None => {
+            Box::pin(race(
+                &cx,
+                &ctx.sessions,
+                ctx.jobs.allocator(),
+                &job.job_ref(),
+                race_spec,
+            ))
+            .await
+        }
+    };
+    let result = match raced {
         Ok(result) => result,
         Err(e) => return Err(failed((ctx, &cx), job, error_of(&e), sofar()).await),
     };
@@ -901,9 +969,14 @@ async fn race_flows(
         RaceEnd::Released => "released",
         RaceEnd::Stopped { .. } => "stopped",
         RaceEnd::Aborted { .. } => "aborted",
+        RaceEnd::Uncertain { .. } => "uncertain",
     }
     .clone_into(&mut out.state);
     out.released = result.released as u64;
+    out.final_frames_in_one_write = result.final_frames_in_one_write as u64;
+    out.release_ambiguous = result.release_ambiguous as u64;
+    out.release_bytes_written = result.release_bytes_written.map(|n| n as u64);
+    out.release_bytes_attempted = result.release_bytes_attempted as u64;
     out.release_spread_ns = result.release_spread_ns;
     out.relayed_during = result.relayed_during;
     out.successes = flags.iter().filter(|ok| **ok).count() as u64;
@@ -930,6 +1003,21 @@ async fn race_flows(
                 "the race ended before the release ({}): no last byte was written, so the server did nothing; {held} of {} requests were held and closed",
                 shown(reason, REASON_SHOWN),
                 out.requested
+            ),
+        );
+        return Err(failed((ctx, &cx), job, error, stored(&out)).await);
+    }
+    if let RaceEnd::Uncertain { reason } = &result.end {
+        let error = CommandError::system(
+            reasons::RACE_ABORTED,
+            format!(
+                "the HTTP/2 release outcome is uncertain ({}): {} terminal frames were definitely accepted, {} requests are ambiguous, and {}/{} release bytes were confirmed; no request is retried",
+                shown(reason, REASON_SHOWN),
+                out.final_frames_in_one_write,
+                out.release_ambiguous,
+                out.release_bytes_written
+                    .map_or_else(|| "unknown".to_owned(), |n| n.to_string()),
+                out.release_bytes_attempted
             ),
         );
         return Err(failed((ctx, &cx), job, error, stored(&out)).await);
@@ -1082,6 +1170,7 @@ mod tests {
             status,
             length,
             released_at_ns: None,
+            release_ambiguous: false,
             first_byte_at_ns: None,
             answer_after_ns: None,
             release_step: None,
@@ -1099,6 +1188,10 @@ mod tests {
             requested: items.len(),
             end: RaceEnd::Released,
             released: items.len(),
+            final_frames_in_one_write: 0,
+            release_ambiguous: 0,
+            release_bytes_written: None,
+            release_bytes_attempted: 0,
             items,
             release_at_ns: None,
             release_spread_ns: None,
@@ -1111,6 +1204,21 @@ mod tests {
     #[test]
     fn the_job_kind_is_the_engines() {
         assert_eq!(JOB_KIND, crate::race::JOB_KIND);
+    }
+
+    #[test]
+    fn http2_is_explicit_or_inherited_from_the_recorded_flow() {
+        let mut args = FlowsRaceArgs::default();
+        assert_eq!(race_protocol(&args, None), RaceProtocol::Http1LastByte);
+        assert_eq!(
+            race_protocol(&args, Some(FlowHttpVersion::Http2)),
+            RaceProtocol::Http2SinglePacket
+        );
+        args.http2 = true;
+        assert_eq!(
+            race_protocol(&args, Some(FlowHttpVersion::Http1_1)),
+            RaceProtocol::Http2SinglePacket
+        );
     }
 
     #[test]

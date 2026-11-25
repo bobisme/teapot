@@ -297,6 +297,7 @@ fn bounded_streaming_defers_receive_credit_and_wakes_on_send_credit() {
 
 fn event_text(event: &Event) -> String {
     match event {
+        Event::ReadinessAck(opaque) => format!("readiness-ack:{opaque:?}"),
         Event::Head {
             stream_id,
             headers,

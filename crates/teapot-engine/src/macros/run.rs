@@ -134,6 +134,7 @@ use teapot_core::macros::{
 use teapot_core::session::{ORIGIN_REFUSAL, Secret, SecretName, SessionName, SessionRef};
 use teapot_lua::ops::{Caller, Job, JobError, JobKind, JobResult};
 
+use crate::allocator::UnitSource;
 use crate::clock::SharedClock;
 use crate::commands::requests::{Url, base_request, parse_url};
 use crate::jobs::{AdmitError, JobRef, RequestTarget};
@@ -973,6 +974,37 @@ pub async fn run_in_job<R: NameResolve + 'static, D: Dial>(
     initial: Variables,
     until: Option<usize>,
 ) -> MacroOutcome {
+    Box::pin(run_in_job_with_units(
+        cx,
+        env,
+        job,
+        mac,
+        session,
+        initial,
+        until,
+        UnitSource::Shared,
+    ))
+    .await
+}
+
+/// [`run_in_job`] with every actual send drawing from `units`.
+///
+/// The source is cloned onto each step, so retries and CSRF source fetches
+/// that clone that send keep the same command-owned reservation.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "run_in_job's context plus its caller-owned unit source"
+)]
+pub(crate) async fn run_in_job_with_units<R: NameResolve + 'static, D: Dial>(
+    cx: &Cx,
+    env: &MacroEnv<'_, R, D>,
+    job: &JobRef,
+    mac: &Macro,
+    session: Option<&SessionRef>,
+    initial: Variables,
+    until: Option<usize>,
+    units: UnitSource,
+) -> MacroOutcome {
     let mut steps: Vec<StepReport> = mac
         .steps
         .iter()
@@ -1013,6 +1045,7 @@ pub async fn run_in_job<R: NameResolve + 'static, D: Dial>(
             &mut outcome,
             report,
             None,
+            &units,
         ));
         if let Err(error) = running.await {
             outcome.failure = Some(RunFailure::at(index + 1, error));
@@ -1074,6 +1107,7 @@ pub(crate) async fn run_edited_step<R: NameResolve + 'static, D: Dial>(
             &mut outcome,
             &mut report,
             Some(edit),
+            &UnitSource::Shared,
         ));
     if let Err(error) = running.await {
         outcome.failure = Some(RunFailure::at(index + 1, error));
@@ -1102,6 +1136,7 @@ async fn run_step<R: NameResolve + 'static, D: Dial>(
     outcome: &mut MacroOutcome,
     report: &mut StepReport,
     edit: Option<EditStep<'_>>,
+    units: &UnitSource,
 ) -> Result<(), CommandError> {
     report.outcome = StepOutcome::Refused;
     let fail = |report: &mut StepReport, reason: &str| {
@@ -1222,12 +1257,19 @@ async fn run_step<R: NameResolve + 'static, D: Dial>(
     request.keep_answer = true;
     request.tags = vec![format!("{TAG_PREFIX}{}", mac.name)];
     request.job = Some(job.id());
+    request.units.clone_from(units);
     // The names the step set itself are its own (CSRF tracking leaves them),
     // and a source page the tracker fetches for this step is admitted in
     // this job.
-    let options = SendOptions::default()
+    let mut options = SendOptions::default()
         .set_by_caller(built.caller_set)
         .in_job(job.clone());
+    if matches!(units, UnitSource::Reserved(_)) {
+        // The race command's planned units are exactly one per prep step
+        // plus the final copies. No source fetch or retry may make that
+        // count an underestimate after an earlier step has already sent.
+        options = options.single_request();
+    }
     let answered = match env
         .sender
         .send(

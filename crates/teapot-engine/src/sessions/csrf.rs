@@ -448,6 +448,9 @@ pub(super) async fn before<R: Resolve + 'static, D: Dial>(
     cx: &Cx,
     request: &SessionRequest,
 ) -> Before {
+    if !allows_source_fetch(&request.options) {
+        return Before::default();
+    }
     let Some(SessionRef::Named(name)) = &request.session else {
         return Before::default();
     };
@@ -510,6 +513,10 @@ pub(super) async fn before<R: Resolve + 'static, D: Dial>(
     }
 }
 
+const fn allows_source_fetch(options: &super::SendOptions) -> bool {
+    !options.single_request
+}
+
 /// One `GET` of `source` as the original send's session, admitted in its
 /// job when it has one. The flow, when one was recorded.
 async fn fetch<R: Resolve + 'static, D: Dial>(
@@ -531,6 +538,12 @@ async fn fetch<R: Resolve + 'static, D: Dial>(
     );
     send.origin = original.send.origin;
     send.kind = original.send.kind;
+    if matches!(
+        &original.send.units,
+        crate::allocator::UnitSource::Reserved(_)
+    ) {
+        send.units.clone_from(&original.send.units);
+    }
     let label = format!("CSRF source page for {}", original.send.label);
     send.label = label.chars().take(MAX_LABEL).collect();
     send.job = original.send.job;
@@ -583,5 +596,16 @@ async fn fetch<R: Resolve + 'static, D: Dial>(
             tracing::info!(reason = %command.reason(), "csrf: the source page was not fetched; the request goes as it is");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod single_request_tests {
+    use super::*;
+
+    #[test]
+    fn single_request_policy_forbids_a_csrf_source_fetch() {
+        let options = super::super::SendOptions::default().single_request();
+        assert!(!allows_source_fetch(&options));
     }
 }

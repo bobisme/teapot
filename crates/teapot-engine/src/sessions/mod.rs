@@ -228,6 +228,11 @@ pub struct SendOptions {
     /// in [`SessionSent::logged_out`] and nothing is done about it (no
     /// login, no retry, no pause).
     pub probe: bool,
+    /// The caller budgeted exactly one request: do not fetch a CSRF source,
+    /// run a login macro, or retry this send. Session cookies and already
+    /// fresh CSRF values are still applied. Used by a macro race whose
+    /// up-front reservation is exactly one unit per prep step.
+    pub single_request: bool,
     /// bn-1143: names (form fields, headers, JSON keys, query parameters,
     /// matched without case) whose value the caller set itself in this
     /// send: CSRF tracking neither replaces them nor fetches a source page
@@ -280,6 +285,13 @@ impl SendOptions {
     #[must_use]
     pub const fn probe(mut self) -> Self {
         self.probe = true;
+        self
+    }
+
+    /// Forbid every auxiliary request around this one.
+    #[must_use]
+    pub const fn single_request(mut self) -> Self {
+        self.single_request = true;
         self
     }
 }
@@ -767,6 +779,24 @@ impl CheckedSend {
     ) -> PreparedSend {
         PreparedSend {
             ready: self.checked.ready(units, Some(slot)),
+            applied: self.applied,
+            session: self.session,
+            options: self.options,
+            csrf: csrf::Before::default(),
+            again: None,
+        }
+    }
+
+    /// With its unit and one slot on the race's exclusive HTTP/2
+    /// connection. The ordinary session/capture path is otherwise unchanged.
+    #[must_use]
+    pub(crate) fn into_h2_prepared(
+        self,
+        units: crate::allocator::Units,
+        slot: crate::replay::send::H2RaceSlot,
+    ) -> PreparedSend {
+        PreparedSend {
+            ready: self.checked.ready_h2(units, slot),
             applied: self.applied,
             session: self.session,
             options: self.options,

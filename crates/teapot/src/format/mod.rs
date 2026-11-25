@@ -230,15 +230,17 @@ pub struct PrintItems<'a> {
     out: &'a mut (dyn Write + Send),
     style: &'a Style,
     started: bool,
+    json_only: bool,
 }
 
 impl<'a> PrintItems<'a> {
-    /// Prints to `out` in `style`.
-    pub fn new(out: &'a mut (dyn Write + Send), style: &'a Style) -> Self {
+    /// Prints to `out` in `style`, skipping non-JSON items if `json_only`.
+    pub fn new(out: &'a mut (dyn Write + Send), style: &'a Style, json_only: bool) -> Self {
         Self {
             out,
             style,
             started: false,
+            json_only,
         }
     }
 }
@@ -249,7 +251,7 @@ impl ItemSink for PrintItems<'_> {
         // mark changed): in text it prints nothing, and it is no first item
         // for the header. `--json` prints it like any other.
         if self.style.format != Format::Json
-            && item.get("item").and_then(Value::as_str) == Some("lead")
+            && (self.json_only || item.get("item").and_then(Value::as_str) == Some("lead"))
         {
             return Ok(());
         }
@@ -361,7 +363,7 @@ mod tests {
         for format in [Format::Text, Format::Pretty] {
             let st = style(format);
             let mut out: Vec<u8> = Vec::new();
-            PrintItems::new(&mut out, &st)
+            PrintItems::new(&mut out, &st, false)
                 .send(lead.clone())
                 .expect("ok");
             assert!(out.is_empty(), "{format:?}: {out:?}");
@@ -369,7 +371,7 @@ mod tests {
         let st = style(Format::Text);
         let mut out: Vec<u8> = Vec::new();
         {
-            let mut sink = PrintItems::new(&mut out, &st);
+            let mut sink = PrintItems::new(&mut out, &st, false);
             sink.send(lead.clone()).expect("ok");
             sink.send(row).expect("ok");
             sink.send(lead.clone()).expect("ok");
@@ -379,7 +381,7 @@ mod tests {
         assert!(text.contains('7'), "the row prints: {text}");
         let st = style(Format::Json);
         let mut out: Vec<u8> = Vec::new();
-        PrintItems::new(&mut out, &st)
+        PrintItems::new(&mut out, &st, false)
             .send(lead.clone())
             .expect("ok");
         let printed: Value = serde_json::from_slice(&out).expect("one JSON line");

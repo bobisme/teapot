@@ -355,6 +355,41 @@ fn turns_are_spaced_by_the_rate_and_an_unused_turn_is_given_back() {
 }
 
 #[test]
+fn a_possibly_delivered_group_keeps_its_turn_while_a_withheld_group_refunds_it() {
+    let k = key("app.example");
+
+    let mut ambiguous = State::default();
+    let group = wait(&mut ambiguous, 1, FULL, &k);
+    ambiguous.waiters.get_mut(&group).expect("group").weight = 3;
+    let grant = granted(ambiguous.try_take(group, LIMITS, Duration::ZERO)).expect("group turn");
+    let next = wait(&mut ambiguous, 1, FULL, &k);
+    ambiguous.release(&k, JobId(1), grant, true, Duration::ZERO);
+    match ambiguous.try_take(next, LIMITS, Duration::ZERO) {
+        Step::Wait(Some(delay)) => assert_eq!(delay, 100 * MS),
+        step => panic!("a possibly delivered group keeps the rate turn: {step:?}"),
+    }
+    assert!(
+        granted(ambiguous.try_take(next, LIMITS, 99 * MS)).is_none(),
+        "the next waiter cannot start one millisecond early"
+    );
+    assert!(
+        granted(ambiguous.try_take(next, LIMITS, 100 * MS)).is_some(),
+        "the next waiter starts when the used turn matures"
+    );
+
+    let mut withheld = State::default();
+    let group = wait(&mut withheld, 1, FULL, &k);
+    withheld.waiters.get_mut(&group).expect("group").weight = 3;
+    let grant = granted(withheld.try_take(group, LIMITS, Duration::ZERO)).expect("group turn");
+    let next = wait(&mut withheld, 1, FULL, &k);
+    withheld.release(&k, JobId(1), grant, false, Duration::ZERO);
+    assert!(
+        granted(withheld.try_take(next, LIMITS, Duration::ZERO)).is_some(),
+        "a definitely withheld group refunds the unused turn"
+    );
+}
+
+#[test]
 fn concurrency_per_host_and_in_all_hold_and_other_hosts_are_not_delayed() {
     let mut s = State::default();
     let limits = LaneLimits {

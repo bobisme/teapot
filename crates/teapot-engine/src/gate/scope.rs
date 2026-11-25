@@ -182,10 +182,67 @@ pub fn check_originated_extracted(
     destination: &Destination,
     extraction: &Extraction,
 ) -> Result<(), Refusal> {
-    not_canonical(extraction)?;
+    check_originated_with(
+        scope,
+        request,
+        facts,
+        destination,
+        extraction,
+        Diagnostics::Detailed,
+    )
+}
+
+/// Checks an intercept edit without disclosing wire authorities in the
+/// refusal. The effective destination can still get a scope-add hint.
+pub(crate) fn check_intercept_edit(
+    scope: &Scope,
+    request: &Request,
+    facts: &ConnectionFacts,
+    destination: &Destination,
+) -> Result<(), Refusal> {
+    check_originated_with(
+        scope,
+        request,
+        facts,
+        destination,
+        &extract_names(request, facts),
+        Diagnostics::DestinationOnly,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Diagnostics {
+    Detailed,
+    DestinationOnly,
+}
+
+fn check_originated_with(
+    scope: &Scope,
+    request: &Request,
+    facts: &ConnectionFacts,
+    destination: &Destination,
+    extraction: &Extraction,
+    diagnostics: Diagnostics,
+) -> Result<(), Refusal> {
+    not_canonical(extraction, diagnostics)?;
     scope
         .check_extracted(request, facts, Some(destination), extraction)
-        .map_err(|out| out_of_scope(&out, destination))
+        .map_err(|out| match diagnostics {
+            Diagnostics::Detailed => out_of_scope(&out, destination),
+            Diagnostics::DestinationOnly
+                if out.source == Some(ScopeSource::Destination) && out.host.is_some() =>
+            {
+                out_of_scope(&out, destination)
+            }
+            Diagnostics::DestinationOnly => {
+                let mut refusal = Refusal::new(
+                    RefusalCode::OutOfScope,
+                    "a request authority is outside scope or could not be checked. Review the request authorities and edit again",
+                );
+                refusal.fix = Some(Cow::Borrowed("teapot intercept queue resume --help"));
+                refusal
+            }
+        })
 }
 
 /// What a send's request-level check would refuse, without the pass.
@@ -246,10 +303,16 @@ fn check_scope(
         .map_err(|out| out_of_scope(&out, destination))
 }
 
-fn not_canonical(extraction: &Extraction) -> Result<(), Refusal> {
+fn not_canonical(extraction: &Extraction, diagnostics: Diagnostics) -> Result<(), Refusal> {
     let Some((source, name)) = extraction.noncanonical().next() else {
         return Ok(());
     };
+    if matches!(diagnostics, Diagnostics::DestinationOnly) {
+        return Err(Refusal::new(
+            RefusalCode::NameNotCanonical,
+            "a request authority uses a noncanonical host spelling",
+        ));
+    }
     let name = safe(name.as_str());
     Err(Refusal {
         code: RefusalCode::NameNotCanonical,
@@ -537,8 +600,7 @@ fn request_line(line: &[u8]) -> Option<RequestLine> {
 impl From<&Refusal> for CommandError {
     /// Exit 4 with the refusal's stable code as `reason`, its message (with
     /// the address and name) and its fix. An `out-of-scope` refusal also
-    /// carries the fix as a `next` advice entry, so a program reading the
-    /// JSON finds the exact `teapot scope add` in `advice` too.
+    /// carries the fix command as a `next` advice entry.
     fn from(refusal: &Refusal) -> Self {
         let mut message = String::new();
         if let Some(addr) = refusal.address {
@@ -601,6 +663,44 @@ mod tests {
 
     fn check(scope: &Scope, request: &Request, host: &str) -> Result<(), Refusal> {
         check_originated(scope, request, &ConnectionFacts::default(), &dest(host))
+    }
+
+    #[test]
+    fn intercept_edit_refusals_discard_wire_names_before_building_errors() {
+        const SECRET: &str = "sentinel-wire-auth-83mp2-z7dkq4-hn5xs8-yw9fj6-48gbr";
+        let destination = dest("app.example.test");
+        let scope = scope(&["app.example.test"]);
+        let facts = ConnectionFacts::default();
+        for (host, reason, next) in [
+            (format!("{SECRET}.example.test"), "out-of-scope", true),
+            (
+                format!("{SECRET}.example.test."),
+                "name-not-canonical",
+                false,
+            ),
+            (format!("{SECRET}@example.test"), "out-of-scope", true),
+        ] {
+            let request = get("/", &[&destination.host, &host]);
+            let refusal = check_intercept_edit(&scope, &request, &facts, &destination)
+                .expect_err("wire authority refused");
+            assert_eq!(refusal.code(), reason);
+            assert!(refusal.name.is_none());
+            let checked = crate::intercept::CheckError::Refused(Box::new(refusal.clone()));
+            let error = CommandError::from(&refusal);
+            assert_eq!(error.advice().len(), usize::from(next));
+            assert!(error.fix().is_some_and(|fix| !fix.contains("scope add")));
+            assert_eq!(error.reason(), reason);
+            for root in [&checked as &dyn std::error::Error, &error] {
+                let mut cause = Some(root);
+                while let Some(error) = cause {
+                    assert!(!error.to_string().contains(SECRET));
+                    assert!(!format!("{error:?}").contains(SECRET));
+                    cause = error.source();
+                }
+            }
+            let envelope = serde_json::to_string(&error.to_envelope()).expect("envelope");
+            assert!(!envelope.contains(SECRET));
+        }
     }
 
     #[test]
@@ -876,7 +976,7 @@ mod differential {
         destination: &Destination,
     ) -> Result<(), Refusal> {
         let extraction = extract_names(request, facts);
-        not_canonical(&extraction)?;
+        not_canonical(&extraction, Diagnostics::Detailed)?;
         scope
             .check(request, facts, Some(destination))
             .map_err(|out| out_of_scope(&out, destination))

@@ -198,6 +198,7 @@ impl Command for Browser {
          typed at a terminal).",
     )
     .mutating()
+    .json_only_items()
     .destructive(Destructive::HumanOnly)
     .args(&[
         ArgHint::positional("url")

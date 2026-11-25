@@ -11,10 +11,13 @@
 //!
 //! [`UnitSource`] on `crate::replay::Send`: [`UnitSource::Shared`] for every
 //! send (the block allocator, as before), [`UnitSource::Dedicated`] for a
-//! referenced `requests send`. A clone of the send (the one retry after a
-//! login) shares the same [`Dedicated`], so its debits continue the send's
-//! ordinal. A CSRF source fetch and a login macro's steps are sends of their
-//! own (shared): they are not in the reference's accounting.
+//! referenced `requests send`, and [`UnitSource::Reserved`] for the actual
+//! sends of a compound command that owns one up-front reservation. A clone
+//! of the send (the one retry after a login) shares the same source. With
+//! dedicated units its debits continue the send's ordinal; with reserved
+//! units it consumes the next unit already held by the command. A login
+//! macro's steps are sends of their own (shared): they are not in the
+//! reference's or parent command's accounting.
 //!
 //! # The derived reference
 //!
@@ -40,6 +43,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use hallpass::{Digest, MAX_CALLER_REF};
 use teapot_store::send_refs::RefCharge;
+
+use super::{AllocError, Units};
 
 /// The first segment of every reference teapot derives.
 pub const PREFIX: &str = "teapot/";
@@ -154,6 +159,61 @@ impl PartialEq for Dedicated {
 
 impl Eq for Dedicated {}
 
+/// One all-or-none reservation shared by the sends of a compound command.
+///
+/// A clone is an ownership token, not another reservation. Each actual
+/// request takes its unit from the same held [`Units`], and the final clone
+/// returns whatever was not used to the allocator. This lets a macro's prep
+/// sends and its final race keep the command's initial reservation across
+/// awaits without making those sends special to the replay client. A slice
+/// taken for a send and dropped before its write returns its unused unit in
+/// the same way, so cancellation and pre-write refusal do not consume it.
+#[derive(Clone)]
+pub struct ReservedUnits(Arc<Mutex<Units>>);
+
+impl ReservedUnits {
+    /// Own `units` until all clones have gone away.
+    #[must_use]
+    pub fn new(units: Units) -> Self {
+        Self(Arc::new(Mutex::new(units)))
+    }
+
+    /// Takes exactly `n` units from the reservation, or none when it cannot.
+    ///
+    /// # Errors
+    ///
+    /// [`AllocError::Exhausted`] when fewer than `n` remain.
+    pub fn take(&self, n: u64) -> Result<Units, AllocError> {
+        let mut units = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if units.left() < n {
+            return Err(AllocError::Exhausted);
+        }
+        Ok(units.split(n))
+    }
+
+    /// Units still held for this compound command.
+    #[must_use]
+    pub fn left(&self) -> u64 {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).left()
+    }
+}
+
+impl fmt::Debug for ReservedUnits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReservedUnits")
+            .field("left", &self.left())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for ReservedUnits {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ReservedUnits {}
+
 /// Where a send's request units come from (module docs).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum UnitSource {
@@ -162,6 +222,8 @@ pub enum UnitSource {
     Shared,
     /// Each unit its own hallpass debit under a derived reference.
     Dedicated(Dedicated),
+    /// Units held by a compound command and shared by its actual sends.
+    Reserved(ReservedUnits),
 }
 
 #[cfg(test)]
@@ -169,6 +231,31 @@ mod tests {
     use super::*;
 
     const PROJECT: &str = "0123456789abcdef0123456789abcdef";
+
+    fn unmetered(n: u64) -> Units {
+        Units {
+            left: n,
+            meter: None,
+            dedicated: false,
+        }
+    }
+
+    #[test]
+    fn reserved_units_are_one_owned_pool_and_take_all_or_none() {
+        let reserved = ReservedUnits::new(unmetered(20));
+        let prep = reserved.clone();
+        let mut first = prep.take(1).expect("one prep unit");
+        first.use_one().expect("prep send uses it");
+        assert_eq!(reserved.left(), 19);
+
+        let refused = reserved.take(20).expect_err("cannot partially take");
+        assert_eq!(refused, AllocError::Exhausted);
+        assert_eq!(reserved.left(), 19, "a refused take consumes nothing");
+
+        let final_race = reserved.take(19).expect("the held final slice");
+        assert_eq!(final_race.left(), 19);
+        assert_eq!(prep.left(), 0, "every clone sees the same ownership");
+    }
 
     #[test]
     fn every_derived_reference_fits_hallpass_and_parses_back_to_one_send() {

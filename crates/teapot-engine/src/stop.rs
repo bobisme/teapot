@@ -97,7 +97,7 @@ use crate::clock::SharedClock;
 use crate::gate::Gate;
 use crate::gate::decide::Stop;
 use crate::gate::lease::{PASS_STOPPED_TAG, PASS_WINDOW_ENDED_TAG};
-use crate::gate::refusal::Refusal;
+use crate::gate::refusal::{Refusal, RefusalCode};
 use crate::pipeline::capture::{CaptureEvent, FlowFinal};
 
 /// How many past stops `proxy status` shows.
@@ -373,7 +373,7 @@ impl Interruption {
 
 /// Admission refused: a pass stop is latched.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("originated traffic is stopped ({reason}): {}", refusal.line())]
+#[error("originated traffic is stopped ({reason}): {}", refusal.line_without_fix())]
 pub struct StopRefused {
     /// The stop reason.
     pub reason: StopReason,
@@ -395,18 +395,21 @@ impl StopRefused {
     /// The fixing step.
     #[must_use]
     pub fn fix_text(&self) -> String {
-        if self.resumable {
-            let mut fix = String::new();
-            if let Some(f) = &self.refusal.fix {
-                fix.push_str(f);
-                fix.push_str("; then ");
-            }
-            fix.push_str("teapot resume");
-            fix
-        } else {
-            "start the engine again under a valid pass (teapot proxy stop, then teapot proxy start)"
-                .to_owned()
+        if !self.resumable || self.reason == StopReason::PassExpired {
+            return "start the engine again under a valid pass (`teapot proxy stop`, then `teapot proxy start`)"
+                .to_owned();
         }
+        if self.reason == StopReason::PassRevoked {
+            return "once the owner restores approval, run `teapot resume`".to_owned();
+        }
+        if self.refusal.code == RefusalCode::Pass(hallpass::RefusalCode::NotYetValid) {
+            return "once the approval window opens, run `teapot resume`".to_owned();
+        }
+        self.refusal
+            .fix
+            .as_deref()
+            .unwrap_or("teapot resume")
+            .to_owned()
     }
 }
 
@@ -459,7 +462,7 @@ pub struct StopRecord {
 pub struct Latched {
     /// The stop reason.
     pub reason: StopReason,
-    /// The gate's refusal line.
+    /// The gate's refusal line without the recovery guidance in `fix`.
     pub message: String,
     /// When it latched (empty for a pass that could not be loaded at start).
     pub at: String,
@@ -1134,7 +1137,7 @@ fn latched_of(stop: &Stop) -> Latched {
     let refused = StopRefused::of(stop);
     Latched {
         reason: refused.reason,
-        message: stop.refusal.line(),
+        message: stop.refusal.line_without_fix(),
         at: stop.at.clone(),
         resumable: stop.resumable,
         fix: refused.fix_text(),

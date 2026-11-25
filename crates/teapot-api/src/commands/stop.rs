@@ -45,7 +45,7 @@ pub struct LatchedStop {
     /// `pass-revoked`, `pass-expired`, `pass-changed`, `pass-unreadable` or
     /// `pass-invalid`.
     pub reason: String,
-    /// The gate's refusal line.
+    /// The gate's refusal line without the recovery guidance in `fix`.
     pub message: String,
     /// When it latched, RFC 3339 (empty for a pass that could not be loaded
     /// at start).

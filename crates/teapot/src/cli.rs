@@ -326,7 +326,11 @@ fn command_help(info: &CommandInfo) -> String {
         ),
     }
     if info.is_streaming() {
-        out.push_str("\nStreams one item per line (JSON Lines with --json), then the result.");
+        if spec.json_only_items {
+            out.push_str("\nJSON output streams one item per line, then the result. Text and pretty show the final result.");
+        } else {
+            out.push_str("\nStreams one item per line (JSON Lines with --json), then the result.");
+        }
     }
     out.push('\n');
     out.push_str(EXIT_CODES);

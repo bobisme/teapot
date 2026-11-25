@@ -18,9 +18,9 @@
 //! `queue list`, `show`, `resume` and `drop` read and decide through
 //! [`Intercept::queue`]. A resume with an edit builds the change with
 //! [`RequestChange::from_edits`] and asks [`Intercept::check_edit`] first: an
-//! edit the scope refuses is an exit-4 error naming the `teapot scope add`
-//! that fixes it, and the flow stays paused (the TUI asks "add to scope and
-//! send?" from the same refusal, bn-317). `--dry-run` stops there.
+//! edit the scope refuses is an exit-4 error and the flow stays paused.
+//! A refusal about the effective destination can suggest a scope entry
+//! (the TUI reads that suggestion, bn-317). `--dry-run` stops there.
 //!
 //! `queue list --wait` polls the queue every [`WAIT_TICK`] until a flow is
 //! paused, the timeout (read on the engine's monotonic clock) runs out, the
@@ -39,15 +39,15 @@ use teapot_api::commands::intercept::{
     InterceptDirection, InterceptOff, InterceptOn, InterceptRuleChange, InterceptRuleRow,
     InterceptRulesAdd, InterceptRulesAddArgs, InterceptRulesList, InterceptRulesRemove,
     InterceptRulesRemoveArgs, InterceptStatus, InterceptStatusCommand, PausedDetail, PausedRow,
-    QueueDecision, QueueDrop, QueueList, QueueListArgs, QueueResume, QueueResumeArgs, QueueShow,
-    QueueTargetArgs, WAIT_DEFAULT_SECS, WAIT_MAX_SECS,
+    QueueDecision, QueueDrop, QueueList, QueueListArgs, QueueResume, QueueResumeArgs,
+    QueueResumeReceipt, QueueShow, QueueTargetArgs, WAIT_DEFAULT_SECS, WAIT_MAX_SECS,
 };
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, NoArgs, Reply, reason};
-use teapot_core::codec::serialize::{Message as WireMessage, NextHop, Persistence, write_buffered};
+use teapot_core::edit::json_path::LocateError;
 use teapot_core::edit::parse::{parse_body, parse_header, parse_request_text, parse_response_text};
 use teapot_core::edit::{
-    ApplyError, ApplyOptions, Edit, EditArgs, EditList, MAX_VALUE_BYTES, ParseError, Source,
-    parse_edits,
+    ApplyError, ApplyErrorKind, ApplyOptions, Edit, EditArgs, EditList, FieldProblem,
+    MAX_VALUE_BYTES, ParseError, ParseErrorKind, Source, parse_edits,
 };
 use teapot_core::flow::connection::HostEdit;
 use teapot_core::flow::{Destination, Headers};
@@ -825,18 +825,74 @@ fn read_file(path: &str) -> Result<Vec<u8>, String> {
 }
 
 fn parse_error(error: &ParseError) -> CommandError {
+    // The ordinary editor diagnostics can echo entire flag values.
+    let message = match &error.kind {
+        ParseErrorKind::NoLocation
+        | ParseErrorKind::MissingValue { .. }
+        | ParseErrorKind::HeaderNoColon
+        | ParseErrorKind::TooLarge { .. }
+        | ParseErrorKind::TooMany { .. } => error.kind.to_string(),
+        ParseErrorKind::Invalid(problem) => field_error(problem),
+        ParseErrorKind::UnknownLocation { .. } => "unknown edit location; see --help".to_owned(),
+        ParseErrorKind::BadPath(_) => "invalid JSON path; see --help for examples".to_owned(),
+        ParseErrorKind::Source { .. } => "cannot read an edit input; check its source".to_owned(),
+        ParseErrorKind::NotUtf8 { .. } => "the edit value is not UTF-8 text".to_owned(),
+        ParseErrorKind::Request(_) => {
+            "invalid HTTP message head in the whole-message edit".to_owned()
+        }
+        _ => "invalid edit argument".to_owned(),
+    };
     usage(
         "invalid-edit",
-        safe(&error.to_string()),
+        message,
         "teapot intercept queue resume --help",
     )
 }
 
-fn apply_error(error: &ApplyError) -> CommandError {
+fn field_error(problem: &FieldProblem) -> String {
+    match problem {
+        FieldProblem::Empty { .. } | FieldProblem::PathForm => problem.to_string(),
+        FieldProblem::Byte { what, offset, .. } => {
+            format!("the {what} has an invalid byte at offset {offset}")
+        }
+        _ => "invalid edit field".to_owned(),
+    }
+}
+
+fn apply_error(id: HoldId, error: &ApplyError) -> CommandError {
+    // An apply error can echo the edit or parts of the paused message, such
+    // as nearby JSON keys, cookie names, or a request target containing a token.
+    let detail = match &error.kind {
+        ApplyErrorKind::NoRequestLine
+        | ApplyErrorKind::EmptyBody
+        | ApplyErrorKind::BodyMissing
+        | ApplyErrorKind::TooLarge { .. } => error.kind.to_string(),
+        ApplyErrorKind::Invalid(problem) => field_error(problem),
+        ApplyErrorKind::Incomplete(_) => "the captured body is incomplete".to_owned(),
+        ApplyErrorKind::Decode(_) | ApplyErrorKind::DecodeIncomplete(_) => {
+            "the captured body could not be decoded completely".to_owned()
+        }
+        ApplyErrorKind::Json(error) => match error.as_ref() {
+            LocateError::NotJson(_) => "the body is not valid JSON".to_owned(),
+            LocateError::MissingKey { .. } => "the JSON key is absent".to_owned(),
+            LocateError::IndexOutOfRange { .. } => {
+                "the JSON array index is out of range".to_owned()
+            }
+            _ => "the JSON path could not be edited".to_owned(),
+        },
+        ApplyErrorKind::NotAForm { .. } => {
+            "a form edit needs an application/x-www-form-urlencoded body".to_owned()
+        }
+        ApplyErrorKind::NoSuchField { what, .. } => format!("the {what} to remove is absent"),
+        ApplyErrorKind::TargetForm { part, .. } => {
+            format!("the request target has no {part} to edit")
+        }
+        _ => "the edit could not be applied".to_owned(),
+    };
     usage(
         "edit-failed",
-        safe(&error.to_string()),
-        "teapot intercept queue show <id>",
+        format!("edit {}: {detail}", error.index),
+        &format!("teapot intercept queue show {}", id.0),
     )
 }
 
@@ -882,29 +938,15 @@ fn destination_of(held: &HeldFlow, change: &RequestChange) -> Destination {
     })
 }
 
-fn wire_text(change: &RequestChange) -> Option<String> {
-    let message = WireMessage::of_request(&change.request).ok()?;
-    let mut bytes = Vec::new();
-    write_buffered(
-        &message,
-        change.body.as_deref(),
-        NextHop::Origin,
-        Persistence::KeepAlive,
-        &mut bytes,
-    )
-    .ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-fn decision(held: &HeldFlow, what: &str, destination: &Destination) -> QueueDecision {
-    QueueDecision {
+fn resume_receipt(held: &HeldFlow, what: &str, destination: &Destination) -> QueueResumeReceipt {
+    QueueResumeReceipt {
         id: held.id.0,
         flow: held.flow.map(|f| f.0),
         direction: held.snapshot.direction.as_str().to_owned(),
         decision: what.to_owned(),
         destination: show_destination(destination),
-        request: None,
-        response: None,
+        status: None,
+        body_bytes: None,
     }
 }
 
@@ -969,55 +1011,48 @@ fn response_change(
     Ok((ResponseChange { response, body }, advice))
 }
 
-fn response_wire_text(change: &ResponseChange) -> Option<String> {
-    let message = WireMessage::of_response(&change.response).ok()?;
-    let mut bytes = Vec::new();
-    write_buffered(
-        &message,
-        change.body.as_deref(),
-        NextHop::Origin,
-        Persistence::KeepAlive,
-        &mut bytes,
-    )
-    .ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
-}
-
 /// Resumes a paused response with an edit: no scope check and no pass unit,
 /// as nothing is sent to the target.
 fn resume_response(
     live: &Intercept,
     held: &HeldFlow,
     args: &QueueResumeArgs,
-) -> Result<Reply<QueueDecision>, CommandError> {
+) -> Result<Reply<QueueResumeReceipt>, CommandError> {
     let (change, advice) = response_change(held, args)?;
+    let what = if args.dry_run {
+        "would-send-edited"
+    } else {
+        "edited"
+    };
+    let mut receipt = resume_receipt(held, what, &held.snapshot.destination);
+    receipt.status = change.response.line.as_ref().map(|line| line.status);
+    receipt.body_bytes = Some(change.body.as_ref().map_or(0, Vec::len) as u64);
+    let mut reply = Reply::new(receipt);
     if args.dry_run {
-        let mut shown = decision(held, "would-send-edited", &held.snapshot.destination);
-        shown.response = response_wire_text(&change);
-        let mut reply = Reply::new(shown).advise(Advice::new(
+        reply = reply.advise(Advice::new(
             AdviceLevel::Info,
             "dry-run",
             "nothing was written to the client and the flow is still paused: run the same command without --dry-run to send it",
         ));
-        for a in advice {
-            reply = reply.advise(a);
-        }
-        return Ok(reply);
+    } else {
+        live.queue()
+            .resume(HoldId(args.id), Decision::Response(Box::new(change)))
+            .map_err(|e| not_held(&e))?;
     }
-    live.queue()
-        .resume(HoldId(args.id), Decision::Response(Box::new(change)))
-        .map_err(|e| not_held(&e))?;
-    let mut reply = Reply::new(decision(held, "edited", &held.snapshot.destination));
     for a in advice {
         reply = reply.advise(a);
     }
-    Ok(after(reply, held))
+    Ok(if args.dry_run {
+        reply
+    } else {
+        after(reply, held)
+    })
 }
 
 fn resume(
     ctx: &impl InterceptCtx,
     args: &QueueResumeArgs,
-) -> Result<Reply<QueueDecision>, CommandError> {
+) -> Result<Reply<QueueResumeReceipt>, CommandError> {
     let live = ctx.live().ok_or_else(|| engine_not_running("resume"))?;
     let held = held(live, args.id)?;
     let id = HoldId(args.id);
@@ -1042,24 +1077,25 @@ fn resume(
     }
     let list = edits(args)?;
     if list.is_empty() {
+        let what = if args.dry_run {
+            "would-forward"
+        } else {
+            "forwarded"
+        };
+        let reply = Reply::new(resume_receipt(&held, what, &held.snapshot.destination));
         if args.dry_run {
-            return Ok(
-                Reply::new(decision(&held, "would-forward", &held.snapshot.destination))
-                    .advise(Advice::new(
-                        AdviceLevel::Info,
-                        "dry-run",
-                        "nothing was decided; the flow is still paused",
-                    ))
-                    .next(format!("teapot intercept queue resume {}", args.id)),
-            );
+            return Ok(reply
+                .advise(Advice::new(
+                    AdviceLevel::Info,
+                    "dry-run",
+                    "nothing was decided; the flow is still paused",
+                ))
+                .next(format!("teapot intercept queue resume {}", args.id)));
         }
         live.queue()
             .resume(id, Decision::Forward)
             .map_err(|e| not_held(&e))?;
-        return Ok(after(
-            Reply::new(decision(&held, "forwarded", &held.snapshot.destination)),
-            &held,
-        ));
+        return Ok(after(reply, &held));
     }
     if held.snapshot.direction != Held::Request {
         return Err(not_held(&QueueError::WrongDirection {
@@ -1069,7 +1105,7 @@ fn resume(
         }));
     }
     let change = RequestChange::from_edits(&held, &list, &ApplyOptions::default())
-        .map_err(|e| apply_error(&e))?;
+        .map_err(|e| apply_error(id, &e))?;
     let destination = destination_of(&held, &change);
     live.check_edit(id, &change).map_err(|e| match e {
         CheckError::Queue(q) => not_held(&q),
@@ -1087,25 +1123,25 @@ fn resume(
             ),
         )),
     })?;
+    let what = if args.dry_run {
+        "would-send-edited"
+    } else {
+        "edited"
+    };
+    let mut receipt = resume_receipt(&held, what, &destination);
+    receipt.body_bytes = Some(change.body.as_ref().map_or(0, Vec::len) as u64);
+    let mut reply = Reply::new(receipt);
     if args.dry_run {
-        let mut shown = decision(&held, "would-send-edited", &destination);
-        shown.request = wire_text(&change);
-        return Ok(Reply::new(shown)
-            .advise(Advice::new(
-                AdviceLevel::Info,
-                "dry-run",
-                "the scope allows the edit; nothing was sent and the flow is still paused: run the same command without --dry-run to send it",
-            )));
+        return Ok(reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "dry-run",
+            "the scope allows the edit; nothing was sent and the flow is still paused: run the same command without --dry-run to send it",
+        )));
     }
     let moved = destination != held.snapshot.destination;
-    // bn-3akz: the reply says what was handed on to be sent.
-    let handed_on = wire_text(&change);
     live.queue()
         .resume(id, Decision::Request(Box::new(change)))
         .map_err(|e| not_held(&e))?;
-    let mut shown = decision(&held, "edited", &destination);
-    shown.request = handed_on;
-    let mut reply = Reply::new(shown);
     if moved {
         reply = reply.advise(Advice::new(
             AdviceLevel::Info,
@@ -1126,7 +1162,15 @@ fn drop_held(
         .drop_held(HoldId(args.id))
         .map_err(|e| not_held(&e))?;
     Ok(after(
-        Reply::new(decision(&held, "dropped", &held.snapshot.destination)),
+        Reply::new(QueueDecision {
+            id: held.id.0,
+            flow: held.flow.map(|flow| flow.0),
+            direction: held.snapshot.direction.as_str().to_owned(),
+            decision: "dropped".to_owned(),
+            destination: show_destination(&held.snapshot.destination),
+            request: None,
+            response: None,
+        }),
         &held,
     ))
 }
@@ -1198,7 +1242,7 @@ macro_rules! intercept_handlers {
             fn run(
                 ctx: &$ctx,
                 args: QueueResumeArgs,
-            ) -> impl Future<Output = Result<Reply<QueueDecision>, CommandError>> + Send {
+            ) -> impl Future<Output = Result<Reply<QueueResumeReceipt>, CommandError>> + Send {
                 ready(resume(ctx, &args))
             }
         }

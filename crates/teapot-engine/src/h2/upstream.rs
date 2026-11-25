@@ -14,6 +14,8 @@ use asupersync::bytes::{Bytes, BytesMut};
 use asupersync::channel::{mpsc, oneshot};
 use asupersync::http::h2::{ErrorCode, Header};
 use asupersync::io::{AsyncRead, AsyncWrite};
+use asupersync::runtime::yield_now;
+use asupersync::types::Time;
 use teapot_core::codec::{
     body::End,
     event::Event as CodecEvent,
@@ -23,8 +25,8 @@ use teapot_core::codec::{
 use teapot_core::flow::Headers;
 
 use super::driver::{
-    AllowAll, DeadlineKind, Driver, DriverError, Event, Evidence, Limits, RecordError, Recorder,
-    StreamEnd,
+    AllowAll, ConnectionEnd, DeadlineKind, Driver, DriverError, Event, Evidence, Limits,
+    RecordError, Recorder, StreamEnd,
 };
 use super::raw::{Direction, RawFrame};
 use super::upstream_response::Validator;
@@ -39,6 +41,9 @@ const QUEUE_CAPACITY: usize = 128;
 const MAX_QUEUED_EVENTS: usize = 16;
 const SEND_CHUNK: usize = 16 * 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const RACE_READY_MAX_FRAMES: u64 = 4_096;
+const RACE_READY_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const RACE_READY_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Failure {
@@ -60,6 +65,10 @@ pub(crate) enum Failure {
     },
     #[error("HTTP/2 outcome unknown: {0}")]
     Unknown(String),
+    #[error("HTTP/2 race owner ended before returning its terminal disposition")]
+    OwnerResultLost,
+    #[error("HTTP/2 race withheld before release: {0}")]
+    Withheld(String),
     #[error("{0}")]
     Invalid(&'static str),
 }
@@ -161,27 +170,75 @@ pub(crate) struct StreamAdmission {
     pub ticket: Option<Arc<Ticket>>,
     pub unit: Option<Units>,
     pub charge_required: bool,
-    pub recheck: GateRecheck,
+    pub recheck: Option<GateRecheck>,
+}
+
+impl StreamAdmission {
+    /// Consume the live request-level gate check without consuming the held
+    /// unit. Exclusive races run this for every member before their sole
+    /// dial; ordinary streams run it immediately before connection-level
+    /// authorization.
+    pub(crate) fn preflight(&mut self, request: &Request) -> Result<(), Failure> {
+        check_stop(self.ticket.as_deref())?;
+        let authority = request.headers.authority();
+        if !self.permit.covers_h2_authority(authority.as_bytes()) {
+            return Err(Failure::Refused {
+                code: "authority-not-checked".to_owned(),
+                message: "the emitted :authority must be included in the stream permit".to_owned(),
+            });
+        }
+        if let Some(recheck) = self.recheck.take() {
+            let permit = recheck(authority).map_err(|refusal| Failure::Refused {
+                code: refusal.code().to_owned(),
+                message: refusal.line(),
+            })?;
+            if !permit.covers_h2_authority(authority.as_bytes()) {
+                return Err(Failure::Refused {
+                    code: "authority-not-checked".to_owned(),
+                    message: "the refreshed stream permit does not cover the emitted :authority"
+                        .to_owned(),
+                });
+            }
+            self.permit = permit;
+        }
+        if self.charge_required && self.unit.as_ref().is_none_or(|unit| unit.left() != 1) {
+            return Err(AllocError::Exhausted.into());
+        }
+        Ok(())
+    }
 }
 
 /// Everything needed to check the actual outgoing stream against the current
 /// pass and its stop generation. Constructed by the checked connector.
+pub(crate) enum ConnectionAdmission {
+    /// Ordinary multiplexed streams re-admit the selected live connection.
+    Live {
+        admit: Arc<dyn Admit>,
+        source: CandidateSource,
+        proxy_source: Option<CandidateSource>,
+    },
+    /// An exclusive race admitted every member against every candidate and
+    /// proxy hop before its sole dial. Its selected key is one of that exact
+    /// pre-dial set, so no later gate decision may introduce a dial-first
+    /// refusal.
+    Prepared,
+}
+
 pub(crate) struct Authorization {
-    pub admit: Arc<dyn Admit>,
     pub key: PoolKey,
-    pub source: CandidateSource,
-    pub proxy_source: Option<CandidateSource>,
+    pub connection: ConnectionAdmission,
     pub stream: StreamAdmission,
 }
 
 impl Authorization {
-    fn authorize(self, request: &Request) -> Result<Option<Arc<Ticket>>, Failure> {
+    fn prepare(mut self, request: &Request) -> Result<PreparedAuthorization, Failure> {
+        self.stream.preflight(request)?;
         let StreamAdmission {
             permit,
             ticket,
-            mut unit,
+            unit,
             charge_required,
-            recheck,
+            recheck: _,
         } = self.stream;
         check_stop(ticket.as_deref())?;
         let authority = request.headers.authority();
@@ -193,53 +250,61 @@ impl Authorization {
                 message: "the emitted :authority must be included in the stream permit".to_owned(),
             });
         }
-        let permit = recheck(authority).map_err(|refusal| Failure::Refused {
-            code: refusal.code().to_owned(),
-            message: refusal.line(),
-        })?;
-        if !permit.covers_h2_authority(authority.as_bytes()) {
-            return Err(Failure::Refused {
-                code: "authority-not-checked".to_owned(),
-                message: "the refreshed stream permit does not cover the emitted :authority"
-                    .to_owned(),
-            });
-        }
-        let name = match &self.key.host {
-            teapot_core::names::canonical::WireHost::Name(name) => Some(name),
-            _ => None,
-        };
-        match self.admit.admit(&Candidate {
-            addr: self.key.addr,
-            name,
-            source: self.source,
-            request: Some(&permit),
-        }) {
-            Admission::Allow { destination } if destination == self.key.destination => {}
-            Admission::Allow { .. } => {
-                return Err(Failure::Refused {
-                    code: "destination-changed".to_owned(),
-                    message: "the connection was admitted under a different pass destination"
-                        .to_owned(),
-                });
-            }
-            Admission::Refuse { code, message } => return Err(Failure::Refused { code, message }),
-        }
-        if let (Some(hop), Some(source)) = (&self.key.proxy, self.proxy_source)
-            && let Admission::Refuse { code, message } = self.admit.admit(&Candidate {
-                addr: hop.addr,
-                name: hop.name.as_ref(),
-                source,
-                request: None,
-            })
+        if let ConnectionAdmission::Live {
+            admit,
+            source,
+            proxy_source,
+        } = self.connection
         {
-            return Err(Failure::Refused { code, message });
+            let name = match &self.key.host {
+                teapot_core::names::canonical::WireHost::Name(name) => Some(name),
+                _ => None,
+            };
+            match admit.admit(&Candidate {
+                addr: self.key.addr,
+                name,
+                source,
+                request: Some(&permit),
+            }) {
+                Admission::Allow { destination } if destination == self.key.destination => {}
+                Admission::Allow { .. } => {
+                    return Err(Failure::Refused {
+                        code: "destination-changed".to_owned(),
+                        message: "the connection was admitted under a different pass destination"
+                            .to_owned(),
+                    });
+                }
+                Admission::Refuse { code, message } => {
+                    return Err(Failure::Refused { code, message });
+                }
+            }
+            if let (Some(hop), Some(source)) = (&self.key.proxy, proxy_source)
+                && let Admission::Refuse { code, message } = admit.admit(&Candidate {
+                    addr: hop.addr,
+                    name: hop.name.as_ref(),
+                    source,
+                    request: None,
+                })
+            {
+                return Err(Failure::Refused { code, message });
+            }
         }
-        if let Some(unit) = &mut unit {
-            unit.use_one()?;
-        } else if charge_required {
-            return Err(AllocError::Exhausted.into());
+        debug_assert!(!charge_required || unit.as_ref().is_some_and(|unit| unit.left() == 1));
+        Ok(PreparedAuthorization { ticket, unit })
+    }
+}
+
+struct PreparedAuthorization {
+    ticket: Option<Arc<Ticket>>,
+    unit: Option<Units>,
+}
+
+impl PreparedAuthorization {
+    fn commit(&mut self) {
+        if let Some(unit) = &mut self.unit {
+            unit.use_one()
+                .expect("race authorization validated one reserved unit");
         }
-        Ok(ticket)
     }
 }
 
@@ -250,6 +315,14 @@ fn check_stop(ticket: Option<&Ticket>) -> Result<(), Failure> {
             .map_err(|stop| Failure::Stopped(Box::new(stop)))?;
     }
     Ok(())
+}
+
+fn race_owner_terminated(reason: &str) -> DriverError {
+    DriverError::Terminated {
+        outcome: ConnectionEnd::Interrupted {
+            reason: reason.to_owned(),
+        },
+    }
 }
 
 #[derive(Debug)]
@@ -391,10 +464,140 @@ struct Opening {
     signal: mpsc::Sender<()>,
 }
 
+struct RaceStream {
+    request: Request,
+    auth: Authorization,
+    inbox: Arc<Inbox>,
+    sent: SentState,
+    signal: mpsc::Sender<()>,
+}
+
+struct RaceOpening {
+    streams: Vec<RaceStream>,
+    ready: oneshot::Sender<Result<RaceReady, Failure>>,
+    ticket: Arc<Ticket>,
+    deadline: Time,
+}
+
+struct RaceReady {
+    ids: Vec<u32>,
+    final_frames: usize,
+    released_streams: usize,
+    ambiguous_streams: usize,
+    written: Option<usize>,
+    attempted: usize,
+    reason: Option<String>,
+    dispositions: Vec<RaceDisposition>,
+    released_at: Option<Duration>,
+}
+
+enum RacePhase {
+    BeforeRelease,
+    Releasing {
+        ids: Vec<u32>,
+        attempted: usize,
+        released_at: Duration,
+    },
+    Settled,
+}
+
+struct RaceSettlement {
+    ready: Option<oneshot::Sender<Result<RaceReady, Failure>>>,
+    streams: usize,
+    phase: RacePhase,
+}
+
+impl RaceSettlement {
+    const fn new(ready: oneshot::Sender<Result<RaceReady, Failure>>, streams: usize) -> Self {
+        Self {
+            ready: Some(ready),
+            streams,
+            phase: RacePhase::BeforeRelease,
+        }
+    }
+
+    fn send(&mut self, cx: &Cx, result: Result<RaceReady, Failure>) {
+        self.phase = RacePhase::Settled;
+        if let Some(ready) = self.ready.take() {
+            let _ = ready.send(cx, result);
+        }
+    }
+
+    fn begin_release(&mut self, ids: &[u32], attempted: usize, released_at: Duration) {
+        self.phase = RacePhase::Releasing {
+            ids: ids.to_vec(),
+            attempted,
+            released_at,
+        };
+    }
+
+    /// Settle cancellation at the irreversible owner boundary. Before the
+    /// release future is polled, zero is definite. Once it may have been
+    /// polled, a dropped future has no byte count, so every terminal stream
+    /// is conservatively ambiguous and the owner must terminate the socket.
+    fn cancel(&mut self, cx: &Cx, failure: Failure) -> bool {
+        let phase = std::mem::replace(&mut self.phase, RacePhase::Settled);
+        match phase {
+            RacePhase::BeforeRelease => {
+                if let Some(ready) = self.ready.take() {
+                    let _ = ready.send(cx, Err(failure));
+                }
+                false
+            }
+            RacePhase::Releasing {
+                ids,
+                attempted,
+                released_at,
+            } => {
+                let reason = failure.to_string();
+                if let Some(ready) = self.ready.take() {
+                    let _ = ready.send(
+                        cx,
+                        Ok(RaceReady {
+                            ids,
+                            final_frames: 0,
+                            released_streams: 0,
+                            ambiguous_streams: self.streams,
+                            written: None,
+                            attempted,
+                            reason: Some(reason),
+                            dispositions: vec![RaceDisposition::Ambiguous; self.streams],
+                            released_at: Some(released_at),
+                        }),
+                    );
+                }
+                true
+            }
+            RacePhase::Settled => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RaceDisposition {
+    Released,
+    Ambiguous,
+    Withheld,
+}
+
 enum Command {
     Open(Box<Opening>),
+    Race(Box<RaceOpening>),
     Upload { stream_id: u32, piece: Upload },
     Wake,
+}
+
+/// Streams opened and released as one HTTP/2 race.
+pub(crate) struct RaceRelease {
+    pub streams: Vec<ResponseStream>,
+    pub final_frames: usize,
+    pub released_streams: usize,
+    pub ambiguous_streams: usize,
+    pub written: Option<usize>,
+    pub attempted: usize,
+    pub reason: Option<String>,
+    pub dispositions: Vec<RaceDisposition>,
+    pub released_at: Option<Duration>,
 }
 
 /// A cloneable handle only. The connection driver runs in its own task.
@@ -492,6 +695,79 @@ impl Connection {
             .map_err(|_| Failure::Unknown("stream open interrupted".to_owned()))??;
         Ok(stream)
     }
+
+    /// Authorize, stage and release a whole race on this one connection.
+    /// No ordinary stream may share the connection.
+    pub async fn race(
+        &self,
+        cx: &Cx,
+        requests: Vec<(Request, Authorization)>,
+        ticket: Arc<Ticket>,
+        timeout: Duration,
+    ) -> Result<RaceRelease, Failure> {
+        if !self.accepts_streams() {
+            return Err(Failure::Unopened);
+        }
+        let mut streams = Vec::with_capacity(requests.len());
+        let mut pending = Vec::with_capacity(requests.len());
+        for (request, auth) in requests {
+            let inbox = Arc::new(Inbox::default());
+            let sent = SentState::default();
+            let (signal, events) = mpsc::channel(1);
+            streams.push(ResponseStream {
+                id: 0,
+                conn: self.clone(),
+                inbox: inbox.clone(),
+                events,
+                sent: sent.clone(),
+            });
+            pending.push(RaceStream {
+                request,
+                auth,
+                inbox,
+                sent,
+                signal,
+            });
+        }
+        let (ready, mut result) = oneshot::channel();
+        self.commands
+            .send(
+                cx,
+                Command::Race(Box::new(RaceOpening {
+                    streams: pending,
+                    ready,
+                    ticket,
+                    deadline: cx.now() + timeout,
+                })),
+            )
+            .await
+            .map_err(|_| Failure::Unopened)?;
+        let ready = recv_race_ready(cx, &mut result).await?;
+        for (stream, id) in streams.iter_mut().zip(ready.ids) {
+            stream.id = id;
+        }
+        Ok(RaceRelease {
+            streams,
+            final_frames: ready.final_frames,
+            released_streams: ready.released_streams,
+            ambiguous_streams: ready.ambiguous_streams,
+            written: ready.written,
+            attempted: ready.attempted,
+            reason: ready.reason,
+            dispositions: ready.dispositions,
+            released_at: ready.released_at,
+        })
+    }
+}
+
+async fn recv_race_ready(
+    cx: &Cx,
+    result: &mut oneshot::Receiver<Result<RaceReady, Failure>>,
+) -> Result<RaceReady, Failure> {
+    result
+        .recv(cx)
+        .await
+        .map_err(|_| Failure::OwnerResultLost)?
 }
 
 #[derive(Clone)]
@@ -624,8 +900,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
             let _ = open.ready.send(cx, Err(Failure::Unopened));
         }
         while let Ok(cmd) = self.receiver.try_recv() {
-            if let Command::Open(open) = cmd {
-                let _ = open.ready.send(cx, Err(Failure::Unopened));
+            match cmd {
+                Command::Open(open) => {
+                    let _ = open.ready.send(cx, Err(Failure::Unopened));
+                }
+                Command::Race(race) => {
+                    let _ = race.ready.send(cx, Err(Failure::Unopened));
+                }
+                Command::Upload { .. } | Command::Wake => {}
             }
         }
     }
@@ -654,6 +936,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
                     } else {
                         self.waiting.push_back(open);
                     }
+                }
+                Some(Input::Command(Some(Command::Race(race)))) => {
+                    self.open_race(cx, *race).await?;
                 }
                 Some(Input::Command(Some(Command::Upload { stream_id, piece }))) => {
                     if let Some(stream) = self.streams.get_mut(&stream_id)
@@ -740,13 +1025,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
             let _ = open.ready.send(cx, Err(invalid_output(&error)));
             return Ok(true);
         }
-        let ticket = match open.auth.authorize(&open.request) {
-            Ok(ticket) => ticket,
+        let mut authorization = match open.auth.prepare(&open.request) {
+            Ok(authorization) => authorization,
             Err(error) => {
                 let _ = open.ready.send(cx, Err(error));
                 return Ok(true);
             }
         };
+        authorization.commit();
+        let ticket = authorization.ticket;
         let Request {
             headers,
             body,
@@ -811,6 +1098,403 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
                 Err(error)
             }
         }
+    }
+
+    /// One exclusive race: all local validation and every stream's live
+    /// authority/pass/stop authorization happen before the first `HEADERS`.
+    /// The body of each request is then written without `END_STREAM`, every
+    /// terminal frame is encoded into one held buffer, and that buffer is
+    /// released through the driver's sole writer.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the containment proof reads in wire order: authorize, stage, stop/refusal gate, release"
+    )]
+    async fn open_race(&mut self, cx: &Cx, race: RaceOpening) -> Result<(), DriverError> {
+        let RaceOpening {
+            streams,
+            ready,
+            ticket,
+            deadline,
+        } = race;
+        let n = streams.len();
+        let mut settlement = RaceSettlement::new(ready, n);
+        let operation = ticket.cut(
+            cx,
+            asupersync::time::timeout_at(
+                deadline,
+                self.open_race_inner(cx, streams, &mut settlement),
+            ),
+        );
+        let result = operation.await;
+        match result {
+            Err(stop) => {
+                let release_started = settlement.cancel(cx, Failure::Stopped(Box::new(stop)));
+                if release_started {
+                    return Err(race_owner_terminated(
+                        "stop interrupted the HTTP/2 terminal-frame release owner",
+                    ));
+                }
+                Ok(())
+            }
+            Ok(Err(_)) => {
+                let release_started = settlement.cancel(
+                    cx,
+                    Failure::Withheld(
+                        "HTTP/2 race staging deadline elapsed before a terminal disposition"
+                            .to_owned(),
+                    ),
+                );
+                if release_started {
+                    return Err(race_owner_terminated(
+                        "deadline interrupted the HTTP/2 terminal-frame release owner",
+                    ));
+                }
+                Ok(())
+            }
+            Ok(Ok(Err(error))) => {
+                let release_started = settlement.cancel(
+                    cx,
+                    Failure::Unknown(format!("HTTP/2 race owner failed: {error}")),
+                );
+                if release_started {
+                    Err(race_owner_terminated(
+                        "driver failure interrupted the HTTP/2 terminal-frame release owner",
+                    ))
+                } else {
+                    Err(error)
+                }
+            }
+            Ok(Ok(Ok(()))) => Ok(()),
+        }
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the containment proof reads in wire order: authorize, stage, stop/refusal gate, release"
+    )]
+    async fn open_race_inner(
+        &mut self,
+        cx: &Cx,
+        streams: Vec<RaceStream>,
+        settlement: &mut RaceSettlement,
+    ) -> Result<(), DriverError> {
+        let n = streams.len();
+        if self.draining.load(Ordering::Acquire)
+            || !self.streams.is_empty()
+            || !self.waiting.is_empty()
+        {
+            settlement.send(cx, Err(Failure::Unopened));
+            return Ok(());
+        }
+        let most = usize::try_from(self.driver.max_request_streams()).unwrap_or(usize::MAX);
+        if n > most {
+            settlement.send(
+                cx,
+                Err(Failure::Refused {
+                    code: "race-over-concurrent-streams".to_owned(),
+                    message: format!(
+                        "the HTTP/2 peer permits {most} concurrent streams; the race needs {n} and is not split"
+                    ),
+                }),
+            );
+            return Ok(());
+        }
+        for stream in &streams {
+            if stream.request.streaming {
+                settlement.send(
+                    cx,
+                    Err(Failure::Refused {
+                        code: "race-streaming-body".to_owned(),
+                        message: "an HTTP/2 race requires a complete bounded request body"
+                            .to_owned(),
+                    }),
+                );
+                return Ok(());
+            }
+            let valid = self
+                .driver
+                .check_fields(
+                    &stream.request.headers.pseudo,
+                    &stream.request.headers.regular,
+                )
+                .and_then(|()| self.driver.check_fields(&[], &stream.request.trailers));
+            if let Err(error) = valid {
+                settlement.send(cx, Err(invalid_output(&error)));
+                return Ok(());
+            }
+        }
+
+        // Prepare every one-shot authorization before consuming any unit.
+        // Only after every member passes do we atomically enter the commit
+        // phase; no peer-visible request frame has been produced yet.
+        let mut authorized = Vec::with_capacity(n);
+        for stream in streams {
+            let RaceStream {
+                request,
+                auth,
+                inbox,
+                sent,
+                signal,
+            } = stream;
+            let authorization = match auth.prepare(&request) {
+                Ok(authorization) => authorization,
+                Err(error) => {
+                    settlement.send(cx, Err(error));
+                    return Ok(());
+                }
+            };
+            authorized.push((request, inbox, sent, signal, authorization));
+        }
+        for (_, _, _, _, authorization) in &mut authorized {
+            authorization.commit();
+        }
+
+        let mut staged = Vec::with_capacity(n);
+        let mut ids = Vec::with_capacity(n);
+        for (request, inbox, sent, signal, authorization) in authorized {
+            let ticket = authorization.ticket;
+            let Request {
+                headers,
+                body,
+                trailers,
+                streaming,
+            } = request;
+            debug_assert!(!streaming, "validated before unit commit");
+            self.driver.recorder_mut().opening = Some(WireRequest {
+                sent: sent.clone(),
+                ticket: ticket.clone(),
+            });
+            let method = headers.pseudo[0].value.as_bytes().to_vec();
+            let opened = self
+                .driver
+                .open_fields(headers.pseudo, &headers.regular, false)
+                .await;
+            self.driver.recorder_mut().opening = None;
+            let id = match opened {
+                Ok(id) => id,
+                Err(error @ DriverError::LocalProtocol { .. }) => {
+                    settlement.send(cx, Err(invalid_output(&error)));
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            self.streams.insert(
+                id,
+                Active {
+                    ticket,
+                    inbox,
+                    signal,
+                    upload: None,
+                    local_ended: false,
+                    response: Validator::new(method),
+                },
+            );
+            ids.push(id);
+            staged.push((id, body, trailers));
+        }
+
+        // Bodies are complete input here. Drive peer flow-control frames if
+        // a body exhausts its stream window, but never emit END_STREAM.
+        for (id, body, _) in &mut staged {
+            while !body.is_empty() {
+                let n = self
+                    .driver
+                    .available_send_capacity(*id)
+                    .min(SEND_CHUNK)
+                    .min(body.len());
+                if n == 0 {
+                    let event = self.driver.next_event().await?;
+                    self.on_peer(event).await?;
+                    if !self.streams.contains_key(id) {
+                        settlement.send(
+                            cx,
+                            Err(Failure::Withheld(
+                                "the peer ended a stream before the race release".to_owned(),
+                            )),
+                        );
+                        return Ok(());
+                    }
+                    continue;
+                }
+                let bytes = body.split_to(n);
+                self.driver.send_data(*id, bytes, false).await?;
+            }
+        }
+
+        let mut held = crate::replay::hold::HeldFrames::default();
+        for (id, _, trailers) in &staged {
+            if trailers.is_empty() {
+                self.driver.stage_end_data(*id, &mut held)?;
+            } else {
+                self.driver.stage_end_fields(*id, trailers, &mut held)?;
+            }
+        }
+        if held.end_streams() != n {
+            settlement.send(
+                cx,
+                Err(Failure::Withheld(format!(
+                    "staged {} terminal frames for {n} streams",
+                    held.end_streams()
+                ))),
+            );
+            return Ok(());
+        }
+
+        // This explicit scheduler boundary is what the deterministic lab
+        // uses to deliver a stop after observing every partial stream and
+        // before the one release write.
+        yield_now().await;
+
+        // The matching PING ACK is the protocol/state readiness barrier. TCP
+        // and HTTP/2 ordering prove that the peer consumed every staged byte
+        // before sending it, and that every earlier queued refusal/control
+        // frame is read first. Raw frame/byte/time bounds fail closed, so
+        // SETTINGS, WINDOW_UPDATE, padding and CONTINUATION overhead can
+        // delay the barrier but can never hide a later RST_STREAM or GOAWAY.
+        let peer_before = self.driver.peer_input();
+        let ready_deadline = cx.now() + RACE_READY_TIMEOUT;
+        let readiness_ping = self.driver.send_readiness_ping().await?;
+        let readiness_failure = loop {
+            let event = match asupersync::time::timeout_at(ready_deadline, self.driver.next_event())
+                .await
+            {
+                Ok(event) => event?,
+                Err(_) => {
+                    break Some(format!(
+                        "peer did not acknowledge the race readiness barrier within {} ms",
+                        RACE_READY_TIMEOUT.as_millis()
+                    ));
+                }
+            };
+            if event.is_none() {
+                break Some("the peer closed before the race readiness barrier".to_owned());
+            }
+            self.on_peer(event).await?;
+            if ids.iter().any(|id| !self.streams.contains_key(id))
+                || self.draining.load(Ordering::Acquire)
+            {
+                break Some("the peer refused or ended the HTTP/2 race before release".to_owned());
+            }
+            let peer_now = self.driver.peer_input();
+            let frames = peer_now.frames.saturating_sub(peer_before.frames);
+            let bytes = peer_now.bytes.saturating_sub(peer_before.bytes);
+            if frames > RACE_READY_MAX_FRAMES || bytes > RACE_READY_MAX_BYTES {
+                break Some(format!(
+                    "peer readiness exceeded {frames} frames/{bytes} bytes (limits {RACE_READY_MAX_FRAMES}/{RACE_READY_MAX_BYTES})"
+                ));
+            }
+            if self.driver.take_readiness_ping_ack(readiness_ping) {
+                break None;
+            }
+        };
+        if let Some(reason) = readiness_failure {
+            for id in ids.iter().copied() {
+                if self.streams.contains_key(&id) {
+                    self.driver.reset_stream(id, ErrorCode::Cancel).await?;
+                    self.remove(id);
+                }
+            }
+            self.draining.store(true, Ordering::Release);
+            settlement.send(cx, Err(Failure::Withheld(reason)));
+            return Ok(());
+        }
+        let stopped = ids.iter().find_map(|id| {
+            self.streams
+                .get(id)
+                .and_then(|stream| stream.ticket.as_deref())
+                .and_then(|ticket| ticket.check().err())
+        });
+        if let Some(stop) = stopped {
+            for id in &ids {
+                if let Some(stream) = self.streams.get(id) {
+                    stream.push(ResponseEvent::End(Err(Failure::Stopped(Box::new(
+                        stop.clone(),
+                    )))));
+                }
+            }
+            for id in ids.iter().copied() {
+                self.driver.reset_stream(id, ErrorCode::Cancel).await?;
+                self.remove(id);
+            }
+            self.draining.store(true, Ordering::Release);
+            settlement.send(
+                cx,
+                Ok(RaceReady {
+                    ids,
+                    final_frames: 0,
+                    released_streams: 0,
+                    ambiguous_streams: 0,
+                    written: Some(0),
+                    attempted: 0,
+                    reason: Some("the HTTP/2 race stopped before release".to_owned()),
+                    dispositions: vec![RaceDisposition::Withheld; n],
+                    released_at: None,
+                }),
+            );
+            return Ok(());
+        }
+
+        let released_at = self.driver.clock().monotonic();
+        settlement.begin_release(&ids, held.byte_len(), released_at);
+        let outcome = self.driver.release_held(&held).await?;
+        let dispositions = match outcome.state {
+            super::driver::ReleaseState::Complete | super::driver::ReleaseState::FlushError => {
+                vec![RaceDisposition::Released; n]
+            }
+            super::driver::ReleaseState::ShortWrite => (0..n)
+                .map(|index| {
+                    if index < outcome.complete_streams {
+                        RaceDisposition::Released
+                    } else {
+                        RaceDisposition::Withheld
+                    }
+                })
+                .collect(),
+            super::driver::ReleaseState::WriteError => {
+                vec![RaceDisposition::Ambiguous; n]
+            }
+        };
+        if outcome.state != super::driver::ReleaseState::Complete {
+            let reason = outcome.reason.clone().unwrap_or_else(|| {
+                "the HTTP/2 terminal-frame release ended without a confirmed result".to_owned()
+            });
+            for (id, disposition) in ids.iter().zip(&dispositions) {
+                if let Some(stream) = self.streams.get(id) {
+                    let failure = match disposition {
+                        RaceDisposition::Released | RaceDisposition::Ambiguous => {
+                            Failure::Unknown(format!("terminal-frame release outcome: {reason}"))
+                        }
+                        RaceDisposition::Withheld => Failure::Withheld(format!(
+                            "the terminal frame was not accepted after a short release write: {reason}"
+                        )),
+                    };
+                    stream.push(ResponseEvent::End(Err(failure)));
+                }
+            }
+        }
+        for (id, disposition) in ids.iter().zip(&dispositions) {
+            if *disposition != RaceDisposition::Withheld
+                && let Some(stream) = self.streams.get_mut(id)
+            {
+                stream.local_ended = true;
+            }
+        }
+        self.draining.store(true, Ordering::Release);
+        settlement.send(
+            cx,
+            Ok(RaceReady {
+                ids,
+                final_frames: outcome.terminal_frames,
+                released_streams: outcome.complete_streams,
+                ambiguous_streams: outcome.ambiguous_streams,
+                written: outcome.written,
+                attempted: outcome.attempted,
+                reason: outcome.reason,
+                dispositions,
+                released_at: Some(released_at),
+            }),
+        );
+        Ok(())
     }
 
     async fn upload_one(&mut self, cx: &Cx) -> Result<bool, DriverError> {
@@ -1005,5 +1689,53 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
         self.driver
             .reset_peer_error(id, ErrorCode::ProtocolError)
             .await
+    }
+}
+
+#[cfg(test)]
+mod race_result_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use asupersync::lab::{LabConfig, run_async_under_lab_with_config};
+
+    use super::*;
+
+    struct OwnerSocketDrop(Arc<AtomicBool>);
+
+    impl Drop for OwnerSocketDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct OwnerTaskState {
+        settlement: RaceSettlement,
+        _socket: OwnerSocketDrop,
+    }
+
+    #[test]
+    fn actual_race_opening_sender_loss_is_distinct_and_drops_owner_resources() {
+        let config = LabConfig::new(0x5a84).worker_count(1).max_steps(10_000);
+        let ((), report) = run_async_under_lab_with_config(config, |cx| async move {
+            let (ready, mut result) = oneshot::channel();
+            let socket_dropped = Arc::new(AtomicBool::new(false));
+            let mut owner = OwnerTaskState {
+                settlement: RaceSettlement::new(ready, 2),
+                _socket: OwnerSocketDrop(Arc::clone(&socket_dropped)),
+            };
+            owner
+                .settlement
+                .begin_release(&[1, 3], 18, Duration::from_millis(7));
+
+            // This is the exact sender owned by RaceOpening's settlement.
+            // Losing the owner future drops it and the socket together.
+            drop(owner);
+            let Err(error) = recv_race_ready(&cx, &mut result).await else {
+                panic!("owner channel closure is not a disposition");
+            };
+            assert!(matches!(error, Failure::OwnerResultLost));
+            assert!(socket_dropped.load(Ordering::SeqCst));
+        });
+        assert!(report.quiescent, "{report:?}");
     }
 }

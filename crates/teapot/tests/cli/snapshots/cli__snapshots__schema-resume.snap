@@ -188,7 +188,7 @@ expression: pretty(schema)
             "type": "string"
           },
           "message": {
-            "description": "The gate's refusal line.",
+            "description": "The gate's refusal line without the recovery guidance in `fix`.",
             "type": "string"
           },
           "reason": {

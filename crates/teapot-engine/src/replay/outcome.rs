@@ -132,6 +132,11 @@ pub struct Hop {
     /// ([`super::hold::Rendezvous::step`]).
     #[serde(skip)]
     pub released_step: Option<u64>,
+    /// The terminal-frame write failed without a trustworthy accepted-byte
+    /// count. The request may have completed, so it is never retried or
+    /// described as withheld, but `released_at` remains unknown.
+    #[serde(skip)]
+    pub release_ambiguous: bool,
     /// bn-ubh3: the engine's monotonic time of the first response byte
     /// read; `None` when none came.
     #[serde(skip)]
