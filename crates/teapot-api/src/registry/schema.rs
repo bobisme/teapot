@@ -21,6 +21,9 @@ use super::envelope::Advice;
 use super::error::{ErrorBody, RegistryError, is_kebab};
 use super::redaction;
 
+/// A schema property available to socket clients but omitted from the command-line grammar.
+const SOCKET_ONLY_MARK: &str = "x-teapot-socket-only";
+
 /// How an argument appears on the command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -52,7 +55,7 @@ pub enum ValueType {
 /// One argument, derived from the argument struct and the command's
 /// [`ArgHint`]s.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-// Four flags (secret, digest, required, trailing) describe one argument; a state enum would only hide them.
+// The flags describe independent attributes of one argument.
 #[allow(clippy::struct_excessive_bools)]
 #[non_exhaustive]
 pub struct ArgSpec {
@@ -63,6 +66,9 @@ pub struct ArgSpec {
     /// Help, from the field's doc comment.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub help: Option<String>,
+    /// Available in socket requests, outside the command-line grammar.
+    #[serde(skip)]
+    pub socket_only: bool,
     /// Switch, single or repeated.
     pub kind: ArgKind,
     /// The value type.
@@ -300,6 +306,11 @@ impl CommandInfo {
     #[must_use]
     pub fn args(&self) -> &[ArgSpec] {
         &self.args
+    }
+
+    /// The arguments accepted by the CLI and the TUI command line.
+    pub fn cli_args(&self) -> impl Iterator<Item = &ArgSpec> {
+        self.args.iter().filter(|arg| !arg.socket_only)
     }
 
     /// One argument by field name.
@@ -616,6 +627,7 @@ fn derive_one(
         value_name: field.to_ascii_uppercase(),
         long,
         help,
+        socket_only: has_mark(schema, SOCKET_ONLY_MARK),
         kind,
         value,
         required,

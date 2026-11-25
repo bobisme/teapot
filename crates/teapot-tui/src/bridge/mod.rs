@@ -439,27 +439,39 @@ impl Feed {
     }
     /// Reconcile one bounded lookup batch under a single store lock.
     pub fn apply_changes(&self, ids: &[u64], rows: Vec<FlowRow>) {
-        self.apply_change_rows(ids, rows.into_iter().map(Arc::new).collect());
+        self.apply_change_rows(ids, rows.into_iter().map(Arc::new).collect(), false);
     }
 
     /// Apply rows shared with a certified source.
-    pub(crate) fn apply_change_rows(&self, ids: &[u64], rows: Vec<Row>) {
+    /// The opt-in PTY witness collects IDs that newly reached a final state.
+    pub(crate) fn apply_change_rows(&self, ids: &[u64], rows: Vec<Row>, trace: bool) -> Vec<u64> {
         let mut remaining: std::collections::HashSet<_> = ids.iter().copied().collect();
         let mut store = lock(&self.shared.store);
+        let mut final_ids = Vec::new();
         let rows = rows
             .into_iter()
             .inspect(|row| {
                 remaining.remove(&row.id);
+                if trace
+                    && store::is_final(&row.state)
+                    && store
+                        .row_by_id(row.id)
+                        .is_none_or(|old| !store::is_final(&old.state))
+                {
+                    final_ids.push(row.id);
+                }
             })
             .collect();
         store.remove_many(&remaining);
         store.upsert_many(rows);
+        final_ids.retain(|id| store.row_by_id(*id).is_some());
         drop(store);
         self.shared
             .counters
             .change_batches
             .fetch_add(1, Ordering::Relaxed);
         self.shared.bump();
+        final_ids
     }
     /// Publish the current snapshot loading progress.
     pub fn set_loading(&self, loaded: Option<usize>) {
@@ -676,7 +688,12 @@ impl ItemSink for Feed {
             // bn-2nmj: a row's lead mark changed after it was sent.
             Ok(TailItem::Lead(lead)) => self.lead(lead.flow, lead.has_lead),
             // The attach follower owns these protocol frames.
-            Ok(TailItem::Ready { .. } | TailItem::Change { .. } | TailItem::Fence { .. }) => {}
+            Ok(
+                TailItem::Ready { .. }
+                | TailItem::Change { .. }
+                | TailItem::Changes { .. }
+                | TailItem::Fence { .. },
+            ) => {}
             Err(e) => {
                 self.shared
                     .counters

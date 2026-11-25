@@ -619,7 +619,7 @@ impl Catalog {
             }
         }
         for (info, _) in &commands {
-            for arg in info.args() {
+            for arg in info.cli_args() {
                 let by_name = GLOBALS.iter().any(|g| g.id == arg.name);
                 let by_long = GLOBALS.iter().any(|g| g.long == arg.long);
                 let taken = by_name || by_long;
@@ -783,8 +783,7 @@ impl Catalog {
             globals.set(g.flag, g.value, g.span)?;
         }
         let missing: Vec<String> = info
-            .args()
-            .iter()
+            .cli_args()
             .filter(|a| a.required && !args.contains_key(&a.name))
             .map(|a| {
                 if a.position.is_some() {
@@ -962,17 +961,13 @@ impl FlagRef<'_> {
 
 /// The command's own flags: every flag argument but the ones a global fills.
 fn own_flags(info: &CommandInfo) -> impl Iterator<Item = &ArgSpec> {
-    info.args()
-        .iter()
+    info.cli_args()
         .filter(|a| a.position.is_none() && !SHARED.contains(&a.name.as_str()))
 }
 
 /// The command's positional arguments, in order.
 fn positionals(info: &CommandInfo) -> Vec<&ArgSpec> {
-    info.args()
-        .iter()
-        .filter(|a| a.position.is_some())
-        .collect()
+    info.cli_args().filter(|a| a.position.is_some()).collect()
 }
 
 /// The flag a word names (`--limit`, `--limit=5`, `--json`, `-n`).
@@ -994,7 +989,7 @@ fn flag_of<'a>(info: &'a CommandInfo, word: &str) -> Option<FlagRef<'a>> {
 /// A flag argument `info` declares that a word names, globals' namesakes
 /// included (for what completion leaves out).
 fn declared_flag<'a>(info: &'a CommandInfo, word: &str) -> Option<&'a ArgSpec> {
-    let flags = || info.args().iter().filter(|a| a.position.is_none());
+    let flags = || info.cli_args().filter(|a| a.position.is_none());
     if let Some(long) = word.strip_prefix("--") {
         let long = long.split_once('=').map_or(long, |(l, _)| l);
         return flags().find(|a| a.long == long);
@@ -1063,7 +1058,7 @@ fn slot<'a>(
 #[must_use]
 pub fn usage(info: &CommandInfo) -> String {
     let mut out = info.spec().words();
-    for arg in info.args().iter().filter(|a| a.position.is_some()) {
+    for arg in info.cli_args().filter(|a| a.position.is_some()) {
         let name = &arg.value_name;
         let shown = match (arg.required, arg.kind) {
             (true, ArgKind::Repeated) => format!(" <{name}>..."),
@@ -1073,7 +1068,7 @@ pub fn usage(info: &CommandInfo) -> String {
         };
         out.push_str(&shown);
     }
-    if info.args().iter().any(|a| a.position.is_none()) {
+    if info.cli_args().any(|a| a.position.is_none()) {
         out.push_str(" [flags]");
     }
     out.push_str("  ");
@@ -1104,8 +1099,7 @@ pub fn nearest_flag(info: Option<&CommandInfo>, bad: &str) -> Option<String> {
     let bad = bad.split('=').next().unwrap_or(bad).trim_start_matches('-');
     info.into_iter()
         .flat_map(|i| {
-            i.args()
-                .iter()
+            i.cli_args()
                 .filter(|a| a.position.is_none())
                 .map(|a| a.long.as_str())
         })

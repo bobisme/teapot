@@ -165,3 +165,184 @@ and harness SHA-256
 The first witness used the initial row/sequence marker without gap and
 loading fields, with `teapot` SHA-256
 `2be66961322a37547e56aaa1b2989a94b88c64c003807f86fcaa3a0b7703d77a`.
+
+### Store fast-path follow-up (2026-11-25; unqualified)
+
+On main `1efe0bdfb095` with the `bn-1xjo` workspace patch, the store avoids
+scanning both ID indexes on every append and avoids a row scan for an empty
+removal set. An oversized append also drops all older rows before skipping
+sequence numbers; otherwise their positions and index entries can disagree.
+The store's focused tests cover trimming, duplicate IDs, empty removals,
+oversized batches and cursor behavior. The stalled-refilter generation,
+gap/overflow invalidation, and recovery-during-page tests passed; the gap
+tests use controlled seams and do not establish recovery under live load.
+These changes do not by themselves establish bridge throughput.
+
+For a store-only release measurement, set `TEAPOT_STORE_BENCH_LOG` to a new
+file such as `target/bridge-store-bench.txt` and run
+`cargo test --locked -j 2 --release -p teapot-tui --lib bridge::store::tests::measure_monotone_apply_at_100k -- --ignored`.
+With 100,000 initial rows and 1,500 preconstructed batches of 100 increasing
+IDs, this run applied 150,000 rows in 35.269 ms (4.25 million rows/s). It
+checks final IDs, sequence, epoch, and index sizes. It excludes allocation of
+the input rows, stream transport, engine lookup, fencing, out-of-order IDs,
+and UI work, and therefore is not an end-to-end throughput result.
+
+The same release PTY procedure above was repeated with the existing 45-second
+loopback fixture. The host load average at startup was 16.0; test compilation
+overlapped warmup. The observed 30 one-second completion bins ranged from
+2,067 to 7,035/s and several fell below 5,000/s. The independent tail saw
+251,721 distinct completions and no tail gaps. The TUI held 100,000 sampled
+rows but reported 59 source gaps, 230 of 290 key paints while loading, and an
+end sequence of 105,300 to 108,564 in the one sampled epoch. The latter is
+not a count of distinct applied IDs. The sampled TUI RSS peaked at 184,848
+KiB; this is a one-second sampled peak, not a process high-water measurement.
+The 290 key-to-paint samples were p50 0.81 ms, p95 6.17 ms, p99 9.62 ms,
+max 10.60 ms, with zero missed keys. Neither throughput nor latency under
+qualified bridge load passed. The run did not measure backlog or separately
+exercise intentional gap recovery. Results and per-second bins are retained
+in `target/bn-1xjo-paint-run/`; they are local build artifacts.
+
+The release binaries had SHA-256 `e18fe0bade9c5a94dfcaa0e64acc935b2242037824b4a4b2f77424f84a33efbb`
+(teapot), `6fdf677dea29e082f376207514f9912567bc8b8188a749460571976e47bc06a4`
+(testbed), and `31799dc435e7e0abd925167516c215697394cb099854326236504eac5e6e879f`
+(harness). Reproduce using the commands above and fresh project/output paths.
+This evidence does not isolate stream, lookup, and apply costs; additional
+stage counters and distinct-ID evidence remain necessary before qualification.
+
+### Instrumented live bridge baseline (2026-11-25)
+
+With the same `1efe0bdfb095` store changes and the opt-in trace enabled,
+the independent tail observed 5,537–7,537 completions/s in all 30 seconds.
+The persisted fixture later confirmed all 300,497 HTTP 200 responses,
+with 5,534–7,541 recorded completions/s in those bins.
+The display received 62 socket outbox gaps and one pending-ID overflow in
+the window. Neither follower saw a bus-ring gap. Both followers reported
+77 socket gaps and one pending-ID overflow across the full run. This
+explains why restarts persisted after the first 100,000-ID pending overflow.
+The display kept 100,000 rows visible and showed loading on 214 of 291
+key paints. The uninterrupted prefix applied 448–512 distinct final IDs/s
+in the first eight bins and none in the remaining bins.
+
+The display's 64-ID lookup p50/p95 was 134.54/174.28 ms including the
+socket request and decode. Dial p50/p95 was 0.08/0.76 ms; apply p50/p95
+was 0.08/0.12 ms. The pending queue reached 99,476 IDs between batches.
+Startup settled 1.11 s after the `ready` event, with 0.42 ms from fence
+request to settlement under no load. The stream exploded each committed
+writer batch into one outbox frame per ID. Every ID lookup waited on the
+writer again and separately loaded the filter input, the full flow, the
+summary and the lead mark. At 5,000 rows/s one 64-ID batch has about 12.8 ms
+of service time available, even before repeated IDs and frame overhead.
+
+Key-to-paint p50/p95/p99/max was 0.77/5.58/6.57/9.50 ms with zero misses.
+Sampled TUI RSS reached 181,640 KiB during the 30-second window and 339,712
+KiB when both followers settled fresh snapshots after capture. The release
+binary SHA-256 was
+`22658bc63b57ca46138ee5d91edbe0b95d79538a70fcc5e705724d07b1c69e2f`.
+The trace, PTY artifacts, and bins are retained in `target/bn-1xjo-trace-before/`.
+
+### Live bridge after batching and indexed lookup (2026-11-25)
+
+The engine sends ordered groups of up to 256 committed IDs to clients that
+send both `watch_changes` and `batch_changes` on the control socket. The
+JSON schema marks `batch_changes` as socket-only. New followers request it
+only when the engine advertises `attach-change-batches-v1` in its attach
+probe response, and accept both forms. Clients that omit `batch_changes`
+still receive single `change` items when watching changes. The subscriber
+and socket queue bounds are unchanged. Attach lookups use a primary-key
+summary query for up to 64 already-committed IDs. They read stored flow
+details when a residual filter or scope mark needs them. Lead marks use
+one query per lookup. The loader validates its filter generation while
+publishing the snapshot and live rows. An invalidated generation cannot
+finish an in-flight lookup into the next view.
+
+The first optimized run had zero bridge gaps or loading paints. The CLI
+tail observer reported just 158,376 of 256,069 successful completions while
+the engine counted drops on its separate bus subscription. Re-reading the
+stopped fixture confirmed 256,069 persisted HTTP 200 completions. The
+persisted-flow bins and display apply bins both cleared 5,000/s in 29 of
+30 seconds. The remaining bins had 4,900 completions and 4,885 final applies.
+
+The qualified run started at host load average 7.73, used 192 connections
+for 45 seconds, and measured the same 30-second window after warmup. Oha
+recorded 304,687 HTTP 200 responses, exactly matching the committed
+`ended_at`/ID rows read from SQLite after engine shutdown. This observer
+does no work while capture runs and shares neither follower's queues. The
+bridge trace counts an ID only when a live batch moves its displayed row
+to a final state or inserts a final row. Snapshot rows and repeat updates
+to final rows are excluded. The harness pairs the monotonic PTY window
+with the capture and bridge wall-clock timestamps, and retains another 10
+seconds to check that completions from the measurement window reach the
+bridge before shutdown.
+
+| 30-second run | Minimum/s | Maximum/s | Total |
+| --- | ---: | ---: | ---: |
+| Persisted HTTP 200 completions | 5,935 | 7,399 | 196,992 |
+| Distinct display final applies | 5,900 | 7,436 | 196,943 |
+| Distinct certified-source final applies | 5,900 | 7,403 | 197,004 |
+
+All 262 sampled display paints held 100,000 rows at store epoch 1. Neither
+follower reloaded or saw a gap in the measured window. Neither applied a
+duplicate final ID. Display pending IDs peaked at 335 between batches and
+were zero after the last batch sampled in the window. At the clock boundary,
+1,372 of the window's persisted completions had yet to reach the display.
+Every one was applied by the end of the drain. The certified source peaked
+at 80 pending IDs and also applied all observed IDs by the end of the drain.
+Each counted final ID matched a persisted HTTP 200 completion.
+
+Display lookup p50/p95 fell from 134.54/174.28 ms to 1.80/2.75 ms.
+Display apply, including time waiting for the store lock, was 0.05/8.86 ms
+p50/p95. The certified source's apply p50/p95 was 0.04/0.08 ms. The 262
+key paints were p50 12.88 ms, p95 21.16 ms, p99 25.29 ms, max 27.44 ms,
+with zero misses. Sampled TUI RSS peaked at 201,248 KiB in the measured
+window and 201,660 KiB over the entire process run.
+
+The trace and per-second bins are in `target/bn-1xjo-steady/`. The tested
+`teapot` SHA-256 was
+`ecb414728a9da4331c2cf7861061973b94be2b54b12a84ad283c303f6c6d56bd`.
+The testbed and PTY harness were the builds listed for the store fast-path
+run above. Use new output and project directories for each run.
+
+```sh
+cargo build --locked -j 2 --release -p teapot -p teapot-testbed
+cargo build --locked -j 2 --release --manifest-path spikes/s2/Cargo.toml --bin harness
+python3 notes/m6-paint-measure.py . target/bridge-steady-project target/bridge-steady --concurrency 192
+python3 notes/m6-paint-measure.py . target/bridge-reset-project target/bridge-reset --intentional-gap
+```
+
+The separate reset run used a real `scope add example.test` command on the
+disposable project to emit the engine's reset gap, while 128 connections
+continued sending traffic. Each follower saw one bus reset gap, changed
+streams, and completed a new fenced load. Display recovery took 16.56 s
+from the gap to settlement, including 5.31 s from the fence request while
+earlier changes were reconciled. The certified source took 15.43 s. The
+scope change also added scope marking work to the 100,000-row replacement.
+The display held 100,000 rows at every sampled paint, moved from epoch 1 to 2,
+and observed at most 90,524 pending IDs with no additional gap. After
+settlement it applied all 24,535 persisted HTTP 200 IDs ending in the
+remaining measurement window by the end of the drain, with no duplicate
+final applies. The certified follower also covered all 32,768 completions
+after its earlier settlement. Peak sampled TUI RSS during the reset was
+369,136 KiB while the streams replaced their views. The reset evidence is
+retained in `target/bn-1xjo-reset/`.
+
+The final source rebuild (`teapot` SHA-256
+`37ab666e442f97171cc2a20ff0052088e732182cd7f6d46aef94f48b13d2946f`)
+repeated the steady run. The 30 one-second bins held 6,392–7,463 persisted
+completions and 6,285–7,472 distinct display final applies. Both followers
+stayed on their settled streams. The display stayed at epoch 1 and 100,000
+rows, with no gaps, reloads, missing IDs after drain, duplicate IDs or
+unmatched IDs. Oha's 308,743 HTTP 200 responses agreed with the persisted
+IDs. The display's pending queue peaked at 325 sampled IDs and had six
+after the last batch in the window. All 1,286 completions still in flight
+at the window boundary reached the display during the drain. The 262 key
+paints were p50 12.96 ms, p95 21.56 ms, p99 25.42 ms, max 27.96 ms, with
+zero misses. Sampled peak TUI RSS was 202,504 KiB. Display lookup p50/p95
+was 1.88/2.91 ms. The repeat is retained in `target/bn-1xjo-final-steady/`.
+
+That binary also repeated the reset. Each follower saw exactly one gap.
+The display settled after 16.18 s, with 87,890 pending IDs at the observed
+peak. It applied all 24,944 HTTP 200 IDs that finished after its settlement
+in the measurement window, without duplicates. The certified follower
+settled after 15.24 s and applied all 30,499 completions after its own
+settlement. Peak sampled TUI RSS was 374,692 KiB. Both traces are retained
+in `target/bn-1xjo-final-reset/`.

@@ -214,10 +214,13 @@ fn assert_h2c_refused(world: &World, testbed: &Testbed, proxy: &str) {
     ]);
     let trace = stdout(&refused);
     assert!(trace.contains("GET /hello?h2c=refused HTTP/2"), "{trace}");
+    let curl_exit = code(&refused);
+    // Curl 8.22 can report a generic send failure after the peer rejects HTTP/2.
+    // Require the SETTINGS diagnostic before treating that exit as a refusal.
     assert!(
-        matches!(code(&refused), 16 | 52 | 56),
-        "expected an HTTP/2 framing error or connection close, got {}\n{trace}\n{}",
-        code(&refused),
+        matches!(curl_exit, 16 | 52 | 56)
+            || (curl_exit == 55 && trace.contains("while we expected SETTINGS frame")),
+        "expected an HTTP/2 framing error or connection close, got {curl_exit}\n{trace}\n{}",
         stderr(&refused)
     );
     assert_eq!(
@@ -225,7 +228,7 @@ fn assert_h2c_refused(world: &World, testbed: &Testbed, proxy: &str) {
         seen_before,
         "h2c reached the testbed"
     );
-    eprintln!("interop h2c: refused (curl exit {})", code(&refused));
+    eprintln!("interop h2c: refused (curl exit {curl_exit})");
 }
 
 #[test]

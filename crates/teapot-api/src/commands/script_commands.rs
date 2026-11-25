@@ -346,6 +346,7 @@ impl ScriptCommand {
                 name: a.name.clone(),
                 long: a.name.replace('_', "-"),
                 help: (!a.help.is_empty()).then(|| a.help.clone()),
+                socket_only: false,
                 kind: if switch {
                     ArgKind::Switch
                 } else {
