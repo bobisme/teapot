@@ -29,6 +29,10 @@ unnecessary_wraps = "allow"
 # bn-2z5j: parser for the bundled Public Suffix List (docs/licensing.md).
 publicsuffix = "=2.3.0"
 # bn-e95q: Optional backend crate and private dependencies, pending the product decision.
+futures-util = { version = "=0.3.34", default-features = false, features = ["async-await", "std"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["rt", "net", "time", "macros"] }
+wreq = { version = "=6.0.0-rc.31", default-features = true, features = ["stream"] }
+wreq-util = { version = "=3.0.0-rc.14", default-features = true }
 # bn-2pp: Approved replacement for the vendored hallpass source at the existing hallpass row.
 # Workspace crates.
 teapot-core = { path = "crates/teapot-core" }
@@ -41,6 +45,7 @@ teapot-testbed = { path = "crates/teapot-testbed" }
 teapot-tui = { path = "crates/teapot-tui" }
 # bn-3pqx (M3): the Lua host; teapot-engine runs it.
 teapot-lua = { path = "crates/teapot-lua" }
+teapot-impersonate = { path = "crates/teapot-impersonate" }
 
 # Engagement rules. Vendored snapshot (vendor/README.md) until hallpass has a remote;
 # default-features = false drops clap and the hallpass binary.
@@ -91,7 +96,7 @@ scraper = { version = "0.29.0", default-features = false, features = ["determini
 # bn-4914: the same html5ever scraper uses (no new package), named directly so that
 # core/html can wrap scraper's tree sink with the depth, node and freeze caps.
 html5ever = "0.40.1"
-url = "2.5.9"
+url = "=2.5.9"
 
 # Data and serialization.
 serde = { version = "1.0.229", features = ["derive"] }

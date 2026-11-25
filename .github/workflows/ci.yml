@@ -81,6 +81,44 @@ jobs:
 
       - run: just deny
 
+  # bn-e95q: the dependency-heavy browser-profile transport is opt-in. Build
+  # and test it once with its native BoringSSL prerequisites while the ordinary
+  # build and test archive remain on the Tokio-free default feature set.
+  impersonate:
+    name: impersonate feature
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          components: rustfmt, clippy
+
+      - name: install BoringSSL build prerequisites
+        run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev
+
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-deny,just,cargo-about@0.9.3
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: impersonate-${{ hashFiles('Cargo.toml') }}
+          cache-on-failure: true
+
+      - run: cargo test -p teapot-impersonate --features backend --locked
+      - run: cargo rustdoc -p teapot-impersonate --features backend --locked --lib -- -D warnings
+      - run: cargo build -p teapot --features impersonate --locked
+      - run: cargo deny --all-features --locked check
+      - name: check release notice drift
+        shell: bash
+        run: |
+          just notices
+          git show HEAD:THIRD-PARTY-NOTICES | cmp - THIRD-PARTY-NOTICES
+
   # bn-1r7e (notes/build-speed.md, "Test archive"): the test binaries are built
   # once, here, into a nextest archive; the `tests` slices and the soak run
   # from it and compile nothing. Before, each of four slices built all 46 test
@@ -284,14 +322,14 @@ jobs:
   ok:
     name: CI ok
     if: always()
-    needs: [changes, lint, build, test, exit, fuzz, soak]
+    needs: [changes, lint, impersonate, build, test, exit, fuzz, soak]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - env:
           CHANGES: ${{ needs.changes.result }}
           CODE: ${{ needs.changes.outputs.code }}
-          RESULTS: ${{ needs.lint.result }} ${{ needs.build.result }} ${{ needs.test.result }} ${{ needs.exit.result }} ${{ needs.fuzz.result }}
+          RESULTS: ${{ needs.lint.result }} ${{ needs.impersonate.result }} ${{ needs.build.result }} ${{ needs.test.result }} ${{ needs.exit.result }} ${{ needs.fuzz.result }}
           # The soak runs on pushes to main only: there it must pass like the
           # others; elsewhere it must be skipped.
           SOAK: ${{ needs.soak.result }}
