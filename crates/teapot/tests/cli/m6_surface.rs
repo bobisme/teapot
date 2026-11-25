@@ -10,6 +10,7 @@ pub const SURFACES: &[&Surface] = &[
     // M6 (notes/m6-layout.md): one surface per owning bone.
     // bn-2je8: WebSocket commands (`m6_websocket.rs`).
     // bn-3pxi: Demo (`m6_demo.rs`).
+    &crate::m6_demo::SURFACE,
     // bn-lc16: SOCKS tool options (`m6_socks.rs`).
     &crate::m6_socks::SURFACE,
     // bn-hty8: HTTP protocol selectors (`m6_http2_replay.rs`).

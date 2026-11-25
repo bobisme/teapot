@@ -278,6 +278,7 @@ pub const ALL: &[Describe] = &[
     // M6 (notes/m6-layout.md): register each command under its own slot.
     // bn-2je8: WebSocket command declarations and handlers.
     // bn-3pxi: Loopback demo.
+    CommandInfo::of::<demo::Demo>,
 ];
 
 /// The descriptions of every public command.

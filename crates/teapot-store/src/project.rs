@@ -33,11 +33,12 @@
 //! Owner: bn-2my.
 
 use std::fmt;
-use std::fs::{DirBuilder, OpenOptions, Permissions};
+use std::fs::{DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, Write as _};
 use std::os::unix::fs::{
     DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
 };
+use std::os::unix::io::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -165,7 +166,228 @@ impl ProjectDir {
         }
         make_private_dir(&self.store)?;
         let lock = EngineLock::acquire(&self.lock_path(), instance)?;
+        let root_dir = open_directory_following(&self.root)?;
+        let store_dir = open_directory(&self.store)?;
+        if !lock.matches_path(&self.lock_path())?
+            || !lock.matches_path(&fd_path(&store_dir).join("lock"))?
+        {
+            return Err(ProjectError::WrongLock {
+                expected: self.lock_path(),
+                actual: lock.path().to_owned(),
+            });
+        }
+        lock_namespace(&root_dir, &self.root)?;
+        let anchored = Self {
+            root: fd_path(&root_dir),
+            store: fd_path(&store_dir),
+        };
+        let (id, created, migrated) = anchored.initialize_store()?;
+        Ok(Acquired {
+            lock,
+            id,
+            created,
+            migrated,
+            root_dir,
+            store_dir,
+        })
+    }
 
+    /// Opens an existing project without mutating it and retains the exact
+    /// root and store directory inodes that were inspected.
+    ///
+    /// This is the first half of destructive maintenance. Callers may inspect
+    /// [`InspectedProject::anchored`] before passing the value to
+    /// [`ProjectDir::acquire_inspected`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same ownership, layout, and read-only database errors as
+    /// opening an existing project normally.
+    pub fn inspect_existing(&self) -> Result<InspectedProject, ProjectError> {
+        let root_dir = open_directory(&self.root)?;
+        let root = fd_path(&root_dir);
+        let store_dir = open_directory(&root.join(STORE_DIR))?;
+        let anchored = Self {
+            root,
+            store: fd_path(&store_dir),
+        };
+        check_owned_file(&store_dir, &self.store)?;
+        let conn = open::open_read(&anchored)?;
+        let id = open::project_id(&conn)?;
+        drop(conn);
+        Ok(InspectedProject {
+            id,
+            root_dir,
+            store_dir,
+        })
+    }
+
+    /// Acquires the exact root and store handles returned by
+    /// [`ProjectDir::inspect_existing`].
+    ///
+    /// The ordinary pathname is verified before any mutation. The engine lock,
+    /// layout initialization, and migrations are then reached only through the
+    /// retained directory descriptors, so a later pathname swap cannot mutate
+    /// a replacement project.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProjectError::Changed`] if the live pathname no longer names
+    /// the inspected root and store, plus the normal lock and initialization
+    /// errors from [`ProjectDir::acquire`].
+    pub fn acquire_inspected(
+        &self,
+        inspected: InspectedProject,
+        instance: &str,
+    ) -> Result<Acquired, ProjectError> {
+        if !same_directory(&inspected.root_dir, &self.root)?
+            || !same_directory(&inspected.store_dir, &self.store)?
+        {
+            return Err(ProjectError::Changed {
+                path: self.root.clone(),
+            });
+        }
+        let anchored = inspected.anchored();
+        let lock = EngineLock::acquire_named(&anchored.lock_path(), &self.lock_path(), instance)?;
+        if !lock.matches_path(&anchored.lock_path())? {
+            return Err(ProjectError::WrongLock {
+                expected: self.lock_path(),
+                actual: lock.path().to_owned(),
+            });
+        }
+        lock_namespace(&inspected.root_dir, &self.root)?;
+        let (id, created, migrated) = anchored.initialize_store()?;
+        if id != inspected.id {
+            return Err(ProjectError::Changed {
+                path: self.db_path(),
+            });
+        }
+        let acquired = Acquired {
+            lock,
+            id,
+            created,
+            migrated,
+            root_dir: inspected.root_dir,
+            store_dir: inspected.store_dir,
+        };
+        self.validate_acquired(&acquired)?;
+        Ok(acquired)
+    }
+
+    /// This project expressed through the directory handles in `acquired`.
+    ///
+    /// The returned `/proc/self/fd` paths keep later configuration and marker
+    /// writes on the inodes that were locked, even if another process renames
+    /// or replaces the ordinary project pathname. The current pathname must
+    /// still name those same root, store, and lock inodes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProjectError::WrongLock`] if any namespace component changed.
+    pub fn anchored(&self, acquired: &Acquired) -> Result<Self, ProjectError> {
+        self.validate_acquired(acquired)?;
+        Ok(Self {
+            root: fd_path(&acquired.root_dir),
+            store: fd_path(&acquired.store_dir),
+        })
+    }
+
+    /// Recreates this project's store while retaining its engine lock.
+    ///
+    /// The lock file itself is never unlinked: callers therefore retain
+    /// exclusive ownership of the project from the last byte of the old
+    /// store through the first byte of the new one. Files in the project root
+    /// are not touched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProjectError::WrongLock`] unless `acquired` belongs to this
+    /// project, or the same layout, migration, and schema errors as
+    /// [`ProjectDir::acquire`]. A failed reset may leave a partial store, but
+    /// it never creates an unlocked interval during the reset.
+    pub fn reinitialize(&self, acquired: Acquired) -> Result<Acquired, ProjectError> {
+        self.reinitialize_with(acquired, || Ok(()))
+    }
+
+    fn reinitialize_with(
+        &self,
+        acquired: Acquired,
+        before_delete: impl FnOnce() -> Result<(), ProjectError>,
+    ) -> Result<Acquired, ProjectError> {
+        let anchored_store = fd_path(&acquired.store_dir);
+        self.validate_acquired(&acquired)?;
+        before_delete()?;
+        let entries = std::fs::read_dir(&anchored_store)
+            .map_err(|e| io_error(&anchored_store, e))?
+            .map(|entry| entry.map_err(|e| io_error(&anchored_store, e)))
+            .collect::<Result<Vec<_>, _>>()?;
+        // Refuse before deleting anything if the held lock was renamed. The
+        // root-directory namespace lock also prevents a normal project
+        // acquisition from using any replacement `lock` while this reset owns
+        // the root.
+        for entry in &entries {
+            let path = entry.path();
+            if acquired.lock.matches_path(&path)? && entry.file_name() != "lock" {
+                return Err(ProjectError::Changed { path });
+            }
+        }
+        self.validate_acquired(&acquired)?;
+        let Acquired {
+            lock,
+            root_dir,
+            store_dir,
+            ..
+        } = acquired;
+        for entry in entries {
+            if entry.file_name() == "lock" {
+                continue;
+            }
+            let path = entry.path();
+            if lock.matches_path(&path)? {
+                return Err(ProjectError::Changed { path });
+            }
+            let kind = entry.file_type().map_err(|e| io_error(&path, e))?;
+            if kind.is_dir() && !kind.is_symlink() {
+                std::fs::remove_dir_all(&path).map_err(|e| io_error(&path, e))?;
+            } else {
+                std::fs::remove_file(&path).map_err(|e| io_error(&path, e))?;
+            }
+        }
+        let anchored = Self {
+            root: self.root.clone(),
+            store: anchored_store,
+        };
+        let (id, created, migrated) = anchored.initialize_store()?;
+        let reset = Acquired {
+            lock,
+            id,
+            created,
+            migrated,
+            root_dir,
+            store_dir,
+        };
+        self.validate_acquired(&reset)?;
+        Ok(reset)
+    }
+
+    fn validate_acquired(&self, acquired: &Acquired) -> Result<(), ProjectError> {
+        if acquired.lock.path() != self.lock_path()
+            || !same_directory(&acquired.root_dir, &self.root)?
+            || !same_directory(&acquired.store_dir, &self.store)?
+            || !acquired.lock.matches_path(&self.lock_path())?
+            || !acquired
+                .lock
+                .matches_path(&fd_path(&acquired.store_dir).join("lock"))?
+        {
+            return Err(ProjectError::WrongLock {
+                expected: self.lock_path(),
+                actual: acquired.lock.path().to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    fn initialize_store(&self) -> Result<(ProjectId, bool, Migrated), ProjectError> {
         for dir in [self.blobs_dir(), self.scripts_dir(), self.macros_dir()] {
             make_private_dir(&dir)?;
         }
@@ -184,12 +406,7 @@ impl ProjectDir {
         schema::check(&conn)?;
         let id = ensure_project_row(&conn)?;
         drop(conn);
-        Ok(Acquired {
-            lock,
-            id,
-            created,
-            migrated,
-        })
+        Ok((id, created, migrated))
     }
 }
 
@@ -204,6 +421,30 @@ pub struct Acquired {
     pub created: bool,
     /// Schema versions before and after.
     pub migrated: Migrated,
+    /// The project-root inode paired with `store_dir`.
+    root_dir: File,
+    /// The store inode held across destructive maintenance.
+    store_dir: File,
+}
+
+/// A non-mutating inspection of one exact existing project namespace.
+#[derive(Debug)]
+pub struct InspectedProject {
+    /// The project ID read through `store_dir`.
+    pub id: ProjectId,
+    root_dir: File,
+    store_dir: File,
+}
+
+impl InspectedProject {
+    /// The inspected project expressed through its retained directory handles.
+    #[must_use]
+    pub fn anchored(&self) -> ProjectDir {
+        ProjectDir {
+            root: fd_path(&self.root_dir),
+            store: fd_path(&self.store_dir),
+        }
+    }
 }
 
 /// How [`locate`] found the project.
@@ -379,6 +620,24 @@ pub enum ProjectError {
     /// The database's project row holds something that is not a project ID.
     #[error("the project database has a malformed project ID")]
     BadId,
+    /// A held engine lock belongs to another project.
+    #[error(
+        "engine lock {} does not belong to project lock {}",
+        actual.display(),
+        expected.display()
+    )]
+    WrongLock {
+        /// The lock path required by this project.
+        expected: PathBuf,
+        /// The lock path supplied by the caller.
+        actual: PathBuf,
+    },
+    /// A pathname stopped naming the project inode that was inspected.
+    #[error("{} changed while the project was being acquired", path.display())]
+    Changed {
+        /// The path whose identity changed.
+        path: PathBuf,
+    },
     /// The random generator failed.
     #[error("cannot generate a project ID: {0}")]
     Random(String),
@@ -399,9 +658,74 @@ fn io_error(path: &Path, source: io::Error) -> ProjectError {
     }
 }
 
+fn lock_namespace(root: &File, path: &Path) -> Result<(), ProjectError> {
+    match root.try_lock() {
+        Ok(()) => Ok(()),
+        Err(TryLockError::WouldBlock) => Err(ProjectError::Changed {
+            path: path.to_owned(),
+        }),
+        Err(TryLockError::Error(error)) => Err(io_error(path, error)),
+    }
+}
+
+fn open_directory(path: &Path) -> Result<File, ProjectError> {
+    let flags = (rustix::fs::OFlags::DIRECTORY
+        | rustix::fs::OFlags::NOFOLLOW
+        | rustix::fs::OFlags::CLOEXEC)
+        .bits()
+        .cast_signed();
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+        .map_err(|e| io_error(path, e))
+}
+
+fn open_directory_following(path: &Path) -> Result<File, ProjectError> {
+    let flags = (rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC)
+        .bits()
+        .cast_signed();
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+        .map_err(|e| io_error(path, e))
+}
+
+fn fd_path(dir: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+}
+
+fn same_directory(dir: &File, path: &Path) -> Result<bool, ProjectError> {
+    let named = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(io_error(path, e)),
+    };
+    if !named.file_type().is_dir() || named.file_type().is_symlink() {
+        return Ok(false);
+    }
+    let held = dir.metadata().map_err(|e| io_error(path, e))?;
+    Ok((named.dev(), named.ino()) == (held.dev(), held.ino()))
+}
+
 /// Fails unless `path` is owned by this process's user.
 fn check_owned(path: &Path) -> Result<(), ProjectError> {
     let meta = path.symlink_metadata().map_err(|e| io_error(path, e))?;
+    let me = rustix::process::getuid().as_raw();
+    if meta.uid() == me {
+        Ok(())
+    } else {
+        Err(ProjectError::NotOwned {
+            path: path.to_owned(),
+            owner: meta.uid(),
+            me,
+        })
+    }
+}
+
+fn check_owned_file(file: &File, path: &Path) -> Result<(), ProjectError> {
+    let meta = file.metadata().map_err(|e| io_error(path, e))?;
     let me = rustix::process::getuid().as_raw();
     if meta.uid() == me {
         Ok(())
@@ -655,6 +979,148 @@ mod tests {
         assert!(err.to_string().contains("instance one"));
         drop(first);
         dir.acquire("two").expect("after release");
+    }
+
+    #[test]
+    fn reinitialize_replaces_the_store_without_releasing_its_lock() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path());
+        let acquired = dir.acquire("reset-owner").expect("first");
+        let old_id = acquired.id;
+        fs::write(dir.store().join("old"), b"old").expect("old store file");
+        fs::write(dir.root().join("notes.txt"), b"keep").expect("root file");
+
+        let reset = dir.reinitialize(acquired).expect("reinitialize");
+
+        assert_ne!(reset.id, old_id);
+        assert!(!dir.store().join("old").exists());
+        assert_eq!(
+            fs::read(dir.root().join("notes.txt")).expect("root file"),
+            b"keep"
+        );
+        dir.acquire("contender")
+            .expect_err("reset owner retains the engine lock");
+        drop(reset);
+        dir.acquire("after-reset").expect("released after reset");
+    }
+
+    #[test]
+    fn reinitialize_refuses_another_projects_lock() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let one = ProjectDir::new(tmp.path().join("one"));
+        let two = ProjectDir::new(tmp.path().join("two"));
+        let acquired = one.acquire("one").expect("first project");
+
+        let error = two
+            .reinitialize(acquired)
+            .expect_err("foreign lock refused");
+
+        assert!(matches!(error, ProjectError::WrongLock { .. }), "{error}");
+        assert!(!two.exists());
+    }
+
+    #[test]
+    fn reinitialize_refuses_a_replaced_project_root_without_touching_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("project");
+        let moved = tmp.path().join("original");
+        let dir = ProjectDir::new(&root);
+        let acquired = dir.acquire("reset-owner").expect("acquire");
+        fs::rename(&root, &moved).expect("move original root");
+        fs::create_dir_all(dir.store()).expect("replacement store");
+        fs::write(dir.store().join("replacement"), b"keep").expect("replacement data");
+
+        let error = dir
+            .reinitialize(acquired)
+            .expect_err("replaced root refused");
+
+        assert!(matches!(error, ProjectError::WrongLock { .. }), "{error}");
+        assert_eq!(
+            fs::read(dir.store().join("replacement")).expect("replacement retained"),
+            b"keep"
+        );
+        assert!(ProjectDir::new(&moved).exists(), "original store retained");
+    }
+
+    #[test]
+    fn reinitialize_refuses_a_replaced_store_without_touching_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path());
+        let acquired = dir.acquire("reset-owner").expect("acquire");
+        let moved = dir.root().join(".teapot-original");
+        fs::rename(dir.store(), &moved).expect("move original store");
+        fs::create_dir(dir.store()).expect("replacement store");
+        fs::write(dir.store().join("replacement"), b"keep").expect("replacement data");
+
+        let error = dir
+            .reinitialize(acquired)
+            .expect_err("replaced store refused");
+
+        assert!(matches!(error, ProjectError::WrongLock { .. }), "{error}");
+        assert_eq!(
+            fs::read(dir.store().join("replacement")).expect("replacement retained"),
+            b"keep"
+        );
+        assert!(moved.join("project.db").exists(), "original store retained");
+    }
+
+    #[test]
+    fn reinitialize_refuses_a_replaced_lock_inode_without_touching_store() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path());
+        let acquired = dir.acquire("reset-owner").expect("acquire");
+        fs::write(dir.store().join("keep"), b"store data").expect("store data");
+        fs::rename(dir.lock_path(), dir.store().join("lock-original")).expect("move lock");
+        fs::write(dir.lock_path(), b"replacement").expect("replacement lock");
+
+        let error = dir
+            .reinitialize(acquired)
+            .expect_err("replaced lock refused");
+
+        assert!(matches!(error, ProjectError::WrongLock { .. }), "{error}");
+        assert_eq!(
+            fs::read(dir.store().join("keep")).expect("store retained"),
+            b"store data"
+        );
+        assert_eq!(
+            fs::read(dir.lock_path()).expect("replacement lock retained"),
+            b"replacement"
+        );
+    }
+
+    #[test]
+    fn reinitialize_refuses_a_mid_delete_lock_rename_and_excludes_a_contender() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path());
+        let acquired = dir.acquire("reset-owner").expect("acquire");
+        fs::write(dir.store().join("keep"), b"store data").expect("store data");
+        let renamed = dir.store().join("lock-old");
+
+        let error = dir
+            .reinitialize_with(acquired, || {
+                fs::rename(dir.lock_path(), &renamed)
+                    .map_err(|e| io_error(dir.lock_path().as_path(), e))?;
+                fs::write(dir.lock_path(), b"replacement")
+                    .map_err(|e| io_error(dir.lock_path().as_path(), e))?;
+                let contender = dir
+                    .acquire("contender")
+                    .expect_err("root namespace reservation excludes contender");
+                assert!(
+                    matches!(contender, ProjectError::Changed { .. }),
+                    "{contender}"
+                );
+                Ok(())
+            })
+            .expect_err("renamed held lock refused");
+
+        assert!(matches!(error, ProjectError::Changed { .. }), "{error}");
+        assert!(renamed.is_file(), "held lock inode was not unlinked");
+        assert_eq!(
+            fs::read(dir.store().join("keep")).expect("store retained"),
+            b"store data"
+        );
+        dir.acquire("after-reset-error")
+            .expect("namespace reservation released with failed reset");
     }
 
     #[test]
