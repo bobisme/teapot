@@ -608,7 +608,7 @@ fn enter_on_a_surprising_cell_opens_the_diff_of_that_cells_two_flows() {
     key(&mut sim, KeyCode::Enter);
     assert_eq!(sim.model().overlays().top(), Some("diff"));
     let diffs = fake.calls("flows.diff");
-    assert_eq!(diffs.len(), 1);
+    assert_eq!(diffs.len(), 2);
     assert_eq!(diffs[0].args["a"], "57");
     assert_eq!(diffs[0].args["b"], "59");
     key(&mut sim, KeyCode::Esc);
@@ -617,7 +617,7 @@ fn enter_on_a_surprising_cell_opens_the_diff_of_that_cells_two_flows() {
     key(&mut sim, KeyCode::Enter);
     let diffs = fake.calls("flows.diff");
     assert_eq!(
-        (diffs[1].args["a"].clone(), diffs[1].args["b"].clone()),
+        (diffs[2].args["a"].clone(), diffs[2].args["b"].clone()),
         (json!("57"), json!("60"))
     );
 }

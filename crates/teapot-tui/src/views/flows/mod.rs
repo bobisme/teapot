@@ -122,11 +122,14 @@ impl FlowsView {
                 }
                 _ => message::Form::Received,
             };
-            Some(large_body::Target {
-                id: row.id,
+            Some(large_body::Target::of(
+                row.id,
                 side,
                 form,
-            })
+                self.message
+                    .shown()
+                    .and_then(|(id, prepared)| (id == row.id).then_some(&prepared.detail)),
+            ))
         });
         self.body.draw(surface, areas.second, target);
     }

@@ -2,8 +2,8 @@
 
 use teapot_core::flow::{
     Annotations, Anomaly, AnomalyKind, Body, ConnectionFacts, Destination, Flow, FlowId, FlowState,
-    Headers, HttpVersion, Origin, Provenance, Request, RequestLine, Response, Scheme, StatusLine,
-    Timing,
+    Headers, HttpVersion, Origin, Provenance, Request, RequestLine, Response,
+    ResponseRepresentation, Scheme, StatusLine, Timing, UpstreamBackend,
 };
 use time::OffsetDateTime;
 use time::macros::datetime;
@@ -132,6 +132,8 @@ pub fn make_flow(
         }),
         connection: ConnectionFacts {
             server_addr: "192.0.2.10:443".parse().ok(),
+            upstream_backend: Some(UpstreamBackend::Native),
+            upstream_response_representation: ResponseRepresentation::PhysicalUpstream,
             ..ConnectionFacts::default()
         },
         request,

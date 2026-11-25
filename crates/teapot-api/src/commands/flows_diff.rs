@@ -19,7 +19,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use teapot_core::diff::FlowDiff;
 
-use super::flows::Part;
+use super::flows::{Part, RequestRepresentation, ResponseRepresentation};
 use crate::registry::{ArgHint, Command, CommandSpec, Example};
 
 /// Context lines around a changed text hunk when `--context` is not given.
@@ -47,9 +47,10 @@ pub struct FlowsDiffArgs {
     /// 100.
     #[serde(default = "default_context")]
     pub context: u32,
-    /// Compare each flow's request as the client sent it, not as it went
-    /// upstream. For a flow whose request was edited (an intercept edit or
-    /// a rule) the default is the request as sent upstream.
+    /// Compare each flow's request as the client sent it, not its captured
+    /// sent form. For an edited flow the default is the physical upstream
+    /// form when captured, or the logical checked form when an alternate
+    /// transport did not expose physical request bytes.
     #[serde(default)]
     pub original: bool,
 }
@@ -58,8 +59,8 @@ pub struct FlowsDiffArgs {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestForm {
-    /// The request as sent upstream (the default for an edited flow; a flow
-    /// that was not edited has one form).
+    /// The captured sent form (the default for an edited flow; a flow that
+    /// was not edited has one form). See each side's representation.
     Sent,
     /// The request as the client sent it (`--original`).
     Original,
@@ -72,16 +73,28 @@ pub struct FlowsDiffed {
     pub a: u64,
     /// The second flow's ID.
     pub b: u64,
-    /// Which form of each request was compared: `sent` (as written
-    /// upstream, for an edited flow) or `original` (as the client sent it).
+    /// Requested comparison mode. In `sent` mode each edited flow uses its
+    /// captured sent request when complete, otherwise its client request;
+    /// `a_edited` and `b_edited` identify which sent forms were used.
     pub request_form: RequestForm,
-    /// Whether flow `a`'s request was edited (the two forms differ).
+    /// Whether flow `a` has an edited, fully captured sent request to compare.
     pub a_edited: bool,
-    /// Whether flow `b`'s request was edited.
+    /// Whether flow `b` has an edited, fully captured sent request to compare.
     pub b_edited: bool,
+    /// What form of flow `a` was actually compared.
+    pub a_request_representation: RequestRepresentation,
+    /// What form of flow `b` was actually compared.
+    pub b_request_representation: RequestRepresentation,
+    /// What relationship flow `a`'s compared response has to origin bytes.
+    pub a_response_representation: ResponseRepresentation,
+    /// What relationship flow `b`'s compared response has to origin bytes.
+    pub b_response_representation: ResponseRepresentation,
     /// One line saying which form was compared and how to see the other,
     /// when either flow was edited; null otherwise.
     pub request_note: Option<String>,
+    /// One line qualifying parsed/rebuilt or unknown response evidence; null
+    /// when both compared responses are known physical upstream forms.
+    pub response_note: Option<String>,
     /// The comparison: summary, request and response.
     #[serde(flatten)]
     pub diff: FlowDiff,
@@ -115,8 +128,11 @@ impl Command for FlowsDiff {
              line that says changes were left out. Captured data is escaped in text \
              output unless the global --raw is given. Read-only; works with no \
              engine running. For a flow whose request was edited (an intercept edit \
-             or a rule) the request is compared as sent upstream, and the output says \
-             so; `--original` compares the requests as the client sent them.",
+             or a rule) the captured sent form is compared by default: physical upstream \
+             bytes when available, otherwise the logical checked request. The output and \
+             representation fields say which; `--original` compares the client-received requests. \
+             Response representation fields and the response note distinguish physical origin \
+             evidence from parsed/rebuilt alternate-transport responses.",
         )
         .args(&[
             ArgHint::positional("a").value_name("A"),

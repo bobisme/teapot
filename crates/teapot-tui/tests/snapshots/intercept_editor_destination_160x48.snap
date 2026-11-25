@@ -1,7 +1,7 @@
  teapot  proxy offline  intercept on, 1 held
  ┌Paused request #1 · flow #11 · http://shop.example.test:80──────────────────────────────────────────────────────────────────────────────────────────────────┐
- │ POST /v1/orders HTTP/1.1                                                                                                                                   │
- │ Host: api.example.test                                                                                                                                     │
+ │ POST http://api.example.test/v1/orders HTTP/1.1                                                                                                            │
+ │ Host: shop.example.test                                                                                                                                    │
  │ Content-Type: application/json                                                                                                                             │i
  │ Content-Length: 34                                                                                                                                         │
  │                                                                                                                                                            │
@@ -41,7 +41,7 @@
  │                                                                                                                                                            │
  │                                                                                                                                                            │
  │                                                                                                                                                            │
- │ ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── │
+ │ ── destination: use absolute URL ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── │
  │ Becomes originated, to a new destination: the scope and the pass check it, and it takes 1 unit of the pass's requests ceiling.                             │
  │ Ctrl+s forward edited (1 unit)  Ctrl+r original  F1 help  Esc close                                                                                        │
  └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

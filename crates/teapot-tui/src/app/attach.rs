@@ -536,6 +536,30 @@ pub struct TailFilter {
     certification_enabled: Arc<AtomicBool>,
     scope_known: Arc<AtomicBool>,
     active: Arc<Mutex<Option<Arc<ChangeState>>>>,
+    generation: Arc<Mutex<u64>>,
+    source: Arc<Mutex<Option<Arc<CertifiedSource>>>>,
+}
+
+/// The display state needed to restart its follower without owning the source.
+#[derive(Debug)]
+struct ScopeRestart {
+    generation: Arc<Mutex<u64>>,
+    restart: Arc<AtomicBool>,
+    plug: Arc<Plug>,
+    page_plug: Arc<Plug>,
+}
+
+impl ScopeRestart {
+    fn after_invalidation(&self, invalidate: impl FnOnce()) {
+        // Match publication's lock order: display generation, then source cache.
+        let mut generation = lock(&self.generation);
+        invalidate();
+        *generation = generation.wrapping_add(1);
+        self.restart.store(true, Ordering::Relaxed);
+        drop(generation);
+        self.plug.kick();
+        self.page_plug.kick();
+    }
 }
 
 impl TailFilter {
@@ -548,12 +572,15 @@ impl TailFilter {
             if *now == text {
                 return;
             }
+            let mut generation = lock(&self.generation);
             let mut certified = lock(&self.certified);
             *now = text;
+            *generation = generation.wrapping_add(1);
             self.restart.store(true, Ordering::Relaxed);
             certified.invalidate();
             drop(now);
             drop(certified);
+            drop(generation);
         }
         self.plug.kick();
         self.page_plug.kick();
@@ -572,6 +599,12 @@ impl TailFilter {
         Arc::clone(&self.certified)
     }
 
+    /// The optional source used by the local refilter worker.
+    #[must_use]
+    pub fn source(&self) -> Option<Arc<CertifiedSource>> {
+        lock(&self.source).clone()
+    }
+
     /// Enable source certification and reload through a fresh stream/fence.
     pub fn enable_certified_rows(&self) {
         lock(&self.certified).enable();
@@ -584,6 +617,44 @@ impl TailFilter {
     /// The `filter` argument of `flows list` and `flows tail`.
     fn terms(&self) -> Vec<String> {
         self.get().into_iter().collect()
+    }
+
+    fn scope_restart(&self) -> ScopeRestart {
+        ScopeRestart {
+            generation: Arc::clone(&self.generation),
+            restart: Arc::clone(&self.restart),
+            plug: Arc::clone(&self.plug),
+            page_plug: Arc::clone(&self.page_plug),
+        }
+    }
+
+    fn observe_scope(
+        &self,
+        last: &mut Option<Value>,
+        now: Option<Value>,
+        display: Option<&ScopeRestart>,
+    ) {
+        if *last == now {
+            return;
+        }
+        let invalidate = || {
+            let mut generation = lock(&self.generation);
+            let mut certified = lock(&self.certified);
+            self.restart.store(true, Ordering::Relaxed);
+            *generation = generation.wrapping_add(1);
+            drop(generation);
+            self.scope_known.store(now.is_some(), Ordering::Release);
+            certified.invalidate();
+        };
+        if let Some(display) = display.filter(|_| last.is_some()) {
+            // This display may already have published rows from the old scope.
+            display.after_invalidation(invalidate);
+        } else {
+            invalidate();
+        }
+        *last = now;
+        self.plug.kick();
+        self.page_plug.kick();
     }
 }
 
@@ -713,6 +784,7 @@ pub struct Attachment {
 
 /// An independent, bounded, unfiltered source that stays subscribed while a
 /// display filter changes. It is opt-in: ordinary attachments pay no cost.
+#[derive(Debug)]
 pub struct CertifiedSource {
     // Keeps the source feed alive. The display has its own bridge.
     _bridge: Bridge,
@@ -733,6 +805,13 @@ impl CertifiedSource {
     ///
     /// The engine lacks the attach capability or a worker cannot be started.
     pub fn start(endpoint: Endpoint) -> Result<Self, CommandError> {
+        Self::start_with_display(endpoint, None)
+    }
+
+    fn start_with_display(
+        endpoint: Endpoint,
+        display: Option<ScopeRestart>,
+    ) -> Result<Self, CommandError> {
         verify_attach_capability(&endpoint)?;
         let (bridge, feed) = Bridge::new(SNAPSHOT_ROWS);
         let stop = Arc::new(AtomicBool::new(false));
@@ -746,6 +825,8 @@ impl CertifiedSource {
             certification_enabled: Arc::new(AtomicBool::new(true)),
             scope_known: Arc::new(AtomicBool::new(false)),
             active: Arc::default(),
+            generation: Arc::default(),
+            source: Arc::default(),
         };
         lock(&filter.certified).enable();
         let scope = {
@@ -757,7 +838,7 @@ impl CertifiedSource {
                 Arc::clone(&scope_plug),
             );
             spawn("teapot-certified-scope", move || {
-                watch_scope(&endpoint, &feed, &stop, &filter, &plug);
+                watch_scope(&endpoint, &feed, &stop, &filter, &plug, display.as_ref());
             })?
         };
         let stream = {
@@ -956,6 +1037,10 @@ impl Attachment {
     /// # Errors
     ///
     /// As [`Attachment::start`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "attachment starts the cooperating workers together"
+    )]
     pub fn start_with(
         endpoint: Endpoint,
         feed: Feed,
@@ -1029,6 +1114,8 @@ impl Attachment {
             certification_enabled: Arc::new(AtomicBool::new(false)),
             scope_known: Arc::new(AtomicBool::new(false)),
             active: Arc::default(),
+            generation: Arc::default(),
+            source: Arc::default(),
         };
         {
             let (endpoint, feed, stop, filter, plug) = (
@@ -1039,7 +1126,7 @@ impl Attachment {
                 Arc::clone(&plugs[4]),
             );
             starting.threads.push(spawn("teapot-tui-scope", move || {
-                watch_scope(&endpoint, &feed, &stop, &filter, &plug);
+                watch_scope(&endpoint, &feed, &stop, &filter, &plug, None);
             })?);
         }
         {
@@ -1066,6 +1153,23 @@ impl Attachment {
             plugs,
             threads,
         })
+    }
+
+    /// Start an independent certified source for local head-field refilters.
+    /// If it cannot be established, the existing server-filtered path remains available.
+    ///
+    /// # Errors
+    ///
+    /// The source capability check or worker startup fails.
+    pub fn enable_local_refilter(&self) -> Result<(), CommandError> {
+        if lock(&self.filter.source).is_none() {
+            let source = Arc::new(CertifiedSource::start_with_display(
+                self.endpoint.clone(),
+                Some(self.filter.scope_restart()),
+            )?);
+            *lock(&self.filter.source) = Some(source);
+        }
+        Ok(())
     }
 
     /// This TUI's client ID (`tui-1`).
@@ -1140,6 +1244,7 @@ fn watch_scope(
     stop: &AtomicBool,
     filter: &TailFilter,
     plug: &Plug,
+    display: Option<&ScopeRestart>,
 ) {
     let mut last: Option<Value> = None;
     while !stop.load(Ordering::Relaxed) && !feed.is_closed() {
@@ -1150,23 +1255,7 @@ fn watch_scope(
             })
             .ok()
             .map(|e| e.value);
-        if let Some(now) = now {
-            // The first look reloads too: the scope may have changed since
-            // the flow stream's first reload.
-            if last.as_ref().is_none_or(|before| *before != now) {
-                filter.restart.store(true, Ordering::Relaxed);
-                lock(&filter.certified).invalidate();
-                filter.plug.kick();
-                filter.page_plug.kick();
-            }
-            filter.scope_known.store(true, Ordering::Release);
-            last = Some(now);
-        } else {
-            // We cannot certify that the scope context is still current.
-            filter.scope_known.store(false, Ordering::Release);
-            lock(&filter.certified).invalidate();
-            last = None;
-        }
+        filter.observe_scope(&mut last, now, display);
         // Sleep in small steps, so detaching does not wait a whole poll.
         let mut slept = Duration::ZERO;
         while slept < SCOPE_POLL && !stop.load(Ordering::Relaxed) {
@@ -1210,6 +1299,8 @@ struct ChangeState {
 /// calling thread; it never waits for the socket page query.
 #[expect(
     clippy::too_many_lines,
+    clippy::significant_drop_tightening,
+    clippy::while_immutable_condition,
     reason = "the loader's ordered snapshot, fence and reconciliation form one protocol"
 )]
 fn load_pages(
@@ -1224,7 +1315,30 @@ fn load_pages(
     let terms = filter.terms();
     let mut complete = terms.is_empty();
     feed.set_loading(Some(0));
-    loop {
+    let generation = *lock(&filter.generation);
+    // A caller explicitly building this follower's own certificate needs the
+    // pagination and fence protocol below, even if another source is ready.
+    let local = (!filter.certification_enabled.load(Ordering::Acquire))
+        .then(|| filter.source())
+        .flatten()
+        .and_then(|source| {
+            let ticket = source.fenced_ticket(Duration::from_millis(200))?;
+            let selected = crate::bridge::certified_filter::narrow(
+                terms.first().map_or("", String::as_str),
+                &ticket.rows,
+            )?;
+            Some((source, ticket, selected))
+        });
+    let mut published = false;
+    if let Some((source, ticket, selected)) = local {
+        let state = lock(&shared.pending);
+        if !state.invalid && !filter.restart.load(Ordering::Relaxed) && !feed.is_closed() {
+            published = source.publish_if_current(&ticket, &filter.generation, generation, || {
+                feed.replace_rows(selected);
+            });
+        }
+    }
+    while !published {
         if lock(&shared.pending).invalid
             || filter.restart.load(Ordering::Relaxed)
             || feed.is_closed()
@@ -1286,21 +1400,28 @@ fn load_pages(
             break;
         }
     }
-    rows.reverse();
+    if !published {
+        rows.reverse();
+        let state = lock(&shared.pending);
+        if state.invalid || filter.restart.load(Ordering::Relaxed) || feed.is_closed() {
+            return Ok(());
+        }
+        let rows: Vec<_> = rows.into_iter().map(Arc::new).collect();
+        if filter.certification_enabled.load(Ordering::Acquire) {
+            let mut certified = lock(&filter.certified);
+            if filter.restart.load(Ordering::Relaxed) || !filter.scope_known.load(Ordering::Acquire)
+            {
+                certified.invalidate();
+            } else {
+                certified.begin(&rows, complete);
+            }
+        }
+        feed.replace_rows(rows);
+    }
     let mut state = lock(&shared.pending);
     if state.invalid || filter.restart.load(Ordering::Relaxed) || feed.is_closed() {
         return Ok(());
     }
-    let rows: Vec<_> = rows.into_iter().map(Arc::new).collect();
-    if filter.certification_enabled.load(Ordering::Acquire) {
-        let mut certified = lock(&filter.certified);
-        if filter.restart.load(Ordering::Relaxed) || !filter.scope_known.load(Ordering::Acquire) {
-            certified.invalidate();
-        } else {
-            certified.begin(&rows, complete);
-        }
-    }
-    feed.replace_rows(rows);
     let fence = format!(
         "{}-{}",
         std::process::id(),
@@ -1630,6 +1751,16 @@ fn follow_once(
 }
 
 impl App {
+    pub(crate) const fn has_tail_filter(&self) -> bool {
+        self.tail_filter.is_some()
+    }
+
+    pub(crate) fn certified_source(&self) -> Option<Arc<CertifiedSource>> {
+        self.tail_filter
+            .as_ref()
+            .and_then(|(filter, _)| filter.source())
+    }
+
     /// bn-1nb: `@sel` follows `selection` from now on.
     #[must_use]
     pub fn with_selection(mut self, selection: Selection) -> Self {
@@ -1682,16 +1813,14 @@ mod tests {
     use teapot_api::commands::flows::{TailIntercept, TailItem};
     use teapot_api::registry::Exit;
     use teapot_api::socket::protocol::{
-        ClientFrame, FrameDecoder, MAX_CLIENT_FRAME, MAX_SERVER_FRAME, RequestFrame, ServerFrame,
-        Welcome, decode, encode,
+        ClientFrame, FrameDecoder, MAX_CLIENT_FRAME, MAX_SERVER_FRAME, PROTOCOL_VERSION,
+        RequestFrame, ServerFrame, Welcome, decode, encode,
     };
 
     const TEST_PROJECT: &str = "0123456789abcdef0123456789abcdef";
 
-    fn fake_request(listener: &UnixListener) -> (UnixStream, RequestFrame) {
-        let (mut stream, _) = listener.accept().expect("accept");
-        let mut decoder = FrameDecoder::new(MAX_CLIENT_FRAME);
-        let mut read_frame = |stream: &mut UnixStream| loop {
+    fn read_client_frame(stream: &mut UnixStream, decoder: &mut FrameDecoder) -> ClientFrame {
+        loop {
             if let Some(bytes) = decoder.next_frame().expect("frame") {
                 break decode::<ClientFrame>(&bytes, MAX_CLIENT_FRAME).expect("decode");
             }
@@ -1699,10 +1828,18 @@ mod tests {
             let n = stream.read(&mut bytes).expect("read");
             assert!(n > 0, "client disconnected");
             decoder.push(&bytes[..n]).expect("buffer");
-        };
-        assert!(matches!(read_frame(&mut stream), ClientFrame::Hello(_)));
+        }
+    }
+
+    fn fake_welcome(listener: &UnixListener, protocol: u32) -> (UnixStream, FrameDecoder) {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut decoder = FrameDecoder::new(MAX_CLIENT_FRAME);
+        assert!(matches!(
+            read_client_frame(&mut stream, &mut decoder),
+            ClientFrame::Hello(_)
+        ));
         let welcome = ServerFrame::Welcome(Welcome {
-            protocol: 1,
+            protocol,
             build: "test".into(),
             project: TEST_PROJECT.into(),
             instance: "test".into(),
@@ -1711,10 +1848,41 @@ mod tests {
         stream
             .write_all(&encode(&welcome, MAX_SERVER_FRAME).expect("welcome"))
             .expect("write");
-        let ClientFrame::Request(request) = read_frame(&mut stream) else {
+        (stream, decoder)
+    }
+
+    fn fake_request(listener: &UnixListener) -> (UnixStream, RequestFrame) {
+        let (mut stream, mut decoder) = fake_welcome(listener, PROTOCOL_VERSION);
+        let ClientFrame::Request(request) = read_client_frame(&mut stream, &mut decoder) else {
             panic!("request")
         };
         (stream, request)
+    }
+
+    #[test]
+    fn a_stale_version_one_engine_is_refused_with_restart_guidance() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("engine.sock");
+        let listener = UnixListener::bind(&path).expect("listen");
+        let server = thread::spawn(move || {
+            let (_stream, _decoder) = fake_welcome(&listener, 1);
+        });
+        let (_bridge, feed) = Bridge::new(10);
+        let Err(error) = Attachment::start(fake_endpoint(path), feed) else {
+            panic!("stale engine was accepted");
+        };
+        assert_eq!(
+            error.reason(),
+            teapot_api::socket::protocol::reason::PROTOCOL_MISMATCH
+        );
+        assert_eq!(error.fix(), Some("teapot proxy stop && teapot proxy start"));
+        assert!(
+            error
+                .message()
+                .contains("running engine (build test) speaks 1"),
+            "{error}"
+        );
+        server.join().expect("server");
     }
 
     #[test]
@@ -1835,6 +2003,8 @@ mod tests {
                 certification_enabled: Arc::new(AtomicBool::new(true)),
                 scope_known: Arc::new(AtomicBool::new(true)),
                 active: Arc::default(),
+                generation: Arc::default(),
+                source: Arc::default(),
             },
             feed,
             state,
@@ -1931,6 +2101,93 @@ mod tests {
         let current = lock(&sink.filter.certified).ticket().expect("ticket");
         sink.filter.set(Some("method:GET".into()));
         assert!(!lock(&sink.filter.certified).valid(&current));
+    }
+
+    #[test]
+    fn source_scope_observation_reloads_a_display_that_used_old_markers() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("engine.sock");
+        let listener = UnixListener::bind(&path).expect("listen");
+        let endpoint = fake_endpoint(path);
+        let (bridge, feed) = Bridge::new(10);
+        let state = Arc::new(ChangeState::default());
+        let display = change_sink(feed.clone(), Arc::clone(&state)).filter;
+        display
+            .certification_enabled
+            .store(false, Ordering::Release);
+        display.set(Some("method:POST".into()));
+
+        let (source_bridge, source_feed) = Bridge::new(10);
+        let source_filter = change_sink(source_feed.clone(), Arc::default()).filter;
+        let source = Arc::new(CertifiedSource {
+            _bridge: source_bridge,
+            feed: source_feed,
+            filter: source_filter,
+            stop: Arc::default(),
+            scope_plug: Arc::default(),
+            endpoint: endpoint.clone(),
+            fence_lock: Mutex::new(()),
+            threads: Vec::new(),
+        });
+        *lock(&display.source) = Some(Arc::clone(&source));
+        let mut last_display = Some(json!(["example.test"]));
+        let mut last_source = last_display.clone();
+        let new_scope = Some(json!(["127.0.0.1"]));
+        let stale_row = paused_row(1);
+        let ticket = {
+            let mut cache = lock(&source.filter.certified);
+            cache.enable();
+            cache.begin(&[Arc::new(stale_row.clone())], true);
+            cache.settle();
+            cache.ticket().expect("settled source")
+        };
+
+        // The display processes the scope change and reloads while the source
+        // watcher is still paused at its previous scope observation.
+        display.observe_scope(&mut last_display, new_scope.clone(), None);
+        display.restart.store(false, Ordering::Relaxed);
+        let first_reload = *lock(&display.generation);
+        assert!(
+            source.publish_if_current(&ticket, &display.generation, first_reload, || {
+                feed.replace_rows(ticket.rows.clone());
+            })
+        );
+        assert_eq!(bridge.rows()[0].in_scope, Some(false));
+
+        // Release the source watcher. It must request a new display reload
+        // even though the display watcher has already observed this scope.
+        source.filter.observe_scope(
+            &mut last_source,
+            new_scope.clone(),
+            Some(&display.scope_restart()),
+        );
+        display.observe_scope(&mut last_display, new_scope, None);
+        assert!(display.restart.swap(false, Ordering::Relaxed));
+        assert_eq!(*lock(&display.generation), first_reload + 1);
+        assert!(!lock(&source.filter.certified).valid(&ticket));
+
+        let server_state = Arc::clone(&state);
+        let server = thread::spawn(move || {
+            let mut current_row = stale_row;
+            current_row.in_scope = Some(true);
+            let (mut page, request) = fake_request(&listener);
+            assert_eq!(request.command, "flows.list");
+            assert_eq!(request.args["filter"], json!(["method:POST"]));
+            fake_done(
+                &mut page,
+                &request,
+                std::slice::from_ref(&current_row),
+                None,
+            );
+            let (mut marker, request) = fake_request(&listener);
+            assert!(request.args["fence"].is_string());
+            lock(&server_state.pending).invalid = true;
+            fake_done(&mut marker, &request, &[], None);
+            current_row
+        });
+        load_pages(&endpoint, &feed, &display, &state).expect("display reload");
+        let current_row = server.join().expect("server");
+        assert_eq!(bridge.rows()[0].in_scope, current_row.in_scope);
     }
 
     #[test]

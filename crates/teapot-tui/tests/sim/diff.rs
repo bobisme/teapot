@@ -31,6 +31,7 @@ use super::support::{LARGE, SMALL, assert_snapshot, done};
 struct Engine {
     calls: Arc<Mutex<Vec<Call>>>,
     diff: Arc<Mutex<Option<Value>>>,
+    original_diff: Arc<Mutex<Option<Value>>>,
 }
 
 impl Engine {
@@ -57,13 +58,17 @@ impl CommandClient for Engine {
     ) -> Result<Envelope, CommandError> {
         self.calls.lock().expect("lock").push(call.clone());
         match call.command.as_str() {
-            "flows.diff" => self
-                .diff
-                .lock()
-                .expect("lock")
-                .clone()
-                .map(|value| Envelope { value, ..done() })
-                .ok_or_else(|| CommandError::system("no-flow", "no such flow")),
+            "flows.diff" => {
+                let original = if call.args["original"] == true {
+                    self.original_diff.lock().expect("lock").clone()
+                } else {
+                    None
+                };
+                original
+                    .or_else(|| self.diff.lock().expect("lock").clone())
+                    .map(|value| Envelope { value, ..done() })
+                    .ok_or_else(|| CommandError::system("no-flow", "no such flow"))
+            }
             _ => Err(CommandError::system("not-faked", "not faked")),
         }
     }
@@ -203,7 +208,7 @@ fn a_json_value_change_is_shown_by_path_in_colour() {
     );
     let mut sim = open_diff(&engine, &a, &b);
     let calls = engine.diffs();
-    assert_eq!(calls.len(), 1, "one flows.diff call");
+    assert_eq!(calls.len(), 2, "one call for each form");
     assert_eq!(calls[0].args["a"], "1");
     assert_eq!(calls[0].args["b"], "2");
     assert_eq!(sim.model().overlays().top(), Some("diff"));
@@ -325,7 +330,7 @@ fn capital_d_compares_a_replay_with_its_parent() {
     assert_eq!(sim.model().selected_flow(), Some(2));
     sim.key(Key::char('D'));
     let calls = engine.diffs();
-    assert_eq!(calls.len(), 1);
+    assert_eq!(calls.len(), 2);
     assert_eq!(
         (calls[0].args["a"].as_str(), calls[0].args["b"].as_str()),
         (Some("1"), Some("2"))
@@ -336,7 +341,7 @@ fn capital_d_compares_a_replay_with_its_parent() {
     // `d` with nothing marked does the same.
     sim.key(Key::new(KeyCode::Esc));
     sim.key(Key::char('d'));
-    assert_eq!(engine.diffs().len(), 2);
+    assert_eq!(engine.diffs().len(), 4);
 }
 
 #[test]
@@ -430,8 +435,10 @@ fn a_diff_of_an_edited_flow_says_the_request_is_as_sent_upstream() {
     reply["request_form"] = json!("sent");
     reply["a_edited"] = json!(true);
     reply["b_edited"] = json!(false);
+    reply["a_request_representation"] = json!("logical_checked");
+    reply["b_request_representation"] = json!("client_received");
     reply["request_note"] = json!(
-        "requests as sent upstream; flow 1 was edited and the client's original differs: teapot flows diff 1 2 --original"
+        "flow 1 uses the logical checked request (physical form unavailable); the other uses the client-received request: teapot flows diff 1 2 --original"
     );
     *engine.diff.lock().expect("lock") = Some(reply);
     let (mut sim, _feed) = app_with(&engine, None);
@@ -439,10 +446,96 @@ fn a_diff_of_an_edited_flow_says_the_request_is_as_sent_upstream() {
     sim.key(Key::char('d'));
     let screen = sim.screen(LARGE.0, LARGE.1);
     assert!(
-        screen.contains("requests as sent upstream"),
+        screen.contains("logical checked request"),
         "{}",
         screen.text()
     );
     assert!(screen.contains("--original"), "{}", screen.text());
     assert_snapshot("diff_edited_flow_as_sent", &screen);
+}
+
+#[test]
+fn a_diff_labels_a_parsed_rebuilt_response_as_non_physical() {
+    let engine = Engine::default();
+    let a = flow(1, BASE, 500, JSON, json_body(r#"{"error":"old"}"#));
+    let b = flow(2, BASE, 200, JSON, json_body(r#"{"ok":true}"#));
+    let mut reply = reply(&a, &b);
+    reply["a_response_representation"] = json!("parsed_rebuilt");
+    reply["b_response_representation"] = json!("physical_upstream");
+    reply["response_note"] =
+        json!("flow 1 uses a parsed/rebuilt response (physical origin response unavailable)");
+    *engine.diff.lock().expect("lock") = Some(reply);
+    let (mut sim, _feed) = app_with(&engine, None);
+    mark_first(&mut sim);
+    sim.key(Key::char('d'));
+    let text = sim.screen(LARGE.0, LARGE.1).text();
+    assert!(text.contains("parsed/rebuilt response"), "{text}");
+    assert!(
+        text.contains("physical origin response unavailable"),
+        "{text}"
+    );
+}
+
+#[test]
+fn u_switches_between_real_sent_and_original_diff_models() {
+    let engine = Engine::default();
+    let mut sent = flow(1, BASE, 200, JSON, None);
+    sent.request.headers = std::iter::once(("Host", "sent.example")).collect();
+    let mut original = sent.clone();
+    original.request.headers = std::iter::once(("Host", "original.example")).collect();
+    let other = flow(2, BASE, 200, JSON, None);
+    let mut sent_reply = reply(&sent, &other);
+    sent_reply["request_form"] = json!("sent");
+    sent_reply["a_edited"] = json!(true);
+    sent_reply["b_edited"] = json!(false);
+    sent_reply["a_request_representation"] = json!("physical_upstream");
+    sent_reply["b_request_representation"] = json!("client_received");
+    sent_reply["request_note"] = json!("requests use the physical upstream request");
+    let mut original_reply = reply(&original, &other);
+    original_reply["request_form"] = json!("original");
+    original_reply["a_request_representation"] = json!("client_received");
+    original_reply["b_request_representation"] = json!("client_received");
+    original_reply["request_note"] = json!("client-received requests");
+    *engine.diff.lock().expect("lock") = Some(sent_reply);
+    *engine.original_diff.lock().expect("lock") = Some(original_reply);
+    let (mut sim, _feed) = app_with(&engine, None);
+    mark_first(&mut sim);
+    sim.key(Key::char('d'));
+    let screen = sim.screen(LARGE.0, LARGE.1);
+    assert!(screen.contains("sent.example"));
+    assert!(screen.contains("mixed request forms"));
+    sim.key(Key::char('u'));
+    let screen = sim.screen(LARGE.0, LARGE.1);
+    assert!(screen.contains("original.example"), "{}", screen.text());
+    assert!(screen.contains("client-received requests"));
+    assert!(screen.contains("client requests"));
+    assert_snapshot("diff_edited_flow_original", &screen);
+    let small = sim.screen(SMALL.0, SMALL.1);
+    assert!(small.contains("client requests"), "{}", small.text());
+    assert!(small.contains("u request form"), "{}", small.text());
+    assert_snapshot("diff_edited_flow_original_80x24", &small);
+    sim.key(Key::char('u'));
+    assert!(sim.screen(LARGE.0, LARGE.1).contains("sent.example"));
+    let calls = engine.diffs();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].args["original"], false);
+    assert_eq!(calls[1].args["original"], true);
+}
+
+#[test]
+fn a_diff_with_no_sent_forms_labels_the_client_requests() {
+    let engine = Engine::default();
+    let a = flow(1, BASE, 200, JSON, None);
+    let b = flow(2, BASE, 200, JSON, None);
+    let mut value = reply(&a, &b);
+    value["request_form"] = json!("sent");
+    value["a_edited"] = json!(false);
+    value["b_edited"] = json!(false);
+    *engine.diff.lock().expect("lock") = Some(value);
+    let (mut sim, _feed) = app_with(&engine, None);
+    mark_first(&mut sim);
+    sim.key(Key::char('d'));
+    let screen = sim.screen(LARGE.0, LARGE.1);
+    assert!(screen.contains("client requests"), "{}", screen.text());
+    assert!(!screen.contains("sent requests"));
 }

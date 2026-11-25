@@ -17,10 +17,12 @@
 //! pass's `requests` ceiling (the footer says so before the key is pressed);
 //! each send is a new flow whose parent is the edited one.
 //!
-//! The footer also names where the send goes (bn-19hu, the engine's rule):
+//! The title also names where the send goes (bn-19hu, the engine's rule):
 //! the flow's destination, unless the request line is edited to an
 //! absolute-form target naming another (`POST http://other:8080/x`), which
-//! moves it there. An edited `Host` alone changes only the header.
+//! moves it there. If Host still names the original destination, it is updated
+//! to match the new target when sent; an explicitly edited Host is preserved.
+//! An edited `Host` alone changes only the header.
 //!
 //! - **Out of scope** (an empty scope too): the refusal opens the dialog
 //!   "Add <host> to scope and send?" ([`scope::offer_add_and_send`]). Yes
@@ -90,7 +92,7 @@ use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::json;
-use teapot_api::commands::flows::{FlowDetail, FlowRow, MAX_SHOW_BODY};
+use teapot_api::commands::flows::{FlowDetail, FlowRow, MAX_SHOW_BODY, RequestRepresentation};
 use teapot_api::commands::flows_replay::FlowReplayed;
 use teapot_api::registry::CommandError;
 use teapot_core::flow::{Destination, Scheme};
@@ -171,8 +173,8 @@ pub enum NotEditable {
 /// whole.
 pub fn request_text(detail: &FlowDetail) -> Result<String, NotEditable> {
     let id = detail.id;
-    // bn-2u5o: an edited flow starts from the request as sent upstream (the
-    // one that got the response), each part only where it differs.
+    // bn-2u5o: an edited flow starts from its captured sent form, each part
+    // only where it differs. The representation is labelled separately.
     let sent = opens_as_sent(detail);
     let head = sent
         .then_some(detail.request_sent_head.as_deref())
@@ -188,7 +190,13 @@ pub fn request_text(detail: &FlowDetail) -> Result<String, NotEditable> {
     let body = match body_info {
         None => "",
         Some(info) if info.binary => return Err(NotEditable::Binary(id)),
-        Some(info) if info.captured == 0 && info.observed.unwrap_or(0) == 0 => "",
+        Some(info)
+            if info.captured == 0
+                && info.observed.unwrap_or(0) == 0
+                && (info.whole || info.kind == "none") =>
+        {
+            ""
+        }
         Some(info) if !info.whole => {
             return Err(NotEditable::Partial {
                 id,
@@ -221,9 +229,9 @@ pub fn request_text(detail: &FlowDetail) -> Result<String, NotEditable> {
     Ok(text)
 }
 
-/// Whether the editor opens `detail` as the request was sent upstream: the
-/// flow was edited (a stage changed its content or destination) and the
-/// message has a sent form.
+/// Whether the editor opens `detail` as the captured sent request: the flow
+/// was edited (a stage changed its content or destination) and the message
+/// has a sent form.
 #[must_use]
 pub fn opens_as_sent(detail: &FlowDetail) -> bool {
     let edited = detail
@@ -592,8 +600,10 @@ struct Session {
     flow: u64,
     /// Where its request went (`flows show`'s URL).
     url: String,
-    /// Whether it opened the request as sent upstream (the flow was edited).
+    /// Whether it opened the captured sent request (the flow was edited).
     opened_sent: bool,
+    /// What relationship that sent form has to physical upstream bytes.
+    opened_representation: RequestRepresentation,
     /// The flow's destination (`scheme://host:port`, from its row): where
     /// a send goes unless the text's target names another (bn-19hu).
     destination: Option<Destination>,
@@ -808,11 +818,17 @@ impl Session {
             ),
         )];
         if self.opened_sent {
+            let form = match self.opened_representation {
+                RequestRepresentation::PhysicalUpstream => "physical upstream request",
+                RequestRepresentation::LogicalChecked => {
+                    "logical checked request; physical upstream form unavailable"
+                }
+                _ => "captured sent request; physical upstream form unknown",
+            };
             self.banner.push((
                 Role::Warning,
                 format!(
-                    "Opened as sent upstream; the client's original differs (message view, u: teapot flows show {} --json)",
-                    self.flow
+                    "Opened the {form}; the client-received original differs (message view, u: teapot flows show {} --json)", self.flow
                 ),
             ));
         }
@@ -864,6 +880,9 @@ impl Session {
             Arrival::Loaded(Ok(detail)) => {
                 self.url = detail.url.clone().unwrap_or_default();
                 self.opened_sent = opens_as_sent(&detail);
+                self.opened_representation = detail
+                    .request_sent_representation
+                    .unwrap_or(RequestRepresentation::Unknown);
                 match request_text(&detail) {
                     Ok(text) => {
                         self.text.set_text(&text);
@@ -1097,11 +1116,22 @@ impl Modal<Msg> for RequestEditor {
         let s = self.session.borrow();
         let area = screen.inset(1);
         surface.fill(area, Style::new());
-        let title = if s.url.is_empty() {
-            format!("Edit request #{}", s.flow)
-        } else {
-            format!("Edit request #{} · {}", s.flow, s.url)
-        };
+        let title = s.send_destination().map_or_else(
+            || {
+                if s.url.is_empty() {
+                    format!("Edit request #{}", s.flow)
+                } else {
+                    format!("Edit request #{} · {}", s.flow, s.url)
+                }
+            },
+            |destination| {
+                format!(
+                    "Edit request #{} · to {}",
+                    s.flow,
+                    origin_text(&destination)
+                )
+            },
+        );
         let title: String = escaped(&title, Role::Header)
             .iter()
             .map(|span| span.text.to_string())
@@ -1154,7 +1184,10 @@ impl Modal<Msg> for RequestEditor {
         // bn-31vi: the session selector sits in the rule: what a send goes as.
         let mut rule = vec![Span::role("── session: ", Role::Border)];
         rule.extend(escaped(&s.session_label(), Role::Accent));
-        rule.push(Span::role(" ", Role::Border));
+        rule.push(Span::role(
+            " · destination: use absolute URL ",
+            Role::Border,
+        ));
         let used: usize = rule.iter().map(Span::width).sum();
         rule.push(Span::role(
             "─".repeat(usize::from(body.width).saturating_sub(used)),
@@ -1209,6 +1242,17 @@ fn origin_text(d: &Destination) -> String {
     }
 }
 
+fn host_values(text: &str) -> Vec<&str> {
+    text.lines()
+        .skip(1)
+        .take_while(|line| !line.trim_end_matches('\r').is_empty())
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("host").then(|| value.trim())
+        })
+        .collect()
+}
+
 impl Session {
     /// Where a send of the text now in the editor goes: the engine's rule
     /// (`Destination::retargeted`, shared with `flows replay` and intercept
@@ -1222,14 +1266,55 @@ impl Session {
     }
 }
 
+/// Keep an unedited Host in step when the request target moves. An explicitly
+/// edited or ambiguous Host is left alone for the engine to validate.
+pub(crate) fn retarget_host(original: &str, text: &str, current: &Destination) -> String {
+    let Some(to) = Destination::retargeted(target_of(original), target_of(text)) else {
+        return text.to_owned();
+    };
+    if &to == current {
+        return text.to_owned();
+    }
+    let before = host_values(original);
+    let after = host_values(text);
+    if before.len() != 1
+        || after.len() != 1
+        || before[0] != after[0]
+        || Destination::of_authority(before[0].as_bytes(), current.scheme).as_ref() != Some(current)
+    {
+        return text.to_owned();
+    }
+    let authority = if to.host.contains(':') {
+        format!("[{}]:{}", to.host, to.port)
+    } else {
+        format!("{}:{}", to.host, to.port)
+    };
+    let mut head = true;
+    let mut result = String::new();
+    for line in text.split_inclusive('\n') {
+        let bare = line.trim_end_matches(['\r', '\n']);
+        if bare.is_empty() {
+            head = false;
+        }
+        if head
+            && bare
+                .split_once(':')
+                .is_some_and(|(n, _)| n.eq_ignore_ascii_case("host"))
+        {
+            let ending = &line[bare.len()..];
+            let _ = write!(result, "Host: {authority}{ending}");
+        } else {
+            result.push_str(line);
+        }
+    }
+    result
+}
+
 fn draw_footer(surface: &mut Surface<'_, '_>, area: Rect, s: &Session) {
     let mut spans = Vec::new();
-    let to = s.send_destination();
     for (chord, hint) in &s.footer {
         let hint = if *hint == "send" {
-            let cost = format!("send ({UNITS_PER_SEND} unit)");
-            to.as_ref()
-                .map_or_else(|| cost.clone(), |d| format!("{cost} to {}", origin_text(d)))
+            format!("send ({UNITS_PER_SEND} unit)")
         } else {
             (*hint).to_owned()
         };
@@ -1307,6 +1392,7 @@ pub fn open(app: &mut App) -> Cmd<Msg> {
         flow,
         url: String::new(),
         opened_sent: false,
+        opened_representation: RequestRepresentation::Unknown,
         destination: app.selected_row().and_then(|row| row_destination(&row)),
         original: None,
         failure: None,
@@ -1378,7 +1464,11 @@ pub fn send(_app: &mut App) -> Cmd<Msg> {
         return Cmd::None;
     }
     s.pending = None;
-    let text = s.text.text();
+    let mut text = s.text.text();
+    if let (Some(original), Some(destination)) = (&s.original, &s.destination) {
+        text = retarget_host(original, &text, destination);
+        s.text.set_text(&text);
+    }
     s.start_send(text)
 }
 
@@ -1492,6 +1582,27 @@ pub fn open_help(app: &mut App) -> Cmd<Msg> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retarget_updates_only_an_unchanged_matching_host() {
+        let current = Destination::of_absolute_target(b"https://a.test:443/")
+            .expect("absolute fixture target");
+        let original = "GET /x HTTP/1.1\r\nHost: a.test\r\n\r\nbody";
+        let same = original.replace("/x", "https://a.test/x");
+        assert_eq!(retarget_host(original, &same, &current), same);
+        let moved = original.replace("/x", "https://b.test:8443/x");
+        assert!(retarget_host(original, &moved, &current).contains("Host: b.test:8443\r\n"));
+        let custom = moved.replace("Host: a.test", "Host: other.test");
+        assert_eq!(retarget_host(original, &custom, &current), custom);
+        let duplicate = format!(
+            "{}\r\nHost: a.test\r\n\r\n",
+            moved
+                .split("\r\n\r\n")
+                .next()
+                .expect("request fixture has a head")
+        );
+        assert_eq!(retarget_host(original, &duplicate, &current), duplicate);
+    }
 
     fn detail(head: &str, body: Option<&str>, info: Option<&serde_json::Value>) -> FlowDetail {
         serde_json::from_value(json!({

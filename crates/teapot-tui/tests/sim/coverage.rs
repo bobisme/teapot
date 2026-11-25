@@ -168,6 +168,7 @@ fn detail() -> Value {
             "rest": null,
         },
         "response_head": format!("HTTP/1.1 200 OK\nContent-Type: application/json\nContent-Length: {}\nServer: origin\nCache-Control: no-store", BODY.len()),
+        "response_representation": "physical_upstream",
         "response_body": BODY,
         "response_body_info": body_info(BODY.len()),
     })

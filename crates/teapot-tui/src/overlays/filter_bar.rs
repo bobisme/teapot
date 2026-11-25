@@ -488,6 +488,9 @@ fn take_inbox(app: &mut App) -> bool {
         }
         if let Some(outcome) = outcome {
             s.query = Query::Idle;
+            if outcome.generation != app.filter.latest.load(Ordering::SeqCst) {
+                return any;
+            }
             for host in &outcome.hosts {
                 s.seen.insert(ValueField::Host, host);
             }
@@ -545,6 +548,8 @@ fn start_query(app: &App, text: String) -> Cmd<Msg> {
     }
     let job = Job {
         client,
+        certified_source: app.certified_source(),
+        publish_preview: !app.has_tail_filter(),
         feed: app.bridge.feed(),
         capacity: app
             .bridge
@@ -578,6 +583,8 @@ fn ask_values(app: &App, field: ValueField) -> Cmd<Msg> {
 /// One filter query, run on a worker thread.
 struct Job {
     client: SharedClient,
+    certified_source: Option<Arc<crate::app::attach::CertifiedSource>>,
+    publish_preview: bool,
     feed: Feed,
     capacity: usize,
     latest: Arc<AtomicU64>,
@@ -639,6 +646,39 @@ impl Job {
         &self,
         hosts: &mut BTreeSet<String>,
     ) -> Result<Option<(FlowCount, FlowCount, usize)>, CommandError> {
+        if let Some(source) = &self.certified_source
+            && let Some(ticket) = source.fenced_ticket(std::time::Duration::from_millis(200))
+            && let Some(selected) = crate::bridge::certified_filter::narrow(
+                self.terms().first().map_or("", String::as_str),
+                &ticket.rows,
+            )
+        {
+            if self.superseded() {
+                return Ok(None);
+            }
+            for row in &selected {
+                if let Some(host) = &row.host
+                    && hosts.len() < MAX_VALUES
+                {
+                    hosts.insert(host.clone());
+                }
+            }
+            let count = |n: usize| {
+                let n = u64::try_from(n).unwrap_or(u64::MAX);
+                FlowCount {
+                    matched: n,
+                    at_most: n,
+                    complete: true,
+                }
+            };
+            // The tail loader performs the guarded view publication after it
+            // subscribes, and reconciles changes through its own fence.
+            return Ok(Some((
+                count(selected.len()),
+                count(ticket.rows.len()),
+                selected.len().min(self.capacity),
+            )));
+        }
         let matched = self.count(self.terms())?;
         let total = if self.terms().is_empty() {
             matched
@@ -683,7 +723,11 @@ impl Job {
         // Pages are newest first; the store is oldest first.
         rows.reverse();
         let loaded = rows.len();
-        self.feed.replace(rows);
+        // Attached views publish through the generation-guarded tail loader;
+        // a superseded preview must not overwrite that view.
+        if self.publish_preview {
+            self.feed.replace(rows);
+        }
         Ok(Some((matched, total, loaded)))
     }
 }
@@ -1028,6 +1072,8 @@ mod tests {
                 latest: Arc::clone(&latest),
                 pages: Arc::clone(&pages),
             }),
+            certified_source: None,
+            publish_preview: true,
             feed,
             capacity: 10_000,
             latest,

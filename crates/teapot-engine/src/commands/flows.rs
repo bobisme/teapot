@@ -68,8 +68,8 @@ use teapot_api::commands::flows::{
     BodyInfo, DEFAULT_EXPORT_LIMIT, DEFAULT_LIST_LIMIT, DEFAULT_MAX_BODY, ExportFormat, ExportPart,
     ExportResult, FlowCount, FlowDetail, FlowRow, FlowsExport, FlowsExportArgs, FlowsList,
     FlowsListArgs, FlowsListed, FlowsShow, FlowsShowArgs, FlowsTail, FlowsTailArgs,
-    MAX_EXPORT_LIMIT, MAX_LIST_LIMIT, MAX_SHOW_BODY, Order, Part, SortBy, TailEnd, TailGap,
-    TailIntercept, TailItem, TailLead,
+    MAX_EXPORT_LIMIT, MAX_LIST_LIMIT, MAX_SHOW_BODY, Order, Part, RequestRepresentation,
+    ResponseRepresentation, SortBy, TailEnd, TailGap, TailIntercept, TailItem, TailLead,
 };
 use teapot_api::registry::{
     Advice, AdviceLevel, CommandError, Handler, Items, Reply, StreamHandler, reason,
@@ -1239,8 +1239,15 @@ fn summary_detail(flow: &Flow, id: FlowId, selector: Selector) -> FlowDetail {
         response_body: None,
         response_body_base64: None,
         response_body_info: None,
+        response_representation: flow
+            .response
+            .as_ref()
+            .map_or(ResponseRepresentation::Unknown, |_| {
+                flow.connection.response_representation()
+            }),
         provenance: Some(flow.provenance.as_str().to_owned()),
         request_sent_head: None,
+        request_sent_representation: None,
         request_sent_body: None,
         request_sent_body_base64: None,
         request_sent_body_info: None,
@@ -1279,10 +1286,10 @@ fn check_max_body(args: &FlowsShowArgs) -> Result<(), CommandError> {
     Ok(())
 }
 
-/// The forms `flows show` adds for what teapot wrote (bn-2un): the request
-/// as sent upstream and the response as sent to the client, each part only
-/// where it differs from what was received. Adds to `advice`; returns
-/// whether a head was cut.
+/// The sent forms `flows show` adds (bn-2un). An alternate transport's
+/// request is the logical checked form, not a claim about physical bytes.
+/// Each part is included only where it differs from what was received. Adds
+/// to `advice`; returns whether a head was cut.
 fn sent_forms(
     reader: &FlowReader,
     flow: &Flow,
@@ -1303,6 +1310,11 @@ fn sent_forms(
     let want_response = !matches!(args.part, Part::Request);
     let mut head_cut = false;
     if want_request && let Some(sent) = &flow.request_sent {
+        detail.request_sent_representation = Some(if flow.connection.upstream_request_rebuilt {
+            RequestRepresentation::LogicalChecked
+        } else {
+            RequestRepresentation::PhysicalUpstream
+        });
         if heads {
             let head = request_head_text(
                 flow,
@@ -1314,6 +1326,13 @@ fn sent_forms(
             if detail.request_head.as_ref() != Some(&head) {
                 detail.request_sent_head = Some(head);
             }
+        }
+        // Missing capture is not proof of removal, even on a final flow.
+        if bodies && sent.body.is_none() && flow.request.body.is_some() {
+            let mut info = absent_body(flow, id, MessageKind::RequestSent).info;
+            "unknown".clone_into(&mut info.kind);
+            info.omitted = Some("sent body unavailable: capture did not record it".to_owned());
+            detail.request_sent_body_info = Some(info);
         }
         if bodies
             && let Some(body) = &sent.body
@@ -1403,12 +1422,44 @@ fn same_body(received: Option<&Body>, sent: &Body) -> bool {
 /// again a flow whose outcome is unknown (bn-32pm).
 fn changed_advice(detail: &FlowDetail, id: FlowId, advice: &mut Vec<Advice>) {
     advice.extend(not_sent_again(detail));
+    match detail.response_representation {
+        ResponseRepresentation::ParsedRebuilt => advice.push(Advice::new(
+            AdviceLevel::Warn,
+            "response-parsed-rebuilt",
+            format!(
+                "flow {id}: `response_head` and `response_body` are a parsed/rebuilt logical response; the alternate transport did not expose the physical origin response"
+            ),
+        )),
+        ResponseRepresentation::Unknown
+            if detail.response_head.is_some() || detail.response_body_info.is_some() =>
+        {
+            advice.push(Advice::new(
+                AdviceLevel::Warn,
+                "response-representation-unknown",
+                format!(
+                    "flow {id}: whether `response_head` and `response_body` are physical origin evidence is unknown"
+                ),
+            ));
+        }
+        ResponseRepresentation::Unknown
+        | ResponseRepresentation::PhysicalUpstream
+        | ResponseRepresentation::ClientSent => {}
+    }
     if detail.request_sent_body_info.is_some() || detail.request_sent_head.is_some() {
+        let sent = match detail.request_sent_representation {
+            Some(RequestRepresentation::PhysicalUpstream) => {
+                "physical upstream bytes captured from the connection"
+            }
+            Some(RequestRepresentation::LogicalChecked) => {
+                "the logical checked request; its physical upstream representation is unavailable"
+            }
+            _ => "a captured sent form; its physical upstream representation is unknown",
+        };
         advice.push(Advice::new(
             AdviceLevel::Info,
             "request-changed",
             format!(
-                "flow {id}: a rule or script changed the request before teapot sent it: `request_sent_head` and `request_sent_body` are what the server received (when they differ), `request_head` and `request_body` what the client sent"
+                "flow {id}: a rule or script changed the request before teapot sent it: `request_sent_head` and `request_sent_body` are {sent} (when they differ), `request_head` and `request_body` are the client-received form"
             ),
         ));
     }
@@ -1417,7 +1468,7 @@ fn changed_advice(detail: &FlowDetail, id: FlowId, advice: &mut Vec<Advice>) {
             AdviceLevel::Info,
             "response-changed",
             format!(
-                "flow {id}: a rule or script changed the response before teapot passed it on: `response_sent_head` and `response_sent_body` are what the client received (when they differ), `response_head` and `response_body` what the server sent"
+                "flow {id}: a rule or script changed the response before teapot passed it on: `response_sent_head` and `response_sent_body` are what the client received (when they differ), `response_head` and `response_body` are the captured upstream form qualified by `response_representation`"
             ),
         ));
     }

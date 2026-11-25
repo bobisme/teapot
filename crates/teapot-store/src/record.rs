@@ -83,7 +83,8 @@ pub enum MessageKind {
     Request,
     /// The request as written upstream.
     RequestSent,
-    /// The response as received from the server.
+    /// The captured upstream response. Connection facts say whether it is
+    /// physical origin evidence or a parsed/rebuilt logical form.
     Response,
     /// The response as written to the client.
     ResponseSent,

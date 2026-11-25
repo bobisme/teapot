@@ -285,6 +285,13 @@ fn edit_host(sim: &mut Simulator<App>, host: &str) {
     sim.type_text(&format!("Host: {host}"));
 }
 
+/// Replaces the first request line with one targeting an absolute URL.
+fn edit_target(sim: &mut Simulator<App>, url: &str) {
+    sim.key(key(KeyCode::Home));
+    sim.key(Key::ctrl('k'));
+    sim.type_text(&format!("POST {url} HTTP/1.1"));
+}
+
 #[test]
 fn a_paused_flow_is_a_toast_and_the_header_count_and_i_lists_it() {
     let fake = Fake::new();
@@ -349,7 +356,7 @@ fn a_dirty_that_changes_the_intercepted_flows_reads_the_queue_again() {
 }
 
 #[test]
-fn enter_opens_the_editor_and_a_content_edit_shows_no_cost_and_a_new_host_one_unit() {
+fn editor_shows_no_cost_for_a_host_edit_and_one_unit_for_a_new_destination() {
     let fake = Fake::new();
     let (mut sim, _feed) = fake_app(&fake);
     sim.key(Key::char('i'));
@@ -383,9 +390,17 @@ fn enter_opens_the_editor_and_a_content_edit_shows_no_cost_and_a_new_host_one_un
         &sim.screen(SMALL.0, SMALL.1),
     );
 
-    // An edit of the destination: one unit.
+    // A Host-only edit changes content and leaves the destination alone.
     sim.key(Key::ctrl('r'));
     edit_host(&mut sim, "api.example.test");
+    assert_eq!(
+        intercept::handle(sim.model()).editor_cost(),
+        Some(Cost::Content)
+    );
+
+    // An absolute target naming another destination costs one unit.
+    sim.key(Key::ctrl('r'));
+    edit_target(&mut sim, "http://api.example.test/v1/orders");
     assert_eq!(
         intercept::handle(sim.model()).editor_cost(),
         Some(Cost::Destination)
@@ -410,6 +425,22 @@ fn enter_opens_the_editor_and_a_content_edit_shows_no_cost_and_a_new_host_one_un
     sim.key(key(KeyCode::Esc));
     assert_eq!(top(&sim), Some("intercept"));
     assert_eq!(fake.calls("intercept.queue.resume"), []);
+}
+
+#[test]
+fn an_absolute_target_retargets_an_unchanged_host_when_forwarded() {
+    let fake = Fake::new();
+    let (mut sim, _feed) = fake_app(&fake);
+    sim.key(Key::char('i'));
+    sim.key(key(KeyCode::Enter));
+    edit_target(&mut sim, "http://api.example.test/v1/orders");
+    sim.key(Key::ctrl('s'));
+    let calls = fake.calls("intercept.queue.resume");
+    assert_eq!(calls.len(), 2, "dry run and forward");
+    let sent = calls[1].args["request"].as_str().expect("edited request");
+    assert!(sent.starts_with("POST http://api.example.test/v1/orders HTTP/1.1"));
+    assert!(sent.contains("Host: api.example.test:80"));
+    assert_eq!(calls[0].args["request"], calls[1].args["request"]);
 }
 
 #[test]
@@ -470,7 +501,7 @@ fn an_out_of_scope_edit_opens_the_scope_dialog_and_escape_leaves_it_paused() {
     .with_fix("teapot scope add evil.test")));
     sim.key(Key::char('i'));
     sim.key(key(KeyCode::Enter));
-    edit_host(&mut sim, "evil.test");
+    edit_target(&mut sim, "http://evil.test/v1/orders");
     sim.key(Key::ctrl('s'));
     assert_eq!(top(&sim), Some("scope"));
     let text = sim.screen(LARGE.0, LARGE.1).text();

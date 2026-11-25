@@ -618,6 +618,11 @@ pub const TOPICS: &[Topic] = &[
                 "Or capture the next login you make through the proxy (needs a running engine)",
                 "teapot sessions capture carol --wait --timeout 300",
             ),
+            // bn-2m4t: manual browser clearance revocation.
+            step(
+                "Drop a browser clearance when you want the exact host to challenge again",
+                "teapot clearances drop app.example.test",
+            ),
             // bn-4rt6: sessions create|list|show|use|remove.
             step(
                 "Or store a login you have as a file: the value comes from the file, and its headers go only to the origin named",

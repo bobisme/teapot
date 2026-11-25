@@ -7,8 +7,9 @@
 //! its [`Outcome`] says whether the server's answer is known:
 //!
 //! - [`Outcome::Complete`]: the whole response was read.
-//! - [`Outcome::Unknown`]: bytes were written but no complete response came
-//!   (timeout, connection lost, a response that cannot be read). The flow
+//! - [`Outcome::Unknown`]: bytes were written, or an alternate transport may
+//!   have emitted the rebuilt request with an unknown physical byte count,
+//!   but no complete response came (timeout, connection lost, a response that cannot be read). The flow
 //!   ends `interrupted` (or `malformed`) with the tag [`OUTCOME_UNKNOWN_TAG`].
 //!   The server may have acted on the request, so it is never sent again
 //!   automatically.
@@ -34,21 +35,58 @@ use crate::stop::Interruption;
 use crate::upstream::connector::{ConnectError, ConnectErrorKind};
 use crate::upstream::egress::EGRESS_BLOCKED;
 
-/// The tag on a flow whose request was written but whose answer is not
-/// known (module docs).
+/// The tag on a flow whose request was written or may have been emitted but
+/// whose answer is not known (module docs).
 pub const OUTCOME_UNKNOWN_TAG: &str = "outcome-unknown";
+
+/// The physical request was rebuilt by an alternate upstream whose
+/// serializer does not expose the emitted representation or byte count.
+///
+/// `request_sent` retains the logical request fields but no raw wire head.
+pub const WIRE_UNKNOWN_TAG: &str = "request-sent-wire-unknown";
+
+/// Describes physical request-byte evidence without turning an unknown count
+/// into a false zero-byte claim.
+#[must_use]
+pub fn physical_sent_description(sent_bytes: u64, sent_bytes_known: bool) -> String {
+    if sent_bytes_known {
+        format!("{sent_bytes} bytes written")
+    } else {
+        "physical byte count unknown".to_owned()
+    }
+}
+
+/// Truthful sentence fragment for a request whose serializer may not expose
+/// its physical representation. The logical rebuilt request is not itself a
+/// byte witness.
+#[must_use]
+pub fn physical_emission_description(
+    subject: &str,
+    sent_bytes: u64,
+    sent_bytes_known: bool,
+) -> String {
+    if sent_bytes_known {
+        format!("{subject} was written ({sent_bytes} bytes written)")
+    } else {
+        format!(
+            "{subject} may have been emitted by the alternate transport (physical byte count unknown)"
+        )
+    }
+}
 
 /// bn-ubh3: the tag on the flow of a raced request that was held and never
 /// completed ([`Outcome::Withheld`]).
 pub const RACE_WITHHELD_TAG: &str = "race-withheld";
 
-/// How one request ended, once bytes were written (module docs).
+/// How one request ended once bytes were written or alternate dispatch may
+/// have emitted it (module docs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "outcome", rename_all = "kebab-case")]
 pub enum Outcome {
     /// The whole response was read.
     Complete,
-    /// The request was written, in whole or in part, and no complete
+    /// The request was written in whole or part, or an alternate transport
+    /// may have emitted it without an exact physical count, and no complete
     /// response came. Never retried.
     Unknown {
         /// What happened, in words.
@@ -56,7 +94,8 @@ pub enum Outcome {
     },
     /// A stop cut the send. Never retried.
     Stopped {
-        /// The stop, and the bytes written before it.
+        /// The stop, including exact bytes when known or explicit unknown
+        /// physical-byte evidence for an alternate transport.
         interruption: Interruption,
     },
 }
@@ -101,8 +140,15 @@ pub struct Hop {
     /// Response body bytes read (decoded of chunk framing), when a response
     /// head arrived.
     pub length: Option<u64>,
-    /// Request bytes written.
+    /// Physical request bytes known to have been written. This is zero when
+    /// [`WIRE_UNKNOWN_TAG`] says the alternate upstream emitted a rebuilt
+    /// request whose physical byte count is not observable; zero is not then
+    /// a claim that nothing was sent.
     pub sent_bytes: u64,
+    /// Whether [`Self::sent_bytes`] is an exact known physical count. False
+    /// for an alternate upstream that rebuilt the request without exposing
+    /// its emitted representation.
+    pub sent_bytes_known: bool,
     /// From the connection's start to the end of the exchange.
     #[serde(serialize_with = "millis")]
     pub elapsed: Duration,
@@ -444,6 +490,34 @@ impl std::error::Error for Outcome {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebuilt_request_does_not_turn_an_unknown_physical_count_into_zero() {
+        assert_eq!(
+            physical_sent_description(0, false),
+            "physical byte count unknown"
+        );
+        assert_eq!(physical_sent_description(17, true), "17 bytes written");
+        let emission = physical_emission_description("the request", 0, false);
+        assert!(emission.contains("may have been emitted"), "{emission}");
+        assert!(
+            emission.contains("physical byte count unknown"),
+            "{emission}"
+        );
+        assert!(!emission.contains("was written"), "{emission}");
+        assert!(!emission.contains("0 bytes"), "{emission}");
+        assert_eq!(
+            physical_emission_description("the request", 17, true),
+            "the request was written (17 bytes written)"
+        );
+        let outcome = Outcome::Unknown {
+            reason: "alternate dispatch may have acted".to_owned(),
+        };
+        assert!(
+            outcome.stored_error(false).contains("not sent again"),
+            "wire-unknown calls must not promise an automatic retry"
+        );
+    }
 
     #[test]
     fn replay_reports_demo_backend_refusal_ahead_of_earlier_candidate_refusal() {

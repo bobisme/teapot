@@ -95,6 +95,7 @@ pub struct Cdp {
     writer: Option<PipeWriter>,
     rx: Receiver<Result<Value, CdpError>>,
     events: VecDeque<Value>,
+    capture_capability: Option<(String, Duration)>,
     next_id: u64,
     clock: SharedClock,
     reader: Option<JoinHandle<()>>,
@@ -122,6 +123,7 @@ impl Cdp {
             writer: Some(writer),
             rx,
             events: VecDeque::new(),
+            capture_capability: None,
             next_id: 0,
             clock,
             reader,
@@ -177,6 +179,41 @@ impl Cdp {
         self.events.push_back(event);
     }
 
+    fn is_attached_target(message: &Value) -> bool {
+        message.get("method").and_then(Value::as_str) == Some("Target.attachedToTarget")
+    }
+
+    fn prepare_attached_target(&mut self, message: &Value) -> Result<bool, CdpError> {
+        if !Self::is_attached_target(message) {
+            return Ok(false);
+        }
+        let Some((value, timeout)) = self.capture_capability.clone() else {
+            return Ok(false);
+        };
+        let session = message
+            .pointer("/params/sessionId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                CdpError::BadMessage("Target.attachedToTarget gave no sessionId".to_owned())
+            })?;
+        set_capture_capability(self, session, &value, timeout)?;
+        self.call(
+            "Runtime.runIfWaitingForDebugger",
+            &json!({}),
+            Some(session),
+            timeout,
+        )?;
+        Ok(true)
+    }
+
+    fn prepare_kept_targets(&mut self) -> Result<(), CdpError> {
+        while let Some(at) = self.events.iter().position(Self::is_attached_target) {
+            let message = self.events.remove(at).unwrap_or(Value::Null);
+            self.prepare_attached_target(&message)?;
+        }
+        Ok(())
+    }
+
     /// Sends a command and waits up to `timeout` for its result.
     ///
     /// # Errors
@@ -227,14 +264,18 @@ impl Cdp {
             m.get("method").and_then(Value::as_str) == Some(method)
                 && (session.is_none() || m.get("sessionId").and_then(Value::as_str) == session)
         };
-        if let Some(at) = self.events.iter().position(matches) {
-            return Ok(self.events.remove(at).unwrap_or(Value::Null));
-        }
         let deadline = self.clock.monotonic() + timeout;
         loop {
+            self.prepare_kept_targets()?;
+            if let Some(at) = self.events.iter().position(matches) {
+                return Ok(self.events.remove(at).unwrap_or(Value::Null));
+            }
             let message = self.recv(deadline, method)?;
             if matches(&message) {
                 return Ok(message);
+            }
+            if self.prepare_attached_target(&message)? {
+                continue;
             }
             if message.get("method").is_some() {
                 self.keep_event(message);
@@ -256,14 +297,48 @@ impl Cdp {
     /// [`CdpError::BadMessage`] for one message that was not JSON (the next
     /// call reads on) or one over [`MAX_MESSAGE`] (the pipe is then closed).
     pub fn next_message(&mut self, wait: Duration) -> Result<Option<Value>, CdpError> {
-        if let Some(event) = self.events.pop_front() {
-            return Ok(Some(event));
+        loop {
+            self.prepare_kept_targets()?;
+            if let Some(event) = self.events.pop_front() {
+                return Ok(Some(event));
+            }
+            match self.rx.recv_timeout(wait) {
+                Ok(Ok(message)) if self.prepare_attached_target(&message)? => {}
+                Ok(message) => return message.map(Some),
+                Err(RecvTimeoutError::Timeout) => return Ok(None),
+                Err(RecvTimeoutError::Disconnected) => return Err(CdpError::Closed),
+            }
         }
-        match self.rx.recv_timeout(wait) {
-            Ok(message) => message.map(Some),
-            Err(RecvTimeoutError::Timeout) => Ok(None),
-            Err(RecvTimeoutError::Disconnected) => Err(CdpError::Closed),
-        }
+    }
+
+    /// Pauses every future page target until the private capture capability
+    /// has been installed on it. This covers user-opened tabs and popups, not
+    /// only the initial tab teapot created.
+    ///
+    /// # Errors
+    ///
+    /// [`CdpError`] when Chromium cannot enable target auto-attachment.
+    pub fn enable_capture_for_new_targets(
+        &mut self,
+        value: &str,
+        timeout: Duration,
+    ) -> Result<(), CdpError> {
+        self.call(
+            "Target.setAutoAttach",
+            &json!({
+                "autoAttach": true,
+                "waitForDebuggerOnStart": true,
+                "flatten": true,
+                "filter": [
+                    {"type": "page", "exclude": false},
+                    {"exclude": true}
+                ]
+            }),
+            None,
+            timeout,
+        )?;
+        self.capture_capability = Some((value.to_owned(), timeout));
+        self.prepare_kept_targets()
     }
 
     /// Asks the browser to close (`Browser.close`), without waiting.
@@ -313,31 +388,81 @@ pub fn load_page(cdp: &mut Cdp, url: &str, timeout: Duration) -> Result<PageLoad
 ///
 /// [`CdpError`] when the session itself fails.
 pub fn open_page(cdp: &mut Cdp, timeout: Duration) -> Result<String, CdpError> {
-    let step = timeout;
     let target = cdp.call(
         "Target.createTarget",
         &json!({"url": "about:blank"}),
         None,
-        step,
+        timeout,
     )?;
     let target_id = target
         .get("targetId")
         .and_then(Value::as_str)
         .ok_or_else(|| CdpError::BadMessage("Target.createTarget gave no targetId".to_owned()))?
         .to_owned();
+    attach_page(cdp, &target_id, timeout)
+}
+
+fn attach_page(cdp: &mut Cdp, target_id: &str, timeout: Duration) -> Result<String, CdpError> {
     let attached = cdp.call(
         "Target.attachToTarget",
         &json!({"targetId": target_id, "flatten": true}),
         None,
-        step,
+        timeout,
     )?;
     let session = attached
         .get("sessionId")
         .and_then(Value::as_str)
         .ok_or_else(|| CdpError::BadMessage("Target.attachToTarget gave no sessionId".to_owned()))?
         .to_owned();
-    cdp.call("Page.enable", &json!({}), Some(&session), step)?;
+    cdp.call("Page.enable", &json!({}), Some(&session), timeout)?;
     Ok(session)
+}
+
+/// Attaches to the initial page Chromium opened from the fixed
+/// `about:blank` launch argument. A headed browser without an initial URL
+/// uses this target for the person's first navigation.
+///
+/// # Errors
+///
+/// [`CdpError`] when Chromium supplies no page target or attachment fails.
+pub fn attach_initial_page(cdp: &mut Cdp, timeout: Duration) -> Result<String, CdpError> {
+    let targets = cdp.call("Target.getTargets", &json!({}), None, timeout)?;
+    let target = targets
+        .get("targetInfos")
+        .and_then(Value::as_array)
+        .and_then(|targets| {
+            targets.iter().find(|target| {
+                target.get("type").and_then(Value::as_str) == Some("page")
+                    && target.get("url").and_then(Value::as_str) == Some("about:blank")
+            })
+        })
+        .and_then(|target| target.get("targetId"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| CdpError::BadMessage("Target.getTargets gave no blank page".to_owned()))?;
+    attach_page(cdp, target, timeout)
+}
+
+/// Installs the private proxy capability on one page before it navigates.
+/// The relay consumes `X-Teapot-Capture` before constructing the flow or
+/// serializing anything to the origin.
+///
+/// # Errors
+///
+/// [`CdpError`] when the browser refuses either Network command.
+pub fn set_capture_capability(
+    cdp: &mut Cdp,
+    session: &str,
+    value: &str,
+    timeout: Duration,
+) -> Result<(), CdpError> {
+    cdp.call("Network.enable", &json!({}), Some(session), timeout)?;
+    cdp.call(
+        "Network.setExtraHTTPHeaders",
+        &json!({"headers": {"X-Teapot-Capture": value}}),
+        Some(session),
+        timeout,
+    )?;
+    Ok(())
 }
 
 /// Navigates the tab of `session` to `url`, waits for the load event and
@@ -427,7 +552,7 @@ mod tests {
 
     /// A scripted browser on the other ends of the pipes: answers each
     /// command by method, and fires the load event after `Page.navigate`.
-    fn fake_browser(pipes: Pipes, nav_error: Option<&'static str>) -> JoinHandle<Vec<String>> {
+    fn fake_browser(pipes: Pipes, nav_error: Option<&'static str>) -> JoinHandle<Vec<Value>> {
         let Pipes {
             child_commands,
             mut child_messages,
@@ -444,11 +569,14 @@ mod tests {
                 raw.pop();
                 let msg: Value = serde_json::from_slice(&raw).expect("json");
                 let method = msg["method"].as_str().expect("method").to_owned();
-                seen.push(method.clone());
+                seen.push(msg.clone());
                 let id = msg["id"].clone();
                 let session = msg.get("sessionId").cloned();
                 let mut out = Vec::new();
                 let result = match method.as_str() {
+                    "Target.getTargets" => json!({"targetInfos": [{
+                        "targetId": "T0", "type": "page", "url": "about:blank"
+                    }]}),
                     "Target.createTarget" => json!({"targetId": "T1"}),
                     "Target.attachToTarget" => json!({"sessionId": "S1"}),
                     "Page.navigate" => {
@@ -469,6 +597,16 @@ mod tests {
                     reply["sessionId"] = s;
                 }
                 out.push(reply);
+                if method == "Target.setAutoAttach" {
+                    out.push(json!({
+                        "method": "Target.attachedToTarget",
+                        "params": {
+                            "sessionId": "S2",
+                            "targetInfo": {"type": "page"},
+                            "waitingForDebugger": true
+                        }
+                    }));
+                }
                 if method == "Page.navigate" && nav_error.is_none() {
                     out.push(
                         json!({"method": "Page.loadEventFired", "sessionId": "S1", "params": {}}),
@@ -499,6 +637,10 @@ mod tests {
         cdp.close_browser();
         drop(cdp);
         let seen = browser.join().expect("join");
+        let seen: Vec<&str> = seen
+            .iter()
+            .filter_map(|message| message["method"].as_str())
+            .collect();
         assert_eq!(
             seen,
             [
@@ -530,6 +672,130 @@ mod tests {
         cdp.close_browser();
         drop(cdp);
         browser.join().expect("join");
+    }
+
+    #[test]
+    fn the_capture_capability_is_an_exact_private_header_before_navigation() {
+        let pipes = pipes().expect("pipes");
+        let mut cdp = Cdp::new(
+            pipes.commands.try_clone().expect("w"),
+            pipes.messages.try_clone().expect("r"),
+            SystemClock::shared(),
+        );
+        let browser = fake_browser(pipes, None);
+        let session = open_page(&mut cdp, Duration::from_secs(30)).expect("open");
+        set_capture_capability(
+            &mut cdp,
+            &session,
+            "private-capability-marker",
+            Duration::from_secs(30),
+        )
+        .expect("install capability");
+        cdp.enable_capture_for_new_targets("private-capability-marker", Duration::from_secs(30))
+            .expect("auto attach");
+        assert!(
+            cdp.next_message(Duration::from_millis(1))
+                .expect("prepare popup")
+                .is_none(),
+            "the private attached-target event is consumed"
+        );
+        cdp.close_browser();
+        drop(cdp);
+        let seen = browser.join().expect("join");
+        let header = seen
+            .iter()
+            .find(|message| message["method"] == "Network.setExtraHTTPHeaders")
+            .expect("header command");
+        assert_eq!(header["sessionId"], "S1");
+        assert_eq!(
+            header["params"],
+            json!({"headers": {"X-Teapot-Capture": "private-capability-marker"}})
+        );
+        let auto_attach = seen
+            .iter()
+            .find(|message| message["method"] == "Target.setAutoAttach")
+            .expect("auto attach command");
+        assert_eq!(
+            auto_attach["params"],
+            json!({
+                "autoAttach": true,
+                "waitForDebuggerOnStart": true,
+                "flatten": true,
+                "filter": [
+                    {"type": "page", "exclude": false},
+                    {"exclude": true}
+                ]
+            })
+        );
+        let popup_header = seen
+            .iter()
+            .find(|message| {
+                message["method"] == "Network.setExtraHTTPHeaders" && message["sessionId"] == "S2"
+            })
+            .expect("popup header command");
+        assert_eq!(popup_header["params"], header["params"]);
+        let methods: Vec<&str> = seen
+            .iter()
+            .filter_map(|message| message["method"].as_str())
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                "Target.createTarget",
+                "Target.attachToTarget",
+                "Page.enable",
+                "Network.enable",
+                "Network.setExtraHTTPHeaders",
+                "Target.setAutoAttach",
+                "Network.enable",
+                "Network.setExtraHTTPHeaders",
+                "Runtime.runIfWaitingForDebugger",
+                "Browser.close"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_headed_browser_without_a_url_arms_its_initial_page_before_user_navigation() {
+        let pipes = pipes().expect("pipes");
+        let mut cdp = Cdp::new(
+            pipes.commands.try_clone().expect("w"),
+            pipes.messages.try_clone().expect("r"),
+            SystemClock::shared(),
+        );
+        let browser = fake_browser(pipes, None);
+        let session = attach_initial_page(&mut cdp, Duration::from_secs(30)).expect("initial page");
+        set_capture_capability(
+            &mut cdp,
+            &session,
+            "no-url-capability-marker",
+            Duration::from_secs(30),
+        )
+        .expect("install capability");
+        cdp.enable_capture_for_new_targets("no-url-capability-marker", Duration::from_secs(30))
+            .expect("auto attach");
+        cdp.close_browser();
+        drop(cdp);
+        let seen = browser.join().expect("join");
+        let methods: Vec<&str> = seen
+            .iter()
+            .filter_map(|message| message["method"].as_str())
+            .collect();
+        assert_eq!(
+            &methods[..6],
+            [
+                "Target.getTargets",
+                "Target.attachToTarget",
+                "Page.enable",
+                "Network.enable",
+                "Network.setExtraHTTPHeaders",
+                "Target.setAutoAttach"
+            ]
+        );
+        assert!(
+            !methods.contains(&"Page.navigate"),
+            "no URL means no navigation before the user chooses one"
+        );
     }
 
     #[test]

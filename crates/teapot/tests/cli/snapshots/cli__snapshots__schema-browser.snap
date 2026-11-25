@@ -177,6 +177,22 @@ expression: pretty(schema)
             },
             "type": "array"
           },
+          "clearance_capture_rearm": {
+            "description": "How to obtain a fresh capture window after it expires.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "clearance_capture_window_seconds": {
+            "description": "Maximum capture-window length in seconds, counted from private\nlistener creation just before browser launch. Absent when capture is\nnot armed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "executable": {
             "description": "The executable.",
             "type": "string"
@@ -363,6 +379,22 @@ expression: pretty(schema)
               "type": "string"
             },
             "type": "array"
+          },
+          "clearance_capture_rearm": {
+            "description": "How to obtain a fresh capture window after it expires.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "clearance_capture_window_seconds": {
+            "description": "Maximum capture-window length in seconds, counted from private\nlistener creation just before browser launch. Absent when capture is\nnot armed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "executable": {
             "description": "The executable.",

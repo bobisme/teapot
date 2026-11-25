@@ -25,6 +25,7 @@ pub mod authz_matrix;
 pub mod browser;
 pub mod ca;
 pub mod checks;
+pub mod clearances;
 pub mod clients;
 pub mod config;
 pub mod crawl;
@@ -289,6 +290,8 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // bn-31fz: flows race (needs an engine: no line).
     // bn-ouj1: flows minimise (needs an engine: no line).
     // M6 (notes/m6-layout.md): register each command under its own slot.
+    // bn-2m4t: exact-host clearance revocation.
+    Registry::register::<teapot_api::commands::clearances::ClearancesDrop>,
     // bn-2je8: WebSocket command declarations and handlers.
     // bn-3pxi: Loopback demo.
     Registry::register::<teapot_api::commands::demo::Demo>,
@@ -493,6 +496,8 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-ouj1: flows minimise.
     Registry::register::<teapot_api::commands::flows_minimise::FlowsMinimise>,
     // M6 (notes/m6-layout.md): register each command under its own slot.
+    // bn-2m4t: exact-host clearance revocation.
+    Registry::register::<teapot_api::commands::clearances::ClearancesDrop>,
     // bn-2je8: WebSocket command declarations and handlers.
     // bn-3pxi: Loopback demo.
     Registry::register::<teapot_api::commands::demo::Demo>,

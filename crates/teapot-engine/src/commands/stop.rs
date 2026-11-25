@@ -50,6 +50,7 @@ impl Handler<EngineCtx> for StopCommand {
                 label: c.work.label,
                 job: c.work.job.map(|j| j.0),
                 sent_before_stop: c.sent_before_stop,
+                sent_before_stop_known: c.sent_before_stop_known,
             })
             .collect();
         let latched_now = ctx.stop.latched().map(latched);

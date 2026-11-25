@@ -714,12 +714,18 @@ async fn send_once(
     match &hop.outcome {
         Outcome::Complete => {}
         Outcome::Unknown { .. } => {
+            let subject = hop
+                .flow
+                .map_or_else(|| "the request".to_owned(), |f| format!("flow {f}"));
             return Err(CommandError::system(
                 reasons::OUTCOME_UNKNOWN,
                 format!(
-                    "{} was written and no whole answer came; it is not sent again",
-                    hop.flow
-                        .map_or_else(|| "the request".to_owned(), |f| format!("flow {f}"))
+                    "{} and no whole answer came; it is not sent again",
+                    crate::replay::physical_emission_description(
+                        &subject,
+                        hop.sent_bytes,
+                        hop.sent_bytes_known,
+                    )
                 ),
             ));
         }

@@ -61,6 +61,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use teapot_api::commands::browser::{BrowserClosed, BrowserLaunched, PageLoad, SandboxReport};
+use teapot_core::session::Secret;
 
 use super::cdp::{self, Cdp, CdpError};
 use super::discover::FoundBy;
@@ -691,6 +692,9 @@ pub struct SessionSpec {
     pub url: Option<String>,
     /// How long a headless page may take.
     pub timeout: Duration,
+    /// Private, short-lived proxy capability for a `teapot browser`
+    /// listener. Crawl and doctor browsers have none.
+    pub capture_capability: Option<Secret>,
 }
 
 /// What the session thread reports.
@@ -809,6 +813,7 @@ struct Watched {
 fn headless(
     url: Option<&str>,
     timeout: Duration,
+    capture_capability: Option<&Secret>,
     browser: &mut LiveBrowser,
 ) -> Result<Watched, LaunchError> {
     let url = url.unwrap_or("about:blank");
@@ -822,6 +827,16 @@ fn headless(
         Ok(session) => session,
         Err(e) => return Err(browser.failure(e)),
     };
+    if let Some(value) = capture_capability
+        && let Err(e) = cdp::set_capture_capability(cdp, &session, value.expose_secret(), timeout)
+    {
+        return Err(browser.failure(e));
+    }
+    if let Some(value) = capture_capability
+        && let Err(e) = cdp.enable_capture_for_new_targets(value.expose_secret(), timeout)
+    {
+        return Err(browser.failure(e));
+    }
     browser.sandbox_must_hold(false)?;
     let Some(cdp) = browser.cdp() else {
         return Err(LaunchError::Cdp(CdpError::Closed));
@@ -839,7 +854,38 @@ fn headless(
     })
 }
 
-fn headed(browser: &mut LiveBrowser, cancel: &AtomicBool) -> Result<Watched, LaunchError> {
+fn headed(
+    url: Option<&str>,
+    timeout: Duration,
+    capture_capability: Option<&Secret>,
+    browser: &mut LiveBrowser,
+    cancel: &AtomicBool,
+) -> Result<Watched, LaunchError> {
+    if url.is_some() || capture_capability.is_some() {
+        let Some(cdp) = browser.cdp() else {
+            return Err(LaunchError::Cdp(CdpError::Closed));
+        };
+        let session = match cdp::attach_initial_page(cdp, timeout) {
+            Ok(session) => session,
+            Err(e) => return Err(browser.failure(e)),
+        };
+        if let Some(value) = capture_capability
+            && let Err(e) =
+                cdp::set_capture_capability(cdp, &session, value.expose_secret(), timeout)
+        {
+            return Err(browser.failure(e));
+        }
+        if let Some(value) = capture_capability
+            && let Err(e) = cdp.enable_capture_for_new_targets(value.expose_secret(), timeout)
+        {
+            return Err(browser.failure(e));
+        }
+        if let Some(url) = url
+            && let Err(e) = cdp::navigate_page(cdp, &session, url, timeout)
+        {
+            return Err(browser.failure(e));
+        }
+    }
     let began = browser.clock.monotonic();
     let mut report = sandbox::report(Vec::new());
     let mut looking = true;
@@ -861,6 +907,12 @@ fn headed(browser: &mut LiveBrowser, cancel: &AtomicBool) -> Result<Watched, Lau
                 sandbox: report,
                 ended_by: "cancelled",
             });
+        }
+        if capture_capability.is_some()
+            && let Some(cdp) = browser.cdp()
+            && let Err(error) = cdp.next_message(Duration::from_millis(1))
+        {
+            return Err(browser.failure(error));
         }
         if looking {
             let seen = browser.renderers();
@@ -885,6 +937,7 @@ fn run(spec: SessionSpec, tx: &Sender<SessionEvent>, cancel: &AtomicBool) {
         launch,
         url,
         timeout,
+        capture_capability,
     } = spec;
     let headless_run = launch.headless;
     let proxy = flags::proxy_url(launch.proxy);
@@ -906,13 +959,30 @@ fn run(spec: SessionSpec, tx: &Sender<SessionEvent>, cancel: &AtomicBool) {
         spki_pin,
         headless: headless_run,
         args: browser.args().to_vec(),
+        clearance_capture_window_seconds: capture_capability
+            .as_ref()
+            .map(|_| crate::clearance::capture::CAPABILITY_LIFETIME.as_secs()),
+        clearance_capture_rearm: capture_capability
+            .as_ref()
+            .map(|_| crate::clearance::capture::REARM_INSTRUCTION.to_owned()),
     };
     tracing::info!(pid = launched.pid, executable = %launched.executable, headless = headless_run, "browser launched");
     let _ = tx.send(SessionEvent::Launched(launched.clone()));
     let watched = if headless_run {
-        headless(url.as_deref(), timeout, &mut browser)
+        headless(
+            url.as_deref(),
+            timeout,
+            capture_capability.as_ref(),
+            &mut browser,
+        )
     } else {
-        headed(&mut browser, cancel)
+        headed(
+            url.as_deref(),
+            timeout,
+            capture_capability.as_ref(),
+            &mut browser,
+            cancel,
+        )
     };
     let ended = browser.finish();
     drop(browser);

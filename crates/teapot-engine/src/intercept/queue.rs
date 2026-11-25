@@ -35,10 +35,9 @@
 //!
 //! A [`RequestChange`] replaces the request line, headers, trailers and
 //! body. Its destination is where `destination` says; when that is `None`
-//! and the `Host` header changed, the new `Host` names it (the rules'
-//! reading, `notes/m2-rules.md`), so an edit of `Host` to another host is a
-//! destination change: one allocator unit when the pass has a `requests`
-//! ceiling. Changes built from the edit language (bn-29j) come from
+//! an edited absolute-form target can move it. A Host-only edit changes the
+//! wire header, not the connection; scope and pass still check the wire name.
+//! Changes built from the edit language (bn-29j) come from
 //! [`RequestChange::from_edits`].
 //!
 //! Engine shutdown (a signal, `proxy stop`; bn-1rux) never closes a paused
@@ -432,8 +431,8 @@ pub struct RequestChange {
     /// The body; `None` for no body section. `Content-Length` is corrected
     /// when the request is written.
     pub body: Option<Vec<u8>>,
-    /// Where to send it; `None` keeps the destination unless the `Host`
-    /// header changed, when the new `Host` names it (module docs).
+    /// Where to send it; `None` keeps the destination unless an edited
+    /// absolute-form target names a new one. A Host-only edit does not move it.
     pub destination: Option<Destination>,
 }
 

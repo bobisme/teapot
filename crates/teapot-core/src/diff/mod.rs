@@ -18,8 +18,9 @@
 //!
 //! # What is compared
 //!
-//! The request and the response as received (not the `_sent` copies): start
-//! line, headers (by name, as a multiset, case-insensitive: [`headers`]),
+//! The client-received request and captured upstream response (not the
+//! `_sent` copies): start line, headers (by name, as a multiset,
+//! case-insensitive: [`headers`]),
 //! trailers, and the body on *decoded* content ([`body`]): JSON structurally
 //! ([`json`]), text by line ([`text`]), anything else by length and hash.
 //! `body_similarity` is defined in [`similarity`].

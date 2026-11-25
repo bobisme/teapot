@@ -1,8 +1,8 @@
 //! Reading a flow back from its rows into the teapot-core model.
 //!
-//! [`Depth::Filter`] reads what the evaluator looks at (the request and
-//! response as received, destination, state, origin, error, TLS facts, tags,
-//! session, the WebSocket flag) and nothing else; [`Depth::Full`] reads
+//! [`Depth::Filter`] reads what the evaluator looks at (the client-received
+//! request and captured upstream response, destination, state, origin, error,
+//! TLS facts, tags, session, the WebSocket flag) and nothing else; [`Depth::Full`] reads
 //! everything, for `flows show` and export. Bodies stay references
 //! ([`BodyRef::Hash`]); their bytes are read through the blob store on
 //! request.

@@ -1,1 +1,2487 @@
-//! bn-1mm9: Reserved backend integration tests pending a protocol decision.
+//! bn-1mm9: the production alternate stays behind the checked connector and
+//! returns through the ordinary response pipeline.
+
+#![cfg(feature = "impersonate")]
+
+use std::collections::BTreeMap;
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::os::unix::fs::PermissionsExt as _;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::Duration;
+
+use asupersync::io::{AsyncReadExt, AsyncWriteExt};
+use asupersync::net::tcp::TcpListenerApi;
+use asupersync::runtime::RuntimeBuilder;
+use rcgen::{CertificateParams, KeyPair};
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use serde_json::json;
+use teapot_api::registry::CommandError;
+use teapot_core::flow::Origin;
+use teapot_core::flow::connection::UpstreamBackend;
+use teapot_core::flow::{
+    ConnectionFacts, Destination, FlowState, Headers, HttpVersion, Request, RequestLine, Scheme,
+    Timing, WireBytes,
+};
+use teapot_core::names::canonical::canonicalize_server_name;
+use teapot_core::scope::{Scope, ScopeEntry};
+use teapot_core::session::{
+    LoggedOutRule, Secret, Session, SessionName, SessionRef, TransportGeneration,
+};
+use teapot_engine::allocator::Allocator;
+use teapot_engine::capture::bus::{BusConfig, EventBus, EventKind, FlowTransition, Item};
+use teapot_engine::clearance::{CapturedClearance, Clearances, ConfiguredEgress};
+use teapot_engine::dispatch::{ConnContext, ConnSettings};
+use teapot_engine::gate::load::{self, PassLocation, PassSource};
+use teapot_engine::gate::window::{RequestTime, Window};
+use teapot_engine::gate::{Gate, GateSettings, RelayPolicy};
+use teapot_engine::jobs::listener::JobTraffic;
+use teapot_engine::jobs::{JobRecords, JobSpec, Jobs, JobsParts, MemoryRecords};
+use teapot_engine::obs::counters::Counters;
+use teapot_engine::pipeline::provenance::ListenerRole;
+use teapot_engine::pipeline::stage::{Stage, StageSlot, Stages};
+use teapot_engine::relay::http1::{ConnInfo, RelayParts, serve_http1};
+use teapot_engine::replay::outcome::{OUTCOME_UNKNOWN_TAG, Outcome};
+use teapot_engine::replay::{Message, ReplayClient, ReplayParts, ReplaySettings, Send as Replay};
+use teapot_engine::sessions::ListenerUse;
+use teapot_engine::sessions::stage::SessionStage;
+use teapot_engine::sessions::{SendOptions, SessionRequest, SessionSend, Sessions};
+use teapot_engine::stop::{StopController, StopReason};
+use teapot_engine::tls::client_config::{TrustSettings, UpstreamTls};
+use teapot_engine::tls::verify::InsecurePolicy;
+use teapot_engine::upstream::backend::BackendChoice;
+use teapot_engine::upstream::impersonate::ImpersonateBackend;
+use teapot_lab::clock::{DEFAULT_BASE, LabClock, ManualClock};
+use teapot_lab::resolver::{ScriptedResolver, Step};
+use teapot_lab::vnet::VirtualNet;
+use teapot_store::config::jobs::JobLimits;
+use teapot_store::config::upstream::Upstream;
+use teapot_store::config::{Config, SECTIONS};
+use teapot_store::record::MessageKind;
+
+const HOST: &str = "profile.example.test";
+const FIREFOX_UA: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:151.0) Gecko/20100101 Firefox/151.0";
+const REPLAY_TIME: RequestTime = RequestTime {
+    connect: Duration::from_secs(2),
+    head: Duration::from_millis(100),
+    body_idle: Duration::from_secs(2),
+};
+
+fn backend_choice() -> Arc<BackendChoice> {
+    let config = Config::parse_with(
+        std::path::Path::new("config.toml"),
+        &format!("[upstream.backend]\n\"{HOST}\" = \"impersonate\""),
+        SECTIONS,
+    )
+    .expect("backend config");
+    let upstream = config.section::<Upstream>().expect("upstream section");
+    Arc::new(BackendChoice::new(upstream.rules().expect("backend rules")))
+}
+
+fn serve_peer(listener: TcpListener) -> (mpsc::Receiver<Vec<u8>>, thread::JoinHandle<()>) {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let peer = thread::spawn(move || {
+        let (mut stream, address) = listener.accept().expect("one checked connection");
+        assert!(address.ip().is_loopback());
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("peer read timeout");
+        let mut request = Vec::new();
+        let mut piece = [0_u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut piece).expect("read request");
+            assert_ne!(read, 0, "request head ended early");
+            request.extend_from_slice(&piece[..read]);
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .expect("write response");
+        tx.send(request).expect("return peer request");
+    });
+    (rx, peer)
+}
+
+fn unbound(clock: teapot_engine::clock::SharedClock) -> Arc<Gate> {
+    Arc::new(Gate::unbound(
+        GateSettings {
+            required: false,
+            relay: RelayPolicy::Allow,
+        },
+        clock,
+    ))
+}
+
+fn exact_scope() -> Scope {
+    let mut scope = Scope::default();
+    assert_eq!(
+        scope.add(ScopeEntry::parse(HOST).expect("scope host")),
+        Ok(true)
+    );
+    scope
+}
+
+fn pass_text(address: SocketAddr, revoked: bool) -> String {
+    format!(
+        r#"format = 1
+id = "impersonate-dispatch-lab"
+name = "impersonate dispatch lab"
+
+[approval]
+owner = "Owner"
+reference = "lab"
+operator = "tester"
+valid_from = "2029-12-31T00:00:00Z"
+valid_until = "2030-01-01T01:00:00Z"
+revoked = {revoked}
+
+[[destination]]
+label = "profile"
+address = "{}"
+protocol = "tcp"
+ports = {}
+names = ["{HOST}"]
+"#,
+        address.ip(),
+        address.port(),
+    )
+}
+
+fn replay_request(address: SocketAddr, scheme: Scheme) -> Replay {
+    let authority = format!("{HOST}:{}", address.port());
+    let mut headers = Headers::default();
+    headers.push("host", authority.as_bytes());
+    headers.push("user-agent", FIREFOX_UA);
+    Replay::replay(
+        Message::Request {
+            request: Box::new(Request {
+                line: Some(RequestLine {
+                    method: WireBytes::from("GET"),
+                    target: WireBytes::from("/controlled"),
+                    version: HttpVersion::Http11,
+                }),
+                headers,
+                body: None,
+                trailers: None,
+                raw_head: WireBytes::default(),
+                anomalies: Vec::new(),
+                timing: Timing::starting(time::OffsetDateTime::UNIX_EPOCH),
+            }),
+            body: None,
+        },
+        Destination {
+            scheme,
+            host: HOST.to_owned(),
+            port: address.port(),
+        },
+        None,
+    )
+}
+
+fn replay_client(
+    clock: teapot_engine::clock::SharedClock,
+    gate: &Arc<Gate>,
+    backends: Arc<BackendChoice>,
+    backend: Arc<ImpersonateBackend>,
+    address: SocketAddr,
+) -> ReplayClient<ScriptedResolver, VirtualNet> {
+    replay_client_with_stop(clock, gate, backends, backend, address).0
+}
+
+fn replay_client_with_stop(
+    clock: teapot_engine::clock::SharedClock,
+    gate: &Arc<Gate>,
+    backends: Arc<BackendChoice>,
+    backend: Arc<ImpersonateBackend>,
+    address: SocketAddr,
+) -> (ReplayClient<ScriptedResolver, VirtualNet>, StopController) {
+    replay_client_with_stop_and_time(clock, gate, backends, backend, address, REPLAY_TIME)
+}
+
+fn replay_client_with_stop_and_time(
+    clock: teapot_engine::clock::SharedClock,
+    gate: &Arc<Gate>,
+    backends: Arc<BackendChoice>,
+    backend: Arc<ImpersonateBackend>,
+    address: SocketAddr,
+    request_time: RequestTime,
+) -> (ReplayClient<ScriptedResolver, VirtualNet>, StopController) {
+    gate.scope().replace(exact_scope());
+    let resolver = Arc::new(ScriptedResolver::new().script(HOST, [Step::answer([address.ip()])]));
+    let net = Arc::new(VirtualNet::new());
+    let settings = ConnSettings::new(Duration::from_secs(2), Duration::from_secs(2));
+    let mut parts = RelayParts::new(Arc::clone(gate), Vec::new());
+    parts.backends = backends;
+    parts.impersonate = Some(backend);
+    parts.tls = Some(
+        UpstreamTls::new(clock.clone(), &TrustSettings::system()).expect("system trust roots"),
+    );
+    parts.insecure = InsecurePolicy::everywhere();
+    let connector = parts.connector(&clock, &resolver, &net, &settings);
+    let stop = StopController::new((**gate).clone(), clock.clone());
+    let client = ReplayClient::new(ReplayParts {
+        connector: Arc::new(connector),
+        window: Window::new((**gate).clone(), stop.clone(), clock.clone(), request_time),
+        gate: (**gate).clone(),
+        allocator: Allocator::off(),
+        capture: None,
+        bus: EventBus::new(BusConfig::default(), Counters::shared()),
+        clock,
+        settings: ReplaySettings::new(request_time),
+    });
+    (client, stop)
+}
+
+fn retry_jobs(clock: &teapot_engine::clock::SharedClock, gate: &Arc<Gate>) -> Jobs {
+    let stop = StopController::new((**gate).clone(), clock.clone());
+    Jobs::new(JobsParts {
+        stop: stop.clone(),
+        window: Window::new((**gate).clone(), stop, clock.clone(), REPLAY_TIME),
+        allocator: Allocator::off(),
+        clock: clock.clone(),
+        gate: (**gate).clone(),
+        scope: gate.scope().clone(),
+        instance: "impersonate-retry-lab".to_owned(),
+        limits: JobLimits::default(),
+        records: MemoryRecords::new() as Arc<dyn JobRecords>,
+        challenge_host_limit: 3,
+    })
+}
+
+fn logged_out_sessions(clock: teapot_engine::clock::SharedClock) -> (Sessions, SessionRef) {
+    let name = SessionName::new("alice").expect("session name");
+    let mut session = Session::new(name.clone(), time::OffsetDateTime::UNIX_EPOCH);
+    session.logged_out = Some(LoggedOutRule::new("status:401").expect("logged-out rule"));
+    let sessions = Sessions::new(clock);
+    sessions.load(vec![session]);
+    (sessions, SessionRef::Named(name))
+}
+
+fn generation() -> TransportGeneration {
+    TransportGeneration::parse("00000000000000000000000000000001").expect("generation")
+}
+
+fn clearance(expires_at: Option<time::OffsetDateTime>) -> CapturedClearance {
+    CapturedClearance {
+        cookies: BTreeMap::from([(
+            "cf_clearance".to_owned(),
+            Secret::new("dispatch-control-marker"),
+        )]),
+        user_agent: Secret::new(FIREFOX_UA),
+        client_hints: BTreeMap::new(),
+        earned_at: time::OffsetDateTime::UNIX_EPOCH,
+        expires_at,
+    }
+}
+
+fn assert_no_peer(listener: &TcpListener) {
+    listener.set_nonblocking(true).expect("nonblocking peer");
+    thread::sleep(Duration::from_millis(25));
+    assert_eq!(
+        listener
+            .accept()
+            .expect_err("pre-dispatch refusal must not connect")
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+fn on_runtime<T>(scenario: impl AsyncFnOnce(asupersync::Cx) -> T) -> T {
+    let runtime = RuntimeBuilder::new()
+        .worker_threads(1)
+        .build()
+        .expect("real runtime");
+    runtime.block_on(async move {
+        let cx = asupersync::Cx::current().expect("runtime context");
+        scenario(cx).await
+    })
+}
+
+#[test]
+fn checked_loopback_request_uses_one_resolution_and_the_same_response_pipeline() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let peer_addr = listener.local_addr().expect("peer address");
+    let (request_rx, peer) = serve_peer(listener);
+    let resolver = ScriptedResolver::new().script(HOST, [Step::answer([peer_addr.ip()])]);
+    let queries = resolver.clone();
+    let backend = ImpersonateBackend::spawn("chrome-149", &[]).expect("impersonate backend");
+    let net = VirtualNet::new();
+    let listener = net.listen("127.0.0.1:18080".parse().expect("virtual listener"));
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let mut relay = RelayParts::new(Arc::clone(&gate), vec![listener.addr()]);
+    relay.backends = backend_choice();
+    relay.impersonate = Some(backend);
+    let settings = ConnSettings::new(Duration::from_secs(5), Duration::from_secs(5));
+    let ctx = ConnContext::new(clock, Arc::new(resolver), Arc::new(net.clone()), settings)
+        .with_relay(relay);
+    let run_net = net;
+    on_runtime(move |cx| async move {
+        let peers = run_net.start(&cx).expect("virtual network");
+        let mut client = run_net.client(listener.addr()).expect("virtual client");
+        let (server, _) = listener.accept().await.expect("accept client");
+        let mut relay_task = cx
+            .spawn(move |cx| async move {
+                Box::pin(serve_http1(
+                    &cx,
+                    &ctx,
+                    server,
+                    ConnInfo {
+                        facts: ConnectionFacts::default(),
+                        role: ListenerRole::Main,
+                        first: Vec::new(),
+                        inside_tunnel: false,
+                    },
+                ))
+                .await
+            })
+            .expect("relay task");
+        let request = format!(
+            "GET http://{HOST}:{}/two-phase HTTP/1.1\r\nHost: {HOST}:{}\r\nUser-Agent: {FIREFOX_UA}\r\nConnection: close\r\n\r\n",
+            peer_addr.port(),
+            peer_addr.port(),
+        );
+        client
+            .write_all(request.as_bytes())
+            .await
+            .expect("write client request");
+        let mut response = Vec::new();
+        client
+            .read_to_end(&mut response)
+            .await
+            .expect("read relayed response");
+        relay_task.join(&cx).await.expect("relay ends");
+        peers.stop(&cx).await;
+        assert!(response.starts_with(b"HTTP/1.1 200"), "{response:?}");
+        assert!(response.ends_with(b"\r\n\r\nok"), "{response:?}");
+    });
+    let request = String::from_utf8(
+        request_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("peer request"),
+    )
+    .expect("ASCII request");
+    assert!(
+        request.starts_with("GET /two-phase HTTP/1.1\r\n"),
+        "{request}"
+    );
+    assert!(
+        request.contains(&format!("User-Agent: {FIREFOX_UA}\r\n")),
+        "{request}"
+    );
+    assert_eq!(queries.queries_for(HOST).len(), 1);
+    peer.join().expect("peer thread");
+}
+
+#[test]
+fn upgrade_is_refused_before_the_impersonate_peer_is_touched() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let peer_addr = listener.local_addr().expect("peer address");
+    let resolver = ScriptedResolver::new().script(HOST, [Step::answer([peer_addr.ip()])]);
+    let net = VirtualNet::new();
+    let inbound = net.listen("127.0.0.1:18090".parse().expect("virtual listener"));
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let mut relay = RelayParts::new(Arc::clone(&gate), vec![inbound.addr()]);
+    relay.backends = backend_choice();
+    relay.impersonate = Some(ImpersonateBackend::spawn("chrome-149", &[]).expect("backend"));
+    let settings = ConnSettings::new(Duration::from_secs(5), Duration::from_secs(5));
+    let ctx = ConnContext::new(clock, Arc::new(resolver), Arc::new(net.clone()), settings)
+        .with_relay(relay);
+    let run_net = net;
+    on_runtime(move |cx| async move {
+        let peers = run_net.start(&cx).expect("virtual network");
+        let mut client = run_net.client(inbound.addr()).expect("virtual client");
+        let (server, _) = inbound.accept().await.expect("accept client");
+        let mut relay_task = cx
+            .spawn(move |cx| async move {
+                Box::pin(serve_http1(
+                    &cx,
+                    &ctx,
+                    server,
+                    ConnInfo {
+                        facts: ConnectionFacts::default(),
+                        role: ListenerRole::Main,
+                        first: Vec::new(),
+                        inside_tunnel: false,
+                    },
+                ))
+                .await
+            })
+            .expect("relay task");
+        let request = format!(
+            "GET http://{HOST}:{}/upgrade-refused HTTP/1.1\r\nHost: {HOST}:{}\r\nUser-Agent: {FIREFOX_UA}\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            peer_addr.port(),
+            peer_addr.port(),
+        );
+        client
+            .write_all(request.as_bytes())
+            .await
+            .expect("write Upgrade request");
+        let mut response = Vec::new();
+        client
+            .read_to_end(&mut response)
+            .await
+            .expect("read refusal");
+        relay_task.join(&cx).await.expect("relay ends");
+        peers.stop(&cx).await;
+        assert!(response.starts_with(b"HTTP/1.1 403"), "{response:?}");
+    });
+    assert_no_peer(&listener);
+}
+
+#[test]
+fn duplicate_content_length_is_refused_without_peer_bytes() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    listener.set_nonblocking(true).expect("nonblocking peer");
+    let peer_addr = listener.local_addr().expect("peer address");
+    let resolver = ScriptedResolver::new().script(HOST, [Step::answer([peer_addr.ip()])]);
+    let net = VirtualNet::new();
+    let inbound = net.listen("127.0.0.1:18081".parse().expect("virtual listener"));
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let mut relay = RelayParts::new(Arc::clone(&gate), vec![inbound.addr()]);
+    relay.backends = backend_choice();
+    relay.impersonate = Some(ImpersonateBackend::spawn("chrome-149", &[]).expect("backend"));
+    let settings = ConnSettings::new(Duration::from_secs(5), Duration::from_secs(5));
+    let ctx = ConnContext::new(clock, Arc::new(resolver), Arc::new(net.clone()), settings)
+        .with_relay(relay);
+    let run_net = net;
+    on_runtime(move |cx| async move {
+        let peers = run_net.start(&cx).expect("virtual network");
+        let mut client = run_net.client(inbound.addr()).expect("virtual client");
+        let (server, _) = inbound.accept().await.expect("accept client");
+        let mut relay_task = cx
+            .spawn(move |cx| async move {
+                Box::pin(serve_http1(
+                    &cx,
+                    &ctx,
+                    server,
+                    ConnInfo {
+                        facts: ConnectionFacts::default(),
+                        role: ListenerRole::Main,
+                        first: Vec::new(),
+                        inside_tunnel: false,
+                    },
+                ))
+                .await
+            })
+            .expect("relay task");
+        let request = format!(
+            "GET http://{HOST}:{}/ HTTP/1.1\r\nHost: {HOST}:{}\r\nUser-Agent: {FIREFOX_UA}\r\nContent-Length: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            peer_addr.port(),
+            peer_addr.port(),
+        );
+        client
+            .write_all(request.as_bytes())
+            .await
+            .expect("write request");
+        let mut response = Vec::new();
+        client
+            .read_to_end(&mut response)
+            .await
+            .expect("read refusal");
+        relay_task.join(&cx).await.expect("relay ends");
+        peers.stop(&cx).await;
+        assert!(response.starts_with(b"HTTP/1.1 403"), "{response:?}");
+    });
+    thread::sleep(Duration::from_millis(25));
+    assert_eq!(
+        listener
+            .accept()
+            .expect_err("backend must not touch peer")
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn interleaved_duplicate_headers_are_refused_without_peer_bytes() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    listener.set_nonblocking(true).expect("nonblocking peer");
+    let peer_addr = listener.local_addr().expect("peer address");
+    let resolver = ScriptedResolver::new().script(HOST, [Step::answer([peer_addr.ip()])]);
+    let net = VirtualNet::new();
+    let inbound = net.listen("127.0.0.1:18082".parse().expect("virtual listener"));
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let mut relay = RelayParts::new(Arc::clone(&gate), vec![inbound.addr()]);
+    relay.backends = backend_choice();
+    relay.impersonate = Some(ImpersonateBackend::spawn("chrome-149", &[]).expect("backend"));
+    let settings = ConnSettings::new(Duration::from_secs(5), Duration::from_secs(5));
+    let ctx = ConnContext::new(clock, Arc::new(resolver), Arc::new(net.clone()), settings)
+        .with_relay(relay);
+    let run_net = net;
+    on_runtime(move |cx| async move {
+        let peers = run_net.start(&cx).expect("virtual network");
+        let mut client = run_net.client(inbound.addr()).expect("virtual client");
+        let (server, _) = inbound.accept().await.expect("accept client");
+        let mut relay_task = cx
+            .spawn(move |cx| async move {
+                Box::pin(serve_http1(
+                    &cx,
+                    &ctx,
+                    server,
+                    ConnInfo {
+                        facts: ConnectionFacts::default(),
+                        role: ListenerRole::Main,
+                        first: Vec::new(),
+                        inside_tunnel: false,
+                    },
+                ))
+                .await
+            })
+            .expect("relay task");
+        let request = format!(
+            "GET http://{HOST}:{}/ HTTP/1.1\r\nHost: {HOST}:{}\r\nUser-Agent: {FIREFOX_UA}\r\nX-Order: one\r\nX-Between: two\r\nx-order: three\r\nConnection: close\r\n\r\n",
+            peer_addr.port(),
+            peer_addr.port(),
+        );
+        client
+            .write_all(request.as_bytes())
+            .await
+            .expect("write request");
+        let mut response = Vec::new();
+        client
+            .read_to_end(&mut response)
+            .await
+            .expect("read refusal");
+        relay_task.join(&cx).await.expect("relay ends");
+        peers.stop(&cx).await;
+        assert!(response.starts_with(b"HTTP/1.1 403"), "{response:?}");
+    });
+    thread::sleep(Duration::from_millis(25));
+    assert_eq!(
+        listener
+            .accept()
+            .expect_err("ambiguous header order must not touch peer")
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn pass_revocation_after_backend_open_refuses_before_peer_connect() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let dir = tempfile::tempdir().expect("pass directory");
+    let pass_path = dir.path().join("engagement.pass.toml");
+    std::fs::write(&pass_path, pass_text(address, false)).expect("initial pass");
+    std::fs::set_permissions(&pass_path, std::fs::Permissions::from_mode(0o600))
+        .expect("pass permissions");
+    let clock = LabClock::default().shared();
+    let gate = Arc::new(load::open(
+        Some(&PassLocation {
+            path: pass_path.clone(),
+            source: PassSource::Flag,
+        }),
+        GateSettings {
+            required: true,
+            relay: RelayPolicy::Block,
+        },
+        clock.clone(),
+    ));
+    let backends = backend_choice();
+    let (backend, pause) =
+        ImpersonateBackend::spawn_paused_for_test("chrome-149").expect("paused backend");
+    let replay = replay_client(clock, &gate, backends, backend, address);
+    let changed_gate = Arc::clone(&gate);
+    let coordinator = thread::spawn(move || {
+        pause.wait_until_arrived();
+        std::fs::write(&pass_path, pass_text(address, true)).expect("revoke pass");
+        assert!(
+            !matches!(
+                changed_gate.recheck(),
+                teapot_engine::gate::watch::Recheck::Unchanged
+            ),
+            "revocation must change the live gate"
+        );
+        pause.release();
+    });
+    let request = replay_request(address, Scheme::Http);
+    let error = on_runtime(move |cx| async move {
+        replay
+            .send(&cx, &request)
+            .await
+            .expect_err("live pass revocation refuses dormant request")
+    });
+    coordinator.join().expect("revocation coordinator");
+    assert!(matches!(error, teapot_engine::replay::SendError::Gate(_)));
+    assert_no_peer(&listener);
+}
+
+#[test]
+fn pass_revocation_after_worker_handoff_cancels_before_peer_connect() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let dir = tempfile::tempdir().expect("pass directory");
+    let pass_path = dir.path().join("engagement.pass.toml");
+    std::fs::write(&pass_path, pass_text(address, false)).expect("initial pass");
+    std::fs::set_permissions(&pass_path, std::fs::Permissions::from_mode(0o600))
+        .expect("pass permissions");
+    let clock = LabClock::default().shared();
+    let gate = Arc::new(load::open(
+        Some(&PassLocation {
+            path: pass_path.clone(),
+            source: PassSource::Flag,
+        }),
+        GateSettings {
+            required: true,
+            relay: RelayPolicy::Block,
+        },
+        clock.clone(),
+    ));
+    let (backend, pause) =
+        ImpersonateBackend::spawn_wire_paused_for_test("chrome-149").expect("wire-paused backend");
+    let backend_hold = Arc::clone(&backend);
+    let replay = replay_client(clock, &gate, backend_choice(), backend, address);
+    let request = replay_request(address, Scheme::Http);
+    let (result_tx, result_rx) = mpsc::sync_channel(1);
+    let sender = thread::spawn(move || {
+        let replayed = on_runtime(move |cx| async move {
+            replay
+                .send(&cx, &request)
+                .await
+                .expect("live pass revocation returns a stopped hop")
+        });
+        result_tx.send(replayed).expect("send result");
+    });
+    pause.wait_until_arrived();
+    std::fs::write(&pass_path, pass_text(address, true)).expect("revoke pass");
+    assert!(
+        !matches!(
+            gate.recheck(),
+            teapot_engine::gate::watch::Recheck::Unchanged
+        ),
+        "revocation must change the live gate"
+    );
+    let replayed = result_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("gate cut wins while worker remains paused");
+    let hop = replayed.hops.first().expect("one replay hop");
+    assert!(matches!(hop.outcome, Outcome::Unknown { .. }), "{hop:?}");
+    assert_eq!(hop.sent_bytes, 0);
+    assert!(
+        !hop.sent_bytes_known,
+        "dispatch won before revocation: {hop:?}"
+    );
+    assert!(
+        hop.tags
+            .iter()
+            .any(|tag| tag == "request-sent-wire-unknown"),
+        "dispatch-winner revocation must not become a zero-byte refusal: {hop:?}"
+    );
+    assert_no_peer(&listener);
+    pause.release();
+    sender.join().expect("sender");
+    drop(backend_hold);
+}
+
+#[test]
+fn authoritative_pass_revocation_before_worker_start_is_dormant_and_zero_peer() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let dir = tempfile::tempdir().expect("pass directory");
+    let pass_path = dir.path().join("engagement.pass.toml");
+    std::fs::write(&pass_path, pass_text(address, false)).expect("initial pass");
+    std::fs::set_permissions(&pass_path, std::fs::Permissions::from_mode(0o600))
+        .expect("pass permissions");
+    let clock = LabClock::default().shared();
+    let gate = Arc::new(load::open(
+        Some(&PassLocation {
+            path: pass_path.clone(),
+            source: PassSource::Flag,
+        }),
+        GateSettings {
+            required: true,
+            relay: RelayPolicy::Block,
+        },
+        clock.clone(),
+    ));
+    let (backend, pause) = ImpersonateBackend::spawn_start_decision_paused_for_test("chrome-149")
+        .expect("start-decision-paused backend");
+    let backend_hold = Arc::clone(&backend);
+    let replay = replay_client(clock, &gate, backend_choice(), backend, address);
+    let request = replay_request(address, Scheme::Http);
+    let (result_tx, result_rx) = mpsc::sync_channel(1);
+    let sender = thread::spawn(move || {
+        let result = on_runtime(move |cx| async move { replay.send(&cx, &request).await });
+        result_tx.send(result).expect("send result");
+    });
+
+    pause.wait_until_arrived();
+    std::fs::write(&pass_path, pass_text(address, true)).expect("revoke pass");
+    assert!(
+        !matches!(
+            gate.recheck(),
+            teapot_engine::gate::watch::Recheck::Unchanged
+        ),
+        "revocation publishes authoritative lease state"
+    );
+    pause.release();
+    let replayed = result_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("lease cancellation wakes the dormant worker")
+        .expect("pre-start revocation has a known-zero stopped hop");
+    let hop = replayed.hops.first().expect("one stopped hop");
+    let Outcome::Stopped { interruption } = &hop.outcome else {
+        panic!("{hop:?}");
+    };
+    assert_eq!(interruption.reason, StopReason::PassRevoked);
+    assert_eq!(interruption.sent_before_stop, 0);
+    assert!(interruption.sent_before_stop_known);
+    assert_eq!(hop.sent_bytes, 0);
+    assert!(hop.sent_bytes_known);
+    assert!(
+        !hop.tags
+            .iter()
+            .any(|tag| tag == "request-sent-wire-unknown"),
+        "a revocation that wins the start decision is exactly unsent: {hop:?}"
+    );
+    assert_no_peer(&listener);
+    sender.join().expect("sender");
+    drop(backend_hold);
+}
+
+fn clearance_sender(
+    address: SocketAddr,
+) -> (
+    SessionSend<ScriptedResolver, VirtualNet>,
+    Clearances,
+    Arc<BackendChoice>,
+    teapot_engine::upstream::impersonate::DispatchPause,
+) {
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let backends = backend_choice();
+    let (backend, pause) =
+        ImpersonateBackend::spawn_paused_for_test("chrome-149").expect("paused backend");
+    let replay = replay_client(
+        clock.clone(),
+        &gate,
+        Arc::clone(&backends),
+        backend,
+        address,
+    );
+    let clearances = Clearances::memory(clock.clone());
+    clearances.bind_configured_egress(ConfiguredEgress::new(
+        generation(),
+        None,
+        Arc::clone(&backends),
+    ));
+    clearances
+        .record(
+            &Destination {
+                scheme: Scheme::Https,
+                host: HOST.to_owned(),
+                port: address.port(),
+            },
+            clearance(None),
+        )
+        .expect("record clearance");
+    let sender = SessionSend::new(replay, Sessions::new(clock)).with_clearances(clearances.clone());
+    (sender, clearances, backends, pause)
+}
+
+fn wire_paused_clearance_sender(
+    address: SocketAddr,
+) -> (
+    SessionSend<ScriptedResolver, VirtualNet>,
+    Clearances,
+    Arc<BackendChoice>,
+    teapot_impersonate::WireDispatchPause,
+    Arc<ImpersonateBackend>,
+) {
+    let (sender, clearances, backends, pause, backend, _) =
+        wire_paused_clearance_sender_with_expiry(address, None);
+    (sender, clearances, backends, pause, backend)
+}
+
+fn wire_paused_clearance_sender_with_expiry(
+    address: SocketAddr,
+    expires_at: Option<time::OffsetDateTime>,
+) -> (
+    SessionSend<ScriptedResolver, VirtualNet>,
+    Clearances,
+    Arc<BackendChoice>,
+    teapot_impersonate::WireDispatchPause,
+    Arc<ImpersonateBackend>,
+    ManualClock,
+) {
+    let clock = ManualClock::new(DEFAULT_BASE);
+    let shared_clock = clock.shared();
+    let gate = unbound(shared_clock.clone());
+    let backends = backend_choice();
+    let (backend, pause) =
+        ImpersonateBackend::spawn_wire_paused_for_test("chrome-149").expect("wire-paused backend");
+    let backend_hold = Arc::clone(&backend);
+    let replay = replay_client(
+        shared_clock.clone(),
+        &gate,
+        Arc::clone(&backends),
+        backend,
+        address,
+    );
+    let clearances = Clearances::memory(shared_clock.clone());
+    clearances.bind_configured_egress(ConfiguredEgress::new(
+        generation(),
+        None,
+        Arc::clone(&backends),
+    ));
+    clearances
+        .record(
+            &Destination {
+                scheme: Scheme::Https,
+                host: HOST.to_owned(),
+                port: address.port(),
+            },
+            clearance(expires_at),
+        )
+        .expect("record clearance");
+    let sender =
+        SessionSend::new(replay, Sessions::new(shared_clock)).with_clearances(clearances.clone());
+    (sender, clearances, backends, pause, backend_hold, clock)
+}
+
+#[test]
+fn clearance_revocation_after_backend_open_refuses_before_peer_connect() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let (sender, clearances, _, pause) = clearance_sender(address);
+    let mutate = clearances;
+    let coordinator = thread::spawn(move || {
+        pause.wait_until_arrived();
+        assert!(mutate.revoke(HOST).expect("revoke clearance"));
+        pause.release();
+    });
+    let error = on_runtime(move |cx| async move {
+        sender
+            .send(
+                &cx,
+                SessionRequest::new(replay_request(address, Scheme::Https), None),
+            )
+            .await
+            .expect_err("revoked clearance refuses dormant request")
+    });
+    coordinator.join().expect("clearance coordinator");
+    assert_eq!(
+        CommandError::from(&error).reason(),
+        "clearance-no-longer-active"
+    );
+    assert_no_peer(&listener);
+}
+
+#[test]
+fn backend_mutation_after_backend_open_refuses_before_peer_connect() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let (sender, _, backends, pause) = clearance_sender(address);
+    let coordinator = thread::spawn(move || {
+        pause.wait_until_arrived();
+        backends.set_override(
+            canonicalize_server_name(HOST.as_bytes()).expect("canonical host"),
+            Some(UpstreamBackend::Native),
+        );
+        pause.release();
+    });
+    let error = on_runtime(move |cx| async move {
+        sender
+            .send(
+                &cx,
+                SessionRequest::new(replay_request(address, Scheme::Https), None),
+            )
+            .await
+            .expect_err("backend mutation refuses dormant request")
+    });
+    coordinator.join().expect("backend coordinator");
+    assert_eq!(
+        CommandError::from(&error).reason(),
+        "clearance-egress-mismatch"
+    );
+    assert_no_peer(&listener);
+}
+
+#[test]
+fn clearance_mutation_after_worker_handoff_waits_behind_live_lease() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let (sender, clearances, _, pause, backend_hold) = wire_paused_clearance_sender(address);
+    let request = SessionRequest::new(replay_request(address, Scheme::Https), None);
+    let (result_tx, result_rx) = mpsc::sync_channel(1);
+    let sending = thread::spawn(move || {
+        let sent = on_runtime(move |cx| async move {
+            sender
+                .send(&cx, request)
+                .await
+                .expect("request admitted before later mutation")
+        });
+        result_tx.send(sent).expect("send result");
+    });
+    pause.wait_until_arrived();
+    let (mutation_tx, mutation_rx) = mpsc::sync_channel(1);
+    let mutation = thread::spawn(move || {
+        let revoked = clearances.revoke(HOST).expect("revoke clearance");
+        mutation_tx.send(revoked).expect("mutation result");
+    });
+    assert!(
+        mutation_rx.recv_timeout(Duration::from_millis(25)).is_err(),
+        "clearance mutation must wait behind the live emission lease"
+    );
+    let sent = result_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("head timeout cancels the still-paused dispatch");
+    let hop = sent.replayed.hops.first().expect("one replay hop");
+    assert!(matches!(hop.outcome, Outcome::Unknown { .. }), "{hop:?}");
+    assert_eq!(hop.sent_bytes, 0, "pre-dispatch cancellation is unsent");
+    assert!(
+        mutation_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("mutation completes")
+    );
+    assert_no_peer(&listener);
+    pause.release();
+    sending.join().expect("sender");
+    mutation.join().expect("mutation");
+    drop(backend_hold);
+}
+
+#[test]
+fn backend_mutation_after_worker_handoff_waits_behind_live_lease() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let (sender, _, backends, pause, backend_hold) = wire_paused_clearance_sender(address);
+    let request = SessionRequest::new(replay_request(address, Scheme::Https), None);
+    let (result_tx, result_rx) = mpsc::sync_channel(1);
+    let sending = thread::spawn(move || {
+        let sent = on_runtime(move |cx| async move {
+            sender
+                .send(&cx, request)
+                .await
+                .expect("request admitted before later mutation")
+        });
+        result_tx.send(sent).expect("send result");
+    });
+    pause.wait_until_arrived();
+    let (mutation_tx, mutation_rx) = mpsc::sync_channel(1);
+    let mutation = thread::spawn(move || {
+        backends.set_override(
+            canonicalize_server_name(HOST.as_bytes()).expect("canonical host"),
+            Some(UpstreamBackend::Native),
+        );
+        mutation_tx.send(()).expect("mutation result");
+    });
+    assert!(
+        mutation_rx.recv_timeout(Duration::from_millis(25)).is_err(),
+        "backend mutation must wait behind the live emission lease"
+    );
+    let sent = result_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("head timeout cancels the still-paused dispatch");
+    let hop = sent.replayed.hops.first().expect("one replay hop");
+    assert!(matches!(hop.outcome, Outcome::Unknown { .. }), "{hop:?}");
+    assert_eq!(hop.sent_bytes, 0, "pre-dispatch cancellation is unsent");
+    mutation_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("mutation completes");
+    assert_no_peer(&listener);
+    pause.release();
+    sending.join().expect("sender");
+    mutation.join().expect("mutation");
+    drop(backend_hold);
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the TLS peer, bound listener, live mutation and stalled body form one lease-lifetime witness"
+)]
+fn response_head_releases_clearance_and_backend_mutation_lease_before_slow_body() {
+    let origin = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = origin.local_addr().expect("peer address");
+    let key = KeyPair::generate().expect("origin TLS key");
+    let certificate = CertificateParams::new(vec![HOST.to_owned()])
+        .expect("origin TLS certificate parameters")
+        .self_signed(&key)
+        .expect("origin TLS certificate");
+    let mut server =
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("origin TLS versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certificate.der().clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            )
+            .expect("origin TLS server config");
+    server.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let server = Arc::new(server);
+    let (head_tx, head_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(0);
+    let peer = thread::spawn(move || {
+        let (stream, remote) = origin.accept().expect("one checked connection");
+        assert!(remote.ip().is_loopback());
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("peer read timeout");
+        let connection = ServerConnection::new(server).expect("server connection");
+        let mut tls = StreamOwned::new(connection, stream);
+        let mut request = Vec::new();
+        let mut piece = [0_u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = tls.read(&mut piece).expect("read request head");
+            assert_ne!(read, 0, "request head ended early");
+            request.extend_from_slice(&piece[..read]);
+        }
+        tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n")
+            .expect("write response head");
+        tls.flush().expect("flush response head");
+        head_tx.send(request).expect("publish response head");
+        release_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("release slow response body");
+        tls.write_all(b"ok").expect("write response body");
+        tls.flush().expect("flush response body");
+    });
+
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    gate.scope().replace(exact_scope());
+    let backends = backend_choice();
+    let clearances = Clearances::memory(clock.clone());
+    clearances.bind_configured_egress(ConfiguredEgress::new(
+        generation(),
+        None,
+        Arc::clone(&backends),
+    ));
+    clearances
+        .record(
+            &Destination {
+                scheme: Scheme::Https,
+                host: HOST.to_owned(),
+                port: address.port(),
+            },
+            clearance(None),
+        )
+        .expect("record clearance");
+    let resolver = Arc::new(ScriptedResolver::new().script(HOST, [Step::answer([address.ip()])]));
+    let net = Arc::new(VirtualNet::new());
+    let inbound = net.listen("127.0.0.1:18091".parse().expect("virtual listener"));
+    let sessions = Sessions::new(clock.clone());
+    sessions.bind_listener(inbound.addr(), SessionRef::Anon, ListenerUse::Apply);
+    let session_stage = SessionStage::new(sessions).with_clearances(clearances.clone());
+    let settings = ConnSettings::new(Duration::from_secs(2), Duration::from_secs(2));
+    let mut relay = RelayParts::new(Arc::clone(&gate), vec![inbound.addr()]);
+    relay.backends = Arc::clone(&backends);
+    relay.impersonate = Some(ImpersonateBackend::spawn("chrome-149", &[]).expect("backend"));
+    relay.tls = Some(
+        UpstreamTls::new(clock.clone(), &TrustSettings::system()).expect("system trust roots"),
+    );
+    relay.insecure = InsecurePolicy::everywhere();
+    let mut ctx = ConnContext::new(clock, Arc::clone(&resolver), Arc::clone(&net), settings)
+        .with_relay(relay);
+    ctx.streaming.stages = Stages::new(vec![(
+        StageSlot::Session,
+        Arc::new(session_stage) as Arc<dyn Stage>,
+    )]);
+
+    let run_net = Arc::clone(&net);
+    let request = format!(
+        "GET https://{HOST}:{}/slow HTTP/1.1\r\nHost: {HOST}:{}\r\nUser-Agent: {FIREFOX_UA}\r\nConnection: close\r\n\r\n",
+        address.port(),
+        address.port(),
+    );
+    let (result_tx, result_rx) = mpsc::sync_channel(1);
+    let sending = thread::spawn(move || {
+        let response = on_runtime(move |cx| async move {
+            let peers = run_net.start(&cx).expect("virtual network");
+            let mut client = run_net.client(inbound.addr()).expect("virtual client");
+            let (server, _) = inbound.accept().await.expect("accept proxy client");
+            let mut relay_task = cx
+                .spawn(move |cx| async move {
+                    Box::pin(serve_http1(
+                        &cx,
+                        &ctx,
+                        server,
+                        ConnInfo {
+                            facts: ConnectionFacts {
+                                listener_addr: Some(inbound.addr()),
+                                ..ConnectionFacts::default()
+                            },
+                            role: ListenerRole::Main,
+                            first: Vec::new(),
+                            inside_tunnel: false,
+                        },
+                    ))
+                    .await
+                })
+                .expect("relay task");
+            client
+                .write_all(request.as_bytes())
+                .await
+                .expect("write credential-bearing request");
+            let mut response = Vec::new();
+            client
+                .read_to_end(&mut response)
+                .await
+                .expect("read complete response");
+            relay_task.join(&cx).await.expect("relay ends");
+            peers.stop(&cx).await;
+            response
+        });
+        result_tx.send(response).expect("send result");
+    });
+
+    let request = head_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("peer published response head");
+    assert!(
+        request
+            .windows(b"cf_clearance=dispatch-control-marker".len())
+            .any(|window| window == b"cf_clearance=dispatch-control-marker"),
+        "the request exercised the clearance emission lease"
+    );
+
+    let (mutation_tx, mutation_rx) = mpsc::sync_channel(1);
+    let mutation = thread::spawn(move || {
+        let revoked = clearances.revoke(HOST).expect("revoke clearance");
+        backends.set_override(
+            canonicalize_server_name(HOST.as_bytes()).expect("canonical host"),
+            Some(UpstreamBackend::Native),
+        );
+        mutation_tx.send(revoked).expect("mutation result");
+    });
+    assert!(
+        mutation_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("response-head evidence releases both mutation barriers"),
+        "the exact clearance record was revoked"
+    );
+    assert!(
+        result_rx.recv_timeout(Duration::from_millis(25)).is_err(),
+        "the peer-controlled response body remains stalled"
+    );
+
+    release_tx.send(()).expect("release response body");
+    let response = result_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("response completes after body release");
+    assert!(response.starts_with(b"HTTP/1.1 200"), "{response:?}");
+    assert!(response.ends_with(b"\r\n\r\nok"), "{response:?}");
+    sending.join().expect("sender");
+    mutation.join().expect("mutation");
+    peer.join().expect("peer");
+}
+
+#[test]
+fn finite_clearance_expiry_after_worker_handoff_is_zero_byte_unsent() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let expires_at = DEFAULT_BASE + Duration::from_millis(250);
+    let (sender, _, _, pause, backend_hold, _) =
+        wire_paused_clearance_sender_with_expiry(address, Some(expires_at));
+    let request = SessionRequest::new(replay_request(address, Scheme::Https), None);
+    let (result_tx, result_rx) = mpsc::sync_channel(1);
+    let sending = thread::spawn(move || {
+        let sent = on_runtime(move |cx| async move {
+            sender
+                .send(&cx, request)
+                .await
+                .expect("expired pre-dispatch request has a recorded outcome")
+        });
+        result_tx.send(sent).expect("send result");
+    });
+
+    pause.wait_until_arrived();
+    thread::sleep(Duration::from_millis(300));
+
+    let sent = result_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the exact deadline wakes while checked resolution remains parked");
+    let hop = sent.replayed.hops.first().expect("one replay hop");
+    assert!(matches!(hop.outcome, Outcome::Unknown { .. }), "{hop:?}");
+    assert_eq!(hop.sent_bytes, 0, "expired pre-dispatch request is unsent");
+    assert_no_peer(&listener);
+    pause.release();
+    sending.join().expect("sender");
+    drop(backend_hold);
+}
+
+#[test]
+fn session_job_stop_at_started_barrier_is_unknown_and_never_retried() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let (backend, pause) =
+        ImpersonateBackend::spawn_wire_paused_for_test("chrome-149").expect("wire-paused backend");
+    let backend_hold = Arc::clone(&backend);
+    let (replay, stop) =
+        replay_client_with_stop(clock.clone(), &gate, backend_choice(), backend, address);
+    let jobs = retry_jobs(&clock, &gate);
+    let sender = SessionSend::new(replay, Sessions::new(clock));
+    let request = replay_request(address, Scheme::Http);
+    let (result_tx, result_rx) = mpsc::sync_channel(1);
+    let sending = thread::spawn(move || {
+        let result = on_runtime(move |cx| async move {
+            let handle = jobs
+                .start(&cx, JobSpec::new("crawl", json!({})).max_requests(4))
+                .await
+                .expect("retry job starts");
+            let job = handle.job_ref();
+            let sent = sender
+                .send(
+                    &cx,
+                    SessionRequest::new(request, None).with_options(
+                        SendOptions::default()
+                            .in_job(job.clone())
+                            .retry_unknown_once(),
+                    ),
+                )
+                .await
+                .expect("stopped session send result");
+            drop(job);
+            let _ = handle.finish(json!({}));
+            jobs.shutdown("started barrier test complete");
+            sent
+        });
+        result_tx.send(result).expect("send result");
+    });
+    pause.wait_until_arrived();
+    let stopped = stop.stop(StopReason::Operator, "stop at the physical dispatch seam");
+    assert_eq!(stopped.cancelled.len(), 1);
+    assert!(
+        !stopped.cancelled[0].sent_before_stop_known,
+        "the stop snapshot must not publish an exact zero after dispatch won: {stopped:?}"
+    );
+    let sent = result_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("ticket cut wins while worker remains paused");
+    let hop = sent.replayed.hops.first().expect("one replay hop");
+    assert!(matches!(hop.outcome, Outcome::Unknown { .. }), "{hop:?}");
+    assert_eq!(hop.sent_bytes, 0, "the physical byte count is unknown");
+    assert!(!hop.sent_bytes_known);
+    assert!(
+        hop.tags
+            .iter()
+            .any(|tag| tag == "request-sent-wire-unknown"),
+        "dispatch-winner stop must not become a zero-byte refusal: {hop:?}"
+    );
+    assert!(sent.unknown_retry.is_none(), "{sent:?}");
+    assert_eq!(sent.replayed.hops.len(), 1, "no retry hop: {sent:?}");
+    assert_no_peer(&listener);
+    pause.release();
+    sending.join().expect("sender");
+    drop(backend_hold);
+}
+
+#[test]
+fn authoritative_ticket_stop_before_worker_start_is_dormant_and_zero_peer() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let (backend, pause) = ImpersonateBackend::spawn_start_decision_paused_for_test("chrome-149")
+        .expect("start-decision-paused backend");
+    let backend_hold = Arc::clone(&backend);
+    let (replay, stop) = replay_client_with_stop(clock, &gate, backend_choice(), backend, address);
+    let request = replay_request(address, Scheme::Http);
+    let (result_tx, result_rx) = mpsc::sync_channel(1);
+    let sending = thread::spawn(move || {
+        let replayed = on_runtime(move |cx| async move {
+            replay
+                .send(&cx, &request)
+                .await
+                .expect("pre-start ticket stop has a recorded outcome")
+        });
+        result_tx.send(replayed).expect("send result");
+    });
+
+    pause.wait_until_arrived();
+    let stopped = stop.stop(
+        StopReason::Operator,
+        "authoritative stop before the physical-send decision",
+    );
+    assert_eq!(stopped.cancelled.len(), 1, "the ticket is stopped now");
+    pause.release();
+    let replayed = result_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("ticket callback wakes the dormant worker");
+    let hop = replayed.hops.first().expect("one replay hop");
+    let Outcome::Stopped { interruption } = &hop.outcome else {
+        panic!("{hop:?}");
+    };
+    assert_eq!(interruption.sent_before_stop, 0);
+    assert_eq!(hop.sent_bytes, 0);
+    assert!(
+        hop.sent_bytes_known,
+        "the dormant request is exactly unsent"
+    );
+    assert!(
+        !hop.tags
+            .iter()
+            .any(|tag| tag == "request-sent-wire-unknown"),
+        "a stop that wins before dispatch is exactly unsent: {hop:?}"
+    );
+    assert_no_peer(&listener);
+    sending.join().expect("sender");
+    drop(backend_hold);
+}
+
+#[test]
+fn session_job_logged_out_head_at_response_barrier_is_never_retried() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let (request_tx, request_rx) = mpsc::sync_channel(1);
+    let peer = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("one checked connection");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("peer read timeout");
+        let mut request = Vec::new();
+        let mut piece = [0_u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut piece).expect("read request head");
+            assert_ne!(read, 0, "request head ended early");
+            request.extend_from_slice(&piece[..read]);
+        }
+        request_tx.send(request).expect("publish peer request");
+        stream
+            .write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .expect("publish logged-out response head");
+    });
+
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let (backend, pause) = ImpersonateBackend::spawn_response_head_paused_for_test("chrome-149")
+        .expect("response-head-paused backend");
+    let backend_hold = Arc::clone(&backend);
+    let (replay, stop) =
+        replay_client_with_stop(clock.clone(), &gate, backend_choice(), backend, address);
+    let jobs = retry_jobs(&clock, &gate);
+    let (sessions, alice) = logged_out_sessions(clock);
+    let sender = SessionSend::new(replay, sessions);
+    let request = replay_request(address, Scheme::Http);
+    let (result_tx, result_rx) = mpsc::sync_channel(1);
+    let sending = thread::spawn(move || {
+        let sent = on_runtime(move |cx| async move {
+            let handle = jobs
+                .start(&cx, JobSpec::new("crawl", json!({})).max_requests(4))
+                .await
+                .expect("retry job starts");
+            let job = handle.job_ref();
+            let sent = sender
+                .send(
+                    &cx,
+                    SessionRequest::new(request, Some(alice)).with_options(
+                        SendOptions::default()
+                            .in_job(job.clone())
+                            .retry_unknown_once(),
+                    ),
+                )
+                .await
+                .expect("proved response head has an outcome");
+            drop(job);
+            let _ = handle.finish(json!({}));
+            jobs.shutdown("response barrier test complete");
+            sent
+        });
+        result_tx.send(sent).expect("send result");
+    });
+
+    pause.wait_until_arrived();
+    stop.stop(
+        StopReason::Operator,
+        "stop after worker response-head publication",
+    );
+    pause.release();
+    let sent = result_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("ticket stop must wake the response-head transaction");
+    let hop = sent.replayed.hops.first().expect("one replay hop");
+    assert!(matches!(hop.outcome, Outcome::Unknown { .. }), "{hop:?}");
+    assert_eq!(
+        hop.sent_bytes, 0,
+        "physical byte count is unknown, not exact"
+    );
+    assert!(!hop.sent_bytes_known);
+    assert!(
+        hop.tags
+            .iter()
+            .any(|tag| tag == "request-sent-wire-unknown"),
+        "response evidence must carry the physical-count-unknown contract: {hop:?}"
+    );
+    assert!(sent.unknown_retry.is_none(), "{sent:?}");
+    assert!(sent.relogin.is_none(), "{sent:?}");
+    assert_eq!(sent.replayed.hops.len(), 1, "no retry hop: {sent:?}");
+    assert!(
+        request_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("peer saw request")
+            .starts_with(b"GET /controlled HTTP/1.1\r\n")
+    );
+    sending.join().expect("sender");
+    peer.join().expect("peer");
+    drop(backend_hold);
+}
+
+#[test]
+fn response_head_evidence_survives_a_pass_revoke_before_engine_read() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let (request_tx, request_rx) = mpsc::sync_channel(1);
+    let peer = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("one checked connection");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("peer read timeout");
+        let mut request = Vec::new();
+        let mut piece = [0_u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut piece).expect("read request head");
+            assert_ne!(read, 0, "request head ended early");
+            request.extend_from_slice(&piece[..read]);
+        }
+        request_tx.send(request).expect("publish peer request");
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .expect("publish response head");
+    });
+
+    let dir = tempfile::tempdir().expect("pass directory");
+    let pass_path = dir.path().join("engagement.pass.toml");
+    std::fs::write(&pass_path, pass_text(address, false)).expect("initial pass");
+    std::fs::set_permissions(&pass_path, std::fs::Permissions::from_mode(0o600))
+        .expect("pass permissions");
+    let clock = LabClock::default().shared();
+    let gate = Arc::new(load::open(
+        Some(&PassLocation {
+            path: pass_path.clone(),
+            source: PassSource::Flag,
+        }),
+        GateSettings {
+            required: true,
+            relay: RelayPolicy::Block,
+        },
+        clock.clone(),
+    ));
+    let (backend, pause) = ImpersonateBackend::spawn_response_head_paused_for_test("chrome-149")
+        .expect("response-head-paused backend");
+    let backend_hold = Arc::clone(&backend);
+    let replay = replay_client(clock, &gate, backend_choice(), backend, address);
+    let request = replay_request(address, Scheme::Http);
+    let (result_tx, result_rx) = mpsc::sync_channel(1);
+    let sending = thread::spawn(move || {
+        let replayed = on_runtime(move |cx| async move {
+            replay
+                .send(&cx, &request)
+                .await
+                .expect("proved response head has an unknown outcome")
+        });
+        result_tx.send(replayed).expect("send replay result");
+    });
+
+    pause.wait_until_arrived();
+    std::fs::write(&pass_path, pass_text(address, true)).expect("revoke pass");
+    assert!(
+        !matches!(
+            gate.recheck(),
+            teapot_engine::gate::watch::Recheck::Unchanged
+        ),
+        "revocation must change the live gate"
+    );
+    pause.release();
+    let replayed = result_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("pass revoke must wake the response-head transaction");
+    let hop = replayed.hops.first().expect("one replay hop");
+    assert!(matches!(hop.outcome, Outcome::Unknown { .. }), "{hop:?}");
+    assert_eq!(hop.sent_bytes, 0);
+    assert!(!hop.sent_bytes_known);
+    assert!(
+        hop.tags
+            .iter()
+            .any(|tag| tag == "request-sent-wire-unknown"),
+        "response evidence must carry physical-count-unknown: {hop:?}"
+    );
+    assert!(
+        request_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("peer saw request")
+            .starts_with(b"GET /controlled HTTP/1.1\r\n")
+    );
+    sending.join().expect("sender");
+    peer.join().expect("peer");
+    drop(backend_hold);
+}
+
+#[test]
+fn client_disconnect_after_worker_handoff_cancels_before_peer_connect() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let resolver = ScriptedResolver::new().script(HOST, [Step::answer([address.ip()])]);
+    let net = VirtualNet::new();
+    let inbound = net.listen("127.0.0.1:18083".parse().expect("virtual listener"));
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let (backend, pause) =
+        ImpersonateBackend::spawn_wire_paused_for_test("chrome-149").expect("wire-paused backend");
+    let backend_hold = Arc::clone(&backend);
+    let mut relay = RelayParts::new(Arc::clone(&gate), vec![inbound.addr()]);
+    relay.backends = backend_choice();
+    relay.impersonate = Some(backend);
+    let settings = ConnSettings::new(Duration::from_secs(5), Duration::from_secs(5));
+    let ctx = ConnContext::new(clock, Arc::new(resolver), Arc::new(net.clone()), settings)
+        .with_relay(relay);
+    let disconnect = Arc::new(AtomicBool::new(false));
+    let run_disconnect = Arc::clone(&disconnect);
+    let run_net = net;
+    let (done_tx, done_rx) = mpsc::sync_channel(1);
+    let sending = thread::spawn(move || {
+        on_runtime(move |cx| async move {
+            let peers = run_net.start(&cx).expect("virtual network");
+            let mut client = run_net.client(inbound.addr()).expect("virtual client");
+            let (server, _) = inbound.accept().await.expect("accept client");
+            let mut relay_task = cx
+                .spawn(move |cx| async move {
+                    Box::pin(serve_http1(
+                        &cx,
+                        &ctx,
+                        server,
+                        ConnInfo {
+                            facts: ConnectionFacts::default(),
+                            role: ListenerRole::Main,
+                            first: Vec::new(),
+                            inside_tunnel: false,
+                        },
+                    ))
+                    .await
+                })
+                .expect("relay task");
+            let request = format!(
+                "GET http://{HOST}:{}/disconnect HTTP/1.1\r\nHost: {HOST}:{}\r\nUser-Agent: {FIREFOX_UA}\r\n\r\n",
+                address.port(),
+                address.port(),
+            );
+            client
+                .write_all(request.as_bytes())
+                .await
+                .expect("write request");
+            while !run_disconnect.load(Ordering::Acquire) {
+                asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+            }
+            drop(client);
+            let _ = relay_task.join(&cx).await.expect("relay ends");
+            peers.stop(&cx).await;
+        });
+        done_tx.send(()).expect("done");
+    });
+    pause.wait_until_arrived();
+    disconnect.store(true, Ordering::Release);
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("client cut wins while worker remains paused");
+    assert_no_peer(&listener);
+    pause.release();
+    sending.join().expect("sender");
+    drop(backend_hold);
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the job listener, stop controller, bus and real peer form one exact-accounting witness"
+)]
+fn job_stop_after_worker_handoff_has_no_exact_written_state_or_peer_bytes() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    gate.scope().replace(exact_scope());
+    let stop = StopController::new((*gate).clone(), clock.clone());
+    let stop_request = stop.clone();
+    let allocator = Allocator::off();
+    let jobs = Jobs::new(JobsParts {
+        stop: stop.clone(),
+        window: Window::new((*gate).clone(), stop.clone(), clock.clone(), REPLAY_TIME),
+        allocator: allocator.clone(),
+        clock: clock.clone(),
+        gate: (*gate).clone(),
+        scope: gate.scope().clone(),
+        instance: "impersonate-stop-accounting-lab".to_owned(),
+        limits: JobLimits::default(),
+        records: MemoryRecords::new() as Arc<dyn JobRecords>,
+        challenge_host_limit: 3,
+    });
+    let resolver = Arc::new(ScriptedResolver::new().script(HOST, [Step::answer([address.ip()])]));
+    let net = Arc::new(VirtualNet::new());
+    let inbound = net.listen("127.0.0.1:18085".parse().expect("virtual listener"));
+    let (backend, pause) =
+        ImpersonateBackend::spawn_wire_paused_for_test("chrome-149").expect("wire-paused backend");
+    let backend_hold = Arc::clone(&backend);
+    let settings = ConnSettings::new(Duration::from_secs(2), Duration::from_secs(2));
+    let mut relay = RelayParts::new(Arc::clone(&gate), vec![inbound.addr()]);
+    relay.backends = backend_choice();
+    relay.impersonate = Some(backend);
+    let counters = Counters::shared();
+    let bus = EventBus::new(BusConfig::default(), counters.clone());
+    let events = bus.subscribe_thread(None);
+    let mut ctx = ConnContext::new(clock, Arc::clone(&resolver), Arc::clone(&net), settings)
+        .with_relay(relay);
+    ctx.allocator = allocator;
+    ctx.stop = Some(stop);
+    ctx.bus = bus;
+    ctx.counters = counters;
+
+    let run_net = Arc::clone(&net);
+    let (result_tx, result_rx) = mpsc::sync_channel(1);
+    let sending = thread::spawn(move || {
+        let result = on_runtime(move |cx| async move {
+            let peers = run_net.start(&cx).expect("virtual network");
+            let handle = jobs
+                .start(&cx, JobSpec::new("crawl", json!({})).max_requests(1))
+                .await
+                .expect("job starts");
+            let job = handle.job_ref();
+            ctx.job = Some(Arc::new(JobTraffic::new(job, Origin::Crawl)));
+            let mut client = run_net.client(inbound.addr()).expect("job client");
+            let (server, _) = inbound.accept().await.expect("accept job client");
+            let mut relay_task = cx
+                .spawn(move |cx| async move {
+                    Box::pin(serve_http1(
+                        &cx,
+                        &ctx,
+                        server,
+                        ConnInfo {
+                            facts: ConnectionFacts::default(),
+                            role: ListenerRole::Job(Origin::Crawl),
+                            first: Vec::new(),
+                            inside_tunnel: false,
+                        },
+                    ))
+                    .await
+                })
+                .expect("relay task");
+            let request = format!(
+                "GET /stopped HTTP/1.1\r\nHost: {HOST}:{}\r\nUser-Agent: {FIREFOX_UA}\r\nConnection: close\r\n\r\n",
+                address.port()
+            );
+            client
+                .write_all(request.as_bytes())
+                .await
+                .expect("write job request");
+            let mut response = Vec::new();
+            client
+                .read_to_end(&mut response)
+                .await
+                .expect("read stop refusal");
+            relay_task.join(&cx).await.expect("relay ends");
+            let outcome = handle.finish(json!({}));
+            jobs.shutdown("stop accounting test complete");
+            peers.stop(&cx).await;
+            (response, outcome.counters.sent, outcome.counters.units)
+        });
+        result_tx.send(result).expect("job result");
+    });
+
+    pause.wait_until_arrived();
+    stop_request.stop(
+        StopReason::Operator,
+        "stop before impersonate transport readiness",
+    );
+    let (response, sent, units) = result_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("stop wakes job relay while worker remains parked");
+    assert!(
+        response.is_empty(),
+        "a dispatch-winner stop must not send a false pre-wire refusal: {response:?}"
+    );
+    assert_eq!((sent, units), (1, 1), "connection admission remains spent");
+    assert_no_peer(&listener);
+
+    events.ack();
+    let mut published = Vec::new();
+    events.drain_into(&mut published, usize::MAX);
+    let states: Vec<_> = published
+        .into_iter()
+        .filter_map(|item| match item {
+            Item::Event(event) => match event.kind {
+                EventKind::Flow(flow) => match flow.transition {
+                    FlowTransition::Finished { state, .. } => Some(state),
+                    _ => None,
+                },
+                _ => None,
+            },
+            Item::Gap(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        states,
+        [FlowState::Interrupted],
+        "dispatch-winner evidence is unknown even when cancellation prevents peer action"
+    );
+    pause.release();
+    sending.join().expect("job sender");
+    drop(backend_hold);
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the job listener, response-head seam, stop ticket and capture bus form one linearization witness"
+)]
+fn response_head_flush_proves_action_without_claiming_synthetic_wire_bytes() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let (request_tx, request_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(0);
+    let peer = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("one checked connection");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("peer read timeout");
+        let mut request = Vec::new();
+        let mut piece = [0_u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut piece).expect("read request head");
+            assert_ne!(read, 0, "request head ended early");
+            request.extend_from_slice(&piece[..read]);
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n")
+            .expect("publish response head");
+        request_tx.send(request).expect("publish peer request");
+        release_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("release peer body");
+    });
+
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    gate.scope().replace(exact_scope());
+    let stop = StopController::new((*gate).clone(), clock.clone());
+    let stop_request = stop.clone();
+    let allocator = Allocator::off();
+    let jobs = Jobs::new(JobsParts {
+        stop: stop.clone(),
+        window: Window::new((*gate).clone(), stop.clone(), clock.clone(), REPLAY_TIME),
+        allocator: allocator.clone(),
+        clock: clock.clone(),
+        gate: (*gate).clone(),
+        scope: gate.scope().clone(),
+        instance: "impersonate-response-stop-lab".to_owned(),
+        limits: JobLimits::default(),
+        records: MemoryRecords::new() as Arc<dyn JobRecords>,
+        challenge_host_limit: 3,
+    });
+    let resolver = Arc::new(ScriptedResolver::new().script(HOST, [Step::answer([address.ip()])]));
+    let net = Arc::new(VirtualNet::new());
+    let inbound = net.listen("127.0.0.1:18086".parse().expect("virtual listener"));
+    let settings = ConnSettings::new(Duration::from_secs(2), Duration::from_secs(2));
+    let mut relay = RelayParts::new(Arc::clone(&gate), vec![inbound.addr()]);
+    relay.backends = backend_choice();
+    relay.impersonate = Some(ImpersonateBackend::spawn("chrome-149", &[]).expect("backend"));
+    let counters = Counters::shared();
+    let bus = EventBus::new(BusConfig::default(), counters.clone());
+    let events = bus.subscribe_thread(None);
+    let mut ctx = ConnContext::new(clock, Arc::clone(&resolver), Arc::clone(&net), settings)
+        .with_relay(relay);
+    ctx.allocator = allocator;
+    ctx.stop = Some(stop);
+    ctx.bus = bus;
+    ctx.counters = counters;
+
+    let expected_head = format!(
+        "GET /response-stop HTTP/1.1\r\nHost: {HOST}:{}\r\nUser-Agent: {FIREFOX_UA}\r\nConnection: close\r\n\r\n",
+        address.port()
+    );
+    let run_net = Arc::clone(&net);
+    let (response, record, sent, units) = on_runtime(move |cx| async move {
+        let peers = run_net.start(&cx).expect("virtual network");
+        let handle = jobs
+            .start(&cx, JobSpec::new("crawl", json!({})).max_requests(1))
+            .await
+            .expect("job starts");
+        let job = handle.job_ref();
+        ctx.job = Some(Arc::new(JobTraffic::new(job, Origin::Crawl)));
+        let mut client = run_net.client(inbound.addr()).expect("job client");
+        let (server, _) = inbound.accept().await.expect("accept job client");
+        let mut relay_task = cx
+            .spawn(move |cx| async move {
+                Box::pin(serve_http1(
+                    &cx,
+                    &ctx,
+                    server,
+                    ConnInfo {
+                        facts: ConnectionFacts::default(),
+                        role: ListenerRole::Job(Origin::Crawl),
+                        first: Vec::new(),
+                        inside_tunnel: false,
+                    },
+                ))
+                .await
+            })
+            .expect("relay task");
+        client
+            .write_all(expected_head.as_bytes())
+            .await
+            .expect("write job request");
+
+        let mut response = Vec::new();
+        let mut piece = [0_u8; 1024];
+        while !response.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = client.read(&mut piece).await.expect("read response head");
+            assert_ne!(read, 0, "response ended before its head");
+            response.extend_from_slice(&piece[..read]);
+        }
+        let record = stop_request.stop(
+            StopReason::Operator,
+            "stop after the authenticated response-head flush",
+        );
+        release_tx.send(()).expect("release peer");
+        client
+            .read_to_end(&mut response)
+            .await
+            .expect("read stopped response tail");
+        relay_task.join(&cx).await.expect("relay ends");
+        let outcome = handle.finish(json!({}));
+        jobs.shutdown("response-head stop test complete");
+        peers.stop(&cx).await;
+        (
+            response,
+            record,
+            outcome.counters.sent,
+            outcome.counters.units,
+        )
+    });
+
+    assert!(response.starts_with(b"HTTP/1.1 200"), "{response:?}");
+    assert_eq!((sent, units), (1, 1), "one job admission was spent");
+    let peer_request = request_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("peer request");
+    assert!(
+        record
+            .cancelled
+            .iter()
+            .all(|cancelled| cancelled.sent_before_stop == 0),
+        "the synthetic serializer is not a physical wreq byte witness: {:?}",
+        record.cancelled
+    );
+    assert!(
+        peer_request.starts_with(b"GET /response-stop HTTP/1.1\r\n"),
+        "{}",
+        String::from_utf8_lossy(&peer_request)
+    );
+
+    events.ack();
+    let mut published = Vec::new();
+    events.drain_into(&mut published, usize::MAX);
+    let transitions: Vec<_> = published
+        .into_iter()
+        .filter_map(|item| match item {
+            Item::Event(event) => match event.kind {
+                EventKind::Flow(flow) => Some(flow.transition),
+                _ => None,
+            },
+            Item::Gap(_) => None,
+        })
+        .collect();
+    assert!(
+        transitions.contains(&FlowTransition::RequestHead(MessageKind::RequestSent)),
+        "response-head evidence must still publish the logical sent request: {transitions:?}"
+    );
+    assert!(
+        transitions.contains(&FlowTransition::Tagged(
+            "request-sent-wire-unknown".to_owned()
+        )),
+        "the physical byte representation/count must be explicitly unknown: {transitions:?}"
+    );
+    assert!(
+        transitions.iter().any(|transition| matches!(
+            transition,
+            FlowTransition::Finished {
+                state: FlowState::Interrupted,
+                ..
+            }
+        )),
+        "the post-head stop must finish interrupted: {transitions:?}"
+    );
+    peer.join().expect("peer thread");
+}
+
+#[test]
+fn delayed_response_head_is_unknown_without_invented_sent_bytes() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let (request_tx, request_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(0);
+    let peer = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("one dispatched connection");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("peer read timeout");
+        let mut request = Vec::new();
+        let mut piece = [0_u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut piece).expect("read dispatched request");
+            assert_ne!(read, 0, "request ended before its head");
+            request.extend_from_slice(&piece[..read]);
+        }
+        request_tx.send(request).expect("publish request");
+        release_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("release delayed peer");
+    });
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let replay = replay_client(
+        clock,
+        &gate,
+        backend_choice(),
+        ImpersonateBackend::spawn("chrome-149", &[]).expect("backend"),
+        address,
+    );
+    let request = replay_request(address, Scheme::Http);
+    let replayed = on_runtime(move |cx| async move {
+        replay
+            .send(&cx, &request)
+            .await
+            .expect("dispatched request has an unknown outcome")
+    });
+    let wire = request_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("peer saw dispatched request");
+    assert!(wire.starts_with(b"GET /controlled HTTP/1.1\r\n"));
+    let hop = replayed.hops.first().expect("one replay hop");
+    assert!(matches!(hop.outcome, Outcome::Unknown { .. }), "{hop:?}");
+    assert_eq!(
+        hop.sent_bytes, 0,
+        "a possibly acted request has no invented exact byte count"
+    );
+    assert!(!hop.sent_bytes_known);
+    assert!(hop.tags.iter().any(|tag| tag == OUTCOME_UNKNOWN_TAG));
+    release_tx.send(()).expect("release peer");
+    peer.join().expect("delayed peer");
+}
+
+#[test]
+fn session_job_does_not_retry_started_wire_unknown_evidence() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let (peer_count_tx, peer_count_rx) = mpsc::sync_channel(1);
+    let peer = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("one dispatched connection");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("peer read timeout");
+        let mut request = Vec::new();
+        let mut piece = [0_u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut piece).expect("read first request");
+            assert_ne!(read, 0, "request ended before its head");
+            request.extend_from_slice(&piece[..read]);
+        }
+        drop(stream);
+        thread::sleep(Duration::from_millis(250));
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let requests = if listener.accept().is_ok() { 2 } else { 1 };
+        peer_count_tx.send(requests).expect("peer count");
+    });
+
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let replay = replay_client(
+        clock.clone(),
+        &gate,
+        backend_choice(),
+        ImpersonateBackend::spawn("chrome-149", &[]).expect("backend"),
+        address,
+    );
+    let jobs = retry_jobs(&clock, &gate);
+    let sender = SessionSend::new(replay, Sessions::new(clock));
+    let request = replay_request(address, Scheme::Http);
+    let sent = on_runtime(move |cx| async move {
+        let handle = jobs
+            .start(&cx, JobSpec::new("crawl", json!({})).max_requests(4))
+            .await
+            .expect("retry job starts");
+        let job = handle.job_ref();
+        let sent = sender
+            .send(
+                &cx,
+                SessionRequest::new(request, None).with_options(
+                    SendOptions::default()
+                        .in_job(job.clone())
+                        .retry_unknown_once(),
+                ),
+            )
+            .await
+            .expect("started transaction records an unknown outcome");
+        drop(job);
+        let _ = handle.finish(json!({}));
+        jobs.shutdown("started retry test complete");
+        sent
+    });
+    let hop = sent.replayed.hops.first().expect("one hop");
+    assert!(matches!(hop.outcome, Outcome::Unknown { .. }), "{hop:?}");
+    assert!(!hop.sent_bytes_known, "{hop:?}");
+    assert!(sent.unknown_retry.is_none(), "{sent:?}");
+    assert_eq!(sent.replayed.hops.len(), 1, "no second hop: {sent:?}");
+    assert_eq!(
+        peer_count_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("peer count"),
+        1,
+        "wire-unknown Started evidence must not be sent again"
+    );
+    peer.join().expect("peer");
+}
+
+#[test]
+fn logged_out_response_head_with_unknown_body_is_not_retried() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let (peer_count_tx, peer_count_rx) = mpsc::sync_channel(1);
+    let peer = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("one dispatched connection");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("peer read timeout");
+        let mut request = Vec::new();
+        let mut piece = [0_u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut piece).expect("read first request");
+            assert_ne!(read, 0, "request ended before its head");
+            request.extend_from_slice(&piece[..read]);
+        }
+        stream
+            .write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 4\r\nConnection: close\r\n\r\nx",
+            )
+            .expect("write logged-out response head and partial body");
+        thread::sleep(Duration::from_millis(300));
+        drop(stream);
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let requests = if listener.accept().is_ok() { 2 } else { 1 };
+        peer_count_tx.send(requests).expect("peer count");
+    });
+
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let short = RequestTime {
+        connect: Duration::from_secs(2),
+        head: Duration::from_secs(1),
+        body_idle: Duration::from_millis(100),
+    };
+    let (replay, _) = replay_client_with_stop_and_time(
+        clock.clone(),
+        &gate,
+        backend_choice(),
+        ImpersonateBackend::spawn("chrome-149", &[]).expect("backend"),
+        address,
+        short,
+    );
+    let jobs = retry_jobs(&clock, &gate);
+    let (sessions, alice) = logged_out_sessions(clock);
+    let sender = SessionSend::new(replay, sessions);
+    let request = replay_request(address, Scheme::Http);
+    let sent = on_runtime(move |cx| async move {
+        let handle = jobs
+            .start(&cx, JobSpec::new("crawl", json!({})).max_requests(4))
+            .await
+            .expect("retry job starts");
+        let job = handle.job_ref();
+        let sent = sender
+            .send(
+                &cx,
+                SessionRequest::new(request, Some(alice)).with_options(
+                    SendOptions::default()
+                        .in_job(job.clone())
+                        .retry_unknown_once(),
+                ),
+            )
+            .await
+            .expect("response-head transaction records an unknown outcome");
+        drop(job);
+        let _ = handle.finish(json!({}));
+        jobs.shutdown("response-head retry test complete");
+        sent
+    });
+    let hop = sent.replayed.hops.first().expect("one hop");
+    assert!(matches!(hop.outcome, Outcome::Unknown { .. }), "{hop:?}");
+    assert!(!hop.sent_bytes_known, "{hop:?}");
+    assert!(
+        sent.logged_out.is_some(),
+        "the 401 head was judged: {sent:?}"
+    );
+    assert!(sent.unknown_retry.is_none(), "{sent:?}");
+    assert!(sent.relogin.is_none(), "{sent:?}");
+    assert_eq!(sent.replayed.hops.len(), 1, "no second hop: {sent:?}");
+    assert_eq!(
+        peer_count_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("peer count"),
+        1,
+        "wire-unknown ResponseHead evidence must not enter retry or relogin"
+    );
+    peer.join().expect("peer");
+}
+
+#[test]
+fn complete_logged_out_impersonate_response_still_enters_relogin_policy() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let (peer_count_tx, peer_count_rx) = mpsc::sync_channel(1);
+    let peer = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("one dispatched connection");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("peer read timeout");
+        let mut request = Vec::new();
+        let mut piece = [0_u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut piece).expect("read request");
+            assert_ne!(read, 0, "request ended before its head");
+            request.extend_from_slice(&piece[..read]);
+        }
+        stream
+            .write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .expect("write complete logged-out response");
+        drop(stream);
+        thread::sleep(Duration::from_millis(250));
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let requests = if listener.accept().is_ok() { 2 } else { 1 };
+        peer_count_tx.send(requests).expect("peer count");
+    });
+
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let replay = replay_client(
+        clock.clone(),
+        &gate,
+        backend_choice(),
+        ImpersonateBackend::spawn("chrome-149", &[]).expect("backend"),
+        address,
+    );
+    let (sessions, alice) = logged_out_sessions(clock);
+    let sender = SessionSend::new(replay, sessions);
+    let request = replay_request(address, Scheme::Http);
+    let sent = on_runtime(move |cx| async move {
+        sender
+            .send(&cx, SessionRequest::new(request, Some(alice)))
+            .await
+            .expect("complete logged-out response")
+    });
+    let hop = sent.replayed.hops.first().expect("one hop");
+    assert!(matches!(hop.outcome, Outcome::Complete), "{hop:?}");
+    assert!(!hop.sent_bytes_known, "alternate physical count is unknown");
+    assert!(sent.logged_out.is_some(), "{sent:?}");
+    let relogin = sent
+        .relogin
+        .as_ref()
+        .expect("complete response enters relogin policy");
+    assert_eq!(relogin.not_retried.as_deref(), Some("no-login"));
+    assert_eq!(sent.replayed.hops.len(), 1, "{sent:?}");
+    assert_eq!(
+        peer_count_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("peer count"),
+        1,
+        "no-login policy does not resend the complete logged-out response"
+    );
+    peer.join().expect("peer");
+}
+
+#[test]
+fn backend_capacity_refuses_a_second_replay_before_peer_or_send_accounting() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let (first_head_tx, first_head_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(0);
+    let (second_peer_tx, second_peer_rx) = mpsc::sync_channel(1);
+    let peer = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("first checked connection");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("peer read timeout");
+        let mut request = Vec::new();
+        let mut piece = [0_u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut piece).expect("read first request");
+            assert_ne!(read, 0, "first request ended before its head");
+            request.extend_from_slice(&piece[..read]);
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n")
+            .expect("write held response head");
+        first_head_tx.send(()).expect("first response head");
+        release_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("release held response body");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let no_second_peer = listener
+            .accept()
+            .expect_err("busy refusal must not make a second connection")
+            .kind()
+            == io::ErrorKind::WouldBlock;
+        second_peer_tx
+            .send(no_second_peer)
+            .expect("second peer result");
+        stream.write_all(b"ok").expect("finish first response");
+    });
+
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let backend = ImpersonateBackend::spawn("chrome-149", &[]).expect("backend");
+    let first = replay_client(
+        clock.clone(),
+        &gate,
+        backend_choice(),
+        Arc::clone(&backend),
+        address,
+    );
+    let second = replay_client(clock, &gate, backend_choice(), backend, address);
+    let first_request = replay_request(address, Scheme::Http);
+    let (first_result_tx, first_result_rx) = mpsc::sync_channel(1);
+    let first_send = thread::spawn(move || {
+        let result = on_runtime(move |cx| async move { first.send(&cx, &first_request).await });
+        first_result_tx.send(result).expect("first replay result");
+    });
+
+    first_head_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("first response body remains held");
+    let second_request = replay_request(address, Scheme::Http);
+    let error = on_runtime(move |cx| async move {
+        second
+            .send(&cx, &second_request)
+            .await
+            .expect_err("owned backend capacity refuses before replay admission")
+    });
+    assert!(
+        error.to_string().contains("impersonate backend is busy"),
+        "{error}"
+    );
+    release_tx.send(()).expect("release first response");
+    assert!(
+        second_peer_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second peer assertion")
+    );
+    first_result_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("first replay finishes")
+        .expect("first replay succeeds");
+    first_send.join().expect("first replay thread");
+    peer.join().expect("held response peer");
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "two concurrent job-listener exchanges and byte-counting peer form one accounting witness"
+)]
+fn backend_capacity_refuses_a_second_job_request_without_spending_its_budget() {
+    let peer_listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = peer_listener.local_addr().expect("peer address");
+    let (first_head_tx, first_head_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let (no_second_peer_tx, no_second_peer_rx) = mpsc::sync_channel(1);
+    let peer = thread::spawn(move || {
+        let (mut stream, _) = peer_listener.accept().expect("first checked connection");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("peer read timeout");
+        let mut request = Vec::new();
+        let mut piece = [0_u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut piece).expect("read first job request");
+            assert_ne!(read, 0, "first job request ended before its head");
+            request.extend_from_slice(&piece[..read]);
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n")
+            .expect("write held response head");
+        first_head_tx.send(()).expect("first response head");
+        release_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("release held response body");
+        peer_listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let no_second_peer = peer_listener
+            .accept()
+            .expect_err("busy job refusal must not make a second connection")
+            .kind()
+            == io::ErrorKind::WouldBlock;
+        no_second_peer_tx
+            .send(no_second_peer)
+            .expect("second peer result");
+        stream.write_all(b"ok").expect("finish first response");
+    });
+
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    gate.scope().replace(exact_scope());
+    let stop = StopController::new((*gate).clone(), clock.clone());
+    let allocator = Allocator::off();
+    let jobs = Jobs::new(JobsParts {
+        stop: stop.clone(),
+        window: Window::new((*gate).clone(), stop.clone(), clock.clone(), REPLAY_TIME),
+        allocator: allocator.clone(),
+        clock: clock.clone(),
+        gate: (*gate).clone(),
+        scope: gate.scope().clone(),
+        instance: "impersonate-capacity-lab".to_owned(),
+        limits: JobLimits::default(),
+        records: MemoryRecords::new() as Arc<dyn JobRecords>,
+        challenge_host_limit: 3,
+    });
+    let resolver = Arc::new(ScriptedResolver::new().script(
+        HOST,
+        [Step::answer([address.ip()]), Step::answer([address.ip()])],
+    ));
+    let net = Arc::new(VirtualNet::new());
+    let inbound = net.listen("127.0.0.1:18084".parse().expect("virtual listener"));
+    let backend = ImpersonateBackend::spawn("chrome-149", &[]).expect("backend");
+    let settings = ConnSettings::new(Duration::from_secs(2), Duration::from_secs(2));
+    let mut relay = RelayParts::new(Arc::clone(&gate), vec![inbound.addr()]);
+    relay.backends = backend_choice();
+    relay.impersonate = Some(backend);
+    let mut ctx = ConnContext::new(clock, Arc::clone(&resolver), Arc::clone(&net), settings)
+        .with_relay(relay);
+    ctx.allocator = allocator;
+    ctx.stop = Some(stop);
+
+    let run_net = Arc::clone(&net);
+    let run_jobs = jobs;
+    on_runtime(move |cx| async move {
+        let peers = run_net.start(&cx).expect("virtual network");
+        let handle = run_jobs
+            .start(&cx, JobSpec::new("crawl", json!({})).max_requests(2))
+            .await
+            .expect("job starts");
+        let job = handle.job_ref();
+        ctx.job = Some(Arc::new(JobTraffic::new(job.clone(), Origin::Crawl)));
+        let ctx = Arc::new(ctx);
+
+        let request = format!(
+            "GET /held HTTP/1.1\r\nHost: {HOST}:{}\r\nUser-Agent: {FIREFOX_UA}\r\nConnection: close\r\n\r\n",
+            address.port()
+        );
+        let mut first_client = run_net.client(inbound.addr()).expect("first job client");
+        let (first_server, _) = inbound.accept().await.expect("accept first job client");
+        let first_ctx = Arc::clone(&ctx);
+        let mut first_relay = cx
+            .spawn(move |cx| async move {
+                Box::pin(serve_http1(
+                    &cx,
+                    &first_ctx,
+                    first_server,
+                    ConnInfo {
+                        facts: ConnectionFacts::default(),
+                        role: ListenerRole::Job(Origin::Crawl),
+                        first: Vec::new(),
+                        inside_tunnel: false,
+                    },
+                ))
+                .await
+            })
+            .expect("first relay task");
+        first_client
+            .write_all(request.as_bytes())
+            .await
+            .expect("write first job request");
+        let mut first_response = cx
+            .spawn(move |_cx| async move {
+                let mut response = Vec::new();
+                first_client
+                    .read_to_end(&mut response)
+                    .await
+                    .expect("read first job response");
+                response
+            })
+            .expect("first response task");
+
+        loop {
+            match first_head_rx.try_recv() {
+                Ok(()) => break,
+                Err(mpsc::TryRecvError::Empty) => {
+                    asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => panic!("first peer stopped"),
+            }
+        }
+        assert_eq!((job.counters().sent, job.counters().units), (1, 1));
+
+        let mut second_client = run_net.client(inbound.addr()).expect("second job client");
+        let (second_server, _) = inbound.accept().await.expect("accept second job client");
+        let second_ctx = Arc::clone(&ctx);
+        let mut second_relay = cx
+            .spawn(move |cx| async move {
+                Box::pin(serve_http1(
+                    &cx,
+                    &second_ctx,
+                    second_server,
+                    ConnInfo {
+                        facts: ConnectionFacts::default(),
+                        role: ListenerRole::Job(Origin::Crawl),
+                        first: Vec::new(),
+                        inside_tunnel: false,
+                    },
+                ))
+                .await
+            })
+            .expect("second relay task");
+        second_client
+            .write_all(request.as_bytes())
+            .await
+            .expect("write second job request");
+        let mut second_response = Vec::new();
+        second_client
+            .read_to_end(&mut second_response)
+            .await
+            .expect("read busy refusal");
+        second_relay.join(&cx).await.expect("second relay ends");
+        assert!(
+            second_response.starts_with(b"HTTP/1.1 403"),
+            "{second_response:?}"
+        );
+        let counters = job.counters();
+        assert_eq!(
+            (counters.sent, counters.units),
+            (1, 1),
+            "busy refusal preserves the second request budget and pass unit"
+        );
+
+        release_tx.send(()).expect("release first response");
+        assert!(
+            no_second_peer_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("second peer assertion")
+        );
+        let first_bytes = first_response.join(&cx).await.expect("first response ends");
+        first_relay.join(&cx).await.expect("first relay ends");
+        assert!(first_bytes.starts_with(b"HTTP/1.1 200"), "{first_bytes:?}");
+
+        let outcome = handle.finish(json!({}));
+        assert_eq!((outcome.counters.sent, outcome.counters.units), (1, 1));
+        run_jobs.shutdown("capacity test complete");
+        peers.stop(&cx).await;
+    });
+    peer.join().expect("held job peer");
+}

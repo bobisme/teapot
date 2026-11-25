@@ -9,6 +9,7 @@ use teapot_core::flow::{
 };
 
 use super::{Bodies, ExportBody};
+use teapot_core::flow::ResponseRepresentation;
 
 /// The first line of a message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,9 +189,10 @@ impl Msg {
 /// and one response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum View {
-    /// What reached the server: the request as written upstream (after the
-    /// next-hop rewrite and edits, else as received) and the response as
-    /// received from the server. The default: it is what a replay repeats.
+    /// The captured sent request (after the next-hop rewrite and edits, else
+    /// as received) and the captured upstream response. For an alternate
+    /// transport either can be a logical/parsed form rather than a claim
+    /// about physical bytes. The default: it is what a replay repeats.
     #[default]
     Upstream,
     /// What the client saw: the request as the client sent it and the response
@@ -198,16 +200,89 @@ pub enum View {
     Client,
 }
 
+/// What relationship an exported request has to an HTTP connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestRepresentation {
+    /// A request captured from the physical upstream connection.
+    PhysicalUpstream,
+    /// The checked request given to an alternate transport; its physical
+    /// representation is unavailable.
+    LogicalChecked,
+    /// The request received from the downstream client.
+    ClientReceived,
+}
+
+impl RequestRepresentation {
+    /// Stable spelling for structured exports.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PhysicalUpstream => "physical_upstream",
+            Self::LogicalChecked => "logical_checked",
+            Self::ClientReceived => "client_received",
+        }
+    }
+}
+
+/// The representation selected by `view`.
+#[must_use]
+pub const fn request_representation(flow: &Flow, view: View) -> RequestRepresentation {
+    match view {
+        View::Client => RequestRepresentation::ClientReceived,
+        View::Upstream if flow.request_sent.is_none() => RequestRepresentation::ClientReceived,
+        View::Upstream if flow.connection.upstream_request_rebuilt => {
+            RequestRepresentation::LogicalChecked
+        }
+        View::Upstream => RequestRepresentation::PhysicalUpstream,
+    }
+}
+
+/// The representation selected for the exported response by `view`.
+#[must_use]
+pub fn response_representation(flow: &Flow, view: View) -> ResponseRepresentation {
+    match view {
+        View::Client if flow.response_sent.is_some() => ResponseRepresentation::ClientSent,
+        View::Upstream | View::Client if flow.response.is_none() => ResponseRepresentation::Unknown,
+        View::Client if flow.connection.id.is_some() => ResponseRepresentation::ClientSent,
+        View::Client | View::Upstream => flow.connection.response_representation(),
+    }
+}
+
+fn qualify_response(response: &mut Option<Msg>, representation: ResponseRepresentation) {
+    let Some(response) = response else {
+        return;
+    };
+    match representation {
+        ResponseRepresentation::PhysicalUpstream | ResponseRepresentation::ClientSent => {}
+        ResponseRepresentation::ParsedRebuilt => response.notes.push(
+            "this is a parsed/rebuilt logical response; the physical origin response is unavailable"
+                .to_owned(),
+        ),
+        ResponseRepresentation::Unknown => response.notes.push(
+            "this response's relationship to physical origin bytes is unknown".to_owned(),
+        ),
+    }
+}
+
 /// The request and response of `flow` as working copies, for `view`.
 #[must_use]
 pub fn exchange(flow: &Flow, bodies: &Bodies, view: View) -> (Msg, Option<Msg>) {
     match view {
         View::Upstream => {
-            let request = flow.request_sent.as_ref().map_or_else(
+            let mut request = flow.request_sent.as_ref().map_or_else(
                 || Msg::of_request(&flow.request, bodies.request.as_ref()),
                 |r| Msg::of_request(r, bodies.request_sent.as_ref()),
             );
-            let response = flow.response.as_ref().map_or_else(
+            if flow.connection.upstream_request_rebuilt {
+                request.notes.push(if flow.request_sent.is_some() {
+                    "this is the logical checked request; the alternate transport's physical upstream representation is unavailable"
+                        .to_owned()
+                } else {
+                    "the alternate transport's physical upstream representation is unavailable; this export fell back to the client-received request"
+                        .to_owned()
+                });
+            }
+            let mut response = flow.response.as_ref().map_or_else(
                 || {
                     flow.response_sent
                         .as_ref()
@@ -215,11 +290,12 @@ pub fn exchange(flow: &Flow, bodies: &Bodies, view: View) -> (Msg, Option<Msg>) 
                 },
                 |r| Some(Msg::of_response(r, bodies.response.as_ref())),
             );
+            qualify_response(&mut response, response_representation(flow, View::Upstream));
             (request, response)
         }
         View::Client => {
             let request = Msg::of_request(&flow.request, bodies.request.as_ref());
-            let response = flow.response_sent.as_ref().map_or_else(
+            let mut response = flow.response_sent.as_ref().map_or_else(
                 || {
                     flow.response
                         .as_ref()
@@ -227,6 +303,7 @@ pub fn exchange(flow: &Flow, bodies: &Bodies, view: View) -> (Msg, Option<Msg>) 
                 },
                 |r| Some(Msg::of_response(r, bodies.response_sent.as_ref())),
             );
+            qualify_response(&mut response, response_representation(flow, View::Client));
             (request, response)
         }
     }

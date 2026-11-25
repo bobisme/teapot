@@ -24,8 +24,8 @@
 //!
 //! ```text
 //! client                                   engine
-//! {"type":"hello","protocol":1,...}   ──▶
-//!                                     ◀──  {"type":"welcome","protocol":1,"project":"…","instance":"…",...}
+//! {"type":"hello","protocol":2,...}   ──▶
+//!                                     ◀──  {"type":"welcome","protocol":2,"project":"…","instance":"…",...}
 //! {"type":"request","id":1,"command":"flows.tail","args":{}} ──▶
 //!                                     ◀──  {"type":"item","id":1,"item":{...}}      (zero or more)
 //!                                     ◀──  {"type":"gap","id":1,"dropped":12}       (the client fell behind)
@@ -52,7 +52,12 @@ use crate::registry::{ClientKind, CommandError, Confirmation, Envelope, Exit};
 /// `hello` and `welcome` frames keep
 /// their `type`, `protocol` and `build` fields in every version, so two
 /// builds can always tell each other which versions they speak.
-pub const PROTOCOL_VERSION: u32 = 1;
+///
+/// Version 2 makes truthful request and response representation metadata a
+/// required semantic contract. A version-1 engine can omit that metadata and
+/// describe a rebuilt alternate-transport message as physical wire evidence,
+/// so peers must restart rather than mix those versions.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// This build's version, sent in the handshake for diagnostics.
 pub const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -487,7 +492,7 @@ mod tests {
         assert_eq!(
             String::from_utf8(bytes).expect("utf8"),
             format!(
-                "{{\"type\":\"hello\",\"protocol\":1,\"build\":\"{BUILD_VERSION}\",\"client\":\"cli\",\"project\":\"0123456789abcdef0123456789abcdef\"}}\n"
+                "{{\"type\":\"hello\",\"protocol\":2,\"build\":\"{BUILD_VERSION}\",\"client\":\"cli\",\"project\":\"0123456789abcdef0123456789abcdef\"}}\n"
             )
         );
         let request: ClientFrame = decode(

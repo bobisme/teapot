@@ -511,7 +511,8 @@ pub struct StepFlow {
     /// The request body was content-decoded: the step drops its
     /// `Content-Encoding` header and sends it as it is.
     pub request_body_decoded: bool,
-    /// The response as the server sent it.
+    /// The captured upstream response. It can be parsed/rebuilt rather than
+    /// physical origin evidence; macro construction uses its HTTP semantics.
     pub response: Response,
     /// Its body (a prefix of it when long).
     pub response_body: Vec<u8>,

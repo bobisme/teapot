@@ -318,6 +318,7 @@ const SESSIONS_WALK: &[(&str, i32)] = &[
     ("teapot sessions capture alice --from @last --dry-run", 0),
     ("teapot sessions capture alice --from @last", 0),
     ("teapot sessions capture carol --wait --timeout 300", 0),
+    ("teapot clearances drop app.example.test", 0),
     (
         "teapot sessions create bob --origin https://app.example.test --domain app.example.test --cookie sid=@sid.txt",
         0,

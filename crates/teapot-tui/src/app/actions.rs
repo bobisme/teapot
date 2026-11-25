@@ -313,7 +313,7 @@ pub const ACTIONS: &[ActionDef] = &[
     ActionDef::ui("editor.send", crate::overlays::request_editor::send)
         .keys(&[(EDITOR, "Ctrl+s")])
         .hint("send")
-        .help("Send the edited request (one unit of the requests ceiling)"),
+        .help("Send (one unit); an absolute URL moves the destination and updates an unchanged matching Host; Host alone does not move it"),
     ActionDef::ui("editor.diff", crate::overlays::request_editor::open_diff)
         .keys(&[(EDITOR, "Ctrl+d")])
         .hint("diff")
@@ -396,7 +396,7 @@ pub const ACTIONS: &[ActionDef] = &[
     ActionDef::ui("intercept.send", crate::overlays::intercept::send)
         .keys(&[(crate::overlays::intercept::EDIT, "Ctrl+s")])
         .hint("forward")
-        .help("Forward the paused message, edited or not"),
+        .help("Forward; an absolute URL moves the destination and updates an unchanged matching Host; Host alone does not move it"),
     ActionDef::ui("intercept.original", crate::overlays::intercept::reset)
         .keys(&[(crate::overlays::intercept::EDIT, "Ctrl+r")])
         .hint("original")
@@ -526,7 +526,7 @@ pub const ACTIONS: &[ActionDef] = &[
     ActionDef::ui("message.form", crate::views::flows::message::toggle_form)
         .keys(&[(FLOWS, "u")])
         .hint("upstream")
-        .help("Show the other form: as received, or as sent upstream / to the client"),
+        .help("Show the other form: as received, or the captured sent form"),
     ActionDef::ui("message.fold", crate::views::flows::message::fold)
         .keys(&[(FLOWS, "z")])
         .hint("fold")
@@ -595,6 +595,10 @@ pub const ACTIONS: &[ActionDef] = &[
         .keys(&[(FLOWS, "D")])
         .hint("vs parent")
         .help("Compare the selected flow with the flow it was replayed from"),
+    ActionDef::ui("diff.request-form", crate::overlays::diff::refresh)
+        .keys(&[(DIFF, "u")])
+        .hint("request form")
+        .help("Switch between captured sent forms and client-received originals"),
     ActionDef::ui(
         crate::overlays::diff::REFRESH,
         crate::overlays::diff::refresh,

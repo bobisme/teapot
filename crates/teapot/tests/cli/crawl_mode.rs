@@ -304,7 +304,7 @@ impl World {
     /// The text with what changes between runs replaced: the paths, the
     /// ports and every RFC 3339 time.
     fn steady(&self, text: &str, ports: &[u16]) -> String {
-        let mut text = text.replace(&self.root().to_string_lossy().into_owned(), "<root>");
+        let mut text = crate::test_support::normalize_temp_path(text, self.root(), "<root>");
         for (i, port) in ports.iter().enumerate() {
             text = text.replace(&format!(":{port}"), &format!(":<port{i}>"));
         }

@@ -63,12 +63,16 @@ pub enum OpenError {
     /// Binding failed.
     #[error(transparent)]
     Listen(#[from] ListenError),
+    /// The operating system could not issue the listener's private browser
+    /// capability.
+    #[error(transparent)]
+    Capability(#[from] crate::clearance::capture::CapabilityError),
 }
 
 /// Opens session listeners; the engine's one, generic over its resolver and
 /// dialer, behind a trait object so [`crate::engine::EngineCtx`] is not.
 trait Starter: Send + Sync {
-    fn open(&self, own: Option<Arc<OwnTraffic>>) -> Result<Opened, ListenError>;
+    fn open(&self, own: Option<Arc<OwnTraffic>>) -> Result<Opened, OpenError>;
 
     /// bn-241n: a job's listener, bound like a session's and served in the
     /// job's region (`crate::jobs::listener`).
@@ -86,6 +90,7 @@ struct Opened {
     stop: Arc<ShutdownController>,
     stats: Arc<ListenerStats>,
     joined: Joined,
+    capture_capability: Option<crate::clearance::capture::CaptureCapability>,
 }
 
 struct Start<R, D: Dial> {
@@ -96,14 +101,25 @@ struct Start<R, D: Dial> {
 }
 
 impl<R: Resolve + 'static, D: Dial> Starter for Start<R, D> {
-    fn open(&self, own: Option<Arc<OwnTraffic>>) -> Result<Opened, ListenError> {
+    fn open(&self, own: Option<Arc<OwnTraffic>>) -> Result<Opened, OpenError> {
         let bound = listener::bind(ListenSpec {
             address: self.address,
             port: PortChoice::Exact(0),
             backlog: self.backlog,
         })?;
         let addr = bound.addr;
-        let ctx = Arc::new(self.ctx.sibling(own));
+        let (clearance_capture, capture_capability) = self
+            .ctx
+            .clearance_capture
+            .as_ref()
+            .map(|capture| capture.arm(self.ctx.clock.monotonic()))
+            .transpose()?
+            .map_or((None, None), |(capture, capability)| {
+                (Some(capture), Some(capability))
+            });
+        let mut ctx = self.ctx.sibling(own);
+        ctx.clearance_capture = clearance_capture;
+        let ctx = Arc::new(ctx);
         let joined = ctx.listeners.join(addr);
         let stats = Arc::new(ListenerStats::default());
         let stop = Arc::new(ShutdownController::new());
@@ -133,6 +149,7 @@ impl<R: Resolve + 'static, D: Dial> Starter for Start<R, D> {
             stop,
             stats,
             joined,
+            capture_capability,
         })
     }
 
@@ -266,6 +283,7 @@ impl BrowserListeners {
             live,
             registry: Arc::clone(self),
             _joined: opened.joined,
+            capture_capability: opened.capture_capability,
         })
     }
 
@@ -328,6 +346,7 @@ pub struct SessionListener {
     live: Arc<Live>,
     registry: Arc<BrowserListeners>,
     _joined: Joined,
+    capture_capability: Option<crate::clearance::capture::CaptureCapability>,
 }
 
 impl std::fmt::Debug for SessionListener {
@@ -344,6 +363,15 @@ impl SessionListener {
     #[must_use]
     pub const fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Private capability injected by the built-in browser driver. It is
+    /// absent when manual clearance capture is not configured.
+    #[must_use]
+    pub const fn capture_capability(
+        &self,
+    ) -> Option<&crate::clearance::capture::CaptureCapability> {
+        self.capture_capability.as_ref()
     }
 
     /// The browser's own requests refused so far.

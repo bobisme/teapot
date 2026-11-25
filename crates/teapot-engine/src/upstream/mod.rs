@@ -15,3 +15,5 @@ pub mod tcp_dial;
 
 // M6 (notes/m6-layout.md): ownership in each module.
 pub mod backend;
+#[cfg(feature = "impersonate")]
+pub mod impersonate;

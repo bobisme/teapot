@@ -423,7 +423,7 @@ fn a_stop_at_the_end_of_the_window_cannot_be_resumed_with_a_later_valid_until() 
 /// (`2026-11-20T10:00:00Z` and the rest of the stamp) and stop generations.
 fn steady(root: &Path, text: &str) -> String {
     const KEYS: [&str; 2] = ["\"generation\":", "generation  "];
-    let text = text.replace(&root.to_string_lossy().into_owned(), "<root>");
+    let text = crate::test_support::normalize_temp_path(text, root, "<root>");
     let mut out = String::with_capacity(text.len());
     let mut rest = text.as_str();
     while let Some(c) = rest.chars().next() {
@@ -466,7 +466,7 @@ fn stop_and_resume_output_against_a_latched_pass_stop() {
     assert!(warning.get("command").is_none(), "{warning:#}");
     let recovery = format!(
         "once the owner restores approval, run `teapot resume --project {}`",
-        w.project().display(),
+        crate::test_support::canonical_path(&w.project()).display(),
     );
     assert_eq!(stopped["stop"]["latched"]["fix"], recovery, "{stopped:#}");
     let (exit, refused) = w.json(&["resume"]);

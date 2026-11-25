@@ -210,7 +210,8 @@ fn help_inside_the_editor_lists_its_keys_and_stop_but_no_dead_global_keys() {
     let keymap = Keymap::defaults(ACTIONS);
     let help = Help::from_keymap(&keymap, &[EDITOR]);
     let text = format!("{:?}", help.rows());
-    assert!(text.contains("Send the edited request"), "{text}");
+    assert!(text.contains("Send (one unit)"), "{text}");
+    assert!(text.contains("Host alone does not move"), "{text}");
     assert!(text.contains("Stop every job"), "{text}");
     for dead in [
         "Open the command line",

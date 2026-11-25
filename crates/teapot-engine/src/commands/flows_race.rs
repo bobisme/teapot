@@ -1175,9 +1175,19 @@ mod tests {
             answer_after_ns: None,
             release_step: None,
             sent_bytes: 0,
+            sent_bytes_known: true,
             blocked: false,
             reason: None,
         }
+    }
+
+    #[test]
+    fn race_item_json_exposes_physical_byte_count_knownness() {
+        let mut item = item(0, ItemState::OutcomeUnknown, None, None);
+        item.sent_bytes_known = false;
+        let value = serde_json::to_value(item).expect("serialize race item");
+        assert_eq!(value["sent_bytes"], 0);
+        assert_eq!(value["sent_bytes_known"], false);
     }
 
     fn result(items: Vec<RaceItem>) -> RaceResult {

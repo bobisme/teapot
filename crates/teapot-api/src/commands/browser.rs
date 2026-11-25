@@ -88,6 +88,14 @@ pub struct BrowserLaunched {
     pub headless: bool,
     /// Every argument it was started with.
     pub args: Vec<String>,
+    /// Maximum capture-window length in seconds, counted from private
+    /// listener creation just before browser launch. Absent when capture is
+    /// not armed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearance_capture_window_seconds: Option<u64>,
+    /// How to obtain a fresh capture window after it expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearance_capture_rearm: Option<String>,
 }
 
 /// A headless page load.

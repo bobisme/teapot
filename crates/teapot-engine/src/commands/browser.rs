@@ -33,6 +33,7 @@ use teapot_api::registry::{
     Advice, AdviceLevel, CommandError, Items, Reply, StreamHandler, reason,
 };
 use teapot_core::dirs::{self, Env};
+use teapot_core::session::Secret;
 use teapot_store::config::Config;
 use teapot_store::config::browser::Browser as BrowserConfig;
 
@@ -61,6 +62,19 @@ pub const APPROVE_FIX: &str =
 /// No browser was found: doctor's warning and the browser crawl's
 /// `browser-not-found` (exit 2) say this.
 pub const NO_BROWSER: &str = "no Chromium, Chrome, Brave or Edge found; teapot browser and the browser crawl cannot run (HTTP mode works)";
+
+fn capture_window_advice() -> Advice {
+    Advice::new(
+        AdviceLevel::Warn,
+        "browser-clearance-capture-window",
+        format!(
+            "manual browser clearance capture is available for at most {} seconds from private listener creation; {}",
+            crate::clearance::capture::CAPABILITY_LIFETIME.as_secs(),
+            crate::clearance::capture::REARM_INSTRUCTION
+        ),
+    )
+    .with_command("teapot browser")
+}
 
 /// What the browser crawl (bn-11yf) launches with: the same choice of
 /// executable, approval, CA pin and profile directory as `teapot browser`.
@@ -278,6 +292,10 @@ fn check_display(env: &Env, headless: bool, enforced: bool) -> Result<(), Comman
 }
 
 /// Everything up to a running [`Session`] and its listener.
+#[allow(
+    clippy::too_many_lines,
+    reason = "browser approval, listener arming and launch setup are one fail-closed operation"
+)]
 fn prepare(
     ctx: &EngineCtx,
     args: &BrowserArgs,
@@ -329,14 +347,13 @@ fn prepare(
             "teapot doctor",
         )
     })?;
-    // Headless, the session loads the page itself over CDP in a tab of its
-    // own; the page on the command line as well would open a second tab and
-    // fetch everything twice (bn-3mn, seen with Chromium 147).
-    let start_url = if args.headless {
-        None
-    } else {
-        args.url.clone()
-    };
+    if listener.capture_capability().is_some() {
+        advice.push(capture_window_advice());
+    }
+    // Both headed and headless sessions navigate over CDP only after their
+    // private proxy capability is installed. No target URL is allowed on the
+    // process command line, where Chromium could fetch it first.
+    let start_url = None;
     // Checked here for the usage error; the launch builds the same list.
     launch::launch_args(
         &profile.user_data_dir(),
@@ -386,6 +403,9 @@ fn prepare(
         },
         url: args.url.clone(),
         timeout: Duration::from_secs(args.timeout),
+        capture_capability: listener
+            .capture_capability()
+            .map(|capability| Secret::new(capability.header_value())),
     });
     Ok((session, listener, advice))
 }
@@ -657,6 +677,7 @@ fn probe_in(executable: &Path, cache: &Path, clock: SharedClock) -> Result<Sandb
         },
         url: Some("data:text/html,<title>teapot</title>".to_owned()),
         timeout: PROBE_TIMEOUT,
+        capture_capability: None,
     });
     for event in session.wait() {
         if let SessionEvent::Done(result) = event {

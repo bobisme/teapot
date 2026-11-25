@@ -143,6 +143,11 @@ pub struct ConnContext<R, D: Dial> {
     /// Capture to the store: take a sender per flow with
     /// [`ConnContext::capture_sender`]. `None` in tests without a store.
     pub capture: Option<CaptureHandle>,
+    /// Browser-clearance observer. The production main listener holds the
+    /// unarmed shared instance; an explicitly opened built-in browser
+    /// listener replaces it with a private, short-lived armed wrapper. Job
+    /// listeners never inherit it.
+    pub clearance_capture: Option<crate::clearance::capture::ManualCapture>,
     /// Health counters (bn-1du).
     pub counters: Arc<Counters>,
     /// Live events for subscribers (bn-32s): each flow publishes through a
@@ -246,6 +251,7 @@ impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
             dialer,
             minter: Arc::default(),
             capture: None,
+            clearance_capture: None,
             bus,
             counters,
             settings,
@@ -286,6 +292,10 @@ impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
             dialer: Arc::clone(&self.dialer),
             minter: Arc::clone(&self.minter),
             capture: self.capture.clone(),
+            // bn-2m4t: a generic sibling cannot inherit manual capture. The
+            // built-in browser listener explicitly installs an armed wrapper
+            // after constructing this sibling.
+            clearance_capture: None,
             counters: Arc::clone(&self.counters),
             bus: self.bus.clone(),
             settings: self.settings,
@@ -354,6 +364,7 @@ impl<R, D: Dial> std::fmt::Debug for ConnContext<R, D> {
             .field("settings", &self.settings)
             .field("minter", &self.minter)
             .field("capture", &self.capture.is_some())
+            .field("clearance_capture", &self.clearance_capture.is_some())
             .field("relay", &self.relay)
             .finish_non_exhaustive()
     }

@@ -1,5 +1,5 @@
  teapot  proxy ?  intercept -
- ┌Diff #1 and #2 · side by side───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+ ┌Diff #1 and #2 · side by side · request forms───────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
  │ A #1 200   B #2 200   status same                                                                                                                          │
 *│ body 100% similar · response time 83 ms · not fully compared                                                                                               │
  │ ! response body of B: cut at the capture limit; not compared as equal                                                                                      │
@@ -43,6 +43,6 @@
  │                                                                                                                                                            │
  │                                                                                                                                                            │
  │                                                                                                                                                            │
- │ s layout  j/k scroll  PgUp/PgDn  Esc close   lines 1-39                                                                                                    │
+ │ s layout  u request form  j/k scroll  PgUp/PgDn  Esc close   lines 1-39                                                                                    │
  └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
  q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort

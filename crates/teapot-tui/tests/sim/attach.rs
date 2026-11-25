@@ -25,8 +25,8 @@ use teapot_api::registry::{
 use teapot_api::socket::client::{ClientConfig, Connection};
 use teapot_api::socket::dir::ProjectKey;
 use teapot_api::socket::protocol::{
-    ClientFrame, FrameDecoder, Hello, MAX_CLIENT_FRAME, MAX_SERVER_FRAME, ServerFrame, Welcome,
-    decode, encode,
+    ClientFrame, FrameDecoder, Hello, MAX_CLIENT_FRAME, MAX_SERVER_FRAME, PROTOCOL_VERSION,
+    ServerFrame, Welcome, decode, encode,
 };
 use teapot_core::dirs::Env;
 use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
@@ -35,6 +35,7 @@ use teapot_tui::app::App;
 use teapot_tui::app::attach::{Attachment, CertifiedSource, Endpoint};
 use teapot_tui::app::client::{Call, CommandClient as _, SharedClient};
 use teapot_tui::bridge::Bridge;
+use teapot_tui::bridge::store::ViewStore;
 use teapot_tui::render_backend::{Event, Key, KeyCode, LogBuffer, Simulator};
 
 /// Hang guard for every wait: never a performance bound.
@@ -781,6 +782,60 @@ fn release_attach_one_hundred_thousand_persisted_flows() {
         project.root().display(),
         engine.started.control_socket.display()
     );
+    let refilter_started = Instant::now();
+    let pages_before = bridge.stats().snapshot_pages;
+    attached
+        .tail_filter()
+        .set(Some("host:example.test".to_owned()));
+    until("100k matching head refilter and fence", || {
+        bridge.on_dirty();
+        bridge.stats().snapshot_pages >= pages_before + 100
+            && bridge.loading().is_none()
+            && bridge.rows().len() == 100_000
+    });
+    eprintln!(
+        "100k matching head refilter: {:?}; pages {}",
+        refilter_started.elapsed(),
+        bridge.stats().snapshot_pages - pages_before
+    );
+    let restore_pages = bridge.stats().snapshot_pages;
+    attached.tail_filter().set(None);
+    until("restore unfiltered source", || {
+        bridge.on_dirty();
+        bridge.stats().snapshot_pages >= restore_pages + 100
+            && bridge.loading().is_none()
+            && bridge.rows().len() == 100_000
+    });
+    attached.enable_local_refilter().expect("local source");
+    let source = attached.tail_filter().source().expect("source");
+    until("independent 100k source ready", || {
+        source
+            .fenced_ticket(Duration::from_millis(200))
+            .is_some_and(|ticket| ticket.rows.len() == 100_000)
+    });
+    let previous_epoch = bridge.with_store(ViewStore::epoch);
+    let pages_before_local = bridge.stats().snapshot_pages;
+    let local_started = Instant::now();
+    attached
+        .tail_filter()
+        .set(Some("host:example.test".to_owned()));
+    until("100k local refilter and fence", || {
+        bridge.on_dirty();
+        bridge.with_store(ViewStore::epoch) != previous_epoch
+            && bridge.loading().is_none()
+            && bridge.rows().len() == 100_000
+    });
+    eprintln!(
+        "100k local tail refilter: {:?}; pages {}",
+        local_started.elapsed(),
+        bridge.stats().snapshot_pages - pages_before_local
+    );
+    let previous_epoch = bridge.with_store(ViewStore::epoch);
+    attached.tail_filter().set(None);
+    until("restore locally unfiltered view", || {
+        bridge.on_dirty();
+        bridge.with_store(ViewStore::epoch) != previous_epoch && bridge.loading().is_none()
+    });
     let filter = attached.tail_filter();
     filter.enable_certified_rows();
     let cache = filter.certified_rows();
@@ -827,6 +882,55 @@ fn release_attach_one_hundred_thousand_persisted_flows() {
         began_fenced.elapsed()
     );
     assert_eq!(published, 100_000);
+    // Exercise the actual filter bar, its worker and the attached tail. The
+    // final character changes a zero-match predicate into a 100k match.
+    let (ui_bridge, ui_feed) = Bridge::new(100_000);
+    let ui_attachment = Attachment::start(engine.endpoint(), ui_feed).expect("UI attach");
+    ui_attachment.enable_local_refilter().expect("UI source");
+    let ui_source = ui_attachment.tail_filter().source().expect("UI source");
+    let app = App::new(LogBuffer::default())
+        .with_bridge(ui_bridge)
+        .with_client(SharedClient::new(ui_attachment.command_client()))
+        .with_tail_filter(ui_attachment.tail_filter());
+    let mut sim = Simulator::new(app);
+    until("UI and source ready", || {
+        sim.event(&Event::Dirty);
+        sim.model().bridge().rows().len() == 100_000
+            && sim.model().bridge().loading().is_none()
+            && ui_source
+                .fenced_ticket(Duration::from_millis(200))
+                .is_some()
+    });
+    sim.key(Key::char('f'));
+    sim.type_text("host:example.tes");
+    until("prior UI query settled", || {
+        sim.event(&Event::Dirty);
+        sim.model()
+            .filter()
+            .applied()
+            .is_some_and(|a| a.text == "host:example.tes")
+            && sim.model().bridge().loading().is_none()
+            && sim.model().bridge().rows().is_empty()
+    });
+    let ui_pages = sim.model().bridge().stats().snapshot_pages;
+    let ui_started = Instant::now();
+    sim.key(Key::char('t'));
+    until("100k UI refilter published and fenced", || {
+        sim.event(&Event::Dirty);
+        sim.model()
+            .filter()
+            .applied()
+            .is_some_and(|a| a.text == "host:example.test")
+            && sim.model().bridge().loading().is_none()
+            && sim.model().bridge().rows().len() == 100_000
+    });
+    eprintln!(
+        "100k filter bar to fenced view: {:?}; pages {}",
+        ui_started.elapsed(),
+        sim.model().bridge().stats().snapshot_pages - ui_pages
+    );
+    drop(sim);
+    drop(ui_attachment);
     let (addr, origin_thread) = origin(1);
     engine.get(addr, "/overflow");
     origin_thread.join().expect("origin");
@@ -853,6 +957,7 @@ fn release_attach_one_hundred_thousand_persisted_flows() {
     });
     assert!(cache.lock().expect("cache").ticket().is_none());
     drop(independent);
+    let stats = bridge.stats();
     attached.tail_filter().set(Some("tag:bulk".to_owned()));
     until("empty bulk filter is ready", || {
         bridge.on_dirty();
@@ -889,6 +994,55 @@ fn release_attach_one_hundred_thousand_persisted_flows() {
 fn shown(sim: &mut Simulator<App>) -> Vec<u64> {
     sim.event(&Event::Dirty);
     sim.model().bridge().rows().iter().map(|r| r.id).collect()
+}
+
+#[test]
+fn local_refilter_follows_changes_and_falls_back_for_path() {
+    let tmp = tempfile::tempdir().expect("project");
+    let (origin, served) = origin(3);
+    let engine = Running::start(tmp.path());
+    engine.get(origin, "/keep");
+    engine.get(origin, "/drop");
+    let ids = engine.stored(2);
+    let (mut bridge, feed) = Bridge::new(100);
+    let attached = Attachment::start(engine.endpoint(), feed).expect("attach");
+    attached.enable_local_refilter().expect("source");
+    let filter = attached.tail_filter();
+    let source = filter.source().expect("source");
+    until("local source ready", || {
+        bridge.on_dirty();
+        bridge.rows().len() == 2
+            && bridge.loading().is_none()
+            && source
+                .fenced_ticket(Duration::from_millis(200))
+                .is_some_and(|ticket| ticket.rows.len() == 2)
+    });
+    let epoch = bridge.with_store(ViewStore::epoch);
+    let pages = bridge.stats().snapshot_pages;
+    filter.set(Some("host:other.test".to_owned()));
+    filter.set(Some("host:127.0.0.1".to_owned()));
+    until("latest local filter published", || {
+        bridge.on_dirty();
+        bridge.with_store(ViewStore::epoch) != epoch
+            && bridge.loading().is_none()
+            && bridge.rows().iter().map(|row| row.id).collect::<Vec<_>>() == ids
+    });
+    assert_eq!(bridge.stats().snapshot_pages, pages);
+    engine.get(origin, "/later");
+    let all = engine.stored(3);
+    until("later matching change reconciled", || {
+        bridge.on_dirty();
+        bridge.rows().iter().map(|row| row.id).collect::<Vec<_>>() == all
+    });
+    let pages = bridge.stats().snapshot_pages;
+    filter.set(Some("path:/drop".to_owned()));
+    until("unsupported path uses server", || {
+        bridge.on_dirty();
+        bridge.stats().snapshot_pages > pages
+            && bridge.loading().is_none()
+            && bridge.rows().iter().map(|row| row.id).collect::<Vec<_>>() == [ids[1]]
+    });
+    served.join().expect("origin");
 }
 
 /// Waits for the follower to have restarted `flows tail` with a changed
@@ -991,7 +1145,7 @@ fn fake_engine(mut stream: UnixStream, release: &mpsc::Receiver<()>) {
         panic!("expected hello")
     };
     let welcome = ServerFrame::Welcome(Welcome {
-        protocol: 1,
+        protocol: PROTOCOL_VERSION,
         build: "test".into(),
         project: "p".into(),
         instance: "i".into(),

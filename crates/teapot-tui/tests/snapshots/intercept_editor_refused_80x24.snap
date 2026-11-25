@@ -1,7 +1,7 @@
  teapot  proxy offline  intercept on, 1 held
  ┌Paused request #1 · flow #11 · http://shop.example.test:80──────────────────┐
- │ POST /v1/orders HTTP/1.1                                                   │N
- │ Host: evil.test                                                            │t
+ │ POST http://evil.test/v1/orders HTTP/1.1                                   │N
+ │ Host: evil.test:80                                                         │t
  │ Content-Type: application/json                                             │
  │ Content-Length: 34                                                         │
  │                                                                            │
@@ -12,7 +12,7 @@
  │                                                                            │
  │                                                                            │
  │                                                                            │
- │ ────────────────────────────────────────────────────────────────────────── │
+ │ ── destination: use absolute URL ───────────────────────────────────────── │
  │ Becomes originated, to a new destination: the scope and the pass check it, │
  │ Not forwarded (out-of-scope, exit 4): teapot sends its own requests, and   │
  │ requests it changed, only to hosts in scope; evil.test (the Host header)   │

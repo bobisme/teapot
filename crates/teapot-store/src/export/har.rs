@@ -3,7 +3,11 @@
 //! One entry per flow, in the order given. Field by field:
 //!
 //! - `request` and `response` follow [`View`](super::msg::View): by default
-//!   the request as written upstream and the response as received.
+//!   the captured sent request and captured upstream response. For an alternate
+//!   transport the request is logical and `_teapot.requestRepresentation`
+//!   says that its physical upstream representation is unavailable. Likewise
+//!   `_teapot.responseRepresentation` distinguishes physical origin capture
+//!   from a parsed/rebuilt response.
 //! - Header names and values are strings: bytes that are not UTF-8 are shown
 //!   with U+FFFD, and the entry says so in `_teapot.notes`.
 //! - `headersSize` is the length of the captured head; `bodySize` the stored
@@ -36,7 +40,7 @@ use teapot_core::flow::{Flow, FlowHttpVersion, Headers};
 use time::OffsetDateTime;
 use time::format_description::well_known::{Rfc2822, Rfc3339};
 
-use super::msg::{Line, Msg, View, exchange};
+use super::msg::{Line, Msg, View, exchange, request_representation, response_representation};
 use super::redact::RedactMessage as _;
 use super::url::{self, locate, percent_decode, query_pairs};
 use super::{BodyPolicy, ExportError, ExportItem, ExportOptions, Rendered};
@@ -402,6 +406,17 @@ fn response_json(
     })
 }
 
+fn add_representations(teapot: &mut Map<String, Value>, flow: &Flow, view: View) {
+    teapot.insert(
+        "requestRepresentation".into(),
+        request_representation(flow, view).as_str().into(),
+    );
+    teapot.insert(
+        "responseRepresentation".into(),
+        response_representation(flow, view).as_str().into(),
+    );
+}
+
 fn entry(item: &ExportItem<'_>, options: &ExportOptions) -> Result<Value, ExportError> {
     let flow = item.flow;
     let (mut req, mut resp) = exchange(flow, item.bodies, options.view);
@@ -473,6 +488,7 @@ fn entry(item: &ExportItem<'_>, options: &ExportOptions) -> Result<Value, Export
     teapot.insert("state".into(), flow.state.as_str().into());
     teapot.insert("origin".into(), flow.origin.as_str().into());
     teapot.insert("redacted".into(), options.redacts(flow).into());
+    add_representations(&mut teapot, flow, options.view);
     teapot.insert("error".into(), error.into());
     teapot.insert(
         "anomalies".into(),

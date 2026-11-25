@@ -419,6 +419,7 @@ fn row(hop: &Hop, parent: Option<FlowId>, kind: &str) -> ReplayedFlow {
         length: hop.length,
         time_ms: millis(hop.elapsed),
         sent_bytes: hop.sent_bytes,
+        sent_bytes_known: hop.sent_bytes_known,
         tags: hop.tags.clone(),
         location: hop.location.clone(),
     }
@@ -452,12 +453,12 @@ fn unfinished(batch: &Batch, flows: &[ReplayedFlow]) -> Option<CommandError> {
         .flat_map(|r| r.hops.iter())
         .find(|h| !h.outcome.is_complete())?;
     let at = format!(
-        "{}, {} bytes written, state {}",
+        "{}, {}, state {}",
         hop.flow.map_or_else(
             || "a request (not captured)".to_owned(),
             |f| format!("flow {f}")
         ),
-        hop.sent_bytes,
+        crate::replay::physical_sent_description(hop.sent_bytes, hop.sent_bytes_known),
         hop.state.as_str()
     );
     let sent = flows.iter().filter(|f| f.id.is_some()).count();
@@ -1044,5 +1045,61 @@ impl Handler<EngineCtx> for FlowsReplay {
 
     fn confirm_detail(ctx: &EngineCtx, args: &FlowsReplayArgs) -> Option<String> {
         super::flows_replay_macro::confirm_detail(ctx, args)
+    }
+}
+
+#[cfg(test)]
+mod wire_evidence_tests {
+    use super::*;
+
+    fn unknown_wire_hop() -> Hop {
+        Hop {
+            flow: Some(FlowId(8)),
+            destination: teapot_core::flow::Destination {
+                scheme: teapot_core::flow::Scheme::Http,
+                host: "app.example.test".to_owned(),
+                port: 80,
+            },
+            outcome: Outcome::Unknown {
+                reason: "control cut after dispatch".to_owned(),
+            },
+            state: teapot_core::flow::FlowState::Interrupted,
+            status: None,
+            length: None,
+            sent_bytes: 0,
+            sent_bytes_known: false,
+            elapsed: std::time::Duration::ZERO,
+            tags: vec![crate::replay::WIRE_UNKNOWN_TAG.to_owned()],
+            clearance: false,
+            blocked: None,
+            location: None,
+            released_at: None,
+            released_step: None,
+            release_ambiguous: false,
+            first_byte_at: None,
+            answer: None,
+        }
+    }
+
+    #[test]
+    fn rebuilt_replay_evidence_is_described_as_unknown_not_zero() {
+        assert_eq!(
+            crate::replay::physical_sent_description(0, false),
+            "physical byte count unknown"
+        );
+        let hop = unknown_wire_hop();
+        let json = serde_json::to_value(row(&hop, Some(FlowId(7)), "replay"))
+            .expect("serialize replay row");
+        assert_eq!(json["sent_bytes_known"], false);
+        let batch = Batch {
+            sent: vec![crate::replay::Replayed {
+                hops: vec![hop],
+                follow_refused: None,
+            }],
+            ended_by: None,
+        };
+        let error = unfinished(&batch, &[]).expect("unknown outcome exits nonzero");
+        assert!(error.message().contains("physical byte count unknown"));
+        assert!(!error.message().contains("0 bytes"), "{error:?}");
     }
 }

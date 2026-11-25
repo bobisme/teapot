@@ -17,6 +17,7 @@ pub mod authz_matrix;
 pub mod browser;
 pub mod ca;
 pub mod checks;
+pub mod clearances;
 pub mod clients;
 pub mod config;
 pub mod crawl;
@@ -276,6 +277,8 @@ pub const ALL: &[Describe] = &[
     // bn-ouj1: flows minimise.
     CommandInfo::of::<flows_minimise::FlowsMinimise>,
     // M6 (notes/m6-layout.md): register each command under its own slot.
+    // bn-2m4t: exact-host clearance revocation.
+    CommandInfo::of::<clearances::ClearancesDrop>,
     // bn-2je8: WebSocket command declarations and handlers.
     // bn-3pxi: Loopback demo.
     CommandInfo::of::<demo::Demo>,

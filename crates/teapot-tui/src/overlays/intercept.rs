@@ -60,7 +60,7 @@
 //! to the text, after a `dry_run` of the same call: an edited request is
 //! teapot's own (provenance `originated`), so the scope and the pass judge
 //! it. A content edit spends no unit of the pass; an edit of the destination
-//! (the `Host` header or the absolute target) spends one, and the footer
+//! (an absolute target naming a new destination) spends one, and the footer
 //! says so before the key is pressed (decided 2026-11-19). A response edit
 //! needs neither.
 //!
@@ -91,7 +91,9 @@ use teapot_core::scope::OutOfScope;
 use crate::app::actions::{self, ActionId};
 use crate::app::client::{Call, SharedClient};
 use crate::app::{App, Msg};
-use crate::overlays::request_editor::{BannerLayout, FIX_PREFIX, RequestText, escaped, fix_host};
+use crate::overlays::request_editor::{
+    BannerLayout, FIX_PREFIX, RequestText, escaped, fix_host, retarget_host,
+};
 use crate::overlays::{help, scope};
 use crate::render_backend::keys::{Chord, Keys};
 use crate::render_backend::{
@@ -165,34 +167,29 @@ pub enum Cost {
     Destination,
 }
 
-/// Where a request text goes: the authority of an absolute target and the
-/// `Host` header, lower case.
-fn destination(text: &str) -> (Option<String>, Option<String>) {
-    let mut lines = text.split('\n');
-    let start = lines.next().unwrap_or_default();
-    let target = start
-        .split(' ')
+/// The target in a request line, for the same retargeting rule as the engine.
+fn target(text: &str) -> Option<&[u8]> {
+    text.lines()
+        .next()?
+        .split_whitespace()
         .nth(1)
-        .and_then(|t| t.split_once("://"))
-        .and_then(|(_, rest)| rest.split(['/', '?', '#']).next())
-        .map(str::to_ascii_lowercase);
-    let host = lines
-        .take_while(|l| !l.trim_end_matches('\r').is_empty())
-        .find_map(|l| {
-            let (name, value) = l.split_once(':')?;
-            name.trim()
-                .eq_ignore_ascii_case("host")
-                .then(|| value.trim().to_ascii_lowercase())
-        });
-    (target, host)
+        .map(str::as_bytes)
 }
 
 /// The cost of sending `text` in place of the paused `original`.
 #[must_use]
-pub fn cost(original: &str, text: &str, response: bool) -> Cost {
+pub fn cost(
+    original: &str,
+    text: &str,
+    response: bool,
+    current: Option<&teapot_core::flow::Destination>,
+) -> Cost {
     if original == text {
         Cost::Unchanged
-    } else if !response && destination(original) != destination(text) {
+    } else if !response
+        && teapot_core::flow::Destination::retargeted(target(original), target(text))
+            .is_some_and(|to| Some(&to) != current)
+    {
         Cost::Destination
     } else {
         Cost::Content
@@ -361,6 +358,7 @@ impl Editor {
                 original,
                 &self.text.text(),
                 self.direction == Direction::Response,
+                teapot_core::flow::Destination::of_absolute_target(self.target.as_bytes()).as_ref(),
             );
         }
     }
@@ -963,12 +961,18 @@ impl Modal<Msg> for HeldEditor {
             true,
         );
         let rule_y = body.y + editor_rows;
+        let hint = if e.direction == Direction::Request {
+            "── destination: use absolute URL "
+        } else {
+            ""
+        };
+        let rule = format!(
+            "{hint}{}",
+            "─".repeat(usize::from(body.width).saturating_sub(hint.chars().count()))
+        );
         surface.line(
             Rect::new(body.x, rule_y, body.width, 1),
-            &Line::from_spans([Span::role(
-                "─".repeat(usize::from(body.width)),
-                Role::Border,
-            )]),
+            &Line::from_spans([Span::role(rule, Role::Border)]),
         );
         banner.draw(
             surface,
@@ -1378,8 +1382,8 @@ fn start_send(app: &App, text: Option<String>) -> Cmd<Msg> {
 /// `Ctrl+S` in the editor: forwards the text, unchanged or edited.
 pub fn send(app: &mut App) -> Cmd<Msg> {
     let text = {
-        let s = app.intercept.borrow();
-        let Some(editor) = s.editor.as_ref() else {
+        let mut s = app.intercept.borrow_mut();
+        let Some(editor) = s.editor.as_mut() else {
             return Cmd::None;
         };
         let Some(original) = editor.original.as_ref() else {
@@ -1388,7 +1392,14 @@ pub fn send(app: &mut App) -> Cmd<Msg> {
         if editor.sending {
             return Cmd::None;
         }
-        let text = editor.text.text();
+        let mut text = editor.text.text();
+        if editor.direction == Direction::Request
+            && let Some(destination) =
+                teapot_core::flow::Destination::of_absolute_target(editor.target.as_bytes())
+        {
+            text = retarget_host(original, &text, &destination);
+            editor.text.set_text(&text);
+        }
         (text != *original).then_some(text)
     };
     start_send(app, text)
@@ -1643,6 +1654,10 @@ mod tests {
 
     #[test]
     fn only_an_edit_of_the_destination_costs_a_unit() {
+        let destination = teapot_core::flow::Destination::of_absolute_target(b"http://a.test:80/")
+            .expect("absolute fixture target");
+        let cost =
+            |before: &str, after: &str, response| cost(before, after, response, Some(&destination));
         let original = "POST /x HTTP/1.1\nHost: a.test\n\n{\"q\":1}";
         assert_eq!(cost(original, original, false), Cost::Unchanged);
         assert_eq!(
@@ -1655,7 +1670,7 @@ mod tests {
                 &original.replace("Host: a.test", "Host: b.test"),
                 false
             ),
-            Cost::Destination
+            Cost::Content
         );
         assert_eq!(
             cost(
@@ -1674,6 +1689,11 @@ mod tests {
                 false
             ),
             Cost::Destination
+        );
+        assert_eq!(
+            cost(original, &original.replace("/x", "http://a.test/x"), false),
+            Cost::Content,
+            "an absolute target for the current destination does not move it"
         );
         // A Host line in the body is not the header.
         assert_eq!(

@@ -4,13 +4,17 @@
 //! every `wreq` type stay below the worker thread entry point.
 
 use std::{
-    fmt, io,
+    collections::HashSet,
+    fmt,
+    future::poll_fn,
+    io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
+    task::{Poll, Waker},
     thread,
     time::{Duration, Instant},
 };
@@ -22,15 +26,129 @@ const RESPONSE_CHUNKS: usize = 4;
 const MAX_CHUNK_BYTES: usize = 64 * 1024;
 static NEXT_GATE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// A browser family/version chosen to agree with a client User-Agent.
+#[derive(Debug, Default)]
+struct WakeFlag {
+    set: AtomicBool,
+    waiters: Mutex<Vec<Waker>>,
+}
+
+impl WakeFlag {
+    fn set(&self) {
+        self.set.store(true, Ordering::SeqCst);
+        self.wake_waiters();
+    }
+
+    fn is_set(&self) -> bool {
+        self.set.load(Ordering::SeqCst)
+    }
+
+    async fn wait(self: Arc<Self>) {
+        poll_fn(move |cx| {
+            if self.is_set() {
+                return Poll::Ready(());
+            }
+            let mut waiters = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.is_set() {
+                return Poll::Ready(());
+            }
+            if !waiters.iter().any(|waker| waker.will_wake(cx.waker())) {
+                waiters.push(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await;
+    }
+
+    fn wake_waiters(&self) {
+        let waiters =
+            std::mem::take(&mut *self.waiters.lock().unwrap_or_else(PoisonError::into_inner));
+        for waker in waiters {
+            waker.wake();
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct RevisionSignal {
+    value: AtomicU64,
+    waiters: Mutex<Vec<Waker>>,
+}
+
+impl RevisionSignal {
+    fn current(&self) -> u64 {
+        self.value.load(Ordering::SeqCst)
+    }
+
+    fn advance(&self) {
+        self.value.fetch_add(1, Ordering::SeqCst);
+        let waiters =
+            std::mem::take(&mut *self.waiters.lock().unwrap_or_else(PoisonError::into_inner));
+        for waker in waiters {
+            waker.wake();
+        }
+    }
+
+    async fn changed_from(self: Arc<Self>, observed: u64) {
+        poll_fn(move |cx| {
+            if self.current() != observed {
+                return Poll::Ready(());
+            }
+            let mut waiters = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.current() != observed {
+                return Poll::Ready(());
+            }
+            if !waiters.iter().any(|waker| waker.will_wake(cx.waker())) {
+                waiters.push(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await;
+    }
+}
+
+/// A browser family and major version chosen to agree with a client User-Agent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BrowserProfile {
-    Chrome149,
-    Edge148,
-    Firefox151,
-    Opera131,
-    Safari26_4,
-    SafariIos26_2,
+    Chrome(u16),
+    Firefox(u16),
+    Safari(u16),
+    SafariIos(u16),
+}
+
+impl BrowserProfile {
+    /// Parses a configured `chrome-N`, `firefox-N` or `safari-N` profile.
+    ///
+    /// # Errors
+    ///
+    /// The name is malformed or the pinned wreq release has no such profile.
+    pub fn parse_configured(value: &str) -> Result<Self, String> {
+        let (family, major) = value.split_once('-').ok_or_else(profile_name_error)?;
+        let major = major.parse::<u16>().map_err(|_| profile_name_error())?;
+        let profile = match family {
+            "chrome" => Self::Chrome(major),
+            "firefox" => Self::Firefox(major),
+            "safari" => Self::Safari(major),
+            _ => return Err(profile_name_error()),
+        };
+        wreq_profile(profile)?;
+        Ok(profile)
+    }
+
+    /// Stable profile label stored with connection facts.
+    #[must_use]
+    pub fn label(self) -> String {
+        match self {
+            Self::Chrome(major) => format!("chrome-{major}"),
+            Self::Firefox(major) => format!("firefox-{major}"),
+            Self::Safari(major) => format!("safari-{major}"),
+            Self::SafariIos(major) => format!("safari-ios-{major}"),
+        }
+    }
+}
+
+fn profile_name_error() -> String {
+    "profile must name a version compiled into this build as chrome-N, firefox-N or safari-N"
+        .to_owned()
 }
 
 /// A generation-bound authorization lease carried to the worker's dial boundary.
@@ -38,6 +156,7 @@ pub enum BrowserProfile {
 #[derive(Clone)]
 pub struct Authorization {
     valid_until: Instant,
+    dispatch_deadline: Option<DispatchDeadline>,
     generation: u64,
     gate_id: u64,
     decision_id: u64,
@@ -45,10 +164,24 @@ pub struct Authorization {
     claimed: Arc<AtomicBool>,
 }
 
+#[derive(Clone)]
+struct DispatchDeadline {
+    valid_until: Instant,
+}
+
+impl fmt::Debug for DispatchDeadline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DispatchDeadline")
+            .field("valid_until", &self.valid_until)
+            .finish_non_exhaustive()
+    }
+}
+
 impl fmt::Debug for Authorization {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Authorization")
             .field("valid_until", &self.valid_until)
+            .field("dispatch_deadline", &self.dispatch_deadline)
             .field("generation", &self.generation)
             .field("gate_id", &self.gate_id)
             .field("decision_id", &self.decision_id)
@@ -58,11 +191,41 @@ impl fmt::Debug for Authorization {
     }
 }
 
+impl Authorization {
+    /// Adds a deadline from the caller's monotonic clock that remains live
+    /// through resolution, connect, TLS, request emission, and response head.
+    ///
+    /// `valid_until` and the duration returned by `now` must use the same
+    /// monotonic origin. Their remaining duration is conservatively translated
+    /// to the worker's wakeable monotonic timer before transport begins.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a caller attempts to replace an installed deadline.
+    pub fn limit_dispatch_until(
+        &mut self,
+        valid_until: Duration,
+        now: impl FnOnce() -> Duration,
+    ) -> Result<(), String> {
+        if self.dispatch_deadline.is_some() {
+            return Err("request authorization already has a dispatch deadline".to_owned());
+        }
+        let remaining = valid_until.saturating_sub(now());
+        let valid_until = Instant::now()
+            .checked_add(remaining)
+            // The ordinary single-request authorization expires first when
+            // this translated credential deadline is beyond Instant's range.
+            .unwrap_or(self.valid_until);
+        self.dispatch_deadline = Some(DispatchDeadline { valid_until });
+        Ok(())
+    }
+}
+
 /// Gate-owned authorization state, kept separate from backend capacity.
 #[derive(Clone, Debug)]
 pub struct AuthorizationGate {
     gate_id: u64,
-    generation: Arc<AtomicU64>,
+    generation: Arc<RevisionSignal>,
     next_decision: Arc<AtomicU64>,
 }
 
@@ -72,7 +235,7 @@ impl AuthorizationGate {
     pub fn new() -> Self {
         Self {
             gate_id: NEXT_GATE_ID.fetch_add(1, Ordering::SeqCst),
-            generation: Arc::new(AtomicU64::new(0)),
+            generation: Arc::new(RevisionSignal::default()),
             next_decision: Arc::new(AtomicU64::new(1)),
         }
     }
@@ -93,7 +256,8 @@ impl AuthorizationGate {
             .ok_or_else(|| "authorization deadline overflow".to_owned())?;
         Ok(Authorization {
             valid_until,
-            generation: self.generation.load(Ordering::SeqCst),
+            dispatch_deadline: None,
+            generation: self.generation.current(),
             gate_id: self.gate_id,
             decision_id: self.next_decision.fetch_add(1, Ordering::SeqCst),
             approved: approved.clone(),
@@ -103,7 +267,7 @@ impl AuthorizationGate {
 
     /// Invalidates every outstanding authorization from this gate.
     pub fn revoke(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.generation.advance();
     }
 }
 
@@ -113,29 +277,169 @@ impl Default for AuthorizationGate {
     }
 }
 
-/// Select a current profile without silently presenting a different browser family.
+/// Select the exact supported family and major version named by a User-Agent.
 ///
 /// # Errors
 ///
 /// Returns an error when the User-Agent is not a supported browser family.
 pub fn profile_for_user_agent(user_agent: &str) -> Result<BrowserProfile, String> {
-    if user_agent.contains("Firefox/") {
-        Ok(BrowserProfile::Firefox151)
-    } else if user_agent.contains("Edg/") {
-        Ok(BrowserProfile::Edge148)
-    } else if user_agent.contains("OPR/") {
-        Ok(BrowserProfile::Opera131)
-    } else if user_agent.contains("CriOS/") || user_agent.contains("Chrome/") {
-        Ok(BrowserProfile::Chrome149)
-    } else if user_agent.contains("Safari/") && user_agent.contains("Version/") {
+    let profile = if let Some(major) = token_major(user_agent, "Firefox/") {
+        BrowserProfile::Firefox(major)
+    } else if let Some(major) =
+        token_major(user_agent, "CriOS/").or_else(|| token_major(user_agent, "Chrome/"))
+    {
+        BrowserProfile::Chrome(major)
+    } else if user_agent.contains("Safari/") {
+        let major = token_major(user_agent, "Version/")
+            .ok_or_else(|| "unsupported User-Agent: Safari has no Version major".to_owned())?;
         if user_agent.contains("iPhone") || user_agent.contains("iPad") {
-            Ok(BrowserProfile::SafariIos26_2)
+            BrowserProfile::SafariIos(major)
         } else {
-            Ok(BrowserProfile::Safari26_4)
+            BrowserProfile::Safari(major)
         }
     } else {
-        Err("unsupported User-Agent: no matching wreq browser family".to_owned())
+        return Err(
+            "unsupported User-Agent: no matching Chrome, Firefox or Safari family".to_owned(),
+        );
+    };
+    wreq_profile(profile)?;
+    Ok(profile)
+}
+
+/// Selects an exact profile from a recognizable browser UA, otherwise the
+/// configured default. A recognizable but unavailable major is refused rather
+/// than silently impersonated as a different version.
+///
+/// # Errors
+///
+/// The UA names a known family whose major is not compiled into this build.
+pub fn profile_for_user_agent_or(
+    user_agent: &str,
+    fallback: BrowserProfile,
+) -> Result<BrowserProfile, String> {
+    if token_major(user_agent, "Firefox/").is_some()
+        || token_major(user_agent, "CriOS/").is_some()
+        || token_major(user_agent, "Chrome/").is_some()
+        || user_agent.contains("Safari/")
+    {
+        profile_for_user_agent(user_agent)
+    } else {
+        wreq_profile(fallback)?;
+        Ok(fallback)
     }
+}
+
+/// Selects a profile from a recognizable UA, then Chromium client hints, then
+/// the configured default. Any supplied `Sec-CH-UA` must be unambiguous and
+/// agree with the selected family and major.
+///
+/// # Errors
+///
+/// A known browser major is unavailable, or client hints are malformed,
+/// duplicated, or inconsistent.
+pub fn profile_for_request(
+    user_agent: &str,
+    headers: &[(String, String)],
+    fallback: BrowserProfile,
+) -> Result<BrowserProfile, String> {
+    let recognizable = token_major(user_agent, "Firefox/").is_some()
+        || token_major(user_agent, "CriOS/").is_some()
+        || token_major(user_agent, "Chrome/").is_some()
+        || user_agent.contains("Safari/");
+    let hinted = hinted_chromium_major(headers)?;
+    let profile = if recognizable {
+        profile_for_user_agent(user_agent)?
+    } else if let Some(major) = hinted {
+        let profile = BrowserProfile::Chrome(major);
+        wreq_profile(profile)?;
+        profile
+    } else {
+        profile_for_user_agent_or(user_agent, fallback)?
+    };
+    validate_client_hints(profile, headers)?;
+    Ok(profile)
+}
+
+fn hinted_chromium_major(headers: &[(String, String)]) -> Result<Option<u16>, String> {
+    let hints: Vec<&str> = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("sec-ch-ua"))
+        .map(|(_, value)| value.as_str())
+        .collect();
+    if hints.len() > 1 {
+        return Err("duplicate Sec-CH-UA is ambiguous".to_owned());
+    }
+    let Some(hint) = hints.first() else {
+        return Ok(None);
+    };
+    parse_chromium_hint(hint).map(Some)
+}
+
+fn parse_chromium_hint(hint: &str) -> Result<u16, String> {
+    let mut selected = None;
+    for member in hint.split(',') {
+        let member = member.trim();
+        let Some(quoted) = member.strip_prefix('"') else {
+            return Err("Sec-CH-UA is malformed".to_owned());
+        };
+        let Some((brand, parameters)) = quoted.split_once('"') else {
+            return Err("Sec-CH-UA is malformed".to_owned());
+        };
+        if brand.is_empty() || !parameters.trim_start().starts_with(';') {
+            return Err("Sec-CH-UA is malformed".to_owned());
+        }
+        let mut version = None;
+        for parameter in parameters.split(';').skip(1) {
+            let Some((name, value)) = parameter.trim().split_once('=') else {
+                return Err("Sec-CH-UA is malformed".to_owned());
+            };
+            if name.trim() != "v" {
+                continue;
+            }
+            if version.is_some() {
+                return Err("Sec-CH-UA has duplicate version parameters".to_owned());
+            }
+            let value = value.trim();
+            let Some(value) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
+                return Err("Sec-CH-UA version is malformed".to_owned());
+            };
+            let mut components = value.split('.');
+            let major = components.next().unwrap_or_default();
+            if major.is_empty()
+                || !major.bytes().all(|byte| byte.is_ascii_digit())
+                || components.any(|component| {
+                    component.is_empty() || !component.bytes().all(|byte| byte.is_ascii_digit())
+                })
+            {
+                return Err("Sec-CH-UA Chromium major is invalid".to_owned());
+            }
+            version = Some(
+                major
+                    .parse::<u16>()
+                    .map_err(|_| "Sec-CH-UA Chromium major is invalid".to_owned())?,
+            );
+        }
+        let Some(version) = version else {
+            return Err("Sec-CH-UA member has no version".to_owned());
+        };
+        if matches!(brand, "Chromium" | "Google Chrome" | "Chrome") {
+            if selected.is_some_and(|selected| selected != version) {
+                return Err("Sec-CH-UA Chromium brands disagree".to_owned());
+            }
+            selected = Some(version);
+        }
+    }
+    selected.ok_or_else(|| "Sec-CH-UA has no recognizable Chromium major".to_owned())
+}
+
+fn token_major(value: &str, token: &str) -> Option<u16> {
+    let rest = value.split_once(token)?.1;
+    let digits = rest
+        .as_bytes()
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    (digits > 0).then(|| rest[..digits].parse().ok()).flatten()
 }
 
 /// The complete, ordered request and TLS policy approved by an authorization gate.
@@ -313,6 +617,7 @@ struct ResponseHead {
 enum Command {
     Send {
         request: Box<Request>,
+        cancellation: RequestCancellation,
         head: mpsc::SyncSender<Result<ResponseHead, String>>,
         body: mpsc::SyncSender<Vec<u8>>,
         terminal: Arc<Mutex<Option<String>>>,
@@ -324,35 +629,327 @@ enum Command {
 pub struct ImpersonateClient {
     tx: mpsc::SyncSender<Command>,
     gate_id: u64,
-    generation: Arc<AtomicU64>,
+    generation: Arc<RevisionSignal>,
     busy: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<WakeFlag>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
 /// Exclusive backend capacity acquired before the final authorization/spend.
 pub struct SendPermit<'a> {
-    client: &'a ImpersonateClient,
+    client: PermitClient<'a>,
     release_on_drop: bool,
 }
 
+enum PermitClient<'a> {
+    Borrowed(&'a ImpersonateClient),
+    Owned(Arc<ImpersonateClient>),
+}
+
+impl PermitClient<'_> {
+    fn get(&self) -> &ImpersonateClient {
+        match self {
+            Self::Borrowed(client) => client,
+            Self::Owned(client) => client,
+        }
+    }
+}
+
+/// What the alternate transport has proved about one transaction.
+///
+/// The state is monotonic. `Started` is the synchronized physical-send
+/// winner: after it is published, a concurrent cancellation can no longer
+/// truthfully claim that the target saw nothing. `ResponseHead` proves that
+/// the target acted on the request, even if the synthetic consumer is then
+/// stopped before it observes the head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TransactionEvidence {
+    /// Cancellation may still win with no peer-visible action.
+    Dormant,
+    /// The worker won the physical-send decision; the outcome is unknown.
+    Started,
+    /// The target returned a response head, proving request action.
+    ResponseHead,
+}
+
+impl TransactionEvidence {
+    /// Whether the physical transport may already have emitted the request.
+    #[must_use]
+    pub const fn may_have_emitted(self) -> bool {
+        !matches!(self, Self::Dormant)
+    }
+
+    /// Whether a response head proves the target acted on the request.
+    #[must_use]
+    pub const fn response_head(self) -> bool {
+        matches!(self, Self::ResponseHead)
+    }
+}
+
+#[derive(Debug)]
+struct TransactionState {
+    cancelled: bool,
+    evidence: TransactionEvidence,
+}
+
+/// Per-transaction cancellation shared with the private transport worker.
+#[derive(Clone, Debug)]
+pub struct RequestCancellation {
+    control: Arc<WakeFlag>,
+    state: Arc<Mutex<TransactionState>>,
+}
+
+impl Default for RequestCancellation {
+    fn default() -> Self {
+        Self {
+            control: Arc::new(WakeFlag::default()),
+            state: Arc::new(Mutex::new(TransactionState {
+                cancelled: false,
+                evidence: TransactionEvidence::Dormant,
+            })),
+        }
+    }
+}
+
+impl RequestCancellation {
+    /// Creates a live transaction cancellation handle.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Cancels the request and any response wait owned by the worker.
+    pub fn cancel(&self) -> TransactionEvidence {
+        let evidence = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.cancelled = true;
+            state.evidence
+        };
+        self.control.set();
+        evidence
+    }
+
+    /// The strongest physical/action evidence published by the worker.
+    #[must_use]
+    pub fn evidence(&self) -> TransactionEvidence {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .evidence
+    }
+
+    /// Whether a control has cancelled this transaction.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .cancelled
+    }
+
+    async fn cancelled(self) {
+        Arc::clone(&self.control).wait().await;
+    }
+
+    fn authorize_transport_start(
+        &self,
+        validate: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        // This mutex is the single cancellation-vs-physical-send decision.
+        // A cancellation that acquires it first leaves the transaction
+        // dormant. A worker that acquires it first publishes Started before
+        // wreq can be polled, so later cuts must report an unknown outcome.
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.cancelled {
+            return Err("impersonate request was cancelled before dispatch".to_owned());
+        }
+        validate()?;
+        state.evidence = TransactionEvidence::Started;
+        drop(state);
+        Ok(())
+    }
+
+    fn mark_response_head(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .evidence = TransactionEvidence::ResponseHead;
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+#[derive(Debug, Default)]
+struct WirePauseState {
+    arrived: bool,
+    released: bool,
+    waiters: Vec<Waker>,
+}
+
+/// One-shot test barrier at a named worker dispatch seam.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct WireDispatchPause {
+    shared: Arc<(std::sync::Condvar, Mutex<WirePauseState>)>,
+}
+
+#[cfg(feature = "test-hooks")]
+impl WireDispatchPause {
+    async fn arrive_and_wait(&self) {
+        let (changed, state) = &*self.shared;
+        state.lock().unwrap_or_else(PoisonError::into_inner).arrived = true;
+        changed.notify_all();
+        poll_fn(|cx| {
+            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.released {
+                return Poll::Ready(());
+            }
+            if !state
+                .waiters
+                .iter()
+                .any(|waker| waker.will_wake(cx.waker()))
+            {
+                state.waiters.push(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await;
+    }
+
+    /// Waits until the worker reaches the configured dispatch seam.
+    pub fn wait_until_arrived(&self) {
+        let (changed, state) = &*self.shared;
+        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+        while !state.arrived {
+            state = changed.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        drop(state);
+    }
+
+    /// Releases the worker from the configured dispatch seam.
+    pub fn release(&self) {
+        let (changed, state) = &*self.shared;
+        let waiters = {
+            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.released = true;
+            std::mem::take(&mut state.waiters)
+        };
+        changed.notify_all();
+        for waker in waiters {
+            waker.wake();
+        }
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+#[derive(Clone, Default)]
+struct WorkerPauses {
+    before_start: Option<WireDispatchPause>,
+    before_connect: Option<WireDispatchPause>,
+    after_response_head: Option<WireDispatchPause>,
+}
+
 impl ImpersonateClient {
-    /// Starts the named private current-thread Tokio worker.
+    /// Starts the named private current-thread Tokio worker with the exact DER
+    /// trust anchors accepted by the engine's native TLS verifier at startup.
+    /// An empty snapshot is an explicit deny-all verified-TLS policy.
     ///
     /// # Errors
     ///
-    /// Returns an error when the OS thread or Tokio runtime cannot start.
-    pub fn spawn(gate: AuthorizationGate) -> Result<Self, String> {
+    /// Returns an error when an anchor cannot be used or the OS thread or
+    /// Tokio runtime cannot start.
+    pub fn spawn(gate: AuthorizationGate, trust_anchors: &[Vec<u8>]) -> Result<Self, String> {
+        let trust = explicit_cert_store(trust_anchors)?;
+        Self::spawn_inner(
+            gate,
+            trust,
+            #[cfg(feature = "test-hooks")]
+            WorkerPauses::default(),
+        )
+    }
+
+    /// Starts a worker paused after transport start and before peer connect.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn spawn_wire_paused_for_test(
+        gate: AuthorizationGate,
+    ) -> Result<(Self, WireDispatchPause), String> {
+        let pause = WireDispatchPause::default();
+        let client = Self::spawn_inner(
+            gate,
+            explicit_cert_store(&[])?,
+            WorkerPauses {
+                before_connect: Some(pause.clone()),
+                ..WorkerPauses::default()
+            },
+        )?;
+        Ok((client, pause))
+    }
+
+    /// Starts a worker paused after final validation but before the
+    /// cancellation-vs-physical-send decision.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn spawn_start_decision_paused_for_test(
+        gate: AuthorizationGate,
+    ) -> Result<(Self, WireDispatchPause), String> {
+        let pause = WireDispatchPause::default();
+        let client = Self::spawn_inner(
+            gate,
+            explicit_cert_store(&[])?,
+            WorkerPauses {
+                before_start: Some(pause.clone()),
+                ..WorkerPauses::default()
+            },
+        )?;
+        Ok((client, pause))
+    }
+
+    /// Starts a worker paused after publishing response-head evidence and
+    /// before delivering that head to the synthetic stream.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn spawn_response_head_paused_for_test(
+        gate: AuthorizationGate,
+    ) -> Result<(Self, WireDispatchPause), String> {
+        let pause = WireDispatchPause::default();
+        let client = Self::spawn_inner(
+            gate,
+            explicit_cert_store(&[])?,
+            WorkerPauses {
+                after_response_head: Some(pause.clone()),
+                ..WorkerPauses::default()
+            },
+        )?;
+        Ok((client, pause))
+    }
+
+    fn spawn_inner(
+        gate: AuthorizationGate,
+        trust: wreq::tls::trust::CertStore,
+        #[cfg(feature = "test-hooks")] pauses: WorkerPauses,
+    ) -> Result<Self, String> {
         let (tx, rx) = mpsc::sync_channel(0);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let gate_id = gate.gate_id;
         let generation = gate.generation;
         let worker_generation = generation.clone();
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(WakeFlag::default());
         let worker_stop = stop.clone();
         let worker = thread::Builder::new()
             .name("teapot-impersonate-tokio".to_owned())
-            .spawn(move || worker_main(rx, ready_tx, worker_generation, gate_id, worker_stop))
+            .spawn(move || {
+                worker_main(
+                    rx,
+                    ready_tx,
+                    worker_generation,
+                    gate_id,
+                    worker_stop,
+                    trust,
+                    #[cfg(feature = "test-hooks")]
+                    pauses,
+                );
+            })
             .map_err(|error| format!("spawn impersonate worker: {error}"))?;
 
         ready_rx
@@ -380,10 +977,53 @@ impl ImpersonateClient {
                 "impersonate backend busy; re-enter the gate before retrying".to_owned()
             })?;
         Ok(SendPermit {
-            client: self,
+            client: PermitClient::Borrowed(self),
             release_on_drop: true,
         })
     }
+
+    /// Acquires an owned sole request slot that can be carried by a dormant
+    /// transaction before its caller performs final accounting spends.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error while another response is still in flight or undrained.
+    pub fn try_reserve_owned(self: &Arc<Self>) -> Result<SendPermit<'static>, String> {
+        self.busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| {
+                "impersonate backend busy; re-enter the gate before retrying".to_owned()
+            })?;
+        Ok(SendPermit {
+            client: PermitClient::Owned(Arc::clone(self)),
+            release_on_drop: true,
+        })
+    }
+}
+
+/// Builds the only certificate store the private worker may use.
+///
+/// Every anchor is checked on its own before the combined store is built so
+/// wreq cannot silently drop one anchor while accepting another. An empty
+/// snapshot is still explicit and therefore rejects every verified HTTPS
+/// peer instead of falling back to wreq's default roots.
+fn explicit_cert_store(trust_anchors: &[Vec<u8>]) -> Result<wreq::tls::trust::CertStore, String> {
+    let mut distinct = HashSet::new();
+    let mut store = wreq::tls::trust::CertStore::builder();
+    for (index, anchor) in trust_anchors.iter().enumerate() {
+        wreq::tls::trust::CertStore::builder()
+            .add_der_cert(anchor.as_slice())
+            .build()
+            .map_err(|_| {
+                format!("build impersonate trust store: trust anchor {index} is unusable")
+            })?;
+        if distinct.insert(anchor.as_slice()) {
+            store = store.add_der_cert(anchor.as_slice());
+        }
+    }
+    store
+        .build()
+        .map_err(|_| "build impersonate trust store from the startup snapshot".to_owned())
 }
 
 impl SendPermit<'_> {
@@ -392,20 +1032,42 @@ impl SendPermit<'_> {
     /// # Errors
     ///
     /// Returns an authorization, worker, connection, TLS, or response-head error.
-    pub fn send(mut self, request: Request) -> Result<Response, String> {
-        validate_authorization(&request, &self.client.generation, self.client.gate_id, true)?;
+    pub fn send(self, request: Request) -> Result<Response, String> {
+        self.send_controlled(request, &RequestCancellation::new())
+    }
+
+    /// Dispatches one fully authorized request with per-transaction
+    /// cancellation. Cancellation and every authorization deadline remain
+    /// live through the complete transport send and response-head wait.
+    ///
+    /// # Errors
+    ///
+    /// Returns an authorization, worker, connection, TLS, response-head, or
+    /// cancellation error.
+    pub fn send_controlled(
+        mut self,
+        request: Request,
+        cancellation: &RequestCancellation,
+    ) -> Result<Response, String> {
+        let client = self.client.get();
+        validate_authorization(&request, &client.generation, client.gate_id, true)?;
+        let busy = Arc::clone(&client.busy);
         let (head_tx, head_rx) = mpsc::sync_channel(1);
         let (body_tx, body_rx) = mpsc::sync_channel(RESPONSE_CHUNKS);
         let terminal = Arc::new(Mutex::new(None));
-        self.client
-            .tx
-            .send(Command::Send {
-                request: Box::new(request),
-                head: head_tx,
-                body: body_tx,
-                terminal: terminal.clone(),
-            })
-            .map_err(|error| format!("impersonate worker stopped: {error}"))?;
+        if cancellation.is_cancelled() {
+            return Err("impersonate request was cancelled before dispatch".to_owned());
+        }
+        if let Err(error) = client.tx.send(Command::Send {
+            request: Box::new(request),
+            cancellation: cancellation.clone(),
+            head: head_tx,
+            body: body_tx,
+            terminal: terminal.clone(),
+        }) {
+            let error = format!("impersonate worker stopped: {error}");
+            return Err(error);
+        }
         let head = head_rx
             .recv()
             .map_err(|error| format!("impersonate worker dropped response head: {error}"))??;
@@ -416,7 +1078,7 @@ impl SendPermit<'_> {
             body: ResponseBody {
                 rx: body_rx,
                 terminal,
-                busy: self.client.busy.clone(),
+                busy,
                 released: AtomicBool::new(false),
             },
             resolver_calls: head.resolver_calls,
@@ -428,14 +1090,14 @@ impl SendPermit<'_> {
 impl Drop for SendPermit<'_> {
     fn drop(&mut self) {
         if self.release_on_drop {
-            self.client.busy.store(false, Ordering::Release);
+            self.client.get().busy.store(false, Ordering::Release);
         }
     }
 }
 
 impl Drop for ImpersonateClient {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.stop.set();
         let _ = self.tx.send(Command::Shutdown);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -447,9 +1109,11 @@ impl Drop for ImpersonateClient {
 fn worker_main(
     rx: mpsc::Receiver<Command>,
     ready_tx: mpsc::SyncSender<Result<(), String>>,
-    generation: Arc<AtomicU64>,
+    generation: Arc<RevisionSignal>,
     gate_id: u64,
-    stop: Arc<AtomicBool>,
+    stop: Arc<WakeFlag>,
+    trust: wreq::tls::trust::CertStore,
+    #[cfg(feature = "test-hooks")] pauses: WorkerPauses,
 ) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -465,18 +1129,23 @@ fn worker_main(
         match command {
             Command::Send {
                 request,
+                cancellation,
                 head,
                 body,
                 terminal,
             } => {
                 runtime.block_on(deliver_one(
                     *request,
+                    cancellation,
                     generation.clone(),
                     gate_id,
                     stop.clone(),
+                    &trust,
                     head,
                     body,
                     terminal,
+                    #[cfg(feature = "test-hooks")]
+                    pauses.clone(),
                 ));
             }
             Command::Shutdown => break,
@@ -489,14 +1158,25 @@ struct CheckedResolver {
     expected_name: String,
     checked_addr: SocketAddr,
     calls: Arc<AtomicUsize>,
+    #[cfg(feature = "test-hooks")]
+    wire_pause: Option<WireDispatchPause>,
 }
 
 impl wreq::dns::Resolve for CheckedResolver {
     fn resolve(&self, name: wreq::dns::Name) -> wreq::dns::Resolving {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if name.as_str() == self.expected_name {
-            let addrs: wreq::dns::Addrs = Box::new(std::iter::once(self.checked_addr));
-            Box::pin(std::future::ready(Ok(addrs)))
+            let checked_addr = self.checked_addr;
+            #[cfg(feature = "test-hooks")]
+            let wire_pause = self.wire_pause.clone();
+            Box::pin(async move {
+                #[cfg(feature = "test-hooks")]
+                if let Some(pause) = wire_pause {
+                    pause.arrive_and_wait().await;
+                }
+                let addrs: wreq::dns::Addrs = Box::new(std::iter::once(checked_addr));
+                Ok(addrs)
+            })
         } else {
             let error = io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -510,25 +1190,36 @@ impl wreq::dns::Resolve for CheckedResolver {
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one worker command is unpacked at the private runtime boundary"
+)]
 async fn deliver_one(
     request: Request,
-    generation: Arc<AtomicU64>,
+    cancellation: RequestCancellation,
+    generation: Arc<RevisionSignal>,
     gate_id: u64,
-    stop: Arc<AtomicBool>,
+    stop: Arc<WakeFlag>,
+    trust: &wreq::tls::trust::CertStore,
     head: mpsc::SyncSender<Result<ResponseHead, String>>,
     body: mpsc::SyncSender<Vec<u8>>,
     terminal: Arc<Mutex<Option<String>>>,
+    #[cfg(feature = "test-hooks")] pauses: WorkerPauses,
 ) {
     let mut head = Some(head);
     let result = send_one_with_options(
         request,
         MAX_REQUEST_DURATION,
+        cancellation,
         generation,
         gate_id,
         stop,
+        trust,
         false,
         &mut head,
         &body,
+        #[cfg(feature = "test-hooks")]
+        pauses,
     )
     .await;
     if let Err(error) = result {
@@ -544,12 +1235,15 @@ async fn deliver_one(
 async fn send_one_with_options(
     request: Request,
     max_duration: Duration,
-    generation: Arc<AtomicU64>,
+    cancellation: RequestCancellation,
+    generation: Arc<RevisionSignal>,
     gate_id: u64,
-    stop: Arc<AtomicBool>,
+    stop: Arc<WakeFlag>,
+    trust: &wreq::tls::trust::CertStore,
     claim: bool,
     head: &mut Option<mpsc::SyncSender<Result<ResponseHead, String>>>,
     body: &mpsc::SyncSender<Vec<u8>>,
+    #[cfg(feature = "test-hooks")] pauses: WorkerPauses,
 ) -> Result<(), String> {
     validate_authorization(&request, &generation, gate_id, claim)?;
     let now = Instant::now();
@@ -557,54 +1251,74 @@ async fn send_one_with_options(
         .checked_add(max_duration)
         .ok_or_else(|| "request deadline overflow".to_owned())?;
     let absolute_deadline = request.authorization.valid_until.min(configured_deadline);
+    let dispatch_deadline = request.authorization.dispatch_deadline.clone();
     let approved_generation = request.authorization.generation;
     tokio::select! {
-        result = send_one_inner(request, generation.clone(), gate_id, head, body) => result,
+        biased;
+        () = watch_dispatch_deadline(dispatch_deadline) => {
+            Err("request authorization dispatch deadline expired during transport".to_owned())
+        }
         () = tokio::time::sleep_until(tokio::time::Instant::from_std(absolute_deadline)) => {
             Err("request exceeded its single absolute authorization deadline".to_owned())
         }
-        () = watch_revocation(generation, approved_generation) => {
+        () = Arc::clone(&generation).changed_from(approved_generation) => {
             Err("request authorization was revoked during execution".to_owned())
         }
-        () = watch_stop(stop) => {
+        () = Arc::clone(&stop).wait() => {
             Err("impersonate client stopped during execution".to_owned())
         }
-    }
-}
-
-async fn watch_stop(stop: Arc<AtomicBool>) {
-    while !stop.load(Ordering::SeqCst) {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-}
-
-async fn watch_revocation(generation: Arc<AtomicU64>, approved_generation: u64) {
-    loop {
-        if generation.load(Ordering::SeqCst) != approved_generation {
-            return;
+        () = cancellation.clone().cancelled() => {
+            Err("impersonate request was cancelled during execution".to_owned())
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        result = send_one_inner(
+            request,
+            cancellation,
+            generation,
+            WorkerTransport { gate_id, trust },
+            head,
+            body,
+            #[cfg(feature = "test-hooks")]
+            pauses,
+        ) => result,
     }
+}
+
+async fn watch_dispatch_deadline(deadline: Option<DispatchDeadline>) {
+    let Some(deadline) = deadline else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline.valid_until)).await;
+}
+
+#[derive(Clone, Copy)]
+struct WorkerTransport<'a> {
+    gate_id: u64,
+    trust: &'a wreq::tls::trust::CertStore,
 }
 
 async fn send_one_inner(
     request: Request,
-    generation: Arc<AtomicU64>,
-    gate_id: u64,
+    cancellation: RequestCancellation,
+    generation: Arc<RevisionSignal>,
+    transport: WorkerTransport<'_>,
     head: &mut Option<mpsc::SyncSender<Result<ResponseHead, String>>>,
     body: &mpsc::SyncSender<Vec<u8>>,
+    #[cfg(feature = "test-hooks")] pauses: WorkerPauses,
 ) -> Result<(), String> {
     validate_request_scope(&request.scope)?;
-    validate_authorization(&request, &generation, gate_id, false)?;
+    validate_authorization(&request, &generation, transport.gate_id, false)?;
     let calls = Arc::new(AtomicUsize::new(0));
     let resolver = CheckedResolver {
         expected_name: request.scope.tls_server_name.clone(),
         checked_addr: request.scope.checked_addr,
         calls: calls.clone(),
+        #[cfg(feature = "test-hooks")]
+        wire_pause: pauses.before_connect.clone(),
     };
 
     let client = wreq::Client::builder()
-        .emulation(wreq_profile(request.scope.profile))
+        .emulation(wreq_profile(request.scope.profile)?)
         // wreq 6.0.0-rc.31 cannot decouple HTTP/2 :authority from the URI
         // authority used for TLS SNI. Restrict the backend to HTTP/1 so the one
         // approved Host field is the only application routing authority.
@@ -617,6 +1331,7 @@ async fn send_one_inner(
         .no_zstd()
         .no_deflate()
         .redirect(wreq::redirect::Policy::none())
+        .tls_cert_store(transport.trust.clone())
         .tls_cert_verification(!request.scope.accept_invalid_certificate)
         .connect_timeout(Duration::from_secs(5))
         .build()
@@ -643,17 +1358,26 @@ async fn send_one_inner(
     }
     order.insert("User-Agent");
 
+    #[cfg(feature = "test-hooks")]
+    if let Some(pause) = pauses.before_start {
+        pause.arrive_and_wait().await;
+    }
+    cancellation.authorize_transport_start(|| {
+        validate_authorization(&request, &generation, transport.gate_id, false)
+    })?;
+
     let response = builder
         .orig_headers(order)
         .send()
         .await
         .map_err(|error| format!("send wreq request: {}", wreq_error_kind(&error)))?;
+    cancellation.mark_response_head();
+    #[cfg(feature = "test-hooks")]
+    if let Some(pause) = pauses.after_response_head {
+        pause.arrive_and_wait().await;
+    }
     let status = response.status().as_u16();
-    let headers = response
-        .headers()
-        .iter()
-        .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().to_vec()))
-        .collect();
+    let headers = filtered_response_headers(response.headers())?;
     let response_head = ResponseHead {
         status,
         headers,
@@ -674,6 +1398,70 @@ async fn send_one_inner(
         }
     }
     Ok(())
+}
+
+/// Removes every response field scoped to the wreq-to-origin connection.
+///
+/// `Connection` can nominate arbitrary additional field names. Parse every
+/// line before copying any field so malformed nomination cannot degrade into
+/// forwarding a secret hop-by-hop field as end-to-end data.
+fn filtered_response_headers(
+    headers: &wreq::header::HeaderMap,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut nominated = HashSet::new();
+    for value in headers.get_all(wreq::header::CONNECTION) {
+        for member in value.as_bytes().split(|byte| *byte == b',') {
+            let token = trim_ows(member);
+            if token.is_empty() {
+                return Err(
+                    "malformed Connection response header; rebuilt response was refused".to_owned(),
+                );
+            }
+            let name = wreq::header::HeaderName::from_bytes(token).map_err(|_| {
+                "malformed Connection response header; rebuilt response was refused".to_owned()
+            })?;
+            nominated.insert(name);
+        }
+    }
+
+    Ok(headers
+        .iter()
+        .filter(|(name, _)| !fixed_hop_response_header(name) && !nominated.contains(*name))
+        .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().to_vec()))
+        .collect())
+}
+
+fn trim_ows(mut value: &[u8]) -> &[u8] {
+    while value
+        .first()
+        .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
+    {
+        value = &value[1..];
+    }
+    while value
+        .last()
+        .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
+    {
+        value = &value[..value.len() - 1];
+    }
+    value
+}
+
+fn fixed_hop_response_header(name: &wreq::header::HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "connection"
+            | "proxy-connection"
+            | "keep-alive"
+            | "te"
+            | "transfer-encoding"
+            | "trailer"
+            | "upgrade"
+            | "content-length"
+            | "proxy-authorization"
+            | "proxy-authenticate"
+            | "proxy-authentication-info"
+    )
 }
 
 // Display can include the request URI and source text. Use only typed error
@@ -708,7 +1496,7 @@ async fn send_chunk(body: &mpsc::SyncSender<Vec<u8>>, mut chunk: Vec<u8>) -> Res
 
 fn validate_authorization(
     request: &Request,
-    generation: &AtomicU64,
+    generation: &RevisionSignal,
     gate_id: u64,
     claim: bool,
 ) -> Result<(), String> {
@@ -716,11 +1504,18 @@ fn validate_authorization(
     if authorization.gate_id != gate_id {
         return Err("request authorization belongs to a different gate".to_owned());
     }
-    if generation.load(Ordering::SeqCst) != authorization.generation {
+    if generation.current() != authorization.generation {
         return Err("request authorization generation is stale or revoked".to_owned());
     }
     if Instant::now() >= authorization.valid_until {
         return Err("request authorization deadline has expired".to_owned());
+    }
+    if authorization
+        .dispatch_deadline
+        .as_ref()
+        .is_some_and(|deadline| Instant::now() >= deadline.valid_until)
+    {
+        return Err("request authorization dispatch deadline has expired".to_owned());
     }
     if authorization.approved != request.scope {
         return Err(format!(
@@ -751,9 +1546,9 @@ fn validate_request_scope(request: &RequestScope) -> Result<(), String> {
     }
     validate_dns_name(&request.tls_server_name)?;
     checked_wire_uri(request)?;
-    let selected = profile_for_user_agent(&request.user_agent)?;
+    let selected = profile_for_request(&request.user_agent, &request.headers, request.profile)?;
     if selected != request.profile {
-        return Err("browser profile does not match the User-Agent family".to_owned());
+        return Err("browser profile does not match the User-Agent family and major".to_owned());
     }
     if request.accept_invalid_certificate && !request.checked_addr.ip().is_loopback() {
         return Err("invalid certificates may be accepted only for loopback tests".to_owned());
@@ -787,6 +1582,22 @@ fn validate_request_scope(request: &RequestScope) -> Result<(), String> {
         }
         wreq::header::HeaderValue::from_bytes(value.as_bytes())
             .map_err(|error| format!("invalid value for header {name:?}: {error}"))?;
+    }
+    Ok(())
+}
+
+fn validate_client_hints(
+    profile: BrowserProfile,
+    headers: &[(String, String)],
+) -> Result<(), String> {
+    let Some(hinted_major) = hinted_chromium_major(headers)? else {
+        return Ok(());
+    };
+    let BrowserProfile::Chrome(major) = profile else {
+        return Err("Sec-CH-UA is inconsistent with a non-Chromium profile".to_owned());
+    };
+    if hinted_major != major {
+        return Err("Sec-CH-UA does not match the selected Chromium major".to_owned());
     }
     Ok(())
 }
@@ -918,15 +1729,84 @@ fn validate_dns_labels(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-const fn wreq_profile(profile: BrowserProfile) -> wreq_util::Profile {
-    match profile {
-        BrowserProfile::Chrome149 => wreq_util::Profile::Chrome149,
-        BrowserProfile::Edge148 => wreq_util::Profile::Edge148,
-        BrowserProfile::Firefox151 => wreq_util::Profile::Firefox151,
-        BrowserProfile::Opera131 => wreq_util::Profile::Opera131,
-        BrowserProfile::Safari26_4 => wreq_util::Profile::Safari26_4,
-        BrowserProfile::SafariIos26_2 => wreq_util::Profile::SafariIos26_2,
-    }
+fn wreq_profile(profile: BrowserProfile) -> Result<wreq_util::Profile, String> {
+    use wreq_util::Profile;
+    let selected = match profile {
+        BrowserProfile::Chrome(100) => Profile::Chrome100,
+        BrowserProfile::Chrome(101) => Profile::Chrome101,
+        BrowserProfile::Chrome(104) => Profile::Chrome104,
+        BrowserProfile::Chrome(105) => Profile::Chrome105,
+        BrowserProfile::Chrome(106) => Profile::Chrome106,
+        BrowserProfile::Chrome(107) => Profile::Chrome107,
+        BrowserProfile::Chrome(108) => Profile::Chrome108,
+        BrowserProfile::Chrome(109) => Profile::Chrome109,
+        BrowserProfile::Chrome(110) => Profile::Chrome110,
+        BrowserProfile::Chrome(114) => Profile::Chrome114,
+        BrowserProfile::Chrome(116) => Profile::Chrome116,
+        BrowserProfile::Chrome(117) => Profile::Chrome117,
+        BrowserProfile::Chrome(118) => Profile::Chrome118,
+        BrowserProfile::Chrome(119) => Profile::Chrome119,
+        BrowserProfile::Chrome(120) => Profile::Chrome120,
+        BrowserProfile::Chrome(123) => Profile::Chrome123,
+        BrowserProfile::Chrome(124) => Profile::Chrome124,
+        BrowserProfile::Chrome(126) => Profile::Chrome126,
+        BrowserProfile::Chrome(127) => Profile::Chrome127,
+        BrowserProfile::Chrome(128) => Profile::Chrome128,
+        BrowserProfile::Chrome(129) => Profile::Chrome129,
+        BrowserProfile::Chrome(130) => Profile::Chrome130,
+        BrowserProfile::Chrome(131) => Profile::Chrome131,
+        BrowserProfile::Chrome(132) => Profile::Chrome132,
+        BrowserProfile::Chrome(133) => Profile::Chrome133,
+        BrowserProfile::Chrome(134) => Profile::Chrome134,
+        BrowserProfile::Chrome(135) => Profile::Chrome135,
+        BrowserProfile::Chrome(136) => Profile::Chrome136,
+        BrowserProfile::Chrome(137) => Profile::Chrome137,
+        BrowserProfile::Chrome(138) => Profile::Chrome138,
+        BrowserProfile::Chrome(139) => Profile::Chrome139,
+        BrowserProfile::Chrome(140) => Profile::Chrome140,
+        BrowserProfile::Chrome(141) => Profile::Chrome141,
+        BrowserProfile::Chrome(142) => Profile::Chrome142,
+        BrowserProfile::Chrome(143) => Profile::Chrome143,
+        BrowserProfile::Chrome(144) => Profile::Chrome144,
+        BrowserProfile::Chrome(145) => Profile::Chrome145,
+        BrowserProfile::Chrome(146) => Profile::Chrome146,
+        BrowserProfile::Chrome(147) => Profile::Chrome147,
+        BrowserProfile::Chrome(148) => Profile::Chrome148,
+        BrowserProfile::Chrome(149) => Profile::Chrome149,
+        BrowserProfile::Firefox(109) => Profile::Firefox109,
+        BrowserProfile::Firefox(117) => Profile::Firefox117,
+        BrowserProfile::Firefox(128) => Profile::Firefox128,
+        BrowserProfile::Firefox(133) => Profile::Firefox133,
+        BrowserProfile::Firefox(135) => Profile::Firefox135,
+        BrowserProfile::Firefox(136) => Profile::Firefox136,
+        BrowserProfile::Firefox(139) => Profile::Firefox139,
+        BrowserProfile::Firefox(142) => Profile::Firefox142,
+        BrowserProfile::Firefox(143) => Profile::Firefox143,
+        BrowserProfile::Firefox(144) => Profile::Firefox144,
+        BrowserProfile::Firefox(145) => Profile::Firefox145,
+        BrowserProfile::Firefox(146) => Profile::Firefox146,
+        BrowserProfile::Firefox(147) => Profile::Firefox147,
+        BrowserProfile::Firefox(148) => Profile::Firefox148,
+        BrowserProfile::Firefox(149) => Profile::Firefox149,
+        BrowserProfile::Firefox(150) => Profile::Firefox150,
+        BrowserProfile::Firefox(151) => Profile::Firefox151,
+        BrowserProfile::Safari(15) => Profile::Safari15_6_1,
+        BrowserProfile::Safari(16) => Profile::Safari16_5,
+        BrowserProfile::Safari(17) => Profile::Safari17_6,
+        BrowserProfile::Safari(18) => Profile::Safari18_5,
+        BrowserProfile::Safari(26) => Profile::Safari26_4,
+        BrowserProfile::SafariIos(16) => Profile::SafariIos16_5,
+        BrowserProfile::SafariIos(17) => Profile::SafariIos17_4_1,
+        BrowserProfile::SafariIos(18) => Profile::SafariIos18_1_1,
+        BrowserProfile::SafariIos(26) => Profile::SafariIos26_2,
+        _ => {
+            return Err(format!(
+                "no TLS profile for browser family and major {}",
+                profile.label()
+            ));
+        }
+    };
+    Ok(selected)
 }
 
 /// Every profile compiled into the pinned `wreq-util` release candidate.
@@ -956,9 +1836,22 @@ mod tests {
     const QUERY_MARKER: &str = "query-error-marker-20fc";
     const HEADER_MARKER: &str = "header-error-marker-5fdc";
 
+    #[test]
+    fn explicit_trust_store_never_silently_drops_an_anchor() {
+        explicit_cert_store(&[]).expect("an explicit empty store is a deny-all policy");
+        let Err(error) = explicit_cert_store(&[b"private-anchor-marker-not-der".to_vec()]) else {
+            panic!("invalid anchor was accepted");
+        };
+        assert_eq!(
+            error,
+            "build impersonate trust store: trust anchor 0 is unusable"
+        );
+        assert!(!error.contains("private-anchor-marker"));
+    }
+
     fn test_client() -> (AuthorizationGate, ImpersonateClient) {
         let gate = AuthorizationGate::new();
-        let client = ImpersonateClient::spawn(gate.clone()).expect("start worker");
+        let client = ImpersonateClient::spawn(gate.clone(), &[]).expect("start worker");
         (gate, client)
     }
 
@@ -980,7 +1873,7 @@ mod tests {
 
     fn ordinary_scope(address: SocketAddr) -> RequestScope {
         RequestScope {
-            profile: BrowserProfile::Firefox151,
+            profile: BrowserProfile::Firefox(151),
             scheme: "http".to_owned(),
             tls_server_name: "does-not-exist.invalid".to_owned(),
             checked_addr: address,
@@ -1147,12 +2040,68 @@ mod tests {
     }
 
     #[test]
-    fn selects_profile_from_user_agent_family() {
+    fn selects_profile_from_user_agent_family_and_major_or_configured_default() {
         assert_eq!(
             profile_for_user_agent(FIREFOX_UA),
-            Ok(BrowserProfile::Firefox151)
+            Ok(BrowserProfile::Firefox(151))
         );
         assert!(profile_for_user_agent("curl/9").is_err());
+        assert_eq!(
+            profile_for_user_agent("Mozilla/5.0 AppleWebKit/537.36 Chrome/148.0.0.0 Safari/537.36"),
+            Ok(BrowserProfile::Chrome(148))
+        );
+        assert_eq!(
+            profile_for_user_agent_or("curl/9", BrowserProfile::Safari(18)),
+            Ok(BrowserProfile::Safari(18))
+        );
+        assert_eq!(
+            profile_for_request(
+                "",
+                &[(
+                    "Sec-CH-UA".to_owned(),
+                    r#""Chromium";v="149", "Not A(Brand";v="99""#.to_owned(),
+                )],
+                BrowserProfile::Firefox(151),
+            ),
+            Ok(BrowserProfile::Chrome(149))
+        );
+        assert!(
+            profile_for_user_agent_or(
+                "Mozilla/5.0 AppleWebKit/537.36 Chrome/122.0.0.0 Safari/537.36",
+                BrowserProfile::Firefox(151),
+            )
+            .is_err(),
+            "a known family must not silently change major or use the default"
+        );
+    }
+
+    #[test]
+    fn chromium_client_hint_must_agree_with_the_selected_major() {
+        let address = "127.0.0.1:80".parse().expect("address");
+        let mut scope = ordinary_scope(address);
+        scope.profile = BrowserProfile::Chrome(149);
+        scope.user_agent =
+            "Mozilla/5.0 AppleWebKit/537.36 Chrome/149.0.0.0 Safari/537.36".to_owned();
+        scope.headers = vec![(
+            "Sec-CH-UA".to_owned(),
+            r#""Chromium";v="149", "Google Chrome";v="149""#.to_owned(),
+        )];
+        assert_eq!(validate_request_scope(&scope), Ok(()));
+        scope.headers[0].1 = r#""Chromium";v="148""#.to_owned();
+        assert_eq!(
+            validate_request_scope(&scope),
+            Err("Sec-CH-UA does not match the selected Chromium major".to_owned())
+        );
+        scope.headers[0].1 = r#""Chromium";v="149", "Google Chrome";v="148""#.to_owned();
+        assert_eq!(
+            validate_request_scope(&scope),
+            Err("Sec-CH-UA Chromium brands disagree".to_owned())
+        );
+        scope.headers[0].1 = r#""Chromium";v=149"#.to_owned();
+        assert_eq!(
+            validate_request_scope(&scope),
+            Err("Sec-CH-UA version is malformed".to_owned())
+        );
     }
 
     #[test]
@@ -1176,7 +2125,7 @@ mod tests {
                 "Authorization".to_owned(),
                 format!("Bearer {AUTHORIZATION}"),
             ),
-            ("Sec-CH-UA".to_owned(), CLIENT_HINT.to_owned()),
+            ("Sec-CH-UA-Platform".to_owned(), CLIENT_HINT.to_owned()),
             ("X-Api-Key".to_owned(), API_KEY.to_owned()),
         ];
         let authorization = authorization(&gate, &scope);
@@ -1269,7 +2218,7 @@ mod tests {
             request(
                 &gate,
                 RequestScope {
-                    profile: BrowserProfile::Firefox151,
+                    profile: BrowserProfile::Firefox(151),
                     scheme: "http".to_owned(),
                     tls_server_name: "does-not-exist.invalid".to_owned(),
                     checked_addr: address,
@@ -1397,7 +2346,7 @@ mod tests {
         let gate = AuthorizationGate::new();
         let address = "127.0.0.1:9".parse().expect("literal address");
         let scope = RequestScope {
-            profile: BrowserProfile::Firefox151,
+            profile: BrowserProfile::Firefox(151),
             scheme: "http".to_owned(),
             tls_server_name: "bad.invalid".to_owned(),
             checked_addr: address,
@@ -1486,6 +2435,110 @@ mod tests {
     }
 
     #[test]
+    fn connection_nominated_response_headers_are_removed_across_all_lines() {
+        let mut headers = wreq::header::HeaderMap::new();
+        headers.append(
+            wreq::header::CONNECTION,
+            wreq::header::HeaderValue::from_static(" X-Internal , x-Other\t"),
+        );
+        headers.append(
+            wreq::header::CONNECTION,
+            wreq::header::HeaderValue::from_static("X-Third"),
+        );
+        headers.append(
+            "x-internal",
+            wreq::header::HeaderValue::from_static("secret-one"),
+        );
+        headers.append(
+            "X-OTHER",
+            wreq::header::HeaderValue::from_static("secret-two"),
+        );
+        headers.append(
+            "x-third",
+            wreq::header::HeaderValue::from_static("secret-three"),
+        );
+        headers.append(
+            "content-length",
+            wreq::header::HeaderValue::from_static("2"),
+        );
+        headers.append(
+            "x-end-to-end",
+            wreq::header::HeaderValue::from_static("visible"),
+        );
+
+        let filtered = filtered_response_headers(&headers).expect("valid Connection tokens");
+        assert_eq!(
+            filtered,
+            vec![("x-end-to-end".to_owned(), b"visible".to_vec())]
+        );
+    }
+
+    #[test]
+    fn malformed_connection_response_tokens_fail_closed() {
+        for malformed in [",x-good", "x-good,", "x-good,,x-other", "x good", "\"x\""] {
+            let mut headers = wreq::header::HeaderMap::new();
+            headers.insert(
+                wreq::header::CONNECTION,
+                wreq::header::HeaderValue::from_str(malformed).expect("fixture header value"),
+            );
+            headers.insert(
+                "x-good",
+                wreq::header::HeaderValue::from_static("must-not-leak"),
+            );
+            assert_eq!(
+                filtered_response_headers(&headers),
+                Err(
+                    "malformed Connection response header; rebuilt response was refused".to_owned()
+                ),
+                "{malformed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nominated_response_header_never_crosses_the_worker_boundary() {
+        let (address, server) = serve_one_response(
+            b"HTTP/1.1 200 OK\r\n\
+              Connection: X-Internal, X-Other\r\n\
+              Connection: X-Third\r\n\
+              X-Internal: secret-one\r\n\
+              x-other: secret-two\r\n\
+              X-Third: secret-three\r\n\
+              X-End-To-End: visible\r\n\
+              Content-Length: 2\r\n\r\nok"
+                .to_vec(),
+        );
+        let (gate, client) = test_client();
+        let response = send(&client, ordinary_request(&gate, address)).expect("response head");
+        assert_eq!(
+            response.headers,
+            vec![("x-end-to-end".to_owned(), b"visible".to_vec())]
+        );
+        assert_eq!(
+            response.body.collect_limited(2).expect("response body"),
+            b"ok"
+        );
+        server.join().expect("join nominated response server");
+    }
+
+    #[test]
+    fn malformed_connection_response_is_not_delivered() {
+        let (address, server) = serve_one_response(
+            b"HTTP/1.1 200 OK\r\n\
+              Connection: X-Internal,,X-Other\r\n\
+              X-Internal: must-not-leak\r\n\
+              Content-Length: 2\r\n\r\nok"
+                .to_vec(),
+        );
+        let (gate, client) = test_client();
+        assert_eq!(
+            send(&client, ordinary_request(&gate, address)).expect_err("malformed response"),
+            "malformed Connection response header; rebuilt response was refused"
+        );
+        server.join().expect("join malformed response server");
+    }
+
+    #[test]
     fn reserved_wire_headers_are_refused_before_connect() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         listener
@@ -1509,7 +2562,7 @@ mod tests {
             "Proxy-Authenticate",
         ] {
             let scope = RequestScope {
-                profile: BrowserProfile::Firefox151,
+                profile: BrowserProfile::Firefox(151),
                 scheme: "http".to_owned(),
                 tls_server_name: "reserved.invalid".to_owned(),
                 checked_addr: address,
@@ -1625,7 +2678,7 @@ mod tests {
         });
 
         let gate = AuthorizationGate::new();
-        let client = Arc::new(ImpersonateClient::spawn(gate.clone()).expect("start worker"));
+        let client = Arc::new(ImpersonateClient::spawn(gate.clone(), &[]).expect("start worker"));
         let first_client = client.clone();
         let first_gate = gate;
         let first = thread::spawn(move || {
@@ -1673,7 +2726,7 @@ mod tests {
             .expect("make listener nonblocking");
         let address = listener.local_addr().expect("listener address");
         let gate = AuthorizationGate::new();
-        let client = ImpersonateClient::spawn(gate.clone()).expect("start worker");
+        let client = ImpersonateClient::spawn(gate.clone(), &[]).expect("start worker");
 
         let mut expired = ordinary_request(&gate, address);
         expired.authorization.valid_until = Instant::now()
@@ -1751,7 +2804,7 @@ mod tests {
         assert!(error.contains("scope does not match"), "{error}");
 
         let mut changed_profile = approved.clone();
-        changed_profile.scope.profile = BrowserProfile::Chrome149;
+        changed_profile.scope.profile = BrowserProfile::Chrome(149);
         let error = send(&client, changed_profile).expect_err("changed profile must fail");
         assert!(error.contains("scope does not match"), "{error}");
 
@@ -1817,7 +2870,7 @@ mod tests {
         });
 
         let gate = AuthorizationGate::new();
-        let client = Arc::new(ImpersonateClient::spawn(gate.clone()).expect("start worker"));
+        let client = Arc::new(ImpersonateClient::spawn(gate.clone(), &[]).expect("start worker"));
         let caller = client;
         let caller_gate = gate.clone();
         let pending = thread::spawn(move || {
@@ -1834,6 +2887,174 @@ mod tests {
         assert!(error.contains("revoked during execution"), "{error}");
         release_tx.send(()).expect("release server");
         server.join().expect("join server");
+    }
+
+    #[test]
+    fn wakeable_controls_beat_a_transport_parked_before_peer_connect() {
+        for control in ["revocation", "cancellation", "client-stop"] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind checked peer");
+            listener
+                .set_nonblocking(true)
+                .expect("make checked peer nonblocking");
+            let address = listener.local_addr().expect("checked peer address");
+            let gate = AuthorizationGate::new();
+            let (client, pause) =
+                ImpersonateClient::spawn_wire_paused_for_test(gate.clone()).expect("start worker");
+            let client = Arc::new(client);
+            let cancellation = RequestCancellation::new();
+            let caller = Arc::clone(&client);
+            let caller_cancellation = cancellation.clone();
+            let request = ordinary_request(&gate, address);
+            let (result_tx, result_rx) = mpsc::sync_channel(1);
+            let sending = thread::spawn(move || {
+                let result = caller
+                    .try_reserve_owned()
+                    .and_then(|permit| permit.send_controlled(request, &caller_cancellation));
+                result_tx.send(result).expect("send controlled result");
+            });
+
+            pause.wait_until_arrived();
+            match control {
+                "revocation" => gate.revoke(),
+                "cancellation" => {
+                    cancellation.cancel();
+                }
+                "client-stop" => client.stop.set(),
+                _ => unreachable!(),
+            }
+            let error = result_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap_or_else(|error| panic!("{control} did not wake the parked worker: {error}"))
+                .expect_err("control must cancel before peer connect");
+            let expected = match control {
+                "revocation" => "revoked",
+                "cancellation" => "cancelled",
+                "client-stop" => "client stopped",
+                _ => unreachable!(),
+            };
+            assert!(error.contains(expected), "{control}: {error}");
+            assert_eq!(
+                cancellation.evidence(),
+                TransactionEvidence::Started,
+                "the dispatch winner makes a later control outcome unknown"
+            );
+            assert_eq!(
+                listener
+                    .accept()
+                    .expect_err("control must win before peer connect")
+                    .kind(),
+                io::ErrorKind::WouldBlock,
+                "{control}"
+            );
+            pause.release();
+            sending.join().expect("join controlled sender");
+        }
+    }
+
+    #[test]
+    fn ready_control_wins_the_final_dispatch_decision_with_dormant_evidence() {
+        for control in ["revocation", "cancellation", "client-stop"] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind checked peer");
+            listener
+                .set_nonblocking(true)
+                .expect("make checked peer nonblocking");
+            let address = listener.local_addr().expect("checked peer address");
+            let gate = AuthorizationGate::new();
+            let (client, pause) =
+                ImpersonateClient::spawn_start_decision_paused_for_test(gate.clone())
+                    .expect("start worker");
+            let client = Arc::new(client);
+            let cancellation = RequestCancellation::new();
+            let caller = Arc::clone(&client);
+            let caller_cancellation = cancellation.clone();
+            let request = ordinary_request(&gate, address);
+            let (result_tx, result_rx) = mpsc::sync_channel(1);
+            let sending = thread::spawn(move || {
+                let result = caller
+                    .try_reserve_owned()
+                    .and_then(|permit| permit.send_controlled(request, &caller_cancellation));
+                result_tx.send(result).expect("send controlled result");
+            });
+
+            pause.wait_until_arrived();
+            match control {
+                "revocation" => gate.revoke(),
+                "cancellation" => {
+                    assert_eq!(
+                        cancellation.cancel(),
+                        TransactionEvidence::Dormant,
+                        "cancellation wins the synchronized start decision"
+                    );
+                }
+                "client-stop" => client.stop.set(),
+                _ => unreachable!(),
+            }
+            pause.release();
+            let error = result_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap_or_else(|error| panic!("{control} did not win ready dispatch: {error}"))
+                .expect_err("control must cancel before physical send");
+            let expected = match control {
+                "revocation" => "revoked",
+                "cancellation" => "cancelled",
+                "client-stop" => "client stopped",
+                _ => unreachable!(),
+            };
+            assert!(error.contains(expected), "{control}: {error}");
+            assert_eq!(cancellation.evidence(), TransactionEvidence::Dormant);
+            assert_eq!(
+                listener
+                    .accept()
+                    .expect_err("control winner must not connect")
+                    .kind(),
+                io::ErrorKind::WouldBlock,
+                "{control}"
+            );
+            sending.join().expect("join controlled sender");
+        }
+    }
+
+    #[test]
+    fn translated_dispatch_deadline_wakes_while_transport_is_parked() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind checked peer");
+        listener
+            .set_nonblocking(true)
+            .expect("make checked peer nonblocking");
+        let address = listener.local_addr().expect("checked peer address");
+        let gate = AuthorizationGate::new();
+        let (client, pause) =
+            ImpersonateClient::spawn_wire_paused_for_test(gate.clone()).expect("start worker");
+        let client = Arc::new(client);
+        let mut request = ordinary_request(&gate, address);
+        let origin = Instant::now();
+        request
+            .authorization
+            .limit_dispatch_until(Duration::from_millis(150), move || origin.elapsed())
+            .expect("install finite dispatch deadline");
+        let caller = Arc::clone(&client);
+        let (result_tx, result_rx) = mpsc::sync_channel(1);
+        let sending = thread::spawn(move || {
+            let result = caller
+                .try_reserve_owned()
+                .and_then(|permit| permit.send(request));
+            result_tx.send(result).expect("send deadline result");
+        });
+
+        pause.wait_until_arrived();
+        let error = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("exact deadline must wake without releasing transport")
+            .expect_err("deadline must cancel before peer connect");
+        assert!(error.contains("dispatch deadline expired"), "{error}");
+        assert_eq!(
+            listener
+                .accept()
+                .expect_err("expired request must not connect")
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        pause.release();
+        sending.join().expect("join deadline sender");
     }
 
     #[test]
@@ -1857,7 +3078,7 @@ mod tests {
 
         let started = Instant::now();
         let gate = AuthorizationGate::new();
-        let client = ImpersonateClient::spawn(gate.clone()).expect("start worker");
+        let client = ImpersonateClient::spawn(gate.clone(), &[]).expect("start worker");
         let scope = credential_scope(address);
         let request = Request {
             authorization: gate
@@ -1926,6 +3147,24 @@ mod tests {
     }
 
     #[test]
+    fn dropping_an_owned_dormant_permit_releases_capacity() {
+        let gate = AuthorizationGate::new();
+        let client = Arc::new(ImpersonateClient::spawn(gate, &[]).expect("start worker"));
+        let permit = client
+            .try_reserve_owned()
+            .expect("reserve dormant transaction");
+        assert!(
+            client.try_reserve().is_err(),
+            "owned dormant transaction holds the sole slot"
+        );
+        drop(permit);
+        assert!(
+            client.try_reserve().is_ok(),
+            "dropping before dispatch releases the slot"
+        );
+    }
+
+    #[test]
     fn gzip_bomb_stays_encoded() {
         let decoded = vec![0_u8; 1024 * 1024 + 1];
         let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
@@ -1970,7 +3209,7 @@ mod tests {
             "example.test:443",
         ] {
             let scope = RequestScope {
-                profile: BrowserProfile::Firefox151,
+                profile: BrowserProfile::Firefox(151),
                 scheme: "http".to_owned(),
                 tls_server_name: name.to_owned(),
                 checked_addr,

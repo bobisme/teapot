@@ -250,6 +250,10 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "proxy.capture.resume",
         "restarts capture to the store after a disk or writer failure; widens nothing",
     ),
+    (
+        "clearances.drop",
+        "deletes stored credentials for one exact host; it only narrows what may be sent and changes no pass or scope",
+    ),
     // bn-2nv: classified so that every mutating command is (see the test
     // `every_mutating_command_is_classified`).
     (

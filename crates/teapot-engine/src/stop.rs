@@ -39,10 +39,12 @@
 //!    stop is latched. Admission says nothing about the destination: the
 //!    gate's own checks still run.
 //! 2. **Check before every write**: [`Ticket::check`] immediately before
-//!    each write of originated bytes (head, each body chunk). It fails once
-//!    any stop reached this ticket, or the engine's generation moved past
-//!    the one it was admitted under. Count what was written with
-//!    [`Ticket::sent`].
+//!    each native write of originated bytes (head, each body chunk). It fails
+//!    once any stop reached this ticket, or the engine's generation moved
+//!    past the one it was admitted under. Count observable native bytes with
+//!    [`Ticket::sent`]. An alternate transport instead binds its physical
+//!    dispatch cancellation to the ticket; once dispatch may have won, the
+//!    stop records that the physical byte count is unknown.
 //! 3. **Cut waits**: run every wait on the peer (a write that blocks, the
 //!    response read) inside [`Ticket::cut`]. It resolves with the
 //!    [`Interruption`] the moment a stop cancels the ticket, including the
@@ -50,7 +52,8 @@
 //!    connection is dropped then and nothing more is written.
 //! 4. **Record**: on an [`Interruption`], end the flow with
 //!    [`Interruption::capture_events`]: state `interrupted`, the stop's tag,
-//!    and the bytes sent before the stop in the error. Never retry it.
+//!    and either the physical bytes sent before the stop or their explicit
+//!    unknown-count state in the error. Never retry it.
 //!    Drop the ticket when the work ends (it deregisters).
 //!
 //! Jobs ([`Work::job`]) are cancelled together by [`StopController::stop_job`]
@@ -76,7 +79,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
@@ -344,16 +347,27 @@ pub struct Interruption {
     /// ([`Ticket::sent`]): the flow record tells them from anything sent
     /// later, which is a new flow.
     pub sent_before_stop: u64,
+    /// Whether [`Self::sent_before_stop`] is an exact known physical count.
+    /// False when an alternate transport may have emitted a rebuilt request
+    /// without exposing its physical representation.
+    pub sent_before_stop_known: bool,
 }
 
 impl Interruption {
     /// The flow's error text.
     #[must_use]
     pub fn error(&self) -> String {
-        format!(
-            "stopped ({}) after {} originated bytes were sent; not retried: {}",
-            self.reason, self.sent_before_stop, self.message
-        )
+        if self.sent_before_stop_known {
+            format!(
+                "stopped ({}) after {} originated bytes were sent; not retried: {}",
+                self.reason, self.sent_before_stop, self.message
+            )
+        } else {
+            format!(
+                "stopped ({}) after the alternate transport may have emitted the request; the physical byte count is unknown; not retried: {}",
+                self.reason, self.message
+            )
+        }
     }
 
     /// The capture events that end the flow this work was recording: the
@@ -436,6 +450,8 @@ pub struct Cancelled {
     pub work: Work,
     /// Bytes it had written.
     pub sent_before_stop: u64,
+    /// Whether `sent_before_stop` is an exact known physical count.
+    pub sent_before_stop_known: bool,
 }
 
 /// One stop, as `proxy status` and the audit row show it.
@@ -501,6 +517,18 @@ pub enum Resumed {
 /// What [`Ticket::on_interrupt`] runs once a stop reaches the work.
 pub type OnInterrupt = Box<dyn FnOnce(&Interruption) + Send>;
 
+/// Typed per-transaction cancellation registered with authoritative stop and
+/// pass state. Implementations must be nonblocking: they run while the
+/// authoritative cell lock is held, before interruption/revocation is
+/// published.
+pub(crate) trait DispatchCancel: Send + Sync {
+    /// Cancels the worker and reports whether it may already have emitted.
+    fn cancel_dispatch(&self) -> bool;
+}
+
+#[cfg(feature = "impersonate")]
+pub(crate) type DispatchCancelHandle = Arc<dyn DispatchCancel>;
+
 type ClaimJobStop = Box<dyn Fn(StopReason, &str) -> bool + Send>;
 
 #[derive(Default)]
@@ -509,6 +537,8 @@ struct CellState {
     waker: Option<Waker>,
     /// bn-pba0: run once, outside every lock, when a stop cancels the cell.
     on_interrupt: Option<OnInterrupt>,
+    /// Worker start controls set under the same lock as `interrupted`.
+    dispatch_cancels: Vec<Weak<dyn DispatchCancel>>,
 }
 
 impl std::fmt::Debug for CellState {
@@ -517,6 +547,7 @@ impl std::fmt::Debug for CellState {
             .field("interrupted", &self.interrupted)
             .field("waker", &self.waker)
             .field("on_interrupt", &self.on_interrupt.is_some())
+            .field("dispatch_cancels", &self.dispatch_cancels.len())
             .finish()
     }
 }
@@ -563,16 +594,24 @@ impl Cell {
         message: &str,
         at: &str,
     ) -> Option<PendingInterrupt> {
+        let mut state = self.lock();
+        if state.interrupted.is_some() {
+            return None;
+        }
+        let mut sent_before_stop_known = true;
+        state.dispatch_cancels.retain(|cancel| {
+            cancel.upgrade().is_some_and(|cancel| {
+                sent_before_stop_known &= !cancel.cancel_dispatch();
+                true
+            })
+        });
         let interruption = Interruption {
             reason,
             message: message.to_owned(),
             at: at.to_owned(),
             sent_before_stop: self.sent.load(Ordering::Acquire),
+            sent_before_stop_known,
         };
-        let mut state = self.lock();
-        if state.interrupted.is_some() {
-            return None;
-        }
         state.interrupted = Some(interruption.clone());
         Some(PendingInterrupt {
             interruption,
@@ -597,6 +636,7 @@ impl Cell {
             id: self.id,
             work: self.work.clone(),
             sent_before_stop: interruption.sent_before_stop,
+            sent_before_stop_known: interruption.sent_before_stop_known,
         }
     }
 }
@@ -759,6 +799,7 @@ impl StopController {
             let interrupted = work.job.and_then(|id| reg.jobs.get(&id)).and_then(|life| {
                 life.cell.interrupted().map(|mut interruption| {
                     interruption.sent_before_stop = 0;
+                    interruption.sent_before_stop_known = true;
                     interruption
                 })
             });
@@ -1075,7 +1116,7 @@ impl StopController {
         let cancelled: Vec<_> = record
             .cancelled
             .iter()
-            .map(|c| json!({"id": c.id, "kind": c.work.kind.as_str(), "label": c.work.label, "sent_before_stop": c.sent_before_stop}))
+            .map(|c| json!({"id": c.id, "kind": c.work.kind.as_str(), "label": c.work.label, "sent_before_stop": c.sent_before_stop, "sent_before_stop_known": c.sent_before_stop_known}))
             .collect();
         let row = AuditRecord {
             at: self.now(),
@@ -1220,6 +1261,7 @@ impl Ticket {
                 message,
                 at,
                 sent_before_stop: self.cell.sent.load(Ordering::Acquire),
+                sent_before_stop_known: true,
             }));
         }
         Ok(())
@@ -1228,6 +1270,30 @@ impl Ticket {
     /// Counts `bytes` originated bytes written.
     pub fn sent(&self, bytes: u64) {
         self.cell.sent.fetch_add(bytes, Ordering::AcqRel);
+    }
+
+    /// Atomically counts exact wire evidence unless a stop already won.
+    ///
+    /// Alternate transports call this only after their response-head-backed
+    /// flush succeeds. The cell lock is the same linearization point used by
+    /// stop interruption, so the stop snapshot either includes all `bytes` or
+    /// this call returns that interruption without adding them.
+    ///
+    /// # Errors
+    ///
+    /// Returns the interruption when a stop or generation change already won.
+    pub fn sent_if_running(&self, bytes: u64) -> Result<(), Interruption> {
+        self.controller.sync();
+        let state = self.cell.lock();
+        if let Some(interruption) = &state.interrupted {
+            return Err(interruption.clone());
+        }
+        if self.controller.generation() != self.cell.generation {
+            drop(state);
+            return self.check();
+        }
+        self.cell.sent.fetch_add(bytes, Ordering::AcqRel);
+        Ok(())
     }
 
     /// Originated bytes written so far.
@@ -1240,6 +1306,19 @@ impl Ticket {
     #[must_use]
     pub fn interruption(&self) -> Option<Interruption> {
         self.cell.interrupted()
+    }
+
+    /// Registers the typed worker cancellation under the same lock used to
+    /// publish interruption. If already stopped it is cancelled immediately;
+    /// otherwise `mark_interrupted` cancels it before publishing the stop.
+    #[cfg(feature = "impersonate")]
+    pub(crate) fn bind_dispatch_cancel(&self, cancel: &DispatchCancelHandle) {
+        let mut state = self.cell.lock();
+        if state.interrupted.is_some() {
+            let _ = cancel.cancel_dispatch();
+        } else {
+            state.dispatch_cancels.push(Arc::downgrade(cancel));
+        }
     }
 
     /// Runs `f` once, when a stop reaches this work: at once (here) if one

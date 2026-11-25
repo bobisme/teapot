@@ -61,7 +61,10 @@ impl World {
     /// bn-20av: `command` as a result prints it here: the working directory
     /// does not lead to the project, so it carries `--project`.
     fn printed(&self, command: &str) -> String {
-        format!("{command} --project {}", self.project().display())
+        format!(
+            "{command} --project {}",
+            crate::test_support::canonical_path(&self.project()).display()
+        )
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -117,7 +120,7 @@ impl World {
             stderr(&out)
         };
         // bn-20av: printed commands carry `--project <root>/p`.
-        text.replace(self.root().to_string_lossy().as_ref(), "<root>")
+        crate::test_support::normalize_temp_path(&text, self.root(), "<root>")
     }
 
     /// `proxy start --detach` on a free loopback port: the listener.
@@ -703,7 +706,7 @@ fn an_agent_intercepts_edits_and_resumes_a_request_with_json_only() {
     assert_eq!(refused["error"]["reason"], "out-of-scope", "{refused:#}");
     assert_eq!(
         refused["error"]["fix"],
-        w.printed("teapot scope add elsewhere.example.test"),
+        w.printed("teapot intercept queue resume --help"),
         "{refused:#}"
     );
     // A bad edit is a usage error, and still paused.

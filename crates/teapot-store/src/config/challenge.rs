@@ -13,6 +13,9 @@
 //! # The longest a response that may be a challenge is held back while its
 //! # first body bytes arrive, in milliseconds.
 //! prefix-wait-ms = 200
+//! # Cookie names a matched vendor may earn on a later browser request.
+//! # Entries extend the bundled names; they never replace them.
+//! clearance-cookies = { cloudflare = ["teapot_clearance"] }
 //!
 //! # Extra signatures: added to the bundled ones, never replacing one. At
 //! # most 64 here (and 64 per script; 250 user signatures in all, 256 with
@@ -53,6 +56,9 @@ use super::{KeyInfo, Section};
 pub struct Challenge {
     // M6 (notes/m6-layout.md): challenge settings.
     // bn-2m4t: Configured clearance-cookie names.
+    /// Extra cookie names which may be captured after a challenge from the
+    /// named vendor. These extend, rather than replace, the bundled mapping.
+    pub clearance_cookies: Option<BTreeMap<String, Vec<String>>>,
     // bn-1mm4: Automatic backend choice, if enabled by the product decision.
     // bn-33km: Job clearance settings, if enabled by the product decision.
     /// Consecutive blocked responses from one host after which a job stops
@@ -144,6 +150,13 @@ impl Section for Challenge {
             "Milliseconds a response that may be a challenge is held while the first 16 KiB of its body arrive",
         )
         .range(PREFIX_WAIT_MS.0, PREFIX_WAIT_MS.1),
+        KeyInfo::new(
+            "challenge.clearance-cookies",
+            "map",
+            Some("{}"),
+            AtStart,
+            "Extra exact cookie names accepted after a challenge, keyed by challenge vendor; entries extend bundled names",
+        ),
         // bn-1jao: signatures.
         KeyInfo::new(
             "challenge.signatures",
@@ -213,6 +226,7 @@ impl Section for Challenge {
 
     fn check_range(&self) -> Result<(), String> {
         self.resolve().map(drop).map_err(|e| e.to_string())?;
+        self.clearance_cookie_names()?;
         self.signature_problems()
             .into_iter()
             .next()
@@ -254,6 +268,61 @@ const HOST_LIMIT: (u64, u64) = (1, 1_000);
 const PREFIX_WAIT_MS: (u64, u64) = (1, 5_000);
 
 impl Challenge {
+    /// Cookie names accepted after a challenge, keyed by vendor.
+    ///
+    /// Configured entries extend the bundled mapping. Both vendor and cookie
+    /// names are deliberately narrow and bounded because they are used to
+    /// select credential-bearing request fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a vendor or cookie name is malformed, a vendor
+    /// has no cookie names, or the configured mapping exceeds its bounds.
+    pub fn clearance_cookie_names(&self) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
+        let mut names = BTreeMap::<String, BTreeSet<String>>::from([
+            ("akamai".to_owned(), BTreeSet::from(["_abck".to_owned()])),
+            (
+                "cloudflare".to_owned(),
+                BTreeSet::from(["cf_clearance".to_owned()]),
+            ),
+            (
+                "datadome".to_owned(),
+                BTreeSet::from(["datadome".to_owned()]),
+            ),
+            ("imperva".to_owned(), BTreeSet::from(["reese84".to_owned()])),
+            ("perimeterx".to_owned(), BTreeSet::from(["_px3".to_owned()])),
+        ]);
+        let Some(extra) = &self.clearance_cookies else {
+            return Ok(names);
+        };
+        if extra.len() > 64 {
+            return Err("challenge.clearance-cookies has more than 64 vendors".to_owned());
+        }
+        for (vendor, cookies) in extra {
+            if !slug(vendor) {
+                return Err(format!(
+                    "challenge.clearance-cookies vendor `{}` must be 1 to 32 bytes of a-z, 0-9 and -",
+                    vendor.escape_default()
+                ));
+            }
+            if cookies.is_empty() || cookies.len() > 64 {
+                return Err(format!(
+                    "challenge.clearance-cookies.{vendor} must contain 1 to 64 names"
+                ));
+            }
+            let entry = names.entry(vendor.clone()).or_default();
+            for cookie in cookies {
+                if !cookie_name(cookie) {
+                    return Err(format!(
+                        "challenge.clearance-cookies.{vendor} contains an invalid cookie name"
+                    ));
+                }
+                entry.insert(cookie.clone());
+            }
+        }
+        Ok(names)
+    }
+
     /// Everything wrong with `signatures`, one line each, naming the key and
     /// the index (`challenge.signatures[2]: ...`): more than 64, a signature
     /// the user checks refuse, an id twice or the id of a bundled one.
@@ -327,6 +396,22 @@ impl Challenge {
     }
 }
 
+fn slug(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+fn cookie_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && !b"()<>@,;:\\\"/[]?={}".contains(&byte))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,6 +423,7 @@ mod tests {
             Ok(ChallengeConfig::default())
         );
         let set = Challenge {
+            clearance_cookies: None,
             host_limit: Some(5),
             prefix_wait_ms: Some(50),
             signatures: None,
@@ -474,6 +560,26 @@ header = { name = "x", value = "*" }
             let text = format!("[[signatures]]\nid = \"a\"\nvendor = \"b\"\n{key} = 1\n");
             let error = toml::from_str::<Challenge>(&text).expect_err(key);
             assert!(error.to_string().contains(key), "{error}");
+        }
+    }
+
+    #[test]
+    fn clearance_cookie_names_extend_defaults_and_are_bounded() {
+        let section = parse(
+            r#"clearance-cookies = { cloudflare = ["teapot_clearance"], acme = ["acme_ok"] }"#,
+        );
+        let names = section.clearance_cookie_names().expect("valid names");
+        assert_eq!(
+            names["cloudflare"],
+            BTreeSet::from(["cf_clearance".to_owned(), "teapot_clearance".to_owned()])
+        );
+        assert_eq!(names["acme"], BTreeSet::from(["acme_ok".to_owned()]));
+        for text in [
+            r#"clearance-cookies = { "CloudFlare" = ["ok"] }"#,
+            r"clearance-cookies = { cloudflare = [] }",
+            r#"clearance-cookies = { cloudflare = ["bad name"] }"#,
+        ] {
+            assert!(parse(text).check_range().is_err(), "{text}");
         }
     }
 }

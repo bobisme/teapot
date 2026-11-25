@@ -24,8 +24,12 @@ expression: value
   "diff": {
     "a": 1,
     "a_edited": false,
+    "a_request_representation": "client_received",
+    "a_response_representation": "physical_upstream",
     "b": 2,
     "b_edited": false,
+    "b_request_representation": "client_received",
+    "b_response_representation": "physical_upstream",
     "request": {
       "body": {
         "a": {
@@ -135,6 +139,7 @@ expression: value
       },
       "presence": "both"
     },
+    "response_note": null,
     "summary": {
       "body": "different",
       "body_similarity": 0.8889,

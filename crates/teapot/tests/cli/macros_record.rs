@@ -1580,7 +1580,7 @@ fn run_offline(root: &Path, args: &[&str]) -> Output {
 }
 
 fn redact(root: &Path, text: &str) -> String {
-    text.replace(root.to_string_lossy().as_ref(), "<project>")
+    crate::test_support::normalize_temp_path(text, root, "<project>")
 }
 
 /// The stored checkout: page, font, cart, a report beacon, confirm.

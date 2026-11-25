@@ -2,9 +2,11 @@
 //! timestamps (start, headers done, body done), raw bytes as received and as sent.
 //!
 //! A flow holds each message twice when it was forwarded: as received (from
-//! the client, or from the server) and as sent (to the server, or to the
-//! client), because forwarding rewrites a proxy-form request and stages may
-//! edit (plan 6.2, 6.5). Both are this same type.
+//! the client, or from the upstream transport) and as sent (to the upstream,
+//! or to the client), because forwarding rewrites a proxy-form request and
+//! stages may edit (plan 6.2, 6.5). Connection facts qualify whether an
+//! upstream form is physical wire evidence or a parsed/rebuilt logical
+//! representation. Both are this same type.
 //!
 //! Owner: bn-2at.
 

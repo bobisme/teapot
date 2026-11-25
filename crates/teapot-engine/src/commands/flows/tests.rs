@@ -18,7 +18,8 @@ use teapot_api::registry::{
 };
 use teapot_core::flow::{
     Annotations, Body, ConnectionFacts, Destination, Flow, FlowId, FlowState, Headers, HttpVersion,
-    Origin, Provenance, Request, RequestLine, Response, Scheme, StatusLine, Timing, WireBytes,
+    Origin, Provenance, Request, RequestLine, Response, ResponseRepresentation, Scheme, StatusLine,
+    Timing, UpstreamBackend, WireBytes,
 };
 use teapot_store::project::{Acquired, ProjectDir};
 use teapot_store::queue::Sender;
@@ -163,6 +164,27 @@ fn store(tx: &Sender, flow: &Flow) -> FlowId {
         let end = BodyEnd::from_body(id, MessageKind::Request, body, req.timing.body_done, None)
             .expect("body");
         send(tx, Record::Body(Box::new(end)));
+    }
+    if let Some(sent) = &flow.request_sent {
+        send(
+            tx,
+            Record::Head(Box::new(MessageHead::from_request(
+                id,
+                MessageKind::RequestSent,
+                sent,
+            ))),
+        );
+        if let Some(body) = &sent.body {
+            let end = BodyEnd::from_body(
+                id,
+                MessageKind::RequestSent,
+                body,
+                sent.timing.body_done,
+                None,
+            )
+            .expect("sent body");
+            send(tx, Record::Body(Box::new(end)));
+        }
     }
     if let Some(res) = &flow.response {
         send(
@@ -2093,4 +2115,155 @@ fn a_reference_waits_for_the_writer_and_errors_past_the_bound_instead_of_answeri
     assert!(run.output, "the barrier passes once the writer committed");
     let written = Written(());
     assert_eq!(written.resolve(&reader, Selector::Back(1)), Ok(newer));
+}
+
+#[test]
+fn show_distinguishes_removed_and_unchanged_sent_bodies() {
+    let p = Project::new();
+    let mut f = flow(Spec::default());
+    f.request.body = Some(Body::complete_bytes(b"client body".to_vec()));
+    let mut sent = f.request.clone();
+    sent.body = Some(Body::complete_bytes(Vec::new()));
+    f.request_sent = Some(sent.clone());
+    let removed = p.store(&f);
+    let result = p
+        .invoke("flows.show", json!({"flow": removed.0.to_string()}))
+        .expect("show removed");
+    assert_eq!(result.value["request_body"], "client body");
+    assert_eq!(result.value["request_sent_body_info"]["captured"], 0);
+    assert_eq!(result.value["request_sent_body_info"]["whole"], true);
+    sent.body = None;
+    f.state = FlowState::Interrupted;
+    f.request_sent = Some(sent.clone());
+    let missing = p.store(&f);
+    let result = p
+        .invoke("flows.show", json!({"flow": missing.0.to_string()}))
+        .expect("show interrupted");
+    assert_eq!(result.value["request_sent_body_info"]["kind"], "unknown");
+    assert_eq!(result.value["request_sent_body_info"]["whole"], false);
+    f.state = FlowState::Complete;
+    let missing_final = p.store(&f);
+    let result = p
+        .invoke("flows.show", json!({"flow": missing_final.0.to_string()}))
+        .expect("show final without sent capture");
+    assert_eq!(result.value["request_sent_body_info"]["kind"], "unknown");
+    assert_eq!(result.value["request_sent_body_info"]["whole"], false);
+    sent.body = f.request.body.clone();
+    f.request_sent = Some(sent);
+    let unchanged = p.store(&f);
+    let result = p
+        .invoke("flows.show", json!({"flow": unchanged.0.to_string()}))
+        .expect("show unchanged");
+    assert!(result.value.get("request_sent_body_info").is_none());
+}
+
+#[test]
+fn rebuilt_show_labels_a_connection_filtered_request_as_logical_not_physical() {
+    let p = Project::new();
+    let mut f = flow(Spec {
+        request_headers: vec![
+            (b"host".to_vec(), b"app.example.test".to_vec()),
+            (b"connection".to_vec(), b"x-private".to_vec()),
+            (b"x-private".to_vec(), b"client-only".to_vec()),
+        ],
+        ..Spec::default()
+    });
+    f.annotations.tags.insert("edited-content".to_owned());
+    f.connection.upstream_request_rebuilt = true;
+    // Deliberately omit the newer explicit response-representation field:
+    // old stored impersonate facts must still degrade to parsed/rebuilt.
+    f.connection.upstream_backend = Some(UpstreamBackend::Impersonate);
+    let mut checked = f.request.clone();
+    checked.headers.remove_all(b"connection");
+    checked.headers.remove_all(b"x-private");
+    checked.headers.push(b"x-kept", b"logical");
+    checked.timing.headers_done = Some(T0);
+    f.request_sent = Some(checked);
+
+    let id = p.store(&f);
+    let result = p
+        .invoke("flows.show", json!({"flow": id.0.to_string()}))
+        .expect("show rebuilt request");
+    assert_eq!(
+        result.value["request_sent_representation"],
+        "logical_checked"
+    );
+    assert_eq!(result.value["response_representation"], "parsed_rebuilt");
+    let original = result.value["request_head"]
+        .as_str()
+        .expect("original head");
+    assert!(original.contains("x-private: client-only"), "{original}");
+    let checked = result.value["request_sent_head"]
+        .as_str()
+        .expect("logical checked head");
+    assert!(!checked.contains("connection:"), "{checked}");
+    assert!(!checked.contains("x-private:"), "{checked}");
+    assert!(checked.contains("x-kept: logical"), "{checked}");
+    let note = advice(&result, "request-changed").expect("representation advice");
+    assert!(note.message.contains("logical checked request"), "{note:?}");
+    assert!(
+        note.message
+            .contains("physical upstream representation is unavailable"),
+        "{note:?}"
+    );
+    assert!(!note.message.contains("server received"), "{note:?}");
+    let response_note = advice(&result, "response-parsed-rebuilt").expect("response advice");
+    assert!(
+        response_note.message.contains("physical origin response"),
+        "{response_note:?}"
+    );
+
+    let mut native = plain("/other", 200);
+    native.connection.upstream_backend = Some(UpstreamBackend::Native);
+    native.connection.upstream_response_representation = ResponseRepresentation::PhysicalUpstream;
+    let other = p.store(&native);
+    let diff = p
+        .invoke(
+            "flows.diff",
+            json!({"a": id.0.to_string(), "b": other.0.to_string()}),
+        )
+        .expect("diff rebuilt request");
+    assert_eq!(diff.value["a_request_representation"], "logical_checked");
+    assert_eq!(diff.value["b_request_representation"], "client_received");
+    assert_eq!(diff.value["a_response_representation"], "parsed_rebuilt");
+    assert_eq!(diff.value["b_response_representation"], "physical_upstream");
+    assert!(
+        diff.value["request_note"]
+            .as_str()
+            .is_some_and(|note| note.contains("physical form unavailable")),
+        "{}",
+        diff.value
+    );
+    assert!(
+        diff.value["response_note"]
+            .as_str()
+            .is_some_and(|note| note.contains("physical origin response unavailable")),
+        "{}",
+        diff.value
+    );
+}
+
+#[test]
+fn diff_uses_client_form_when_the_sent_request_is_missing_or_incomplete() {
+    let mut f = flow(Spec::default());
+    f.annotations.tags.insert("edited-content".to_owned());
+    f.request.body = Some(Body::complete_bytes(b"original".to_vec()));
+    assert!(!super::super::flows_diff::is_edited(&f));
+    let mut sent = f.request.clone();
+    sent.timing.headers_done = None;
+    sent.body = None;
+    f.request_sent = Some(sent.clone());
+    f.state = FlowState::Interrupted;
+    assert!(!super::super::flows_diff::is_edited(&f));
+    sent.timing.headers_done = Some(T0);
+    f.request_sent = Some(sent.clone());
+    assert!(!super::super::flows_diff::is_edited(&f));
+    let mut partial = Body::complete_bytes(Vec::new());
+    partial.completeness = Completeness::Interrupted;
+    sent.body = Some(partial);
+    f.request_sent = Some(sent.clone());
+    assert!(!super::super::flows_diff::is_edited(&f));
+    sent.body = Some(Body::complete_bytes(Vec::new()));
+    f.request_sent = Some(sent);
+    assert!(super::super::flows_diff::is_edited(&f));
 }

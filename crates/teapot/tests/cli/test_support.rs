@@ -26,6 +26,21 @@ pub fn short_tempdir() -> (tempfile::TempDir, PathBuf) {
     (dir, path)
 }
 
+/// Replaces both the spelling supplied by the fixture and the canonical
+/// spelling used by project discovery. A TMPDIR symlink can make those two
+/// paths different even though they name the same directory.
+pub fn normalize_temp_path(text: &str, root: &Path, replacement: &str) -> String {
+    let canonical = canonical_path(root);
+    let text = text.replace(canonical.to_string_lossy().as_ref(), replacement);
+    text.replace(root.to_string_lossy().as_ref(), replacement)
+}
+
+/// Gives fixtures the same project spelling that the CLI prints after it
+/// canonicalizes a project directory.
+pub fn canonical_path(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// A real held project lock whose socket immediately proves that the process
 /// answering is not the lock holder.
 ///

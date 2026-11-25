@@ -587,7 +587,7 @@ struct Builder<'a> {
     shapes: Option<&'a ShapeLookup>,
 }
 
-/// Rows with a response as received.
+/// Rows with a captured upstream response.
 const HAS_RESPONSE: &str = "EXISTS (SELECT 1 FROM messages AS m WHERE m.flow_id = flows.id \
      AND m.kind = 'response')";
 

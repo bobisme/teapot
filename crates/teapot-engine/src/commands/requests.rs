@@ -21,6 +21,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use asupersync::Cx;
+use teapot_api::commands::flows::RequestRepresentation;
 use teapot_api::commands::requests::{
     RequestSent, RequestsSend, RequestsSendArgs, SentHop, USER_AGENT_PREFIX, WouldRefuse,
 };
@@ -316,6 +317,7 @@ fn hop_of(hop: &crate::replay::Hop) -> SentHop {
         status: hop.status,
         length: hop.length,
         sent_bytes: hop.sent_bytes,
+        sent_bytes_known: hop.sent_bytes_known,
         elapsed_ms: u64::try_from(hop.elapsed.as_millis()).unwrap_or(u64::MAX),
         location: hop.location.clone(),
         tags: hop.tags.clone(),
@@ -386,8 +388,8 @@ fn outcome_exit(replayed: &Replayed) -> Result<(), CommandError> {
         other => CommandError::system(
             "outcome-unknown",
             format!(
-                "{other} ({flow}, {} bytes written, state {})",
-                hop.sent_bytes,
+                "{other} ({flow}, {}, state {})",
+                crate::replay::physical_sent_description(hop.sent_bytes, hop.sent_bytes_known,),
                 hop.state.as_str()
             ),
         ),
@@ -424,6 +426,7 @@ fn reply(
         destination: show(destination),
         request: String::from_utf8_lossy(request).into_owned(),
         request_bytes: request.len() as u64,
+        request_representation: RequestRepresentation::CommandInput,
         flow: first,
         status: last.and_then(|h| h.status),
         hops,
@@ -479,6 +482,7 @@ fn dry_run(
         destination: show(&built.destination),
         request: String::from_utf8_lossy(&bytes).into_owned(),
         request_bytes: bytes.len() as u64,
+        request_representation: RequestRepresentation::CommandInput,
         flow: None,
         status: None,
         hops: Vec::new(),
@@ -748,6 +752,53 @@ mod tests {
     use serde_json::{Map, Value, json};
 
     use super::*;
+
+    fn unknown_wire_hop() -> crate::replay::Hop {
+        crate::replay::Hop {
+            flow: None,
+            destination: Destination {
+                scheme: Scheme::Http,
+                host: "app.example.test".to_owned(),
+                port: 80,
+            },
+            outcome: crate::replay::Outcome::Unknown {
+                reason: "control cut after dispatch".to_owned(),
+            },
+            state: teapot_core::flow::FlowState::Interrupted,
+            status: None,
+            length: None,
+            sent_bytes: 0,
+            sent_bytes_known: false,
+            elapsed: std::time::Duration::ZERO,
+            tags: vec![crate::replay::WIRE_UNKNOWN_TAG.to_owned()],
+            clearance: false,
+            blocked: None,
+            location: None,
+            released_at: None,
+            released_step: None,
+            release_ambiguous: false,
+            first_byte_at: None,
+            answer: None,
+        }
+    }
+
+    #[test]
+    fn rebuilt_send_evidence_is_described_as_unknown_not_zero() {
+        assert_eq!(
+            crate::replay::physical_sent_description(0, false,),
+            "physical byte count unknown"
+        );
+        let hop = unknown_wire_hop();
+        let json = serde_json::to_value(hop_of(&hop)).expect("serialize command hop");
+        assert_eq!(json["sent_bytes_known"], false);
+        let error = outcome_exit(&crate::replay::Replayed {
+            hops: vec![hop],
+            follow_refused: None,
+        })
+        .expect_err("unknown outcome exits nonzero");
+        assert!(error.message().contains("physical byte count unknown"));
+        assert!(!error.message().contains("0 bytes"), "{error:?}");
+    }
 
     fn target(url: &str) -> Url {
         parse_url(url).expect("parses")

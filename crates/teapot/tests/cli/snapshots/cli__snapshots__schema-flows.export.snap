@@ -35,7 +35,7 @@ expression: pretty(schema)
         "oneOf": [
           {
             "const": "request",
-            "description": "The request as written upstream, else as received.",
+            "description": "The physically captured upstream request, else the client-received\nrequest. Refused when an alternate transport did not expose physical\nupstream bytes.",
             "type": "string"
           },
           {
@@ -45,7 +45,7 @@ expression: pretty(schema)
           },
           {
             "const": "response",
-            "description": "The response as received from the server.",
+            "description": "The physically captured upstream response. Refused when an alternate\ntransport exposed only a parsed/rebuilt response or the stored\nrepresentation is unknown.",
             "type": "string"
           },
           {

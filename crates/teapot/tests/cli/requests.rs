@@ -421,6 +421,7 @@ fn raw_bytes_arrive_byte_for_byte() {
     assert_eq!(exit, 0, "{value:#}");
     assert_eq!(server.join().expect("server"), raw);
     assert_eq!(value["sent"]["request_bytes"], raw.len());
+    assert_eq!(value["sent"]["request_representation"], "command_input");
 }
 
 #[test]
@@ -572,8 +573,7 @@ fn text_and_json_output_are_stable() {
     ];
     let clean = |text: String| {
         // bn-20av: printed commands carry `--project <root>/p`.
-        let text = text
-            .replace(w.tmp.path().to_string_lossy().as_ref(), "<root>")
+        let text = crate::test_support::normalize_temp_path(&text, w.tmp.path(), "<root>")
             .replace(VERSION, "VERSION");
         crate::port_text::unport(&text, w.port, "PORT")
     };

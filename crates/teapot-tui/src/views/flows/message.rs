@@ -19,7 +19,7 @@
 //!   ([`body::render`]); Timing the start, duration, state, origin and
 //!   provenance; Notes the tags and the note. `Tab`/`BackTab` (Shift+Tab) or a click on a tab
 //!   switches.
-//! - **Both forms.** When what went upstream (or back to the client) differs
+//! - **Both forms.** When the captured sent form (or what went back to the client) differs
 //!   from what was received, a line under the tabs says which form is shown
 //!   and `u` switches between them. An edited relayed flow (provenance
 //!   `originated`, origin `proxy`) says so on that line.
@@ -44,7 +44,9 @@ use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use teapot_api::commands::flows::{BodyInfo, FlowDetail};
+use teapot_api::commands::flows::{
+    BodyInfo, FlowDetail, RequestRepresentation, ResponseRepresentation,
+};
 use teapot_api::registry::CommandError;
 use teapot_core::flow::FlowProtocol;
 
@@ -123,8 +125,8 @@ impl Tab {
 /// Which form of a message is shown.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum Form {
-    /// As teapot received it: from the client (request) or the server
-    /// (response).
+    /// As teapot received it: from the client (request) or the captured
+    /// upstream form (response, which can be parsed/rebuilt).
     #[default]
     Received,
     /// As teapot wrote it: upstream (request) or to the client (response).
@@ -185,9 +187,11 @@ pub struct Prepared {
     pub detail: FlowDetail,
     /// The request as the client sent it.
     pub request: Message,
-    /// The request as written upstream, when it differs.
+    /// The captured sent request, when it differs. Its representation is in
+    /// [`Self::detail`].
     pub request_sent: Option<Message>,
-    /// The response as the server sent it.
+    /// The captured upstream response; its representation is in
+    /// [`Self::detail`].
     pub response: Message,
     /// The response as written to the client, when it differs.
     pub response_sent: Option<Message>,
@@ -252,11 +256,27 @@ pub fn prepare(detail: FlowDetail) -> Prepared {
         d.request_sent_body.as_deref(),
         d.request_sent_body_info.as_ref(),
     );
-    let response = Message::new(
+    let mut response = Message::new(
         d.response_head.as_deref(),
         d.response_body.as_deref(),
         d.response_body_info.as_ref(),
     );
+    if d.response_head.is_some() || d.response_body_info.is_some() {
+        match d.response_representation {
+            ResponseRepresentation::PhysicalUpstream => {}
+            ResponseRepresentation::ParsedRebuilt => response.notes.push(vec![Piece::new(
+                "parsed/rebuilt response · physical origin form unavailable",
+                Class::Error,
+            )]),
+            ResponseRepresentation::ClientSent => response
+                .notes
+                .push(vec![Piece::new("client-sent response form", Class::Muted)]),
+            ResponseRepresentation::Unknown => response.notes.push(vec![Piece::new(
+                "response representation unknown · not physical origin evidence",
+                Class::Error,
+            )]),
+        }
+    }
     let response_sent = sent(
         &response,
         d.response_sent_head.as_deref(),
@@ -481,8 +501,27 @@ impl MessagePane {
     /// that teapot edited the flow.
     fn form_line(&self, prepared: &Prepared) -> Option<Line<'static>> {
         let (received, sent) = match self.tab {
-            Tab::Request => ("as the client sent it", "as sent upstream"),
-            Tab::Response => ("as the server sent it", "as sent to the client"),
+            Tab::Request => (
+                "as the client sent it",
+                match prepared.detail.request_sent_representation {
+                    Some(RequestRepresentation::PhysicalUpstream) => "physical upstream",
+                    Some(RequestRepresentation::LogicalChecked) => {
+                        "logical checked · physical form unavailable"
+                    }
+                    _ => "captured sent form · physical form unknown",
+                },
+            ),
+            Tab::Response => (
+                match prepared.detail.response_representation {
+                    ResponseRepresentation::PhysicalUpstream => "physical upstream",
+                    ResponseRepresentation::ParsedRebuilt => {
+                        "parsed/rebuilt · physical origin unavailable"
+                    }
+                    ResponseRepresentation::ClientSent => "client-sent form",
+                    ResponseRepresentation::Unknown => "captured upstream · physical form unknown",
+                },
+                "as sent to the client",
+            ),
             Tab::Timing | Tab::Notes => return None,
         };
         if !prepared.has_sent(self.tab) {

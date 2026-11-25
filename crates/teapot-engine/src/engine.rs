@@ -616,7 +616,7 @@ pub struct EngineCtx {
     /// SOCKS5 dispatch on the main listener, fixed at startup.
     pub(crate) socks: SocksDispatch,
     // bn-1nh4: Native upstream HTTP/2 pool lifecycle.
-    // bn-1mm9: Optional backend lifecycle, pending the product decision.
+    // bn-1mm9: Optional backend lifecycle is owned by `impersonate` above.
 }
 
 /// The runtime handle the task counts of `proxy status` come from.
@@ -892,6 +892,9 @@ pub enum EngineError {
     /// Section `challenge` is unusable (bn-175c).
     #[error(transparent)]
     ChallengeConfig(#[from] teapot_store::config::challenge::BadChallengeConfig),
+    /// The manual clearance cookie mapping is unusable.
+    #[error("challenge clearance cookies: {0}")]
+    ClearanceConfig(String),
     /// `[challenge] signatures` cannot be built into a matcher (bn-1jao;
     /// the config check refuses these first).
     #[error("challenge signatures: {0}")]
@@ -1222,8 +1225,18 @@ pub fn run(
     // bn-3uzz: one live set of teapot's own listeners for the proxy's connector
     // and the replay client's; the browser's listeners join it later.
     let own_listeners = crate::relay::loop_guard::OwnListeners::new(vec![bound.addr]);
-    let backend_rules = config
-        .section::<teapot_store::config::upstream::Upstream>()?
+    // Build one authoritative upstream trust snapshot. Native rustls and the
+    // optional impersonate worker both consume it; neither rereads the host's
+    // trust paths or chooses a transport-specific root bundle later.
+    let upstream_tls = match UpstreamTls::new(clock.clone(), &TrustSettings::system()) {
+        Ok(tls) => Some(tls),
+        Err(e) => {
+            tracing::warn!(error = %e, "no upstream TLS: https targets are refused");
+            None
+        }
+    };
+    let upstream_config = config.section::<teapot_store::config::upstream::Upstream>()?;
+    let backend_rules = upstream_config
         .rules()
         .map_err(|message| ConfigError::Section {
             path: config.path().to_owned(),
@@ -1231,6 +1244,14 @@ pub fn run(
             message,
         })?;
     let backends = Arc::new(crate::upstream::backend::BackendChoice::new(backend_rules));
+    #[cfg(feature = "impersonate")]
+    let impersonate = crate::upstream::impersonate::ImpersonateBackend::spawn(
+        upstream_config.impersonate_default_profile(),
+        upstream_tls
+            .as_ref()
+            .map_or(&[], UpstreamTls::trust_anchors),
+    )
+    .map_err(|error| EngineError::Instance(format!("cannot start impersonate backend: {error}")))?;
     // bn-2gv: the replay client (`crate::replay`).
     let replay = crate::replay::start(&crate::replay::EngineStart {
         gate: &gate,
@@ -1247,6 +1268,8 @@ pub fn run(
         // bn-24i0: the same upstream proxy hop as the relay's.
         upstream: upstream.as_ref(),
         backends: &backends,
+        #[cfg(feature = "impersonate")]
+        impersonate: &impersonate,
         demo_egress,
     });
     // bn-1he: the intercept queue (`crate::intercept`).
@@ -1282,6 +1305,7 @@ pub fn run(
         })
     };
     let lua = start_lua();
+    let challenge_section = config.section::<teapot_store::config::challenge::Challenge>()?;
     let mut installed = crate::pipeline::installed::Installed {
         rules: crate::rules::stage::RulesStage::new(rules.clone(), gate.scope().clone())
             .with_noise(noise_source.clone()),
@@ -1301,7 +1325,7 @@ pub fn run(
 
         // bn-175c: the challenge tag stage.
         challenge: crate::challenge::ChallengeStage::new(crate::challenge::Challenges::load(
-            &config.section::<teapot_store::config::challenge::Challenge>()?,
+            &challenge_section,
         )?),
     };
     // bn-2nel: the same classifier for the non-stage hooks' flows.
@@ -1382,6 +1406,12 @@ pub fn run(
         upstream.as_ref(),
         Arc::clone(&backends),
     ));
+    let clearance_capture = crate::clearance::capture::ManualCapture::for_mode(
+        clearances.clone(),
+        &challenge_section,
+        &listener_mode,
+    )
+    .map_err(EngineError::ClearanceConfig)?;
     installed.session = installed.session.with_clearances(clearances.clone());
     // bn-2f58: WebSocket intercept queue lifecycle.
     // bn-rii2: SOCKS listener lifecycle.
@@ -1508,7 +1538,7 @@ pub fn run(
         // bn-rii2: SOCKS listener lifecycle.
         socks: socks_dispatch,
         // bn-1nh4: Native upstream HTTP/2 pool lifecycle.
-        // bn-1mm9: Optional backend lifecycle, pending the product decision.
+        // bn-1mm9: Optional backend lifecycle is held by relay and replay connectors.
         // M5 fields (notes/m5-layout.md), as in the struct.
         // bn-2324: the check registry.
         checks: crate::checks::Checks::new(),
@@ -1565,7 +1595,7 @@ pub fn run(
     // bn-2f58: WebSocket intercept queue lifecycle.
     // bn-rii2: SOCKS listener lifecycle.
     // bn-1nh4: Native upstream HTTP/2 pool lifecycle.
-    // bn-1mm9: Optional backend lifecycle, pending the product decision.
+    // bn-1mm9: Optional backend lifecycle is held by relay and replay connectors.
     // M5 (notes/m5-layout.md): what needs the finished context or registry.
     // bn-2324: the check registry follows each script load (as bn-1jao's
     // signatures do above).
@@ -1598,13 +1628,6 @@ pub fn run(
     // the first flows meet the loaded checks (`crate::checks::passive`).
     engine_ctx.passive.start(&engine_ctx);
     // bn-2g9: the connector admits through the loop guard and the gate.
-    let upstream_tls = match UpstreamTls::new(clock.clone(), &TrustSettings::system()) {
-        Ok(tls) => Some(tls),
-        Err(e) => {
-            tracing::warn!(error = %e, "no upstream TLS: https targets are refused");
-            None
-        }
-    };
     let relay_parts = RelayParts {
         tls: upstream_tls,
         // bn-wzw: under playpen a sandbox refusal is `egress-blocked`.
@@ -1624,12 +1647,15 @@ pub fn run(
         // bn-24i0: the upstream proxy every upstream connection dials (`crate::upstream::proxy`).
         upstream,
         backends: Arc::clone(&engine_ctx.backends),
+        #[cfg(feature = "impersonate")]
+        impersonate: Some(Arc::clone(&impersonate)),
         ..RelayParts::new(Arc::clone(&conn_gate), vec![bound.addr])
     };
     let conn_ctx = Arc::new(
         ConnContext {
             minter,
             capture: Some(capture),
+            clearance_capture,
             counters,
             bus: bus.clone(),
             relay: RelayTimeouts::from_settings(&proxy),

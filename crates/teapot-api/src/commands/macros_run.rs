@@ -17,7 +17,7 @@
 //! | Reason | Exit | When |
 //! |---|---|---|
 //! | `extract-missing` | 2 | an extract rule found nothing; names the step and the rule, never what the body held |
-//! | `outcome-unknown` | 2 | the step was written and no complete answer came; never sent again |
+//! | `outcome-unknown` | 2 | the step was written or may have been emitted by an alternate transport and no complete answer came; never sent again |
 //! | `blocked` | 4 | the step was answered with a challenge |
 //! | `session-origin` | 4 | a `{{secret:...}}` or `{{session.header...}}` reference of a step whose URL is not one of the session's origins; nothing of that step was sent |
 //! | the refusal's own (`out-of-scope`, `ceiling-reached`, ...) | 4 | scope, the pass, the window or the job's budget refused the step; it cost nothing |

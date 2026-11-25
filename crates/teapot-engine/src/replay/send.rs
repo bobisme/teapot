@@ -63,11 +63,12 @@ use super::{Leg, Prepared, ReplayClient, hold, prepare_request};
 use crate::allocator::{AllocError, Units};
 use crate::capture::flow::FlowCapture;
 use crate::gate::decide::Permit;
+use crate::gate::{Lease, Revoked};
 use crate::h2::upstream as h2;
 use crate::pipeline::capture::{BodyRecord, CaptureEvent, FlowFinal};
 use crate::pipeline::gate::{GateQuery, UNBOUND_TAG};
 use crate::stop::{Interruption, Ticket};
-use crate::stream::{read_some, write_all};
+use crate::stream::{read_some, write_all, write_all_unflushed};
 use crate::upstream::backend::Purpose;
 use crate::upstream::connector::{
     ConnectRecord, Connected, Negotiated, RequestHead, Target, TlsRecord,
@@ -166,6 +167,8 @@ enum Read {
     Unknown(String),
     /// A stop cut it.
     Stopped(Interruption),
+    /// The live pass lease changed while this HTTP/1 exchange owned the wire.
+    Revoked(Revoked),
     /// bn-ubh3: a held request whose race ended before the release; the
     /// last byte was never written.
     Withheld(String),
@@ -175,6 +178,13 @@ enum Read {
         last_stream_id: u32,
         code: asupersync::http::h2::ErrorCode,
     },
+}
+
+fn gate_cut(ticket: &Ticket, revoked: Revoked) -> Read {
+    match ticket.check() {
+        Err(interruption) => Read::Stopped(interruption),
+        Ok(()) => Read::Revoked(revoked),
+    }
 }
 
 /// The response as it is read.
@@ -573,6 +583,18 @@ impl<S> Transport<S> {
         let facts = ConnectionFacts {
             server_addr: record.connected,
             upstream_backend: Some(backend),
+            upstream_profile: record.impersonate_profile.clone(),
+            upstream_alpn: record.negotiated_alpn.clone().map(WireBytes),
+            upstream_request_rebuilt: record.impersonate_profile.is_some(),
+            upstream_response_representation: match &backend {
+                teapot_core::flow::connection::UpstreamBackend::Native => {
+                    teapot_core::flow::ResponseRepresentation::PhysicalUpstream
+                }
+                teapot_core::flow::connection::UpstreamBackend::Impersonate => {
+                    teapot_core::flow::ResponseRepresentation::ParsedRebuilt
+                }
+                _ => teapot_core::flow::ResponseRepresentation::Unknown,
+            },
             server_tls: record.tls.as_ref().and_then(TlsRecord::server_tls),
             ..ConnectionFacts::default()
         };
@@ -585,6 +607,9 @@ struct Outbound {
     sent_body_len: usize,
     written: u64,
     sent_complete: bool,
+    /// The alternate upstream may have emitted a rebuilt request, but did
+    /// not expose its physical representation or byte count.
+    wire_unknown: bool,
     recorded_at: OffsetDateTime,
 }
 
@@ -727,6 +752,20 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 Transport::Http1(Box::new(conn))
             };
         let mut connected = connected;
+        let pass_lease = match &connected {
+            Transport::Http1(conn) => Some(self.gate.lease(
+                conn.addr(),
+                Some(permit),
+                match &target.host {
+                    WireHost::Name(name) => Some(name),
+                    _ => None,
+                },
+            )),
+            Transport::Http2(_, _, _) => None,
+        };
+        if let Some(revoked) = pass_lease.as_ref().and_then(Lease::revocation) {
+            return Err(SendError::Gate(revoked.refusal));
+        }
         // A held race must acquire every exact-record lease before any member
         // can pass the all-connected rendezvous and stage bytes. If a writer
         // queues between acquisitions, a later member refuses and dropping
@@ -840,8 +879,17 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         }
         let exchanged = match connected {
             Transport::Http1(conn) => {
-                Box::pin(self.exchange_http1(cx, leg, ticket, *conn, now, &mut rec, emission_lease))
-                    .await?
+                Box::pin(self.exchange_http1(
+                    cx,
+                    leg,
+                    ticket,
+                    pass_lease.expect("HTTP/1 pass lease"),
+                    *conn,
+                    now,
+                    &mut rec,
+                    emission_lease,
+                ))
+                .await?
             }
             Transport::Http2(stream, _, release) => {
                 let mut exchanged =
@@ -871,6 +919,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             release_ambiguous,
         } = exchanged;
         let written = outbound.written;
+        let sent_bytes_known = !outbound.wire_unknown;
         let kept_sent = keep.then_some(outbound.sent);
         // bn-wef0: the session learns from every response head that came,
         // whatever happened to the body.
@@ -950,14 +999,14 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             Read::Malformed(reason) => {
                 let outcome = Outcome::Unknown { reason };
                 rec.tag(cx, OUTCOME_UNKNOWN_TAG).await;
-                let error = outcome.stored_error(resend);
+                let error = outcome.stored_error(resend && sent_bytes_known);
                 rec.end(cx, FlowState::Malformed, end, Some(error)).await;
                 (outcome, FlowState::Malformed)
             }
             Read::Unknown(reason) => {
                 let outcome = Outcome::Unknown { reason };
                 rec.tag(cx, OUTCOME_UNKNOWN_TAG).await;
-                let error = outcome.stored_error(resend);
+                let error = outcome.stored_error(resend && sent_bytes_known);
                 rec.end(cx, FlowState::Interrupted, end, Some(error)).await;
                 (outcome, FlowState::Interrupted)
             }
@@ -990,6 +1039,18 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                     .await;
                 return Err(error);
             }
+            Read::Stopped(interruption) if !sent_bytes_known => {
+                let outcome = Outcome::Unknown {
+                    reason: format!(
+                        "{} after the alternate transport may have emitted the request; the physical byte count is unknown",
+                        interruption.message
+                    ),
+                };
+                rec.tag(cx, OUTCOME_UNKNOWN_TAG).await;
+                let error = outcome.stored_error(resend && sent_bytes_known);
+                rec.end(cx, FlowState::Interrupted, end, Some(error)).await;
+                (outcome, FlowState::Interrupted)
+            }
             Read::Stopped(interruption) => {
                 for event in interruption.capture_events(end) {
                     if let CaptureEvent::Tag(tag) = &event {
@@ -998,6 +1059,21 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                     rec.put(cx, event).await;
                 }
                 (Outcome::Stopped { interruption }, FlowState::Interrupted)
+            }
+            Read::Revoked(revoked) if written == 0 && sent_bytes_known => {
+                let error = SendError::Gate(revoked.refusal);
+                rec.end(cx, FlowState::Error, end, Some(error.to_string()))
+                    .await;
+                return Err(error);
+            }
+            Read::Revoked(revoked) => {
+                let outcome = Outcome::Unknown {
+                    reason: revoked.message(),
+                };
+                rec.tag(cx, OUTCOME_UNKNOWN_TAG).await;
+                let error = outcome.stored_error(resend && sent_bytes_known);
+                rec.end(cx, FlowState::Interrupted, end, Some(error)).await;
+                (outcome, FlowState::Interrupted)
             }
         };
         let status = answer.response.as_ref().and_then(Response::status);
@@ -1015,6 +1091,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             status,
             length: answer.response.as_ref().map(|_| answer.observed),
             sent_bytes: written,
+            sent_bytes_known,
             elapsed: Duration::from_nanos(cx.now().as_nanos().saturating_sub(started.as_nanos())),
             tags: rec.tags,
             clearance: clearance.is_some(),
@@ -1083,14 +1160,14 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 unit: Some(unit),
                 charge_required: true,
                 recheck: Some(Box::new(move |authority| {
-                    gate.permit_h2(
+                    gate.permit_checked_for_wire(
                         &GateQuery {
                             request: &gated_request,
                             destination: &destination,
                             provenance: &provenance,
                             facts: &ConnectionFacts::default(),
                         },
-                        authority.as_bytes(),
+                        Some(authority.as_bytes()),
                     )
                 })),
                 clearance: leg.emission.cloned(),
@@ -1150,14 +1227,14 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                     unit: Some(unit),
                     charge_required: true,
                     recheck: Some(Box::new(move |authority| {
-                        gate.permit_h2(
+                        gate.permit_checked_for_wire(
                             &GateQuery {
                                 request: &gated_request,
                                 destination: &destination,
                                 provenance: &provenance,
                                 facts: &ConnectionFacts::default(),
                             },
-                            authority.as_bytes(),
+                            Some(authority.as_bytes()),
                         )
                     })),
                     clearance: leg.emission.cloned(),
@@ -1317,12 +1394,19 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         cx: &Cx,
         leg: &Leg<'_>,
         ticket: &Ticket,
+        pass_lease: Lease,
         connected: Connected<D::Stream>,
         now: OffsetDateTime,
         rec: &mut Rec<'_>,
         emission_lease: Option<crate::clearance::EmissionLease>,
     ) -> Result<Exchanged, SendError> {
         let Leg { prepared, hold, .. } = *leg;
+        let rebuilt =
+            connected.backend() == teapot_core::flow::connection::UpstreamBackend::Impersonate;
+        #[cfg(feature = "impersonate")]
+        let impersonate_transaction = connected.stream.is_impersonate();
+        #[cfg(not(feature = "impersonate"))]
+        let impersonate_transaction = false;
         if hold.is_none()
             && let Some(lease) = &emission_lease
         {
@@ -1335,7 +1419,14 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         }
         // Write, in pieces, each checked and counted.
         let mut stream = connected.stream;
+        #[cfg(feature = "impersonate")]
+        stream.bind_transaction_controls(Some(ticket), &pass_lease);
         let mut written = 0_usize;
+        let mut accepted = 0_usize;
+        #[cfg(feature = "impersonate")]
+        let mut wire_unknown = false;
+        #[cfg(not(feature = "impersonate"))]
+        let wire_unknown = false;
         let mut failed: Option<Read> = None;
         let piece = self.settings.piece.max(1);
         // bn-ubh3: a held request keeps its last byte back ([`stage_point`]).
@@ -1345,8 +1436,25 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             prepared.bytes.len()
         };
         for chunk in prepared.bytes[..staged_to].chunks(piece) {
-            match self.write_piece(cx, ticket, hold, &mut stream, chunk).await {
-                Ok(()) => written += chunk.len(),
+            match self
+                .write_piece(
+                    cx,
+                    ticket,
+                    &pass_lease,
+                    hold,
+                    &mut stream,
+                    chunk,
+                    !impersonate_transaction,
+                    !impersonate_transaction,
+                )
+                .await
+            {
+                Ok(()) => {
+                    accepted += chunk.len();
+                    if !impersonate_transaction {
+                        written = accepted;
+                    }
+                }
                 Err(read) => {
                     failed = Some(read);
                     break;
@@ -1362,6 +1470,10 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 // whatever stopped it: held, not unknown.
                 let (reason, read) = match read {
                     Read::Stopped(i) => (format!("stopped ({})", i.reason), Read::Stopped(i)),
+                    Read::Revoked(revoked) => {
+                        let reason = revoked.message();
+                        (reason.clone(), Read::Withheld(reason))
+                    }
                     Read::Unknown(why) | Read::Malformed(why) | Read::Withheld(why) => {
                         (why.clone(), Read::Withheld(why))
                     }
@@ -1389,11 +1501,23 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                             // The release: the last byte, now.
                             let last = &prepared.bytes[staged_to..];
                             match self
-                                .write_piece(cx, ticket, Some(hold), &mut stream, last)
+                                .write_piece(
+                                    cx,
+                                    ticket,
+                                    &pass_lease,
+                                    Some(hold),
+                                    &mut stream,
+                                    last,
+                                    !impersonate_transaction,
+                                    !impersonate_transaction,
+                                )
                                 .await
                             {
                                 Ok(()) => {
-                                    written += last.len();
+                                    accepted += last.len();
+                                    if !impersonate_transaction {
+                                        written = accepted;
+                                    }
                                     released_at = Some(self.clock.monotonic());
                                     released_step = Some(hold.rendezvous().step());
                                 }
@@ -1410,17 +1534,88 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 }
             }
         }
-        if failed.is_none()
-            && written == prepared.bytes.len()
-            && let Err(read) = self.flush_request(cx, ticket, &mut stream).await
-        {
-            failed = Some(read);
+        if failed.is_none() && accepted == prepared.bytes.len() {
+            #[cfg(feature = "impersonate")]
+            if impersonate_transaction
+                && let Some(expires_at) = emission_lease
+                    .as_ref()
+                    .and_then(crate::clearance::EmissionLease::expires_at)
+                && let Err(error) = stream.limit_transaction_until(expires_at, &self.clock)
+            {
+                failed = Some(Read::Withheld(error.to_string()));
+            }
+            if failed.is_none() {
+                match self
+                    .flush_request(cx, ticket, &pass_lease, &mut stream)
+                    .await
+                {
+                    Ok(()) if impersonate_transaction => {
+                        // The alternate transport has a response-head-backed
+                        // action witness, but its wreq serializer does not
+                        // expose the physical request bytes. Preserve that
+                        // distinction: never count the synthetic checked
+                        // head as bytes written to the peer.
+                        #[cfg(feature = "impersonate")]
+                        {
+                            wire_unknown = stream.transaction_evidence().is_some_and(
+                                teapot_impersonate::TransactionEvidence::may_have_emitted,
+                            );
+                        }
+                        if !wire_unknown {
+                            failed = Some(Read::Unknown(
+                                "the alternate transport completed without physical send evidence"
+                                    .to_owned(),
+                            ));
+                        }
+                    }
+                    Ok(()) => {}
+                    Err(read) => {
+                        #[cfg(feature = "impersonate")]
+                        {
+                            let mut read = read;
+                            if impersonate_transaction {
+                                // Cancellation and the physical-send decision use
+                                // one synchronized winner. A revocation that lost
+                                // that decision is no longer a pre-send refusal.
+                                let evidence = stream.cancel_transaction();
+                                wire_unknown = evidence.is_some_and(
+                                    teapot_impersonate::TransactionEvidence::may_have_emitted,
+                                );
+                                if wire_unknown {
+                                    read = match read {
+                                        Read::Stopped(interruption) => Read::Unknown(format!(
+                                            "{} after the alternate transport may have emitted the request; the physical byte count is unknown",
+                                            interruption.message
+                                        )),
+                                        Read::Revoked(revoked) => Read::Unknown(format!(
+                                            "{} after the alternate transport may have emitted the request; the physical byte count is unknown",
+                                            revoked.message()
+                                        )),
+                                        Read::Withheld(reason) => Read::Unknown(format!(
+                                            "{reason} after the alternate transport may have emitted the request; the physical byte count is unknown"
+                                        )),
+                                        other => other,
+                                    };
+                                }
+                            }
+                            failed = Some(read);
+                        }
+                        #[cfg(not(feature = "impersonate"))]
+                        {
+                            failed = Some(read);
+                        }
+                    }
+                }
+            }
         }
 
         let sent_at = self.clock.now_utc();
         let mut sent = prepared.sent.clone();
         let head_len = prepared.head_len.min(prepared.bytes.len());
         sent.raw_head = WireBytes(prepared.bytes[..written.min(head_len)].to_vec());
+        if rebuilt {
+            sent.raw_head = WireBytes::default();
+        }
         sent.timing = Timing {
             start: now,
             headers_done: (written >= head_len).then_some(sent_at),
@@ -1431,6 +1626,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             sent_body_len: written.saturating_sub(head_len),
             written: written as u64,
             sent_complete: written == prepared.bytes.len(),
+            wire_unknown,
             recorded_at: sent_at,
         };
         // Every request byte (including a held race's release byte) has
@@ -1442,7 +1638,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         let read = match failed {
             Some(read) => read,
             None => {
-                self.read_response(cx, ticket, &mut stream, prepared, &mut answer)
+                self.read_response(cx, ticket, &pass_lease, &mut stream, prepared, &mut answer)
                     .await
             }
         };
@@ -1513,6 +1709,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 sent_body_len: wire.body_bytes,
                 written: wire.wire_bytes,
                 sent_complete: wire.body_done,
+                wire_unknown: false,
                 recorded_at: self.clock.now_utc(),
             },
             answer,
@@ -1524,6 +1721,9 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
     }
 
     async fn record_outbound(cx: &Cx, rec: &mut Rec<'_>, prepared: &Prepared, outbound: &Outbound) {
+        if outbound.wire_unknown {
+            rec.tag(cx, super::WIRE_UNKNOWN_TAG).await;
+        }
         rec.put(
             cx,
             CaptureEvent::RequestHead(MessageKind::RequestSent, Box::new(outbound.sent.clone())),
@@ -1552,19 +1752,32 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
 
     /// Writes one piece of the request: the stop checked first, the write
     /// bounded by `time.head` and cut by a stop, counted on the ticket.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the controlled write carries its live ticket, pass, hold, stream and flush policy"
+    )]
     async fn write_piece<S>(
         &self,
         cx: &Cx,
         ticket: &Ticket,
+        pass_lease: &Lease,
         hold: Option<&hold::HoldSlot>,
         stream: &mut S,
         chunk: &[u8],
+        flush: bool,
+        count_sent: bool,
     ) -> Result<(), Read>
     where
         S: asupersync::io::AsyncWrite + Unpin + Send,
     {
         ticket.check().map_err(Read::Stopped)?;
-        let write = timeout(cx.now(), self.settings.time.head, write_all(stream, chunk));
+        let write = timeout(cx.now(), self.settings.time.head, async {
+            if flush {
+                write_all(stream, chunk).await
+            } else {
+                write_all_unflushed(stream, chunk).await
+            }
+        });
         // bn-ubh3: a held request does not wait on a peer that takes no
         // bytes once its race is aborted.
         let write = async {
@@ -1583,22 +1796,24 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             })
             .await
         };
-        let write = match ticket.cut(cx, write).await {
-            Ok(Ok(done)) => Ok(done),
-            Ok(Err(reason)) => return Err(Read::Withheld(reason)),
-            Err(interruption) => Err(interruption),
-        };
+        let write = ticket
+            .cut(cx, pass_lease.cut(cx, write))
+            .await
+            .map_err(Read::Stopped)?
+            .map_err(|revoked| gate_cut(ticket, revoked))?;
+        let write = write.map_err(Read::Withheld)?;
         match write {
-            Err(interruption) => Err(Read::Stopped(interruption)),
-            Ok(Err(_)) => Err(Read::Unknown(format!(
+            Err(_) => Err(Read::Unknown(format!(
                 "the server took no more request bytes within {} s",
                 self.settings.time.head.as_secs()
             ))),
-            Ok(Ok(Err(error))) => Err(Read::Unknown(format!(
+            Ok(Err(error)) => Err(Read::Unknown(format!(
                 "the connection failed while the request was written: {error}"
             ))),
-            Ok(Ok(Ok(()))) => {
-                ticket.sent(chunk.len() as u64);
+            Ok(Ok(())) => {
+                if count_sent {
+                    ticket.sent(chunk.len() as u64);
+                }
                 Ok(())
             }
         }
@@ -1607,22 +1822,30 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
     /// Flushes a complete credential-bearing request while its emission
     /// lease is still held. This is especially important for TLS streams,
     /// whose plaintext write may otherwise only reach an internal buffer.
-    async fn flush_request<S>(&self, cx: &Cx, ticket: &Ticket, stream: &mut S) -> Result<(), Read>
+    async fn flush_request<S>(
+        &self,
+        cx: &Cx,
+        ticket: &Ticket,
+        pass_lease: &Lease,
+        stream: &mut S,
+    ) -> Result<(), Read>
     where
         S: asupersync::io::AsyncWrite + Unpin + Send,
     {
         ticket.check().map_err(Read::Stopped)?;
         let flush = timeout(cx.now(), self.settings.time.head, stream.flush());
-        match ticket.cut(cx, flush).await {
+        let flush = ticket.cut(cx, pass_lease.cut(cx, flush)).await;
+        match flush {
             Err(interruption) => Err(Read::Stopped(interruption)),
-            Ok(Err(_)) => Err(Read::Unknown(format!(
+            Ok(Err(revoked)) => Err(gate_cut(ticket, revoked)),
+            Ok(Ok(Err(_))) => Err(Read::Unknown(format!(
                 "the server did not flush the request within {} s",
                 self.settings.time.head.as_secs()
             ))),
-            Ok(Ok(Err(error))) => Err(Read::Unknown(format!(
+            Ok(Ok(Ok(Err(error)))) => Err(Read::Unknown(format!(
                 "the connection failed while the request was flushed: {error}"
             ))),
-            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Ok(Ok(())))) => Ok(()),
         }
     }
 
@@ -1632,6 +1855,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         &self,
         cx: &Cx,
         ticket: &Ticket,
+        pass_lease: &Lease,
         stream: &mut S,
         prepared: &Prepared,
         answer: &mut Answer,
@@ -1649,31 +1873,33 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 time.body_idle
             };
             let read = timeout(cx.now(), limit, read_some(stream, &mut buf));
-            let n = match ticket.cut(cx, read).await {
+            let read = ticket.cut(cx, pass_lease.cut(cx, read)).await;
+            let n = match read {
                 Err(interruption) => return Read::Stopped(interruption),
-                Ok(Err(_)) if answer.response.is_none() => {
+                Ok(Err(revoked)) => return gate_cut(ticket, revoked),
+                Ok(Ok(Err(_))) if answer.response.is_none() => {
                     return Read::Unknown(format!(
                         "no response head within {} s of the request",
                         limit.as_secs()
                     ));
                 }
-                Ok(Err(_)) => {
+                Ok(Ok(Err(_))) => {
                     return Read::Unknown(format!(
                         "the response body stopped for {} s",
                         limit.as_secs()
                     ));
                 }
-                Ok(Ok(Ok(n))) => {
+                Ok(Ok(Ok(Ok(n)))) => {
                     if n > 0 && answer.first_byte_at.is_none() {
                         answer.first_byte_at = Some(self.clock.monotonic());
                     }
                     n
                 }
-                Ok(Ok(Err(error))) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                Ok(Ok(Ok(Err(error)))) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
                     // TLS without close_notify: an end of stream.
                     0
                 }
-                Ok(Ok(Err(error))) => {
+                Ok(Ok(Ok(Err(error)))) => {
                     return Read::Unknown(format!("the connection was lost: {error}"));
                 }
             };

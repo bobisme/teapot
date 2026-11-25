@@ -901,6 +901,9 @@ Limits, stated plainly: this handles fingerprint checks and JavaScript interstit
 
 ### 9.5 Engagement rules: hallpass
 
+**M6 Host-edit decision (bn-y8cw):** Intercept and replay keep the current connection destination when only `Host` changes. A changed absolute-form request target moves the destination; for TLS the CONNECT destination remains in force unless explicitly retargeted. Wire names, including a differing `Host`, still pass scope and pass-name checks; conflicting absolute target and Host are refused. With a pass attached, TLS and job-owned listeners retain their stricter destination-name agreement and can refuse a differing Host. In the request editor, changing the target to an absolute URL also updates an unchanged Host that matched the original destination on send; an explicitly edited Host is preserved and validated.
+
+
 A hallpass pass is the written approval for a test as a TOML file: who approved it, literal addresses with protocol and ports, a validity window, a `revoked` marker, and named ceilings with a ledger beside the file that counts spends across processes. teapot is a consumer of it through the `hallpass` library. Decisions for you are in 1.5.
 
 **Attaching.** `teapot pass attach engagement.pass.toml` records the path in the project config. `--pass <file>` and `TEAPOT_PASS` do the same for one run. teapot never writes the pass. `teapot pass show` prints what `hallpass status` prints (owner, reference, window, destinations, counters) plus how teapot is applying it. When the pass file has been edited in a way that would widen what the engine allows, `pass show` says a newer pass is waiting and what would change at the next start.

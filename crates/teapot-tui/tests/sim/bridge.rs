@@ -26,8 +26,8 @@ use teapot_api::commands::flows::{FlowRow, FlowsTailArgs};
 use teapot_api::registry::{ClientKind, CommandError, Exit, ItemSink as _};
 use teapot_api::socket::client::{ClientConfig, Connection};
 use teapot_api::socket::protocol::{
-    ClientFrame, FrameDecoder, Hello, MAX_CLIENT_FRAME, MAX_SERVER_FRAME, ServerFrame, Welcome,
-    decode, encode,
+    ClientFrame, FrameDecoder, Hello, MAX_CLIENT_FRAME, MAX_SERVER_FRAME, PROTOCOL_VERSION,
+    ServerFrame, Welcome, decode, encode,
 };
 use teapot_tui::app::{App, Msg};
 use teapot_tui::bridge::store::high_water;
@@ -289,7 +289,7 @@ fn fake_engine(mut stream: UnixStream, count: u64, rate: u64, stop: &AtomicBool)
         panic!("expected hello")
     };
     let welcome = ServerFrame::Welcome(Welcome {
-        protocol: 1,
+        protocol: PROTOCOL_VERSION,
         build: "test".into(),
         project: "p".into(),
         instance: "i".into(),

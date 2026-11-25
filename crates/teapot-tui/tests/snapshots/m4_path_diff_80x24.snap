@@ -1,5 +1,5 @@
  teapot shop  proxy :8080  intercept -  session: alice
- ┌Diff #57 and #59 · side by side─────────────────────────────────────────────┐
+ ┌Diff #57 and #59 · side by side · request forms─────────────────────────────┐
  │ A #57 200   B #59 200   status same                                        │
  │ body 100% similar · response time 8 ms · different                         │…
 E│ A  #57                                B  #59                               │
@@ -19,6 +19,6 @@ G│ - Cookie: sid=alice-1               │ + Cookie: sid=bob-1                
 b│                                                                            │…
 E│                                                                            │…
 S│                                                                            │…
- │ s layout  j/k scroll  PgUp/PgDn  Esc close   lines 1-16                    │
+ │ s layout  u request form  j/k scroll  PgUp/PgDn  Esc close   lines 1-16    │
  └────────────────────────────────────────────────────────────────────────────┘
  q quit  Ctrl+c quit  Ctrl+x stop  ↑↓←→ move  Tab panel  BackTab panel  ? help

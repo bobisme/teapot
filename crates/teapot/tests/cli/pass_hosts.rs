@@ -273,7 +273,11 @@ fn a_pass_that_does_not_load_is_not_attached() {
         .expect("runs");
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     assert!(
-        s.config().contains(&good.to_string_lossy().into_owned()),
+        s.config().contains(
+            &crate::test_support::canonical_path(&good)
+                .to_string_lossy()
+                .into_owned()
+        ),
         "{}",
         s.config()
     );

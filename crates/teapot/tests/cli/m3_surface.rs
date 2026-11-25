@@ -73,7 +73,10 @@ impl Lab {
     /// bn-20av: `command` as a result prints it here: the working directory
     /// does not lead to the project, so it carries `--project`.
     fn printed(&self, command: &str) -> String {
-        format!("{command} --project {}", self.project.display())
+        format!(
+            "{command} --project {}",
+            crate::test_support::canonical_path(&self.project).display()
+        )
     }
 
     fn user_scripts(&self) -> PathBuf {
@@ -157,7 +160,7 @@ impl Lab {
 
     /// Output with the scratch directory replaced.
     fn steady(&self, text: &str) -> String {
-        text.replace(&self.root().to_string_lossy().into_owned(), "<root>")
+        crate::test_support::normalize_temp_path(text, self.root(), "<root>")
     }
 }
 

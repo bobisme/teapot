@@ -178,7 +178,7 @@ impl Fixture {
     }
 
     fn redact(&self, text: &str) -> String {
-        text.replace(self.root.to_string_lossy().as_ref(), "<project>")
+        crate::test_support::normalize_temp_path(text, &self.root, "<project>")
     }
 
     fn text(&self, args: &[&str], want: i32) -> String {

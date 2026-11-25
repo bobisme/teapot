@@ -770,8 +770,8 @@ fn root_of(w: &World) -> PathBuf {
     w.root().to_path_buf()
 }
 
-/// bn-2u5o: `flows diff` of an intercept-edited flow compares the request
-/// as sent upstream (qty -1), labelled; `--original` compares what the
+/// bn-2u5o: `flows diff` of an intercept-edited flow compares the physical
+/// upstream request (qty -1), labelled; `--original` compares what the
 /// client sent (qty 1).
 #[test]
 fn flows_diff_of_an_edited_flow_compares_the_request_as_sent_upstream() {
@@ -796,16 +796,24 @@ fn flows_diff_of_an_edited_flow_compares_the_request_as_sent_upstream() {
     assert_eq!(exit, 0);
     let edited = w.newest_flow().expect("the edited flow").to_string();
 
-    // Default: as sent upstream, labelled.
+    // Default: the physical upstream form, labelled.
     let (exit, sent) = w.json(&["flows", "diff", &plain, &edited]);
     assert_eq!(exit, 0, "{sent:#}");
     assert_eq!(sent["diff"]["request_form"], "sent", "{sent:#}");
     assert_eq!(sent["diff"]["b_edited"], true, "{sent:#}");
     assert_eq!(sent["diff"]["a_edited"], false, "{sent:#}");
+    assert_eq!(
+        sent["diff"]["b_request_representation"], "physical_upstream",
+        "{sent:#}"
+    );
+    assert_eq!(
+        sent["diff"]["a_request_representation"], "client_received",
+        "{sent:#}"
+    );
     let text = sent["diff"]["text"].as_str().expect("text");
     assert!(
-        text.contains("requests as sent upstream")
-            && text.contains(&format!("flow {edited} was edited"))
+        text.contains(&format!("flow {edited} uses the physical upstream request"))
+            && text.contains("the other uses the client-received request")
             && text.contains("--original"),
         "{text}"
     );
@@ -817,9 +825,17 @@ fn flows_diff_of_an_edited_flow_compares_the_request_as_sent_upstream() {
     let (exit, orig) = w.json(&["flows", "diff", &plain, &edited, "--original"]);
     assert_eq!(exit, 0, "{orig:#}");
     assert_eq!(orig["diff"]["request_form"], "original", "{orig:#}");
+    assert_eq!(
+        orig["diff"]["a_request_representation"], "client_received",
+        "{orig:#}"
+    );
+    assert_eq!(
+        orig["diff"]["b_request_representation"], "client_received",
+        "{orig:#}"
+    );
     let text = orig["diff"]["text"].as_str().expect("text");
     assert!(
-        text.contains("requests as the client sent them") && text.contains("as sent upstream"),
+        text.contains("client-received requests") && text.contains("captured sent form"),
         "{text}"
     );
     assert!(

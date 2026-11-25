@@ -110,6 +110,7 @@ use teapot_store::record::{
 
 use crate::browser::own_traffic;
 use crate::ca::mint::LeafName;
+use crate::clearance::capture::ManualCapture;
 use crate::clock::SharedClock;
 use crate::dispatch::{ConnContext, Ended, Failure, TimeoutKind};
 use crate::gate::{Gate, Permit, Refusal};
@@ -138,6 +139,13 @@ pub const RAW_TUNNEL_TAG: &str = "raw-tunnel";
 
 /// Tag on a TLS tunnel relayed uninspected because the engine has no CA.
 pub const NO_CA_TAG: &str = "not-intercepted-no-ca";
+
+/// Refusal for an opaque tunnel on an armed browser-clearance listener.
+///
+/// The browser installs its private capture capability as an origin request
+/// header. An opaque tunnel cannot consume that header at the proxy boundary,
+/// so it must never reach a peer.
+pub const CAPTURE_TUNNEL_REFUSED: &str = "browser-capture-needs-interception";
 
 /// Longest wait for room in the store's queue before a flow is given up
 /// (the store writer's default stall limit, `[writer] stall-secs`).
@@ -1531,6 +1539,24 @@ where
     } = parts;
     if let Some(refused) = refuse_blind_tunnel(cx, ctx, env, req, &target, &mut client).await {
         return refused;
+    }
+    if ctx
+        .clearance_capture
+        .as_ref()
+        .is_some_and(ManualCapture::is_armed)
+    {
+        let message =
+            "the armed browser clearance listener refuses opaque tunnels; nothing was sent";
+        let ending = Ending {
+            destination: Some(target.destination(Scheme::Https)),
+            tag: Some(crate::passthrough::PASSTHROUGH_REFUSED_TAG),
+            notice: None,
+            state: FlowState::Error,
+            error: format!("refused ({CAPTURE_TUNNEL_REFUSED}): {message}"),
+        };
+        record_once(cx, &ctx.clock, env.capture, req, ending).await;
+        let _ = poll_fn(|task| std::pin::Pin::new(&mut client).poll_shutdown(task)).await;
+        return outcome(Route::Refused(CAPTURE_TUNNEL_REFUSED), Ended::Clean);
     }
     let mut flow = ConnectFlow::start(
         cx,

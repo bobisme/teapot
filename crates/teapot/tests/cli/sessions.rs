@@ -145,7 +145,7 @@ fn write(root: &Path, name: &str, content: &str) {
 /// The text with what changes between runs replaced: the project path and
 /// every RFC 3339 time.
 fn steady(root: &Path, text: &str) -> String {
-    let text = text.replace(&root.to_string_lossy().into_owned(), "<root>");
+    let text = crate::test_support::normalize_temp_path(text, root, "<root>");
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;

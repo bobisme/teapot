@@ -87,12 +87,15 @@ impl Lab {
     /// bn-20av: `command` as a result prints it here: the working directory
     /// does not lead to the project, so it carries `--project`.
     fn printed(&self, command: &str) -> String {
-        format!("{command} --project {}", self.project.display())
+        format!(
+            "{command} --project {}",
+            crate::test_support::canonical_path(&self.project).display()
+        )
     }
 
     fn redact(&self, text: &str) -> String {
-        text.replace(self.project.to_string_lossy().as_ref(), "<project>")
-            .replace(self.root().to_string_lossy().as_ref(), "<tmp>")
+        let text = crate::test_support::normalize_temp_path(text, &self.project, "<project>");
+        crate::test_support::normalize_temp_path(&text, self.root(), "<tmp>")
     }
 
     fn ok(&self, args: &[&str]) -> String {
@@ -296,7 +299,9 @@ fn an_explicit_project_is_carried_only_where_the_directory_does_not_lead() {
     );
     let out = lab.run(&["scripts", "new", "hook", "other", "--in-project"]);
     let text = stdout(&out);
-    let dir = lab.project.display();
+    let dir = crate::test_support::canonical_path(&lab.project)
+        .display()
+        .to_string();
     assert!(
         text.contains(&format!("`teapot scripts trust other --project {dir}`"))
             && text.contains(&format!("Next: teapot scripts check other --project {dir}"))

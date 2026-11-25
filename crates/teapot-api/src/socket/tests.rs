@@ -31,8 +31,8 @@ use super::dir::{ProjectKey, SocketPaths};
 use super::discovery::{Discovered, DiscoveryConfig, DiscoveryError, LockHolder, discover};
 use super::handshake::{EngineIdentity, HandshakeError};
 use super::protocol::{
-    ClientFrame, Hello, MAX_CLIENT_FRAME, MAX_SERVER_FRAME, RequestFrame, ServerFrame, decode,
-    encode, reason,
+    ClientFrame, Hello, MAX_CLIENT_FRAME, MAX_SERVER_FRAME, PROTOCOL_VERSION, RequestFrame,
+    ServerFrame, decode, encode, reason,
 };
 use super::server::{ControlServer, ServeReport, ServerConfig, ServerError};
 use crate::registry::{
@@ -694,13 +694,13 @@ fn handshake_refusals_carry_the_reason() {
     let f = fixture(PROJECT);
     let engine = Engine::start(&f.paths, PROJECT, "inst-1", ServerConfig::default());
 
-    // Wrong protocol version: the welcome first (so the client can explain),
-    // then the refusal.
+    // A stale version-one client: the welcome first (so the client can
+    // explain), then an actionable refusal.
     let mut raw = Raw::open(f.paths.socket());
     let mut hello = Hello::new(ClientKind::Cli, None);
-    hello.protocol = 99;
+    hello.protocol = 1;
     raw.send(&ClientFrame::Hello(hello));
-    assert!(matches!(raw.recv(), Some(ServerFrame::Welcome(w)) if w.protocol == 1));
+    assert!(matches!(raw.recv(), Some(ServerFrame::Welcome(w)) if w.protocol == PROTOCOL_VERSION));
     let Some(ServerFrame::Error { body, exit, .. }) = raw.recv() else {
         panic!("refusal");
     };
@@ -710,8 +710,12 @@ fn handshake_refusals_carry_the_reason() {
         body["error"]["message"]
             .as_str()
             .expect("message")
-            .contains("protocol 99"),
+            .contains("protocol 1"),
         "{body}"
+    );
+    assert_eq!(
+        body["error"]["fix"],
+        "teapot proxy stop && teapot proxy start"
     );
 
     // Wrong project in the hello.
@@ -1148,7 +1152,7 @@ fn raw_wire_bytes_are_ndjson() {
         .expect("timeout");
     s.write_all(
         concat!(
-            r#"{"type":"hello","protocol":1,"build":"x","client":"socket"}"#,
+            r#"{"type":"hello","protocol":2,"build":"x","client":"socket"}"#,
             "\n",
             r#"{"type":"request","id":3,"command":"test.echo","args":{"text":"a\nb"}}"#,
             "\n",
@@ -1166,7 +1170,7 @@ fn raw_wire_bytes_are_ndjson() {
     let text = String::from_utf8(got).expect("utf8");
     let lines: Vec<&str> = text.lines().collect();
     assert!(
-        lines[0].starts_with("{\"type\":\"welcome\",\"protocol\":1,"),
+        lines[0].starts_with("{\"type\":\"welcome\",\"protocol\":2,"),
         "{}",
         lines[0]
     );

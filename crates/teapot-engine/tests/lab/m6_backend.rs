@@ -14,8 +14,8 @@ use asupersync::net::tcp::TcpListenerApi;
 use teapot_api::registry::{CommandError, Exit};
 use teapot_core::flow::connection::UpstreamBackend::{Impersonate, Native};
 use teapot_core::flow::{
-    ConnectionFacts, Destination, Headers, HttpVersion, Request, RequestLine, Scheme, Timing,
-    WireBytes,
+    ConnectionFacts, Destination, Headers, HttpVersion, Request, RequestLine,
+    ResponseRepresentation, Scheme, Timing, WireBytes,
 };
 use teapot_core::names::canonical::{WireHost, canonicalize_authority};
 use teapot_core::scope::{Scope, ScopeEntry};
@@ -28,7 +28,7 @@ use teapot_engine::pipeline::provenance::ListenerRole;
 use teapot_engine::relay::http1::{ConnInfo, RelayParts, serve_http1};
 use teapot_engine::replay::hold::Rendezvous;
 use teapot_engine::replay::{
-    Message, ReplayClient, ReplayParts, ReplaySettings, Send as Replay, SendError,
+    Message, ReplayClient, ReplayParts, ReplaySettings, Send as Replay, SendError, WIRE_UNKNOWN_TAG,
 };
 use teapot_engine::stop::StopController;
 use teapot_engine::upstream::backend::{Backend, BackendChoice, BackendOpen, CheckedRequest};
@@ -122,7 +122,13 @@ impl Backend<NetStream> for Alternate {
                 .dial(cx, checked.addr(), checked.remaining(cx))
                 .await
                 .expect("registered virtual peer");
-            Ok(checked.connected(cx, UpstreamStream::Plain(stream), None))
+            Ok(checked.connected_with_metadata(
+                cx,
+                UpstreamStream::Plain(stream),
+                None,
+                Some("firefox-151".to_owned()),
+                Some(b"http/1.1".to_vec()),
+            ))
         })
     }
 }
@@ -139,7 +145,7 @@ struct World {
 struct Run {
     net: VirtualNet,
     calls: Vec<Call>,
-    captured: Vec<(String, i64, ConnectionFacts)>,
+    captured: Vec<(String, i64, ConnectionFacts, bool)>,
 }
 
 #[derive(Clone, Copy)]
@@ -305,7 +311,11 @@ where
     capture.shutdown().expect("capture commit");
     let conn = open_read(&project).expect("capture reader");
     let mut query = conn
-        .prepare("SELECT path, status, connection FROM flows WHERE state = 'complete' ORDER BY id")
+        .prepare(
+            "SELECT path, status, connection, EXISTS(SELECT 1 FROM messages m \
+             WHERE m.flow_id = flows.id AND m.kind = 'request_sent' AND length(m.raw_head) = 0) \
+             FROM flows WHERE state = 'complete' ORDER BY id",
+        )
         .expect("capture query");
     let captured = query
         .query_map([], |row| {
@@ -314,6 +324,7 @@ where
                 row.get(0)?,
                 row.get(1)?,
                 serde_json::from_str(&facts).expect("connection facts"),
+                row.get(3)?,
             ))
         })
         .expect("captured flows")
@@ -433,7 +444,7 @@ fn captured(
     addr: SocketAddr,
     backend: teapot_core::flow::connection::UpstreamBackend,
 ) {
-    let (_, status, facts) = run
+    let (_, status, facts, rebuilt_head_omitted) = run
         .captured
         .iter()
         .find(|row| row.0 == path)
@@ -441,6 +452,31 @@ fn captured(
     assert_eq!(*status, 200);
     assert_eq!(facts.server_addr, Some(addr));
     assert_eq!(facts.upstream_backend, Some(backend));
+    if backend == Impersonate {
+        assert_eq!(
+            facts.response_representation(),
+            ResponseRepresentation::ParsedRebuilt
+        );
+        assert_eq!(facts.upstream_profile.as_deref(), Some("firefox-151"));
+        assert_eq!(
+            facts.upstream_alpn.as_ref().map(WireBytes::as_bytes),
+            Some(&b"http/1.1"[..])
+        );
+        assert!(facts.upstream_request_rebuilt);
+        assert!(
+            rebuilt_head_omitted,
+            "a rebuilt request must not claim byte-exact raw head evidence"
+        );
+    } else {
+        assert_eq!(
+            facts.response_representation(),
+            ResponseRepresentation::PhysicalUpstream
+        );
+        assert_eq!(facts.upstream_profile, None);
+        assert_eq!(facts.upstream_alpn, None);
+        assert!(!facts.upstream_request_rebuilt);
+        assert!(!rebuilt_head_omitted);
+    }
 }
 
 #[test]
@@ -533,6 +569,15 @@ fn replay_uses_the_checked_head_and_refuses_alternate_raw_and_race() {
         assert!(hop.outcome.is_complete());
         assert_eq!(hop.status, Some(200));
         assert_eq!(hop.length, Some(2));
+        assert!(hop.sent_bytes_known, "plain stream has exact byte evidence");
+        assert!(hop.sent_bytes > 0, "the peer accepted a request");
+        assert!(
+            !hop.tags.iter().any(|tag| tag == WIRE_UNKNOWN_TAG),
+            "plain stream must not be tagged wire-unknown: {hop:?}"
+        );
+        let requests = world.net.handle(ALT_ADDR).requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(hop.sent_bytes, requests[0].bytes() as u64);
     });
     checked_call(&run, "/replay");
     run.net.assert_untouched(NATIVE_ADDR);

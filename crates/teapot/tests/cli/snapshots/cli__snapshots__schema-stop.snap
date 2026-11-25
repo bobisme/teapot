@@ -208,6 +208,11 @@ expression: pretty(schema)
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "sent_before_stop_known": {
+            "default": false,
+            "description": "Whether `sent_before_stop` is an exact known physical count. False\nwhen an alternate upstream may have emitted a rebuilt request without\nexposing its physical representation. Missing in an older\nmixed-version response decodes conservatively as false.",
+            "type": "boolean"
           }
         },
         "required": [

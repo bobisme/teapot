@@ -149,6 +149,7 @@ fn detail(id: u64, head: &str, request_body: &str, status: u16, response_body: &
         "request_body": request_body,
         "request_body_info": body_info(request_body.len()),
         "response_head": format!("HTTP/1.1 {status} X\nContent-Type: application/json\nContent-Length: {}", response_body.len()),
+        "response_representation": "physical_upstream",
         "response_body": response_body,
         "response_body_info": body_info(response_body.len()),
     })
@@ -227,6 +228,7 @@ fn an_edited_flow_opens_as_sent_upstream_and_says_so() {
     let sent = ORDER.replace("\"qty\":1", "\"qty\":-1");
     let mut edited = detail(1, HEAD, ORDER, 500, "boom");
     edited["tags"] = json!(["edited-content", "intercept-edited"]);
+    edited["request_sent_representation"] = json!("logical_checked");
     edited["request_sent_body"] = json!(sent);
     edited["request_sent_body_info"] = body_info(sent.len());
     fake.flow(1, edited);
@@ -238,7 +240,7 @@ fn an_edited_flow_opens_as_sent_upstream_and_says_so() {
     );
     let screen = sim.screen(LARGE.0, LARGE.1);
     assert!(
-        screen.contains("Opened as sent upstream"),
+        screen.contains("Opened the logical checked request; physical upstream form unavailable"),
         "{}",
         screen.text()
     );
@@ -280,7 +282,7 @@ fn a_send_carries_the_edited_text_and_the_response_and_diff_follow() {
     sim.key(ctrl('d'));
     assert_eq!(top(&sim), Some("diff"));
     let diffs = fake.calls("flows.diff");
-    assert_eq!(diffs.len(), 1);
+    assert_eq!(diffs.len(), 2);
     assert_eq!(
         (&diffs[0].args["a"], &diffs[0].args["b"]),
         (&json!("1"), &json!("2"))
@@ -854,11 +856,11 @@ fn the_editors_send_and_the_clis_replay_request_arrive_as_the_same_bytes() {
 }
 
 /// bn-19hu, the M2 exit's case: the request line and `Host` edited to
-/// another host. The footer names where the send goes before it is sent;
+/// another host. The title names where the send goes before it is sent;
 /// the host is out of scope, so the scope dialog asks to add it; yes sends
 /// the text there, and the flow's own destination gets nothing more.
 #[test]
-fn an_absolute_target_to_another_host_moves_the_send_and_the_footer_says_where() {
+fn an_absolute_target_to_another_host_moves_the_send_and_the_title_says_where() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let (first, first_seen, first_served) = recording_origin(1);
     let (second, second_seen, second_served) = recording_origin_on("127.0.0.2", 1);
@@ -875,8 +877,8 @@ fn an_absolute_target_to_another_host_moves_the_send_and_the_footer_says_where()
     sim.key(Key::char('e'));
     let screen = sim.screen(LARGE.0, LARGE.1).text();
     assert!(
-        screen.contains(&format!("send (1 unit) to http://{first}")),
-        "the footer names the flow's destination: {screen}"
+        screen.contains(&format!("to http://{first}")),
+        "the title names the flow's destination: {screen}"
     );
     // The request line, then the Host.
     sim.key(Key::new(KeyCode::Home));
@@ -885,8 +887,8 @@ fn an_absolute_target_to_another_host_moves_the_send_and_the_footer_says_where()
     edit_host(&mut sim, &second.to_string());
     let screen = sim.screen(LARGE.0, LARGE.1).text();
     assert!(
-        screen.contains(&format!("send (1 unit) to http://{second}")),
-        "the footer follows the edited target: {screen}"
+        screen.contains(&format!("to http://{second}")),
+        "the title follows the edited target: {screen}"
     );
     sim.key(ctrl('s'));
     assert_eq!(
@@ -922,4 +924,41 @@ fn an_absolute_target_to_another_host_moves_the_send_and_the_footer_says_where()
     // The first origin saw the capture only.
     first_served.join().expect("first origin");
     assert_eq!(first_seen.lock().expect("lock").len(), 1);
+}
+
+#[test]
+fn an_edited_flow_with_a_removed_body_opens_empty() {
+    let fake = Fake::default();
+    let (mut sim, _feed) = fake_app(&fake);
+    let mut edited = detail(1, HEAD, ORDER, 500, "boom");
+    edited["tags"] = json!(["edited-content", "intercept-edited"]);
+    edited["request_sent_body_info"] = json!({
+        "kind": "none", "captured": 0, "shown": 0, "capture": "none",
+        "decoding": "as-stored", "whole": true, "binary": false,
+        "omitted": "no body captured"
+    });
+    fake.flow(1, edited);
+    sim.key(Key::char('e'));
+    assert_eq!(
+        request_editor::open_text().as_deref(),
+        Some(format!("{HEAD}\n\n").as_str())
+    );
+}
+
+#[test]
+fn an_edited_flow_with_missing_sent_capture_cannot_open_the_old_body() {
+    let fake = Fake::default();
+    let (mut sim, _feed) = fake_app(&fake);
+    let mut edited = detail(1, HEAD, ORDER, 500, "boom");
+    edited["tags"] = json!(["edited-content"]);
+    edited["request_sent_body_info"] = json!({
+        "kind": "unknown", "captured": 0, "shown": 0, "capture": "none",
+        "decoding": "as-stored", "whole": false, "binary": false,
+        "omitted": "sent body unavailable"
+    });
+    fake.flow(1, edited);
+    sim.key(Key::char('e'));
+    let screen = sim.screen(LARGE.0, LARGE.1);
+    assert!(screen.contains("Cannot edit:"), "{}", screen.text());
+    assert!(screen.contains("not whole"), "{}", screen.text());
 }

@@ -924,8 +924,8 @@ fn edits(args: &QueueResumeArgs) -> Result<EditList, CommandError> {
     Ok(list)
 }
 
-/// Where the change sends the request: an edited absolute-form target or
-/// `Host` names a new destination (`Destination::edited`, as
+/// Where the change sends the request: an edited absolute-form target
+/// names a new destination (`Destination::edited`, as
 /// [`Intercept::check_edit`] and the pipeline read it).
 fn destination_of(held: &HeldFlow, change: &RequestChange) -> Destination {
     change.destination.clone().unwrap_or_else(|| {
@@ -933,7 +933,7 @@ fn destination_of(held: &HeldFlow, change: &RequestChange) -> Destination {
             &held.snapshot.destination,
             &held.snapshot.request,
             &change.request,
-            HostEdit::MovesDestination,
+            HostEdit::HeaderOnly,
         )
     })
 }

@@ -355,6 +355,14 @@ fn h2_upstream_multiplexes_and_charges_every_stream_without_coalescing_names() {
         let error = sender
             .send(&cx, SessionRequest::new(different_authority, None))
             .await
+            .expect_err("authority and destination disagree");
+        assert!(
+            error.to_string().contains("destination-disagrees"),
+            "{error}"
+        );
+        let error = sender
+            .send(&cx, SessionRequest::new(send(DENIED, 0, now), None))
+            .await
             .expect_err("unlisted name");
         assert!(error.to_string().contains("name-not-listed"), "{error}");
         assert_eq!(net.dials_to(PEER).len(), 1);

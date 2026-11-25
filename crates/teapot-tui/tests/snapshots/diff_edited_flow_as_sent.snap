@@ -1,8 +1,8 @@
  teapot  proxy ?  intercept -
- ┌Diff #1 and #2 · side by side───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+ ┌Diff #1 and #2 · side by side · mixed request forms─────────────────────────────────────────────────────────────────────────────────────────────────────────┐
  │ A #1 500   B #2 200   status changed                                                                                                                       │
 *│ body 67% similar · response time 83 ms · different                                                                                                         │
- │ requests as sent upstream; flow 1 was edited and the client's original differs: teapot flows diff 1 2 --original                                           │
+ │ flow 1 uses the logical checked request (physical form unavailable); the other uses the client-received request: teapot flows diff 1 2 --original          │
  │ A  #1                                                                         B  #2                                                                        │
  │ == request ==                                                                                                                                              │
  │ start line and headers: no changes                                                                                                                         │
@@ -43,6 +43,6 @@
  │                                                                                                                                                            │
  │                                                                                                                                                            │
  │                                                                                                                                                            │
- │ s layout  j/k scroll  PgUp/PgDn  Esc close   lines 1-39                                                                                                    │
+ │ s layout  u request form  j/k scroll  PgUp/PgDn  Esc close   lines 1-39                                                                                    │
  └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
  q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort
