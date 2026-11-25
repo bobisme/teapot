@@ -1,0 +1,91 @@
+//! Later engine lab suites, including milestones, pass gates, and proxy
+//! transport. The clearance suites share the `session_stage` fixture.
+
+#[path = "lab/m5_containment.rs"]
+mod m5_containment;
+#[path = "lab/m5_false_positives.rs"]
+mod m5_false_positives;
+#[path = "lab/m6_backend.rs"]
+mod m6_backend;
+#[path = "lab/m6_challenge_switch.rs"]
+mod m6_challenge_switch;
+#[path = "lab/m6_clearance.rs"]
+mod m6_clearance;
+#[path = "lab/m6_clearance_capture.rs"]
+mod m6_clearance_capture;
+#[path = "lab/m6_clearance_containment.rs"]
+mod m6_clearance_containment;
+#[path = "lab/m6_clearance_jobs.rs"]
+mod m6_clearance_jobs;
+#[path = "lab/m6_containment.rs"]
+mod m6_containment;
+#[path = "lab/m6_demo_containment.rs"]
+mod m6_demo_containment;
+#[path = "lab/m6_impersonate.rs"]
+mod m6_impersonate;
+#[path = "lab/m6_race_containment.rs"]
+mod m6_race_containment;
+#[path = "lab/m6_socks.rs"]
+mod m6_socks;
+#[path = "lab/m6_socks_containment.rs"]
+mod m6_socks_containment;
+#[path = "lab/m6_ws_inject.rs"]
+mod m6_ws_inject;
+#[path = "lab/macros_run.rs"]
+mod macros_run;
+#[path = "lab/minimise.rs"]
+mod minimise;
+#[path = "lab/modes_reverse.rs"]
+mod modes_reverse;
+#[path = "lab/noise.rs"]
+mod noise;
+#[path = "lab/obs.rs"]
+mod obs;
+#[path = "lab/pass_gate.rs"]
+mod pass_gate;
+#[path = "lab/pass_gate_m2.rs"]
+mod pass_gate_m2;
+#[path = "lab/passive_checks.rs"]
+mod passive_checks;
+#[path = "lab/passive_disclosure.rs"]
+mod passive_disclosure;
+#[path = "lab/passive_pack.rs"]
+mod passive_pack;
+#[path = "lab/passive_tokens.rs"]
+mod passive_tokens;
+#[path = "lab/passthrough.rs"]
+mod passthrough;
+#[path = "lab/pipeline.rs"]
+mod pipeline;
+#[path = "lab/proxy_behaviour.rs"]
+mod proxy_behaviour;
+#[path = "lab/relay.rs"]
+mod relay;
+#[path = "lab/replay.rs"]
+mod replay;
+#[path = "lab/rules.rs"]
+mod rules;
+#[path = "lab/scan_timing.rs"]
+mod scan_timing;
+#[path = "lab/scope_gate.rs"]
+mod scope_gate;
+#[path = "lab/scope_suggest.rs"]
+mod scope_suggest;
+#[path = "lab/scope_suite.rs"]
+mod scope_suite;
+#[path = "lab/session_stage.rs"]
+mod session_stage;
+#[path = "lab/setup_page.rs"]
+mod setup_page;
+#[path = "lab/stop.rs"]
+mod stop;
+#[path = "lab/store_fixture.rs"]
+mod store_fixture;
+#[path = "lab/streaming.rs"]
+mod streaming;
+#[path = "lab/upstream_proxy.rs"]
+mod upstream_proxy;
+#[path = "lab/websocket.rs"]
+mod websocket;
+#[path = "lab/window.rs"]
+mod window;

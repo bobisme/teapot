@@ -44,7 +44,7 @@ The engine's production code uses three traits. They live in teapot-engine, so p
 
 Why teapot-engine and not teapot-core: `Resolve` and `Dial` return futures and streams with asupersync bounds, and core must stay free of async code. `Clock` is used by the minter, the gate and the rustls configs, all in the engine. `Dial` is owned by bn-1kw because both bn-3as and bn-2sl depend on bn-1kw and need it.
 
-teapot-lab depends on teapot-engine (it implements these traits and drives the engine's dispatch), and teapot-engine has teapot-lab as a dev-dependency. That is a dev-dependency cycle. Cargo allows it, but only integration tests see one copy of `teapot_engine`; a `#[cfg(test)]` module inside the engine would see two incompatible copies. So engine tests that use the lab live in one integration test binary, `crates/teapot-engine/tests/lab/main.rs`, with one module per bone. Plain unit tests that do not need the lab stay next to the code as usual. The lab crate's own tests (bn-z4n, bn-4nt, bn-2sl, bn-23b, bn-1gh) are ordinary unit tests in `lab/`.
+teapot-lab depends on teapot-engine (it implements these traits and drives the engine's dispatch), and teapot-engine has teapot-lab as a dev-dependency. That is a dev-dependency cycle. Cargo allows it, but only integration tests see one copy of `teapot_engine`; a `#[cfg(test)]` module inside the engine would see two incompatible copies. Engine tests that use the lab live in `crates/teapot-engine/tests/lab/`. Each suite is declared in one integration test target, `lab_scripts` or `lab_transport`. Plain unit tests that do not need the lab stay next to the code as usual. The lab crate's own tests (bn-z4n, bn-4nt, bn-2sl, bn-23b, bn-1gh) are ordinary unit tests in `lab/`.
 
 ## Module tree
 

@@ -250,6 +250,52 @@ impl Tui {
     }
 }
 
+fn compact_terminal_text(text: &str) -> String {
+    let mut compact = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for control in chars.by_ref() {
+                        if ('@'..='~').contains(&control) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(control) = chars.next() {
+                        if control == '\x07'
+                            || (control == '\x1b' && chars.next_if_eq(&'\\').is_some())
+                        {
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else if !ch.is_whitespace() && !ch.is_control() {
+            compact.push(ch);
+        }
+    }
+    compact
+}
+
+#[test]
+fn startup_log_detection_survives_wrapping_and_rejects_unrelated_log_text() {
+    let wrapped = "Engine startup failed\r\nSee startup\r\nlog: /tmp/engine.log";
+    assert!(compact_terminal_text(wrapped).contains("startuplog:"));
+
+    let failure_heading_and_engine_log = "Engine startup failed\r\nSee engine log: /tmp/engine.log";
+    assert!(!compact_terminal_text(failure_heading_and_engine_log).contains("startuplog:"));
+    assert!(!compact_terminal_text("Engine startup failed").contains("startuplog:"));
+}
+
 fn signal(name: &str, pid: u32) {
     let status = Command::new("kill")
         .args([&format!("-{name}"), &pid.to_string()])
@@ -720,9 +766,16 @@ fn detached_child_failure_reports_its_startup_log_and_is_reaped() {
     assert_eq!(code(&output), 0, "{}", stderr(&output));
     let mut tui = world.open_tui();
     tui.wait_for("Engine startup failed");
-    tui.wait_for("startup log:");
+    // The absolute startup-log path may wrap the message across terminal
+    // rows. Strip terminal controls and whitespace before checking the label.
+    tui.wait_for("log:");
+    let screen = tui.seen();
     assert!(
-        tui.seen().contains("\x1b[?1049h"),
+        compact_terminal_text(&screen).contains("startuplog:"),
+        "startup log is reported in order on the TUI screen"
+    );
+    assert!(
+        screen.contains("\x1b[?1049h"),
         "startup log is on the TUI screen"
     );
     tui.send(b"q");

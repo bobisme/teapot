@@ -8,7 +8,8 @@ fail() {
     exit 1
 }
 
-[[ $# == 5 ]] || fail 'usage: package-release.sh NAME VERSION TARGET STAGING OUTPUT'
+[[ $# == 5 || ($# == 6 && $6 == --check) ]] ||
+    fail 'usage: package-release.sh NAME VERSION TARGET STAGING OUTPUT [--check]'
 name=$1
 version=$2
 target=$3
@@ -76,6 +77,10 @@ done
         --numeric-owner -cf - -- "$stem" | gzip -n > "$archive"
     "${checksum[@]}" -- "$archive" > "$archive.sha256"
 )
+
+if [[ ${6:-} == --check ]]; then
+    python3 "$(dirname -- "$0")/package_check.py" "$work/$archive" --target "$target"
+fi
 
 mv -- "$work/$stem" "$out/$stem"
 mv -- "$work/$archive" "$out/$archive"

@@ -50,6 +50,8 @@
 //!
 //! Owner: bn-3tu.
 
+pub mod certified;
+pub mod certified_filter;
 pub mod store;
 
 use std::fmt;
@@ -437,13 +439,17 @@ impl Feed {
     }
     /// Reconcile one bounded lookup batch under a single store lock.
     pub fn apply_changes(&self, ids: &[u64], rows: Vec<FlowRow>) {
+        self.apply_change_rows(ids, rows.into_iter().map(Arc::new).collect());
+    }
+
+    /// Apply rows shared with a certified source.
+    pub(crate) fn apply_change_rows(&self, ids: &[u64], rows: Vec<Row>) {
         let mut remaining: std::collections::HashSet<_> = ids.iter().copied().collect();
         let mut store = lock(&self.shared.store);
         let rows = rows
             .into_iter()
-            .map(|row| {
+            .inspect(|row| {
                 remaining.remove(&row.id);
-                Arc::new(row)
             })
             .collect();
         store.remove_many(&remaining);
@@ -512,6 +518,11 @@ impl Feed {
     /// with its first page). The UI rebuilds without counting a gap.
     pub fn replace(&self, rows: Vec<FlowRow>) {
         let rows: Vec<Row> = rows.into_iter().map(Arc::new).collect();
+        self.replace_rows(rows);
+    }
+
+    /// Replace from rows already shared with a certified source.
+    pub(crate) fn replace_rows(&self, rows: Vec<Row>) {
         if let Some(max) = rows
             .iter()
             .filter(|r| is_final(&r.state))

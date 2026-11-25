@@ -167,19 +167,22 @@ pub struct DestinationInfo {
 pub struct CeilingInfo {
     /// The counter, such as `requests`.
     pub counter: String,
-    /// The total the owner approved.
+    /// The total in force for this counter.
     pub total: u64,
-    /// Units used, or null when the ledger cannot be read. For `requests`:
-    /// requests teapot sent, plus anything spent on the ledger outside
-    /// teapot. A refused request is never counted, and neither is a unit
-    /// teapot drew in a block and did not use (see `unused`).
+    /// Units used or otherwise accounted as spent, or null when unknown.
+    /// For `requests`, subtract `in_hand` and `unused` from `ledger`.
     pub spent: Option<u64>,
+    /// Units recorded in the pass ledger, or null when unknown. Live
+    /// request accounting uses the engine's last observed ledger tally.
+    #[serde(default)]
+    pub ledger: Option<u64>,
+    /// Request units drawn or carried by the running engine and still
+    /// available for it to hand out. Included in `left`.
+    #[serde(default)]
+    pub in_hand: u64,
     /// Units the ceiling still allows, or null when the ledger cannot be
-    /// read: the total less `spent`. For `requests` in a running engine
-    /// (bn-ppz): what the ledger has left under the total the engine started
-    /// with, plus units it has in hand; with no engine running, what the
-    /// ledger has left plus `unused`, which the next engine starts with
-    /// (bn-isq4).
+    /// read. For `requests`, includes units in hand while the engine runs
+    /// and recoverable `unused` units while it is stopped.
     #[serde(default)]
     pub left: Option<u64>,
     /// `requests` only (bn-3akz, bn-isq4): units an engine of this project
@@ -386,21 +389,20 @@ impl Command for PassShow {
          given `--no-enforce`. playpen does not enforce a destination's \
          `names`; name rules are teapot's alone. When the pass file was edited so \
          that it would widen what the engine allows, says a newer pass is waiting and \
-         what would change at the next start. Each ceiling has `spent` (units \
-         used: requests teapot sent, never a refused one), `left` (what the \
-         ceiling still allows; `spent + left` is the total) and, for `requests`, \
-         `unused`: the engine draws units from hallpass in blocks and hallpass \
-         spends are final, so units an engine drew and never used stay in the \
-         ledger. A clean stop notes them in the project, and the next engine of \
-         this project on this pass starts with them in hand and draws from \
-         hallpass only when they run out: with no engine running they are part of \
-         `left`, in a running engine `unused` is 0. An engine killed without a \
-         clean stop (kill -9, a crash) notes nothing: the units it had in hand are \
-         lost and show as spent (a block is at most a tenth of what is left, so \
-         under a ceiling of 20 units are drawn one at a time). The ledger is the \
-         pass's, not the project's: its spent count includes other projects' draws \
-         on the same pass and units an engine holds unused, so it is not what one \
-         send or run cost; what one `requests send --ref REF` was charged is in \
+         what would change at the next start. The engine draws request units from \
+         hallpass in blocks. `ledger` is the total debited to the pass, including \
+         other projects' debits. Live request accounting uses the ledger tally \
+         last seen by the engine. `spent` is `ledger` minus `in_hand` (available in \
+         the running engine) and `unused` (units recorded by a previous engine of \
+         this project). `left` is what the ceiling still allows, including units \
+         in hand and, while stopped, any recoverable unused units. A refused request \
+         costs no units. A clean stop records the units in hand for the next engine \
+         of this project on the same pass. A crash or kill -9 can lose unrecorded \
+         units, which then count as spent. The engine sizes blocks using what it \
+         last saw available to draw. A single-unit reservation that needs a draw \
+         can draw two units at 20 available. Below 20 it draws at most one. A \
+         multi-unit reservation can draw enough to cover what it still needs. \
+         To see what one `requests send --ref REF` was charged, use \
          `teapot requests lookup REF` (`accounting`). In upstream mode \
          (`--mode upstream:http://host:port`), `upstream_proxy` says that a proxy is in \
          use, whether the pass permits the proxy's own address (it must, like any \

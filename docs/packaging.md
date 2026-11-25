@@ -17,14 +17,20 @@ binary bytes in `dist/teapot-VERSION-TARGET.build-metrics` so this choice can be
 revisited from comparable evidence.
 
 Required tools are the pinned Rust toolchain, CMake and Clang (for BoringSSL),
-`cargo-about` 0.9.3, `jq`, GNU time (`time`, or `gtime` on macOS), Bash, Perl,
-GNU tar (`gtar` on macOS), gzip, and either `sha256sum` or `shasum`. Set
+`cargo-about` 0.9.3, Python 3.11 or newer, `jq`, GNU time (`time`, or `gtime` on
+macOS), Bash, Perl, GNU tar (`gtar` on macOS), gzip, and either `sha256sum` or
+`shasum`. Set
 `TEAPOT_RELEASE_TARGET` to cross-build for a target already installed in Rust;
 it defaults to rustc's host triple. A clean Git worktree is required so the
 embedded revision identifies the packaged source exactly.
 
 `just notices` regenerates the checked-in notice file for the same release
-feature set and target. CI compares that output with the committed file.
+feature set and target. `just package-check` checks the committed notices in a
+temporary fixture archive and compares them with fresh generation. To check a
+real archive, run `just package-check dist/teapot-VERSION-TARGET.tar.gz` from
+its matching source checkout. Set `TEAPOT_RELEASE_TARGET` if the archive was
+cross-built. `just release` runs the same checks before it publishes files to
+`dist/`.
 
 ### First M6 release-profile qualification
 

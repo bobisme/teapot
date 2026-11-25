@@ -45,7 +45,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use teapot_api::commands::clients::{self as clients_api, Attached};
@@ -60,9 +60,10 @@ use teapot_api::socket::protocol::Hello;
 
 use super::App;
 use super::client::{Call, Cancel, CommandClient};
+use crate::bridge::certified::{CertifiedRows, Ticket};
 #[cfg(test)]
 use crate::bridge::store::is_final;
-use crate::bridge::{Feed, Snapshot};
+use crate::bridge::{Bridge, Feed, Snapshot};
 
 /// How long to wait for the engine to give this TUI its client ID. A hang
 /// guard: the engine answers at once.
@@ -159,6 +160,31 @@ impl Endpoint {
         let (mut conn, _handle) = self.dial()?;
         conn.call(command, args, confirmation, items)
     }
+
+    fn call_with_timeout(
+        &self,
+        command: &str,
+        args: &Value,
+        timeout: Duration,
+    ) -> Result<Envelope, CommandError> {
+        let stream = UnixStream::connect(&self.socket).map_err(|source| {
+            CommandError::from(ClientError::Connect {
+                path: self.socket.clone(),
+                source,
+            })
+        })?;
+        let config = ClientConfig {
+            handshake_timeout: timeout,
+            request_timeout: Some(timeout),
+            write_timeout: timeout,
+        };
+        let hello = Hello::new(ClientKind::Tui, Some(self.project.to_string()));
+        let mut conn = Connection::handshake(stream, &self.socket, &hello, &config)
+            .map_err(CommandError::from)?;
+        check_welcome(conn.welcome(), &self.project, Some(&self.instance))
+            .map_err(|e| CommandError::from(ClientError::Handshake(e)))?;
+        conn.call(command, args, Confirmation::None, &mut NoItems)
+    }
 }
 
 /// The store's [`Snapshot`] over the socket: the newest rows by `flows list`.
@@ -208,6 +234,7 @@ impl Snapshot for SocketSnapshot {
                 Confirmation::None,
                 &mut NoItems,
             )?;
+            let next_after = next_page_after(&envelope)?;
             let listed: FlowsListed = serde_json::from_value(envelope.value)
                 .map_err(|e| CommandError::system("malformed-reply", format!("flows list: {e}")))?;
             let FlowsListed::Rows(mut got) = listed else {
@@ -215,12 +242,7 @@ impl Snapshot for SocketSnapshot {
             };
             got.truncate(want - rows.len());
             rows.append(&mut got);
-            after = envelope
-                .advice
-                .iter()
-                .find(|a| a.kind == "next-page")
-                .and_then(|a| a.message.strip_prefix("after "))
-                .map(str::to_owned);
+            after = next_after;
             if after.is_none() {
                 break;
             }
@@ -228,6 +250,32 @@ impl Snapshot for SocketSnapshot {
         rows.reverse();
         Ok(rows)
     }
+}
+
+/// The paging advice is part of the completeness proof. An advertised next
+/// page whose cursor cannot be recovered is not the same as the last page.
+fn next_page_after(envelope: &Envelope) -> Result<Option<String>, CommandError> {
+    let mut advice = envelope.advice.iter().filter(|a| a.kind == "next-page");
+    let Some(next) = advice.next() else {
+        return Ok(None);
+    };
+    if advice.next().is_some() {
+        return Err(CommandError::system(
+            "malformed-reply",
+            "flows list returned duplicate next-page advice",
+        ));
+    }
+    let cursor = next
+        .message
+        .strip_prefix("after ")
+        .filter(|cursor| !cursor.is_empty())
+        .ok_or_else(|| {
+            CommandError::system(
+                "malformed-reply",
+                "flows list returned malformed next-page advice",
+            )
+        })?;
+    Ok(Some(cursor.to_owned()))
 }
 
 /// How long a command naming `@sel` waits for this TUI's selection to reach
@@ -484,6 +532,10 @@ pub struct TailFilter {
     restart: Arc<AtomicBool>,
     plug: Arc<Plug>,
     page_plug: Arc<Plug>,
+    certified: Arc<Mutex<CertifiedRows>>,
+    certification_enabled: Arc<AtomicBool>,
+    scope_known: Arc<AtomicBool>,
+    active: Arc<Mutex<Option<Arc<ChangeState>>>>,
 }
 
 impl TailFilter {
@@ -496,9 +548,13 @@ impl TailFilter {
             if *now == text {
                 return;
             }
+            let mut certified = lock(&self.certified);
             *now = text;
+            self.restart.store(true, Ordering::Relaxed);
+            certified.invalidate();
+            drop(now);
+            drop(certified);
         }
-        self.restart.store(true, Ordering::Relaxed);
         self.plug.kick();
         self.page_plug.kick();
     }
@@ -507,6 +563,22 @@ impl TailFilter {
     #[must_use]
     pub fn get(&self) -> Option<String> {
         lock(&self.text).clone()
+    }
+
+    /// The opt-in certified source for a local refilter. Enabling it takes
+    /// effect on the next complete unfiltered load.
+    #[must_use]
+    pub fn certified_rows(&self) -> Arc<Mutex<CertifiedRows>> {
+        Arc::clone(&self.certified)
+    }
+
+    /// Enable source certification and reload through a fresh stream/fence.
+    pub fn enable_certified_rows(&self) {
+        lock(&self.certified).enable();
+        self.certification_enabled.store(true, Ordering::Release);
+        self.restart.store(true, Ordering::Relaxed);
+        self.plug.kick();
+        self.page_plug.kick();
     }
 
     /// The `filter` argument of `flows list` and `flows tail`.
@@ -637,6 +709,179 @@ pub struct Attachment {
     feed: Feed,
     plugs: [Arc<Plug>; 5],
     threads: Vec<JoinHandle<()>>,
+}
+
+/// An independent, bounded, unfiltered source that stays subscribed while a
+/// display filter changes. It is opt-in: ordinary attachments pay no cost.
+pub struct CertifiedSource {
+    // Keeps the source feed alive. The display has its own bridge.
+    _bridge: Bridge,
+    feed: Feed,
+    filter: TailFilter,
+    stop: Arc<AtomicBool>,
+    scope_plug: Arc<Plug>,
+    endpoint: Endpoint,
+    fence_lock: Mutex<()>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl CertifiedSource {
+    /// Start the source using the same bounded snapshot and ordered-fence
+    /// protocol as an attachment. No ticket exists until it has settled.
+    ///
+    /// # Errors
+    ///
+    /// The engine lacks the attach capability or a worker cannot be started.
+    pub fn start(endpoint: Endpoint) -> Result<Self, CommandError> {
+        verify_attach_capability(&endpoint)?;
+        let (bridge, feed) = Bridge::new(SNAPSHOT_ROWS);
+        let stop = Arc::new(AtomicBool::new(false));
+        let scope_plug = Arc::new(Plug::default());
+        let filter = TailFilter {
+            text: Arc::default(),
+            restart: Arc::default(),
+            plug: Arc::new(Plug::default()),
+            page_plug: Arc::new(Plug::default()),
+            certified: Arc::new(Mutex::new(CertifiedRows::new(SNAPSHOT_ROWS))),
+            certification_enabled: Arc::new(AtomicBool::new(true)),
+            scope_known: Arc::new(AtomicBool::new(false)),
+            active: Arc::default(),
+        };
+        lock(&filter.certified).enable();
+        let scope = {
+            let (endpoint, feed, stop, filter, plug) = (
+                endpoint.clone(),
+                feed.clone(),
+                Arc::clone(&stop),
+                filter.clone(),
+                Arc::clone(&scope_plug),
+            );
+            spawn("teapot-certified-scope", move || {
+                watch_scope(&endpoint, &feed, &stop, &filter, &plug);
+            })?
+        };
+        let stream = {
+            let (endpoint, feed, stream_stop, filter) = (
+                endpoint.clone(),
+                feed.clone(),
+                Arc::clone(&stop),
+                filter.clone(),
+            );
+            match spawn("teapot-certified-flows", move || {
+                follow(&endpoint, &feed, &stream_stop, &filter);
+            }) {
+                Ok(thread) => thread,
+                Err(error) => {
+                    stop.store(true, Ordering::Relaxed);
+                    scope_plug.pull();
+                    let _ = scope.join();
+                    return Err(error);
+                }
+            }
+        };
+        Ok(Self {
+            _bridge: bridge,
+            feed,
+            filter,
+            stop,
+            scope_plug,
+            endpoint,
+            fence_lock: Mutex::new(()),
+            threads: vec![scope, stream],
+        })
+    }
+
+    /// Ask the writer for a fence and return a settled source through it.
+    /// Call from a worker, not the UI thread. `None` means use the server path.
+    #[must_use]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the pending lock must be held across condition checks and the condvar wait"
+    )]
+    pub fn fenced_ticket(&self, timeout: Duration) -> Option<Ticket> {
+        if timeout.is_zero() {
+            return None;
+        }
+        let Ok(_exclusive) = self.fence_lock.try_lock() else {
+            return None;
+        };
+        let active = lock(&self.filter.active).clone()?;
+        let token = format!(
+            "cert-{}-{}",
+            std::process::id(),
+            NEXT_FENCE.fetch_add(1, Ordering::Relaxed)
+        );
+        {
+            let mut state = lock(&active.pending);
+            if state.invalid || state.loading || !lock(&self.filter.certified).is_ready() {
+                return None;
+            }
+            state.fence = Some(token.clone());
+            state.fence_seq = None;
+        }
+        let started = Instant::now();
+        self.endpoint
+            .call_with_timeout("flows.list", &json!({"fence": token}), timeout)
+            .ok()?;
+        let mut state = lock(&active.pending);
+        loop {
+            if state.invalid || self.stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            let ticket = if state.ready_through_fence() && state.rows.is_empty() && !state.loading {
+                lock(&self.filter.certified).ticket()
+            } else {
+                None
+            };
+            if let Some(ticket) = ticket {
+                return Some(ticket);
+            }
+            let remaining = timeout.checked_sub(started.elapsed())?;
+            let (next, result) = active
+                .changed
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            state = next;
+            if result.timed_out() {
+                return None;
+            }
+        }
+    }
+
+    /// Publish while both the display generation and the source ticket are
+    /// still current. The caller must update its generation under this same
+    /// mutex whenever the display filter changes.
+    pub fn publish_if_current(
+        &self,
+        ticket: &Ticket,
+        generation: &Mutex<u64>,
+        expected: u64,
+        publish: impl FnOnce(),
+    ) -> bool {
+        let generation = lock(generation);
+        let cache = lock(&self.filter.certified);
+        if *generation != expected || !cache.valid(ticket) {
+            return false;
+        }
+        publish();
+        drop(cache);
+        drop(generation);
+        true
+    }
+}
+
+impl Drop for CertifiedSource {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.feed.close();
+        self.filter.plug.pull();
+        self.filter.page_plug.pull();
+        self.scope_plug.pull();
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+        lock(&self.filter.certified).invalidate();
+    }
 }
 
 /// Owns every resource acquired during startup until Attachment takes over.
@@ -780,6 +1025,10 @@ impl Attachment {
             restart: Arc::default(),
             plug: Arc::clone(&plugs[1]),
             page_plug: Arc::clone(&plugs[2]),
+            certified: Arc::new(Mutex::new(CertifiedRows::new(SNAPSHOT_ROWS))),
+            certification_enabled: Arc::new(AtomicBool::new(false)),
+            scope_known: Arc::new(AtomicBool::new(false)),
+            active: Arc::default(),
         };
         {
             let (endpoint, feed, stop, filter, plug) = (
@@ -906,10 +1155,17 @@ fn watch_scope(
             // the flow stream's first reload.
             if last.as_ref().is_none_or(|before| *before != now) {
                 filter.restart.store(true, Ordering::Relaxed);
+                lock(&filter.certified).invalidate();
                 filter.plug.kick();
                 filter.page_plug.kick();
             }
+            filter.scope_known.store(true, Ordering::Release);
             last = Some(now);
+        } else {
+            // We cannot certify that the scope context is still current.
+            filter.scope_known.store(false, Ordering::Release);
+            lock(&filter.certified).invalidate();
+            last = None;
         }
         // Sleep in small steps, so detaching does not wait a whole poll.
         let mut slept = Duration::ZERO;
@@ -925,7 +1181,7 @@ const PENDING_MAX: usize = 100_000;
 const LOOKUP_BATCH: usize = 64;
 static NEXT_FENCE: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct PendingChanges {
     loading: bool,
     invalid: bool,
@@ -944,7 +1200,7 @@ impl PendingChanges {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct ChangeState {
     pending: Mutex<PendingChanges>,
     changed: Condvar,
@@ -966,6 +1222,7 @@ fn load_pages(
     let mut after: Option<String> = None;
     let mut page_limit = teapot_api::commands::flows::MAX_LIST_LIMIT;
     let terms = filter.terms();
+    let mut complete = terms.is_empty();
     feed.set_loading(Some(0));
     loop {
         if lock(&shared.pending).invalid
@@ -999,6 +1256,14 @@ fn load_pages(
             Err(error) => return Err(error),
         };
         feed.snapshot_page(conn.max_frame_bytes());
+        if envelope
+            .advice
+            .iter()
+            .any(|a| matches!(a.kind.as_ref(), "scan-stopped" | "unreadable-flows"))
+        {
+            complete = false;
+        }
+        let next_after = next_page_after(&envelope)?;
         let listed: FlowsListed = serde_json::from_value(envelope.value)
             .map_err(|e| CommandError::system("malformed-reply", format!("flows list: {e}")))?;
         let FlowsListed::Rows(mut page) = listed else {
@@ -1007,15 +1272,16 @@ fn load_pages(
                 "flows list did not return rows",
             ));
         };
-        page.truncate(100_000 - rows.len());
+        if page.len() > SNAPSHOT_ROWS - rows.len() {
+            complete = false;
+        }
+        page.truncate(SNAPSHOT_ROWS - rows.len());
         rows.append(&mut page);
         feed.set_loading(Some(rows.len()));
-        after = envelope
-            .advice
-            .iter()
-            .find(|a| a.kind == "next-page")
-            .and_then(|a| a.message.strip_prefix("after "))
-            .map(str::to_owned);
+        after = next_after;
+        if rows.len() == SNAPSHOT_ROWS && after.is_some() {
+            complete = false;
+        }
         if after.is_none() || rows.len() == 100_000 {
             break;
         }
@@ -1025,7 +1291,16 @@ fn load_pages(
     if state.invalid || filter.restart.load(Ordering::Relaxed) || feed.is_closed() {
         return Ok(());
     }
-    feed.replace(rows);
+    let rows: Vec<_> = rows.into_iter().map(Arc::new).collect();
+    if filter.certification_enabled.load(Ordering::Acquire) {
+        let mut certified = lock(&filter.certified);
+        if filter.restart.load(Ordering::Relaxed) || !filter.scope_known.load(Ordering::Acquire) {
+            certified.invalidate();
+        } else {
+            certified.begin(&rows, complete);
+        }
+    }
+    feed.replace_rows(rows);
     let fence = format!(
         "{}-{}",
         std::process::id(),
@@ -1048,10 +1323,17 @@ fn load_pages(
         }
         if state.loading && state.ready_through_fence() {
             state.loading = false;
+            if state.rows.is_empty() && filter.certification_enabled.load(Ordering::Acquire) {
+                lock(&filter.certified).settle();
+            }
             feed.set_loading(None);
             shared.changed.notify_all();
         }
         if state.rows.is_empty() {
+            if !state.loading && filter.certification_enabled.load(Ordering::Acquire) {
+                lock(&filter.certified).settle();
+                shared.changed.notify_all();
+            }
             let (next, _) = shared
                 .changed
                 .wait_timeout(state, Duration::from_millis(50))
@@ -1128,7 +1410,12 @@ fn load_pages(
         if state.invalid || filter.restart.load(Ordering::Relaxed) || feed.is_closed() {
             return Ok(());
         }
-        feed.apply_changes(&ids, rows);
+        let rows: Vec<_> = rows.into_iter().map(Arc::new).collect();
+        if filter.certification_enabled.load(Ordering::Acquire) {
+            lock(&filter.certified).apply(&ids, &rows);
+        }
+        feed.apply_change_rows(&ids, rows);
+        shared.changed.notify_all();
         drop(state);
     }
 }
@@ -1172,6 +1459,9 @@ impl ItemSink for ChangeFollow {
             }
             Ok(TailItem::Change { seq, flow }) => {
                 let mut state = lock(&self.state.pending);
+                if self.filter.certification_enabled.load(Ordering::Acquire) {
+                    lock(&self.filter.certified).changed();
+                }
                 if seq < state.watermark || seq < state.last_seq || state.invalid {
                     return Err(StreamClosed);
                 }
@@ -1207,6 +1497,7 @@ impl ItemSink for ChangeFollow {
                 }
             }
             Ok(TailItem::Gap(_)) => {
+                lock(&self.filter.certified).invalidate();
                 self.feed.source_gap();
                 lock(&self.state.pending).invalid = true;
                 self.state.changed.notify_all();
@@ -1215,6 +1506,7 @@ impl ItemSink for ChangeFollow {
             }
             Ok(TailItem::Intercept(_)) => self.feed.notice_intercept(),
             _ => {
+                lock(&self.filter.certified).invalidate();
                 lock(&self.state.pending).invalid = true;
                 self.state.changed.notify_all();
                 return Err(StreamClosed);
@@ -1230,9 +1522,12 @@ fn follow(endpoint: &Endpoint, feed: &Feed, stop: &Arc<AtomicBool>, filter: &Tai
     let snapshot = SocketSnapshot::filtered(endpoint.clone(), filter.clone());
     let mut warned = false;
     while !stop.load(Ordering::Relaxed) && !feed.is_closed() {
+        lock(&filter.certified).invalidate();
         feed.set_loading(Some(0));
         filter.restart.store(false, Ordering::Relaxed);
-        match follow_once(endpoint, feed, &snapshot, &filter.plug) {
+        let result = follow_once(endpoint, feed, &snapshot, &filter.plug);
+        lock(&filter.certified).invalidate();
+        match result {
             Ok(()) => warned = false,
             Err(e) => {
                 if !warned {
@@ -1293,11 +1588,13 @@ fn follow_once(
     let args =
         serde_json::to_value(&args).map_err(|e| CommandError::system("internal", e.to_string()))?;
     let state = Arc::new(ChangeState::default());
+    *lock(&filter.active) = Some(Arc::clone(&state));
     let gap_state = Arc::clone(&state);
     let gap_filter = filter.clone();
     let gap_feed = feed.clone();
     let mut on_gap = move |_dropped: u64| {
         gap_feed.source_gap();
+        lock(&gap_filter.certified).invalidate();
         lock(&gap_state.pending).invalid = true;
         gap_state.changed.notify_all();
         gap_filter.page_plug.kick();
@@ -1317,6 +1614,8 @@ fn follow_once(
         &mut sink,
         &mut on_gap,
     );
+    lock(&filter.certified).invalidate();
+    *lock(&filter.active) = None;
     lock(&state.pending).invalid = true;
     state.changed.notify_all();
     filter.page_plug.kick();
@@ -1460,6 +1759,15 @@ mod tests {
         let advice = after.map_or_else(Vec::new, |cursor| {
             vec![json!({"level":"info", "type":"next-page", "message":format!("after {cursor}")})]
         });
+        fake_done_with_advice(stream, request, rows, &advice);
+    }
+
+    fn fake_done_with_advice(
+        stream: &mut UnixStream,
+        request: &RequestFrame,
+        rows: &[FlowRow],
+        advice: &[Value],
+    ) {
         let frame = ServerFrame::Done {
             id: request.id,
             exit: Exit::Success,
@@ -1523,6 +1831,10 @@ mod tests {
                 restart: Arc::default(),
                 plug: Arc::default(),
                 page_plug: Arc::default(),
+                certified: Arc::new(Mutex::new(CertifiedRows::new(SNAPSHOT_ROWS))),
+                certification_enabled: Arc::new(AtomicBool::new(true)),
+                scope_known: Arc::new(AtomicBool::new(true)),
+                active: Arc::default(),
             },
             feed,
             state,
@@ -1539,6 +1851,86 @@ mod tests {
             TailItem::Intercept(notice) => *notice.row.expect("row"),
             _ => panic!("intercept"),
         }
+    }
+
+    #[test]
+    fn certified_rows_require_fence_and_invalidate_tickets_before_changes() {
+        let mut cache = CertifiedRows::new(2);
+        cache.enable();
+        cache.begin(&[Arc::new(paused_row(1)), Arc::new(paused_row(2))], true);
+        assert!(cache.ticket().is_none());
+        cache.settle();
+        let ticket = cache.ticket().expect("complete fenced snapshot");
+        assert!(cache.valid(&ticket));
+        cache.changed();
+        assert!(!cache.valid(&ticket));
+        assert!(cache.ticket().is_none());
+        cache.apply(&[1, 2], &[Arc::new(paused_row(2))]);
+        cache.settle();
+        let next = cache.ticket().expect("reconciled deletion");
+        assert_eq!(next.rows.iter().map(|row| row.id).collect::<Vec<_>>(), [2]);
+        assert!(!cache.valid(&ticket));
+    }
+
+    #[test]
+    fn certified_rows_refuse_incomplete_duplicates_and_overflow() {
+        let mut cache = CertifiedRows::new(2);
+        cache.enable();
+        cache.begin(&[Arc::new(paused_row(1))], false);
+        cache.settle();
+        assert!(cache.ticket().is_none());
+        cache.begin(&[Arc::new(paused_row(1)), Arc::new(paused_row(1))], true);
+        cache.settle();
+        assert!(cache.ticket().is_none());
+        cache.begin(&[Arc::new(paused_row(1)), Arc::new(paused_row(2))], true);
+        cache.settle();
+        let old = cache.ticket().expect("exact capacity");
+        cache.changed();
+        cache.apply(&[3], &[Arc::new(paused_row(3))]);
+        cache.settle();
+        assert!(cache.ticket().is_none());
+        assert!(!cache.valid(&old));
+    }
+
+    #[test]
+    fn certified_rows_reject_foreign_tickets_and_unrequested_lookup_rows() {
+        let mut first = CertifiedRows::new(2);
+        let mut second = CertifiedRows::new(2);
+        for cache in [&mut first, &mut second] {
+            cache.enable();
+            cache.begin(&[Arc::new(paused_row(1))], true);
+            cache.settle();
+        }
+        let ticket = first.ticket().expect("first source");
+        assert!(!second.valid(&ticket));
+        first.changed();
+        first.apply(&[1], &[Arc::new(paused_row(2))]);
+        first.settle();
+        assert!(first.ticket().is_none());
+    }
+
+    #[test]
+    fn filter_switch_and_stream_change_invalidate_source_ticket() {
+        let (_bridge, feed) = Bridge::new(10);
+        let state = Arc::new(ChangeState::default());
+        let mut sink = change_sink(feed, state);
+        {
+            let mut cache = lock(&sink.filter.certified);
+            cache.enable();
+            cache.begin(&[Arc::new(paused_row(1))], true);
+            cache.settle();
+        }
+        let old = lock(&sink.filter.certified).ticket().expect("ticket");
+        sink.send(changed(0, 1)).expect("change");
+        assert!(!lock(&sink.filter.certified).valid(&old));
+        {
+            let mut cache = lock(&sink.filter.certified);
+            cache.apply(&[1], &[Arc::new(paused_row(1))]);
+            cache.settle();
+        }
+        let current = lock(&sink.filter.certified).ticket().expect("ticket");
+        sink.filter.set(Some("method:GET".into()));
+        assert!(!lock(&sink.filter.certified).valid(&current));
     }
 
     #[test]
@@ -1601,6 +1993,13 @@ mod tests {
         assert!(lock(&state.pending).invalid);
         let other = Arc::new(ChangeState::default());
         let mut sink = change_sink(feed, Arc::clone(&other));
+        {
+            let mut cache = lock(&sink.filter.certified);
+            cache.enable();
+            cache.begin(&[Arc::new(paused_row(1))], true);
+            cache.settle();
+        }
+        let ticket = lock(&sink.filter.certified).ticket().expect("ticket");
         let gap = TailItem::Gap(teapot_api::commands::flows::TailGap {
             missed: 1,
             first: None,
@@ -1609,6 +2008,7 @@ mod tests {
         });
         assert!(sink.send(serde_json::to_value(gap).expect("gap")).is_err());
         assert!(lock(&other.pending).invalid);
+        assert!(!lock(&sink.filter.certified).valid(&ticket));
     }
 
     #[test]
@@ -1835,6 +2235,7 @@ mod tests {
             pending.last_seq = 10;
         }
         let mut sink = change_sink(feed.clone(), Arc::clone(&state));
+        lock(&sink.filter.certified).enable();
         let (endpoint, filter, worker_state) =
             (fake_endpoint(path), sink.filter.clone(), Arc::clone(&state));
         let worker_feed = feed;
@@ -1867,6 +2268,17 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(1, "complete"), (3, "intercepted")]
         );
+        let ticket = lock(&sink.filter.certified)
+            .ticket()
+            .expect("fenced certificate");
+        assert_eq!(
+            ticket
+                .rows
+                .iter()
+                .map(|r| (r.id, r.state.as_str()))
+                .collect::<Vec<_>>(),
+            [(1, "complete"), (3, "intercepted")]
+        );
         lock(&state.pending).invalid = true;
         state.changed.notify_all();
         worker.join().expect("worker").expect("load");
@@ -1891,6 +2303,53 @@ mod tests {
         assert!(load_pages(&fake_endpoint(path), &feed, &sink.filter, &state).is_err());
         assert_eq!(bridge.rows().iter().map(|r| r.id).collect::<Vec<_>>(), [9]);
         server.join().expect("server");
+    }
+
+    #[test]
+    fn malformed_or_ambiguous_pagination_cannot_publish_or_certify() {
+        let cases = [
+            vec![json!({
+                "level": "info",
+                "type": "next-page",
+                "message": "continue at 1"
+            })],
+            vec![json!({
+                "level": "info",
+                "type": "next-page",
+                "message": "after "
+            })],
+            vec![
+                json!({"level":"info", "type":"next-page", "message":"after 1"}),
+                json!({"level":"info", "type":"next-page", "message":"after 2"}),
+            ],
+        ];
+        for advice in cases {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let path = tmp.path().join("engine.sock");
+            let listener = UnixListener::bind(&path).expect("listen");
+            let server = thread::spawn(move || {
+                let (mut page, request) = fake_request(&listener);
+                fake_done_with_advice(&mut page, &request, &[paused_row(1)], &advice);
+            });
+            let (bridge, feed) = Bridge::new(10);
+            feed.replace(vec![paused_row(9)]);
+            let state = ChangeState::default();
+            let sink = change_sink(feed.clone(), Arc::new(ChangeState::default()));
+            lock(&sink.filter.certified).enable();
+            let error = load_pages(&fake_endpoint(path), &feed, &sink.filter, &state)
+                .expect_err("bad pagination must fail closed");
+            assert_eq!(error.reason(), "malformed-reply");
+            assert_eq!(
+                bridge.rows().iter().map(|row| row.id).collect::<Vec<_>>(),
+                [9],
+                "a partial page was published"
+            );
+            assert!(
+                lock(&sink.filter.certified).ticket().is_none(),
+                "a partial page was certified"
+            );
+            server.join().expect("server");
+        }
     }
 
     #[test]

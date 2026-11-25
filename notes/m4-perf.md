@@ -131,24 +131,36 @@ to 300 %, so time cannot resolve a change of this size here (as in bn-26qc's
 runs). The counts above are the result; a quiet-machine run should show
 five-unmatched at no-script.
 
-To repeat (from the repository root; `oha` on PATH; the script is
-[`m4-perf/ab.sh`](m4-perf/ab.sh)):
+To repeat from the repository root with `oha` on PATH, build each revision
+with its target for `lua_bench`. Use `lab` on revisions before bn-9ipr and
+`lab_scripts` on revisions with the split.
 
 ```sh
-# the two binaries: build the "before" commit, copy, build the "after" one, copy
 mkdir -p target/scratch/m4-perf/bin
-cargo test -p teapot-engine --release --locked --test lab --no-run   # prints the lab binary path
-cp <lab binary> target/scratch/m4-perf/bin/lab-before                 # then the same as lab-after
+# Build on each revision with the corresponding side and target.
+side=after # use before for the baseline revision
+bench_target=lab
+if test -f crates/teapot-engine/tests/lab_scripts.rs; then
+  bench_target=lab_scripts
+fi
+cargo test -p teapot-engine --release --locked --test "$bench_target" --no-run
+cp path/to/executable-printed-by-cargo "target/scratch/m4-perf/bin/lab-$side"
+# Keep both copies in the same bin directory.
+
 # 6 interleaved pairs; logs in target/scratch/m4-perf/ab/
-notes/m4-perf/ab.sh 6
+env -u NO_COLOR notes/m4-perf/ab.sh 6
 # or the whole benchmark on one build
 just lua-bench
 ```
 
+The A/B script checks that both executables contain exactly the ignored
+`lua_bench::proxied_requests` test. Every run must print a measurement row.
+[`ab.sh`](m4-perf/ab.sh)
+
 `LUA_BENCH_ONLY` takes a comma-separated list (bn-2476). The counts:
 `cargo test -p teapot-core --lib flow::connection filter::eval`,
 `cargo test -p teapot-lua --lib api::on`,
-`cargo test -p teapot-engine --test lab lua_stage::`.
+`cargo test -p teapot-engine --test lab_scripts lua_stage::`.
 
 ## B. Discovery queries
 

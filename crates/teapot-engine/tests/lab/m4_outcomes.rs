@@ -468,7 +468,7 @@ impl Store {
     fn start() -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = ProjectDir::new(tmp.path());
-        let acquired = dir.acquire("outcomes-test").expect("acquire");
+        let acquired = crate::store_fixture::acquire_empty(&dir, "outcomes-test");
         let supervisor = CaptureSupervisor::start(
             SupervisorParts {
                 dir: dir.clone(),

@@ -5,7 +5,7 @@
 //! Run (release, the machine as quiet as it gets; `just lua-bench` does it):
 //!
 //! ```sh
-//! cargo test -p teapot-engine --release --test lab lua_bench -- --ignored --nocapture --test-threads=1
+//! cargo test -p teapot-engine --release --test lab_scripts lua_bench -- --ignored --nocapture --test-threads=1
 //! ```
 //!
 //! Two measurements, both on the real asupersync runtime and the real Lua

@@ -32,7 +32,7 @@ use teapot_core::dirs::Env;
 use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
 use teapot_store::project::ProjectDir;
 use teapot_tui::app::App;
-use teapot_tui::app::attach::{Attachment, Endpoint};
+use teapot_tui::app::attach::{Attachment, CertifiedSource, Endpoint};
 use teapot_tui::app::client::{Call, CommandClient as _, SharedClient};
 use teapot_tui::bridge::Bridge;
 use teapot_tui::render_backend::{Event, Key, KeyCode, LogBuffer, Simulator};
@@ -537,10 +537,199 @@ fn a_refused_connect_reaches_an_already_attached_view() {
     drop(attached);
 }
 
+#[test]
+fn certified_source_tracks_a_real_fenced_stream_and_filter_changes() {
+    let tmp = tempfile::tempdir().expect("project");
+    let engine = Running::start(tmp.path());
+    let (mut bridge, feed) = Bridge::new(100_000);
+    let attached = Attachment::start(engine.endpoint(), feed).expect("attach");
+    let filter = attached.tail_filter();
+    filter.enable_certified_rows();
+    let cache = filter.certified_rows();
+    until("fenced empty certificate", || {
+        bridge.on_dirty();
+        cache.lock().expect("cache").ticket().is_some()
+    });
+    let before = cache.lock().expect("cache").ticket().expect("ticket");
+    assert_eq!(before.rows.len(), 0);
+    let (addr, origin_thread) = origin(1);
+    engine.get(addr, "/certificate");
+    origin_thread.join().expect("origin");
+    until("change reconciled in certificate", || {
+        bridge.on_dirty();
+        cache
+            .lock()
+            .expect("cache")
+            .ticket()
+            .is_some_and(|t| t.rows.len() == 1)
+    });
+    assert!(!cache.lock().expect("cache").valid(&before));
+    let current = cache.lock().expect("cache").ticket().expect("ticket");
+    filter.set(Some("method:GET".into()));
+    assert!(!cache.lock().expect("cache").valid(&current));
+    drop(attached);
+}
+
+#[test]
+fn independent_source_survives_display_filter_transitions_and_guards_publication() {
+    use std::sync::Mutex;
+    let tmp = tempfile::tempdir().expect("project");
+    let engine = Running::start(tmp.path());
+    let source = CertifiedSource::start(engine.endpoint()).expect("source");
+    assert!(source.fenced_ticket(Duration::ZERO).is_none());
+    let (mut bridge, feed) = Bridge::new(100_000);
+    let attached = Attachment::start(engine.endpoint(), feed).expect("attach");
+    until("source ready", || source.fenced_ticket(HANG).is_some());
+    let before = source.fenced_ticket(HANG).expect("empty source");
+    let generation = Mutex::new(0);
+    *generation.lock().expect("generation") = 1;
+    attached.tail_filter().set(Some("method:GET".into()));
+    assert!(!source.publish_if_current(&before, &generation, 0, || panic!("stale filter")));
+    let (addr, origin_thread) = origin(1);
+    engine.get(addr, "/source");
+    origin_thread.join().expect("origin");
+    until("unfiltered source tracks change", || {
+        bridge.on_dirty();
+        source
+            .fenced_ticket(HANG)
+            .is_some_and(|ticket| ticket.rows.len() == 1)
+    });
+    assert!(!source.publish_if_current(&before, &generation, 1, || panic!("stale source")));
+    let current = source.fenced_ticket(HANG).expect("current source");
+    assert!(source.publish_if_current(&current, &generation, 1, || {}));
+    attached.tail_filter().set(None);
+    assert!(source.fenced_ticket(HANG).is_some());
+    engine
+        .cli("scope.add", &json!({"target": "example.test"}))
+        .expect("scope change");
+    until("scope reset invalidates old ticket", || {
+        !source.publish_if_current(&current, &generation, 1, || {})
+    });
+    until("source recertifies after scope reset", || {
+        source.fenced_ticket(HANG).is_some()
+    });
+    drop(attached);
+}
+
+#[test]
+fn stalled_refilter_worker_does_not_block_keys_or_publish_old_generation() {
+    use std::sync::{Arc, Mutex};
+    let tmp = tempfile::tempdir().expect("project");
+    let engine = Running::start(tmp.path());
+    let source = Arc::new(CertifiedSource::start(engine.endpoint()).expect("source"));
+    until("source ready", || source.fenced_ticket(HANG).is_some());
+    let ticket = source.fenced_ticket(HANG).expect("ticket");
+    let generation = Arc::new(Mutex::new(0_u64));
+    let (entered, wait_entered) = mpsc::channel();
+    let (resume, wait_resume) = mpsc::channel();
+    let (worker_source, worker_generation) = (Arc::clone(&source), Arc::clone(&generation));
+    let worker = thread::spawn(move || {
+        entered.send(()).expect("entered");
+        wait_resume.recv_timeout(HANG).expect("resume");
+        worker_source.publish_if_current(&ticket, &worker_generation, 0, || {
+            panic!("stale publication")
+        })
+    });
+    wait_entered.recv_timeout(HANG).expect("worker entered");
+    let (bridge, _feed) = Bridge::new(10);
+    let mut sim = Simulator::new(App::new(LogBuffer::default()).with_bridge(bridge));
+    sim.key(Key::char('f'));
+    sim.type_text("host:example.test");
+    assert_eq!(sim.model().filter().text(), "host:example.test");
+    *generation.lock().expect("generation") = 1;
+    resume.send(()).expect("resume");
+    assert!(!worker.join().expect("worker"));
+}
+
+#[test]
+fn certified_method_and_host_filters_agree_with_real_store_queries() {
+    use teapot_api::commands::flows::FlowsListed;
+    use teapot_tui::bridge::certified_filter::narrow;
+    for corpus in 0_u32..3 {
+        let tmp = tempfile::tempdir().expect("project");
+        let project = ProjectDir::new(tmp.path().join("p"));
+        let acquired = project.acquire("seed-filter-parity").expect("seed project");
+        let conn = teapot_store::open::open_write(&project, &acquired.lock).expect("write project");
+        conn.execute_batch(&format!("BEGIN; WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<256), r AS (SELECT i, ((i * 1103515245 + {corpus} * 9876543) >> 16) AS v FROM n) INSERT INTO flows (id,state,origin,provenance,started_at,scheme,host,host_rev,port,method,path,status,noise) SELECT i,'complete','proxy','relayed',0,'http',CASE WHEN v%3=0 THEN 'api.example.test' WHEN v%3=1 THEN 'example.test' ELSE 'else.test' END,CASE WHEN v%3=0 THEN 'tset.elpmaxe.ipa' WHEN v%3=1 THEN 'tset.elpmaxe' ELSE 'tset.esle' END,80,CASE WHEN (v >> 2)%2=0 THEN 'GET' ELSE 'POST' END,'/seed',200,CASE WHEN (v >> 4)%5=0 THEN 'static' ELSE 'none' END FROM r; COMMIT;")).expect("seed corpus");
+        drop(conn);
+        drop(acquired);
+        let engine = Running::start(tmp.path());
+        let (mut bridge, feed) = Bridge::new(100_000);
+        let attached = Attachment::start(engine.endpoint(), feed).expect("attach");
+        let filter = attached.tail_filter();
+        filter.enable_certified_rows();
+        let cache = filter.certified_rows();
+        until("complete corpus certificate", || {
+            bridge.on_dirty();
+            cache
+                .lock()
+                .expect("cache")
+                .ticket()
+                .is_some_and(|t| t.rows.len() == 256)
+        });
+        let ticket = cache.lock().expect("cache").ticket().expect("ticket");
+        let atoms = [
+            "method:GET",
+            "method:POST",
+            "host:example.test",
+            "host:api.example.test",
+            "host:else.test",
+            "host:absent.test",
+        ];
+        let mut seed = 0x9e37_u64 ^ u64::from(corpus);
+        for _ in 0..100 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let a = atoms[usize::try_from(seed % 6).expect("index")];
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let b = atoms[usize::try_from(seed % 6).expect("index")];
+            let query = match seed % 3 {
+                0 => format!("{a} {b}"),
+                1 => format!("({a} or {b})"),
+                _ => format!("{a} -{b}"),
+            };
+            let query = if seed & 1 == 0 {
+                format!("noise:none ({query})")
+            } else {
+                query
+            };
+            let mut local: Vec<_> = narrow(&query, &ticket.rows)
+                .expect("supported")
+                .iter()
+                .map(|r| r.id)
+                .collect();
+            let response = engine
+                .cli("flows.list", &json!({"limit": 1000, "filter": [query]}))
+                .expect("query");
+            let FlowsListed::Rows(rows) = serde_json::from_value(response.value).expect("rows")
+            else {
+                panic!("rows expected")
+            };
+            let mut remote: Vec<_> = rows.iter().map(|r| r.id).collect();
+            local.sort_unstable();
+            remote.sort_unstable();
+            assert_eq!(local, remote);
+        }
+        assert!(narrow("body:secret", &ticket.rows).is_none());
+        assert!(narrow("path:/seed", &ticket.rows).is_none());
+        assert!(narrow("noise:none or host:example.test", &ticket.rows).is_none());
+        let mut unknown_host = (*ticket.rows[0]).clone();
+        unknown_host.host = None;
+        assert!(narrow("host:example.test", &[std::sync::Arc::new(unknown_host)]).is_none());
+        let mut lossy_method = (*ticket.rows[0]).clone();
+        lossy_method.method = Some("G\u{fffd}T".into());
+        assert!(narrow("method:GET", &[std::sync::Arc::new(lossy_method)]).is_none());
+        drop(attached);
+    }
+}
+
 /// Release measurement: this writes and loads 100k rows, so it is deliberately
 /// ignored in routine tests. Run explicitly with `--release --ignored`.
 #[test]
 #[ignore = "100k persisted-flow release measurement"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the measurement follows one engine lifecycle"
+)]
 fn release_attach_one_hundred_thousand_persisted_flows() {
     let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
     let tmp = tempfile::Builder::new()
@@ -549,7 +738,7 @@ fn release_attach_one_hundred_thousand_persisted_flows() {
         .expect("project on ext4");
     let runtime = tempfile::Builder::new()
         .prefix("tp-")
-        .tempdir_in("/tmp")
+        .tempdir_in(std::env::temp_dir())
         .expect("short socket directory");
     let project = ProjectDir::new(tmp.path().join("p"));
     let acquired = project.acquire("seed-100k").expect("seed project");
@@ -592,6 +781,78 @@ fn release_attach_one_hundred_thousand_persisted_flows() {
         project.root().display(),
         engine.started.control_socket.display()
     );
+    let filter = attached.tail_filter();
+    filter.enable_certified_rows();
+    let cache = filter.certified_rows();
+    until("100k certified source", || {
+        bridge.on_dirty();
+        cache
+            .lock()
+            .expect("cache")
+            .ticket()
+            .is_some_and(|ticket| ticket.rows.len() == 100_000)
+    });
+    let ticket = cache.lock().expect("cache").ticket().expect("ticket");
+    let began_narrow = Instant::now();
+    let matches = teapot_tui::bridge::certified_filter::narrow("host:example.test", &ticket.rows)
+        .expect("supported");
+    let narrow_elapsed = began_narrow.elapsed();
+    assert_eq!(matches.len(), 100_000);
+    assert!(cache.lock().expect("cache").valid(&ticket));
+    eprintln!(
+        "100k local head evaluator only: {narrow_elapsed:?} (excludes obtaining ticket and publication)"
+    );
+    let independent = CertifiedSource::start(engine.endpoint()).expect("certified source");
+    until("independent source ready", || {
+        independent
+            .fenced_ticket(Duration::from_millis(200))
+            .is_some()
+    });
+    let generation = std::sync::Mutex::new(0);
+    let began_fenced = Instant::now();
+    let fenced = independent
+        .fenced_ticket(Duration::from_secs(5))
+        .expect("fenced ticket");
+    let selected = teapot_tui::bridge::certified_filter::narrow(
+        "noise:none (host:example.test)",
+        &fenced.rows,
+    )
+    .expect("supported");
+    let mut published = 0;
+    assert!(independent.publish_if_current(&fenced, &generation, 0, || {
+        published = selected.len();
+    }));
+    eprintln!(
+        "100k fenced source plus evaluation and guarded no-op publication: {:?}",
+        began_fenced.elapsed()
+    );
+    assert_eq!(published, 100_000);
+    let (addr, origin_thread) = origin(1);
+    engine.get(addr, "/overflow");
+    origin_thread.join().expect("origin");
+    until("100001st row invalidates certificate", || {
+        bridge.on_dirty();
+        bridge.rows().iter().any(|row| row.id > 100_000)
+            && cache.lock().expect("cache").ticket().is_none()
+    });
+    assert!(!cache.lock().expect("cache").valid(&ticket));
+    until("independent overflow invalidates old source", || {
+        !independent.publish_if_current(&fenced, &generation, 0, || {})
+    });
+    assert!(
+        independent
+            .fenced_ticket(Duration::from_millis(200))
+            .is_none()
+    );
+    let pages_before_overflow_reload = bridge.stats().snapshot_pages;
+    filter.enable_certified_rows();
+    until("100001 rows cannot certify a full snapshot", || {
+        bridge.on_dirty();
+        bridge.stats().snapshot_pages >= pages_before_overflow_reload + 100
+            && bridge.loading().is_none()
+    });
+    assert!(cache.lock().expect("cache").ticket().is_none());
+    drop(independent);
     attached.tail_filter().set(Some("tag:bulk".to_owned()));
     until("empty bulk filter is ready", || {
         bridge.on_dirty();
