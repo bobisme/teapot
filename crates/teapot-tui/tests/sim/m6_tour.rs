@@ -11,7 +11,7 @@ use teapot_tui::app::client::{Call, CommandClient, SharedClient};
 use teapot_tui::render_backend::{Event, Key, LogBuffer, Simulator};
 
 #[derive(Clone, Default)]
-struct Fake(Arc<Mutex<[bool; 4]>>);
+struct Fake(Arc<Mutex<[bool; 7]>>);
 
 fn row(id: u64, parent: Option<u64>, origin: &str) -> Value {
     json!({"id":id,"state":"complete","started_at":"2026-11-20T10:00:00Z",
@@ -48,14 +48,31 @@ impl CommandClient for Fake {
                 json!([row(2, Some(1), "replay")])
             }
             "jobs.list" if call.args["kind"] == "scan" => {
+                if flags[3] {
+                    json!([{"sent": 1}])
+                } else {
+                    json!([])
+                }
+            }
+            "jobs.list" if call.args["kind"] == "authz-compare" => {
                 if flags[2] {
-                    json!([{}])
+                    json!([{"sent": 1}])
+                } else {
+                    json!([])
+                }
+            }
+            "jobs.list" if call.args["kind"] == "race" => {
+                if flags[4] {
+                    json!([{"sent": 2}])
                 } else {
                     json!([])
                 }
             }
             "findings.list" if call.args["state"] == json!(["all"]) => {
-                json!({"total":u8::from(flags[3])})
+                json!({
+                    "total": u8::from(flags[5] || flags[6]),
+                    "activity": {"shown": flags[5], "exported": flags[6]}
+                })
             }
             _ => json!({}),
         };
@@ -78,17 +95,48 @@ fn evidence_ticks_each_item_and_survives_reopen() {
     let fake = Fake::default();
     let mut sim = simulator(&fake, path.clone());
     sim.event(&Event::Tick);
-    assert_eq!(sim.model().tour().completed(), [false; 4]);
-    for index in 0..4 {
-        fake.0.lock().expect("lock")[index] = true;
+    assert_eq!(sim.model().tour().completed(), [false; 6]);
+    for index in 0..6 {
+        if index == 5 {
+            let mut flags = fake.0.lock().expect("lock");
+            flags[5] = true;
+            flags[6] = true;
+        } else {
+            fake.0.lock().expect("lock")[index] = true;
+        }
         sim.event(&Event::Tick);
-        let mut expected = [false; 4];
+        let mut expected = [false; 6];
         expected[..=index].fill(true);
         assert_eq!(sim.model().tour().completed(), expected);
     }
     drop(sim);
     let reopened = simulator(&Fake::default(), path);
-    assert_eq!(reopened.model().tour().completed(), [true; 4]);
+    assert_eq!(reopened.model().tour().completed(), [true; 6]);
+}
+
+#[test]
+fn old_four_item_progress_keeps_its_meaning() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("tour.json");
+    std::fs::write(&path, "[true,false,true,false]").expect("legacy progress");
+    let sim = simulator(&Fake::default(), path);
+    assert_eq!(
+        sim.model().tour().completed(),
+        [true, false, false, true, false, false]
+    );
+}
+
+#[test]
+fn finding_item_waits_for_both_read_and_export_actions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fake = Fake::default();
+    let mut sim = simulator(&fake, dir.path().join("tour.json"));
+    fake.0.lock().expect("lock")[5] = true;
+    sim.event(&Event::Tick);
+    assert!(!sim.model().tour().completed()[5]);
+    fake.0.lock().expect("lock")[6] = true;
+    sim.event(&Event::Tick);
+    assert!(sim.model().tour().completed()[5]);
 }
 
 #[test]

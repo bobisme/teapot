@@ -12,6 +12,10 @@ expression: body
     }
   ],
   "findings": {
+    "activity": {
+      "exported": false,
+      "shown": false
+    },
     "counts": {
       "critical": 0,
       "high": 1,

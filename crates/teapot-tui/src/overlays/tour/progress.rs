@@ -23,10 +23,10 @@ const POLL_EVERY: Duration = Duration::from_secs(2);
 struct State {
     enabled: bool,
     file: Option<PathBuf>,
-    done: [bool; 4],
+    done: [bool; 6],
     polling: bool,
     elapsed: Option<Duration>,
-    inbox: Option<[bool; 4]>,
+    inbox: Option<[bool; 6]>,
     unsaved: bool,
     every: Option<Duration>,
 }
@@ -48,7 +48,7 @@ impl TourHandle {
 
     /// Completion states in checklist order.
     #[must_use]
-    pub fn completed(&self) -> [bool; 4] {
+    pub fn completed(&self) -> [bool; 6] {
         self.lock().done
     }
 
@@ -93,7 +93,7 @@ impl App {
     }
 }
 
-fn read(path: &std::path::Path) -> Option<[bool; 4]> {
+fn read(path: &std::path::Path) -> Option<[bool; 6]> {
     use std::io::Read as _;
     let mut bytes = Vec::new();
     std::fs::File::open(path)
@@ -104,7 +104,22 @@ fn read(path: &std::path::Path) -> Option<[bool; 4]> {
     if bytes.len() > 4096 {
         return None;
     }
-    serde_json::from_slice(&bytes).ok()
+    let values: Vec<bool> = serde_json::from_slice(&bytes).ok()?;
+    match values.as_slice() {
+        current @ [_, _, _, _, _, _] => {
+            let mut done = [false; 6];
+            done.copy_from_slice(current);
+            Some(done)
+        }
+        // The four-item tour was intercept, replay, scan, finding-exists.
+        // Scan moved to slot 4. A recorded finding did not prove that it was
+        // read and exported, so the old fourth bit deliberately does not
+        // complete the new final action.
+        [intercept, replay, scan, _finding_exists] => {
+            Some([*intercept, *replay, false, *scan, false, false])
+        }
+        _ => None,
+    }
 }
 
 fn rows(value: Value) -> Option<Vec<FlowRow>> {
@@ -134,8 +149,21 @@ fn flow_page(
     Some((rows(envelope.value)?, next))
 }
 
-fn evidence(client: &SharedClient, completed: [bool; 4]) -> [bool; 4] {
-    let mut result = [false; 4];
+fn job_did_work(value: &Value, minimum_sent: u64) -> bool {
+    let rows = value
+        .as_array()
+        .or_else(|| value.get("jobs").and_then(Value::as_array));
+    rows.is_some_and(|rows| {
+        rows.iter().any(|row| {
+            row.get("sent")
+                .and_then(Value::as_u64)
+                .is_some_and(|sent| sent >= minimum_sent)
+        })
+    })
+}
+
+fn evidence(client: &SharedClient, completed: [bool; 6]) -> [bool; 6] {
+    let mut result = [false; 6];
     // An edit tag is written by the intercept pipeline; require a finished
     // flow with a response, rather than treating a held or refused flow as
     // a forwarded request.
@@ -168,30 +196,45 @@ fn evidence(client: &SharedClient, completed: [bool; 4]) -> [bool; 4] {
             after = next;
         }
     }
-    if !completed[2]
+    if !completed[3]
         && let Ok(reply) = client.call(&Call::new(
             "jobs.list",
             json!({"kind":"scan", "state":"completed", "limit":1}),
         ))
     {
-        result[2] = reply.value.as_array().is_some_and(|rows| !rows.is_empty())
-            || reply
-                .value
-                .get("jobs")
-                .and_then(Value::as_array)
-                .is_some_and(|rows| !rows.is_empty());
+        result[3] = job_did_work(&reply.value, 1);
     }
-    if !completed[3]
+    if !completed[5]
         && let Ok(reply) = client.call(&Call::new(
             "findings.list",
             json!({"state":["all"], "ungrouped":true, "limit":1}),
         ))
     {
-        result[3] = reply
+        let has_finding = reply
             .value
             .get("total")
             .and_then(Value::as_u64)
             .is_some_and(|n| n > 0);
+        let activity = reply.value.get("activity");
+        result[5] = has_finding
+            && activity
+                .and_then(|a| a.get("shown"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            && activity
+                .and_then(|a| a.get("exported"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+    }
+    for (index, kind, minimum_sent) in [(2, "authz-compare", 1), (4, "race", 2)] {
+        if !completed[index]
+            && let Ok(reply) = client.call(&Call::new(
+                "jobs.list",
+                json!({"kind":kind, "state":"completed", "limit":1}),
+            ))
+        {
+            result[index] = job_did_work(&reply.value, minimum_sent);
+        }
     }
     result
 }
@@ -248,7 +291,7 @@ pub fn refreshed(app: &mut App) -> Cmd<Msg> {
     Cmd::None
 }
 
-fn save(path: &std::path::Path, done: [bool; 4]) -> std::io::Result<()> {
+fn save(path: &std::path::Path, done: [bool; 6]) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -272,4 +315,18 @@ fn save(path: &std::path::Path, done: [bool; 4]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::job_did_work;
+    use serde_json::json;
+
+    #[test]
+    fn completed_job_must_have_sent_real_requests() {
+        assert!(!job_did_work(&json!({"jobs": [{"sent": 0}]}), 1));
+        assert!(job_did_work(&json!({"jobs": [{"sent": 1}]}), 1));
+        assert!(!job_did_work(&json!([{"sent": 1}]), 2));
+        assert!(job_did_work(&json!([{"sent": 20}]), 2));
+    }
 }

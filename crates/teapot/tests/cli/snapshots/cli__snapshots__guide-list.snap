@@ -3,7 +3,7 @@ source: crates/teapot/tests/cli/snapshots.rs
 expression: "stdout(&teapot(&[\"guide\"]))"
 ---
 topic         summary
-demo          start the loopback-only practice target and inspect what it captures
+demo          start the loopback-only practice target and work through the tour
 start         make a project, check that teapot can run here, learn the commands
 capture       trust the CA, start the engine, send traffic through it, stop it
 intercept     pause a request, read it, send it edited or drop it

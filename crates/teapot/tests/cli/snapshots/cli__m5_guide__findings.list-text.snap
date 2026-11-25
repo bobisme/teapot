@@ -2,12 +2,13 @@
 source: crates/teapot/tests/cli/m5_guide.rs
 expression: body
 ---
-counts   critical=0, high=1, info=3, low=2, medium=1
-failing  -
-grouped  true
-groups   7
-more     false
-total    7
+activity  exported=false, shown=false
+counts    critical=0, high=1, info=3, low=2, medium=1
+failing   -
+grouped   true
+groups    7
+more      false
+total     7
 id  severity
 1   info
   confidence  firm

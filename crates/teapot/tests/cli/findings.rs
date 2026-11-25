@@ -441,6 +441,34 @@ fn list_groups_duplicates_and_counts_by_severity() {
 }
 
 #[test]
+fn list_reports_successful_show_and_export_actions() {
+    let w = World::new();
+    seed_five(&w);
+
+    let (_, before) = w.json(&["findings", "list"]);
+    assert_eq!(
+        before["findings"]["activity"],
+        json!({"shown": false, "exported": false})
+    );
+
+    let (exit, shown) = w.json(&["findings", "show", "1"]);
+    assert_eq!(exit, 0, "{shown:#}");
+    let (_, after_show) = w.json(&["findings", "list"]);
+    assert_eq!(
+        after_show["findings"]["activity"],
+        json!({"shown": true, "exported": false})
+    );
+
+    let (exit, exported) = w.json(&["findings", "export"]);
+    assert_eq!(exit, 0, "{exported:#}");
+    let (_, after_export) = w.json(&["findings", "list"]);
+    assert_eq!(
+        after_export["findings"]["activity"],
+        json!({"shown": true, "exported": true})
+    );
+}
+
+#[test]
 fn list_filters_map_to_the_store_query() {
     let w = World::new();
     seed_five(&w);

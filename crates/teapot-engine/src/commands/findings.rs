@@ -39,10 +39,10 @@ use std::future::{Future, ready};
 use serde_json::{Map, Value};
 use teapot_api::commands::findings::{
     DEFAULT_LIMIT, EvidenceFlow, FindingDetail, FindingDismissed, FindingEndpoint, FindingListRow,
-    FindingPoint, FindingRepro, FindingStateChanged, FindingsDismiss, FindingsDismissArgs,
-    FindingsFix, FindingsList, FindingsListArgs, FindingsListed, FindingsReopen, FindingsShow,
-    FindingsShowArgs, FindingsStateArgs, MAX_EVIDENCE, MAX_LIMIT, MAX_REASON, MAX_STATE_REASON,
-    SeverityCounts,
+    FindingPoint, FindingRepro, FindingStateChanged, FindingsActivity, FindingsDismiss,
+    FindingsDismissArgs, FindingsFix, FindingsList, FindingsListArgs, FindingsListed,
+    FindingsReopen, FindingsShow, FindingsShowArgs, FindingsStateArgs, MAX_EVIDENCE, MAX_LIMIT,
+    MAX_REASON, MAX_STATE_REASON, SeverityCounts,
 };
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply};
 use teapot_core::filter::error::nearest;
@@ -671,6 +671,11 @@ pub fn list_reply(
 
     let cursor = rows.last().map(|r| r.id);
     let first = rows.first().cloned();
+    let activity = FindingsActivity {
+        shown: teapot_store::audit::succeeded(conn, "findings.show").map_err(|e| sql_error(&e))?,
+        exported: teapot_store::audit::succeeded(conn, "findings.export")
+            .map_err(|e| sql_error(&e))?,
+    };
     let mut reply = Reply::new(FindingsListed {
         grouped: !args.ungrouped,
         total,
@@ -678,6 +683,7 @@ pub fn list_reply(
         counts,
         failing,
         more,
+        activity,
         rows,
     });
     for note in notes {

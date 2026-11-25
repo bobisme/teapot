@@ -8,8 +8,9 @@
 //! its owner, reference, window and digest, or says `unbound`, and the
 //! `[report] operator`. `-o` writes the file mode 0600.
 //!
-//! Read-only: it changes nothing in the project, so it is neither audited nor
-//! in the policy lock's table; it works with no engine running.
+//! Report contents are read-only. A successful export adds a project-local
+//! audit row without report contents, so the demo tour can observe the action;
+//! it works with no engine running.
 //!
 //! Owner: bn-2zjr (M5, notes/m5-layout.md). Handler:
 //! `teapot_engine::commands::findings_export`.
@@ -146,9 +147,13 @@ impl Command for FindingsExport {
          --output the file is created mode 0600 (a regular file there is replaced, as \
          `flows export` does) and only appears when the export is whole; without it the \
          export is printed alone on standard output (escaped when that is a terminal), \
-         at most 4 MiB. Read-only; works with no engine running. A relative \
+         at most 4 MiB. The report contents are read-only; a successful export is \
+         recorded in the project's audit log without report contents. It works with no \
+         engine running. A relative \
          --output is relative to where you run teapot, also when an engine writes it.",
     )
+    .mutating()
+    .offline()
     .args(&[
         ArgHint::flag("as").value_name("json|sarif|markdown"),
         ArgHint::flag("severity").value_name("SEVERITY"),
