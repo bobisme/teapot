@@ -2,8 +2,8 @@
 //!
 //! Owner: bn-1qi.
 //!
-//! At a terminal, `teapot` with no arguments will open the TUI with the proxy
-//! running (M2); until then it prints [`TUI_NOTICE`]. Off a terminal (an agent,
+//! At a terminal, `teapot` with no arguments opens the TUI. The front-end
+//! fallback prints [`TUI_NOTICE`]. Off a terminal (an agent,
 //! a pipe) it prints [`text`]: what teapot is, how to learn the commands, the
 //! output contract and the exit codes, and the command list, all in a few
 //! hundred tokens.
@@ -12,9 +12,9 @@ use std::fmt::Write as _;
 
 use crate::cli::{Catalog, EXIT_CODES};
 
-/// The line printed at a terminal until the TUI exists.
+/// A fallback when terminal dispatch does not open the TUI.
 pub const TUI_NOTICE: &str =
-    "teapot: the TUI is not built yet (M2). Run `teapot --help` for the commands.\n";
+    "teapot: run `teapot --help` for the commands or `teapot demo` to try the TUI.\n";
 
 /// The quick start for an agent.
 #[must_use]

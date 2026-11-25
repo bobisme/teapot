@@ -8,138 +8,47 @@ server, record the traffic, and let you inspect, replay and modify it. It is
 meant to do the job of Burp Suite, ZAP or mitmproxy from a shell, and to be as
 easy for a coding agent to drive as for a person.
 
-## Status
+## Install
 
-**Pre-release.** Version 0.1.0, built from source, no packaged release yet.
-The first packaged release is the end of milestone 6. The commands and file
-formats can still change.
+teapot is pre-release; commands and file formats may change. When a release
+archive is available, download the archive for your platform and its adjacent
+`.sha256` file from [GitHub releases](https://github.com/bobisme/teapot/releases).
+Verify the checksum in the download directory, unpack the archive, and copy
+`teapot` to a directory on your PATH. Keep the included `THIRD-PARTY-NOTICES`
+with the binary. The archive's `INSTALL` file has the same instructions.
+Linux is the developed and tested platform.
 
-The work goes milestone by milestone ([notes/plan.md](notes/plan.md), section
-11). As of 2026-11-22:
+To build from source instead, install the Rust version in `rust-toolchain.toml`
+and run `cargo install --path crates/teapot --locked`. The release build and
+`just install` include the optional impersonation backend; a default Cargo
+build does not. See [packaging](docs/packaging.md).
 
-- **M0 Spikes and skeleton: done.** [Record](notes/m0-spikes.md).
-- **M1 Capture: done.** [Record](notes/m1-exit.md).
-- **M2 Manipulate: done.** [Record](notes/m2-exit.md).
-- **M3 Extend (Lua): done.** [Record](notes/m3-exit.md).
-- **M4 Sessions and discovery: done.** [Record](notes/m4-exit.md).
-- **M5 Find (scanner, fuzzer, findings): next.** Planned in
-  [notes/m5-plan-fixes.md](notes/m5-plan-fixes.md).
-- **M6 Harden and widen (HTTP/2, packaging): not started.**
+## Five-minute start
 
-Each finished milestone has a record in `notes/` that lists its exit criteria
-and the test or recorded session that shows each one.
+Run `teapot demo` in a terminal. It starts a bundled practice app on loopback,
+opens the TUI, and presents a tour of capture, editing, replay and findings.
+Follow the checklist in the TUI; Escape closes it, and the command palette can
+reopen it. The demo keeps its project after exit. The loopback target cannot be
+protected by playpen's network enforcement, so use it as a local practice
+fixture. For a headless tour and exact commands, run `teapot guide demo`.
 
-### What works today
+For an authorized real target, begin with `teapot doctor` and
+`teapot guide start`. A Chromium-based browser is needed for browser launch and
+browser crawl. Only test systems you are allowed to test.
 
-Everything in this list is on `main` and covered by tests that run in CI.
+## Guides
 
-Capture (M1):
+- [Capture and intercept](docs/capture.md), including scope, passes and enforcement
+- [Sessions, macros, authorization and crawl](docs/sessions.md)
+- [Scan, findings, leads, fuzz and race](docs/testing.md)
+- [HTTP/2, WebSocket, SOCKS5 and bot protection](docs/protocols.md)
+- [Lua scripts, agents and troubleshooting](docs/automation.md)
 
-- An HTTP/1.1 proxy with TLS interception through its own CA (`teapot ca`),
-  streaming responses and server-sent events, and WebSocket relay.
-- `teapot browser` starts an installed Chromium, Chrome, Brave or Edge that
-  already uses the proxy and trusts the CA. `teapot run -- <command>` does the
-  same for one command.
-- Flows are stored in a project directory (`.teapot/`). `flows list`, `show`,
-  `tail`, `diff`, `export` (HAR, curl, HTTPie, raw) and `import` (HAR), with a
-  filter language shared by the CLI and the TUI.
-- Listener modes: regular, reverse (`--mode reverse:https://host`) and through
-  an upstream proxy (`--mode upstream:http://host:3128`).
-- `teapot doctor`, `projects backup` and `projects verify`. A project survives
-  the engine being killed in the middle of a capture.
+The CLI is the current reference: `teapot --help` lists commands,
+`teapot <command> --help` describes one, `teapot guide` lists task recipes,
+and `teapot schema <command>` gives its JSON schema.
 
-Manipulate (M2):
-
-- Scope (`teapot scope`), intercept with rules (`teapot intercept`), match and
-  replace rules (`teapot rules`), `flows replay`, `requests send`,
-  `decode` and `encode`.
-- The TUI: run `teapot` at a terminal. Flow table, message view, filter bar
-  with completion, command palette, request editor, intercept editor, diff,
-  mouse support.
-
-Extend (M3):
-
-- Lua scripts: hooks on request and response headers and bodies, commands
-  defined in Lua that appear in the CLI and the palette, `t.http.send`,
-  `t.flows`, `t.store`, `t.scope` and `teapot lua eval`. A project script runs
-  only after a person trusts it by digest (`teapot scripts trust`).
-- Scope suggestions and noise classification.
-
-Sessions and discovery (M4):
-
-- Jobs with budgets and `teapot jobs list|stop`. Each job's traffic goes
-  through a listener of its own, checked against scope and the pass.
-- A site map and a parameter inventory built from captured traffic:
-  `teapot sitemap show`, `teapot params list` (sensitive values masked unless
-  `--values`), and a Sitemap view in the TUI.
-- `teapot sessions create|capture|check|use|list|show|set|remove` manages the
-  cookies and credentials for one identity. Cookies follow cookie matching
-  rules. Extra headers, CSRF tokens, and macro secrets go to the origins the
-  session names. Commands that send accept `--session NAME|anon|none`.
-  Sessions support logged-out detection and CSRF token refresh.
-  The bundled Public Suffix List limits domain cookies and wildcard origins
-  to one registrable domain. Unlisted suffixes require exact hosts, with
-  `.test` and `.example` reserved for local fixtures. On upgrade, sessions
-  keep valid origins and cookies, and drop broad wildcards and domain cookies
-  whose older records cannot establish a safe scope. To restore access,
-  set specific session origins and sign in again.
-- Macros: multi-step sequences in TOML that refer to credentials by name and
-  never contain them. `teapot macros record|stop|create|check|run|verify`, and
-  `flows replay --macro NAME --step N` to test one step with fresh values in
-  the steps before it.
-- Challenge pages (bot protection) are recognised and never mistaken for an
-  application answer; a job stops sending to a host after three in a row.
-- `teapot crawl start|status|stop`: an HTTP crawl, and a browser crawl in a
-  sandboxed headless Chromium for single-page applications (the mode is
-  guessed from the first page and said). Logout and delete links are avoided;
-  a page script's request to a host out of scope is refused.
-- `teapot authz compare` and `authz matrix`: replay requests as other sessions
-  and anonymously, and mark where another user got the same answer.
-- Re-login when a session expires in the middle of an HTTP crawl, and one
-  retry of a GET whose outcome is unknown. A request that may have acted and
-  got no answer is recorded as outcome unknown and never sent again.
-- The TUI's Sessions view (sessions, the authorization matrix, macros) and
-  the session and running jobs in its header.
-
-Known limits of M4: the browser crawl authenticates with cookies only and
-does not log in again; a pass that lists loopback addresses runs unenforced.
-
-### Not built yet
-
-- The scanner, the fuzzer, findings and leads (M5).
-- HTTP/2, WebSocket interception and editing, SOCKS5, packaged binaries (M6).
-
-Known limits today: HTTP/1.1 only. Developed and tested on Linux; nothing else
-is tested yet.
-
-## Build and try it
-
-You need the Rust toolchain (the version is pinned in `rust-toolchain.toml`)
-and, for `teapot browser`, a Chromium-based browser.
-
-```sh
-cargo install --path crates/teapot --locked    # or: just install
-teapot doctor            # checks the installation; every failed check names its fix
-teapot projects init     # makes a .teapot directory here
-teapot proxy start --detach --listen 127.0.0.1:8080
-teapot browser https://app.example.test/
-teapot flows list
-teapot                   # the TUI
-teapot proxy stop
-```
-
-teapot teaches its own use:
-
-- `teapot --help` lists every command; `teapot <command> --help` has
-  arguments, examples and an agent workflow.
-- `teapot guide` lists task recipes (`start`, `capture`, `intercept`, `replay`,
-  `scripts`, `sessions`, `macros` and others); `teapot guide capture` prints one.
-- `teapot schema <command>` prints the JSON schema of a command's arguments
-  and result.
-
-Only test systems you are allowed to test.
-
-### HTTP/1 wire fidelity
+## HTTP/1 wire fidelity
 
 Normal HTTP/1 forwarding and parsed replay serialize each head, including
 unedited heads. The writer trims leading and trailing spaces and tabs from
@@ -163,16 +72,16 @@ clearance-bound flows are ineligible for exact stored replay.
 
 ## What keeps it inside the lines
 
-- **Scope.** teapot sends or edits a request only toward a host in scope. A
-  refusal exits with code 4 and prints the exact command that would allow it.
+- **Scope.** teapot checks requests it originates or edits against scope. A
+  refusal exits with code 4 and prints the command that would allow it.
 - **Pass.** An engagement can be bound to a
   [hallpass](https://github.com/bobisme/hallpass) pass: the addresses, the time
   window and the request ceilings the owner approved. Everything teapot
   originates is checked against it. Without a pass teapot says it is unbound.
-- **Enforcement.** On Linux, with a pass attached, the engine runs under
-  [playpen](https://github.com/bobisme/playpen), so the kernel refuses what the
-  pass does not allow, including traffic from the browser and from child
-  commands. `--no-enforce` opts out.
+- **Enforcement.** On Linux, an enforceable attached pass runs the engine under
+  [playpen](https://github.com/bobisme/playpen), which restricts network access
+  for the engine, browser and child commands. Loopback passes cannot be enforced;
+  `--no-enforce` opts out. Check the reported enforcement state.
 - **Stop.** `teapot stop` halts every job and all traffic teapot originates.
 - **Credentials.** Session credentials stay in the project database. Macro
   files, command output, logs and the audit log carry names and sizes, not
