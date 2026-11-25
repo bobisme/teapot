@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use asupersync::Cx;
 use asupersync::io::{AsyncReadExt, AsyncWriteExt};
@@ -668,10 +668,12 @@ fn start_held_job(engine: &Arc<teapot_engine::engine::EngineCtx>) -> u64 {
                 )
                 .await
                 .expect("start");
+            let mut hold = job
+                .spawn(|cx| async move { cx.cancelled().await })
+                .expect("hold in the job region");
             let _ = tx.send(job.id().0);
-            while job.ending().is_none() {
-                sleep(cx.now(), Duration::from_millis(20)).await;
-            }
+            // The stop sets the job's end before cancelling this region.
+            let _ = hold.join(&cx).await;
             drop(job);
         })
         .expect("spawn");
@@ -686,20 +688,6 @@ fn row(project: &Path, id: u64) -> teapot_store::jobs::JobRow {
         .expect("row")
 }
 
-/// Waits (a 30 s hang guard) for the job row of `id` to be committed.
-fn wait_for_row(project: &Path, id: u64) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if let Ok(conn) = teapot_store::open::open_read(&ProjectDir::new(project))
-            && teapot_store::jobs::get(&conn, id).ok().flatten().is_some()
-        {
-            return;
-        }
-        assert!(Instant::now() < deadline, "the job row was not written");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
 #[test]
 fn proxy_status_lists_active_jobs_and_an_engine_stop_ends_them_stopped() {
     let (dir, project) = scratch();
@@ -712,7 +700,6 @@ fn proxy_status_lists_active_jobs_and_an_engine_stop_ends_them_stopped() {
     });
     let started = rx.recv_timeout(Duration::from_secs(30)).expect("started");
     let id = start_held_job(&started.engine);
-    wait_for_row(&project, id);
     let health = serde_json::to_value(started.engine.health()).expect("json");
     let active = &health["jobs"]["active"];
     assert_eq!(active[0]["id"], id, "{health}");
@@ -745,7 +732,6 @@ fn jobs_crash_child() {
         let engine = Arc::clone(&started.engine);
         std::thread::spawn(move || {
             let id = start_held_job(&engine);
-            wait_for_row(&dir.join("p"), id);
             println!("READY {id}");
             std::io::stdout().flush().expect("flush");
         });

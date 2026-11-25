@@ -8,10 +8,8 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
-use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use asupersync::Cx;
@@ -41,7 +39,7 @@ use teapot_lab::clock::LabClock;
 use teapot_lab::driver::{Lab, Run as LabRun, name_task};
 use teapot_lab::peer::Peer;
 use teapot_lab::vnet::{NetStream, VirtualNet};
-use teapot_lua::handoff::{HookOutcome, HookReply};
+use teapot_lua::handoff::HookOutcome;
 use teapot_store::backup::GcGate;
 use teapot_store::blob::BlobConfig;
 use teapot_store::budget::{CaptureHandle, CaptureSupervisor, SupervisorParts, SystemProbes};
@@ -55,7 +53,7 @@ use teapot_store::writer::WriterConfig;
 use teapot_testbed::endpoints::websocket::{encode_frame, parse_frame};
 use time::OffsetDateTime;
 
-use crate::lua_stage::{HANG_GUARD, ScriptHost};
+use crate::lua_stage::{HANG_GUARD, ScriptHost, wait_for_hook};
 
 const PROXY: &str = "127.0.0.1:8080";
 const ORIGIN: &str = "192.0.2.10:80";
@@ -287,16 +285,14 @@ fn scope(entries: &[&str]) -> ScopeSnapshot {
     ScopeSnapshot::new(scope)
 }
 
-/// Hook calls cross to a real OS thread. Freeze virtual time while waiting,
-/// as the established Lua hook lab does, so the deterministic scheduler does
-/// not race the hook deadline.
+/// Hold virtual time while the real hook thread works, with the caller's
+/// deadline registered before the thread can answer.
 struct Frozen(Arc<Lua>);
 
 impl HookService for Frozen {
     fn call<'a>(&'a self, cx: &'a Cx, request: HookRequest) -> HookFuture<'a> {
-        Box::pin(std::future::ready(wait_frozen(
-            self.0.hook().call(cx, request),
-        )))
+        let reply = wait_for_hook(&self.0, cx, request);
+        Box::pin(std::future::ready(reply))
     }
 
     fn notify(&self, request: HookRequest, done: Box<dyn FnOnce(HookOutcome) + Send>) {
@@ -311,19 +307,6 @@ impl HookService for Frozen {
             rx.recv_timeout(HANG_GUARD)
                 .expect("the hook thread never answered"),
         );
-    }
-}
-
-fn wait_frozen(call: impl Future<Output = HookReply>) -> HookReply {
-    let mut call = pin!(call);
-    let mut task = Context::from_waker(Waker::noop());
-    let began = std::time::Instant::now();
-    loop {
-        if let Poll::Ready(reply) = call.as_mut().poll(&mut task) {
-            return reply;
-        }
-        assert!(began.elapsed() < HANG_GUARD, "hook thread did not answer");
-        std::thread::sleep(Duration::from_micros(20));
     }
 }
 

@@ -1334,3 +1334,87 @@ The 30-flow integration keeps real native burn and writer pressure coverage.
 
 The `help_engine` cases keep the client's real 3 s handshake bound against a
 silent peer. The two tests already overlap.
+
+## Lua hook thread hand-offs (bn-3u59, 2026-11-25)
+
+The Lua lab runs on one OS thread, even when it simulates several workers.
+The hook state runs on a separate, real thread. The lab now holds a queued
+marker on the hook thread until the first poll of the production caller.
+That poll registers the virtual deadline. The lab releases the marker and
+blocks on the caller's wake notification while the virtual clock stays
+still. The same hand-off serves the HTTP header, HTTP body, and WebSocket
+fixtures. Deadline cases wait for the slow hook to enter a native hold,
+then let the lab clock reach the deadline while the hook remains parked.
+
+On base `b631e20a`, CPU 17 with two busy loops, the headers instruction
+case (seed 6) finished in 24 steps but recorded 857–2,651 events and 19
+fingerprints in 20 repetitions. The fifty-waiter test's recovery scenario
+(seed 32) alternated between 47 and 49 events in 20 repetitions. The old
+fixture let a reply race with the first poll, then polled again after
+every real 20 μs sleep while it waited. Both changed the trace according
+to when the OS ran the hook. The Lua stage fixture uses the lab's default
+4,096-event trace buffer again.
+
+The pinned tests each ran 100 times with two busy loops. The default
+profile and the trial with `teapot-engine` and `teapot-lua` at
+`opt-level = 1` produced these same schedules on every run.
+
+| Scenario | Seed | Steps | Trace events | Fingerprint |
+|---|---:|---:|---:|---|
+| Headers instruction limit | 6 | 24 | 47 | `1f166c78d43b9729` |
+| Headers deadline | 7 | 25 | 46 | `4b7594db9bbd4022` |
+| Slow body hook | 4 | 357 | 754 | `229d445022dccacd` |
+| Fifty flows behind one held hook | 31 | 413 | 880 | `de909663c68ecd5c` |
+| Recovery after the held hook | 32 | 24 | 47 | `1f166c78d43b9729` |
+| Stop held off the single worker | 10 | 23 | 48 | `cb94ed5cb0276bc3` |
+
+The real-engine jobs fixtures now wait for job-region cancellation and
+reuse the start row acknowledgement. Both passed 100 runs on CPU 19 with
+two busy loops. The real cross-session lead fixture also passed all 100.
+Its reported failure was fixed in bn-46z5, and its wait uses the engine's
+completion barrier.
+
+In a focused A/B run on CPU 21, two runs per profile in default, trial,
+trial, default order, the 100,000-endpoint lead case went from 2.91–3.05 s
+to 2.68–2.72 s. The 10,000-flow Lua case went from 1.10–1.11 s to
+0.66–0.68 s. The first trial build of `lab_scripts` took 152.09 s from a
+target with the default-profile artifacts. With both profiles cached, a
+timestamp-only change to `teapot-engine/src/lib.rs` took 9.45 s to rebuild
+`lab_scripts` on the default profile and 9.79 s on the trial profile.
+
+The replay onto `1efe0bdf` also uses the shared hand-off for
+`m6_ws_intercept::lua_edits_before_the_operator_rule_matches`. That fixture
+used the same real-thread poll loop. The operator rule still matches the
+post-hook message and the peer still receives the edited payload. On CPU 17
+with two busy loops, all 100 default-profile runs of seed 211 recorded 27
+steps, 50 trace events, and fingerprint `5e69319757af795f`. The header,
+slow-body, fifty-waiter, and stop fixtures also repeated their schedules
+above 100 times each with the default profile on the new base. Both jobs
+and the lead case passed 100 runs each on CPU 19 with two busy loops.
+
+The trial profile on `1efe0bdf` passed 88 focused tests. Its 100 pinned
+WebSocket runs had the same schedule as the default profile. In a focused
+A/B on CPU 21 with four runs per profile in default, trial, trial, default
+order twice, the 100,000-endpoint lead case's median went from 3.527 s to
+3.215 s. The 10,000-flow Lua case's median went from 1.240 s to 0.765 s.
+The trial build took 320.22 s from the default-profile cache with two
+Cargo build jobs.
+
+The exact patch was then replayed on `29b92383` (patch SHA-256
+`379b11902a1f4f27e62fd5cc2705e4140cd2025fa3e34151ebdf10be9959329c`).
+The complete `lab_scripts` binary ran in default, trial, trial, default order
+with two Cargo build jobs and 16 nextest processes. All four runs passed
+652/652 tests with 10 tests excluded by the ordinary nextest filter. The
+default test phases took 15.901 and 15.902 s; the trial with `teapot-engine`
+and `teapot-lua` at opt-level 1 took 15.845 and 15.830 s. A 0.064 s (0.4%)
+median difference is not a useful whole-suite speedup. The first trial build
+also took 4m15s after the default artifacts, for a 271.88 s cold trial wall
+time; the warm default wall times were 16.40 and 16.17 s and the warm trial
+was 16.30 s.
+
+Keep the existing dev profile. The deterministic hand-offs stand on their
+own, but widening opt-level 1 to the engine and Lua crates does not pay for
+its rebuild in the measured whole lab suite. The lead reserved the full
+`just check` lane for merge candidates, so this replay intentionally did not
+claim a full-gate A/B; the earlier default-profile gate on `b631e20a` is only
+historical evidence and not qualification of this tree.

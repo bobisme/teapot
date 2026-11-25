@@ -17,18 +17,18 @@
 //! the deadline at once. Cases that need a hook to answer use [`Blocking`],
 //! which waits for the reply with virtual time stopped (the thread answers
 //! in microseconds; 30 s is only a hang guard). The deadline case uses the
-//! engine's own `HookCaller` unchanged: there the clock jumping to the
-//! deadline while the hook spins is exactly what happens in real time.
+//! engine's own `HookCaller`, holding the clock until the slow hook
+//! enters. The lab then advances to the deadline while the hook is held.
 //!
 //! Owner: bn-39op. `lua_edit.rs` (bn-1plx) uses [`ScriptHost`] too.
 
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::pin::pin;
-use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, mpsc};
+use std::task::{Context, Poll, Wake, Waker};
+use std::time::{Duration, Instant};
 
 use asupersync::Cx;
 use asupersync::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -65,7 +65,8 @@ use teapot_lab::peer::{HttpPeer, Peer};
 use teapot_lab::resolver::{ScriptedResolver, Step};
 use teapot_lab::vnet::{NetStream, VirtualNet};
 use teapot_lua::access::ScriptStore;
-use teapot_lua::handoff::HookReply;
+use teapot_lua::handoff::{HookOutcome, HookReply};
+use teapot_lua::hook::Work;
 use teapot_store::backup::GcGate;
 use teapot_store::blob::BlobConfig;
 use teapot_store::budget::{CaptureHandle, CaptureSupervisor, SupervisorParts, SystemProbes};
@@ -181,24 +182,157 @@ pub struct Blocking(pub Arc<Lua>);
 
 impl HookService for Blocking {
     fn call<'a>(&'a self, cx: &'a Cx, request: HookRequest) -> HookFuture<'a> {
-        let reply = wait_frozen(self.0.hook().call(cx, request));
+        let reply = wait_for_hook(&self.0, cx, request);
         Box::pin(std::future::ready(reply))
     }
 }
 
-fn wait_frozen(call: impl Future<Output = HookReply>) -> HookReply {
+/// An item ahead of the hook call parks the OS thread. Hold it through the
+/// first poll so the caller always registers the same virtual deadline.
+/// Then let the real thread reply while the lab is still frozen.
+pub fn wait_for_hook(lua: &Lua, cx: &Cx, request: HookRequest) -> HookReply {
+    let blocker = Blocker::hold(lua);
+    wait_for_thread(lua.hook().call(cx, request), || drop(blocker), "hook reply")
+}
+
+/// Waits for a future whose pending work is on a real thread. The first
+/// poll registers for its wake before releasing the external work.
+pub fn wait_for_thread<T>(
+    call: impl Future<Output = T>,
+    release: impl FnOnce(),
+    waiting_for: &str,
+) -> T {
+    struct WakeThread(mpsc::Sender<()>);
+
+    impl Wake for WakeThread {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.send(());
+        }
+    }
+
+    let (wake, ready) = mpsc::channel();
     let mut call = pin!(call);
-    let mut poll = Context::from_waker(Waker::noop());
-    let began = std::time::Instant::now();
+    let waker = Waker::from(Arc::new(WakeThread(wake)));
+    let mut context = Context::from_waker(&waker);
+    let deadline = Instant::now() + HANG_GUARD;
+    let mut outcome = call.as_mut().poll(&mut context);
+    release();
     loop {
-        if let Poll::Ready(reply) = call.as_mut().poll(&mut poll) {
+        if let Poll::Ready(reply) = outcome {
             return reply;
         }
+        let left = deadline.saturating_duration_since(Instant::now());
+        ready.recv_timeout(left).unwrap_or_else(|error| {
+            panic!("waiting for {waiting_for}: {error}");
+        });
+        outcome = call.as_mut().poll(&mut context);
+    }
+}
+
+/// Parks the hook thread in a native work item until released or dropped.
+pub struct Blocker(Option<mpsc::Sender<()>>);
+
+impl Blocker {
+    pub fn hold(lua: &Lua) -> Self {
+        let (release, wait) = mpsc::channel();
+        let (entered, on_thread) = mpsc::channel();
+        let work: Work = Box::new(move |_, _| {
+            let _ = entered.send(());
+            let _ = wait.recv();
+        });
+        assert!(lua.hook().try_run(work).is_ok(), "the blocker was queued");
+        on_thread
+            .recv_timeout(HANG_GUARD)
+            .expect("the hook thread took the blocker");
+        Self(Some(release))
+    }
+
+    pub fn release(&mut self) {
+        self.0.take();
+    }
+}
+
+type HookEntry = Arc<Mutex<mpsc::Receiver<()>>>;
+
+/// Installs `teapot_lab_hold()` in the hook state. The hook signals when it
+/// reaches the function and stays inside it until this handle is dropped.
+pub struct HeldHook {
+    entered: HookEntry,
+    _release: mpsc::Sender<()>,
+}
+
+impl HeldHook {
+    pub fn install(lua: &Lua) -> Self {
+        let (release, wait) = mpsc::channel::<()>();
+        let (entered, entry) = mpsc::channel();
+        let (installed, ready) = mpsc::channel();
+        let work: Work = Box::new(move |state, _| {
+            let wait = Mutex::new(wait);
+            let hold = state
+                .create_function(move |_, ()| {
+                    let _ = entered.send(());
+                    let _ = wait.lock().expect("hook lock").recv();
+                    Ok(())
+                })
+                .expect("create holding function");
+            state
+                .globals()
+                .set("teapot_lab_hold", hold)
+                .expect("install");
+            let _ = installed.send(());
+        });
         assert!(
-            began.elapsed() < HANG_GUARD,
-            "the hook thread never answered"
+            lua.hook().try_run(work).is_ok(),
+            "queue function installation"
         );
-        std::thread::sleep(Duration::from_micros(20));
+        ready
+            .recv_timeout(HANG_GUARD)
+            .expect("install holding function");
+        Self {
+            entered: Arc::new(Mutex::new(entry)),
+            _release: release,
+        }
+    }
+
+    pub fn wait_entered(&self) {
+        wait_for_hook_entry(&self.entered);
+    }
+}
+
+fn wait_for_hook_entry(entry: &HookEntry) {
+    entry
+        .lock()
+        .expect("entry lock")
+        .recv_timeout(HANG_GUARD)
+        .expect("the hook entered the native hold");
+}
+
+/// A caller for one deadline case. At its first poll, block until the Lua
+/// hook enters the native hold. Later polls use the production deadline.
+struct WaitForEntry {
+    lua: Arc<Lua>,
+    entered: HookEntry,
+}
+
+impl HookService for WaitForEntry {
+    fn call<'a>(&'a self, cx: &'a Cx, request: HookRequest) -> HookFuture<'a> {
+        Box::pin(async move {
+            let mut call = pin!(self.lua.hook().call(cx, request));
+            let mut first = true;
+            poll_fn(|context| {
+                let outcome = call.as_mut().poll(context);
+                if std::mem::take(&mut first) {
+                    assert!(outcome.is_pending(), "the held hook must stay pending");
+                    wait_for_hook_entry(&self.entered);
+                }
+                outcome
+            })
+            .await
+        })
+    }
+
+    fn notify(&self, request: HookRequest, done: Box<dyn FnOnce(HookOutcome) + Send>) {
+        self.lua.hook().notify(request, done);
     }
 }
 
@@ -215,10 +349,6 @@ pub const EVENTS_IP: &str = "192.0.2.30";
 pub const THIRD_IP: &str = "198.51.100.9";
 
 const MAX_STEPS: u64 = 5_000_000;
-/// Trace events kept: far above what any run here pushes, because the count
-/// grows with wall time while a real Lua thread works.
-const TRACE: usize = 1_000_000;
-
 pub const OK: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
 pub const STAGED: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\nstaged";
 pub const TICKS: &[u8] =
@@ -376,11 +506,13 @@ pub fn header<'a>(request: &'a teapot_core::flow::Request, name: &str) -> Option
 // ---- the engine -------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-pub enum Waiting {
+pub enum Waiting<'a> {
     /// Hook calls answered with virtual time stopped ([`Blocking`]).
     Blocking,
-    /// The engine's own caller, deadline and all.
+    /// The engine's caller, when the test already holds the hook thread.
     Real,
+    /// The engine's caller, holding the clock until the hook enters.
+    Held(&'a HeldHook),
 }
 
 pub struct Setup<'a> {
@@ -388,7 +520,7 @@ pub struct Setup<'a> {
     pub relay: RelayPolicy,
     pub scope: Scope,
     pub host: &'a ScriptHost,
-    pub waiting: Waiting,
+    pub waiting: Waiting<'a>,
 }
 
 pub struct Ran<T> {
@@ -484,6 +616,16 @@ where
         Waiting::Real => setup
             .host
             .checked(setup.host.lua.stage(gate.scope().clone())),
+        Waiting::Held(hold) => setup.host.checked(
+            setup
+                .host
+                .lua
+                .stage(gate.scope().clone())
+                .with_service(Arc::new(WaitForEntry {
+                    lua: Arc::clone(&setup.host.lua),
+                    entered: Arc::clone(&hold.entered),
+                })),
+        ),
     }
     .with_intercept(intercept.clone());
     let stage_counter = lua.clone();
@@ -500,79 +642,75 @@ where
     let lab_gate = Arc::clone(&gate);
     let lab_allocator = allocator.clone();
     let lab_bus = bus.clone();
-    let lab = Lab::new("lua-stage")
-        .workers(2)
-        .max_steps(MAX_STEPS)
-        // Lua work runs on a real thread here, so how many times the lab
-        // polls while it waits depends on wall time: a slow machine
-        // pushes more trace events than the default buffer holds (CI
-        // failed at 4,389 of 4,096; bn-szv6).
-        .trace_capacity(TRACE)
-        .run(seed, move |cx| async move {
-            let net = lab_net;
-            let peers = net.start(&cx).expect("peers");
-            let main = net.listen(addr(PROXY));
-            let mut ctx = ConnContext {
-                capture,
-                bus: lab_bus,
-                minter: Arc::new(MinterSlot::default()),
-                relay: RelayTimeouts {
-                    upstream_response: Duration::from_secs(11),
-                    upstream_idle: Duration::from_secs(13),
-                    capture_give_up: Duration::from_secs(30),
-                },
-                allocator: lab_allocator,
-                stop: Some(stop),
-                ..ConnContext::new(
-                    LabClock::default().shared(),
-                    Arc::new(resolver),
-                    Arc::new(net.clone()),
-                    ConnSettings {
-                        upstream_timeout: Duration::from_secs(9),
-                        ..ConnSettings::new(Duration::from_secs(5), Duration::from_secs(120))
+    let lab =
+        Lab::new("lua-stage")
+            .workers(2)
+            .max_steps(MAX_STEPS)
+            .run(seed, move |cx| async move {
+                let net = lab_net;
+                let peers = net.start(&cx).expect("peers");
+                let main = net.listen(addr(PROXY));
+                let mut ctx = ConnContext {
+                    capture,
+                    bus: lab_bus,
+                    minter: Arc::new(MinterSlot::default()),
+                    relay: RelayTimeouts {
+                        upstream_response: Duration::from_secs(11),
+                        upstream_idle: Duration::from_secs(13),
+                        capture_give_up: Duration::from_secs(30),
                     },
-                )
-            }
-            .with_relay(RelayParts::new(Arc::clone(&lab_gate), vec![addr(PROXY)]));
-            ctx.streaming.stages = installed_stages;
-            if let Some(limits) = limits {
-                ctx.streaming.limits = limits;
-            }
-            let ctx = Arc::new(ctx);
-            let shutdown = Arc::new(ShutdownController::new());
-            let mut rx = shutdown.subscribe();
-            let serve_ctx = Arc::clone(&ctx);
-            let mut serve = cx
-                .spawn(move |scx| async move {
-                    name_task(&scx, "serve");
-                    let config = ServeConfig {
-                        max_connections: 128,
-                        shutdown_grace: Duration::from_secs(1),
-                        regions: RegionMode::Shared,
-                    };
-                    let stats = Arc::new(ListenerStats::default());
-                    let stop = async move { rx.wait().await };
-                    listener::serve(
-                        &scx,
-                        main,
-                        Arc::new(Dispatcher),
-                        serve_ctx,
-                        config,
-                        stats,
-                        stop,
+                    allocator: lab_allocator,
+                    stop: Some(stop),
+                    ..ConnContext::new(
+                        LabClock::default().shared(),
+                        Arc::new(resolver),
+                        Arc::new(net.clone()),
+                        ConnSettings {
+                            upstream_timeout: Duration::from_secs(9),
+                            ..ConnSettings::new(Duration::from_secs(5), Duration::from_secs(120))
+                        },
                     )
-                    .await
-                })
-                .expect("spawn serve");
-            let out = scenario(cx.clone(), net.clone()).await;
-            sleep(cx.now(), Duration::from_millis(50)).await;
-            shutdown.shutdown();
-            let report = serve.join(&cx).await.expect("serve task").expect("serve");
-            assert!(report.quiescent, "{report:?}");
-            drop(ctx);
-            peers.stop(&cx).await;
-            out
-        });
+                }
+                .with_relay(RelayParts::new(Arc::clone(&lab_gate), vec![addr(PROXY)]));
+                ctx.streaming.stages = installed_stages;
+                if let Some(limits) = limits {
+                    ctx.streaming.limits = limits;
+                }
+                let ctx = Arc::new(ctx);
+                let shutdown = Arc::new(ShutdownController::new());
+                let mut rx = shutdown.subscribe();
+                let serve_ctx = Arc::clone(&ctx);
+                let mut serve = cx
+                    .spawn(move |scx| async move {
+                        name_task(&scx, "serve");
+                        let config = ServeConfig {
+                            max_connections: 128,
+                            shutdown_grace: Duration::from_secs(1),
+                            regions: RegionMode::Shared,
+                        };
+                        let stats = Arc::new(ListenerStats::default());
+                        let stop = async move { rx.wait().await };
+                        listener::serve(
+                            &scx,
+                            main,
+                            Arc::new(Dispatcher),
+                            serve_ctx,
+                            config,
+                            stats,
+                            stop,
+                        )
+                        .await
+                    })
+                    .expect("spawn serve");
+                let out = scenario(cx.clone(), net.clone()).await;
+                sleep(cx.now(), Duration::from_millis(50)).await;
+                shutdown.shutdown();
+                let report = serve.join(&cx).await.expect("serve task").expect("serve");
+                assert!(report.quiescent, "{report:?}");
+                drop(ctx);
+                peers.stop(&cx).await;
+                out
+            });
     let out = lab.output;
     let ledger = hallpass::load(&pass)
         .ok()
@@ -826,10 +964,9 @@ end)
 
 #[test]
 fn a_hook_past_the_deadline_delays_only_its_own_flow_by_the_deadline() {
-    // The hook spins until the host stops (no instruction budget), far
-    // past the deadline. 49 other flows run at the same time; no hook of
-    // theirs needs the hook thread (the filter), so they never wait on it.
-    const SLOW: &str = "local t = require('teapot')\nt.on('request', { filter = 'path:/slow' }, function(flow)\n  while true do end\nend)\n";
+    // The hook stays held past the deadline. 49 other flows run at the
+    // same time and their filters need no hand-off to the hook thread.
+    const SLOW: &str = "local t = require('teapot')\nt.on('request', { filter = 'path:/slow' }, function()\n  teapot_lab_hold()\nend)";
     let deadline = Duration::from_millis(100);
     let host = ScriptHost::load_with(
         &[("slow", SLOW)],
@@ -839,6 +976,7 @@ fn a_hook_past_the_deadline_delays_only_its_own_flow_by_the_deadline() {
             ..LuaConfig::default()
         },
     );
+    let hold = HeldHook::install(&host.lua);
     let (ran, _net) = run(
         4,
         &Setup {
@@ -846,7 +984,7 @@ fn a_hook_past_the_deadline_delays_only_its_own_flow_by_the_deadline() {
             relay: RelayPolicy::Allow,
             scope: scope(&[APP]),
             host: &host,
-            waiting: Waiting::Real,
+            waiting: Waiting::Held(&hold),
         },
         |cx, net| async move {
             let mut tasks = Vec::new();
