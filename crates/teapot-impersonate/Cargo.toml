@@ -19,6 +19,8 @@ backend = [
     "dep:wreq",
     "dep:wreq-util",
 ]
+# Deterministic worker seams used only by the engine's integration tests.
+test-hooks = []
 
 [dependencies]
 futures-util = { workspace = true, optional = true }
@@ -29,4 +31,5 @@ wreq-util = { workspace = true, optional = true }
 
 [dev-dependencies]
 flate2.workspace = true
+rcgen.workspace = true
 rustls.workspace = true

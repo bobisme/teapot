@@ -16,38 +16,41 @@ Test a login form
 4. Or capture the next login you make through the proxy (needs a running engine)
    teapot sessions capture carol --wait --timeout 300
 
-5. Or store a login you have as a file: the value comes from the file, and its headers go only to the origin named
+5. Drop a browser clearance when you want the exact host to challenge again
+   teapot clearances drop app.example.test
+
+6. Or store a login you have as a file: the value comes from the file, and its headers go only to the origin named
    teapot sessions create bob --origin https://app.example.test --domain app.example.test --cookie sid=@sid.txt
 
-6. See every session and which is the default
+7. See every session and which is the default
    teapot sessions list
 
-7. Check what is stored: names, counts and origins, never values
+8. Check what is stored: names, counts and origins, never values
    teapot sessions show alice
 
-8. Let its headers go to one more origin (without it they are never sent there)
+9. Let its headers go to one more origin (without it they are never sent there)
    teapot sessions set alice --add-origin https://api.example.test
 
-9. Check it is still logged in; with no rule, a logged-out rule is proposed (2 units)
+10. Check it is still logged in; with no rule, a logged-out rule is proposed (2 units)
    teapot sessions check alice --url https://app.example.test/app/account --dry-run
 
-10. Send as it by default (agents: pass --session instead)
+11. Send as it by default (agents: pass --session instead)
    teapot sessions use alice
 
-11. Send a new request as a session (agents: always pass --session, so the result does not depend on the project default); the result names the session and any header its origins kept off
+12. Send a new request as a session (agents: always pass --session, so the result does not depend on the project default); the result names the session and any header its origins kept off
    teapot requests send GET https://app.example.test/app/account --session alice
 
-12. Replay a captured flow as a session (`--session anon`: with no credentials)
+13. Replay a captured flow as a session (`--session anon`: with no credentials)
    teapot flows replay 412 --session alice
 
-13. Replay it as recorded, past the project default: the result's session is {"name": null, "source": "flag"}
+14. Replay it as recorded, past the project default: the result's session is {"name": null, "source": "flag"}
    teapot flows replay 412 --session none --json
 
-14. A session logged out again straight after its login is paused: once the reason is dealt with, make it active again (it does not log in or test it)
+15. A session logged out again straight after its login is paused: once the reason is dealt with, make it active again (it does not log in or test it)
    teapot sessions resume alice --dry-run
 
-15. Stop sending as a default session
+16. Stop sending as a default session
    teapot sessions use --none
 
-16. Throw a session and its values away (needs --yes off a terminal)
+17. Throw a session and its values away (needs --yes off a terminal)
    teapot sessions remove bob --dry-run

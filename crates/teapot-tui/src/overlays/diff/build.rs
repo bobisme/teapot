@@ -198,6 +198,9 @@ fn summary(diff: &Value, a: u64, b: u64) -> Vec<Pieces> {
     if let Some(note) = text(diff, "request_note") {
         out.push(vec![warning(note.to_owned())]);
     }
+    if let Some(note) = text(diff, "response_note") {
+        out.push(vec![warning(note.to_owned())]);
+    }
     for item in array(s, "incomplete") {
         let message = text(item, "message").unwrap_or("?");
         let side = side_name(text(item, "side").unwrap_or(""));

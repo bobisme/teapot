@@ -7,6 +7,7 @@ ended_by         teapot
 engine_started   true
 page             error=-, href=https://fake.test/, title=fake page, url=https://fake.test/
 profile_removed  true
+Warn: manual browser clearance capture is available for at most 300 seconds from private listener creation; close this browser and run `teapot browser --project <tmp>/p` again before retrying the challenge  teapot browser --project <tmp>/p
 Note: no renderer was seen, so the sandbox was not verified
 Next: teapot proxy status --project <tmp>/p
 Note: no engine was running, so one was started for this command and stopped afterwards
@@ -16,6 +17,7 @@ ended_by         teapot
 engine_started   true
 page             error=-, href=https://fake.test/, title=fake page, url=https://fake.test/
 profile_removed  true
+Warn: manual browser clearance capture is available for at most 300 seconds from private listener creation; close this browser and run `teapot browser --project <tmp>/p` again before retrying the challenge  teapot browser --project <tmp>/p
 Note: no renderer was seen, so the sandbox was not verified
 Next: teapot proxy status --project <tmp>/p
 Note: no engine was running, so one was started for this command and stopped afterwards

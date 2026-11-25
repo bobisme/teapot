@@ -24,6 +24,7 @@ expression: pretty_json(&show_json)
     "refused": null,
     "request_head": "GET /stream/\u001b[2J\u202eid HTTP/2\nhost: api.example.com",
     "response_head": "HTTP/2 200 OK\ncontent-type: text/plain",
+    "response_representation": "physical_upstream",
     "retried_as": null,
     "sent_again": null,
     "started_at": "2026-11-19T10:00:00Z",

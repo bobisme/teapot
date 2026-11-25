@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use teapot_core::flow::{
     Annotations, Body, ConnectionFacts, Destination, Flow, FlowId, FlowState, Headers, HttpVersion,
-    Origin, Provenance, Request, RequestLine, Response, Scheme, StatusLine, Timing, WireBytes,
+    Origin, Provenance, Request, RequestLine, Response, ResponseRepresentation, Scheme, StatusLine,
+    Timing, WireBytes,
 };
 use teapot_store::blob::BlobConfig;
 use teapot_store::project::ProjectDir;
@@ -95,7 +96,10 @@ fn full_flow(s: Spec) -> Flow {
             host: s.host.to_owned(),
             port: 443,
         }),
-        connection: ConnectionFacts::default(),
+        connection: ConnectionFacts {
+            upstream_response_representation: ResponseRepresentation::PhysicalUpstream,
+            ..ConnectionFacts::default()
+        },
         request: Request {
             line: Some(RequestLine {
                 method: WireBytes(s.method.to_vec()),

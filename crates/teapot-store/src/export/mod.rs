@@ -9,7 +9,7 @@
 //!
 //! The stored data is complete. A HAR is meant for other people, so it is
 //! redacted by default ([`Format::redacts_by_default`]); curl, `HTTPie` and raw
-//! exist to be run again, so they are complete, say so
+//! exist to be run again, so they include every captured logical field, say so
 //! ([`Format::completeness_notice`]) and go to a file with mode 0600
 //! ([`write_private_file`]). Redaction is a [`Redactor`] that any format can
 //! apply, so `--no-redact` and a redacted curl command mean the same thing in
@@ -96,7 +96,7 @@ impl Format {
                 "warning: this export is not redacted: it contains cookies, tokens and other credentials from the project"
             }
             Self::Curl | Self::Httpie | Self::Raw => {
-                "note: this export is complete, not redacted: it contains the credentials that were sent, so that it can be run again; a file is written with mode 0600"
+                "note: this export is complete, not redacted: it contains captured credentials and says when a physical upstream request or origin response is unavailable, so that it can be used without a false wire-evidence claim; a file is written with mode 0600"
             }
         })
     }
@@ -149,7 +149,8 @@ pub struct Bodies {
     pub request: Option<ExportBody>,
     /// The request as sent.
     pub request_sent: Option<ExportBody>,
-    /// The response as received.
+    /// The captured upstream response, qualified by the flow's response
+    /// representation.
     pub response: Option<ExportBody>,
     /// The response as sent.
     pub response_sent: Option<ExportBody>,
@@ -169,13 +170,18 @@ pub struct ExportItem<'a> {
 pub enum RawPart {
     /// The request as it arrived from the client.
     Request,
-    /// The request as written upstream.
+    /// The request as physically captured upstream. Unavailable for an
+    /// alternate transport whose emitted representation was not exposed.
     RequestSent,
-    /// The response as it arrived from the server.
+    /// The response physically captured from the origin. Unavailable when an
+    /// alternate transport exposed only a parsed/rebuilt response or when the
+    /// stored representation is unknown.
     Response,
     /// The response as written to the client.
     ResponseSent,
-    /// The request as written upstream if there was one, else as received.
+    /// The physically captured upstream request if there was one, else as
+    /// received. Unavailable for an alternate transport whose emitted
+    /// representation was not exposed.
     #[default]
     Best,
 }

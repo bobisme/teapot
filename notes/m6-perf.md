@@ -289,3 +289,63 @@ changed cases passed 960/960 contended executions. Production browser,
 discovery, handshake, job-budget and watchdog timeouts remain unchanged; the
 tests either inject fixture policy or wait for an explicit event with their
 existing long hang guards.
+
+## bn-38eu: 100,000-row refilter baseline
+
+On base `9c7a78eb3faf`, a release test using a real local engine, SQLite
+project, socket attachment, and 100,000 persisted flows measured a
+`host:example.test` refilter matching every row at **1.025 s** across 100
+bounded pages. Initial attach took 1.148 s. The host was an AMD Ryzen
+Threadripper 9970X (32 cores, 64 threads); this was a single sample while
+other work was active, not a quiet-host distribution. The test includes the
+writer-ordered fence and waits until the bridge reports loading complete.
+
+```sh
+maw exec bn-38eu -- env CARGO_BUILD_JOBS=4 CARGO_INCREMENTAL=0 TMPDIR=/tmp \
+  cargo test --release --locked -p teapot-tui --test sim \
+  release_attach_one_hundred_thousand_persisted_flows -- --ignored --nocapture
+```
+
+This exceeded the 250 ms threshold. The displayed store holds only the current
+filter's newest 100,000 matches; it is not a complete unfiltered corpus. A
+fast path cannot infer widened results from those rows, and the summaries do
+not contain raw headers, tags, sessions, or full-precision timing. Any cache
+must retain the attach stream's gap detection and writer fence, and use the
+store query when the cache cannot prove completeness or predicate parity.
+
+On the same machine after integrating the independent certified source, two
+release runs measured **43.766 ms and 42.257 ms** from the final filter-bar
+keystroke to the 100,000 matching rows being published and the tail fence
+completed, with no snapshot pages fetched. Their server tail reloads took
+1.314 s and 1.005 s; certified tail reloads took 56.057 ms and 55.547 ms.
+These samples were taken under concurrent work, not a latency distribution. The filter-bar test
+uses the real engine and socket through the TUI simulator, with a prewarmed
+complete source; initial certification is excluded. Unsupported predicates and
+uncertified or incomplete sources use the server path.
+
+### Why the current rows cannot certify a fast refilter
+
+The bridge store contains the current filter's rows, not an unfiltered
+snapshot. `TailFilter::set` shuts down both the tail and page sockets; the
+new loader subscribes and pages again. A local result copied from the old
+store cannot account for a change between the old stream ending and the new
+stream becoming ready. Nor can it discover older matches after a widening
+filter, because the store is bounded after filtering. Simply retaining a
+second copy of the displayed rows would preserve neither property.
+
+The existing list API requests a lookahead row, so the final page's lack of
+`next-page` can certify a complete snapshot, provided the loader has not
+truncated a page and there is no `scan-stopped` or `unreadable-flows` advice.
+That certificate must be established after the writer fence and invalidated
+on a gap, overflow, disconnect, or a change that exceeds the bound. Filter
+changes need a generation and a continuous change subscription, so a
+computed result is not published if a newer filter or data version wins.
+`FlowRow` does not contain enough information to decide every head predicate:
+for example, absent destinations may fall back to request target/Host, raw
+headers are absent, and duration is rounded to milliseconds. Unsupported or
+uncertain expressions therefore need the existing server path.
+
+These are structural prerequisites, not evidence that any local fast path
+meets the 250 ms target. The dependency bone will establish a certified
+cache and the parity/race tests; this bone remains open for the integrated
+fast path and its measured after result.

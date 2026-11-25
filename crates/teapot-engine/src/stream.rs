@@ -128,6 +128,20 @@ pub enum ClientGone {
 ///
 /// The write error, or `WriteZero` when the stream takes no bytes.
 pub async fn write_all<S: AsyncWrite + Unpin>(stream: &mut S, bytes: &[u8]) -> io::Result<()> {
+    write_all_unflushed(stream, bytes).await?;
+    std::future::poll_fn(|task| Pin::new(&mut *stream).poll_flush(task)).await
+}
+
+/// Writes all bytes without flushing. Transactional transports use this to
+/// account for accepted bytes before their separately controlled flush seam.
+///
+/// # Errors
+///
+/// The write error, or `WriteZero` when the stream takes no bytes.
+pub async fn write_all_unflushed<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    bytes: &[u8],
+) -> io::Result<()> {
     let mut written = 0;
     std::future::poll_fn(|task| {
         while written < bytes.len() {
@@ -138,7 +152,7 @@ pub async fn write_all<S: AsyncWrite + Unpin>(stream: &mut S, bytes: &[u8]) -> i
                 Poll::Pending => return Poll::Pending,
             }
         }
-        Pin::new(&mut *stream).poll_flush(task)
+        Poll::Ready(Ok(()))
     })
     .await
 }

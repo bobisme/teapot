@@ -39,7 +39,8 @@ const SANDBOX_OFF: &[&str] = &[
 ];
 
 /// The fake browser: records under `$FAKE_BROWSER_LOG/<pid>/`, then exits
-/// (headed) or answers `DevTools` on fds 3 and 4 (headless).
+/// (headed) or answers `DevTools` on fds 3 and 4 (headless). With
+/// `FAKE_BROWSER_CDP=1`, a headed run serves one complete page load first.
 const FAKE_BROWSER: &str = r#"#!/bin/bash
 log=/dev/null
 if [ -n "$FAKE_BROWSER_LOG" ]; then
@@ -53,14 +54,16 @@ if [ -n "$FAKE_BROWSER_LOG" ]; then
   root="$(dirname "$udd")"
   stat -c '%a %n' "$root" "$root"/* > "$log/modes"
 fi
-if printf '%s\n' "$@" | grep -qx -- '--headless=new'; then
+if printf '%s\n' "$@" | grep -qx -- '--headless=new' || [ "$FAKE_BROWSER_CDP" = 1 ]; then
   while IFS= read -r -d '' msg <&3; do
     id=$(printf '%s' "$msg" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
     method=$(printf '%s' "$msg" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+    [ "$log" = /dev/null ] || echo "$method" >> "$log/cdp"
     case "$method" in
       Browser.close) exit 0;;
+      Target.getTargets) printf '{"id":%s,"result":{"targetInfos":[{"targetId":"T0","type":"page","url":"about:blank"}]}}\0' "$id" >&4;;
       Page.navigate) printf '{"id":%s,"result":{"frameId":"F"}}\0{"method":"Page.loadEventFired","sessionId":"S1","params":{}}\0' "$id" >&4;;
-      Runtime.evaluate) printf '{"id":%s,"result":{"result":{"type":"string","value":"{\\"href\\":\\"https://fake.test/\\",\\"title\\":\\"fake page\\"}"}}}\0' "$id" >&4;;
+      Runtime.evaluate) printf '{"id":%s,"result":{"result":{"type":"string","value":"{\\"href\\":\\"https://fake.test/\\",\\"title\\":\\"fake page\\"}"}}}\0' "$id" >&4; if [ "$FAKE_BROWSER_CDP" = 1 ]; then (trap '' HUP TERM; sleep 5 & wait) >&4 & exit 0; fi;;
       *) printf '{"id":%s,"result":{"targetId":"T1","sessionId":"S1"}}\0' "$id" >&4;;
     esac
   done
@@ -352,7 +355,7 @@ fn browser_prints_only_the_final_result_in_text_and_pretty() {
         let printed = stdout(&out);
         assert_eq!(code(&out), 0, "{printed}\n{}", stderr(&out));
         assert!(printed.starts_with("ended_by  "), "{printed}");
-        let printed = printed.replace(&world.root().display().to_string(), "<tmp>");
+        let printed = crate::test_support::normalize_temp_path(&printed, world.root(), "<tmp>");
         shown.push(format!("--format {format}\n{printed}"));
         world.engine_gone();
     }
@@ -368,13 +371,25 @@ fn headed_browser_reuses_a_running_engine_and_keeps_it() {
     let out = world
         .command(&["proxy", "start", "--detach", "--json"])
         .env("DISPLAY", ":99")
+        .env("FAKE_BROWSER_CDP", "1")
         .output()
         .expect("start");
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     let engine = json_lines(&stdout(&out)).pop().expect("envelope")["proxy"]["engine"].clone();
 
-    let out = world.run(&["browser", "https://fake.test/", "--json"]);
-    assert_eq!(code(&out), 0, "{}\n{}", stdout(&out), stderr(&out));
+    let out = world
+        .command(&["browser", "https://fake.test/", "--json"])
+        .env("FAKE_BROWSER_CDP", "1")
+        .output()
+        .expect("browser");
+    assert_eq!(
+        code(&out),
+        0,
+        "{}\n{}\nCDP:\n{}",
+        stdout(&out),
+        stderr(&out),
+        world.log("cdp")
+    );
     let result = json_lines(&stdout(&out)).pop().expect("envelope")["browser"].clone();
     assert_eq!(result["ended_by"], "browser");
     assert_eq!(result["engine_started"], false);
@@ -388,7 +403,10 @@ fn headed_browser_reuses_a_running_engine_and_keeps_it() {
     );
     let argv = world.log("argv");
     assert!(!argv.lines().any(|l| l.starts_with("--headless")), "{argv}");
-    assert_eq!(argv.lines().last(), Some("https://fake.test/"));
+    assert_eq!(argv.lines().last(), Some("about:blank"));
+    let cdp = world.log("cdp");
+    assert!(cdp.lines().any(|method| method == "Target.setAutoAttach"));
+    assert!(cdp.lines().any(|method| method == "Page.navigate"));
     assert!(world.log("env").lines().any(|l| l == "DISPLAY=:99"));
 
     // The engine is still there; stop it.

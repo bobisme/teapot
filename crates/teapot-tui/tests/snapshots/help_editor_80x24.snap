@@ -1,13 +1,15 @@
  teapot  proxy ?  intercept -
  ┌Help────────────────────────────────────────────────────────────────────────┐
  │ Request editor                                                             │N
- │ Ctrl+s  Send the edited request (one unit of the requests ceiling)         │t
+ │ Ctrl+s  Send (one unit); an absolute URL moves the destination and         │t
+ │         updates an unchanged matching Host; Host alone does not move       │
+ │         it                                                                 │
  │ Ctrl+d  Compare the original with the send shown                           │
  │ Ctrl+p  Show the previous send: its text and its response                  │
  │ Ctrl+n  Show the next send                                                 │
- │ Ctrl+r  Put back the original request                                      │
+ │ Ctrl+r  Put back the original request                                      │t
  │ Ctrl+o  Move the keys between the request and the response (arrows         │
- │         scroll it)                                                         │t
+ │         scroll it)                                                         │
  │ F1      Show the editor's keys                                             │
  │ Ctrl+t  Choose the session the send goes as: default, each session,        │
  │         anon, none                                                         │
@@ -17,8 +19,6 @@
  │                                                                            │
  │ The same from a shell or an agent                                          │
  │ teapot flows replay <id> --request -   send an edited request              │
- │ teapot requests send <method> <url>   send a new request                   │
- │ teapot stop               halt every job and send                          │
  │ ▼ more below  j/k PgUp/PgDn scroll  Esc closes                             │
  └────────────────────────────────────────────────────────────────────────────┘
  q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

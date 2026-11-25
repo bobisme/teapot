@@ -1,5 +1,5 @@
  teapot  proxy ?  intercept -
- ┌Edit request #1 · http://shop.example.test/v1/orders────────────────────────┐
+ ┌Edit request #1 · to http://shop.example.test:80────────────────────────────┐
  │ POST /v1/orders HTTP/1.1                                                   │N
  │ Host: shop.example.test                                                    │t
  │ Content-Type: application/json                                             │
@@ -17,8 +17,8 @@
  │                                                                            │
  │                                                                            │
  │                                                                            │
- │ ── session: default (no session) ───────────────────────────────────────── │
+ │ ── session: default (no session) · destination: use absolute URL ───────── │
  │ A send takes 1 unit and makes a new flow from #1.                          │
- │ Ctrl+s send (1 unit) to http://shop.example.test:80  Ctrl+d diff  Ctrl+p o │
+ │ Ctrl+s send (1 unit)  Ctrl+d diff  Ctrl+p older  Ctrl+n newer  Ctrl+r orig │
  └────────────────────────────────────────────────────────────────────────────┘
  q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

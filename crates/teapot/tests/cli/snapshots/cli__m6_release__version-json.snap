@@ -16,7 +16,7 @@ expression: value
     "ftui_version": "0.7.0",
     "os": "<os>",
     "profile": "<profile>",
-    "protocol": 1,
+    "protocol": 2,
     "public_suffix_list_date": "2026-11-23",
     "target": "<target>",
     "version": "<version>"

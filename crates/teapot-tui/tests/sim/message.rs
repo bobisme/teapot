@@ -70,6 +70,7 @@ fn detail(id: u64, kind: &str, content_type: &str, body: &str) -> Value {
         "response_head": format!("HTTP/1.1 200 OK\nContent-Type: {content_type}\nContent-Length: {}\nServer: origin", body.len()),
         "response_body": body,
         "response_body_info": info(kind, content_type, body.len()),
+        "response_representation": "physical_upstream",
     })
 }
 
@@ -232,6 +233,7 @@ fn an_edited_flow_from_the_fake_shows_both_forms() {
     let client = FakeClient::new();
     let mut d = detail(7, "json", "application/json", "{}");
     d["provenance"] = json!("originated");
+    d["request_sent_representation"] = json!("physical_upstream");
     d["request_sent_head"] = json!(
         "GET /v1/orders/7 HTTP/1.1\nHost: api.example.com\nAccept: */*\nX-Trace-ID: abc\nX-Debug: 1"
     );
@@ -248,7 +250,7 @@ fn an_edited_flow_from_the_fake_shows_both_forms() {
     sim.key(Key::char('u'));
     assert_eq!(sim.model().message().form(), Form::Sent);
     let screen = sim.screen(LARGE.0, LARGE.1);
-    assert!(screen.contains("[as sent upstream]"), "{}", screen.text());
+    assert!(screen.contains("[physical upstream]"), "{}", screen.text());
     assert!(screen.contains("X-Debug: 1"), "{}", screen.text());
     assert!(screen.contains("body: as received"), "{}", screen.text());
 }
@@ -542,8 +544,79 @@ fn a_request_a_rule_edited_shows_what_the_client_sent_and_what_went_upstream() {
     );
     sim.key(Key::char('u'));
     let text = sim.screen(LARGE.0, LARGE.1).text();
-    assert!(text.contains("[as sent upstream]"), "{text}");
+    assert!(text.contains("[physical upstream]"), "{text}");
     assert!(text.contains("X-Debug: 1"), "{text}");
     drop(engine);
     served.join().expect("origin");
+}
+
+#[test]
+fn a_rebuilt_request_is_labelled_logical_with_no_physical_claim() {
+    let client = FakeClient::new();
+    let mut d = detail(7, "json", "application/json", "{}");
+    d["provenance"] = json!("originated");
+    d["request_sent_representation"] = json!("logical_checked");
+    d["request_sent_head"] =
+        json!("GET /v1/orders/7 HTTP/1.1\nHost: api.example.com\nX-Kept: logical");
+    client.reply(Ok(reply(d)));
+    let (mut sim, _feed) = app_with_rows(&client, vec![row(7, "/")]);
+    sim.key(Key::char('u'));
+    let text = sim.screen(LARGE.0, LARGE.1).text();
+    assert!(
+        text.contains("[logical checked · physical form unavailable]"),
+        "{text}"
+    );
+    assert!(!text.contains("as sent upstream"), "{text}");
+    assert!(text.contains("X-Kept: logical"), "{text}");
+}
+
+#[test]
+fn a_missing_sent_representation_is_labelled_unknown_not_physical() {
+    let client = FakeClient::new();
+    let mut d = detail(7, "json", "application/json", "{}");
+    d["provenance"] = json!("originated");
+    d["request_sent_head"] = json!("GET / HTTP/1.1\nHost: api.example.com\nX-Old: 1");
+    client.reply(Ok(reply(d)));
+    let (mut sim, _feed) = app_with_rows(&client, vec![row(7, "/")]);
+    sim.key(Key::char('u'));
+    let text = sim.screen(LARGE.0, LARGE.1).text();
+    assert!(
+        text.contains("[captured sent form · physical form unknown]"),
+        "{text}"
+    );
+    assert!(!text.contains("[physical upstream]"), "{text}");
+}
+
+#[test]
+fn a_rebuilt_response_is_labelled_logical_with_no_origin_wire_claim() {
+    let client = FakeClient::new();
+    let mut d = detail(7, "json", "application/json", "{}");
+    d["response_representation"] = json!("parsed_rebuilt");
+    client.reply(Ok(reply(d)));
+    let (mut sim, _feed) = app_with_rows(&client, vec![row(7, "/")]);
+    sim.key(Key::new(KeyCode::Tab));
+    let text = sim.screen(LARGE.0, LARGE.1).text();
+    assert!(
+        text.contains("parsed/rebuilt response · physical origin form unavailable"),
+        "{text}"
+    );
+    assert!(!text.contains("as the server sent it"), "{text}");
+}
+
+#[test]
+fn a_missing_response_representation_is_unknown_not_physical() {
+    let client = FakeClient::new();
+    let mut d = detail(7, "json", "application/json", "{}");
+    d.as_object_mut()
+        .expect("detail object")
+        .remove("response_representation");
+    client.reply(Ok(reply(d)));
+    let (mut sim, _feed) = app_with_rows(&client, vec![row(7, "/")]);
+    sim.key(Key::new(KeyCode::Tab));
+    let text = sim.screen(LARGE.0, LARGE.1).text();
+    assert!(
+        text.contains("response representation unknown · not physical origin evidence"),
+        "{text}"
+    );
+    assert!(!text.contains("physical upstream"), "{text}");
 }

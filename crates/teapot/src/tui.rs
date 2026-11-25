@@ -483,6 +483,9 @@ fn run_inner(
             return Err(error);
         }
     };
+    if let Err(error) = attachment.enable_local_refilter() {
+        tracing::warn!(%error, "local refilter source unavailable");
+    }
     let client = SharedClient::new(attachment.command_client());
     let mut app = App::new(buffer)
         .with_keymap(Keymap::load_user(teapot_tui::app::actions::ACTIONS, env))

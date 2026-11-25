@@ -80,6 +80,7 @@ fn m6_flow_metadata_uses_stable_names_and_reads_old_records() {
     flow.http_version = Some(FlowHttpVersion::Http2);
     flow.h2_stream = Some(3);
     flow.connection.upstream_backend = Some(UpstreamBackend::Native);
+    flow.connection.upstream_response_representation = ResponseRepresentation::PhysicalUpstream;
     flow.websocket = Some(vec![WsMessage {
         seq: 0,
         direction: WsDirection::ClientToServer,
@@ -94,12 +95,38 @@ fn m6_flow_metadata_uses_stable_names_and_reads_old_records() {
     assert_eq!(value["request"]["line"]["version"], "HTTP/1.1");
     assert_eq!(value["h2_stream"], 3);
     assert_eq!(value["connection"]["upstream_backend"], "native");
+    assert_eq!(
+        value["connection"]["upstream_response_representation"],
+        "physical_upstream"
+    );
     assert_eq!(value["websocket"][0]["provenance"], "edited");
     assert_eq!(
         value["websocket"][0]["received_payload"]["content"]["bytes"],
         "received"
     );
     assert_eq!(serde_json::from_value::<Flow>(value).expect("decode"), flow);
+
+    let mut old_impersonate = serde_json::to_value(sample_flow()).expect("old flow");
+    old_impersonate["connection"]["upstream_backend"] = "impersonate".into();
+    let old_impersonate: Flow = serde_json::from_value(old_impersonate).expect("old flow decode");
+    assert_eq!(
+        old_impersonate.connection.response_representation(),
+        ResponseRepresentation::ParsedRebuilt
+    );
+    let mut old_native = serde_json::to_value(sample_flow()).expect("old native flow");
+    old_native["connection"]["upstream_backend"] = "native".into();
+    let old_native: Flow = serde_json::from_value(old_native).expect("old native flow decode");
+    assert_eq!(
+        old_native.connection.response_representation(),
+        ResponseRepresentation::PhysicalUpstream
+    );
+    let old_unknown: Flow =
+        serde_json::from_value(serde_json::to_value(sample_flow()).expect("old unclassified flow"))
+            .expect("old unclassified flow decode");
+    assert_eq!(
+        old_unknown.connection.response_representation(),
+        ResponseRepresentation::Unknown
+    );
 
     assert_eq!(RaceProtocol::default().as_str(), "http1-last-byte");
     assert_eq!(

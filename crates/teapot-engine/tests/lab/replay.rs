@@ -959,6 +959,66 @@ fn during_a_latched_pass_stop_a_replay_is_refused_with_exit_4_until_resume() {
 }
 
 #[test]
+fn a_host_only_replay_keeps_the_connection_peer() {
+    let heads = Heads::default();
+    let ran = run(
+        90,
+        &heads,
+        Setup::bound(scope(&[APP, HOP])),
+        |cx, ctl| async move {
+            let send = replay_of(request("GET", "/", HOP, None), None, APP, None);
+            ctl.client.send(&cx, &send).await
+        },
+    );
+    assert_eq!(ran.out.expect("sent").hops[0].status, Some(200));
+    let requests = ran.net.handle(sock(APP_IP, 80)).requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].host.as_deref(), Some(HOP));
+    assert_eq!(ran.net.handle(sock(HOP_IP, 80)).requests().len(), 0);
+}
+
+#[test]
+fn a_host_only_replay_is_checked_against_the_peers_pass_names() {
+    let heads = Heads::default();
+    let ran = run(
+        92,
+        &heads,
+        Setup::bound(scope(&[NAMED, HOP])),
+        |cx, ctl| async move {
+            let send = replay_of(request("GET", "/", HOP, None), None, NAMED, None);
+            ctl.client.send(&cx, &send).await
+        },
+    );
+    refused(&ran.out.expect_err("foreign Host"), "name-not-listed");
+    ran.net.assert_untouched(sock(NAMED_IP, 80));
+    ran.net.assert_untouched(sock(HOP_IP, 80));
+}
+
+#[test]
+fn a_tls_replay_refuses_a_host_other_than_its_destination() {
+    for http2 in [false, true] {
+        let heads = Heads::default();
+        let ran = run(
+            91,
+            &heads,
+            Setup::bound(scope(&[APP, HOP])),
+            move |cx, ctl| async move {
+                let mut send = replay_of(request("GET", "/", HOP, None), None, APP, None);
+                send.destination.scheme = Scheme::Https;
+                send.destination.port = 443;
+                send.http2 = http2;
+                ctl.client.send(&cx, &send).await
+            },
+        );
+        refused(
+            &ran.out.expect_err("TLS name mismatch"),
+            "destination-disagrees",
+        );
+        ran.net.assert_no_peer_reached();
+    }
+}
+
+#[test]
 fn a_redirect_off_scope_during_a_replay_is_refused_and_the_redirect_kept() {
     let heads = Heads::default();
     let ran = run(

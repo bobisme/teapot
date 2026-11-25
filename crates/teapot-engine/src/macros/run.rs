@@ -55,7 +55,7 @@
 //! | Reason | When |
 //! |---|---|
 //! | `extract-missing` | an extract rule found nothing (names the step and the rule) |
-//! | `outcome-unknown` | the request was written and no complete answer came: it is never sent again, and the server's action is counted once |
+//! | `outcome-unknown` | the request was written or may have been emitted, and no complete answer came: it is never sent again, and the server's action is counted once |
 //! | `blocked` | the answer was a challenge (`crate::challenge`) |
 //! | `session-origin` | the origin rule (above) |
 //! | the refusal's own | scope, the pass, the window, the units or the job's budget refused the step, or the job stopped work on its host (`host-blocked`) |
@@ -1341,9 +1341,12 @@ async fn run_step<R: NameResolve + 'static, D: Dial>(
             let e = CommandError::system(
                 "outcome-unknown",
                 format!(
-                    "{} was written ({} bytes) and no complete answer came ({flow_words}): the server may have acted, so it is not sent again; the run stopped",
-                    step_words(index, step),
-                    hop.sent_bytes
+                    "{} and no complete answer came ({flow_words}): the server may have acted, so it is not sent again; the run stopped",
+                    crate::replay::physical_emission_description(
+                        &step_words(index, step),
+                        hop.sent_bytes,
+                        hop.sent_bytes_known,
+                    )
                 ),
             );
             fail(report, e.reason());

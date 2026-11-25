@@ -34,8 +34,10 @@
 //! 5. **Address** (bn-3as): the connector resolves the destination and asks
 //!    the gate about every address with the permit (every wire name), then
 //!    dials only an address it allowed.
-//! 6. **Stop, again**: `Ticket::check` immediately before each write; every
-//!    wait on the peer (connect, write, response) runs inside `Ticket::cut`.
+//! 6. **Stop, again**: `Ticket::check` immediately before each native write;
+//!    alternate dispatch binds authoritative ticket/pass cancellation before
+//!    it may emit. Every wait on the peer (connect, write, response) runs
+//!    inside `Ticket::cut`.
 //!
 //! The ordering of 2 before 3 follows the stop path's rule (admit before
 //! anything is resolved or dialled), so a latched pass stop is reported as
@@ -73,9 +75,11 @@
 //!
 //! # Unknown outcomes
 //!
-//! Once a byte was written, a timeout or a lost connection makes the
-//! outcome unknown ([`Outcome::Unknown`]): the flow is kept with the tag
-//! `outcome-unknown` and nothing is sent again (plan 16.1 change 5).
+//! Once a byte was written, or an alternate transport may have emitted the
+//! rebuilt request without exposing its physical byte count, a timeout or a
+//! lost connection makes the outcome unknown ([`Outcome::Unknown`]): the
+//! flow is kept with the tag `outcome-unknown` and nothing is sent again
+//! (plan 16.1 change 5).
 //!
 //! Owner: bn-2gv.
 
@@ -95,7 +99,10 @@ use teapot_core::flow::{
 };
 use teapot_store::budget::CaptureHandle;
 
-pub use outcome::{Answered, Batch, Hop, OUTCOME_UNKNOWN_TAG, Outcome, Replayed, SendError};
+pub use outcome::{
+    Answered, Batch, Hop, OUTCOME_UNKNOWN_TAG, Outcome, Replayed, SendError, WIRE_UNKNOWN_TAG,
+    physical_emission_description, physical_sent_description,
+};
 pub use raw::HOST_NONCANONICAL_TAG;
 
 use crate::allocator::{AllocError, Allocator, Draw, UnitSource, Units};
@@ -1001,7 +1008,10 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 let headers =
                     crate::h2::upstream::request_headers(&prepared.sent, destination.scheme)
                         .map_err(|reason| SendError::Unsendable(reason.to_owned()))?;
-                self.gate.permit_h2(&query, headers.authority().as_bytes())
+                self.gate
+                    .permit_checked_for_wire(&query, Some(headers.authority().as_bytes()))
+            } else if destination.scheme == teapot_core::flow::Scheme::Https {
+                self.gate.permit_checked(&query)
             } else {
                 self.gate.permit_for(&query)
             }
@@ -1197,6 +1207,9 @@ pub struct EngineStart<'a> {
     pub upstream: Option<&'a crate::upstream::proxy::UpstreamProxy>,
     /// Per-host transport choices shared with the relay.
     pub backends: &'a Arc<crate::upstream::backend::BackendChoice>,
+    /// Engine-lifetime browser-profile backend, when compiled in.
+    #[cfg(feature = "impersonate")]
+    pub impersonate: &'a Arc<crate::upstream::impersonate::ImpersonateBackend>,
     /// Immutable demo-only egress boundary copied into this connector.
     pub demo_egress: crate::demo_containment::DemoEgressPolicy,
 }
@@ -1238,6 +1251,8 @@ pub fn start(parts: &EngineStart<'_>) -> EngineReplay {
         shared: Some(parts.listeners.clone()),
         upstream: parts.upstream.cloned(),
         backends: Arc::clone(parts.backends),
+        #[cfg(feature = "impersonate")]
+        impersonate: Some(Arc::clone(parts.impersonate)),
         ..RelayParts::new(Arc::new(parts.gate.clone()), Vec::new())
     }
     .connector(

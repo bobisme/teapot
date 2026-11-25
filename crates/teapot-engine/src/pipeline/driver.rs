@@ -461,6 +461,8 @@ pub struct Exchange {
     in_interim: bool,
     /// bn-1he: the intercept queue resumed the request with an edit.
     intercept_edited: bool,
+    /// The exact Host value the operator changed, if still present at the gate.
+    intercept_host_edit: Option<Vec<u8>>,
     /// bn-175c: the body prefix held for the response headers stages.
     response_prefix: Option<Vec<u8>>,
     /// bn-175c: inputs held by the prefix phase, delivered in order once
@@ -522,6 +524,7 @@ impl Exchange {
             client_written: false,
             in_interim: false,
             intercept_edited: false,
+            intercept_host_edit: None,
             response_prefix: None,
             queued: VecDeque::new(),
             reverse: None,
@@ -613,7 +616,27 @@ impl Exchange {
         &mut self,
         backend: teapot_core::flow::connection::UpstreamBackend,
     ) {
+        self.parts.facts.upstream_response_representation = match &backend {
+            teapot_core::flow::connection::UpstreamBackend::Native => {
+                teapot_core::flow::connection::ResponseRepresentation::PhysicalUpstream
+            }
+            teapot_core::flow::connection::UpstreamBackend::Impersonate => {
+                teapot_core::flow::connection::ResponseRepresentation::ParsedRebuilt
+            }
+            _ => teapot_core::flow::connection::ResponseRepresentation::Unknown,
+        };
         self.parts.facts.upstream_backend = Some(backend);
+    }
+
+    /// Records alternate-backend metadata before the successful connection update.
+    pub(crate) fn set_upstream_impersonation(
+        &mut self,
+        profile: Option<String>,
+        alpn: Option<Vec<u8>>,
+    ) {
+        self.parts.facts.upstream_request_rebuilt = profile.is_some();
+        self.parts.facts.upstream_profile = profile;
+        self.parts.facts.upstream_alpn = alpn.map(WireBytes);
     }
 
     /// Where the request goes, once its head phase ran (bn-2nel: the
@@ -1433,11 +1456,11 @@ impl Exchange {
     }
 
     /// Puts an edited request in place of the working one, as a Lua edit
-    /// is put (`crate::lua::change::put_request`, the one implementation):
+    /// is put (`crate::lua::change::put_request`):
     /// unless the change names a destination, an edited absolute-form target
-    /// or a changed `Host` moves it (`Destination::edited`, the reading
-    /// replay shares).
-    fn apply_request_change(&mut self, change: crate::intercept::queue::RequestChange) {
+    /// moves it (`Destination::edited`, the reading replay shares); Host alone
+    /// changes only the wire header.
+    fn apply_request_change(&mut self, mut change: crate::intercept::queue::RequestChange) {
         let (Some(working), Some(destination), Some(original)) = (
             self.working.as_mut(),
             self.destination.as_mut(),
@@ -1445,6 +1468,19 @@ impl Exchange {
         ) else {
             return;
         };
+        let before_host = working.headers.get(b"host");
+        let after_host = change.request.headers.get(b"host");
+        self.intercept_host_edit = after_host
+            .filter(|host| Some(*host) != before_host)
+            .map(<[u8]>::to_vec);
+        if change.destination.is_none() {
+            change.destination = Some(Destination::edited(
+                destination,
+                working,
+                &change.request,
+                teapot_core::flow::connection::HostEdit::HeaderOnly,
+            ));
+        }
         let mut edit = super::stage::RequestEdit {
             request: working,
             body: Some(&mut self.working_body),
@@ -1579,12 +1615,21 @@ impl Exchange {
             ),
             None => (Cow::Borrowed(&self.parts.facts), Cow::Borrowed(destination)),
         };
-        let verdict = self.parts.gate.check(&GateQuery {
+        let query = GateQuery {
             request,
             destination: &judged,
             provenance: &self.parts.provenance,
             facts: &facts,
-        });
+        };
+        let verdict = if self
+            .intercept_host_edit
+            .as_deref()
+            .is_some_and(|host| request.headers.get(b"host") == Some(host))
+        {
+            self.parts.gate.check_intercept_edit(&query)
+        } else {
+            self.parts.gate.check(&query)
+        };
         match verdict {
             GateVerdict::Allow { tags } => {
                 let dial = DialRequest {
@@ -1625,6 +1670,7 @@ impl Exchange {
 
     // ----- send ----------------------------------------------------------------
 
+    #[allow(clippy::too_many_lines)] // The two framing modes intentionally remain side by side.
     fn connected(&mut self, next: OnConnect, upstream: Upstream) {
         self.connected = true;
         self.parts.facts.server_addr = Some(upstream.server_addr);
@@ -1680,16 +1726,24 @@ impl Exchange {
                 if let Err(e) = writer.finish(trailers.as_ref(), &mut bytes) {
                     return self.unsendable_request(&e.to_string());
                 }
-                let sent = sent_request(&working, &written, &bytes[..head_len], now, true);
+                let sent = sent_request(
+                    &working,
+                    &written,
+                    &bytes[..head_len],
+                    now,
+                    true,
+                    self.parts.facts.upstream_request_rebuilt,
+                );
                 self.write_upstream(bytes, data_span(head_len, appended, body_bytes.len()));
                 self.capture(CaptureEvent::RequestHead(
                     MessageKind::RequestSent,
                     Box::new(sent.clone()),
                 ));
-                if let Some(body) = &body {
+                // An explicit empty record distinguishes removal from missing capture.
+                if body.is_some() || self.received_body.is_some() {
                     let record = self.buffered_record(
                         MessageKind::RequestSent,
-                        body,
+                        body.as_deref().unwrap_or_default(),
                         Completeness::Complete,
                         trailers,
                     );
@@ -1709,7 +1763,14 @@ impl Exchange {
                     Ok(written) => written,
                     Err(e) => return self.unsendable_request(&e.to_string()),
                 };
-                let sent = sent_request(&working, &written, &bytes, now, false);
+                let sent = sent_request(
+                    &working,
+                    &written,
+                    &bytes,
+                    now,
+                    false,
+                    self.parts.facts.upstream_request_rebuilt,
+                );
                 let mut writer = BodyWriter::new(framing);
                 let at = bytes.len();
                 let span = match writer.write(&prefix, &mut bytes) {
@@ -2987,6 +3048,7 @@ fn sent_request(
     head: &[u8],
     now: OffsetDateTime,
     body_done: bool,
+    rebuilt: bool,
 ) -> Request {
     let line = working.line.as_ref().map(|line| RequestLine {
         method: line.method.clone(),
@@ -3001,7 +3063,7 @@ fn sent_request(
         headers: written.headers.clone(),
         body: None,
         trailers: None,
-        raw_head: WireBytes(head.to_vec()),
+        raw_head: WireBytes(if rebuilt { Vec::new() } else { head.to_vec() }),
         anomalies: Vec::new(),
         timing: Timing {
             start: now,

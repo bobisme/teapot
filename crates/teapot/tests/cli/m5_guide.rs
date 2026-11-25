@@ -257,14 +257,10 @@ fn output_of<'a>(ran: &'a [Ran], line: &str) -> &'a Ran {
 /// port, the engine's port, the project's directory, times and durations.
 fn steady(w: &World, text: &str) -> String {
     let authority = w.tb_origin().trim_start_matches("http://").to_owned();
-    let root = w.root().to_string_lossy().into_owned();
-    let canonical_root = w.root().canonicalize().expect("project root");
-    let canonical_root = canonical_root.to_string_lossy();
     let text = text
         .replace(&format!("http://{authority}"), "http://TESTBED")
-        .replace(&authority, "TESTBED")
-        .replace(&root, "<root>")
-        .replace(canonical_root.as_ref(), "<root>");
+        .replace(&authority, "TESTBED");
+    let text = crate::test_support::normalize_temp_path(&text, w.root(), "<root>");
     let text = other_ports(&text);
     let text = hashes(&text);
     let text = measured_columns(&text);

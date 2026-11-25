@@ -6,11 +6,127 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use rcgen::{
+    BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose,
+};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use teapot_impersonate::{
     AuthorizationGate, BrowserProfile, ImpersonateClient, Request, RequestScope,
 };
 
 const FIREFOX_UA: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:151.0) Gecko/20100101 Firefox/151.0";
+const CHROME_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
+
+struct TlsFixture {
+    root: Vec<u8>,
+    server: Arc<ServerConfig>,
+}
+
+fn tls_fixture(name: &str) -> TlsFixture {
+    let ca_key = KeyPair::generate().expect("CA key");
+    let mut ca = CertificateParams::new(Vec::<String>::new()).expect("CA params");
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let root = ca.self_signed(&ca_key).expect("CA certificate");
+    let issuer = Issuer::new(ca, ca_key);
+
+    let leaf_key = KeyPair::generate().expect("leaf key");
+    let mut leaf = CertificateParams::new(vec![name.to_owned()]).expect("leaf params");
+    leaf.is_ca = IsCa::ExplicitNoCa;
+    leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let leaf = leaf
+        .signed_by(&leaf_key, &issuer)
+        .expect("leaf certificate");
+
+    let mut server =
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("TLS versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![
+                    leaf.der().clone(),
+                    CertificateDer::from(root.der().to_vec()),
+                ],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+            )
+            .expect("server config");
+    server.alpn_protocols = vec![b"http/1.1".to_vec()];
+    TlsFixture {
+        root: root.der().to_vec(),
+        server: Arc::new(server),
+    }
+}
+
+fn serve_tls_once(server: Arc<ServerConfig>) -> (SocketAddr, thread::JoinHandle<bool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind TLS listener");
+    let address = listener.local_addr().expect("TLS listener address");
+    let worker = thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept TLS client");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set TLS read timeout");
+        let connection = ServerConnection::new(server).expect("server connection");
+        let mut stream = StreamOwned::new(connection, stream);
+        let mut request = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let count = match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => return false,
+                Ok(count) => count,
+            };
+            request.extend_from_slice(&chunk[..count]);
+        }
+        if stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .is_err()
+        {
+            return false;
+        }
+        stream.flush().is_ok()
+    });
+    (address, worker)
+}
+
+fn request(gate: &AuthorizationGate, address: SocketAddr, insecure: bool) -> Request {
+    let scope = RequestScope {
+        profile: BrowserProfile::Chrome(149),
+        scheme: "https".to_owned(),
+        tls_server_name: "parity.test".to_owned(),
+        checked_addr: address,
+        host_header: "parity.test".to_owned(),
+        path_and_query: "/".to_owned(),
+        user_agent: CHROME_UA.to_owned(),
+        headers: Vec::new(),
+        accept_invalid_certificate: insecure,
+    };
+    Request {
+        authorization: gate
+            .authorize_for(Duration::from_secs(5), &scope)
+            .expect("authorize TLS request"),
+        scope,
+    }
+}
+
+fn send_with_trust(
+    trust: &[Vec<u8>],
+    server: Arc<ServerConfig>,
+    insecure: bool,
+) -> (Result<Vec<u8>, String>, bool) {
+    let (address, server) = serve_tls_once(server);
+    let gate = AuthorizationGate::new();
+    let client = ImpersonateClient::spawn(gate.clone(), trust).expect("spawn trusted worker");
+    let result = client
+        .try_reserve()
+        .expect("reserve trusted worker")
+        .send(request(&gate, address, insecure))
+        .and_then(|response| response.body.collect_limited(2));
+    let reached_http = server.join().expect("join TLS server");
+    (result, reached_http)
+}
 
 fn capture_client_hello(run: impl FnOnce(SocketAddr)) -> Vec<u8> {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback TLS listener");
@@ -143,9 +259,9 @@ fn checked_address_and_profile_control_the_client_hello() {
 
     let impersonated = capture_client_hello(|checked_addr| {
         let gate = AuthorizationGate::new();
-        let client = ImpersonateClient::spawn(gate.clone()).expect("spawn private worker");
+        let client = ImpersonateClient::spawn(gate.clone(), &[]).expect("spawn private worker");
         let scope = RequestScope {
-            profile: BrowserProfile::Firefox151,
+            profile: BrowserProfile::Firefox(151),
             scheme: "https".to_owned(),
             tls_server_name: "sni.test".to_owned(),
             checked_addr,
@@ -172,6 +288,32 @@ fn checked_address_and_profile_control_the_client_hello() {
         assert_eq!(error, "send wreq request: connection failed");
     });
     let rustls = capture_client_hello(rustls_client_hello);
+    let chrome = capture_client_hello(|checked_addr| {
+        let gate = AuthorizationGate::new();
+        let client = ImpersonateClient::spawn(gate.clone(), &[]).expect("spawn Chrome worker");
+        let scope = RequestScope {
+            profile: BrowserProfile::Chrome(149),
+            scheme: "https".to_owned(),
+            tls_server_name: "sni.test".to_owned(),
+            checked_addr,
+            host_header: "host-is-separate.example:8443".to_owned(),
+            path_and_query: "/".to_owned(),
+            user_agent: CHROME_UA.to_owned(),
+            headers: Vec::new(),
+            accept_invalid_certificate: true,
+        };
+        let request = Request {
+            authorization: gate
+                .authorize_for(Duration::from_secs(2), &scope)
+                .expect("authorize checked Chrome request"),
+            scope,
+        };
+        client
+            .try_reserve()
+            .expect("reserve Chrome backend")
+            .send(request)
+            .expect_err("capture peer closes during Chrome TLS handshake");
+    });
 
     assert!(
         impersonated
@@ -188,5 +330,36 @@ fn checked_address_and_profile_control_the_client_hello() {
         cipher_suites(&impersonated),
         cipher_suites(&rustls),
         "the selected browser profile must not emit rustls's cipher-suite fingerprint"
+    );
+    assert_ne!(
+        cipher_suites(&impersonated),
+        cipher_suites(&chrome),
+        "a Firefox UA must emit the Firefox profile and never the Chrome profile"
+    );
+}
+
+#[test]
+fn explicit_startup_roots_control_verified_tls_and_insecure_remains_explicit() {
+    let trusted = tls_fixture("parity.test");
+    let omitted = tls_fixture("parity.test");
+    let trust = [trusted.root.clone()];
+
+    let (accepted, reached_http) = send_with_trust(&trust, Arc::clone(&trusted.server), false);
+    assert_eq!(accepted.expect("selected private CA is trusted"), b"ok");
+    assert!(reached_http, "trusted peer received the HTTP request");
+
+    let (rejected, reached_http) = send_with_trust(&trust, Arc::clone(&omitted.server), false);
+    let error = rejected.expect_err("an omitted CA must not be trusted");
+    assert!(error.contains("connection failed"), "{error}");
+    assert!(!reached_http, "untrusted peer must not receive HTTP bytes");
+
+    let (overridden, reached_http) = send_with_trust(&trust, omitted.server, true);
+    assert_eq!(
+        overridden.expect("the explicit insecure policy overrides verification"),
+        b"ok"
+    );
+    assert!(
+        reached_http,
+        "explicit insecure peer received the HTTP request"
     );
 }

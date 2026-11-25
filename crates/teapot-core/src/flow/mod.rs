@@ -114,8 +114,8 @@ pub use anomaly::{Anomaly, AnomalyKind};
 pub use body::{Body, BodyHash, BodyRef, Completeness, Delivery, IncompleteBody};
 pub use bytes::WireBytes;
 pub use connection::{
-    CertificateDer, ConnectionFacts, Destination, Scheme, ServerTls, TlsFacts, UpstreamBackend,
-    Verification,
+    CertificateDer, ConnectionFacts, Destination, ResponseRepresentation, Scheme, ServerTls,
+    TlsFacts, UpstreamBackend, Verification,
 };
 pub use headers::{Header, HeaderBlobError, Headers};
 pub use id::{ConnectionId, FlowId};
@@ -242,7 +242,9 @@ pub struct Flow {
     /// The request as written upstream, after the next-hop rewrite and any
     /// edits. Null when nothing was written.
     pub request_sent: Option<Request>,
-    /// The response as received from the server. Null when none arrived.
+    /// The captured upstream response. It may be a parsed/rebuilt logical form
+    /// rather than physical origin bytes; see
+    /// [`ConnectionFacts::response_representation`]. Null when none arrived.
     pub response: Option<Response>,
     /// The response as written to the client, after any edits. Null when
     /// nothing was written, or the flow had no client.
@@ -277,7 +279,7 @@ impl Flow {
     }
 
     /// Every anomaly on the flow's messages, in message order: request
-    /// received, request sent, response received, response sent.
+    /// request received, request sent, captured upstream response, response sent.
     pub fn anomalies(&self) -> impl Iterator<Item = &Anomaly> {
         let requests = std::iter::once(&self.request)
             .chain(self.request_sent.as_ref())

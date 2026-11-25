@@ -62,7 +62,10 @@ impl World {
     /// bn-20av: `command` as a result prints it here: the working directory
     /// does not lead to the project, so it carries `--project`.
     pub fn printed(&self, command: &str) -> String {
-        format!("{command} --project {}", self.project.display())
+        format!(
+            "{command} --project {}",
+            crate::test_support::canonical_path(&self.project).display()
+        )
     }
 
     pub fn user_scripts(&self) -> PathBuf {

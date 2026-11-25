@@ -6,7 +6,7 @@ expression: shown
   "advice": [
     {
       "level": "warn",
-      "message": "this export is complete, not redacted: it contains the credentials that were sent, so that it can be run again; a file is written with mode 0600",
+      "message": "this export is complete, not redacted: it contains captured credentials and says when a physical upstream request or origin response is unavailable, so that it can be used without a false wire-evidence claim; a file is written with mode 0600",
       "type": "not-redacted"
     },
     {

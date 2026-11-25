@@ -230,9 +230,11 @@ fn the_8_1_command_runs_from_the_cli_and_is_listed_while_the_engine_runs() {
     let listed = lab.json(&["commands", "list"], 0);
     insta::assert_snapshot!(
         "commands-list-json",
-        serde_json::to_string_pretty(&listed)
-            .expect("json")
-            .replace(lab.root().to_string_lossy().as_ref(), "<root>")
+        crate::test_support::normalize_temp_path(
+            &serde_json::to_string_pretty(&listed).expect("json"),
+            lab.root(),
+            "<root>",
+        )
     );
     let names: Vec<&str> = listed["commands"]
         .as_array()
@@ -270,7 +272,7 @@ fn the_8_1_command_runs_from_the_cli_and_is_listed_while_the_engine_runs() {
         format!(
             // bn-slr6: the whole call, so the fix runs as printed.
             "teapot orders show 1 --yes --project {}",
-            lab.project.display()
+            crate::test_support::canonical_path(&lab.project).display()
         ),
         "{error}"
     );

@@ -6,7 +6,7 @@
 //! local error as an intercept drop; respond: a local reply, nothing sent
 //! upstream). `Content-Length` is corrected as rules do. An empty change
 //! leaves the flow relayed and byte-identical. Edits to a response never
-//! change what is stored as received from the server.
+//! change the captured upstream form stored separately from the edit.
 //!
 //! # One edit model
 //!
@@ -24,7 +24,7 @@
 //! request (one unit). Nothing here decides that; a hook cannot opt out.
 //!
 //! The same holds for a response: [`ResponseEdit`] edits the working copy,
-//! and the driver keeps the response as received apart and records both.
+//! and the driver keeps the captured upstream form apart and records both.
 //! `Content-Length` is not this module's: the driver writes the real length
 //! of the body when it serializes the message, as for rules and intercept.
 //!

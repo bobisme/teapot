@@ -1279,7 +1279,8 @@ fn an_exhausted_ceiling_refuses_what_spends_a_unit_and_lets_content_edits_throug
             .err()
             .map(|e| reason_of(&e));
         let mapped = send(&ctl, &get("/moved", APP)).await;
-        // An intercept edit of the destination: a new request.
+        // A Host-only edit stays on the original destination, but the wire
+        // name must still be approved for that address.
         let mut c = open_and_send(&ctl, &get("/held", APP)).await;
         let held = ctl.paused(&cx, 1).await.remove(0);
         let change = with_header(&held, "Host", STAGING);
@@ -1302,15 +1303,12 @@ fn an_exhausted_ceiling_refuses_what_spends_a_unit_and_lets_content_edits_throug
     let ran = run.output;
     let (replay, mapped, moved, ruled, content, plain) = ran.out;
     assert_eq!(replay.as_deref(), Some("ceiling-reached"));
-    for (what, answer) in [("map-remote", &mapped), ("intercept move", &moved)] {
-        let got = answer.as_ref().expect("a reply");
-        assert_eq!(got.status, 403, "{what}: {got:?}");
-        assert_eq!(
-            got.code().as_deref(),
-            Some("ceiling-reached"),
-            "{what}: {got:?}"
-        );
-    }
+    let got = mapped.as_ref().expect("a map-remote reply");
+    assert_eq!(got.status, 403, "map-remote: {got:?}");
+    assert_eq!(got.code().as_deref(), Some("ceiling-reached"), "{got:?}");
+    let got = moved.as_ref().expect("a Host-edit reply");
+    assert_eq!(got.status, 403, "Host edit: {got:?}");
+    assert_eq!(got.code().as_deref(), Some("name-not-listed"), "{got:?}");
     // Zero bytes and no connection attempt to where the moves were going.
     net.assert_untouched(sock(STAGING_IP, 80));
     net.assert_untouched(sock(STAGING_IP, 443));
@@ -1765,7 +1763,7 @@ filter = "path:/held"
 // ---- an intercept edit that moves the host inside a tunnel (from bn-1he) ----------------------
 
 #[test]
-fn an_intercept_edit_moving_the_host_inside_a_tunnel_reaches_the_new_host_with_its_server_name() {
+fn a_host_only_intercept_edit_inside_a_tunnel_is_refused_without_a_dial() {
     let config = r#"
 [[intercept.rules]]
 name = "app"
@@ -1800,28 +1798,18 @@ filter = "host:app.example.test"
         let (established, dialled_while_paused, reply) = ran.out;
         assert_eq!(established, 200, "seed {seed}");
         assert!(dialled_while_paused.is_empty(), "seed {seed}");
-        assert_eq!(reply.expect("reply").body, "staged", "seed {seed}");
-        // The old host is never contacted; the new one gets its own name as
-        // the TLS server name and in `Host`.
-        assert_eq!(dials(&net), [sock(STAGING_IP, 443)], "seed {seed}");
+        let reply = reply.expect("reply");
+        assert_eq!(reply.status, 403, "seed {seed}: {reply:?}");
+        assert_eq!(reply.code().as_deref(), Some("host-disagrees"));
+        // CONNECT fixed the tunnel identity. A Host-only edit cannot silently
+        // retarget it, and neither name reaches a peer.
+        assert!(dials(&net).is_empty(), "seed {seed}");
         net.assert_untouched(sock(APP_IP, 443));
-        let conns = net.handle(sock(STAGING_IP, 443)).connections();
-        assert_eq!(conns.len(), 1);
-        assert_eq!(conns[0].sni.as_deref(), Some(STAGING), "seed {seed}");
-        assert_eq!(conns[0].requests[0].host.as_deref(), Some(STAGING));
-        assert_eq!(ran.handed, 1, "a destination change spends one unit");
+        net.assert_untouched(sock(STAGING_IP, 443));
+        assert_eq!(ran.handed, 0, "a refused edit spends no unit");
         let flow = &ran.flows[0];
         assert_eq!(flow.provenance, Provenance::Originated);
-        assert!(
-            has_tag(flow, EDITED_DESTINATION_TAG),
-            "{:?}",
-            flow.annotations
-        );
-        let to = flow.destination.as_ref().expect("destination");
-        assert_eq!(
-            (to.scheme.to_string(), to.host.as_str(), to.port),
-            ("https".to_owned(), STAGING, 443)
-        );
+        assert!(!has_tag(flow, EDITED_DESTINATION_TAG));
     }
 }
 

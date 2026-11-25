@@ -104,6 +104,7 @@ impl CommandClient for Fake {
                 "time_ms": 8, "error": null, "tags": [], "websocket_messages": null,
                 "request_head": HEAD, "request_body": "{}", "request_body_info": body_info(),
                 "response_head": "HTTP/1.1 200 OK\nContent-Length: 2", "response_body": "{}",
+                "response_representation": "physical_upstream",
                 "response_body_info": body_info(),
             }),
             "flows.replay" => {

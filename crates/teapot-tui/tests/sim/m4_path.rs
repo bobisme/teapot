@@ -1007,7 +1007,7 @@ fn sitemap_node_to_flows_to_the_matrix_diff_and_a_compare_job_in_one_session() {
     r.key(KeyCode::Enter);
     assert_eq!(r.top(), Some("diff"));
     let diffs = r.engine.calls("flows.diff");
-    assert_eq!(diffs.len(), 1);
+    assert_eq!(diffs.len(), 2);
     assert_eq!(
         (diffs[0].args["a"].clone(), diffs[0].args["b"].clone()),
         (json!("57"), json!("59"))

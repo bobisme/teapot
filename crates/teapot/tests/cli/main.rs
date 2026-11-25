@@ -103,6 +103,7 @@ mod upstream;
 
 // M6 (notes/m6-layout.md): one test module per feature or suite.
 mod leakage_m6;
+mod m6_clearances;
 mod m6_demo;
 mod m6_doctor_target;
 mod m6_exit;

@@ -199,6 +199,34 @@ impl RequestGate for Gate {
     }
 }
 
+/// Gate for the HTTP relay. For an operator's HTTP Host edit, the connector
+/// checks the complete permit against each candidate address, including on
+/// pooled connections. All other requests, including TLS,
+/// retain `Gate`'s stricter destination rule.
+pub(crate) struct RelayGate(pub std::sync::Arc<Gate>);
+
+impl RequestGate for RelayGate {
+    fn check(&self, query: &GateQuery<'_>) -> GateVerdict {
+        self.0.check(query)
+    }
+
+    fn check_intercept_edit(&self, query: &GateQuery<'_>) -> GateVerdict {
+        if query.destination.scheme != teapot_core::flow::Scheme::Http {
+            return self.0.check(query);
+        }
+        if let Err(refusal) = self.0.permit_for(query) {
+            return GateVerdict::Refuse(to_pipeline(&refusal));
+        }
+        if self.0.is_bound() {
+            GateVerdict::allow()
+        } else {
+            GateVerdict::Allow {
+                tags: vec![UNBOUND_TAG.to_owned()],
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use teapot_core::flow::connection::{Destination, Scheme};
@@ -505,6 +533,81 @@ names = ["other.test"]
         }
     }
 
+    fn check_intercept_host_gate(bound: &Gate) {
+        // Only an explicit intercept edit on cleartext HTTP uses the relaxed
+        // rule. The final request still passes scope and name-conflict checks.
+        let relay = RelayGate(std::sync::Arc::new(bound.clone()));
+        let (req, mut destination, provenance, facts) = query_parts(&case(
+            "/",
+            &["api.test"],
+            "app.test",
+            false,
+            false,
+            false,
+            "",
+        ));
+        let query = GateQuery {
+            request: &req,
+            destination: &destination,
+            provenance: &provenance,
+            facts: &facts,
+        };
+        assert!(matches!(relay.check(&query), GateVerdict::Refuse(_)));
+        assert!(matches!(
+            relay.check_intercept_edit(&query),
+            GateVerdict::Allow { .. }
+        ));
+        destination.scheme = Scheme::Https;
+        let query = GateQuery {
+            request: &req,
+            destination: &destination,
+            provenance: &provenance,
+            facts: &facts,
+        };
+        assert!(matches!(
+            relay.check_intercept_edit(&query),
+            GateVerdict::Refuse(_)
+        ));
+        let (req, destination, provenance, facts) = query_parts(&case(
+            "/",
+            &["third.test"],
+            "app.test",
+            false,
+            false,
+            false,
+            "",
+        ));
+        let query = GateQuery {
+            request: &req,
+            destination: &destination,
+            provenance: &provenance,
+            facts: &facts,
+        };
+        assert!(matches!(
+            relay.check_intercept_edit(&query),
+            GateVerdict::Refuse(_)
+        ));
+        let (req, destination, provenance, facts) = query_parts(&case(
+            "/",
+            &["app.test", "api.test"],
+            "app.test",
+            false,
+            false,
+            false,
+            "",
+        ));
+        let query = GateQuery {
+            request: &req,
+            destination: &destination,
+            provenance: &provenance,
+            facts: &facts,
+        };
+        assert!(matches!(
+            relay.check_intercept_edit(&query),
+            GateVerdict::Refuse(_)
+        ));
+    }
+
     #[test]
     fn check_refuses_exactly_when_permit_checked_errs_with_the_same_code() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -537,6 +640,7 @@ names = ["other.test"]
         );
         bound.scope().replace(scope.clone());
         agree(&bound, true);
+        check_intercept_host_gate(&bound);
         let unbound = Gate::unbound(GateSettings::default(), clock);
         unbound.scope().replace(scope);
         agree(&unbound, false);

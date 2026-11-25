@@ -532,8 +532,7 @@ impl World {
         for digest in digests {
             text = text.replace(&digest, "<digest>");
         }
-        text = text
-            .replace(self.root().to_string_lossy().as_ref(), "<root>")
+        text = crate::test_support::normalize_temp_path(&text, self.root(), "<root>")
             .replace(&format!(":{}/tcp", self.origin.port), ":PORT/tcp");
         lookup["accounting"] = serde_json::from_str(&text).expect("accounting");
     }
@@ -660,7 +659,8 @@ fn two_identical_sends_are_told_apart_by_their_references_and_a_lookup_sends_not
         "<digest>",
     ));
     let clean = |text: &str| {
-        let mut text = text.replace(w.root().to_string_lossy().as_ref(), "<root>");
+        let text = crate::test_support::normalize_temp_path(text, w.root(), "<root>");
+        let mut text = text;
         // The ids first, then the port only where one stands (bn-kr1b).
         for (from, to) in &names {
             text = text.replace(from.as_str(), to);

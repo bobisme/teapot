@@ -1,3 +1,5 @@
+> M6 update (bn-y8cw): the Host-only behavior described here for rules still applies to rule and Lua edits. Intercept and replay instead keep the connection destination when only Host changes; see plan section 9.5.
+
 # Rules stage: choices for the owner (bn-g4f)
 
 Written for bn-g4f on 2026-11-20. The decision of 2026-11-19 names `map-remote` as the rule that changes a request's destination and leaves two cases open. This note records what the code does, so the owner can confirm or change it.

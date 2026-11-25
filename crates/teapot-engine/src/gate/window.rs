@@ -377,6 +377,7 @@ impl Window {
             message,
             at,
             sent_before_stop: 0,
+            sent_before_stop_known: true,
         })
     }
 

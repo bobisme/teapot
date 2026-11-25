@@ -41,7 +41,9 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use teapot_api::commands::flows::{BodyInfo, FlowDetail};
+use teapot_api::commands::flows::{
+    BodyInfo, FlowDetail, RequestRepresentation, ResponseRepresentation,
+};
 use teapot_api::registry::CommandError;
 use teapot_core::codec_text::b64;
 
@@ -97,6 +99,80 @@ pub enum Side {
     Response,
 }
 
+/// What relationship the open body's message has to physical HTTP bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Representation {
+    /// A request form.
+    Request(RequestRepresentation),
+    /// A response form.
+    Response(ResponseRepresentation),
+}
+
+impl Representation {
+    fn of(detail: Option<&FlowDetail>, side: Side, form: Form) -> Self {
+        match (side, form, detail) {
+            (Side::Request, Form::Received, Some(detail)) if detail.origin == "proxy" => {
+                Self::Request(RequestRepresentation::ClientReceived)
+            }
+            (Side::Request, Form::Received, Some(_)) => {
+                Self::Request(RequestRepresentation::CommandInput)
+            }
+            (Side::Request, Form::Received, None) => Self::Request(RequestRepresentation::Unknown),
+            (Side::Request, Form::Sent, detail) => Self::Request(
+                detail
+                    .and_then(|detail| detail.request_sent_representation)
+                    .unwrap_or(RequestRepresentation::Unknown),
+            ),
+            (Side::Response, Form::Received, detail) => {
+                Self::Response(detail.map_or(ResponseRepresentation::Unknown, |detail| {
+                    detail.response_representation
+                }))
+            }
+            (Side::Response, Form::Sent, Some(_)) => {
+                Self::Response(ResponseRepresentation::ClientSent)
+            }
+            (Side::Response, Form::Sent, None) => Self::Response(ResponseRepresentation::Unknown),
+        }
+    }
+
+    const fn label(self) -> (&'static str, Class) {
+        match self {
+            Self::Request(RequestRepresentation::PhysicalUpstream) => {
+                ("physical upstream request form", Class::Muted)
+            }
+            Self::Request(RequestRepresentation::LogicalChecked) => (
+                "logical checked request · physical upstream form unavailable",
+                Class::Error,
+            ),
+            Self::Request(RequestRepresentation::CommandInput) => (
+                "command input request · not physical upstream evidence",
+                Class::Muted,
+            ),
+            Self::Request(RequestRepresentation::ClientReceived) => {
+                ("client-received request form", Class::Muted)
+            }
+            Self::Request(RequestRepresentation::Unknown) => (
+                "request representation unknown · not physical upstream evidence",
+                Class::Error,
+            ),
+            Self::Response(ResponseRepresentation::PhysicalUpstream) => {
+                ("physical upstream response form", Class::Muted)
+            }
+            Self::Response(ResponseRepresentation::ParsedRebuilt) => (
+                "parsed/rebuilt response · physical origin form unavailable",
+                Class::Error,
+            ),
+            Self::Response(ResponseRepresentation::ClientSent) => {
+                ("client-sent response form", Class::Muted)
+            }
+            Self::Response(ResponseRepresentation::Unknown) => (
+                "response representation unknown · not physical origin evidence",
+                Class::Error,
+            ),
+        }
+    }
+}
+
 impl Side {
     /// The side a message tab shows.
     #[must_use]
@@ -119,7 +195,7 @@ impl Side {
 }
 
 /// The body a view shows: a flow, a side, a form.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Target {
     /// The flow.
     pub id: u64,
@@ -127,6 +203,22 @@ pub struct Target {
     pub side: Side,
     /// As received or as sent.
     pub form: Form,
+    /// How this message form relates to physical HTTP bytes.
+    pub representation: Representation,
+}
+
+impl Target {
+    /// Names one displayed body and carries its evidence classification into
+    /// whole-body and hex modes.
+    #[must_use]
+    pub fn of(id: u64, side: Side, form: Form, detail: Option<&FlowDetail>) -> Self {
+        Self {
+            id,
+            side,
+            form,
+            representation: Representation::of(detail, side, form),
+        }
+    }
 }
 
 /// How the body is drawn.
@@ -627,6 +719,13 @@ impl Open {
             text.into_iter()
                 .map(|p| Span::styled(p.text, p.class.style())),
         )];
+        let (representation, class) = self.target.representation.label();
+        let representation = body::escape_line(&[Piece::new(representation, class)]);
+        lines.push(Line::from_spans(
+            representation
+                .into_iter()
+                .map(|p| Span::styled(p.text, p.class.style())),
+        ));
         if let Some(warning) = self.info.as_ref().and_then(warning) {
             // The reasons quote header values: escaped as body text is.
             let pieces = body::escape_line(&[Piece::new(warning, Class::StatusClient)]);
@@ -915,11 +1014,20 @@ fn walk(
 fn current(app: &App) -> Option<Target> {
     let side = Side::of(app.message().tab())?;
     let id = app.selected_flow()?;
-    let form = match app.message().shown() {
-        Some((shown, p)) if shown == id && p.has_sent(app.message().tab()) => app.message().form(),
-        _ => Form::Received,
+    let shown = app
+        .message()
+        .shown()
+        .and_then(|(shown, prepared)| (shown == id).then_some(prepared));
+    let form = match shown {
+        Some(prepared) if prepared.has_sent(app.message().tab()) => app.message().form(),
+        Some(_) | None => Form::Received,
     };
-    Some(Target { id, side, form })
+    Some(Target::of(
+        id,
+        side,
+        form,
+        shown.map(|prepared| &prepared.detail),
+    ))
 }
 
 /// `w`: the whole body as text; `x`: the hex view. Opens the view for the

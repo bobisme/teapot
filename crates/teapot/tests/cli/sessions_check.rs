@@ -207,8 +207,7 @@ impl World {
     /// The text with what changes between runs replaced: the paths, the
     /// testbed's port and every RFC 3339 time.
     fn steady(&self, text: &str) -> String {
-        let text = text
-            .replace(&self.root().to_string_lossy().into_owned(), "<root>")
+        let text = crate::test_support::normalize_temp_path(text, self.root(), "<root>")
             .replace(&format!(":{}", self.testbed.port()), ":<port>");
         let bytes = text.as_bytes();
         let mut out = String::with_capacity(text.len());

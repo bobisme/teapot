@@ -170,8 +170,9 @@ pub struct ReplayedFlow {
     /// Where it went: `scheme://host:port`.
     pub destination: String,
     /// `complete` (the whole response was read), `unknown` (bytes were
-    /// written but no complete response came: the server may have acted,
-    /// and it was not sent again) or `stopped` (a stop cut it).
+    /// written or an alternate transport may have emitted the request, but
+    /// no complete response came: the server may have acted, and it was not
+    /// sent again) or `stopped` (a stop cut it).
     pub outcome: String,
     /// The flow's final state: `complete`, `interrupted`, ...
     pub state: String,
@@ -181,9 +182,18 @@ pub struct ReplayedFlow {
     pub length: Option<u64>,
     /// Milliseconds from the connection's start to the end of the exchange.
     pub time_ms: u64,
-    /// Request bytes written.
+    /// Physical request bytes known to have been written. When tags contains
+    /// `request-sent-wire-unknown`, zero means the rebuilt request's physical
+    /// byte count is unavailable, not that nothing was sent.
     pub sent_bytes: u64,
-    /// Tags put on the flow (`outcome-unknown`, `host-noncanonical`).
+    /// Whether `sent_bytes` is an exact known physical count. False when an
+    /// alternate upstream rebuilt the request without exposing its emitted
+    /// representation. Missing in an older mixed-version response decodes
+    /// conservatively as false because its backend is not known.
+    #[serde(default)]
+    pub sent_bytes_known: bool,
+    /// Tags put on the flow (`outcome-unknown`, `host-noncanonical`,
+    /// `request-sent-wire-unknown`).
     pub tags: Vec<String>,
     /// A redirect's `Location`, as the server sent it. Server data.
     pub location: Option<String>,
@@ -575,6 +585,37 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn replayed_flow_json_exposes_unknown_physical_byte_count_explicitly() {
+        let mut value = serde_json::to_value(ReplayedFlow {
+            id: Some(8),
+            parent: Some(7),
+            kind: "replay".to_owned(),
+            destination: "https://app.example.test:443".to_owned(),
+            outcome: "unknown".to_owned(),
+            state: "interrupted".to_owned(),
+            status: None,
+            length: None,
+            time_ms: 3,
+            sent_bytes: 0,
+            sent_bytes_known: false,
+            tags: vec!["request-sent-wire-unknown".to_owned()],
+            location: None,
+        })
+        .expect("serialize replayed flow");
+        assert_eq!(value["sent_bytes"], 0);
+        assert_eq!(value["sent_bytes_known"], false);
+        value
+            .as_object_mut()
+            .expect("replayed flow object")
+            .remove("sent_bytes_known");
+        let old: ReplayedFlow = serde_json::from_value(value).expect("old replay JSON");
+        assert!(
+            !old.sent_bytes_known,
+            "mixed-version evidence degrades to unknown"
+        );
+    }
 
     #[test]
     fn standard_input_and_files_become_text_and_paths_absolute() {

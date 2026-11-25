@@ -1,7 +1,7 @@
  teapot  proxy offline  intercept on, 1 held
  ┌Paused request #1 · flow #11 · http://shop.example.test:80──────────────────────────────────────────────────────────────────────────────────────────────────┐
- │ POST /v1/orders HTTP/1.1                                                                                                                                   │
- │ Host: evil.test                                                                                                                                            │
+ │ POST http://evil.test/v1/orders HTTP/1.1                                                                                                                   │
+ │ Host: evil.test:80                                                                                                                                         │
  │ Content-Type: application/json                                                                                                                             │i
  │ Content-Length: 34                                                                                                                                         │
  │                                                                                                                                                            │
@@ -37,7 +37,7 @@
  │                                                                                                                                                            │
  │                                                                                                                                                            │
  │                                                                                                                                                            │
- │ ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── │
+ │ ── destination: use absolute URL ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── │
  │ Becomes originated, to a new destination: the scope and the pass check it, and it takes 1 unit of the pass's requests ceiling.                             │
  │ Not forwarded (out-of-scope, exit 4): teapot sends its own requests, and requests it changed, only to hosts in scope; evil.test (the Host header) is out   │
  │ of scope, so the request was not forwarded.                                                                                                                │

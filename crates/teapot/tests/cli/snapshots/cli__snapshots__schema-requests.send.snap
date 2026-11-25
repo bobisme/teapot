@@ -424,6 +424,36 @@ expression: pretty(schema)
         ],
         "type": "object"
       },
+      "RequestRepresentation": {
+        "description": "What relationship a displayed request has to bytes on an HTTP connection.\n\nAlternate transports may rebuild a checked request with a private HTTP\nstack. In that case teapot retains the useful logical form but cannot\nclaim that its spelling, header order, or framing is what the peer saw.",
+        "oneOf": [
+          {
+            "const": "unknown",
+            "description": "The producer did not provide enough evidence to classify the form.",
+            "type": "string"
+          },
+          {
+            "const": "physical_upstream",
+            "description": "A request form derived from the physical upstream connection rather\nthan synthesized by an alternate transport.",
+            "type": "string"
+          },
+          {
+            "const": "logical_checked",
+            "description": "The authorized request used to build an alternate upstream\ntransaction; its physical upstream representation is unavailable.",
+            "type": "string"
+          },
+          {
+            "const": "command_input",
+            "description": "Input assembled by a command before session and backend processing.",
+            "type": "string"
+          },
+          {
+            "const": "client_received",
+            "description": "The request as received from the downstream client.",
+            "type": "string"
+          }
+        ]
+      },
       "RequestSent": {
         "description": "`requests send`: what was sent, or with `--dry-run` what would be.",
         "properties": {
@@ -474,14 +504,19 @@ expression: pretty(schema)
             "description": "bn-k64x: what was done about a logged-out answer (a login, a retry,\na pause); null when no answer was logged-out."
           },
           "request": {
-            "description": "The request as written to the wire (head and body), lossy text.\nWith `--raw-file` these are the file's bytes.",
+            "description": "The command's request input before session and backend processing,\nas lossy text. With `--raw-file` these are the file's bytes. This is\nnot evidence of the physical upstream representation.",
             "type": "string"
           },
           "request_bytes": {
-            "description": "Bytes in that request.",
+            "description": "Bytes in that command input.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "request_representation": {
+            "$ref": "#/$defs/RequestRepresentation",
+            "default": "unknown",
+            "description": "What the top-level `request` and `request_bytes` describe. Missing in\nan older mixed-version response decodes conservatively as `unknown`."
           },
           "session": {
             "$ref": "#/$defs/SessionUsed",
@@ -574,14 +609,19 @@ expression: pretty(schema)
             ]
           },
           "outcome": {
-            "description": "`complete` (the whole response was read), `unknown` (bytes were\nwritten but no complete response came; the server may have acted) or\n`stopped` (a stop cut it).",
+            "description": "`complete` (the whole response was read), `unknown` (bytes were\nwritten or an alternate transport may have emitted the request, but\nno complete response came; the server may have acted) or `stopped`\n(a stop cut it).",
             "type": "string"
           },
           "sent_bytes": {
-            "description": "Bytes written to the server.",
+            "description": "Physical request bytes known to have been written. When tags contains\n`request-sent-wire-unknown`, zero means the rebuilt request's physical\nbyte count is unavailable, not that nothing was sent.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "sent_bytes_known": {
+            "default": false,
+            "description": "Whether `sent_bytes` is an exact known physical count. False when an\nalternate upstream rebuilt the request without exposing its emitted\nrepresentation. Missing in an older mixed-version response decodes\nconservatively as false because its backend is not known.",
+            "type": "boolean"
           },
           "state": {
             "description": "The flow's state: `complete`, `interrupted`, ...",
@@ -598,7 +638,7 @@ expression: pretty(schema)
             ]
           },
           "tags": {
-            "description": "Tags the flow carries (`outcome-unknown`, `host-noncanonical`).",
+            "description": "Tags the flow carries (`outcome-unknown`, `host-noncanonical`,\n`request-sent-wire-unknown`).",
             "items": {
               "type": "string"
             },

@@ -37,6 +37,12 @@ pub struct CancelledWork {
     /// Originated bytes it had sent before the stop; its flow is
     /// `interrupted` and is never retried.
     pub sent_before_stop: u64,
+    /// Whether `sent_before_stop` is an exact known physical count. False
+    /// when an alternate upstream may have emitted a rebuilt request without
+    /// exposing its physical representation. Missing in an older
+    /// mixed-version response decodes conservatively as false.
+    #[serde(default)]
+    pub sent_before_stop_known: bool,
 }
 
 /// A latched pass stop.
@@ -161,4 +167,33 @@ impl Command for ResumeCommand {
             r#"{"resume":{"running":true,"lifted":{"reason":"pass-revoked",...}},"advice":[]}"#,
         ),
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_work_json_exposes_unknown_physical_byte_count_explicitly() {
+        let mut value = serde_json::to_value(CancelledWork {
+            id: 3,
+            kind: "send".to_owned(),
+            label: "request".to_owned(),
+            job: None,
+            sent_before_stop: 0,
+            sent_before_stop_known: false,
+        })
+        .expect("serialize cancelled work");
+        assert_eq!(value["sent_before_stop"], 0);
+        assert_eq!(value["sent_before_stop_known"], false);
+        value
+            .as_object_mut()
+            .expect("cancelled work object")
+            .remove("sent_before_stop_known");
+        let old: CancelledWork = serde_json::from_value(value).expect("old stop JSON");
+        assert!(
+            !old.sent_before_stop_known,
+            "mixed-version evidence degrades to unknown"
+        );
+    }
 }

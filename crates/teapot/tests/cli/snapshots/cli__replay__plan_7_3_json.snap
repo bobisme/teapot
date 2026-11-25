@@ -31,6 +31,7 @@ expression: "ports_as_text(&steady(replayed.clone()), port)"
         "outcome": "complete",
         "parent": 1,
         "sent_bytes": 0,
+        "sent_bytes_known": true,
         "state": "complete",
         "status": 500,
         "tags": [

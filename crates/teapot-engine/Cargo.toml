@@ -15,6 +15,8 @@ default = []
 impersonate = ["teapot-impersonate/backend"]
 # bn-1d92: the manual watchdog clock, in this crate's integration tests only.
 test-watchdog = ["teapot-lua/test-watchdog"]
+# Deterministic integration-test seams; never enabled by production builds.
+test-hooks = ["teapot-impersonate/test-hooks"]
 
 [dependencies]
 asupersync.workspace = true
@@ -56,7 +58,7 @@ x509-parser.workspace = true
 # lab-runtime tests therefore live in tests/lab/, never in #[cfg(test)] modules.
 [dev-dependencies]
 # Enable the manual watchdog clock in this crate's integration tests only.
-teapot-engine = { path = ".", features = ["test-watchdog"] }
+teapot-engine = { path = ".", features = ["test-watchdog", "test-hooks"] }
 insta.workspace = true
 proptest.workspace = true
 # bn-3h1n: the lab peers read a connection's end with poll(POLLRDHUP), the

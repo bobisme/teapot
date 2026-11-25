@@ -39,6 +39,9 @@ struct Flow {
     kind: &'static str,
     binary: bool,
     note: Option<&'static str>,
+    response_representation: Option<&'static str>,
+    request_sent: bool,
+    request_sent_representation: Option<&'static str>,
 }
 
 /// Serves [`Flow`] as the engine would, and records the calls.
@@ -101,6 +104,22 @@ impl FlowClient {
         if let Some(note) = self.flow.note {
             detail["note"] = json!(note);
         }
+        if let Some(representation) = self.flow.response_representation {
+            detail["response_representation"] = json!(representation);
+        }
+        if self.flow.request_sent {
+            detail["request_sent_head"] = detail["request_head"].clone();
+            detail["request_sent_body_info"] = detail["response_body_info"].clone();
+            if let Some(representation) = self.flow.request_sent_representation {
+                detail["request_sent_representation"] = json!(representation);
+            }
+            if base64 {
+                detail["request_sent_body_base64"] =
+                    json!(b64::encode(window, false, usize::MAX).expect("encodes"));
+            } else if included {
+                detail["request_sent_body"] = json!(String::from_utf8_lossy(window));
+            }
+        }
         if base64 {
             detail["response_body_base64"] =
                 json!(b64::encode(window, false, usize::MAX).expect("encodes"));
@@ -160,6 +179,9 @@ fn flow(body: Vec<u8>, kind: &'static str, binary: bool) -> Flow {
         kind,
         binary,
         note: None,
+        response_representation: None,
+        request_sent: false,
+        request_sent_representation: None,
     }
 }
 
@@ -225,6 +247,11 @@ fn the_hex_view_shows_offset_hex_and_ascii() {
     );
     let header = format!("hex · {len} bytes · image");
     assert!(screen.contains(&header), "{}", screen.text());
+    assert!(
+        screen.contains("response representation unknown · not physical origin evidence"),
+        "{}",
+        screen.text()
+    );
     assert_inert(&screen);
     assert_snapshot("hex_view", &screen);
     // The windows were read through the registry, as bytes.
@@ -255,14 +282,69 @@ fn hex_and_whole_body_switch_and_follow_the_tab() {
         "{}",
         text.text()
     );
+    assert!(
+        text.contains("response representation unknown · not physical origin evidence"),
+        "{}",
+        text.text()
+    );
     sim.key(Key::char('x'));
     let hex = sim.screen(LARGE.0, LARGE.1);
     assert!(hex.contains("6c 69 6e 65 20 6f 6e 65"), "{}", hex.text());
+    assert!(
+        hex.contains("response representation unknown · not physical origin evidence"),
+        "{}",
+        hex.text()
+    );
     // On another tab the message pane shows; back on Response the view does.
     sim.key(Key::new(KeyCode::Tab));
     assert!(!sim.screen(LARGE.0, LARGE.1).contains("6c 69 6e 65"));
     sim.key(Key::new(KeyCode::BackTab));
     assert!(sim.screen(LARGE.0, LARGE.1).contains("6c 69 6e 65"));
+}
+
+#[test]
+fn whole_and_hex_headers_keep_typed_request_and_response_provenance() {
+    for (representation, expected) in [
+        ("physical_upstream", "physical upstream response form"),
+        (
+            "parsed_rebuilt",
+            "parsed/rebuilt response · physical origin form unavailable",
+        ),
+    ] {
+        let mut served = flow(b"response".to_vec(), "text", false);
+        served.response_representation = Some(representation);
+        let client = FlowClient::new(served);
+        let (mut sim, _feed) = app_on(&client);
+        sim.key(Key::char('w'));
+        assert!(sim.screen(LARGE.0, LARGE.1).contains(expected));
+        sim.key(Key::char('x'));
+        assert!(sim.screen(LARGE.0, LARGE.1).contains(expected));
+    }
+
+    for (representation, expected) in [
+        (Some("physical_upstream"), "physical upstream request form"),
+        (
+            Some("logical_checked"),
+            "logical checked request · physical upstream form unavailable",
+        ),
+        (
+            None,
+            "request representation unknown · not physical upstream evidence",
+        ),
+    ] {
+        let mut served = flow(b"request".to_vec(), "text", false);
+        served.response_representation = Some("physical_upstream");
+        served.request_sent = true;
+        served.request_sent_representation = representation;
+        let client = FlowClient::new(served);
+        let (mut sim, _feed) = app_on(&client);
+        sim.key(Key::new(KeyCode::BackTab));
+        sim.key(Key::char('u'));
+        sim.key(Key::char('w'));
+        assert!(sim.screen(LARGE.0, LARGE.1).contains(expected));
+        sim.key(Key::char('x'));
+        assert!(sim.screen(LARGE.0, LARGE.1).contains(expected));
+    }
 }
 
 // --- A 20 MB body ----------------------------------------------------------

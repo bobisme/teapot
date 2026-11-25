@@ -10,13 +10,14 @@ use teapot_api::commands::browser::{PageLoad, Renderer};
 use teapot_store::config::browser::SANDBOX_OFF;
 
 use super::*;
+use crate::browser::cdp::CdpError;
 use crate::browser::discover::FoundBy;
 use crate::commands::doctor::{ReactorSource, System};
 
 /// A fake Chromium. `$FAKE_BROWSER_LOG/<pid>/` gets `argv` (one per line),
 /// `env`, `fds` (what fds 3 and 4 are) and `modes` (of the profile tree).
-/// Headless, it answers `DevTools` on fds 3/4 until `Browser.close`; headed,
-/// it exits at once.
+/// Headless, or with `FAKE_BROWSER_CDP=1`, it answers `DevTools` on fds 3/4
+/// until `Browser.close`; otherwise headed exits at once.
 pub const FAKE_BROWSER: &str = r#"#!/bin/bash
 log=/dev/null
 if [ -n "$FAKE_BROWSER_LOG" ]; then
@@ -30,13 +31,14 @@ if [ -n "$FAKE_BROWSER_LOG" ]; then
   root="$(dirname "$udd")"
   stat -c '%a %n' "$root" "$root"/* > "$log/modes"
 fi
-if printf '%s\n' "$@" | grep -qx -- '--headless=new'; then
+if printf '%s\n' "$@" | grep -qx -- '--headless=new' || [ "$FAKE_BROWSER_CDP" = 1 ]; then
   while IFS= read -r -d '' msg <&3; do
     id=$(printf '%s' "$msg" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
     method=$(printf '%s' "$msg" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
     [ "$log" = /dev/null ] || echo "$method" >> "$log/cdp"
     case "$method" in
       Browser.close) exit 0;;
+      Target.getTargets) printf '{"id":%s,"result":{"targetInfos":[{"targetId":"T0","type":"page","url":"about:blank"}]}}\0' "$id" >&4;;
       Page.navigate) printf '{"id":%s,"result":{"frameId":"F"}}\0{"method":"Page.loadEventFired","sessionId":"S1","params":{}}\0' "$id" >&4;;
       Runtime.evaluate) printf '{"id":%s,"result":{"result":{"type":"string","value":"{\\"href\\":\\"https://fake.test/\\",\\"title\\":\\"fake page\\"}"}}}\0' "$id" >&4;;
       *) printf '{"id":%s,"result":{"targetId":"T1","sessionId":"S1"}}\0' "$id" >&4;;
@@ -104,6 +106,7 @@ impl Fixture {
             },
             url,
             timeout: Duration::from_secs(30),
+            capture_capability: None,
         }
     }
 }
@@ -227,6 +230,115 @@ fn headed_waits_for_the_browser_and_removes_the_profile() {
 }
 
 #[test]
+fn headed_capture_reports_an_early_closed_devtools_pipe() {
+    let fx = Fixture::new();
+    let exe = fx.exe("chromium", FAKE_BROWSER);
+    let mut spec = with_log(&fx, fx.spec(exe, false));
+    spec.capture_capability = Some(Secret::new("early-close-capability"));
+    let root = spec.launch.profile.root().to_owned();
+    let (launched, result) = done(Session::start(spec).wait());
+
+    assert!(launched.is_some(), "the launch remains observable");
+    let (error, removed) = result.expect_err("closed DevTools pipe");
+    assert!(
+        matches!(
+            error,
+            LaunchError::Exited { .. } | LaunchError::Cdp(CdpError::Closed)
+        ),
+        "{error:?}"
+    );
+    assert!(removed);
+    assert!(fs::symlink_metadata(&root).is_err());
+    let command = launch_error(&error, removed);
+    assert!(
+        matches!(command.reason(), "browser-exited" | "browser-devtools"),
+        "{command:?}"
+    );
+    assert_eq!(command.fix(), Some("teapot doctor"));
+}
+
+#[test]
+fn headed_without_a_url_arms_the_initial_page_before_user_navigation() {
+    let fx = Fixture::new();
+    let exe = fx.exe("chromium", FAKE_BROWSER);
+    let mut spec = with_log(&fx, fx.spec(exe, false));
+    spec.capture_capability = Some(Secret::new("no-url-capability-marker"));
+    spec.launch
+        .extra_env
+        .push(("FAKE_BROWSER_CDP".to_owned(), PathBuf::from("1")));
+    let mut session = Session::start(spec);
+    let mut armed = false;
+    let mut launched = None;
+    for _ in 0..600 {
+        while let Some(event) = session.try_next() {
+            match event {
+                SessionEvent::Launched(value) => launched = Some(value),
+                SessionEvent::Done(result) => panic!("browser ended before arming: {result:?}"),
+            }
+        }
+        let cdp = fs::read_dir(fx.tmp.path().join("log"))
+            .ok()
+            .and_then(|mut runs| runs.next())
+            .and_then(Result::ok)
+            .and_then(|run| fs::read_to_string(run.path().join("cdp")).ok())
+            .unwrap_or_default();
+        if cdp.lines().any(|method| method == "Target.setAutoAttach") {
+            armed = true;
+            break;
+        }
+        assert!(
+            !session.vanished(),
+            "browser session vanished before arming"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(armed, "initial page was not armed");
+    let launched = launched.expect("launch item");
+    assert_eq!(
+        launched.clearance_capture_window_seconds,
+        Some(crate::clearance::capture::CAPABILITY_LIFETIME.as_secs())
+    );
+    assert_eq!(
+        launched.clearance_capture_rearm.as_deref(),
+        Some(crate::clearance::capture::REARM_INSTRUCTION)
+    );
+    drop(session);
+    let methods: Vec<_> = fx.log("cdp").lines().map(str::to_owned).collect();
+    assert_eq!(
+        &methods[..6],
+        [
+            "Target.getTargets",
+            "Target.attachToTarget",
+            "Page.enable",
+            "Network.enable",
+            "Network.setExtraHTTPHeaders",
+            "Target.setAutoAttach"
+        ]
+    );
+    assert!(!methods.iter().any(|method| method == "Page.navigate"));
+}
+
+#[test]
+fn capture_window_warning_names_expiry_and_rearm_command() {
+    let warning = capture_window_advice();
+    assert_eq!(warning.level, AdviceLevel::Warn);
+    assert_eq!(warning.kind, "browser-clearance-capture-window");
+    assert_eq!(warning.command.as_deref(), Some("teapot browser"));
+    assert!(
+        warning.message.contains("300 seconds"),
+        "{}",
+        warning.message
+    );
+    assert!(
+        warning
+            .message
+            .contains("close this browser and run `teapot browser` again"),
+        "{}",
+        warning.message
+    );
+}
+
+#[test]
 fn a_browser_without_its_sandbox_is_refused_and_cleaned_up() {
     let fx = Fixture::new();
     let exe = fx.exe("chromium", NO_SANDBOX_BROWSER);
@@ -333,6 +445,8 @@ fn a_failed_page_load_is_an_error_naming_it() {
         spki_pin: "P".to_owned(),
         headless: true,
         args: Vec::new(),
+        clearance_capture_window_seconds: None,
+        clearance_capture_rearm: None,
     };
     let closed = BrowserClosed {
         launched,

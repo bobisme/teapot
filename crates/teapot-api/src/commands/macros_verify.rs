@@ -243,7 +243,7 @@ impl Command for MacrosVerify {
          so the command is level 2: off a terminal it needs --yes, and its confirmation says how many state-changing steps there are and that the macro \"will run 2 times\". \
          --dry-run lists them and the units, and sends nothing. \
          A run that stops early (an extract rule that finds nothing, a challenge, a refusal) fails with the runner's reason and exit code; \
-         an unknown outcome in the first run (the step was written and no complete answer came) stops everything and the second run never starts. \
+         an unknown outcome in the first run (the step was written or may have been emitted by an alternate transport and no complete answer came) stops everything and the second run never starts. \
          --session NAME runs as that session; `--session anon` sends with no credentials; `--session none` sends no session, \
          overriding the project default (`teapot sessions use`), which applies without the flag; a macro that names `{{secret:...}}` or \
          `{{session...}}` needs a real session (`macro-foreign-secret`, exit 4, for a secret; `macro-needs-session`, exit 1, for a session cookie or header). \

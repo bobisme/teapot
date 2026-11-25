@@ -145,7 +145,7 @@ use crate::tls::verify::InsecurePolicy;
 use crate::upstream::backend::{BackendChoice, Purpose};
 use crate::upstream::connector::{
     ConnectError, ConnectErrorKind, Connected, Connector, ConnectorParts, ConnectorSettings,
-    RequestHead, Target, TlsRecord, UpstreamStream,
+    RequestHead, Target, TlsRecord,
 };
 use crate::upstream::connector::{H2Connected, Negotiated};
 use crate::upstream::dial::Dial;
@@ -156,6 +156,7 @@ use crate::websocket::{self, WsEnd};
 
 mod sent;
 mod upload;
+pub(crate) use upload::BUFFERED_STEP;
 
 /// Most request bytes kept for a retry on a fresh connection; a longer
 /// request is not retried.
@@ -251,6 +252,9 @@ pub struct RelayParts {
     pub upstream: Option<crate::upstream::proxy::UpstreamProxy>,
     /// Per-host transport choices shared with replay.
     pub backends: Arc<BackendChoice>,
+    /// Engine-lifetime browser-profile backend, when compiled in.
+    #[cfg(feature = "impersonate")]
+    pub impersonate: Option<Arc<crate::upstream::impersonate::ImpersonateBackend>>,
 }
 
 impl RelayParts {
@@ -266,6 +270,8 @@ impl RelayParts {
             shared: None,
             upstream: None,
             backends: Arc::default(),
+            #[cfg(feature = "impersonate")]
+            impersonate: None,
         }
     }
 
@@ -306,7 +312,7 @@ impl RelayParts {
             listeners,
         ));
         let overall = settings.upstream_timeout;
-        Connector::new(ConnectorParts {
+        let connector = Connector::new(ConnectorParts {
             resolver: Arc::clone(resolver),
             dialer: Arc::clone(dialer),
             admit,
@@ -320,7 +326,13 @@ impl RelayParts {
             },
         })
         .with_proxy(self.upstream)
-        .with_backend_choice(self.backends)
+        .with_backend_choice(self.backends);
+        #[cfg(feature = "impersonate")]
+        let connector = match self.impersonate {
+            Some(backend) => connector.with_alternate_backend(backend),
+            None => connector,
+        };
+        connector
     }
 }
 
@@ -632,6 +644,12 @@ struct Flight<St> {
     bodies: BodyCapture,
     written: Vec<u8>,
     written_total: u64,
+    /// An alternate upstream may have emitted the request, but its physical
+    /// representation and byte count are not observable through the
+    /// synthetic stream.
+    wire_unknown: bool,
+    /// [`crate::replay::WIRE_UNKNOWN_TAG`] was already recorded for this flow.
+    wire_unknown_tagged: bool,
     body_consumed: u64,
     retried: bool,
     client_failed: bool,
@@ -650,6 +668,9 @@ struct Flight<St> {
     /// bn-1mko: the request body bytes written upstream, so the request as
     /// sent records exactly those (`sent`).
     sent: sent::SentBody,
+    /// Manual clearance capture is considered once, only after the complete
+    /// request head crossed the real transport flush boundary.
+    clearance_capture_checked: bool,
     /// bn-1he: the message held in the intercept queue, waiting.
     held: Option<(
         crate::intercept::queue::Waiter,
@@ -746,7 +767,10 @@ where
             stages: ctx.streaming.stages.clone(),
             // bn-241n: on a job's listener the job refuses (and lists) at the dial.
             gate: ctx.job.as_ref().map_or_else(
-                || Arc::clone(&ctx.gate) as Arc<dyn RequestGate>,
+                || {
+                    Arc::new(crate::gate::pipeline::RelayGate(Arc::clone(&ctx.gate)))
+                        as Arc<dyn RequestGate>
+                },
                 |_| crate::jobs::listener::deferring_gate(&ctx.gate),
             ),
             limits: ctx.streaming.limits,
@@ -782,6 +806,8 @@ where
             bodies: BodyCapture::default(),
             written: Vec::new(),
             written_total: 0,
+            wire_unknown: false,
+            wire_unknown_tagged: false,
             body_consumed: 0,
             retried: false,
             client_failed: false,
@@ -790,6 +816,7 @@ where
             ticket: None,
             upload_cut: false,
             sent: sent::SentBody::default(),
+            clearance_capture_checked: false,
             held: None,
             hook: None,
             job: None,
@@ -962,18 +989,25 @@ where
     /// of the cut, and the client counts as gone.
     fn client_closed(&mut self, fl: &mut Flight<D::Stream>) -> Got {
         fl.cause = Cause::ClientGone;
-        Got::Input(
-            self.reader
-                .close()
-                .map_or(Input::ClientGone, Input::Request),
-        )
+        let Some(mut event) = self.reader.close() else {
+            return Got::Input(Input::ClientGone);
+        };
+        if !fl.head_seen
+            && let Some(capture) = &self.ctx.clearance_capture
+        {
+            capture.authorize_event(&self.facts, &mut event, self.ctx.clock.monotonic());
+        }
+        Got::Input(Input::Request(event))
     }
 
     /// The next request event from the bytes already read, if any.
     fn feed_request(&mut self, fl: &mut Flight<D::Stream>) -> Option<Got> {
         if let Some(h2) = &mut self.h2 {
             self.pending.clear();
-            let event = h2.request_event()?;
+            let mut event = h2.request_event()?;
+            if let Some(capture) = &self.ctx.clearance_capture {
+                capture.authorize_event(&self.facts, &mut event, self.ctx.clock.monotonic());
+            }
             fl.head_seen = true;
             if let Event::BodyChunk(data) = &event {
                 fl.body_consumed += data.len() as u64;
@@ -983,10 +1017,19 @@ where
 
         match self.reader.feed(&self.pending) {
             ReadStep::Event {
-                event, consumed, ..
+                mut event,
+                consumed,
+                ..
             } => {
                 self.pending.drain(..consumed);
                 if !fl.head_seen {
+                    if let Some(capture) = &self.ctx.clearance_capture {
+                        capture.authorize_event(
+                            &self.facts,
+                            &mut event,
+                            self.ctx.clock.monotonic(),
+                        );
+                    }
                     fl.head_seen = true;
                     if let Event::Head(head) = event {
                         log_request(&head);
@@ -1023,6 +1066,10 @@ where
 
     // ----- the dial ------------------------------------------------------------
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "connection admission, clearance injection and dial outcomes are one state-machine step"
+    )]
     async fn connect_input(&mut self, fl: &mut Flight<D::Stream>) -> Got {
         let ctx = self.ctx;
         let Some(dial) = fl.dial.take() else {
@@ -1419,6 +1466,10 @@ where
                     .gate
                     .lease(conn.addr(), Some(permit), host_name(&target.host));
                 fl.ex.set_upstream_backend(conn.backend());
+                fl.ex.set_upstream_impersonation(
+                    conn.record.impersonate_profile.clone(),
+                    conn.record.negotiated_alpn.clone(),
+                );
                 let upstream = Upstream {
                     server_addr: conn.addr(),
                     server_tls: conn.record.tls.as_ref().and_then(TlsRecord::server_tls),
@@ -1447,6 +1498,12 @@ where
                     fl.cause = Cause::Refused;
                     Got::Input(Input::ConnectFailed(ConnectFailure::Refused(
                         reported_connect_refusal(&e),
+                    )))
+                }
+                ConnectErrorKind::BackendRefused(_) => {
+                    fl.cause = Cause::Refused;
+                    Got::Input(Input::ConnectFailed(ConnectFailure::Refused(
+                        PipelineRefusal::new("backend-refused", e.to_string()),
                     )))
                 }
                 ConnectErrorKind::TimedOut { .. } => {
@@ -1654,6 +1711,22 @@ where
                     {
                         fl.resp_head_seen = true;
                         fl.event_stream = streaming::is_event_stream(head);
+                        #[cfg(feature = "impersonate")]
+                        if leg
+                            .conn
+                            .stream
+                            .transaction_evidence()
+                            .is_some_and(teapot_impersonate::TransactionEvidence::response_head)
+                        {
+                            // The private transport has authenticated a real
+                            // response head, so the credential-bearing
+                            // dispatch interval is over. Its synthesized
+                            // request has no physical byte count for
+                            // SentBody::head_complete, but a peer-controlled
+                            // response body must not retain the global
+                            // clearance/backend mutation lease.
+                            fl.clearance_lease = None;
+                        }
                         // bn-22q: a final answer before the request was all
                         // sent: the rest is not sent, the upstream not reused.
                         if !fl.unsent.is_empty() {
@@ -2069,6 +2142,13 @@ where
                         fl.resp_since = self.cx.now();
                         continue;
                     }
+                    #[cfg(feature = "impersonate")]
+                    let defer_exact_accounting = fl
+                        .leg
+                        .as_ref()
+                        .is_some_and(|leg| leg.conn.stream.is_impersonate());
+                    #[cfg(not(feature = "impersonate"))]
+                    let defer_exact_accounting = false;
                     // bn-g4f: originated bytes only while no stop reached them.
                     if let Some(ticket) = &fl.ticket {
                         if let Err(stopped) = ticket.check() {
@@ -2086,10 +2166,14 @@ where
                             }
                             continue;
                         }
-                        ticket.sent(bytes.len() as u64);
+                        if !defer_exact_accounting {
+                            ticket.sent(bytes.len() as u64);
+                        }
                     }
                     fl.sent.queued(bytes.len(), &body);
-                    fl.written_total += bytes.len() as u64;
+                    if !defer_exact_accounting {
+                        fl.written_total += bytes.len() as u64;
+                    }
                     if fl.written.len() + bytes.len() <= RETRY_KEEP {
                         fl.written.extend_from_slice(&bytes);
                     }
@@ -2165,7 +2249,8 @@ where
                 Action::Finish(finish) => fl.finish = Some(finish),
             }
         }
-        if fl.written_total != 0 && fl.sent.ready() && fl.unsent.is_empty() {
+        if fl.sent.head_complete() && fl.unsent.is_empty() {
+            self.capture_clearance_after_dispatch(fl).await;
             // The credential-bearing head has reached the socket. A streamed
             // body and the response lifetime must not retain the mutation
             // lease; neither contains clearance credentials.
@@ -2175,6 +2260,59 @@ where
             return Err(());
         }
         Ok(follow)
+    }
+
+    #[allow(
+        clippy::needless_pass_by_ref_mut,
+        reason = "the async helper must keep the connection loop exclusively borrowed so its future remains Send without requiring S: Sync"
+    )]
+    async fn capture_clearance_after_dispatch(&mut self, fl: &mut Flight<D::Stream>) {
+        if fl.clearance_capture_checked {
+            return;
+        }
+        fl.clearance_capture_checked = true;
+        let observed = {
+            let Some(capture) = &self.ctx.clearance_capture else {
+                return;
+            };
+            let Some(session) =
+                crate::clearance::capture::CaptureSession::for_operator(&self.facts)
+            else {
+                return;
+            };
+            let Some(destination) = fl.ex.destination() else {
+                return;
+            };
+            let Some(request) = fl.ex.working_request() else {
+                return;
+            };
+            capture.observe_request(
+                destination,
+                fl.ex.provenance(),
+                request,
+                &session,
+                self.ctx.clock.monotonic(),
+                self.ctx.clock.now_utc(),
+            )
+        };
+        match observed {
+            Ok(Some(notice)) => {
+                let line = notice.line();
+                tracing::info!(host = notice.host(), command = %format!("teapot clearances drop {}", notice.host()), "stored browser clearance");
+                Self::capture(
+                    self.cx,
+                    self.ctx.relay.capture_give_up,
+                    fl,
+                    CaptureEvent::Note(line),
+                )
+                .await;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let host = fl.ex.destination().map_or("unknown", |d| d.host.as_str());
+                tracing::warn!(error = %error, host, "browser clearance was not stored");
+            }
+        }
     }
 
     async fn write_client(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -2325,9 +2463,36 @@ where
                 reply: Some(local_reply::refused(error.code(), &error.to_string())),
             }));
         }
+        #[cfg(feature = "impersonate")]
+        let clearance_expires = fl
+            .clearance_lease
+            .as_ref()
+            .and_then(crate::clearance::EmissionLease::expires_at);
         let Some(leg) = fl.leg.as_mut() else {
             return Ok(None);
         };
+        #[cfg(feature = "impersonate")]
+        let defer_exact_accounting = leg.conn.stream.is_impersonate();
+        #[cfg(feature = "impersonate")]
+        if defer_exact_accounting {
+            leg.conn
+                .stream
+                .bind_transaction_controls(fl.ticket.as_deref(), &leg.lease);
+        }
+        #[cfg(feature = "impersonate")]
+        if let Some(expires_at) = clearance_expires
+            && let Err(error) = leg
+                .conn
+                .stream
+                .limit_transaction_until(expires_at, &self.ctx.clock)
+        {
+            let reason = error.to_string();
+            fl.cause = Cause::Upstream(reason.clone());
+            return Ok(Some(Input::Abort {
+                reason,
+                reply: None,
+            }));
+        }
         let watch = Watch {
             client: &mut self.client,
             pending: &mut self.pending,
@@ -2340,7 +2505,7 @@ where
         let mut progress = upload::Progress::default();
         let read = leg.pending.is_empty();
         // bn-ude1: TLS takes plaintext before it reaches the socket.
-        let buffered = matches!(leg.conn.stream, UpstreamStream::Tls(_));
+        let buffered_step = leg.conn.stream.buffered_step();
         let cx = self.cx;
         let write = leg.lease.cut(
             cx,
@@ -2350,19 +2515,46 @@ where
                 &mut progress,
                 &mut chunk,
                 read,
-                buffered,
+                buffered_step,
             ),
         );
         // bn-3e5: an originated write that blocks (the server's window is
         // full) is a wait on the peer, so a stop cuts it too.
         let ticket = fl.ticket.clone();
+        let cut_ticket = ticket.clone();
         let write = async move {
-            match &ticket {
+            match &cut_ticket {
                 Some(ticket) => ticket.cut(cx, write).await,
                 None => Ok(write.await),
             }
         };
         let got = watched(cx, watch, Some(limit), write).await;
+        #[cfg(feature = "impersonate")]
+        {
+            let cut = matches!(
+                &got,
+                Watched::Done(Err(_) | Ok(Err(_)))
+                    | Watched::ClientData
+                    | Watched::Gone(_)
+                    | Watched::TimedOut
+            );
+            let evidence = if cut {
+                leg.conn.stream.cancel_transaction()
+            } else {
+                leg.conn.stream.transaction_evidence()
+            };
+            if defer_exact_accounting {
+                // The synthetic checked head is not the byte sequence wreq
+                // serialized. Once the synchronized worker wins dispatch,
+                // preserve action evidence without inventing an exact byte
+                // count or raw request representation.
+                if evidence.is_some_and(teapot_impersonate::TransactionEvidence::may_have_emitted) {
+                    fl.wire_unknown = true;
+                    fl.ex.note_originated_written();
+                }
+                progress = upload::Progress::default();
+            }
+        }
         fl.sent.wrote(progress.written, progress.flushed);
         let rest = bytes.get(progress.written..).unwrap_or_default();
         let got = match got {
@@ -2430,9 +2622,10 @@ where
     }
 
     /// bn-2iq: the gate revoked the upstream connection's lease. The flow is
-    /// tagged with the reason and the exchange aborted with the refusal (a
-    /// `403` when the client has received nothing yet); the connection
-    /// closes, dropping the upstream.
+    /// tagged with the reason and the exchange aborted. Before physical
+    /// dispatch this is a refusal (`403` when no client response began).
+    /// After alternate dispatch won, it is an unknown outcome and the client
+    /// connection closes without a false refusal response.
     #[allow(
         clippy::needless_pass_by_ref_mut,
         reason = "`&self` held across the await would need the client stream to be `Sync`"
@@ -2445,16 +2638,35 @@ where
         }
         // bn-2avz: a job listener's request that went upstream was sent: its
         // flow ends `interrupted`, told from a request refused after.
-        if fl.job.is_some() && fl.written_total > 0 {
+        if fl.job.is_some() && (fl.written_total > 0 || fl.wire_unknown) {
             fl.ex.note_originated_written();
         }
         let tag = CaptureEvent::Tag(revoked.reason.tag().to_owned());
         Self::capture(self.cx, self.ctx.relay.capture_give_up, fl, tag).await;
-        fl.cause = Cause::Refused;
-        Got::Input(Input::Abort {
-            reason: revoked.message(),
-            reply: Some(local_reply::refusal(&revoked.refusal)),
-        })
+        if fl.wire_unknown {
+            Self::capture(
+                self.cx,
+                self.ctx.relay.capture_give_up,
+                fl,
+                CaptureEvent::Tag(crate::replay::OUTCOME_UNKNOWN_TAG.to_owned()),
+            )
+            .await;
+            let reason = format!(
+                "{} after the alternate transport may have emitted the request; the physical byte count is unknown",
+                revoked.message()
+            );
+            fl.cause = Cause::Upstream(reason.clone());
+            Got::Input(Input::Abort {
+                reason,
+                reply: None,
+            })
+        } else {
+            fl.cause = Cause::Refused;
+            Got::Input(Input::Abort {
+                reason: revoked.message(),
+                reply: Some(local_reply::refusal(&revoked.refusal)),
+            })
+        }
     }
 
     /// Records a capture event of the exchange; bn-2nel: sends `flow_error`
@@ -2468,6 +2680,24 @@ where
             if !h2.update_capture(&mut event) {
                 return;
             }
+        }
+        // bn-2m4t: only this context's main-listener observer can receive the
+        // marker. A permit proves the challenged exchange was admitted, and
+        // the provenance check inside `note_challenge` refuses edited flows.
+        if matches!(&event, CaptureEvent::Tag(tag) if tag == teapot_core::challenge::CHALLENGE_TAG)
+            && fl.permit.is_some()
+            && let Some(capture) = &self.ctx.clearance_capture
+            && let (Some(destination), Some(challenge)) = (fl.ex.destination(), fl.ex.challenge())
+            && let Some(session) =
+                crate::clearance::capture::CaptureSession::for_operator(&self.facts)
+        {
+            capture.note_challenge(
+                destination,
+                fl.ex.provenance(),
+                challenge,
+                &session,
+                self.ctx.clock.monotonic(),
+            );
         }
         let (cx, ctx, facts, tags) = (self.cx, self.ctx, &self.facts, self.tags.as_slice());
         let id = fl
@@ -2497,6 +2727,16 @@ where
         if fl.h2_leg.is_some() {
             Self::record_settled(cx, give_up, fl, event).await;
             return;
+        }
+        if fl.wire_unknown && !fl.wire_unknown_tagged {
+            fl.wire_unknown_tagged = true;
+            Self::record_settled(
+                cx,
+                give_up,
+                fl,
+                CaptureEvent::Tag(crate::replay::WIRE_UNKNOWN_TAG.to_owned()),
+            )
+            .await;
         }
         // bn-1mko: the request as sent holds what was written. While the
         // write in progress waits on the answer, its events wait too, and
@@ -2590,8 +2830,9 @@ where
     }
 
     /// bn-27oj: a stop cut an originated flight's wait on the peer: the
-    /// connection is dropped, the flow is tagged with the stop's reason and
-    /// the client gets the refusal. Nothing is retried.
+    /// connection is dropped and the flow is tagged with the stop's reason.
+    /// A cut after alternate dispatch won is an unknown outcome, not a
+    /// zero-byte refusal. Nothing is retried.
     #[allow(
         clippy::needless_pass_by_ref_mut,
         reason = "`&self` held across the await would need the client stream to be `Sync`"
@@ -2609,19 +2850,40 @@ where
         fl.retried = true;
         // bn-2avz: a job listener's request that went upstream was sent,
         // whatever the ticket's own count says.
-        if stopped.sent_before_stop > 0 || (fl.job.is_some() && fl.written_total > 0) {
+        if stopped.sent_before_stop > 0
+            || (fl.job.is_some() && (fl.written_total > 0 || fl.wire_unknown))
+        {
             fl.ex.note_originated_written();
         }
         let tag = CaptureEvent::Tag(stopped.reason.tag().to_owned());
         Self::capture(self.cx, self.ctx.relay.capture_give_up, fl, tag).await;
-        fl.cause = Cause::Refused;
-        Got::Input(Input::Abort {
-            reason: stopped.error(),
-            reply: Some(local_reply::refused(
-                stopped.reason.as_str(),
-                &stopped.error(),
-            )),
-        })
+        if fl.wire_unknown {
+            Self::capture(
+                self.cx,
+                self.ctx.relay.capture_give_up,
+                fl,
+                CaptureEvent::Tag(crate::replay::OUTCOME_UNKNOWN_TAG.to_owned()),
+            )
+            .await;
+            let reason = format!(
+                "stopped ({}) after the alternate transport may have emitted the request; the physical byte count is unknown; not retried: {}",
+                stopped.reason, stopped.message
+            );
+            fl.cause = Cause::Upstream(reason.clone());
+            Got::Input(Input::Abort {
+                reason,
+                reply: None,
+            })
+        } else {
+            fl.cause = Cause::Refused;
+            Got::Input(Input::Abort {
+                reason: stopped.error(),
+                reply: Some(local_reply::refused(
+                    stopped.reason.as_str(),
+                    &stopped.error(),
+                )),
+            })
+        }
     }
 
     /// Shutdown: end the flow if the store takes it at once, and stop.
@@ -2644,19 +2906,46 @@ where
         // upstream, with the stop's words as a ticket cut gives them, so the
         // result tells it from a request refused after the stop.
         if let Some(send) = fl.job.take() {
-            let written = fl.leg.is_some() || fl.h2_leg.is_some() || fl.retried;
+            #[cfg(feature = "impersonate")]
+            let impersonate = fl
+                .leg
+                .as_ref()
+                .is_some_and(|leg| leg.conn.stream.is_impersonate());
+            #[cfg(not(feature = "impersonate"))]
+            let impersonate = false;
+            let sent = fl.leg.is_some() || fl.h2_leg.is_some() || fl.retried;
+            let written = fl.h2_leg.is_some()
+                || (!impersonate && (fl.leg.is_some() || fl.retried))
+                || (impersonate && fl.wire_unknown);
             let stop = fl.ticket.as_ref().and_then(|t| t.interruption());
-            reason = Some(stop.as_ref().map_or_else(
-                || "the job ended with the request in flight".to_owned(),
-                crate::stop::Interruption::error,
-            ));
+            reason = Some(if fl.wire_unknown {
+                stop.as_ref().map_or_else(
+                    || {
+                        "the job ended after the alternate transport may have emitted the request; the physical byte count is unknown"
+                            .to_owned()
+                    },
+                    |stopped| {
+                        format!(
+                            "stopped ({}) after the alternate transport may have emitted the request; the physical byte count is unknown; not retried: {}",
+                            stopped.reason, stopped.message
+                        )
+                    },
+                )
+            } else {
+                stop.as_ref().map_or_else(
+                    || "the job ended with the request in flight".to_owned(),
+                    crate::stop::Interruption::error,
+                )
+            });
             stop_tag = stop
                 .as_ref()
                 .map(|stopped| CaptureEvent::Tag(stopped.reason.tag().to_owned()));
             if written {
                 fl.ex.note_originated_written();
             }
-            send.settle(written, false);
+            // Job admission is committed at connection time, but the flow's
+            // exact originated-written state waits for real wire evidence.
+            send.settle(sent, false);
         }
         let actions = fl.ex.handle(Input::Abort {
             reason: reason
@@ -2668,8 +2957,20 @@ where
             Action::Capture(event) => Some(event),
             _ => None,
         });
+        let mut evidence_events = Vec::new();
+        if fl.wire_unknown {
+            if !fl.wire_unknown_tagged {
+                fl.wire_unknown_tagged = true;
+                evidence_events.push(CaptureEvent::Tag(
+                    crate::replay::WIRE_UNKNOWN_TAG.to_owned(),
+                ));
+            }
+            evidence_events.push(CaptureEvent::Tag(
+                crate::replay::OUTCOME_UNKNOWN_TAG.to_owned(),
+            ));
+        }
         let give_up = self.ctx.relay.capture_give_up;
-        for event in held.chain(stop_tag).chain(events) {
+        for event in held.chain(stop_tag).chain(evidence_events).chain(events) {
             if job_flight {
                 // bn-2avz: the job's flow must end (never `live`): the
                 // store gets the bounded wait of every other event.

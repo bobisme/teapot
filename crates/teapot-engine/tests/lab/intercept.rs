@@ -247,6 +247,7 @@ fn header<'a>(request: &'a teapot_core::flow::Request, name: &str) -> Option<&'a
 
 struct Setup {
     pass: bool,
+    names: bool,
     relay: RelayPolicy,
     scope: Scope,
     /// `config.toml` text: `[intercept]` and, when a case needs them,
@@ -261,6 +262,7 @@ impl Setup {
     fn unbound(scope: Scope, config: &str) -> Self {
         Self {
             pass: false,
+            names: false,
             relay: RelayPolicy::Allow,
             scope,
             config: config.to_owned(),
@@ -371,7 +373,14 @@ where
     let clock = LabClock::default().shared();
     let pass = dir.path().join("engagement.pass.toml");
     let location = setup.pass.then(|| {
-        std::fs::write(&pass, pass_text()).expect("write pass");
+        let mut pass_contents = pass_text();
+        if setup.names {
+            pass_contents = pass_contents.replace(
+                &format!("address = \"{APP_IP}\""),
+                &format!("address = \"{APP_IP}\"\nnames = [\"{APP}\"]"),
+            );
+        }
+        std::fs::write(&pass, pass_contents).expect("write pass");
         std::fs::set_permissions(&pass, std::fs::Permissions::from_mode(0o600)).expect("chmod");
         PassLocation {
             path: pass.clone(),
@@ -758,7 +767,11 @@ fn resume_with_an_edit_to_an_out_of_scope_host_is_refused_with_a_403_and_reaches
     match checked {
         Err(CheckError::Refused(refusal)) => {
             assert_eq!(refusal.code.to_string(), "out-of-scope");
-            assert!(refusal.message.contains(THIRD), "{refusal:?}");
+            assert!(!refusal.message.contains(THIRD), "{refusal:?}");
+            assert_eq!(
+                refusal.fix.as_deref(),
+                Some("teapot intercept queue resume --help")
+            );
         }
         other => panic!("not refused: {other:?}"),
     }
@@ -770,7 +783,7 @@ fn resume_with_an_edit_to_an_out_of_scope_host_is_refused_with_a_403_and_reaches
     net.assert_no_peer_reached();
     let flow = &ran.flows[0];
     assert_eq!(flow.provenance, Provenance::Originated);
-    assert!(has_tag(flow, EDITED_TAG) && has_tag(flow, EDITED_DESTINATION_TAG));
+    assert!(has_tag(flow, EDITED_TAG) && has_tag(flow, EDITED_CONTENT_TAG));
     assert_eq!(flow.request_sent, None, "nothing was sent");
     assert_eq!((ran.ledger, ran.handed), (0, 0));
 }
@@ -804,10 +817,13 @@ fn content_edit_spends_no_unit_and_a_destination_change_spends_one_end_to_end() 
                 .resume(held.id, Decision::Request(Box::new(change)))
                 .expect("resume");
             let content = read_reply(&mut c).await;
-            // A destination change: `Host` moved to staging.
+            // A destination change explicitly moves to staging.
             let mut c = open_and_send(&ctl, &get("/moved", APP)).await;
             let held = ctl.held(&cx).await;
-            let change = with_header(&held, "Host", STAGING);
+            let mut change = with_header(&held, "Host", STAGING);
+            let mut to = held.snapshot.destination.clone();
+            STAGING.clone_into(&mut to.host);
+            change.destination = Some(to);
             ctl.queue()
                 .resume(held.id, Decision::Request(Box::new(change)))
                 .expect("resume");
@@ -844,6 +860,96 @@ fn content_edit_spends_no_unit_and_a_destination_change_spends_one_end_to_end() 
         Some(STAGING)
     );
     assert_eq!(header(&moved.request, "host"), Some(APP.as_bytes()));
+}
+
+#[test]
+fn host_only_edit_keeps_the_connection_destination() {
+    let (ran, net) = run(
+        4,
+        &Setup::bound(scope(&[APP, STAGING]), RelayPolicy::Block, PAUSE_REQUESTS),
+        |cx, ctl| async move {
+            let mut c = open_and_send(&ctl, &get("/", APP)).await;
+            let held = ctl.held(&cx).await;
+            let change = with_header(&held, "Host", STAGING);
+            assert!(ctl.intercept.check_edit(held.id, &change).is_ok());
+            ctl.queue()
+                .resume(held.id, Decision::Request(Box::new(change)))
+                .expect("resume");
+            read_reply(&mut c).await
+        },
+    );
+    assert_eq!(ran.out.expect("reply").body, "ok");
+    let seen = net.handle(sock(APP_IP, 80)).requests();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].host.as_deref(), Some(STAGING));
+    assert_eq!(net.handle(sock(STAGING_IP, 80)).requests().len(), 0);
+    assert_eq!((ran.ledger, ran.handed), (0, 0));
+    assert!(has_tag(&ran.flows[0], EDITED_CONTENT_TAG));
+}
+
+#[test]
+fn host_only_edit_is_checked_against_the_connection_pass_names() {
+    let mut setup = Setup::bound(scope(&[APP, STAGING]), RelayPolicy::Block, PAUSE_REQUESTS);
+    setup.names = true;
+    let (ran, net) = run(4, &setup, |cx, ctl| async move {
+        let mut c = open_and_send(&ctl, &get("/", APP)).await;
+        let held = ctl.held(&cx).await;
+        let change = with_header(&held, "Host", STAGING);
+        ctl.queue()
+            .resume(held.id, Decision::Request(Box::new(change)))
+            .expect("resume");
+        read_reply(&mut c).await
+    });
+    let reply = ran.out.expect("refusal");
+    assert_eq!(reply.status, 403);
+    assert_eq!(reply.code().as_deref(), Some("name-not-listed"));
+    net.assert_no_peer_reached();
+}
+
+#[test]
+fn a_host_edit_cannot_relay_an_unlisted_address_off_pass() {
+    let config = PAUSE_REQUESTS.replace(APP, THIRD);
+    let (ran, net) = run(
+        4,
+        &Setup::bound(scope(&[THIRD, APP]), RelayPolicy::Allow, &config),
+        |cx, ctl| async move {
+            let mut c = open_and_send(&ctl, &get("/", THIRD)).await;
+            let held = ctl.held(&cx).await;
+            let change = with_header(&held, "Host", APP);
+            ctl.queue()
+                .resume(held.id, Decision::Request(Box::new(change)))
+                .expect("resume");
+            read_reply(&mut c).await
+        },
+    );
+    let reply = ran.out.expect("refusal");
+    assert_eq!(reply.status, 403);
+    assert_eq!(reply.code().as_deref(), Some("address-not-listed"));
+    net.assert_no_peer_reached();
+}
+
+#[test]
+fn a_non_host_intercept_edit_does_not_relax_the_destination_rule() {
+    let (ran, net) = run(
+        4,
+        &Setup::bound(scope(&[APP, STAGING]), RelayPolicy::Block, PAUSE_REQUESTS),
+        |cx, ctl| async move {
+            let mut c = open_and_send(&ctl, &get("/", APP)).await;
+            let held = ctl.held(&cx).await;
+            let mut change = with_header(&held, "X-Test", "1");
+            let mut to = held.snapshot.destination.clone();
+            STAGING.clone_into(&mut to.host);
+            change.destination = Some(to);
+            ctl.queue()
+                .resume(held.id, Decision::Request(Box::new(change)))
+                .expect("resume");
+            read_reply(&mut c).await
+        },
+    );
+    let reply = ran.out.expect("refusal");
+    assert_eq!(reply.status, 403);
+    assert_eq!(reply.code().as_deref(), Some("destination-disagrees"));
+    net.assert_no_peer_reached();
 }
 
 #[test]

@@ -422,9 +422,7 @@ fn hostile_script_names_and_errors_are_escaped_everywhere() {
 
 /// The run's temporary directory is not part of a snapshot.
 fn redact(w: &World, text: &str) -> String {
-    let root = fs::canonicalize(w.root()).expect("root");
-    text.replace(root.to_str().expect("utf-8"), "<root>")
-        .replace(w.root().to_str().expect("utf-8"), "<root>")
+    crate::test_support::normalize_temp_path(text, w.root(), "<root>")
 }
 
 #[test]
@@ -502,6 +500,10 @@ fn relayed_get(listener: &str, origin: std::net::SocketAddr, path: &str) -> Stri
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one script lifecycle is asserted in chronological order"
+)]
 fn a_script_that_always_errors_is_disabled_and_visible_until_reload() {
     let w = World::new();
     let store = w.project().join(".teapot");
@@ -544,7 +546,10 @@ fn a_script_that_always_errors_is_disabled_and_visible_until_reload() {
     // bn-20av: the working directory does not lead to the project.
     assert_eq!(
         flaky["fix"],
-        format!("teapot scripts reload --project {}", w.project().display())
+        format!(
+            "teapot scripts reload --project {}",
+            crate::test_support::canonical_path(&w.project()).display()
+        )
     );
     assert_eq!(
         (flaky["calls"].as_u64(), flaky["errors"].as_u64()),

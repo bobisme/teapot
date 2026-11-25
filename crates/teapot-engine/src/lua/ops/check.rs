@@ -1300,7 +1300,14 @@ fn hop_response(
             job.error();
             let mut r = CheckResponse::refused(
                 "outcome-unknown",
-                "the request was written and no whole answer came; it is not sent again",
+                format!(
+                    "{} and no whole answer came; it is not sent again",
+                    crate::replay::physical_emission_description(
+                        "the request",
+                        hop.sent_bytes,
+                        hop.sent_bytes_known,
+                    )
+                ),
             );
             r.class = ResponseClass::Unknown;
             r.refused = None;

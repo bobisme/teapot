@@ -99,6 +99,7 @@ const THIRD_IP: &str = "198.51.100.9";
 
 /// The fix every refusal of a request to the third party names.
 const ADD_THIRD: &str = "teapot scope add third.example.net";
+const RESUME_HELP: &str = "teapot intercept queue resume --help";
 /// The fix every empty-scope refusal of a request to the app names.
 const ADD_APP: &str = "teapot scope add app.example.test";
 
@@ -1315,15 +1316,16 @@ fn an_intercept_resumed_with_an_out_of_scope_host_is_refused_and_stored_as_origi
     );
     assert_no_peer(&runs);
     let ran = &runs[0];
-    assert_check_refused(&ran.out[0], ADD_THIRD);
+    assert_check_refused(&ran.out[0], RESUME_HELP);
     assert_proxy_refused(&ran.out[1], ADD_THIRD);
     let flow = &ran.flows[0];
     assert_refused_flow(flow, Provenance::Originated, RefusedBy::Gate);
-    assert!(has_tag(flow, EDITED_TAG) && has_tag(flow, EDITED_DESTINATION_TAG));
+    assert!(has_tag(flow, EDITED_TAG));
+    assert!(!has_tag(flow, EDITED_DESTINATION_TAG));
 }
 
 #[test]
-fn an_intercept_resumed_with_an_in_scope_host_is_sent_there_as_originated() {
+fn an_intercept_resumed_with_an_in_scope_host_stays_on_its_destination() {
     let runs = run(
         &Setup::new(scope(&[APP, STAGING]), PAUSE_APP),
         |cx, ctl| async move {
@@ -1334,11 +1336,18 @@ fn an_intercept_resumed_with_an_in_scope_host_is_sent_there_as_originated() {
     );
     let ran = &runs[0];
     assert_eq!(ran.out[0], Got::Check(None));
-    assert_reply(&ran.out[1], 200, "staged");
-    assert_eq!(dials(ran), [sock(STAGING_IP, 80)]);
+    assert_reply(&ran.out[1], 200, "ok");
+    assert_eq!(dials(ran), [sock(APP_IP, 80)]);
+    assert_eq!(
+        ran.net.handle(sock(APP_IP, 80)).requests()[0]
+            .host
+            .as_deref(),
+        Some(STAGING)
+    );
     let flow = &ran.flows[0];
     assert_eq!(flow.provenance, Provenance::Originated);
-    assert!(has_tag(flow, EDITED_DESTINATION_TAG));
+    assert!(has_tag(flow, EDITED_TAG));
+    assert!(!has_tag(flow, EDITED_DESTINATION_TAG));
 }
 
 #[test]

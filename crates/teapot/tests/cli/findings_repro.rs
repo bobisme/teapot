@@ -436,9 +436,11 @@ fn the_reproduction_prints_as_text_and_as_json_complete_with_a_notice_on_stderr(
         "{value:#}"
     );
     // The `--project` the CLI adds to a printed line is this run's directory.
-    let shown = serde_json::to_string_pretty(&value)
-        .expect("json")
-        .replace(&w.project().to_string_lossy().into_owned(), "<project>");
+    let shown = crate::test_support::normalize_temp_path(
+        &serde_json::to_string_pretty(&value).expect("json"),
+        &w.project(),
+        "<project>",
+    );
     insta::assert_snapshot!("json", shown);
 }
 

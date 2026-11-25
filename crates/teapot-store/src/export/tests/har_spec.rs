@@ -5,8 +5,8 @@
 
 use serde_json::Value;
 
-use super::super::{Bodies, ExportItem, ExportOptions, Format, render};
-use super::fixtures::cases;
+use super::super::{Bodies, ExportItem, ExportOptions, Format, RawPart, render};
+use super::fixtures::{cases, response};
 
 fn string(v: &Value, what: &str) {
     assert!(v.is_string(), "{what} must be a string, got {v}");
@@ -227,6 +227,214 @@ fn a_flow_without_a_response_is_a_failed_request_not_an_invalid_entry() {
     validate(&v);
     let e = &v["log"]["entries"][0];
     assert_eq!(e["response"]["status"], 0);
+    assert_eq!(e["_teapot"]["responseRepresentation"], "unknown");
     assert_eq!(e["_teapot"]["error"], "invalid request target");
     assert_eq!(e["_teapot"]["state"], "malformed");
+}
+
+fn assert_rebuilt_response_har(entry: &Value) {
+    assert_eq!(entry["_teapot"]["responseRepresentation"], "parsed_rebuilt");
+    assert_eq!(entry["response"]["statusText"], "");
+    let response_names: Vec<&str> = entry["response"]["headers"]
+        .as_array()
+        .expect("response headers")
+        .iter()
+        .filter_map(|header| header["name"].as_str())
+        .collect();
+    assert_eq!(response_names, ["x-first", "x-second", "content-length"]);
+    assert!(
+        entry["_teapot"]["notes"]
+            .as_array()
+            .expect("notes")
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|note| note.contains("physical origin response is unavailable"))
+    );
+}
+
+fn assert_rebuilt_request_har(entry: &Value) {
+    assert_eq!(entry["_teapot"]["requestRepresentation"], "logical_checked");
+    let names: Vec<&str> = entry["request"]["headers"]
+        .as_array()
+        .expect("headers")
+        .iter()
+        .filter_map(|header| header["name"].as_str())
+        .collect();
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("connection"))
+    );
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("x-private"))
+    );
+    assert!(names.iter().any(|name| name.eq_ignore_ascii_case("x-kept")));
+    assert!(
+        entry["_teapot"]["notes"]
+            .as_array()
+            .expect("notes")
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|note| note.contains("physical upstream representation is unavailable"))
+    );
+}
+
+fn assert_raw_response_provenance(
+    flow: &teapot_core::flow::Flow,
+    native: &teapot_core::flow::Flow,
+    bodies: &Bodies,
+) {
+    let items = [ExportItem { flow, bodies }];
+    let mut options = ExportOptions::for_format(Format::Raw);
+    options.raw_part = RawPart::Response;
+    let response_raw =
+        render(Format::Raw, &items, &options).expect_err("physical origin response is unavailable");
+    assert!(
+        response_raw
+            .to_string()
+            .contains("physical origin response"),
+        "{response_raw}"
+    );
+
+    let native_items = [ExportItem {
+        flow: native,
+        bodies,
+    }];
+    let native_raw = render(Format::Raw, &native_items, &options)
+        .expect("native physical response remains exportable");
+    assert!(
+        native_raw
+            .bytes
+            .starts_with(b"HTTP/1.1 200 Origin Odd Reason\r\nX-Second: two\r\n")
+    );
+    assert!(
+        native_raw
+            .bytes
+            .windows(b"Connection: X-Origin-Only".len())
+            .any(|window| window == b"Connection: X-Origin-Only")
+    );
+
+    let mut unclassified = native.clone();
+    unclassified.connection.upstream_backend = None;
+    unclassified.connection.upstream_response_representation =
+        teapot_core::flow::ResponseRepresentation::Unknown;
+    let unclassified_items = [ExportItem {
+        flow: &unclassified,
+        bodies,
+    }];
+    let unknown_raw = render(Format::Raw, &unclassified_items, &options)
+        .expect_err("an old unclassified response is not physical evidence");
+    assert!(
+        unknown_raw.to_string().contains("physical origin response"),
+        "{unknown_raw}"
+    );
+}
+
+#[test]
+fn rebuilt_connection_filtered_request_is_exported_as_logical_and_raw_refuses_it() {
+    let mut flow = cases().remove(0).1;
+    let body = br#"{"items":[1,2],"api_key":"key-777-888"}"#;
+    flow.response = Some(response(
+        200,
+        "Origin Odd Reason",
+        &[
+            (b"X-Second", b"two"),
+            (b"Connection", b"X-Origin-Only"),
+            (b"X-Origin-Only", b"secret-hop-field"),
+            (b"x-first", b"one"),
+            (b"cOnTeNt-LeNgTh", b"auto"),
+        ],
+        Some(body),
+    ));
+    let native = flow.clone();
+    flow.request.headers.push(b"connection", b"x-private");
+    flow.request.headers.push(b"x-private", b"client-only");
+    let mut checked = flow.request.clone();
+    checked.headers.remove_all(b"connection");
+    checked.headers.remove_all(b"x-private");
+    checked.headers.push(b"x-kept", b"logical");
+    checked.raw_head = teapot_core::flow::WireBytes::default();
+    flow.request_sent = Some(checked);
+    flow.connection.upstream_request_rebuilt = true;
+    flow.connection.upstream_backend = Some(teapot_core::flow::UpstreamBackend::Impersonate);
+    flow.connection.upstream_response_representation =
+        teapot_core::flow::ResponseRepresentation::ParsedRebuilt;
+    // Wreq has already discarded the distinctive origin reason, header
+    // spelling/order, framing spelling and Connection-nominated field by this
+    // seam. The synthesized head is self-consistent and useful, but it is not
+    // physical origin evidence.
+    flow.response = Some(response(
+        200,
+        "",
+        &[
+            (b"x-first", b"one"),
+            (b"x-second", b"two"),
+            (b"content-length", b"auto"),
+        ],
+        Some(body),
+    ));
+    let bodies = Bodies::default();
+    let items = [ExportItem {
+        flow: &flow,
+        bodies: &bodies,
+    }];
+
+    let har = render(
+        Format::Har,
+        &items,
+        &ExportOptions::for_format(Format::Har).no_redact(),
+    )
+    .expect("logical HAR");
+    let value: Value = serde_json::from_slice(&har.bytes).expect("HAR JSON");
+    let entry = &value["log"]["entries"][0];
+    assert_rebuilt_request_har(entry);
+    assert_rebuilt_response_har(entry);
+
+    let curl = render(
+        Format::Curl,
+        &items,
+        &ExportOptions::for_format(Format::Curl).no_redact(),
+    )
+    .expect("logical curl");
+    let curl = String::from_utf8(curl.bytes).expect("curl text");
+    assert!(curl.contains("logical checked request"), "{curl}");
+    assert!(
+        curl.contains("X-Kept: logical") || curl.contains("x-kept: logical"),
+        "{curl}"
+    );
+    assert!(!curl.contains("client-only"), "{curl}");
+
+    let raw = render(Format::Raw, &items, &ExportOptions::for_format(Format::Raw))
+        .expect_err("physical request bytes are unavailable");
+    assert!(
+        raw.to_string().contains("physical upstream request"),
+        "{raw}"
+    );
+
+    assert_raw_response_provenance(&flow, &native, &bodies);
+
+    flow.request_sent = None;
+    let fallback_items = [ExportItem {
+        flow: &flow,
+        bodies: &bodies,
+    }];
+    let fallback = render(
+        Format::Har,
+        &fallback_items,
+        &ExportOptions::for_format(Format::Har).no_redact(),
+    )
+    .expect("client fallback HAR");
+    let fallback: Value = serde_json::from_slice(&fallback.bytes).expect("fallback HAR JSON");
+    let entry = &fallback["log"]["entries"][0];
+    assert_eq!(entry["_teapot"]["requestRepresentation"], "client_received");
+    assert!(
+        entry["_teapot"]["notes"]
+            .as_array()
+            .expect("fallback notes")
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|note| note.contains("fell back to the client-received request"))
+    );
 }

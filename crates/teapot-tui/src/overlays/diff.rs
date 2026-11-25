@@ -25,7 +25,7 @@
 //!
 //! # Keys
 //!
-//! `s` or Tab switch side by side and unified (a screen under 60 columns is
+//! `u` switches the request form; `s` or Tab switch side by side and unified (a screen under 60 columns is
 //! always unified), `j`/`k`/Up/Down scroll a line, PageUp/PageDown a page,
 //! Home/End the ends, the wheel scrolls. Esc or `q` closes. The overlay reads
 //! these keys itself; the user keymap does not rebind them. Only the rows on
@@ -76,9 +76,18 @@ const MIN_SPLIT: u16 = 60;
 ///
 /// The command's error (an unknown flow, no engine).
 pub fn fetch(client: &SharedClient, a: u64, b: u64) -> Result<Value, CommandError> {
+    fetch_form(client, a, b, false)
+}
+
+fn fetch_form(
+    client: &SharedClient,
+    a: u64,
+    b: u64,
+    original: bool,
+) -> Result<Value, CommandError> {
     let call = Call::new(
         "flows.diff",
-        json!({ "a": a.to_string(), "b": b.to_string(), "context": CONTEXT }),
+        json!({ "a": a.to_string(), "b": b.to_string(), "context": CONTEXT, "original": original }),
     );
     client.call(&call).map(|envelope| envelope.value)
 }
@@ -115,12 +124,13 @@ impl Mode {
 #[derive(Debug)]
 struct Ready {
     built: Built,
+    form: &'static str,
     /// The unified lines, made once.
     unified: Vec<Pieces>,
 }
 
 impl Ready {
-    fn new(built: Built) -> Self {
+    fn new(built: Built, reply: &Value) -> Self {
         let mut unified = Vec::with_capacity(built.rows.len());
         for row in &built.rows {
             match row {
@@ -130,7 +140,21 @@ impl Ready {
                 }
             }
         }
-        Self { built, unified }
+        let form = if reply["request_form"] == "original" {
+            "client requests"
+        } else {
+            match (reply["a_edited"].as_bool(), reply["b_edited"].as_bool()) {
+                (Some(true), Some(true)) => "sent requests",
+                (Some(true), Some(false)) | (Some(false), Some(true)) => "mixed request forms",
+                (Some(false), Some(false)) => "client requests",
+                _ => "request forms",
+            }
+        };
+        Self {
+            built,
+            form,
+            unified,
+        }
     }
 }
 
@@ -153,6 +177,8 @@ pub struct DiffView {
     a: u64,
     b: u64,
     load: Shared,
+    original_load: Shared,
+    original: bool,
     mode: Mode,
     scroll: usize,
     /// Content rows at the last draw, and the largest scroll it allowed.
@@ -161,11 +187,13 @@ pub struct DiffView {
 }
 
 impl DiffView {
-    fn new(a: u64, b: u64, load: Shared) -> Self {
+    fn new(a: u64, b: u64, load: Shared, original_load: Shared) -> Self {
         Self {
             a,
             b,
             load,
+            original_load,
+            original: false,
             mode: Mode::default(),
             scroll: 0,
             page: Cell::new(0),
@@ -333,6 +361,11 @@ impl Modal<Msg> for DiffView {
                     self.scroll = 0;
                     Handled::Consumed
                 }
+                (_, Some('u')) => {
+                    self.original = !self.original;
+                    self.scroll = 0;
+                    Handled::Consumed
+                }
                 (KeyCode::Up, _) | (_, Some('k')) => {
                     self.scroll_by(-1);
                     Handled::Consumed
@@ -375,7 +408,21 @@ impl Modal<Msg> for DiffView {
     fn view(&self, surface: &mut Surface<'_, '_>, screen: Rect) {
         let area = screen.inset(1);
         surface.fill(area, Style::new());
-        let title = format!("Diff #{} and #{} · {}", self.a, self.b, self.mode.title());
+        let guard = lock(if self.original {
+            &self.original_load
+        } else {
+            &self.load
+        });
+        let form = match &*guard {
+            Load::Ready(ready) => ready.form,
+            _ => "request forms",
+        };
+        let title = format!(
+            "Diff #{} and #{} · {} · {form}",
+            self.a,
+            self.b,
+            self.mode.title()
+        );
         let inner = surface.panel(area, &title, Style::new());
         let body = Rect::new(
             inner.x.saturating_add(1),
@@ -383,7 +430,6 @@ impl Modal<Msg> for DiffView {
             inner.width.saturating_sub(2),
             inner.height.saturating_sub(1),
         );
-        let guard = lock(&self.load);
         let range = match &*guard {
             Load::Loading => {
                 surface.line(
@@ -413,7 +459,7 @@ impl Modal<Msg> for DiffView {
         let position = range.map_or_else(String::new, |(from, to)| {
             format!("   lines {}-{}", from + 1, to)
         });
-        let help = format!("s layout  j/k scroll  PgUp/PgDn  Esc close{position}");
+        let help = format!("s layout  u request form  j/k scroll  PgUp/PgDn  Esc close{position}");
         surface.line(
             Rect::new(body.x, body.bottom(), body.width, 1),
             &Line::from_spans([Span::role(help, Role::Muted)]),
@@ -425,20 +471,29 @@ impl Modal<Msg> for DiffView {
 /// fetch. For any action that has two flow IDs.
 pub fn open_pair(app: &mut App, a: u64, b: u64) -> Cmd<Msg> {
     let load: Shared = Arc::new(Mutex::new(Load::Loading));
+    let original_load: Shared = Arc::new(Mutex::new(Load::Loading));
     let Some(client) = app.client.clone() else {
         *lock(&load) = Load::Failed("no engine is connected".to_owned());
-        app.open(DiffView::new(a, b, load));
+        *lock(&original_load) = Load::Failed("no engine is connected".to_owned());
+        app.open(DiffView::new(a, b, load, original_load));
         return Cmd::None;
     };
-    app.open(DiffView::new(a, b, Arc::clone(&load)));
+    app.open(DiffView::new(
+        a,
+        b,
+        Arc::clone(&load),
+        Arc::clone(&original_load),
+    ));
     Cmd::task(move || {
         let result = fetch(&client, a, b)
             .map_err(|e| e.message().to_owned())
             .and_then(|reply| {
                 // Layout code is ours; a bug there must cost this diff, not
                 // the TUI.
-                catch_unwind(AssertUnwindSafe(|| build::build(&reply).map(Ready::new)))
-                    .map_err(|_| "the diff could not be laid out".to_owned())?
+                catch_unwind(AssertUnwindSafe(|| {
+                    build::build(&reply).map(|built| Ready::new(built, &reply))
+                }))
+                .map_err(|_| "the diff could not be laid out".to_owned())?
             });
         *lock(&load) = match result {
             Ok(ready) => Load::Ready(Box::new(ready)),
@@ -446,6 +501,18 @@ pub fn open_pair(app: &mut App, a: u64, b: u64) -> Cmd<Msg> {
                 tracing::warn!("flows.diff {a} {b}: {why}");
                 Load::Failed(why)
             }
+        };
+        let original = fetch_form(&client, a, b, true)
+            .map_err(|e| e.message().to_owned())
+            .and_then(|reply| {
+                catch_unwind(AssertUnwindSafe(|| {
+                    build::build(&reply).map(|built| Ready::new(built, &reply))
+                }))
+                .map_err(|_| "the diff could not be laid out".to_owned())?
+            });
+        *lock(&original_load) = match original {
+            Ok(ready) => Load::Ready(Box::new(ready)),
+            Err(why) => Load::Failed(why),
         };
         Msg::Action(REFRESH)
     })

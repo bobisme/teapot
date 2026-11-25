@@ -140,8 +140,9 @@ pub struct SentHop {
     /// Where it went: `scheme://host:port`.
     pub destination: String,
     /// `complete` (the whole response was read), `unknown` (bytes were
-    /// written but no complete response came; the server may have acted) or
-    /// `stopped` (a stop cut it).
+    /// written or an alternate transport may have emitted the request, but
+    /// no complete response came; the server may have acted) or `stopped`
+    /// (a stop cut it).
     pub outcome: String,
     /// The flow's state: `complete`, `interrupted`, ...
     pub state: String,
@@ -149,13 +150,22 @@ pub struct SentHop {
     pub status: Option<u16>,
     /// The response body length in bytes when known.
     pub length: Option<u64>,
-    /// Bytes written to the server.
+    /// Physical request bytes known to have been written. When tags contains
+    /// `request-sent-wire-unknown`, zero means the rebuilt request's physical
+    /// byte count is unavailable, not that nothing was sent.
     pub sent_bytes: u64,
+    /// Whether `sent_bytes` is an exact known physical count. False when an
+    /// alternate upstream rebuilt the request without exposing its emitted
+    /// representation. Missing in an older mixed-version response decodes
+    /// conservatively as false because its backend is not known.
+    #[serde(default)]
+    pub sent_bytes_known: bool,
     /// Milliseconds from the first write to the end of the response.
     pub elapsed_ms: u64,
     /// The `Location` header of a redirect, when it has one. Server data.
     pub location: Option<String>,
-    /// Tags the flow carries (`outcome-unknown`, `host-noncanonical`).
+    /// Tags the flow carries (`outcome-unknown`, `host-noncanonical`,
+    /// `request-sent-wire-unknown`).
     pub tags: Vec<String>,
 }
 
@@ -177,11 +187,16 @@ pub struct RequestSent {
     pub dry_run: bool,
     /// Where it goes: `scheme://host:port`.
     pub destination: String,
-    /// The request as written to the wire (head and body), lossy text.
-    /// With `--raw-file` these are the file's bytes.
+    /// The command's request input before session and backend processing,
+    /// as lossy text. With `--raw-file` these are the file's bytes. This is
+    /// not evidence of the physical upstream representation.
     pub request: String,
-    /// Bytes in that request.
+    /// Bytes in that command input.
     pub request_bytes: u64,
+    /// What the top-level `request` and `request_bytes` describe. Missing in
+    /// an older mixed-version response decodes conservatively as `unknown`.
+    #[serde(default)]
+    pub request_representation: super::flows::RequestRepresentation,
     /// The flow of the first request; null for `--dry-run`.
     pub flow: Option<u64>,
     /// The final response's status; null for `--dry-run` or no response.
@@ -234,9 +249,9 @@ impl Command for RequestsSend {
              name, and the global `--raw` (unescaped output) is a different \
              flag. `--http2` offers HTTP/2 over TLS with HTTP/1.1 fallback. `--follow N` follows up to N redirects, each checked. \
              `--timeout SECS` bounds the wait for the response. `--dry-run` \
-             shows the request and what scope would say (`would_refuse`), and sends \
+             shows the command input and what scope would say (`would_refuse`), and sends \
              nothing and spends nothing; the pass is not consulted. If the connection is lost \
-             after the request was written, the outcome is unknown (exit 2, reason \
+             after the request was written, or an alternate transport may have emitted it, the outcome is unknown (exit 2, reason \
              `outcome-unknown`) and the request is never sent again; a send cut by a \
              stop exits 4 with the stop's reason, also when the stop fell before a \
              redirect hop (the message says how many requests were sent and names the \
@@ -313,6 +328,7 @@ impl Command for RequestsSend {
             "status",
             "destination",
             "request_bytes",
+            "request_representation",
             "session_text",
         ])
         .examples(&[
@@ -393,8 +409,9 @@ pub struct LookupFlow {
     /// login, the first try: the record names the retry's hops).
     pub hop: Option<u32>,
     /// What the send recorded for that hop: `complete`, `unknown` (bytes
-    /// were written and no complete response came) or `stopped`; null when
-    /// the send did not get as far as recording it.
+    /// were written or an alternate transport may have emitted the request,
+    /// and no complete response came) or `stopped`; null when the send did
+    /// not get as far as recording it.
     pub outcome: Option<String>,
     /// How it is known: `record` (the completed send named it) or `tag`
     /// (the flow carries `send-ref:REF`; what a send cut short left).
@@ -656,6 +673,61 @@ mod tests {
 
     use super::*;
     use crate::registry::{CommandInfo, Effect};
+
+    #[test]
+    fn sent_hop_json_exposes_unknown_physical_byte_count_explicitly() {
+        let mut value = serde_json::to_value(SentHop {
+            flow: Some(7),
+            destination: "https://app.example.test:443".to_owned(),
+            outcome: "unknown".to_owned(),
+            state: "interrupted".to_owned(),
+            status: None,
+            length: None,
+            sent_bytes: 0,
+            sent_bytes_known: false,
+            elapsed_ms: 3,
+            location: None,
+            tags: vec!["request-sent-wire-unknown".to_owned()],
+        })
+        .expect("serialize sent hop");
+        assert_eq!(value["sent_bytes"], 0);
+        assert_eq!(value["sent_bytes_known"], false);
+        value
+            .as_object_mut()
+            .expect("sent hop object")
+            .remove("sent_bytes_known");
+        let old: SentHop = serde_json::from_value(value).expect("old sent hop JSON");
+        assert!(
+            !old.sent_bytes_known,
+            "mixed-version evidence degrades to unknown"
+        );
+    }
+
+    #[test]
+    fn old_request_sent_json_degrades_request_representation_to_unknown() {
+        let old = json!({
+            "dry_run": true,
+            "destination": "https://app.example.test:443",
+            "request": "GET / HTTP/1.1\r\nHost: app.example.test\r\n\r\n",
+            "request_bytes": 46,
+            "flow": null,
+            "status": null,
+            "hops": [],
+            "would_refuse": null,
+            "session": {"name": null, "source": "none"},
+            "withheld": null,
+            "csrf": null,
+            "relogin": null,
+            "session_text": "session  none (none)"
+        });
+        let decoded: RequestSent = serde_json::from_value(old).expect("old request reply");
+        assert_eq!(
+            decoded.request_representation,
+            super::super::flows::RequestRepresentation::Unknown
+        );
+        let current = serde_json::to_value(decoded).expect("current request reply");
+        assert_eq!(current["request_representation"], "unknown");
+    }
 
     #[test]
     fn a_reference_is_checked_and_the_error_says_what_to_type() {

@@ -372,6 +372,8 @@ pub struct RaceItem {
     pub release_step: Option<u64>,
     /// Request bytes written.
     pub sent_bytes: u64,
+    /// Whether `sent_bytes` is an exact known physical count.
+    pub sent_bytes_known: bool,
     /// The response was a challenge, not an answer to compare.
     pub blocked: bool,
     /// Why, for every state but [`ItemState::Answered`].
@@ -958,6 +960,7 @@ fn item_of(
         answer_after_ns: None,
         release_step: None,
         sent_bytes: 0,
+        sent_bytes_known: true,
         blocked: false,
         reason: None,
     };
@@ -972,6 +975,7 @@ fn item_of(
             item.status = hop.status;
             item.length = hop.length;
             item.sent_bytes = hop.sent_bytes;
+            item.sent_bytes_known = hop.sent_bytes_known;
             item.released_at_ns = hop.released_at.map(ns);
             item.release_ambiguous = hop.release_ambiguous;
             item.release_step = hop.released_step;

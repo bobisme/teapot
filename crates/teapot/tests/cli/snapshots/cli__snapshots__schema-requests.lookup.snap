@@ -396,7 +396,7 @@ expression: pretty(schema)
             ]
           },
           "outcome": {
-            "description": "What the send recorded for that hop: `complete`, `unknown` (bytes\nwere written and no complete response came) or `stopped`; null when\nthe send did not get as far as recording it.",
+            "description": "What the send recorded for that hop: `complete`, `unknown` (bytes\nwere written or an alternate transport may have emitted the request,\nand no complete response came) or `stopped`; null when the send did\nnot get as far as recording it.",
             "type": [
               "string",
               "null"

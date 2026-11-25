@@ -46,6 +46,10 @@
 //! twice, by anything: the option on one is a bug (debug assertion) and is
 //! ignored. A send retried this way is not sent a third time after a
 //! logged-out answer (`not_retried: retried-once`).
+//! An alternate upstream's unknown outcome whose physical byte count is also
+//! unknown is never retried or used to enter relogin/CSRF retry work: its
+//! dispatch winner means the target may already have acted. A complete
+//! response remains valid evidence for the ordinary logged-out rule.
 //!
 //! Owner: bn-k64x (M4, notes/m4-layout.md).
 
@@ -130,7 +134,54 @@ fn ended_unknown(sent: &SessionSent) -> bool {
     sent.replayed
         .hops
         .last()
-        .is_some_and(|h| matches!(h.outcome, Outcome::Unknown { .. }))
+        .is_some_and(|hop| matches!(hop.outcome, Outcome::Unknown { .. }))
+}
+
+/// Whether any automatic work may follow a completed send operation.
+///
+/// Alternate-transport dispatch without an exact physical-byte witness is
+/// terminal even when a response head was judged first: the peer may already
+/// have acted, so no resend, login, CSRF fetch, or secondary retry rule may
+/// create more traffic. A complete alternate response remains valid evidence
+/// for the ordinary logged-out rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutomaticFollowup {
+    Allowed,
+    WireUnknown,
+}
+
+impl AutomaticFollowup {
+    const fn allowed(self) -> bool {
+        matches!(self, Self::Allowed)
+    }
+}
+
+fn automatic_followup(replayed: &crate::replay::Replayed) -> AutomaticFollowup {
+    if replayed
+        .hops
+        .iter()
+        .any(|hop| matches!(hop.outcome, Outcome::Unknown { .. }) && !hop.sent_bytes_known)
+    {
+        AutomaticFollowup::WireUnknown
+    } else {
+        AutomaticFollowup::Allowed
+    }
+}
+
+fn batch_followup(batch: &crate::replay::Batch) -> AutomaticFollowup {
+    if batch
+        .sent
+        .iter()
+        .any(|replayed| !automatic_followup(replayed).allowed())
+    {
+        AutomaticFollowup::WireUnknown
+    } else {
+        AutomaticFollowup::Allowed
+    }
+}
+
+fn retryable_unknown(sent: &SessionSent) -> bool {
+    ended_unknown(sent) && automatic_followup(&sent.replayed).allowed()
 }
 
 /// Complete, not blocked: an answer that says the jar works (when it is not
@@ -239,7 +290,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         mut sent: SessionSent,
         again: &Again,
     ) -> (SessionSent, u64, bool) {
-        if !(again.unknown && ended_unknown(&sent)) {
+        if !(again.unknown && retryable_unknown(&sent)) {
             return (sent, again.generation, false);
         }
         let first = sent.replayed.hops.last().and_then(|h| h.flow);
@@ -272,8 +323,14 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
 
     /// The rules after one send (module docs).
     pub(super) async fn after(&self, cx: &Cx, first: SessionSent, again: Again) -> SessionSent {
+        if !automatic_followup(&first.replayed).allowed() {
+            return first;
+        }
         let (mut sent, sent_generation, retried) =
             Box::pin(self.unknown_retry(cx, first, &again)).await;
+        if !automatic_followup(&sent.replayed).allowed() {
+            return sent;
+        }
         let Some(name) = again.name.clone() else {
             return sent;
         };
@@ -323,6 +380,11 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         };
         used.retried = true;
         used.retry_flow = first_flow(&second).map(|f| f.0);
+        if !automatic_followup(&second.replayed).allowed() {
+            second.relogin = Some(used);
+            second.unknown_retry = sent.unknown_retry.take();
+            return second;
+        }
         if let Some(again_out) = &second.logged_out {
             // Logged out again: paused with both flows (`login.rs`); never
             // sent a third time.
@@ -354,6 +416,9 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         batch: &SessionBatch,
         again: Again,
     ) -> Option<ReloginUsed> {
+        if !batch_followup(&batch.batch).allowed() {
+            return None;
+        }
         let name = again.name.clone()?;
         let Some(logged_out) = batch.logged_out.clone() else {
             let well = batch
@@ -513,6 +578,188 @@ async fn retry_in_job<R: Resolve + 'static, D: Dial>(
 mod tests {
     use super::*;
     use teapot_core::flow::{Headers, HttpVersion, Request, RequestLine, Timing, WireBytes};
+
+    fn hop_with(outcome: Outcome, sent_bytes_known: bool) -> crate::replay::Hop {
+        crate::replay::Hop {
+            flow: None,
+            destination: teapot_core::flow::Destination {
+                scheme: teapot_core::flow::Scheme::Http,
+                host: "app.example.test".to_owned(),
+                port: 80,
+            },
+            outcome,
+            state: teapot_core::flow::FlowState::Interrupted,
+            status: None,
+            length: None,
+            sent_bytes: 0,
+            sent_bytes_known,
+            elapsed: std::time::Duration::ZERO,
+            tags: Vec::new(),
+            clearance: false,
+            blocked: None,
+            location: None,
+            released_at: None,
+            released_step: None,
+            release_ambiguous: false,
+            first_byte_at: None,
+            answer: None,
+        }
+    }
+
+    fn replayed_with(outcome: Outcome, sent_bytes_known: bool) -> crate::replay::Replayed {
+        crate::replay::Replayed {
+            hops: vec![hop_with(outcome, sent_bytes_known)],
+            follow_refused: None,
+        }
+    }
+
+    fn sent_with(outcome: Outcome, sent_bytes_known: bool) -> SessionSent {
+        SessionSent {
+            replayed: replayed_with(outcome, sent_bytes_known),
+            session: None,
+            withheld: None,
+            job: None,
+            learned: super::super::Learned::default(),
+            csrf: super::super::CsrfReport::default(),
+            logged_out: None,
+            relogin: None,
+            unknown_retry: None,
+        }
+    }
+
+    fn wire_unknown_sent() -> SessionSent {
+        sent_with(
+            Outcome::Unknown {
+                reason: "response body ended".to_owned(),
+            },
+            false,
+        )
+    }
+
+    fn logged_out() -> LoggedOut {
+        LoggedOut {
+            logged_out: true,
+            rule: "status:401".to_owned(),
+            hop: 0,
+            flow: None,
+            status: Some(401),
+        }
+    }
+
+    fn callback_count(decision: AutomaticFollowup) -> usize {
+        usize::from(decision.allowed())
+    }
+
+    #[test]
+    fn alternate_unknown_wire_evidence_cannot_enter_any_retry_rule() {
+        let native_unknown = sent_with(
+            Outcome::Unknown {
+                reason: "connection ended".to_owned(),
+            },
+            true,
+        );
+        let alternate_unknown = sent_with(
+            Outcome::Unknown {
+                reason: "connection ended".to_owned(),
+            },
+            false,
+        );
+        assert!(ended_unknown(&native_unknown));
+        assert!(retryable_unknown(&native_unknown));
+        assert_eq!(
+            automatic_followup(&native_unknown.replayed),
+            AutomaticFollowup::Allowed
+        );
+        assert!(ended_unknown(&alternate_unknown));
+        assert!(!retryable_unknown(&alternate_unknown));
+        assert_eq!(
+            automatic_followup(&alternate_unknown.replayed),
+            AutomaticFollowup::WireUnknown
+        );
+    }
+
+    #[test]
+    fn complete_alternate_response_can_enter_the_logged_out_rule() {
+        let mut sent = sent_with(Outcome::Complete, false);
+        sent.logged_out = Some(logged_out());
+        let decision = automatic_followup(&sent.replayed);
+        assert_eq!(decision, AutomaticFollowup::Allowed);
+        assert_eq!(callback_count(decision), 1, "logged-out callback runs");
+    }
+
+    #[test]
+    fn first_wire_unknown_result_runs_no_retry_login_or_csrf_callback() {
+        let sent = wire_unknown_sent();
+        let decision = automatic_followup(&sent.replayed);
+        assert_eq!(decision, AutomaticFollowup::WireUnknown);
+        assert_eq!(callback_count(decision), 0, "no automatic callback");
+    }
+
+    #[test]
+    fn unknown_retry_result_that_becomes_wire_unknown_runs_no_login_callback() {
+        let mut second = wire_unknown_sent();
+        second.unknown_retry = Some(UnknownRetry {
+            first: Some(FlowId(1)),
+            second: Some(FlowId(2)),
+            outcome: "unknown".to_owned(),
+        });
+        second.logged_out = Some(logged_out());
+        let decision = automatic_followup(&second.replayed);
+        assert_eq!(decision, AutomaticFollowup::WireUnknown);
+        assert_eq!(callback_count(decision), 0, "no login callback");
+    }
+
+    #[test]
+    fn relogin_retry_result_that_becomes_wire_unknown_runs_no_secondary_login_callback() {
+        let mut second = wire_unknown_sent();
+        second.relogin = Some(ReloginUsed {
+            logged_out_flow: Some(1),
+            rule: "status:401".to_owned(),
+            action: "logged-in".to_owned(),
+            login: Some("login-alice".to_owned()),
+            ran: true,
+            generation: 2,
+            login_flows: vec![2],
+            login_job: None,
+            retried: true,
+            retry_flow: Some(3),
+            not_retried: None,
+            reason: None,
+            paused: false,
+        });
+        second.logged_out = Some(logged_out());
+        let decision = automatic_followup(&second.replayed);
+        assert_eq!(decision, AutomaticFollowup::WireUnknown);
+        assert_eq!(callback_count(decision), 0, "no secondary login callback");
+    }
+
+    #[test]
+    fn a_batch_with_any_wire_unknown_send_cannot_enter_login_or_retry_work() {
+        let batch = crate::replay::Batch {
+            sent: vec![
+                replayed_with(Outcome::Complete, false),
+                replayed_with(
+                    Outcome::Unknown {
+                        reason: "response body ended".to_owned(),
+                    },
+                    false,
+                ),
+            ],
+            ended_by: None,
+        };
+        let decision = batch_followup(&batch);
+        assert_eq!(decision, AutomaticFollowup::WireUnknown);
+        assert_eq!(callback_count(decision), 0, "no batch login callback");
+
+        let all_complete = crate::replay::Batch {
+            sent: vec![
+                replayed_with(Outcome::Complete, true),
+                replayed_with(Outcome::Complete, false),
+            ],
+            ended_by: None,
+        };
+        assert_eq!(batch_followup(&all_complete), AutomaticFollowup::Allowed);
+    }
 
     fn message(method: &str) -> Message {
         let at = time::OffsetDateTime::from_unix_timestamp(1_893_456_000).expect("time");

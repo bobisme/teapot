@@ -42,7 +42,7 @@
 //! originated through the pipeline's own edit detection, so the scope gate
 //! and the pass gate check it at write time (out of scope: a local `403`, no
 //! peer reached). A content edit draws no allocator unit; an edit that
-//! changes the destination (an explicit one, or a new `Host`) is a new
+//! changes the destination (an explicit one, or a new absolute target) is a new
 //! request and draws one (`relay::http1`, from `FlowProvenance::spends_unit`).
 //! The proxy loop admits an edited resume as `WorkKind::InterceptResume`.
 //!
@@ -329,7 +329,7 @@ impl Intercept {
                 &held.snapshot.destination,
                 &held.snapshot.request,
                 &change.request,
-                HostEdit::MovesDestination,
+                HostEdit::HeaderOnly,
             )
         });
         check_intercept_edit(

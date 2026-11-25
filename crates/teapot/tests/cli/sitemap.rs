@@ -164,8 +164,11 @@ impl Fixture {
             stdout(&out),
             stderr(&out)
         );
-        format!("{}{}", stdout(&out), stderr(&out))
-            .replace(self.root.to_string_lossy().as_ref(), "<project>")
+        crate::test_support::normalize_temp_path(
+            &format!("{}{}", stdout(&out), stderr(&out)),
+            &self.root,
+            "<project>",
+        )
     }
 
     fn json(&self, args: &[&str]) -> Value {
@@ -258,11 +261,11 @@ fn the_default_view_is_a_tree_in_text_and_json() {
     let json = fx.json(&["sitemap", "show"]);
     // The CLI adds `--project <dir>` to the commands it prints: the
     // directory is a temporary one.
-    let redacted: Value = serde_json::from_str(
-        &json
-            .to_string()
-            .replace(fx.root.to_string_lossy().as_ref(), "<project>"),
-    )
+    let redacted: Value = serde_json::from_str(&crate::test_support::normalize_temp_path(
+        &json.to_string(),
+        &fx.root,
+        "<project>",
+    ))
     .expect("json");
     insta::assert_json_snapshot!("show-json", redacted);
     // The tree reads the same either way: the text is the rows' labels.

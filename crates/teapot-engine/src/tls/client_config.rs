@@ -117,6 +117,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 pub struct UpstreamTls {
     base: Arc<ClientConfig>,
     verifier: Arc<dyn ServerCertVerifier>,
+    trust_anchors: Arc<[Vec<u8>]>,
     roots: RootsReport,
     id: u64,
 }
@@ -144,12 +145,20 @@ impl UpstreamTls {
         provider: Arc<CryptoProvider>,
     ) -> Result<Self, ClientConfigError> {
         let mut store = RootCertStore::empty();
+        let mut trust_anchors = Vec::new();
         let mut roots = RootsReport::default();
         if trust.native_roots {
             let native = rustls_native_certs::load_native_certs();
-            let (added, ignored) = store.add_parsable_certificates(native.certs);
-            roots.native_added = added;
-            roots.native_unusable = ignored + native.errors.len();
+            roots.native_unusable = native.errors.len();
+            for certificate in native.certs {
+                match store.add(certificate.clone()) {
+                    Ok(()) => {
+                        roots.native_added += 1;
+                        trust_anchors.push(certificate.as_ref().to_vec());
+                    }
+                    Err(_) => roots.native_unusable += 1,
+                }
+            }
         }
         for (index, der) in trust.extra_anchors.iter().enumerate() {
             store.add(CertificateDer::from(der.clone())).map_err(|e| {
@@ -159,6 +168,7 @@ impl UpstreamTls {
                 }
             })?;
             roots.extra_added += 1;
+            trust_anchors.push(der.clone());
         }
         if store.is_empty() {
             return Err(ClientConfigError::NoRoots);
@@ -182,6 +192,7 @@ impl UpstreamTls {
         Ok(Self {
             base: Arc::new(base),
             verifier,
+            trust_anchors: trust_anchors.into(),
             roots,
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         })
@@ -191,6 +202,16 @@ impl UpstreamTls {
     #[must_use]
     pub const fn roots(&self) -> RootsReport {
         self.roots
+    }
+
+    /// The exact DER anchors accepted into the native verifier at startup.
+    ///
+    /// Alternate TLS implementations must build their verifier from this
+    /// snapshot rather than rereading system paths or selecting their own
+    /// root bundle.
+    #[must_use]
+    pub fn trust_anchors(&self) -> &[Vec<u8>] {
+        &self.trust_anchors
     }
 
     /// An identity for this configuration, part of the pool key: a pooled
@@ -235,7 +256,11 @@ impl UpstreamTls {
 
 #[cfg(test)]
 mod tests {
-    use rcgen::{CertificateParams, IsCa, KeyPair};
+    use rcgen::{
+        BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+        KeyUsagePurpose,
+    };
+    use rustls::pki_types::{ServerName, UnixTime};
 
     use super::*;
     use crate::clock::SystemClock;
@@ -251,6 +276,46 @@ mod tests {
         params.self_signed(&key).expect("cert").der().to_vec()
     }
 
+    struct TestChain {
+        root: Vec<u8>,
+        leaf: CertificateDer<'static>,
+    }
+
+    fn test_chain(name: &str) -> TestChain {
+        let ca_key = KeyPair::generate().expect("CA key");
+        let mut ca = CertificateParams::new(Vec::<String>::new()).expect("CA params");
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let root = ca.self_signed(&ca_key).expect("CA certificate");
+        let issuer = Issuer::new(ca, ca_key);
+
+        let leaf_key = KeyPair::generate().expect("leaf key");
+        let mut leaf = CertificateParams::new(vec![name.to_owned()]).expect("leaf params");
+        leaf.is_ca = IsCa::ExplicitNoCa;
+        leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf = leaf
+            .signed_by(&leaf_key, &issuer)
+            .expect("leaf certificate");
+        TestChain {
+            root: root.der().to_vec(),
+            leaf: leaf.der().clone(),
+        }
+    }
+
+    fn verifies(tls: &UpstreamTls, leaf: &CertificateDer<'static>, name: &str) -> bool {
+        let now = UnixTime::since_unix_epoch(std::time::Duration::from_hours(500_000));
+        tls.verifier
+            .verify_server_cert(
+                leaf,
+                &[],
+                &ServerName::try_from(name.to_owned()).expect("server name"),
+                &[],
+                now,
+            )
+            .is_ok()
+    }
+
     #[test]
     fn a_non_ca_anchor_is_used_not_dropped() {
         let tls = UpstreamTls::new(
@@ -260,6 +325,22 @@ mod tests {
         .expect("config");
         assert_eq!(tls.roots().extra_added, 2);
         assert_eq!(tls.roots().native_added, 0);
+        assert_eq!(tls.trust_anchors().len(), 2);
+    }
+
+    #[test]
+    fn startup_snapshot_and_native_verifier_share_the_exact_selected_roots() {
+        let trusted = test_chain("parity.test");
+        let omitted = test_chain("parity.test");
+        let tls = UpstreamTls::new(
+            SystemClock::shared(),
+            &TrustSettings::only(vec![trusted.root.clone()]),
+        )
+        .expect("config");
+
+        assert_eq!(tls.trust_anchors(), [trusted.root]);
+        assert!(verifies(&tls, &trusted.leaf, "parity.test"));
+        assert!(!verifies(&tls, &omitted.leaf, "parity.test"));
     }
 
     #[test]

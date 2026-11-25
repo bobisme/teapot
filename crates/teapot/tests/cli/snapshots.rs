@@ -997,6 +997,10 @@ fn real_output_validates_against_the_published_schema() {
     // (`m5_surface.rs`); no M5 bone edits this test.
     crate::m5_surface::real_output(&mut |args, exits| seen.case(&lab, args, exits));
 
+    // M6 (notes/m6-layout.md): each bone adds its lines under its own slot.
+    // bn-2m4t: exact-host clearance revocation (empty is idempotent success).
+    seen.case(&lab, &["clearances", "drop", "app.example.test"], &[0]);
+
     // Which commands were checked how.
     let infos = infos();
     let structural: BTreeSet<&str> = STRUCTURAL_ONLY
@@ -1047,7 +1051,7 @@ fn real_output_validates_against_the_published_schema() {
 /// Output with what differs between runs replaced: the scratch directory, and
 /// every RFC 3339 time.
 fn steady(lab: &Lab, text: &str) -> String {
-    let text = text.replace(&lab.root().to_string_lossy().into_owned(), "<root>");
+    let text = crate::test_support::normalize_temp_path(text, lab.root(), "<root>");
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -2015,6 +2019,11 @@ const NO_CAPTURED: &[(&str, &str)] = &[
     (
         "macros.verify",
         "statuses, classes, flow IDs, steps, locations, parameter names and sizes of values (escaped), and the macro file's own method and URL; never a response's bytes or a value of a request",
+    ),
+    // M6 (notes/m6-layout.md): each bone classifies its public command.
+    (
+        "clearances.drop",
+        "the exact canonical host the caller typed and whether a private row existed; never credential values",
     ),
 ];
 

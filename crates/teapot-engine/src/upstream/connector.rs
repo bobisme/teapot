@@ -272,6 +272,10 @@ pub struct ConnectRecord {
     pub reused: bool,
     /// TLS, for `https`.
     pub tls: Option<TlsRecord>,
+    /// Browser profile selected by the impersonate backend.
+    pub impersonate_profile: Option<String>,
+    /// Application protocol used by the alternate TLS transaction.
+    pub negotiated_alpn: Option<Vec<u8>>,
     /// Time from the start to the end of the connect.
     pub elapsed: Duration,
     /// bn-24i0: the upstream proxy hop, in upstream mode (`super::proxy`).
@@ -306,6 +310,8 @@ impl ConnectRecord {
             destination: None,
             reused: false,
             tls: None,
+            impersonate_profile: None,
+            negotiated_alpn: None,
             elapsed: Duration::ZERO,
             via: None,
         }
@@ -402,6 +408,9 @@ pub enum ConnectErrorKind {
     /// The final HTTP head could not be represented for the selected transport.
     #[error("the HTTP request head cannot be forwarded")]
     BackendRequest,
+    /// The alternate backend refused the final checked request before sending.
+    #[error("the impersonate backend refused the request: {0}")]
+    BackendRefused(&'static str),
     /// The negotiated HTTP/2 connection owner could not start.
     #[error("cannot start HTTP/2 upstream driver: {0}")]
     H2Driver(String),
@@ -457,8 +466,7 @@ fn backend_unavailable_message(backend: UpstreamBackend) -> String {
         return format!("upstream backend '{backend}' is unavailable");
     }
     match teapot_impersonate::availability() {
-        Ok(()) => "upstream backend 'impersonate' is unavailable: transport support is compiled and engine integration is pending"
-            .to_owned(),
+        Ok(()) => "upstream backend 'impersonate' is unavailable in this engine mode".to_owned(),
         Err(reason) => format!("upstream backend 'impersonate' is unavailable: {reason}"),
     }
 }
@@ -533,6 +541,8 @@ pub(crate) fn mixed_demo_refusal_for_test() -> ConnectError {
             destination: None,
             reused: false,
             tls: None,
+            impersonate_profile: None,
+            negotiated_alpn: None,
             elapsed: Duration::ZERO,
             via: None,
         }),
@@ -545,6 +555,9 @@ pub enum UpstreamStream<S> {
     Plain(S),
     /// TLS over `S`.
     Tls(Box<TlsStream<S>>),
+    /// A browser-profile transaction presented to the ordinary HTTP adapter.
+    #[cfg(feature = "impersonate")]
+    Impersonate(Box<super::impersonate::ImpersonateStream>),
 }
 
 impl<S> fmt::Debug for UpstreamStream<S> {
@@ -552,17 +565,96 @@ impl<S> fmt::Debug for UpstreamStream<S> {
         f.write_str(match self {
             Self::Plain(_) => "UpstreamStream::Plain",
             Self::Tls(_) => "UpstreamStream::Tls",
+            #[cfg(feature = "impersonate")]
+            Self::Impersonate(_) => "UpstreamStream::Impersonate",
         })
     }
 }
 
 impl<S> UpstreamStream<S> {
-    /// The transport under any TLS.
+    /// Whether writes are accepted only into a dormant alternate transaction.
+    #[cfg(feature = "impersonate")]
     #[must_use]
-    pub fn transport(&self) -> &S {
+    pub(crate) const fn is_impersonate(&self) -> bool {
         match self {
-            Self::Plain(s) => s,
-            Self::Tls(t) => t.get_ref(),
+            Self::Impersonate(_) => true,
+            Self::Plain(_) | Self::Tls(_) => false,
+        }
+    }
+
+    /// Maximum plaintext accepted before a buffering stream must flush.
+    ///
+    /// TLS bounds the uncertain plaintext to one record. Impersonation is an
+    /// atomic transaction: it accepts the complete checked head before its
+    /// only meaningful flush hands the request to the private worker.
+    #[must_use]
+    pub(crate) const fn buffered_step(&self) -> Option<usize> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Tls(_) => Some(crate::relay::http1::BUFFERED_STEP),
+            #[cfg(feature = "impersonate")]
+            Self::Impersonate(_) => Some(usize::MAX),
+        }
+    }
+
+    /// Cancels an alternate transaction before dropping its synthetic stream.
+    #[cfg(feature = "impersonate")]
+    pub(crate) fn cancel_transaction(&self) -> Option<teapot_impersonate::TransactionEvidence> {
+        if let Self::Impersonate(stream) = self {
+            return Some(stream.cancel_transaction());
+        }
+        None
+    }
+
+    /// Physical/action evidence published by an alternate transaction.
+    #[cfg(feature = "impersonate")]
+    #[must_use]
+    pub(crate) fn transaction_evidence(&self) -> Option<teapot_impersonate::TransactionEvidence> {
+        match self {
+            Self::Impersonate(stream) => Some(stream.transaction_evidence()),
+            Self::Plain(_) | Self::Tls(_) => None,
+        }
+    }
+
+    /// Registers authoritative pass and stop callbacks directly with an
+    /// alternate worker before it can win physical dispatch. This closes the
+    /// scheduler gap where the outer engine task has not yet polled a ready
+    /// control cut.
+    #[cfg(feature = "impersonate")]
+    pub(crate) fn bind_transaction_controls(
+        &mut self,
+        ticket: Option<&crate::stop::Ticket>,
+        lease: &crate::gate::lease::Lease,
+    ) {
+        if let Self::Impersonate(stream) = self {
+            stream.bind_transaction_controls(ticket, lease);
+        }
+    }
+
+    /// Carries a finite credential expiry into an alternate transport's
+    /// physical dispatch decision. Native transports revalidate at their own
+    /// write boundary and never call this path.
+    #[cfg(feature = "impersonate")]
+    pub(crate) fn limit_transaction_until(
+        &mut self,
+        expires_at: time::OffsetDateTime,
+        clock: &SharedClock,
+    ) -> io::Result<()> {
+        if let Self::Impersonate(stream) = self {
+            stream.limit_transaction_until(expires_at, clock)?;
+        }
+        Ok(())
+    }
+
+    /// The native transport under any TLS, or `None` for a transaction owned
+    /// by an alternate transport implementation.
+    #[must_use]
+    pub fn transport(&self) -> Option<&S> {
+        match self {
+            Self::Plain(s) => Some(s),
+            Self::Tls(t) => Some(t.get_ref()),
+            #[cfg(feature = "impersonate")]
+            Self::Impersonate(_) => None,
         }
     }
 }
@@ -576,6 +668,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for UpstreamStream<S> {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
             Self::Tls(t) => Pin::new(&mut **t).poll_read(cx, buf),
+            #[cfg(feature = "impersonate")]
+            Self::Impersonate(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
         }
     }
 }
@@ -589,6 +683,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for UpstreamStream<S> {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
             Self::Tls(t) => Pin::new(&mut **t).poll_write(cx, buf),
+            #[cfg(feature = "impersonate")]
+            Self::Impersonate(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
         }
     }
 
@@ -596,6 +692,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for UpstreamStream<S> {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_flush(cx),
             Self::Tls(t) => Pin::new(&mut **t).poll_flush(cx),
+            #[cfg(feature = "impersonate")]
+            Self::Impersonate(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
         }
     }
 
@@ -603,6 +701,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for UpstreamStream<S> {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
             Self::Tls(t) => Pin::new(&mut **t).poll_shutdown(cx),
+            #[cfg(feature = "impersonate")]
+            Self::Impersonate(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
         }
     }
 }
@@ -712,6 +812,77 @@ impl<'a> CheckedRequest<'a> {
                 proxy: None,
             },
         }
+    }
+
+    /// Returns an impersonated transaction with its selected browser profile
+    /// and application protocol recorded on the connection attempt.
+    #[cfg(feature = "impersonate")]
+    #[must_use]
+    pub fn connected_impersonate<S>(
+        self,
+        cx: &Cx,
+        stream: super::impersonate::ImpersonateStream,
+        profile: String,
+    ) -> Connected<S> {
+        let alpn = self.target.needs_tls().then(|| b"http/1.1".to_vec());
+        self.connected_with_metadata(
+            cx,
+            UpstreamStream::Impersonate(Box::new(stream)),
+            None,
+            Some(profile),
+            alpn,
+        )
+    }
+
+    /// Returns a connection with alternate transport facts. Test backends use
+    /// this to exercise the same flow-fact propagation as the production one.
+    #[must_use]
+    pub fn connected_with_metadata<S>(
+        mut self,
+        cx: &Cx,
+        stream: UpstreamStream<S>,
+        tls: Option<TlsRecord>,
+        profile: Option<String>,
+        alpn: Option<Vec<u8>>,
+    ) -> Connected<S> {
+        self.record.impersonate_profile = profile;
+        self.record.negotiated_alpn = alpn;
+        self.connected(cx, stream, tls)
+    }
+
+    /// Turns a pre-dial backend refusal into a connect error with this
+    /// checked request's audit record.
+    #[must_use]
+    pub fn refused(self, cx: &Cx, reason: &'static str) -> ConnectError {
+        let elapsed = since(self.start, cx.now());
+        fail(
+            ConnectErrorKind::BackendRefused(reason),
+            self.record,
+            elapsed,
+        )
+    }
+
+    /// Turns a redacted transport failure into a connect error with this
+    /// checked request's audit record.
+    #[must_use]
+    pub fn failed(self, cx: &Cx, reason: String) -> ConnectError {
+        let elapsed = since(self.start, cx.now());
+        let target = self.target.to_string();
+        fail(
+            ConnectErrorKind::Unreachable {
+                target,
+                last: reason,
+            },
+            self.record,
+            elapsed,
+        )
+    }
+
+    /// Whether certificate verification was explicitly disabled for this
+    /// checked target. Production callers normally receive `false`.
+    #[must_use]
+    pub fn accept_invalid_certificate(&self) -> bool {
+        self.tls.is_some_and(|tls| tls.insecure)
     }
 }
 
@@ -946,7 +1117,6 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
     }
 
     /// Registers a supplied implementation for the alternate backend slot.
-    /// The engine ships this slot empty.
     #[must_use]
     pub fn with_alternate_backend(mut self, backend: Arc<dyn Backend<D::Stream>>) -> Self {
         self.alternate = Some(backend);

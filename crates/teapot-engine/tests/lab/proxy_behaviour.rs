@@ -3259,7 +3259,7 @@ fn a_server_closing_unanswered_during_a_streamed_upload_gives_a_clean_502() {
 
 /// Bodies large enough to stream in many pieces, both ways, read back from
 /// the store byte for byte (not only their lengths): the request as received
-/// and as sent, the response as received and as sent.
+/// and as sent, the captured upstream response and response as sent.
 fn large_bodies(seed: u64) -> LabRun<Trace<Vec<u8>>> {
     const LEN: usize = 300_000;
     let pattern = |salt: u8| -> Vec<u8> {

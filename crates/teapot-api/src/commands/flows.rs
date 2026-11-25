@@ -22,6 +22,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+pub use teapot_core::flow::ResponseRepresentation;
 use teapot_core::flow::{FlowHttpVersion, FlowProtocol};
 
 use crate::registry::{ArgHint, Command, CommandSpec, Example, PathForm, Streaming, ValueHint};
@@ -495,6 +496,29 @@ pub struct BodyInfo {
     pub rest: Option<String>,
 }
 
+/// What relationship a displayed request has to bytes on an HTTP connection.
+///
+/// Alternate transports may rebuild a checked request with a private HTTP
+/// stack. In that case teapot retains the useful logical form but cannot
+/// claim that its spelling, header order, or framing is what the peer saw.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestRepresentation {
+    /// The producer did not provide enough evidence to classify the form.
+    #[default]
+    Unknown,
+    /// A request form derived from the physical upstream connection rather
+    /// than synthesized by an alternate transport.
+    PhysicalUpstream,
+    /// The authorized request used to build an alternate upstream
+    /// transaction; its physical upstream representation is unavailable.
+    LogicalChecked,
+    /// Input assembled by a command before session and backend processing.
+    CommandInput,
+    /// The request as received from the downstream client.
+    ClientReceived,
+}
+
 /// `flows show`: one flow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct FlowDetail {
@@ -566,54 +590,77 @@ pub struct FlowDetail {
     /// `captured` is 0 and `omitted` says why when there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_body_info: Option<BodyInfo>,
-    /// The status line and headers as received, one per line.
+    /// The captured upstream status line and headers, one per line. This may
+    /// be parsed/rebuilt rather than physical origin evidence; see
+    /// `response_representation`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_head: Option<String>,
-    /// The response body as text, when it is text and included.
+    /// The captured upstream response body as text, when it is text and
+    /// included. See `response_representation`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_body: Option<String>,
-    /// The response body as base64, when binary and `--binary` was given.
+    /// The captured upstream response body as base64, when binary and
+    /// `--binary` was given. See `response_representation`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_body_base64: Option<String>,
-    /// About the response body: present whenever bodies were asked for;
-    /// `captured` is 0 and `omitted` says why when there is none.
+    /// About the captured upstream response body: present whenever bodies
+    /// were asked for; `captured` is 0 and `omitted` says why when there is
+    /// none. See `response_representation`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_body_info: Option<BodyInfo>,
+    /// Whether the `response_*` fields are physical upstream evidence or a
+    /// parsed/rebuilt logical response. Missing from an older response means
+    /// unknown, not physical.
+    #[serde(default, skip_serializing_if = "ResponseRepresentation::is_unknown")]
+    pub response_representation: ResponseRepresentation,
     /// `relayed` (from a client, changed by nothing) or `originated` (sent
     /// on teapot's account, or a relayed request teapot edited).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<String>,
-    /// The request line and headers as written upstream, when they differ
-    /// from what the client sent (the next-hop rewrite, or an edit).
+    /// The captured sent request line and headers, when they differ from what
+    /// the client sent (the next-hop rewrite, or an edit). This can be a
+    /// logical form; see `request_sent_representation`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_sent_head: Option<String>,
-    /// The request body as written upstream, as text, when it differs from
-    /// the client's.
+    /// Whether the `request_sent_*` fields describe a physical upstream request or a
+    /// logical checked request whose alternate transport representation is
+    /// unavailable. Missing from an older response means unknown, not
+    /// physical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_sent_representation: Option<RequestRepresentation>,
+    /// The captured sent request body as text, when it differs from the
+    /// client's. This can be a logical form; see
+    /// `request_sent_representation`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_sent_body: Option<String>,
-    /// The request body as written upstream, as base64, when it differs from
-    /// the client's and is binary with `--binary` (or with `--base64`).
+    /// The captured sent request body as base64, when it differs from the
+    /// client's and is binary with `--binary` (or with `--base64`). This can
+    /// be a logical form; see `request_sent_representation`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_sent_body_base64: Option<String>,
-    /// About the request body as written upstream, when it differs from the
-    /// client's.
+    /// About the captured sent request body, when it differs from the
+    /// client's, or when capture did not record the sent body. This can be a
+    /// logical form; see `request_sent_representation`. A complete,
+    /// zero-length body records removal; `unknown` with `whole: false` means
+    /// the sent body is unavailable. An absent field means unchanged or
+    /// bodies were not requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_sent_body_info: Option<BodyInfo>,
-    /// The status line and headers as written to the client, when they
-    /// differ from what the server sent (an edit).
+    /// The status line and headers as written to the client, when they differ
+    /// from the captured upstream form (an edit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_sent_head: Option<String>,
     /// The response body as written to the client, as text, when it differs
-    /// from the server's.
+    /// from the captured upstream form.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_sent_body: Option<String>,
-    /// The response body as written to the client, as base64, when it
-    /// differs from the server's and is binary with `--binary` (or with
+    /// The response body as written to the client, as base64, when it differs
+    /// from the captured upstream form and is binary with `--binary` (or with
     /// `--base64`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_sent_body_base64: Option<String>,
-    /// About the response body as written to the client, when it differs
-    /// from the server's.
+    /// About the response body as written to the client, when it differs from
+    /// the captured upstream form.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_sent_body_info: Option<BodyInfo>,
     /// bn-17hn: when the flow looks like a login (a password-like field, or
@@ -622,6 +669,36 @@ pub struct FlowDetail {
     /// store. By flow ID only; no value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<String>,
+}
+
+#[cfg(test)]
+mod flow_detail_tests {
+    use serde_json::json;
+
+    use super::{FlowDetail, ResponseRepresentation};
+
+    #[test]
+    fn old_json_without_response_representation_degrades_to_unknown() {
+        let old = json!({
+            "id": 7,
+            "state": "complete",
+            "origin": "proxy",
+            "method": "GET",
+            "url": "https://app.example.test/",
+            "status": 200,
+            "reason": "OK",
+            "started_at": "2026-11-25T10:00:00Z",
+            "time_ms": 4,
+            "error": null,
+            "tags": [],
+            "websocket_messages": null
+        });
+        let detail: FlowDetail = serde_json::from_value(old).expect("old flows.show reply");
+        assert_eq!(
+            detail.response_representation,
+            ResponseRepresentation::Unknown
+        );
+    }
 }
 
 /// The fields of [`FlowDetail`] text shows, in order; the `*_info` objects
@@ -672,10 +749,13 @@ impl Command for FlowsShow {
              capped or interrupted body is never presented as whole (`whole` is \
              false, a warning says why, and `rest` gives the command for more). \
              Binary bodies are described, not printed, unless --binary (base64). \
-             When teapot changed a message before passing it on (an intercept edit, a \
-             rule), `request_body` is what the client sent and `request_sent_body` what \
-             the server received (`response_sent_body`: what the client received), and \
-             a note says so; the heads as sent (`request_sent_head`, \
+             `response_representation` says whether the captured response is physical \
+             upstream evidence or a parsed/rebuilt logical response whose origin wire \
+             form is unavailable. When teapot changed a message before passing it on (an intercept edit, a \
+             rule), `request_body` is what the client sent and `request_sent_body` is the \
+             captured sent form (`request_sent_representation` says whether it is physical \
+             upstream request or only the logical checked request; `response_sent_body`: what the client received), and \
+             a note says so; the captured sent heads (`request_sent_head`, \
              `response_sent_head`) are shown when they differ too. Captured data is escaped in text output unless the \
              global --raw is given. Read-only; works with no engine running.",
         )
@@ -909,12 +989,16 @@ pub enum ExportFormat {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ExportPart {
-    /// The request as written upstream, else as received.
+    /// The physically captured upstream request, else the client-received
+    /// request. Refused when an alternate transport did not expose physical
+    /// upstream bytes.
     #[default]
     Request,
     /// The request as the client sent it.
     RequestReceived,
-    /// The response as received from the server.
+    /// The physically captured upstream response. Refused when an alternate
+    /// transport exposed only a parsed/rebuilt response or the stored
+    /// representation is unknown.
     Response,
     /// The response as written to the client.
     ResponseSent,
@@ -1002,8 +1086,13 @@ impl Command for FlowsExport {
          configured sensitive fields and URL parameters, secret formats) unless \
          --no-redact; --as curl, --as httpie and --as raw are never redacted: they \
          exist to be run again, so they keep cookies, Authorization and every other \
-         credential (do not paste them where others read). A complete \
-         export says so on standard error. With --output the file is created mode \
+         credential in the selected captured form (do not paste them where others \
+         read). When an alternate transport rebuilt a request, HAR has a typed \
+         `logical_checked` marker and every general export notes that its physical \
+         upstream representation is unavailable; raw request export refuses it. A \
+         parsed/rebuilt response likewise carries a typed marker and note, and raw \
+         physical-origin response export refuses it. A \
+         complete export says so on standard error. With --output the file is created mode \
          0600; without it, text output prints the export alone on standard output \
          (escaped when that is a terminal) and the notes on standard error. Bodies \
          longer than 20 MB are cut, and the notes say so. Read-only; works with no \

@@ -17,6 +17,9 @@ use asupersync::time::sleep;
 use asupersync::tls::{TlsConnector, TlsStream};
 use teapot_core::flow::{Delivery, FlowHttpVersion, FlowId, FlowState, Headers as Fields};
 use teapot_core::scope::{Scope, ScopeEntry};
+use teapot_engine::clearance::Clearances;
+use teapot_engine::clearance::capture::ManualCapture;
+use teapot_engine::clock::SystemClock;
 use teapot_engine::connect::ESTABLISHED;
 use teapot_engine::dispatch::{ConnContext, ConnSettings, Dispatcher, MinterSlot};
 use teapot_engine::engine::NoResolver;
@@ -40,6 +43,7 @@ use teapot_store::backup::GcGate;
 use teapot_store::blob::BlobConfig;
 use teapot_store::budget::{CaptureHandle, CaptureSupervisor, SupervisorParts, SystemProbes};
 use teapot_store::config::budget::BudgetConfig;
+use teapot_store::config::challenge::Challenge as ChallengeConfig;
 use teapot_store::config::intercept::{Direction, Intercept as InterceptConfig, InterceptRule};
 use teapot_store::open::open_read;
 use teapot_store::project::{Acquired, ProjectDir};
@@ -384,6 +388,7 @@ async fn serve_origin(cx: &asupersync::Cx, witness: &Origin, tls: &mut TlsStream
 fn proxy_context(
     enabled: bool,
     capture: Option<CaptureHandle>,
+    clearance_capture: Option<ManualCapture>,
     proxy_pki: &LabPki,
     origin_pki: &LabPki,
     net: &VirtualNet,
@@ -408,6 +413,7 @@ fn proxy_context(
     );
     let mut ctx = ConnContext {
         capture,
+        clearance_capture,
         minter: Arc::new(MinterSlot::new(proxy_pki.minter())),
         interception: Arc::new(Interception::default().with_http2(enabled.then(|| Limits {
             max_header_list_bytes: 1024,
@@ -475,6 +481,25 @@ where
     F: FnOnce(Client, Intercept, Arc<Origin>) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
+    run_with_versions_and_clearance(enabled, capture, h2_origin, h1_client, None, scenario)
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one fixture serves both protocol combinations"
+)]
+fn run_with_versions_and_clearance<F, Fut>(
+    enabled: bool,
+    capture: Option<CaptureHandle>,
+    h2_origin: bool,
+    h1_client: bool,
+    clearance_capture: Option<ManualCapture>,
+    scenario: F,
+) -> Arc<Origin>
+where
+    F: FnOnce(Client, Intercept, Arc<Origin>) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
     let origin = Arc::new(Origin::default());
     let upstream = Arc::clone(&origin);
     let run = Lab::new("h2-client")
@@ -511,8 +536,15 @@ where
             );
             let peers = net.start(&cx).expect("start peers");
             let listener = net.listen(addr(PROXY));
-            let (ctx, intercept) =
-                proxy_context(enabled, capture, &proxy_pki, &origin_pki, &net, clock);
+            let (ctx, intercept) = proxy_context(
+                enabled,
+                capture,
+                clearance_capture,
+                &proxy_pki,
+                &origin_pki,
+                &net,
+                clock,
+            );
             let shutdown = ShutdownController::new();
             let mut stopped = shutdown.subscribe();
             let mut server = cx
@@ -610,6 +642,65 @@ pub fn capture_store() -> (tempfile::TempDir, Acquired, ProjectDir, CaptureSuper
     )
     .expect("capture supervisor");
     (dir, acquired, project, store)
+}
+
+#[test]
+fn private_capture_capability_is_absent_from_h2_origin_and_stored_flow() {
+    let (_dir, _acquired, project, store) = capture_store();
+    let base = ManualCapture::new(
+        Clearances::memory(SystemClock::shared()),
+        &ChallengeConfig::default(),
+    )
+    .expect("capture config");
+    let (armed, capability) = base.arm(Duration::ZERO).expect("arm capture");
+    let capability = capability.header_value().to_owned();
+    let request_capability = capability.clone();
+    let origin = run_with_versions_and_clearance(
+        true,
+        Some(store.handle()),
+        true,
+        false,
+        Some(armed),
+        move |client, _, _| async move {
+            let mut driver = h2(client);
+            driver.handshake().await.expect("handshake");
+            let mut request = headers("GET", "/capture-strip");
+            request.push(Header::new("x-teapot-capture", request_capability));
+            let stream = driver.open_stream(request, true).await.expect("request");
+            loop {
+                match next(&mut driver).await {
+                    Event::End { stream_id, outcome } if stream_id == stream => {
+                        assert_eq!(outcome, StreamEnd::Complete);
+                        break;
+                    }
+                    Event::ConnectionEnd(outcome) => panic!("connection ended: {outcome:?}"),
+                    _ => {}
+                }
+            }
+        },
+    );
+    let origin_fields = origin.h2_fields.lock().expect("origin H2 fields");
+    assert!(!origin_fields.contains(b"x-teapot-capture"));
+    assert!(origin_fields.iter().all(|header| {
+        !header
+            .value()
+            .windows(capability.len())
+            .any(|window| window == capability.as_bytes())
+    }));
+    drop(origin_fields);
+
+    store.shutdown().expect("capture committed");
+    let flows = stored(&project, true);
+    assert_eq!(flows.len(), 1);
+    let request = &flows[0].request;
+    assert!(!request.headers.contains(b"x-teapot-capture"));
+    assert!(
+        !request
+            .raw_head
+            .as_bytes()
+            .windows(capability.len())
+            .any(|window| window == capability.as_bytes())
+    );
 }
 
 #[test]

@@ -25,6 +25,7 @@ expression: value
         "location": null,
         "outcome": "complete",
         "sent_bytes": 137,
+        "sent_bytes_known": true,
         "state": "complete",
         "status": 200,
         "tags": []
@@ -33,6 +34,7 @@ expression: value
     "relogin": null,
     "request": "POST /api/items HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nUser-Agent: teapot/VERSION\r\nContent-Type: application/json\r\nContent-Length: 9\r\n\r\n{\"qty\":1}",
     "request_bytes": 137,
+    "request_representation": "command_input",
     "session": {
       "name": null,
       "source": "none"

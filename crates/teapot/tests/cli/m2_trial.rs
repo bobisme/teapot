@@ -427,7 +427,9 @@ fn the_trial_session_reads_true_and_a_refused_request_costs_no_unit() {
     let next = next_args(&shown);
     // bn-20av: the working directory does not lead to the project, so the
     // printed command names it.
-    let project = w.root().join("p").to_string_lossy().into_owned();
+    let project = crate::test_support::canonical_path(&w.root().join("p"))
+        .to_string_lossy()
+        .into_owned();
     assert_eq!(
         next,
         [
@@ -495,7 +497,7 @@ fn the_trial_session_reads_true_and_a_refused_request_costs_no_unit() {
     );
     let reply = client.recv_timeout(GUARD).expect("reply");
     assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
-    // The text view shows the body the server received (finding 2).
+    // The text view shows the captured physical upstream body (finding 2).
     let paused_flow = paused_flow.to_string();
     let (exit, text, _) = w.text(&["flows", "show", &paused_flow, "--part", "request"]);
     assert_eq!(exit, 0, "{text}");
@@ -504,7 +506,7 @@ fn the_trial_session_reads_true_and_a_refused_request_costs_no_unit() {
         .unwrap_or_else(|| panic!("{text}"));
     assert!(text[sent_at..].contains(r#""qty":-1"#), "{text}");
     assert!(
-        text.contains("request-changed") || text.contains("what the server received"),
+        text.contains("request-changed") || text.contains("physical upstream"),
         "{text}"
     );
     let (exit, value) = w.json(&["intercept", "off"]);
@@ -570,7 +572,7 @@ fn the_trial_session_reads_true_and_a_refused_request_costs_no_unit() {
     assert_eq!(exit, 4, "{refused:#}");
     let message = refused["error"]["message"].as_str().unwrap_or_default();
     assert!(
-        message.contains("right only if 127.0.0.2 belongs to the engagement"),
+        message.contains("request authority is outside scope or could not be checked"),
         "{message}"
     );
     let (exit, value) = w.json(&["intercept", "queue", "drop", &queued]);

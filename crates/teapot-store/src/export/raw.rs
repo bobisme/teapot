@@ -18,7 +18,7 @@
 //! Owner: bn-148.
 
 use teapot_core::codec::raw::{exact_request, exact_response};
-use teapot_core::flow::{Flow, FlowId};
+use teapot_core::flow::{Flow, FlowId, ResponseRepresentation};
 
 use super::msg::Msg;
 use super::redact::RedactMessage as _;
@@ -57,6 +57,17 @@ fn choose<'a>(item: &'a ExportItem<'_>, part: RawPart) -> Result<Chosen, ExportE
             )
             .map_err(|e| e.to_string()),
         };
+    if flow.connection.upstream_request_rebuilt
+        && matches!(part, RawPart::RequestSent | RawPart::Best)
+    {
+        return Err(missing("physical upstream request"));
+    }
+    if flow.response.is_some()
+        && matches!(part, RawPart::Response)
+        && flow.connection.response_representation() != ResponseRepresentation::PhysicalUpstream
+    {
+        return Err(missing("physical origin response"));
+    }
     match part {
         RawPart::Request => Ok(request("request", &flow.request, b.request.as_ref())),
         RawPart::RequestSent => flow

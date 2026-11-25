@@ -802,7 +802,7 @@ expression: pretty(schema)
             ]
           },
           "outcome": {
-            "description": "`complete` (the whole response was read), `unknown` (bytes were\nwritten but no complete response came: the server may have acted,\nand it was not sent again) or `stopped` (a stop cut it).",
+            "description": "`complete` (the whole response was read), `unknown` (bytes were\nwritten or an alternate transport may have emitted the request, but\nno complete response came: the server may have acted, and it was not\nsent again) or `stopped` (a stop cut it).",
             "type": "string"
           },
           "parent": {
@@ -815,10 +815,15 @@ expression: pretty(schema)
             ]
           },
           "sent_bytes": {
-            "description": "Request bytes written.",
+            "description": "Physical request bytes known to have been written. When tags contains\n`request-sent-wire-unknown`, zero means the rebuilt request's physical\nbyte count is unavailable, not that nothing was sent.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "sent_bytes_known": {
+            "default": false,
+            "description": "Whether `sent_bytes` is an exact known physical count. False when an\nalternate upstream rebuilt the request without exposing its emitted\nrepresentation. Missing in an older mixed-version response decodes\nconservatively as false because its backend is not known.",
+            "type": "boolean"
           },
           "state": {
             "description": "The flow's final state: `complete`, `interrupted`, ...",
@@ -835,7 +840,7 @@ expression: pretty(schema)
             ]
           },
           "tags": {
-            "description": "Tags put on the flow (`outcome-unknown`, `host-noncanonical`).",
+            "description": "Tags put on the flow (`outcome-unknown`, `host-noncanonical`,\n`request-sent-wire-unknown`).",
             "items": {
               "type": "string"
             },

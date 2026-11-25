@@ -305,7 +305,9 @@ fn built_in_help_never_depends_on_the_engine() {
             let out = run.output();
             assert_eq!(code(&out), 0, "{fake:?} {args:?}: {}", stderr(&out));
             assert!(
-                stdout(&out).contains("scripts    approvals"),
+                stdout(&out).lines().any(|line| {
+                    line.trim_start().starts_with("scripts") && line.contains("approvals")
+                }),
                 "{fake:?} {args:?}"
             );
             let found = notes(&out);

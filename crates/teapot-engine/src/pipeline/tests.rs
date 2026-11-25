@@ -1079,6 +1079,30 @@ fn the_request_as_received_and_as_sent_are_both_captured() {
     assert!(run.head(MessageKind::ResponseSent).is_some());
 }
 
+#[test]
+fn a_removed_request_body_has_an_explicit_empty_sent_record() {
+    let stages = one(Act {
+        body: true,
+        act: |e| {
+            if let Some(body) = e.body_mut() {
+                *body = None;
+            }
+            StageOutcome::Continue
+        },
+    });
+    let mut ex = exchange_with(stages, Arc::new(AllowAll), relayed());
+    let run = drive(
+        &mut ex,
+        b"POST /p HTTP/1.1\r\nHost: h.test\r\nContent-Length: 2\r\n\r\nhi",
+        OK,
+    );
+    let body = run
+        .body(MessageKind::RequestSent)
+        .expect("explicit sent body");
+    assert_eq!(body.content, BodyContent::Bytes(vec![]));
+    assert_eq!(body.completeness, Completeness::Complete);
+}
+
 // ----- capture: recorder, uncaptured flows, store rows -------------------------------
 
 fn block_on<F: Future>(future: F) -> F::Output {

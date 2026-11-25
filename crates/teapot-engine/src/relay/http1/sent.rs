@@ -208,6 +208,13 @@ impl SentBody {
         self.socket >= self.head
     }
 
+    /// The complete request head is known to have crossed the transport's
+    /// flush boundary.
+    #[must_use]
+    pub const fn head_complete(&self) -> bool {
+        self.head != 0 && self.socket >= self.head
+    }
+
     /// The held events, in order, to [`settle`](Self::settle) and record.
     pub fn take_held(&mut self) -> Vec<CaptureEvent> {
         std::mem::take(&mut self.held)
@@ -268,7 +275,7 @@ impl SentBody {
             }
             CaptureEvent::Body(mut body) if body.kind == MessageKind::RequestSent => {
                 let sent = self.body_sent();
-                if body.observed_len.is_some_and(|meant| sent < meant) {
+                if self.socket < self.head || body.observed_len.is_some_and(|meant| sent < meant) {
                     if self.body_taken() > sent {
                         self.tag(LOWER_BOUND_TAG);
                     }
@@ -485,6 +492,18 @@ mod tests {
             (b.observed_len, b.completeness),
             (Some(0), Completeness::Interrupted)
         );
+    }
+
+    #[test]
+    fn an_empty_sent_body_is_not_complete_if_the_head_was_cut() {
+        let mut s = SentBody::default();
+        s.queued(RAW.len(), &(RAW.len()..RAW.len()));
+        s.wrote(RAW.len() - 1, Some(RAW.len() - 1));
+        let _ = s.settle(head());
+        let Some(CaptureEvent::Body(body)) = s.settle(end(BodyContent::Bytes(vec![]), 0)) else {
+            panic!("body record");
+        };
+        assert_eq!(body.completeness, Completeness::Interrupted);
     }
 
     #[test]

@@ -236,7 +236,8 @@ mod tests {
         let err = accept_hello(&hello, &e).expect_err("mismatch");
         let msg = err.to_string();
         assert!(
-            msg.contains("speaks control protocol 2") && msg.contains("9.9.9"),
+            msg.contains(&format!("speaks control protocol {}", PROTOCOL_VERSION + 1))
+                && msg.contains("9.9.9"),
             "{msg}"
         );
         let cmd = CommandError::from(err);
@@ -250,6 +251,56 @@ mod tests {
             check_welcome(&welcome, &e.project, None),
             Err(HandshakeError::ProtocolMismatch { engine: 0, .. })
         ));
+    }
+
+    #[test]
+    fn version_one_peers_are_refused_with_restart_guidance() {
+        let e = engine();
+        let stale_hello = Hello {
+            protocol: 1,
+            build: "0.1.0-old-client".into(),
+            client: ClientKind::Cli,
+            project: None,
+        };
+        let server_error = accept_hello(&stale_hello, &e).expect_err("stale client");
+        assert!(matches!(
+            server_error,
+            HandshakeError::ProtocolMismatch {
+                client: 1,
+                engine: PROTOCOL_VERSION,
+                ..
+            }
+        ));
+        let server_command = CommandError::from(server_error);
+        assert_eq!(server_command.reason(), reason::PROTOCOL_MISMATCH);
+        assert_eq!(
+            server_command.fix(),
+            Some("teapot proxy stop && teapot proxy start")
+        );
+
+        let stale_welcome = Welcome {
+            protocol: 1,
+            build: "0.1.0-old-engine".into(),
+            project: e.project.to_string(),
+            instance: e.instance.clone(),
+            pid: e.pid,
+        };
+        let client_error =
+            check_welcome(&stale_welcome, &e.project, Some(&e.instance)).expect_err("stale engine");
+        assert!(matches!(
+            client_error,
+            HandshakeError::ProtocolMismatch {
+                client: PROTOCOL_VERSION,
+                engine: 1,
+                ..
+            }
+        ));
+        let client_command = CommandError::from(client_error);
+        assert_eq!(client_command.reason(), reason::PROTOCOL_MISMATCH);
+        assert_eq!(
+            client_command.fix(),
+            Some("teapot proxy stop && teapot proxy start")
+        );
     }
 
     #[test]

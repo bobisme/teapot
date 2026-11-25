@@ -107,15 +107,14 @@ impl Destination {
     ///
     /// 1. an absolute-form target that names another destination than the
     ///    unedited target did moves the request there (scheme, host, port);
-    /// 2. else, for [`HostEdit::MovesDestination`] (a proxied request, whose
-    ///    `Host` is how the client named the server), a changed first `Host`
-    ///    moves it to that host, keeping the scheme;
+    /// 2. else, for [`HostEdit::MovesDestination`] (an explicit rule or
+    ///    Lua edit), a changed first `Host` moves it to that host, keeping
+    ///    the scheme;
     /// 3. else it goes to `current`.
     ///
-    /// A replay passes [`HostEdit::HeaderOnly`]: there the `Host` header is
-    /// part of what is tested and never moves the connection (lead decision
-    /// 2026-11-20, bn-19hu). An unchanged target keeps `current` even when
-    /// it is absolute-form and names another host (a `map-remote` moved the
+    /// Intercept and replay pass [`HostEdit::HeaderOnly`]: the `Host` header
+    /// is part of what is tested and never moves the connection (bn-y8cw).
+    /// An unchanged target keeps `current` even when it is absolute-form and names another host (a `map-remote` moved the
     /// original).
     #[must_use]
     pub fn edited(current: &Self, before: &Request, after: &Request, host: HostEdit) -> Self {
@@ -186,6 +185,48 @@ pub enum HostEdit {
     HeaderOnly,
 }
 
+/// What relationship a recorded upstream response has to origin wire bytes.
+///
+/// Alternate transports may expose only a parsed response and require teapot
+/// to synthesize the HTTP head it stores. That form is useful logical evidence,
+/// but it is not byte-exact evidence of what the origin emitted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseRepresentation {
+    /// The producer did not provide enough evidence to classify the form.
+    #[default]
+    Unknown,
+    /// Captured from teapot's physical upstream connection.
+    PhysicalUpstream,
+    /// Parsed by an alternate transport and rebuilt for teapot's pipeline.
+    ParsedRebuilt,
+    /// The response as physically written to the downstream client.
+    ClientSent,
+}
+
+impl ResponseRepresentation {
+    /// Stable spelling for structured output.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::PhysicalUpstream => "physical_upstream",
+            Self::ParsedRebuilt => "parsed_rebuilt",
+            Self::ClientSent => "client_sent",
+        }
+    }
+
+    /// Whether no producer supplied a trustworthy classification.
+    #[must_use]
+    #[allow(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde skip predicate receives a reference"
+    )]
+    pub const fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+}
+
 /// Facts about the connections a flow travelled on.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ConnectionFacts {
@@ -210,6 +251,29 @@ pub struct ConnectionFacts {
     /// The upstream backend, absent when unrecorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_backend: Option<UpstreamBackend>,
+    /// Browser family and major selected by an impersonating transport.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_profile: Option<String>,
+    /// Negotiated application protocol of the impersonating TLS transaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_alpn: Option<WireBytes>,
+    /// The upstream library rebuilt the request; `request_sent.raw_head` is
+    /// therefore omitted rather than represented as byte-exact peer evidence.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub upstream_request_rebuilt: bool,
+    /// Relationship of the stored upstream response to origin wire bytes.
+    /// Missing from an older record is unknown; [`Self::response_representation`]
+    /// also recognizes older impersonate/native backend metadata.
+    #[serde(default, skip_serializing_if = "ResponseRepresentation::is_unknown")]
+    pub upstream_response_representation: ResponseRepresentation,
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if callbacks receive a reference"
+)]
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 name_enum! {
@@ -220,6 +284,26 @@ name_enum! {
         Native = "native",
         /// The optional impersonating transport.
         Impersonate = "impersonate",
+    }
+}
+
+impl ConnectionFacts {
+    /// The best conservative classification of the recorded upstream response.
+    ///
+    /// Backend fallback keeps records made before the explicit representation
+    /// field truthful: impersonate has always parsed/rebuilt its response,
+    /// while native is the byte-capturing transport. An absent backend remains
+    /// unknown rather than being promoted to physical evidence.
+    #[must_use]
+    pub fn response_representation(&self) -> ResponseRepresentation {
+        if self.upstream_response_representation != ResponseRepresentation::Unknown {
+            return self.upstream_response_representation;
+        }
+        match self.upstream_backend.as_ref() {
+            Some(UpstreamBackend::Native) => ResponseRepresentation::PhysicalUpstream,
+            Some(UpstreamBackend::Impersonate) => ResponseRepresentation::ParsedRebuilt,
+            None => ResponseRepresentation::Unknown,
+        }
     }
 }
 

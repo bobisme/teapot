@@ -27,14 +27,14 @@ fn check_existing_http1(case: &mut Case<'_>) {
 }
 
 fn run(root: &Path, args: &[&str]) -> String {
-    let root = root.to_str().expect("project path");
-    let words: Vec<_> = ["--project", root]
+    let root_text = root.to_str().expect("project path");
+    let words: Vec<_> = ["--project", root_text]
         .into_iter()
         .chain(args.iter().copied())
         .collect();
     let out = teapot(&words);
     assert_eq!(code(&out), 0, "{args:?}: {}", stderr(&out));
-    stdout(&out).replace(root, "<project>")
+    crate::test_support::normalize_temp_path(&stdout(&out), root, "<project>")
 }
 
 fn json(text: &str) -> Value {

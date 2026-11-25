@@ -18,7 +18,7 @@ mod render;
 
 use std::future::Future;
 
-use teapot_api::commands::flows::Part;
+use teapot_api::commands::flows::{Part, RequestRepresentation, ResponseRepresentation};
 use teapot_api::commands::flows_diff::{
     FlowsDiff, FlowsDiffArgs, FlowsDiffed, MAX_CONTEXT, RequestForm,
 };
@@ -52,16 +52,21 @@ pub(super) struct StoreBodies<'a> {
 /// its content or its destination (the provenance tags), and a sent form
 /// was stored.
 pub(super) fn is_edited(flow: &Flow) -> bool {
-    flow.request_sent.is_some()
-        && flow.annotations.tags.iter().any(|t| {
-            t == crate::pipeline::provenance::EDITED_CONTENT_TAG
-                || t == crate::pipeline::provenance::EDITED_DESTINATION_TAG
-        })
+    flow.request_sent.as_ref().is_some_and(|sent| {
+        sent.timing.headers_done.is_some()
+            && sent.body.as_ref().map_or_else(
+                || flow.request.body.is_none(),
+                |body| body.completeness == teapot_core::flow::Completeness::Complete,
+            )
+    }) && flow.annotations.tags.iter().any(|t| {
+        t == crate::pipeline::provenance::EDITED_CONTENT_TAG
+            || t == crate::pipeline::provenance::EDITED_DESTINATION_TAG
+    })
 }
 
-/// `flow` with its request replaced by the request as sent upstream, when it
-/// was edited and `original` is not asked for. The body hashes then belong
-/// to the `RequestSent` message ([`StoreBodies::new_for`]).
+/// `flow` with its request replaced by its captured sent form, when it was
+/// edited and `original` is not asked for. The body hashes then belong to the
+/// `RequestSent` message ([`StoreBodies::new_for`]).
 fn compared(flow: &Flow, original: bool) -> (Flow, bool) {
     let sent = !original && is_edited(flow);
     let mut out = flow.clone();
@@ -88,6 +93,44 @@ fn compared(flow: &Flow, original: bool) -> (Flow, bool) {
         }
     }
     (out, sent)
+}
+
+const fn request_representation(flow: &Flow, sent: bool) -> RequestRepresentation {
+    if !sent {
+        return RequestRepresentation::ClientReceived;
+    }
+    if flow.connection.upstream_request_rebuilt {
+        RequestRepresentation::LogicalChecked
+    } else {
+        RequestRepresentation::PhysicalUpstream
+    }
+}
+
+fn response_representation(flow: &Flow) -> ResponseRepresentation {
+    if flow.response.is_none() {
+        ResponseRepresentation::Unknown
+    } else {
+        flow.connection.response_representation()
+    }
+}
+
+fn response_note(flows: [(FlowId, &Flow, ResponseRepresentation); 2]) -> Option<String> {
+    let mut notes = Vec::new();
+    for (id, flow, representation) in flows {
+        if flow.response.is_none() {
+            continue;
+        }
+        match representation {
+            ResponseRepresentation::ParsedRebuilt => notes.push(format!(
+                "flow {id} uses a parsed/rebuilt response (physical origin response unavailable)"
+            )),
+            ResponseRepresentation::Unknown => notes.push(format!(
+                "flow {id}'s response representation is unknown (not physical origin evidence)"
+            )),
+            ResponseRepresentation::PhysicalUpstream | ResponseRepresentation::ClientSent => {}
+        }
+    }
+    (!notes.is_empty()).then(|| notes.join("; "))
 }
 
 impl<'a> StoreBodies<'a> {
@@ -238,7 +281,10 @@ fn warnings(diff: &FlowDiff, a: FlowId, b: FlowId) -> Vec<Advice> {
 
 /// The one label for an edited flow: which form of the request was
 /// compared and how to see the other. `None` when neither was edited.
-fn request_note(args: &FlowsDiffArgs, flows: [(FlowId, bool); 2]) -> Option<String> {
+fn request_note(
+    args: &FlowsDiffArgs,
+    flows: [(FlowId, bool, RequestRepresentation); 2],
+) -> Option<String> {
     let edited: Vec<String> = flows
         .iter()
         .filter(|f| f.1)
@@ -247,18 +293,45 @@ fn request_note(args: &FlowsDiffArgs, flows: [(FlowId, bool); 2]) -> Option<Stri
     if edited.is_empty() {
         return None;
     }
-    let flows = format!("flow {}", edited.join(" and "));
+    let edited_flows = format!("flow {}", edited.join(" and "));
     let (a, b) = (
         super::flows::shell_word(&args.a),
         super::flows::shell_word(&args.b),
     );
+    let sent_label = |representation| match representation {
+        RequestRepresentation::PhysicalUpstream => "physical upstream request",
+        RequestRepresentation::LogicalChecked => {
+            "logical checked request (physical form unavailable)"
+        }
+        _ => "captured request form (physical upstream representation unknown)",
+    };
     Some(if args.original {
         format!(
-            "requests as the client sent them; {flows} was edited, the request as sent upstream: teapot flows diff {a} {b}"
+            "client-received requests; {edited_flows} was edited, compare its captured sent form: teapot flows diff {a} {b}"
+        )
+    } else if edited.len() == 1 {
+        let representation = flows
+            .iter()
+            .find(|flow| flow.1)
+            .map_or(RequestRepresentation::Unknown, |flow| flow.2);
+        format!(
+            "flow {} uses the {}; the other uses the client-received request: teapot flows diff {a} {b} --original",
+            edited[0],
+            sent_label(representation)
         )
     } else {
+        let labels: Vec<&str> = flows
+            .iter()
+            .filter(|flow| flow.1)
+            .map(|flow| sent_label(flow.2))
+            .collect();
+        let description = if labels.windows(2).all(|pair| pair[0] == pair[1]) {
+            labels[0].to_owned()
+        } else {
+            "captured sent forms with per-side representations in JSON".to_owned()
+        };
         format!(
-            "requests as sent upstream; {flows} was edited and the client's original differs: teapot flows diff {a} {b} --original"
+            "requests use the {description}; {edited_flows} was edited and the client-received original differs: teapot flows diff {a} {b} --original"
         )
     })
 }
@@ -285,9 +358,23 @@ fn diff(
     let (a_edited, b_edited) = (is_edited(&a), is_edited(&b));
     let (a_cmp, a_sent) = compared(&a, args.original);
     let (b_cmp, b_sent) = compared(&b, args.original);
+    let a_request_representation = request_representation(&a, a_sent);
+    let b_request_representation = request_representation(&b, b_sent);
+    let a_response_representation = response_representation(&a);
+    let b_response_representation = response_representation(&b);
     let resolver = StoreBodies::new_for(&reader, [(a_id, &a_cmp, a_sent), (b_id, &b_cmp, b_sent)]);
     let flow_diff = diff_flows(&a_cmp, &b_cmp, &resolver, &DiffOptions::default());
-    let request_note = request_note(args, [(a_id, a_edited), (b_id, b_edited)]);
+    let request_note = request_note(
+        args,
+        [
+            (a_id, a_edited, a_request_representation),
+            (b_id, b_edited, b_request_representation),
+        ],
+    );
+    let response_note = response_note([
+        (a_id, &a, a_response_representation),
+        (b_id, &b, b_response_representation),
+    ]);
     let request_kind = if a_sent {
         MessageKind::RequestSent
     } else {
@@ -314,6 +401,9 @@ fn diff(
     if let Some(note) = &request_note {
         text = format!("{note}\n{text}");
     }
+    if let Some(note) = &response_note {
+        text = format!("{note}\n{text}");
+    }
     let advice = warnings(&flow_diff, a_id, b_id);
     let mut reply = Reply::new(FlowsDiffed {
         a: a_id.0,
@@ -325,7 +415,12 @@ fn diff(
         },
         a_edited,
         b_edited,
+        a_request_representation,
+        b_request_representation,
+        a_response_representation,
+        b_response_representation,
         request_note,
+        response_note,
         diff: flow_diff,
         text,
     });

@@ -52,7 +52,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 
 use asupersync::Cx;
@@ -62,6 +62,8 @@ use teapot_core::names::canonical::CanonicalName;
 
 use super::decide::{Gate, Permit, State, Stop};
 use super::refusal::Refusal;
+#[cfg(feature = "impersonate")]
+use crate::stop::DispatchCancelHandle;
 
 /// The tag of a connection the end of the pass window closed.
 pub const PASS_WINDOW_ENDED_TAG: &str = "pass-window-ended";
@@ -132,14 +134,28 @@ struct Cell {
     state: Mutex<CellState>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct CellState {
     revoked: Option<Revoked>,
     waker: Option<Waker>,
+    /// Typed transaction cancellations run under this lock before `revoked`
+    /// is published.
+    dispatch_cancels: Vec<Weak<dyn crate::stop::DispatchCancel>>,
     /// A deadline that already passed and did not end this lease (relayed
     /// off-pass traffic outlives a stop): never armed again, by any
     /// [`Revocation`] of this lease.
     spent: Option<OffsetDateTime>,
+}
+
+impl std::fmt::Debug for CellState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CellState")
+            .field("revoked", &self.revoked)
+            .field("waker", &self.waker)
+            .field("dispatch_cancels", &self.dispatch_cancels.len())
+            .field("spent", &self.spent)
+            .finish()
+    }
 }
 
 impl Cell {
@@ -166,6 +182,12 @@ impl Cell {
             if state.revoked.is_some() {
                 return false;
             }
+            state.dispatch_cancels.retain(|cancel| {
+                cancel.upgrade().is_some_and(|cancel| {
+                    let _ = cancel.cancel_dispatch();
+                    true
+                })
+            });
             state.revoked = Some(revoked);
             state.waker.take()
         };
@@ -283,6 +305,21 @@ impl Lease {
         self.held
             .as_ref()
             .and_then(|h| h.cell.lock().revoked.clone())
+    }
+
+    /// Registers the typed worker cancellation under the same lock used to
+    /// publish revocation. An already-revoked lease cancels it immediately.
+    #[cfg(feature = "impersonate")]
+    pub(crate) fn bind_dispatch_cancel(&self, cancel: &DispatchCancelHandle) {
+        let Some(held) = &self.held else {
+            return;
+        };
+        let mut state = held.cell.lock();
+        if state.revoked.is_some() {
+            let _ = cancel.cancel_dispatch();
+        } else {
+            state.dispatch_cancels.push(Arc::downgrade(cancel));
+        }
     }
 
     /// Resolves when the gate revokes this lease (module docs); never for
@@ -524,5 +561,79 @@ impl Gate {
             .entry(reason.tag())
             .or_insert(0) += 1;
         true
+    }
+}
+
+#[cfg(all(test, feature = "impersonate"))]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, Weak};
+
+    use super::{Cell, CellState, Held, Lease, RevokeReason, Revoked};
+    use crate::clock::SystemClock;
+    use crate::gate::refusal::{Refusal, RefusalCode};
+    use crate::gate::{Gate, GateSettings, RelayPolicy};
+    use crate::stop::{DispatchCancel, DispatchCancelHandle};
+
+    struct LockWitness {
+        cell: Weak<Cell>,
+        called: AtomicBool,
+        under_authoritative_lock: AtomicBool,
+    }
+
+    impl DispatchCancel for LockWitness {
+        fn cancel_dispatch(&self) -> bool {
+            self.called.store(true, Ordering::Release);
+            let under_lock = self
+                .cell
+                .upgrade()
+                .is_some_and(|cell| cell.state.try_lock().is_err());
+            self.under_authoritative_lock
+                .store(under_lock, Ordering::Release);
+            false
+        }
+    }
+
+    #[test]
+    fn lease_cancels_registered_dispatch_under_revocation_lock_without_polling() {
+        let gate = Gate::unbound(
+            GateSettings {
+                required: false,
+                relay: RelayPolicy::Allow,
+            },
+            SystemClock::shared(),
+        );
+        let cell = Arc::new(Cell {
+            addr: "127.0.0.1:443".parse().expect("address"),
+            permit: None,
+            name: None,
+            state: Mutex::new(CellState::default()),
+        });
+        let lease = Lease {
+            held: Some(Held {
+                gate,
+                id: 1,
+                cell: Arc::clone(&cell),
+            }),
+        };
+        let witness = Arc::new(LockWitness {
+            cell: Arc::downgrade(&cell),
+            called: AtomicBool::new(false),
+            under_authoritative_lock: AtomicBool::new(false),
+        });
+        let cancel: DispatchCancelHandle = witness.clone();
+        lease.bind_dispatch_cancel(&cancel);
+
+        assert!(cell.revoke(Revoked {
+            reason: RevokeReason::Narrowed,
+            refusal: Box::new(Refusal::new(RefusalCode::PassRequired, "test revocation",)),
+        }));
+
+        assert!(witness.called.load(Ordering::Acquire));
+        assert!(
+            witness.under_authoritative_lock.load(Ordering::Acquire),
+            "typed dispatch cancellation must precede revocation publication"
+        );
+        assert!(lease.revocation().is_some());
     }
 }

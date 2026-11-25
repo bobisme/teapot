@@ -115,6 +115,14 @@ pub trait RequestGate: Send + Sync {
     /// Decides. Called once per flow, never after anything was written
     /// upstream. Must not block.
     fn check(&self, query: &GateQuery<'_>) -> GateVerdict;
+
+    /// Decide an intercepted request whose Host was changed by the operator
+    /// and is still that value. Implementations may support a wire Host
+    /// distinct from the connection destination while still checking every
+    /// wire name and the selected address.
+    fn check_intercept_edit(&self, query: &GateQuery<'_>) -> GateVerdict {
+        self.check(query)
+    }
 }
 
 /// The default with no pass attached (module docs): relayed traffic allowed
