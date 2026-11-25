@@ -1197,6 +1197,8 @@ pub struct EngineStart<'a> {
     pub upstream: Option<&'a crate::upstream::proxy::UpstreamProxy>,
     /// Per-host transport choices shared with the relay.
     pub backends: &'a Arc<crate::upstream::backend::BackendChoice>,
+    /// Immutable demo-only egress boundary copied into this connector.
+    pub demo_egress: crate::demo_containment::DemoEgressPolicy,
 }
 
 /// The engine's start-up step (`engine.rs`): the engine's replay client.
@@ -1225,6 +1227,7 @@ pub fn start(parts: &EngineStart<'_>) -> EngineReplay {
         tls,
         connector: ConnectorSettings {
             enforced: parts.enforced,
+            demo_egress: parts.demo_egress,
             ..ConnectorSettings::default()
         },
         insecure: if parts.insecure {

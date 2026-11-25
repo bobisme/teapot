@@ -25,6 +25,7 @@ pub mod clock;
 pub mod commands;
 pub mod connect;
 pub mod crawl;
+pub mod demo_containment;
 pub mod discovery;
 pub mod dispatch;
 pub mod enforce;

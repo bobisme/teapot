@@ -97,6 +97,7 @@ use crate::ca::serial::OsRandom;
 use crate::capture::bus::{BusConfig, EngineEvent, EventBus};
 use crate::clock::{SharedClock, SystemClock};
 use crate::commands::ca::CaHost;
+use crate::demo_containment::DemoEgressPolicy;
 use crate::dispatch::{ConnContext, ConnSettings, Dispatcher, MinterSlot, SocksDispatch};
 use crate::enforce::shutdown::{Enforced, InsideError};
 use crate::gate::{self, Gate, GateSettings};
@@ -179,6 +180,9 @@ pub struct EngineOptions {
     /// `proxy start --keep-host` (bn-arg6): in reverse mode, send the
     /// client's `Host` instead of the target's (`crate::modes::reverse`).
     pub keep_host: bool,
+    /// Immutable demo-only outbound policy; enabled only by
+    /// [`Self::with_demo_containment`].
+    demo_egress: DemoEgressPolicy,
 }
 
 impl EngineOptions {
@@ -211,7 +215,19 @@ impl EngineOptions {
             insecure: false,
             mode: None,
             keep_host: false,
+            demo_egress: DemoEgressPolicy::unrestricted(),
         }
+    }
+
+    /// Restricts every relayed or originated upstream target to a final
+    /// loopback socket address for this engine's entire lifetime.
+    ///
+    /// This is the narrow start-up seam for the bundled demo. There is no
+    /// inverse builder, configuration key, or runtime mutation path.
+    #[must_use]
+    pub const fn with_demo_containment(mut self) -> Self {
+        self.demo_egress = DemoEgressPolicy::loopback_only();
+        self
     }
 }
 
@@ -941,6 +957,7 @@ pub fn run(
         insecure,
         mode,
         keep_host,
+        demo_egress,
     } = options;
     let clock = SystemClock::shared();
 
@@ -1229,6 +1246,7 @@ pub fn run(
         // bn-24i0: the same upstream proxy hop as the relay's.
         upstream: upstream.as_ref(),
         backends: &backends,
+        demo_egress,
     });
     // bn-1he: the intercept queue (`crate::intercept`).
     // `[intercept]` was checked when the file was read.
@@ -1591,6 +1609,7 @@ pub fn run(
         // bn-wzw: under playpen a sandbox refusal is `egress-blocked`.
         connector: ConnectorSettings {
             enforced: enforced.is_some() || policy_enforce,
+            demo_egress,
             ..ConnectorSettings::default()
         },
         // bn-6vy: `proxy start --insecure`.

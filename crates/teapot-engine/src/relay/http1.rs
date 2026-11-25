@@ -144,12 +144,12 @@ use crate::tls::client_config::UpstreamTls;
 use crate::tls::verify::InsecurePolicy;
 use crate::upstream::backend::{BackendChoice, Purpose};
 use crate::upstream::connector::{
-    ConnectErrorKind, Connected, Connector, ConnectorParts, ConnectorSettings, RequestHead, Target,
-    TlsRecord, UpstreamStream,
+    ConnectError, ConnectErrorKind, Connected, Connector, ConnectorParts, ConnectorSettings,
+    RequestHead, Target, TlsRecord, UpstreamStream,
 };
 use crate::upstream::connector::{H2Connected, Negotiated};
 use crate::upstream::dial::Dial;
-use crate::upstream::gate_hook::{Admission, Admit};
+use crate::upstream::gate_hook::Admit;
 use crate::upstream::pool::{RetryCheck, is_idempotent, may_retry_on_fresh};
 use crate::upstream::resolve::Resolve;
 use crate::websocket::{self, WsEnd};
@@ -1445,20 +1445,8 @@ where
                 // bn-24i0: a refused upstream proxy address is a refusal too.
                 ConnectErrorKind::Refused { .. } | ConnectErrorKind::ProxyRefused { .. } => {
                     fl.cause = Cause::Refused;
-                    let (code, message) = e
-                        .record
-                        .candidates
-                        .iter()
-                        .chain(e.record.via.iter().flat_map(|v| v.candidates.iter()))
-                        .find_map(|c| match &c.admission {
-                            Admission::Refuse { code, message } => {
-                                Some((code.clone(), message.clone()))
-                            }
-                            Admission::Allow { .. } => None,
-                        })
-                        .unwrap_or_else(|| ("refused".to_owned(), e.to_string()));
                     Got::Input(Input::ConnectFailed(ConnectFailure::Refused(
-                        PipelineRefusal::new(&code, message),
+                        reported_connect_refusal(&e),
                     )))
                 }
                 ConnectErrorKind::TimedOut { .. } => {
@@ -2886,6 +2874,13 @@ fn abort(text: &str, status: u16, reason: &str) -> Input {
     }
 }
 
+fn reported_connect_refusal(error: &ConnectError) -> PipelineRefusal {
+    error.record.reported_refusal().map_or_else(
+        || PipelineRefusal::new("refused", error.to_string()),
+        |(code, message)| PipelineRefusal::new(code, message),
+    )
+}
+
 /// The request in the log, as `obs::mask` allows per level (bn-1du).
 fn log_request(head: &Head) {
     tracing::debug!(host = %mask::host(head.headers.get(b"host").unwrap_or_default()), "request");
@@ -2964,5 +2959,21 @@ const fn outcome(cause: &Cause, state: FlowState, had_upstream: bool) -> FlowOut
             }
             _ => FlowOutcome::LocalReply,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_reports_demo_backend_refusal_ahead_of_earlier_candidate_refusal() {
+        let error = crate::upstream::connector::mixed_demo_refusal_for_test();
+        let refusal = reported_connect_refusal(&error);
+        assert_eq!(refusal.code, crate::demo_containment::REFUSAL_CODE);
+        assert_eq!(
+            refusal.message,
+            "alternate backend refused by demo containment"
+        );
     }
 }
