@@ -537,10 +537,10 @@ proptest! {
     }
 }
 
-/// bn-vqs4: a ceiling under 20 draws one unit at a time, so a kill loses at
-/// most one.
+/// bn-vqs4: single-unit reservations draw two at 20 available and one
+/// below 20. Reservations for more than one can draw the full amount.
 #[test]
-fn a_ceiling_under_20_draws_one_unit_at_a_time() {
+fn single_unit_reservations_draw_one_below_20_available() {
     for total in 1..20 {
         for drawable in 1..=total {
             assert_eq!(
@@ -551,6 +551,7 @@ fn a_ceiling_under_20_draws_one_unit_at_a_time() {
         }
     }
     assert_eq!(block_size(1, 20), 2);
+    assert_eq!(block_size(3, 19), 3);
 }
 
 #[test]

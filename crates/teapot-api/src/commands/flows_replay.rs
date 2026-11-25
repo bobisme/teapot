@@ -345,7 +345,12 @@ impl Command for FlowsReplay {
              through the stop, the window, scope, the pass and the requests ceiling \
              before anything is dialled: a refusal exits 4 with its reason and the \
              command that fixes it (`teapot scope add HOST` for an empty or \
-             narrower scope). Once bytes are written, an answer that never came \
+             narrower scope). A refused request costs no units. The engine draws \
+             request units from hallpass in blocks, so a ledger debit can cover \
+             later requests too. A clean stop records units still in hand for the \
+             next engine of this project on the same pass. A crash or kill -9 can \
+             lose unrecorded units, which then count as spent. See `teapot pass show` \
+             for the ledger debit and the units left. Once bytes are written, an answer that never came \
              completely exits 2 (outcome-unknown) and a send a stop cut exits 4, \
              both naming the new flows. A --times batch or a --follow chain a stop \
              ended exits 4 with the stop's reason, also when the stop fell between two \

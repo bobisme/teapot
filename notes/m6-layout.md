@@ -10,6 +10,9 @@ In the paths below, `core/`, `store/`, `engine/`, `api/`, `tui/` and
 `bin/` means `crates/teapot/src/`. `cli-tests/`, `lab-tests/` and
 `sim-tests/` mean `crates/teapot/tests/cli/`,
 `crates/teapot-engine/tests/lab/` and `crates/teapot-tui/tests/sim/`.
+Register a new lab module once, in `crates/teapot-engine/tests/lab_scripts.rs`
+or `crates/teapot-engine/tests/lab_transport.rs`, with the suites that share
+its fixtures. The module files stay under `lab-tests/`.
 
 ## Spike decisions
 

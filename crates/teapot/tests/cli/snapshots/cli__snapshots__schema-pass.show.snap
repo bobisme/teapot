@@ -222,9 +222,26 @@ expression: pretty(schema)
             "description": "The counter, such as `requests`.",
             "type": "string"
           },
+          "in_hand": {
+            "default": 0,
+            "description": "Request units drawn or carried by the running engine and still\navailable for it to hand out. Included in `left`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ledger": {
+            "default": null,
+            "description": "Units recorded in the pass ledger, or null when unknown. Live\nrequest accounting uses the engine's last observed ledger tally.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "left": {
             "default": null,
-            "description": "Units the ceiling still allows, or null when the ledger cannot be\nread: the total less `spent`. For `requests` in a running engine\n(bn-ppz): what the ledger has left under the total the engine started\nwith, plus units it has in hand; with no engine running, what the\nledger has left plus `unused`, which the next engine starts with\n(bn-isq4).",
+            "description": "Units the ceiling still allows, or null when the ledger cannot be\nread. For `requests`, includes units in hand while the engine runs\nand recoverable `unused` units while it is stopped.",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -233,7 +250,7 @@ expression: pretty(schema)
             ]
           },
           "spent": {
-            "description": "Units used, or null when the ledger cannot be read. For `requests`:\nrequests teapot sent, plus anything spent on the ledger outside\nteapot. A refused request is never counted, and neither is a unit\nteapot drew in a block and did not use (see `unused`).",
+            "description": "Units used or otherwise accounted as spent, or null when unknown.\nFor `requests`, subtract `in_hand` and `unused` from `ledger`.",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -242,7 +259,7 @@ expression: pretty(schema)
             ]
           },
           "total": {
-            "description": "The total the owner approved.",
+            "description": "The total in force for this counter.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"

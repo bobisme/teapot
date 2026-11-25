@@ -139,11 +139,11 @@ _nextest:
 # Knobs: LUA_BENCH_SECS, LUA_BENCH_ROUNDS, LUA_BENCH_ONLY, LUA_BENCH_CALLS; run it on a quiet machine.
 lua-bench:
     cargo test -p teapot-lua --release --locked --test limiter_bench -- --ignored --nocapture
-    cargo test -p teapot-engine --release --locked --test lab lua_bench -- --ignored --nocapture --test-threads=1
+    cargo test -p teapot-engine --release --locked --test lab_scripts lua_bench -- --ignored --nocapture --test-threads=1
 
 # The heavy Lua fault cases (bn-a8jf): a 200 MB chunk stuck in the check state's compiler; about 1 GB of RAM.
 lua-faults-slow:
-    cargo test -p teapot-engine --locked --test lab lua_faults -- --ignored
+    cargo test -p teapot-engine --locked --test lab_scripts lua_faults -- --ignored
 
 # bn-1z1b (notes/browser-tests.md): the `#[ignore]`d real-Chromium tests, found by
 # the name rule `real_chromium_` (a guard test in `just check` keeps the rule
@@ -174,6 +174,11 @@ deny:
 # selected target. TEAPOT_RELEASE_TARGET defaults to rustc's host triple.
 notices:
     bash scripts/release-notices.sh THIRD-PARTY-NOTICES
+
+# Check a release archive or exercise the packager with the checked-in notices.
+[positional-arguments]
+package-check *archive:
+    python3 scripts/package_check.py "$@"
 
 # Build, qualify and package the release feature set into dist/.
 release:

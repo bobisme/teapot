@@ -8,6 +8,8 @@ fail() {
 }
 
 [[ $# == 1 ]] || fail 'usage: release-notices.sh OUTPUT'
+[[ $(cargo about --version) == 'cargo-about 0.9.3' ]] ||
+    fail 'cargo-about 0.9.3 is required'
 output=$1
 target=${TEAPOT_RELEASE_TARGET:-}
 if [[ -z $target ]]; then

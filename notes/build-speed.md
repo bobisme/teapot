@@ -503,6 +503,208 @@ build is 9 to 10.5 minutes, not the 6 expected. The slices run from the archive
 at the same path, so `$GITHUB_WORKSPACE` is the same in every job. bn-1r7e is
 closed.
 
+### Engine lab test binaries (bn-9ipr)
+
+#### Historical measurements on `b68aadc7`
+
+Measured on the 64-CPU workstation with Rust 1.100.0 and nextest 0.9.140.
+The baseline was `b68aadc7`. Each archive measurement used one
+`cargo nextest archive --workspace --locked --offline --timings` run with
+CI's `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_DEV_DEBUG=0`, and
+`CARGO_PROFILE_TEST_DEBUG=0`. The cold builds used separate empty targets.
+The dependency-warm builds used CPUs 0–3 and retained dependency artifacts
+after clearing the workspace packages from each cold target. The split's
+cold artifacts were moved aside according to Cargo's clean plan.
+
+| Archive measurement | Monolith | Two targets |
+|---|---:|---:|
+| Cold wall time | 256.04 s | 207.60 s |
+| Dependency-warm wall time, four CPUs | 184.74 s | 172.98 s |
+| Longest lab rustc unit, cold | 91.49 s | 57.38 s |
+| Final lab rustc unit running alone, cold | 70.67 s | 8.44 s |
+| Final lab rustc unit running alone, dependency-warm | 71.30 s | 31.19 s |
+| Compressed cold archive | 528.54 MiB | 555.26 MiB |
+
+The two cold lab compilation units took 48.94 s for `lab_scripts` and
+57.38 s for `lab_transport`. Wall times are individual samples from
+a shared workstation.
+
+The suites remain in `crates/teapot-engine/tests/lab/`. The split keeps shared
+fixtures in the same target, including all four clearance modules and
+`session_stage`. For the ordinary lab suites, use
+`cargo nextest run --workspace --locked -E 'package(teapot-engine) & binary(/^lab($|_)/)'`.
+
+The nextest JSON inventories matched by qualified test name and ignore flag.
+The split contains all 6,095 workspace cases, including 1,066 lab cases (631
+in `lab_scripts` and 435 in `lab_transport`). The exact membership of the
+two CI hash slices is preserved, with 514 and 531 ordinary lab cases. The
+milestone exit selector still picks nine lab cases, and the ignored browser
+selector still picks four. The eight nested pass-lease cases are all present.
+
+Three suites with repeated seeded captures reuse the migrated empty SQLite
+schema within each test process. Each scenario gets a fresh on-disk database
+and a distinct project ID through the real project acquisition path. Each
+uses the production capture writer and reads its own flows back from disk.
+The earlier four-target layout slowed the 32-thread disk samples
+(47.110 to 47.686 s, 53.124 to 62.191 s, and 37.219 to 40.497 s).
+The eight-thread trials on the workspace drive varied across layouts as
+store-heavy suites shifted and other builds shared the disk. In the final
+layout, those pairs were 42.366 to 55.862 s on shard 1 and 56.696 to 68.755 s
+on shard 2.
+
+The final disk comparison used the lab portion of each actual nextest `ci`
+hash shard, with eight test threads pinned to CPUs 0–3, in both run orders.
+Both layouts used the same private `TMPDIR` on the other ext4 NVMe, separate
+from workspace builds. Every run started with host load at most 35 and that
+drive at most 10% busy in two consecutive two-second windows.
+
+| Shard | Run order | Monolith | Two targets |
+|---|---|---:|---:|
+| 1 | Monolith first | 67.337 s | 38.594 s |
+| 2 | Split first | 57.439 s | 68.513 s |
+| 1 | Split first | 59.614 s | 52.454 s |
+| 2 | Monolith first | 84.534 s | 40.700 s |
+
+All eight runs passed. The first pair overlapped the end of another workspace's
+test run. The other three pairs total 201.587 s for the monolith and 161.667 s
+for the split. Individual samples varied, including one slower shard-2 run.
+The independent review kept the runtime requirement open because the pairs
+disagreed under I/O pressure and covered only the lab portion of CI.
+
+#### Replay on `9c7a78eb`
+
+The split changes test entry points and adds a shared store fixture for
+three modules. It keeps their module files in place and updates the
+benchmarks that select a lab binary. The replay registers main's new demo
+containment module in `lab_transport`.
+
+Both trees had identical lockfiles. On a Ryzen Threadripper 9970X with Rust
+1.100.0 and cargo-nextest 0.9.140, we exported each source tree separately
+on the same ext4 NVMe. We ran the following command with 16 Cargo jobs
+pinned to CPUs 16–31 for the cold pair, starting with empty targets and
+building the monolith first.
+
+```sh
+CARGO_BUILD_JOBS=16 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 \
+  CARGO_PROFILE_TEST_DEBUG=0 /usr/bin/time -v taskset -c 16-31 \
+  cargo nextest list --workspace --locked --offline --timings --message-format json
+```
+
+| Cold build and discovery | Monolith | Two targets |
+|---|---:|---:|
+| Wall time | 257.92 s | 195.17 s |
+| User plus system CPU time | 1,474.95 s | 1,375.21 s |
+| Longest lab compilation unit | 104.65 s | 41.43 s |
+| Time after the last non-lab unit finished | 76.17 s | 20.55 s |
+| Peak process RSS | 11,235,480 KiB | 11,202,908 KiB |
+| Filesystem input blocks reported by GNU time | 6,251,400 | 3,158,600 |
+| Filesystem output blocks reported by GNU time | 13,139,560 | 13,483,496 |
+| Combined lab executable size | 379,517,720 B | 516,146,320 B |
+
+The two lab units ran for 37.24 and 41.43 seconds and started within 0.22
+seconds of each other. The result supports the shorter compile tail. Host
+full I/O pressure averaged 20.7% across the monolith build and 29.7% across
+the split build, so the 24.3% wall-time reduction is a single pair under
+load. Discovery does not measure CI's archive compression and download.
+
+For the dependency-warm pair, `cargo clean --workspace --locked --offline`
+cleared each snapshot's workspace packages only. We reran the same list
+command with four Cargo jobs pinned to CPUs 16–19, building the split first.
+Both builds kept the dependency artifacts from their cold run.
+
+| Dependency-warm build and discovery | Monolith | Two targets |
+|---|---:|---:|
+| Wall time | 155.60 s | 141.83 s |
+| User plus system CPU time | 516.16 s | 513.12 s |
+| Longest lab compilation unit | 89.11 s | 47.33 s |
+| Time after the last non-lab unit finished | 40.21 s | 20.93 s |
+| Filesystem input blocks reported by GNU time | 3,656,344 | 3,008,528 |
+| Filesystem output blocks reported by GNU time | 8,523,008 | 8,866,904 |
+
+Host full I/O pressure averaged 36.3% for the monolith and 43.3% for the
+split in this pair. The split finished sooner in both build pairs and wrote
+2.6% more blocks cold and 4.0% more with warm dependencies. The larger
+binaries and additional writes are costs to check in CI packaging.
+
+After mapping the two split binary names back to the single lab name, the
+sorted test identities and ignore flags matched exactly across all 6,261
+workspace cases, including all 1,113 lab cases. The two CI hash shards also
+selected the same 3,061 and 3,108 workspace tests, including 535 and 557 lab
+tests, respectively. The browser and milestone exit selectors matched all 15
+and 12 selected cases, respectively. These checks listed tests without running
+the browser or exit suites.
+
+The disk runtime comparison used normal streaming, capture, clock, window,
+and selected proxy and store-writer tests. Both layouts used the same private
+temporary directory on the workspace NVMe, the stock eight-thread `ci`
+profile, and CPUs 16–19. We kept `--partition hash:N/2`, ran each order on
+each shard, and measured the nextest-reported runtime. The selection below
+ran 25 cases in shard 1 and 36 in shard 2, all passing in both layouts.
+
+```text
+package(teapot-engine) & binary(/^lab($|_)/) & (
+  test(/^(capture|clock|streaming|window)::/)
+  | test(/^proxy_behaviour::(streamed_bodies_|an_event_stream_|an_until_close_|a_chunked_response_|a_streamed_upload_|a_buffered_request_|short_reads_|a_client_that_stops_reading_|an_origin_certificate_|whitespace_and_empty_values_)/)
+  | test(/^m4_outcomes::(settled_start_row_|pending_writer_call_|a_job_row_precedes_|queued_job_rows_)/)
+)
+```
+
+| Shard | Run order | Monolith | Two targets | Monolith output blocks | Two targets output blocks |
+|---|---|---:|---:|---:|---:|
+| 1 | Monolith first | 3.957 s | 2.029 s | 656,960 | 513,272 |
+| 2 | Split first | 5.213 s | 3.525 s | 1,321,000 | 1,127,384 |
+| 1 | Split first | 3.093 s | 1.924 s | 656,232 | 512,792 |
+| 2 | Monolith first | 5.034 s | 3.368 s | 1,320,816 | 1,127,488 |
+
+The selected tests were faster and wrote fewer filesystem blocks in both run
+orders. Host full I/O pressure averaged 3–42% across these invocations.
+This evidence covers 61 selected cases. The full disk-backed CI runtime
+requirement and the unfiltered `just check` gate remain open.
+
+#### Full CI runtime replay on the frozen `9c7a78eb` sources
+
+The full runtime comparison used the same frozen monolith and split source
+snapshots as the build replay above. Equal-length short source paths avoided
+making path length itself an A/B variable. Each tree used its own short ext4
+`TMPDIR`; both used the same seeded target, fixed CPUs 48--55, and the stock
+eight-thread `ci` profile. The two actual CI hash shards were counterbalanced:
+the monolith ran first for shard 1 and the split ran first for shard 2.
+
+```sh
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=8 NEXTEST_TEST_THREADS=8 \
+  CARGO_TARGET_DIR=<shared-seeded-target> TMPDIR=<short-ext4-directory> \
+  taskset -c 48-55 cargo nextest run --workspace --locked --offline \
+  --profile ci --partition hash:<1-or-2>/2
+```
+
+| Full `ci` selection | Monolith | Two targets | Change |
+|---|---:|---:|---:|
+| Shard 1 wall time | 182.28 s | 141.08 s | -22.6% |
+| Shard 2 wall time | 145.92 s | 116.16 s | -20.4% |
+| Aggregate wall time | 328.20 s | 257.24 s | -21.6% |
+| Aggregate user + system CPU | 423.51 s | 383.98 s | -9.3% |
+| Filesystem input blocks | 5,124,096 | 5,246,744 | +2.4% |
+| Filesystem output blocks | 27,291,952 | 23,749,064 | -13.0% |
+| Peak process RSS | 200,828 KiB | 199,556 KiB | -0.6% |
+
+The sorted nextest inventories matched exactly: 6,261 identities with the
+same ignore and default-filter status, comprising 6,169 runnable cases, 80
+ignored cases, and 12 default-filter mismatches. The shards ran 3,061 and
+3,108 cases in both layouts. They also produced the same failure identities:
+five path-width snapshots and one fixed-port TUI case. Those are environment
+artifacts in the frozen pre-`818e1514` source (that later main commit fixes the
+snapshot-width dependence); they prevent calling these replay runs green but
+do not differ between the two layouts. The current rebased tree is qualified
+separately by the unfiltered `just check` gate.
+
+GNU time, nextest output, source hashes, and `/proc/pressure/{io,cpu}` boundary
+snapshots are retained under `.maw/bench/bn-9ipr/logs/` as runs
+`20261125-e` through `20261125-h`. Host I/O `full avg10` was 10.3--50.6% at
+those boundaries. The split was faster in both counterbalanced shards and
+wrote fewer blocks in aggregate despite that shared-host pressure. This is
+runtime evidence, not a clean-room storage benchmark; the build replay above
+still records the split's small build-write increase.
+
 ## Tooling: the seed, the stamp, lint beside test (bn-2024)
 
 Three things slowed every bone: each new maw workspace built every dependency

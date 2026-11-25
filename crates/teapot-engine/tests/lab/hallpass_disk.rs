@@ -393,7 +393,7 @@ fn a_pass_that_requires_a_target_refuses_every_block_spend() {
 /// (an existing empty directory). Meaningful only on the snapshot the
 /// fixtures are named after (module docs); run once with
 /// `TEAPOT_HALLPASS_FIXTURE_OUT=<dir> cargo nextest run -p teapot-engine
-/// --test lab --run-ignored only write_df90119_fixtures`.
+/// --test lab_scripts --run-ignored only write_df90119_fixtures`.
 #[test]
 #[ignore = "writes fixtures; only on the snapshot they are named after"]
 fn write_df90119_fixtures() {

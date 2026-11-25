@@ -546,9 +546,9 @@ time):
 
 ```sh
 cargo test -p teapot-lua --release --test limiter_bench -- --ignored --nocapture
-cargo test -p teapot-engine --release --test lab lua_bench::hook_round_trip -- --ignored --nocapture
+cargo test -p teapot-engine --release --test lab_scripts lua_bench::hook_round_trip -- --exact --ignored --nocapture
 LUA_BENCH_ROUNDS=5 LUA_BENCH_SECS=4 \
-  cargo test -p teapot-engine --release --test lab lua_bench::proxied -- --ignored --nocapture --test-threads=1
+  cargo test -p teapot-engine --release --test lab_scripts lua_bench::proxied_requests -- --exact --ignored --nocapture --test-threads=1
 ```
 
 Knobs: `LUA_BENCH_SECS`, `LUA_BENCH_ROUNDS`, `LUA_BENCH_ONLY=<scenario>`,

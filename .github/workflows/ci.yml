@@ -113,11 +113,10 @@ jobs:
       - run: cargo rustdoc -p teapot-impersonate --features backend --locked --lib -- -D warnings
       - run: cargo build -p teapot --features impersonate --locked
       - run: cargo deny --all-features --locked check
-      - name: check release notice drift
-        shell: bash
+      - name: check release packaging and notices
         run: |
-          just notices
-          git show HEAD:THIRD-PARTY-NOTICES | cmp - THIRD-PARTY-NOTICES
+          just package-check
+          python3 -B scripts/package-check-test.py
 
   # bn-1r7e (notes/build-speed.md, "Test archive"): the test binaries are built
   # once, here, into a nextest archive; the `tests` slices and the soak run

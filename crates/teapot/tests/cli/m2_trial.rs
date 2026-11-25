@@ -599,15 +599,40 @@ fn the_trial_session_reads_true_and_a_refused_request_costs_no_unit() {
     // 20), so one is in hand: left, not spent.
     let ceiling = w.ceiling();
     assert_eq!(ceiling["spent"], 1, "{ceiling:#}");
+    assert_eq!(ceiling["ledger"], 2, "{ceiling:#}");
+    assert_eq!(ceiling["in_hand"], 1, "{ceiling:#}");
     assert_eq!(ceiling["left"], 19, "{ceiling:#}");
+    assert_eq!(ceiling["total"], 20, "{ceiling:#}");
     assert_eq!(ceiling["unused"], 0, "{ceiling:#}");
     let health = w.health();
     let requests = &health["requests"];
-    assert_eq!(requests["spent"], 1, "{requests:#}");
+    for field in ["spent", "ledger", "in_hand", "left", "total", "unused"] {
+        assert_eq!(requests[field], ceiling[field], "{field}: {requests:#}");
+    }
     assert_eq!(requests["handed"], 1, "{requests:#}");
-    assert_eq!(requests["in_hand"], 1, "{requests:#}");
-    assert_eq!(requests["ledger"], 2, "{requests:#}");
+    assert_eq!(requests["drawn"], 2, "{requests:#}");
     assert_eq!(w.ledger(), 2, "one block of 2 was drawn");
+    let (exit, show, err) = w.text(&["pass", "show"]);
+    assert_eq!(exit, 0, "{err}");
+    let line = show
+        .lines()
+        .find(|line| line.starts_with("ceilings "))
+        .expect("ceilings in pass show text");
+    for field in ["spent=1", "ledger=2", "in_hand=1", "left=19", "total=20"] {
+        assert!(line.contains(field), "{field}: {line}");
+    }
+    let (exit, status, err) = w.text(&["proxy", "status"]);
+    assert_eq!(exit, 0, "{err}");
+    for (field, value) in [("spent", "1"), ("ledger", "2"), ("in_hand", "1")] {
+        let key = format!("health.requests.{field}");
+        assert!(
+            status.lines().any(|line| {
+                let mut parts = line.split_whitespace();
+                parts.next() == Some(key.as_str()) && parts.next() == Some(value)
+            }),
+            "{field}: {status}"
+        );
+    }
     // Every refused send is counted, the resume's included.
     let refusals = &health["gate"]["refusals"];
     assert_eq!(refusals["out-of-scope"], 4, "{refusals:#}");
@@ -627,6 +652,8 @@ fn the_trial_session_reads_true_and_a_refused_request_costs_no_unit() {
     let (exit, value) = w.json(&["pass", "attach", &pass]);
     assert_eq!(exit, 0, "{value:#}");
     let ceiling = w.ceiling();
+    assert_eq!(ceiling["ledger"], 2, "{ceiling:#}");
+    assert_eq!(ceiling["in_hand"], 0, "{ceiling:#}");
     assert_eq!(
         (&ceiling["spent"], &ceiling["unused"], &ceiling["left"]),
         (&Value::from(1), &Value::from(1), &Value::from(19)),
@@ -635,6 +662,8 @@ fn the_trial_session_reads_true_and_a_refused_request_costs_no_unit() {
     // The next engine starts with it in hand and uses it first.
     w.start();
     let ceiling = w.ceiling();
+    assert_eq!(ceiling["ledger"], 2, "{ceiling:#}");
+    assert_eq!(ceiling["in_hand"], 1, "{ceiling:#}");
     assert_eq!(
         (&ceiling["spent"], &ceiling["unused"], &ceiling["left"]),
         (&Value::from(1), &Value::from(0), &Value::from(19)),
@@ -720,6 +749,41 @@ fn every_unit_of_the_ceiling_is_usable_over_start_stop_cycles() {
     assert_eq!(w.ledger(), 20);
 }
 
+/// `pass show` reports the running allocator's effective total after a
+/// block draw observes a lower ceiling (bn-vqs4).
+#[test]
+fn pass_show_uses_the_lower_ceiling_observed_at_the_next_draw() {
+    let w = World::new();
+    let (exit, value) = w.json(&["scope", "add", "127.0.0.1"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let url = format!("http://{}/v1/orders", w.origin);
+    let send_one = || {
+        let (exit, value) = w.json(&["requests", "send", "GET", &url]);
+        assert_eq!(exit, 0, "{value:#}");
+    };
+    send_one();
+    send_one();
+    assert_eq!(w.ledger(), 2, "the initial block is exhausted");
+
+    let pass = w.pass();
+    let updated = fs::read_to_string(&pass)
+        .expect("read pass")
+        .replace("requests = 20\n", "requests = 4\n");
+    let mut next_pass = tempfile::NamedTempFile::new_in(w.root()).expect("updated pass file");
+    next_pass.write_all(updated.as_bytes()).expect("write pass");
+    next_pass.persist(&pass).expect("replace pass atomically");
+    send_one();
+
+    let health = w.health();
+    let requests = &health["requests"];
+    assert_eq!(requests["total_at_start"], 20, "{requests:#}");
+    let ceiling = w.ceiling();
+    for (field, expected) in [("total", 4), ("ledger", 3), ("spent", 3), ("left", 1)] {
+        assert_eq!(ceiling[field], expected, "{field}: {ceiling:#}");
+        assert_eq!(requests[field], ceiling[field], "{field}: {requests:#}");
+    }
+}
+
 /// bn-isq4: an engine takes the noted units over at start, rewriting the
 /// note before it can use them. Killed (SIGKILL) after that, it notes
 /// nothing: the units are lost (shown as spent), and no later engine can
@@ -781,11 +845,10 @@ fn an_engine_killed_after_taking_the_note_loses_the_units_and_never_reuses_them(
     assert_eq!(w.ledger(), 3, "a new unit drawn; the lost one never reused");
 }
 
-/// bn-isq4: `pass show --help` and `proxy status --help` say that the next
-/// engine starts with the units an earlier one never used, and that a kill
-/// loses the units in hand.
+/// The three commands explain block debits, clean-stop carryover and the
+/// effect of an abrupt stop (bn-isq4, bn-vqs4).
 #[test]
-fn the_help_says_unused_units_go_to_the_next_engine() {
+fn the_help_explains_block_debits_and_unused_units() {
     let help = |args: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_teapot"))
             .args(args)
@@ -796,24 +859,24 @@ fn the_help_says_unused_units_go_to_the_next_engine() {
         assert_eq!(code(&out), 0, "{}", stderr(&out));
         stdout(&out)
     };
+    for args in [["pass", "show"], ["proxy", "status"], ["flows", "replay"]] {
+        let output = help(&args);
+        for words in [
+            "from hallpass in blocks",
+            "A refused request costs no units",
+            "A clean stop records",
+            "the next engine of this project on the same pass",
+            "A crash or kill -9 can lose unrecorded units",
+        ] {
+            assert!(output.contains(words), "{args:?}: {words}: {output}");
+        }
+    }
     let show = help(&["pass", "show"]);
-    for words in [
-        "`spent + left` is the total",
-        "the next engine of this project on this pass starts with them in hand",
-        "with no engine running they are part of `left`",
-        "(kill -9, a crash) notes nothing",
-        "under a ceiling of 20 units are drawn one at a time",
-    ] {
-        assert!(show.contains(words), "{words}: {show}");
-    }
+    assert!(show.contains("last saw available to draw"), "{show}");
+    assert!(show.contains("multi-unit reservation"), "{show}");
     let status = help(&["proxy", "status"]);
-    for words in [
-        "`carried` units an earlier engine of this project drew and never used",
-        "`unused` noted units this engine could not take (normally 0)",
-        "a kill -9 loses them",
-    ] {
-        assert!(status.contains(words), "{words}: {status}");
-    }
+    assert!(status.contains("last seen by the engine"), "{status}");
+    assert!(status.contains("before they count as `handed`"), "{status}");
 }
 
 /// Waits (hang guard) until process `pid` has exited (gone or a zombie).

@@ -364,17 +364,22 @@ impl Command for ProxyStatusCommand {
          `teapot browser` sessions' own listeners with the browser's own requests they \
          refused, and the process. With no engine running it says so and succeeds; \
          `health` is there whenever `running` is true. `health.requests` (a pass with a \
-         `requests` ceiling) is the engine's unit account: `spent` units used by requests \
-         sent (a refused request costs none), `left` what the ceiling still allows \
-         (spent + left is the total), `in_hand` units drawn from hallpass or carried \
-         and not used yet (part of `left`), `carried` units an earlier engine of this \
-         project drew and never used, which this engine started with in hand \
-         (hallpass has no refund; they are used before a block is drawn), `unused` \
-         noted units this engine could not take (normally 0), `ledger` the ledger's \
-         tally (spent + in_hand + unused), `drawn` and `blocks` the units and block \
-         spends this engine drew (blocks save a ledger write per request), `handed` \
-         the units its requests took. A clean stop notes the units in hand for the \
-         next engine; a kill -9 loses them. `health.gate.refusals` counts every request the gate refused, by code: \
+         `requests` ceiling) shows how the engine draws units from hallpass in blocks. \
+         `ledger` is the pass-wide debit total last seen by the engine. \
+         `total_at_start` is the starting ceiling, and `total` can fall when the \
+         engine observes a lower ceiling during a spend. \
+         `in_hand` is drawn or carried units still available to hand out, included \
+         in `left` (the units the engine can still hand out or draw). \
+         `unused` is units a previous engine recorded that this engine \
+         could not take. `spent` is the remaining ledger debit after those two counts \
+         are subtracted. A refused request costs no units. `drawn` and `blocks` \
+         count this engine's units and block debits. `carried` counts the units it \
+         took over from an earlier engine, and `handed` counts units handed to \
+         requests, less units returned. A reservation in progress can take units \
+         out of `in_hand` before they count as `handed`. A clean stop records the \
+         units in hand for the next engine of this project on the same pass. A crash \
+         or kill -9 can lose unrecorded units, which then count as spent. \
+         `health.gate.refusals` counts every request the gate refused, by code: \
          proxied, replayed, sent and resumed after an intercept edit. \
          `health.scripts` is the Lua hooks' health: `disable_after` (failures in a row that \
          disable a script), `disabled` (how many are), and per script `calls`, `errors`, \

@@ -125,10 +125,9 @@ impl Book {
         self.stranded
     }
 
-    /// Units used: the ledger's tally less the units in hand and those
-    /// earlier engines drew and never used. That is every request this
-    /// engine and earlier ones sent, plus anything spent on the ledger
-    /// outside teapot. `None` while the ledger is unknown.
+    /// The last observed ledger tally less the units in hand and those
+    /// earlier engines drew and never used. This includes units claimed
+    /// for pending requests. `None` while the ledger is unknown.
     #[must_use]
     pub const fn used(&self) -> Option<u64> {
         match self.spent {

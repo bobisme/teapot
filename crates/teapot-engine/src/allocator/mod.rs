@@ -38,16 +38,17 @@
 //! ```
 //!
 //! [`Units`] not used go back to the allocator when dropped, for the next
-//! requester; they are never refunded to hallpass, so the ledger's count
-//! errs high by at most what is in hand.
+//! requester. The ledger's debit is final and includes units available to
+//! the allocator for later use.
 //!
 //! # What the operator sees (bn-3akz)
 //!
 //! hallpass counts a block as spent when it is drawn, and its spends are
 //! final: it has no refund or release (its DESIGN.md, "Recorded spends are
 //! final"). So the ledger's tally is not "units used". The status splits it:
-//! `spent` is units used (requests sent, plus anything spent outside
-//! teapot), `in_hand` is drawn and not used yet (still in `left`), and
+//! `spent` is the last observed ledger tally less `in_hand` and `unused`.
+//! It includes units reserved for requests and other recorded spending.
+//! `in_hand` is drawn and available to hand out (still in `left`), and
 //! `unused` is what earlier engines drew and never used that this engine
 //! could not take into hand (normally 0, below). A refused request never
 //! reserves: every check runs before [`Allocator::reserve`].
@@ -62,13 +63,15 @@
 //! make one usable twice ([`stranded`] lists every crash point). They are
 //! `carried` in the status, used before any block is drawn. The ledger
 //! already counts them, so the ceiling cannot be passed; a ceiling lowered
-//! below them leaves the excess `unused`. With carried units, `spent + left`
-//! is still the total, so over any number of clean start/stop cycles every
-//! unit of the ceiling can be used. A kill -9 or a crash still loses the
-//! units in hand: usually what is left of one block, and for a ceiling
-//! under 20 a block is one unit (bn-vqs4; [`block_size`]: a tenth of what
-//! is left, at least 1). Units a reservation gave back unused are in hand
-//! too.
+//! below them leaves the excess `unused`. At an unchanged ceiling, carrying
+//! units forward keeps them available across clean start/stop cycles.
+//! A kill -9 or a crash can still lose the
+//! units in hand, usually what is left of one block. The allocator sizes
+//! blocks using the drawable balance it last observed. When it sees 20
+//! drawable units, a single-unit reservation can draw a block of two.
+//! Below 20 it draws at most one. A larger reservation can draw enough
+//! for the full request (bn-vqs4, [`block_size`]). Units a reservation
+//! gave back unused are in hand too.
 //!
 //! # Rules the allocator keeps
 //!
@@ -409,10 +412,9 @@ pub struct RequestsStatus {
     pub total_at_start: u64,
     /// The total in force: the start total, or a lower one an edit brought.
     pub total: u64,
-    /// Units used: requests teapot sent (this engine and earlier ones), plus
-    /// anything spent on the ledger outside teapot. The ledger's tally less
-    /// `in_hand` and `unused`, so a unit drawn in a block and not used yet
-    /// is never counted here. `None` until the ledger could be read.
+    /// The last observed ledger tally less `in_hand` and `unused`. Includes
+    /// units claimed for pending requests as well as units used. `None`
+    /// until the ledger could be read.
     pub spent: Option<u64>,
     /// The ledger's tally as last seen: `spent` + `in_hand` + `unused`
     /// (hallpass counts a block as spent when it is drawn). `None` until
@@ -427,21 +429,19 @@ pub struct RequestsStatus {
     /// in `spent` either, because no request used them.
     pub unused: u64,
     /// Units this engine started with in hand (bn-isq4): an earlier engine
-    /// of this project drew them and never used them. Not in `drawn`;
-    /// `handed + in_hand` is `drawn + carried`.
+    /// of this project drew them and never used them. Excluded from `drawn`.
     pub carried: u64,
-    /// Units drawn or carried and not yet handed out: counted in `left`, not
-    /// in `spent`. Whatever is still in hand when the engine stops is noted
-    /// for the next engine.
+    /// Units drawn or carried and available to hand out. A fill can claim
+    /// units before they count as `handed`. Whatever is still in hand when
+    /// the engine stops is noted for the next engine.
     pub in_hand: u64,
     /// Units teapot can still send: what the ledger has left under `total`,
     /// plus `in_hand`. `None` until the ledger could be read.
     pub left: Option<u64>,
-    /// Units this engine drew from hallpass, in blocks: `handed` +
-    /// `in_hand` - `carried`.
+    /// Units this engine drew from hallpass in blocks.
     pub drawn: u64,
-    /// Block spends this engine made (each one hallpass spend of several
-    /// units, so that a request does not pay for a ledger write).
+    /// Block spends this engine made. Each spend can cover several requests
+    /// with one ledger write.
     pub blocks: u64,
     /// Units this engine handed to requests (less those given back unused):
     /// the requests this engine sent, or is sending now.

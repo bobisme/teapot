@@ -733,8 +733,10 @@ fn ceilings_of<C: PassCtx>(ctx: &C, dir: &ProjectDir, loaded: &LoadedPass) -> Ve
                 // not spent.
                 Some(status) if status.spent.is_some() => CeilingInfo {
                     counter: safe(counter),
-                    total: *total,
+                    total: status.total,
                     spent: status.spent,
+                    ledger: status.ledger,
+                    in_hand: status.in_hand,
                     left: status.left,
                     unused: status.unused,
                 },
@@ -756,6 +758,8 @@ fn ceilings_of<C: PassCtx>(ctx: &C, dir: &ProjectDir, loaded: &LoadedPass) -> Ve
                         counter: safe(counter),
                         total: *total,
                         spent,
+                        ledger,
+                        in_hand: 0,
                         left: spent.map(|s| total.saturating_sub(s)),
                         unused,
                     }
