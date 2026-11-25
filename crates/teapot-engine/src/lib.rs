@@ -45,6 +45,7 @@ pub mod modes;
 // bn-272e: noise classification at capture.
 pub mod noise;
 pub mod obs;
+mod operator_edit;
 pub mod passthrough;
 pub mod pipeline;
 pub mod policy_lock;

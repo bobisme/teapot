@@ -92,11 +92,13 @@ pub struct TuiArgs {
     pub pass: Option<PathBuf>,
     /// `--enforce` (`Some(true)`) or `--no-enforce`.
     pub enforce: Option<bool>,
+    /// Explicitly enable the project tour.
+    pub tour: bool,
 }
 
-/// The TUI's arguments when `args` names no command: only `--project`,
-/// `--pass`, `--enforce` and `--no-enforce` (each `--flag value` or
-/// `--flag=value`). Anything else is a command line for clap.
+/// The TUI's arguments when `args` names no command: `--project`, `--pass`,
+/// `--enforce`, `--no-enforce`, and `--tour`. Path flags also accept
+/// `--flag=value`. Anything else is a command line for clap.
 #[must_use]
 pub fn wants_tui(args: &[OsString]) -> Option<TuiArgs> {
     let mut out = TuiArgs::default();
@@ -116,6 +118,7 @@ pub fn wants_tui(args: &[OsString]) -> Option<TuiArgs> {
             "--pass" => out.pass = Some(PathBuf::from(value()?)),
             "--enforce" if inline.is_none() => out.enforce = Some(true),
             "--no-enforce" if inline.is_none() => out.enforce = Some(false),
+            "--tour" if inline.is_none() => out.tour = true,
             _ => return None,
         }
     }
@@ -499,6 +502,12 @@ fn run_inner(
         // bn-11e7: the dismissed scope offers are kept per project too.
         .with_scope_offer_file(dir.store().join(teapot_tui::shell::scope_offer::FILE_NAME))
         .with_tail_filter(attachment.tail_filter());
+    if args.tour || teapot_engine::commands::demo::is_demo(&dir) {
+        app = app.with_tour(
+            dir.store()
+                .join(teapot_tui::overlays::tour::progress::FILE_NAME),
+        );
+    }
     app = if reached.owned {
         // The engine is ours: quitting asks what to do with it (bn-1cq).
         app.with_owned_engine(answer.clone())
@@ -691,6 +700,13 @@ mod tests {
     fn only_global_start_flags_open_the_tui() {
         assert_eq!(wants_tui(&os(&["teapot"])), Some(TuiArgs::default()));
         assert_eq!(
+            wants_tui(&os(&["teapot", "--tour"])),
+            Some(TuiArgs {
+                tour: true,
+                ..TuiArgs::default()
+            })
+        );
+        assert_eq!(
             wants_tui(&os(&[
                 "teapot",
                 "--project",
@@ -702,6 +718,7 @@ mod tests {
                 project: Some("p".into()),
                 pass: Some("x.toml".into()),
                 enforce: Some(true),
+                tour: false,
             })
         );
         for not in [
@@ -709,6 +726,7 @@ mod tests {
             &["teapot", "--json"],
             &["teapot", "--project"],
             &["teapot", "--enforce=yes"],
+            &["teapot", "--tour=yes"],
             &["teapot", "--help"],
         ] {
             assert_eq!(wants_tui(&os(not)), None, "{not:?}");

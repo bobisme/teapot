@@ -1,0 +1,24 @@
+ teapot  proxy ?  intercept -
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
+             # Proto Host       Path         St│ Request   Response   Timing   N
+                                               │No flow selected
+                                               │
+                                               │
+  ┌Tour──────────────────────────────────────────────────────────────────────┐
+  │[ ] Pause and edit: i / teapot intercept queue resume <id> --request FILE │
+  │[ ] Replay a change: e / teapot flows replay <id> --request FILE          │
+  │[ ] Finish a scan: a / teapot scan start <flow>                           │
+  │[ ] Record a finding: a / teapot scan start <flow>                        │
+  │Esc or t: close; Ctrl-P then tour: reopen                                 │
+  │                                                                          │
+  │                                                                          │
+  │                                                                          │
+  │                                                                          │
+  │                                                                          │
+  └──────────────────────────────────────────────────────────────────────────┘
+                                               │
+                                               │
+                                               │
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

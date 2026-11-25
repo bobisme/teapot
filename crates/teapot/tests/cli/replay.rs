@@ -240,6 +240,10 @@ fn body_record(tx: &Sender, id: FlowId, kind: MessageKind, body: &Body) {
 /// A project at `<tmp>/p` holding the order flow (ID 1) with `body`,
 /// committed, with the lock released again.
 fn project(port: u16, body: &[u8]) -> (tempfile::TempDir, PathBuf) {
+    project_with_request(port, &order_request(port, body))
+}
+
+fn project_with_request(port: u16, request: &Request) -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path().join("p");
     let dir = ProjectDir::new(&root);
@@ -255,13 +259,15 @@ fn project(port: u16, body: &[u8]) -> (tempfile::TempDir, PathBuf) {
     )
     .expect("writer");
     let tx = writer.sender();
-    let flow = order_flow(port, body);
+    let mut flow = order_flow(port, b"");
+    flow.request = request.clone();
+    flow.request_sent = Some(request.clone());
     let id = tx
         .start_flow_blocking(FlowStart::from_flow(&flow))
         .expect("start");
     for (kind, request) in [
         (MessageKind::Request, &flow.request),
-        (MessageKind::RequestSent, &order_request(port, body)),
+        (MessageKind::RequestSent, request),
     ] {
         send(
             &tx,
@@ -777,6 +783,126 @@ fn replay_through_a_running_engine() {
     usage_errors_send_nothing(&engine, &server);
     unknown_outcome_exits_2(&engine, &server);
     drop(engine);
+}
+
+#[test]
+fn replay_edit_provenance_excludes_automatic_session_changes() {
+    let server = Server::start();
+    let port = server.addr.port();
+    let (tmp, root) = project(port, ORDER);
+    let engine = Engine::start(tmp.path(), &root);
+    engine.json(&["scope", "add", "127.0.0.1"], 0);
+    let origin = format!("http://127.0.0.1:{port}");
+    engine.json(
+        &[
+            "sessions",
+            "create",
+            "tour",
+            "--origin",
+            &origin,
+            "--header",
+            "X-Tour: automatic",
+        ],
+        0,
+    );
+    engine.json(&["sessions", "use", "tour"], 0);
+
+    engine.json(&["flows", "replay", "1"], 0);
+    let reader = engine.reader();
+    let automatic = reader.get(FlowId(2)).expect("read").expect("replay");
+    assert!(!automatic.annotations.tags.contains("replay-edited"));
+    drop(reader);
+    assert!(
+        String::from_utf8_lossy(&server.requests()[0])
+            .to_ascii_lowercase()
+            .contains("x-tour: automatic")
+    );
+
+    engine.json(&["flows", "replay", "1", "--set", "json:items[0].qty=2"], 0);
+    let reader = engine.reader();
+    let unchanged = reader.get(FlowId(3)).expect("read").expect("replay");
+    assert!(!unchanged.annotations.tags.contains("replay-edited"));
+    drop(reader);
+
+    engine.json(
+        &["flows", "replay", "1", "--set", "json:items[0].qty=-1"],
+        0,
+    );
+    let reader = engine.reader();
+    let explicit = reader.get(FlowId(4)).expect("read").expect("replay");
+    assert!(explicit.annotations.tags.contains("replay-edited"));
+}
+
+#[test]
+fn whole_request_editor_noop_and_change_provenance() {
+    // The actual editor builds its starting text from flows.show, including
+    // decoding gzip and representing an absent body as an empty text section.
+    let gzip: &[u8] = &[
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 171, 86, 42, 75, 204, 41, 77, 85, 178, 50, 172, 5, 0,
+        210, 226, 209, 239, 11, 0, 0, 0,
+    ];
+    for coded in [false, true] {
+        let server = Server::start();
+        let port = server.addr.port();
+        let mut request = order_request(port, if coded { gzip } else { b"" });
+        if coded {
+            request.headers.push("content-encoding", "gzip");
+            request.raw_head = WireBytes(
+                order_head(port, gzip.len())
+                    .replace("\r\n\r\n", "\r\ncontent-encoding: gzip\r\n\r\n")
+                    .into_bytes(),
+            );
+        } else {
+            request.body = None;
+        }
+        let (tmp, root) = project_with_request(port, &request);
+        let engine = Engine::start(tmp.path(), &root);
+        engine.json(&["scope", "add", "127.0.0.1"], 0);
+        let shown = engine.json(&["flows", "show", "1"], 0);
+        let detail = serde_json::from_value(shown["flow"].clone()).expect("flow detail");
+        let initial =
+            teapot_tui::overlays::request_editor::request_text(&detail).expect("editor text");
+        let path = root.join("editor.http");
+        std::fs::write(&path, &initial).expect("editor file");
+        engine.json(&["flows", "replay", "1", "--request", "editor.http"], 0);
+        let unchanged = engine
+            .reader()
+            .get(FlowId(2))
+            .expect("read")
+            .expect("replay");
+        assert!(
+            !unchanged.annotations.tags.contains("replay-edited"),
+            "coded={coded}"
+        );
+        let changed = initial.replacen("/v1/orders", "/changed", 1);
+        std::fs::write(&path, changed).expect("editor file");
+        engine.json(&["flows", "replay", "1", "--request", "editor.http"], 0);
+        let changed = engine
+            .reader()
+            .get(FlowId(3))
+            .expect("read")
+            .expect("replay");
+        assert!(
+            changed.annotations.tags.contains("replay-edited"),
+            "coded={coded}"
+        );
+        if coded {
+            for (index, value, expected) in [(4, "1", false), (5, "2", true)] {
+                let edit = format!("json:value={value}");
+                engine.json(&["flows", "replay", "1", "--set", &edit], 0);
+                let flow = engine
+                    .reader()
+                    .get(FlowId(index))
+                    .expect("read")
+                    .expect("replay");
+                assert_eq!(
+                    flow.annotations.tags.contains("replay-edited"),
+                    expected,
+                    "{edit}"
+                );
+            }
+        }
+    }
 }
 
 /// Captured bytes in what a dry run prints (the stored request) are escaped

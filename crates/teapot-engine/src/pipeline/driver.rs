@@ -461,6 +461,8 @@ pub struct Exchange {
     in_interim: bool,
     /// bn-1he: the intercept queue resumed the request with an edit.
     intercept_edited: bool,
+    /// A materially changed intercepted request awaits an upstream write.
+    intercept_request_changed: bool,
     /// The exact Host value the operator changed, if still present at the gate.
     intercept_host_edit: Option<Vec<u8>>,
     /// bn-175c: the body prefix held for the response headers stages.
@@ -524,6 +526,7 @@ impl Exchange {
             client_written: false,
             in_interim: false,
             intercept_edited: false,
+            intercept_request_changed: false,
             intercept_host_edit: None,
             response_prefix: None,
             queued: VecDeque::new(),
@@ -1408,6 +1411,17 @@ impl Exchange {
             (HeldAt::Request { next }, Decision::Request(change)) => {
                 self.tag(tags::EDITED_TAG);
                 self.intercept_edited = true;
+                self.intercept_request_changed = self.working.as_ref().is_some_and(|working| {
+                    crate::operator_edit::request_changed(
+                        working,
+                        self.working_body.as_deref(),
+                        &change.request,
+                        change.body.as_deref(),
+                    ) || change
+                        .destination
+                        .as_ref()
+                        .is_some_and(|to| Some(to) != self.destination.as_ref())
+                });
                 self.apply_request_change(*change);
                 self.request_stages_from(next);
             }
@@ -1799,6 +1813,10 @@ impl Exchange {
 
     fn write_upstream(&mut self, bytes: Vec<u8>, body: Range<usize>) {
         if !bytes.is_empty() {
+            if self.intercept_request_changed {
+                self.tag(crate::intercept::REQUEST_EDITED_TAG);
+                self.intercept_request_changed = false;
+            }
             self.out.push(Action::WriteUpstream { bytes, body });
         }
     }

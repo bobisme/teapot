@@ -35,7 +35,8 @@ expression: "ports_as_text(&steady(replayed.clone()), port)"
         "state": "complete",
         "status": 500,
         "tags": [
-          "unbound"
+          "unbound",
+          "replay-edited"
         ],
         "time_ms": 0
       }
