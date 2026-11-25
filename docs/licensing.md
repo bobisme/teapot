@@ -14,13 +14,14 @@ to avoid the `ftui` facade's crossterm dependency. The rider travels in
 ## Vendored hallpass
 
 `vendor/hallpass` is a read-only snapshot of the owner's own `hallpass` project
-(`MIT OR Apache-2.0`), kept until it has a git remote (`vendor/README.md`). It
-is outside the workspace members. `cargo deny check` and `cargo about` still see
+(`MIT OR Apache-2.0`), kept until the pinned revision is published and the
+remote-dependency migration is reviewed (`vendor/README.md`). It is outside
+the workspace members. `cargo deny check` and `cargo about` still see
 it as a normal path dependency, so no `deny.toml` entry is needed: its licence is
 on the allow-list and path sources are not "unknown registry" or "unknown git".
 It is listed in `THIRD-PARTY-NOTICES`: it is a separate project from this
-package, and listing it is the safe choice. Since revision `44f749ac` (bn-rf42)
-the snapshot carries its own `LICENSE-MIT` and `LICENSE-APACHE`.
+package, and listing it is the safe choice. The current `7c06ea8` snapshot
+(bn-34h6) carries its own `LICENSE-MIT` and `LICENSE-APACHE`.
 
 ## Lua (M3)
 

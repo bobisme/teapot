@@ -144,7 +144,10 @@ use teapot_store::project::ProjectDir;
 
 pub use book::{BLOCK, Book, Plan, block_size};
 pub use dedicated::{ChargeLog, Dedicated, ReservedUnits, UnitSource};
-pub use spender::{HallpassSpender, Spender, StateDirSpender};
+pub use spender::{
+    HallpassSpender, SpendChargesBatchOutcome, SpendChargesBatchRequest,
+    SpendChargesBatchUnitOutcome, Spender, StateDirSpender,
+};
 pub use thread::SpendThread;
 
 use crate::clock::SharedClock;

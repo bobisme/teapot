@@ -9,7 +9,9 @@
 //!
 //! bn-6e58: the same two make the dedicated debits of referenced sends
 //! ([`Spender::spend_charges`]) and read their receipts back
-//! ([`Spender::receipt`], read-only), with the same state directory.
+//! ([`Spender::receipt`], read-only), with the same state directory. bn-34h6
+//! also exposes one all-or-none batch of those units
+//! ([`Spender::spend_charges_batch`]) for compound jobs.
 //!
 //! Owner: bn-ppz.
 
@@ -20,8 +22,9 @@ use std::path::Path;
 pub use hallpass::evidence::ReceiptLookup;
 use hallpass::time::OffsetDateTime;
 pub use hallpass::{
-    Charge, LoadedPass, SpendChargesOutcome, SpendChargesRequest, SpendOutcome, SpendRequest,
-    StateDir,
+    Charge, LoadedPass, SpendChargesBatchOutcome, SpendChargesBatchRequest,
+    SpendChargesBatchUnitOutcome, SpendChargesOutcome, SpendChargesRequest, SpendOutcome,
+    SpendRequest, StateDir,
 };
 
 /// One hallpass spend (`hallpass::spend` or `hallpass::spend_in`).
@@ -60,6 +63,25 @@ pub trait Spender: std::fmt::Debug + Send + Sync + 'static {
         let _ = (pass, request, now);
         Err(hallpass::Error::Usage(
             "this spender makes no dedicated debits; nothing was recorded".to_owned(),
+        ))
+    }
+
+    /// bn-34h6: all-or-none reservation of distinct referenced one-unit
+    /// debits for a compound job. The default refuses, for a spender made
+    /// only for scalar block spends.
+    ///
+    /// # Errors
+    ///
+    /// As [`Spender::spend`].
+    fn spend_charges_batch(
+        &self,
+        pass: &Path,
+        request: &SpendChargesBatchRequest<'_>,
+        now: OffsetDateTime,
+    ) -> Result<SpendChargesBatchOutcome, hallpass::Error> {
+        let _ = (pass, request, now);
+        Err(hallpass::Error::Usage(
+            "this spender makes no compound dedicated debits; nothing was recorded".to_owned(),
         ))
     }
 
@@ -108,6 +130,15 @@ impl Spender for HallpassSpender {
         hallpass::spend_charges(pass, request, now)
     }
 
+    fn spend_charges_batch(
+        &self,
+        pass: &Path,
+        request: &SpendChargesBatchRequest<'_>,
+        now: OffsetDateTime,
+    ) -> Result<SpendChargesBatchOutcome, hallpass::Error> {
+        hallpass::spend_charges_batch(pass, request, now)
+    }
+
     fn receipt(
         &self,
         loaded: &LoadedPass,
@@ -139,6 +170,15 @@ impl Spender for StateDirSpender {
         now: OffsetDateTime,
     ) -> Result<SpendChargesOutcome, hallpass::Error> {
         hallpass::spend_charges_in(pass, request, now, &self.0)
+    }
+
+    fn spend_charges_batch(
+        &self,
+        pass: &Path,
+        request: &SpendChargesBatchRequest<'_>,
+        now: OffsetDateTime,
+    ) -> Result<SpendChargesBatchOutcome, hallpass::Error> {
+        hallpass::spend_charges_batch_in(pass, request, now, &self.0)
     }
 
     fn receipt(
