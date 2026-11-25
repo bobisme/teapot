@@ -11,6 +11,7 @@
 //! of its own here.
 
 mod cli;
+mod demo;
 mod doctor;
 mod errors;
 mod format;
@@ -379,6 +380,10 @@ fn apply_spec(style: &mut format::Style, spec: &teapot_api::registry::CommandSpe
 }
 
 /// Runs one command line and returns the exit code.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the common front end keeps parse, route and format order together"
+)]
 fn run(
     args: &[OsString],
     env: &Env,
@@ -423,8 +428,10 @@ fn run(
     if let Err(e) = tui::apply_globals(&mut parsed, &catalog) {
         return errors::report(stderr, &e, &style);
     }
+    if info.name() == teapot_api::commands::demo::NAME {
+        return demo::run(parsed.args, env, stdout, stderr, &style);
+    }
     let project = parsed.globals.project.clone();
-    // bn-20av: every command the result or error prints reaches this project.
     let printed = printed::Printed::new(project.as_deref(), env.cwd.as_deref(), &env.vars);
     let fixed = |e: CommandError| printed.error(e);
     let mut backend = match route::select(info, project.as_deref(), engines, || {

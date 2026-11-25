@@ -25,7 +25,7 @@
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -104,11 +104,26 @@ impl EngineLock {
     /// [`LockError::Held`] when another engine holds it; [`LockError::NotAFile`]
     /// for a symlink or a directory; [`LockError::Io`] otherwise.
     pub fn acquire(path: &Path, instance: &str) -> Result<Self, LockError> {
+        Self::acquire_named(path, path, instance)
+    }
+
+    /// Takes the lock through `open_path` while retaining `path` as its stable,
+    /// user-facing project identity.
+    ///
+    /// Destructive project maintenance opens the store directory first and
+    /// reaches the lock through that held directory descriptor. That prevents
+    /// a later project-path replacement from redirecting the lock open, while
+    /// callers of [`EngineLock::path`] still see the ordinary project path.
+    pub(crate) fn acquire_named(
+        open_path: &Path,
+        path: &Path,
+        instance: &str,
+    ) -> Result<Self, LockError> {
         let io_err = |source| LockError::Io {
             path: path.to_owned(),
             source,
         };
-        if let Ok(meta) = path.symlink_metadata()
+        if let Ok(meta) = open_path.symlink_metadata()
             && !meta.file_type().is_file()
         {
             return Err(LockError::NotAFile {
@@ -121,7 +136,7 @@ impl EngineLock {
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .open(path)
+            .open(open_path)
             .map_err(io_err)?;
         let mut attempt = 0;
         loop {
@@ -247,6 +262,33 @@ impl EngineLock {
     #[must_use]
     pub const fn previous(&self) -> Option<&Holder> {
         self.previous.as_ref()
+    }
+
+    /// Whether `path` still names the inode held by this lock.
+    ///
+    /// A missing path, a symlink, a non-file, or a replacement inode returns
+    /// `false`. This lets destructive maintenance refuse a namespace change
+    /// instead of assuming that an equal pathname is still the locked file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LockError::Io`] when either inode cannot be inspected for a
+    /// reason other than the path being absent.
+    pub fn matches_path(&self, path: &Path) -> Result<bool, LockError> {
+        let io_err = |source| LockError::Io {
+            path: path.to_owned(),
+            source,
+        };
+        let named = match path.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(io_err(e)),
+        };
+        if !named.file_type().is_file() || named.file_type().is_symlink() {
+            return Ok(false);
+        }
+        let held = self.file.metadata().map_err(io_err)?;
+        Ok((named.dev(), named.ino()) == (held.dev(), held.ino()))
     }
 }
 

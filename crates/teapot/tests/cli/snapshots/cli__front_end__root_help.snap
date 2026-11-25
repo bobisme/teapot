@@ -16,6 +16,7 @@ Commands:
   config     get, keys, list, path, reload, set, unset
   crawl      start, status, stop
   decode     Decode text, detecting the encoding unless told
+  demo       Start a local practice app
   doctor     Check the installation and say what is wrong
   encode     Encode text as base64, URL, hex or HTML
   findings   dismiss, export, fix, list, reopen, repro, show

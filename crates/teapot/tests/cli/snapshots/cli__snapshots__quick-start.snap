@@ -40,6 +40,7 @@ Commands:
   teapot crawl status            Show a crawl's progress or result
   teapot crawl stop              Stop a running crawl and show how it ended
   teapot decode                  Decode text, detecting the encoding unless told
+  teapot demo                    Start a local practice app
   teapot doctor                  Check the installation and say what is wrong
   teapot encode                  Encode text as base64, URL, hex or HTML
   teapot findings dismiss        Dismiss a finding with a reason; it stays dismissed when found again

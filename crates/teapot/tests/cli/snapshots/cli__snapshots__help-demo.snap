@@ -1,0 +1,49 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Start a local practice app
+
+Usage: teapot demo [OPTIONS]
+
+Options:
+      --print-url  Print the origin and keep the demo running headlessly.
+      --reset      Reset launcher-owned demo-1; unknown directories are retained.
+  -h, --help       Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Starts the bundled practice app on loopback in a new demo project. The project remains available after the demo exits. --reset reuses only a launcher-owned demo-1 and retains unknown directories. With no terminal, prints a quick start and runs until stopped. --print-url runs headlessly and prints the URL. --enforce is unavailable for loopback targets.
+
+Examples:
+  # Open the demo
+  teapot demo
+
+  # Start headlessly
+  teapot demo --print-url --json
+
+Agent workflow:
+  # Start and read the local addresses
+  teapot demo --print-url --json
+  {"demo":{"url":"http://127.0.0.1:49152/app/demo","project":"/home/me/.local/share/teapot/demo-1","proxy":"127.0.0.1:8080"},"advice":[...]}
+
+  # Inspect the captured practice traffic afterwards
+  teapot flows list --project /home/me/.local/share/teapot/demo-1 --json
+
+Changes state; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

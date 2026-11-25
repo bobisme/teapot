@@ -534,6 +534,10 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
     // M6 (notes/m6-layout.md): register each command under its own slot.
     // bn-2je8: WebSocket command declarations and handlers.
     // bn-3pxi: Loopback demo.
+    (
+        "demo",
+        "the command channel handler launches nothing; the CLI creates a separate throwaway project and starts an immutable loopback-contained engine",
+    ),
 ];
 
 /// The [`LOCKED`] entry for `command`.

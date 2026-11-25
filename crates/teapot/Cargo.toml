@@ -20,6 +20,7 @@ impersonate = ["teapot-engine/impersonate"]
 [dependencies]
 # M6 (notes/m6-layout.md): binary dependency rows.
 # bn-3pxi: Bundled testbed dependency for the loopback demo.
+teapot-testbed.workspace = true
 # bn-e95q: Optional backend feature wiring, pending the product decision.
 # `string`: arguments and help come from the registry at run time (owned strings).
 clap = { workspace = true, features = ["string"] }

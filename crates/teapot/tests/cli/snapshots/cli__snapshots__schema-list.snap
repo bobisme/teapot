@@ -1092,6 +1092,14 @@ expression: pretty(&listing)
       "name": "flows.minimise",
       "streaming": false,
       "summary": "Find the smallest request that still gets the same answer"
+    },
+    {
+      "command": "demo",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "demo",
+      "streaming": false,
+      "summary": "Start a local practice app"
     }
   ]
 }

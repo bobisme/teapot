@@ -291,6 +291,7 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // M6 (notes/m6-layout.md): register each command under its own slot.
     // bn-2je8: WebSocket command declarations and handlers.
     // bn-3pxi: Loopback demo.
+    Registry::register::<teapot_api::commands::demo::Demo>,
 ];
 
 /// The handlers of a running engine, with [`EngineCtx`] as context. Add one
@@ -494,6 +495,7 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // M6 (notes/m6-layout.md): register each command under its own slot.
     // bn-2je8: WebSocket command declarations and handlers.
     // bn-3pxi: Loopback demo.
+    Registry::register::<teapot_api::commands::demo::Demo>,
 ];
 
 /// The registry a running engine serves on its control socket. Its audit rows

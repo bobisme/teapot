@@ -1,0 +1,11 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: text
+---
+Practice against the bundled local app
+
+1. Start the local app and print its URL, project and proxy; it stays up until stopped
+   teapot demo --print-url --json
+
+2. After the demo stops, inspect the project it printed
+   teapot flows list --project /home/me/.local/share/teapot/demo-1 --json

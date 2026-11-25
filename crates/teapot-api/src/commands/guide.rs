@@ -54,6 +54,23 @@ const fn step(comment: &'static str, command: &'static str) -> Step {
 
 /// Every recipe, in the order `teapot guide` lists them.
 pub const TOPICS: &[Topic] = &[
+    // bn-3pxi: the launcher path. bn-1mdq expands this into the complete
+    // guided tour after the overlay and its item table land.
+    Topic {
+        name: "demo",
+        title: "Practice against the bundled local app",
+        summary: "start the loopback-only practice target and inspect what it captures",
+        steps: &[
+            step(
+                "Start the local app and print its URL, project and proxy; it stays up until stopped",
+                "teapot demo --print-url --json",
+            ),
+            step(
+                "After the demo stops, inspect the project it printed",
+                "teapot flows list --project /home/me/.local/share/teapot/demo-1 --json",
+            ),
+        ],
+    },
     Topic {
         name: "start",
         title: "Set up a project and check the installation",
