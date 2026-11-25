@@ -546,6 +546,11 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "reads stored findings, appends only a redacted action-audit row and may write an operator-chosen report file; changes no pass, scope or policy",
     ),
     // M6 (notes/m6-layout.md): register each command under its own slot.
+    // bn-yzb1: doctor --target.
+    (
+        "doctor",
+        "ordinary doctor and --dry-run lower to read-only; live --target sends only bounded audited diagnostic GETs, each judged by scope and the pass and spending a unit; it changes no pass, scope or policy",
+    ),
     // bn-2je8: WebSocket command declarations and handlers.
     // bn-3pxi: Loopback demo.
     (

@@ -817,6 +817,7 @@ fn the_reply_is_a_failed_gate_exactly_when_a_check_failed() {
         ok: status != CheckStatus::Fail,
         detail: "d".to_owned(),
         fix: (status != CheckStatus::Ok).then(|| "teapot ca regenerate".to_owned()),
+        target: None,
     };
     let clean = reply(vec![
         check("a", CheckStatus::Ok),

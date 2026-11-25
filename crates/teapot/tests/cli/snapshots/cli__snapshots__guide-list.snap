@@ -2,30 +2,31 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: "stdout(&teapot(&[\"guide\"]))"
 ---
-topic         summary
-demo          start the loopback-only practice target and work through the tour
-start         make a project, check that teapot can run here, learn the commands
-capture       trust the CA, start the engine, send traffic through it, stop it
-intercept     pause a request, read it, send it edited or drop it
-rules         rewrite headers and bodies automatically with rules, and approve file-reading ones
-replay        send a captured request again with one value changed, then diff the two
-refused       read a refusal, fix it with the command it names, and lift a stop
-inspect       find flows, read one, follow new ones, take them elsewhere
-limits        attach a pass, pin names, check what a target would be allowed
-housekeeping  change settings, back a project up and verify it, replace the CA
-scripts       write, check, load, trust and call a script; fix one that is untrusted, disabled or in error
-lua-api       every field of t and of flow objects: where it works, how it is called, what it does
-sessions      capture a login as a session, check it, and send requests as it
-authz         replay requests as two sessions and as nobody, then read the matrix
-macros        record a sequence, check what correlation explained, run and verify it
-crawl         crawl in scope over HTTP or in a browser, as a session, within a budget
-sitemap       see endpoints with sitemap show and parameters with params list
-scan          plan, estimate and run a scan of history within a budget, then read what it found
-race          send one request many times at the same moment and see whether a one-time action works twice
-findings      read, verify and close findings, then export a report for the people who approved the test
-leads         what looks worth testing by hand, ranked, with the command to test it
-fuzz          send payload lists at one or more positions and sort what came back
-checks        the bundled checks, a passive or active check of your own, and lead rules
-agents        the output contract, exit codes and how to find any command's shape
-http2         filter recorded traffic by protocol, inspect stream IDs, and export HAR
-socks         SOCKS5 CONNECT with proxy-side name resolution
+topic           summary
+demo            start the loopback-only practice target and work through the tour
+start           make a project, check that teapot can run here, learn the commands
+capture         trust the CA, start the engine, send traffic through it, stop it
+intercept       pause a request, read it, send it edited or drop it
+rules           rewrite headers and bodies automatically with rules, and approve file-reading ones
+replay          send a captured request again with one value changed, then diff the two
+refused         read a refusal, fix it with the command it names, and lift a stop
+inspect         find flows, read one, follow new ones, take them elsewhere
+limits          attach a pass, pin names, check what a target would be allowed
+housekeeping    change settings, back a project up and verify it, replace the CA
+scripts         write, check, load, trust and call a script; fix one that is untrusted, disabled or in error
+lua-api         every field of t and of flow objects: where it works, how it is called, what it does
+sessions        capture a login as a session, check it, and send requests as it
+authz           replay requests as two sessions and as nobody, then read the matrix
+macros          record a sequence, check what correlation explained, run and verify it
+crawl           crawl in scope over HTTP or in a browser, as a session, within a budget
+sitemap         see endpoints with sitemap show and parameters with params list
+scan            plan, estimate and run a scan of history within a budget, then read what it found
+race            send one request many times at the same moment and see whether a one-time action works twice
+findings        read, verify and close findings, then export a report for the people who approved the test
+leads           what looks worth testing by hand, ranked, with the command to test it
+fuzz            send payload lists at one or more positions and sort what came back
+checks          the bundled checks, a passive or active check of your own, and lead rules
+agents          the output contract, exit codes and how to find any command's shape
+http2           filter recorded traffic by protocol, inspect stream IDs, and export HAR
+socks           SOCKS5 CONNECT with proxy-side name resolution
+bot-protection  preflight one scoped target, then choose impersonation, manual clearance, or an owner allowlist

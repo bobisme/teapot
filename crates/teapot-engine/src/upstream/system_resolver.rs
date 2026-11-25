@@ -73,18 +73,19 @@ fn checked_name(name: &str) -> Result<String, ResolveError> {
     }
 }
 
-/// Keeps the order, drops duplicates, bounds the list.
-fn distinct(addrs: impl IntoIterator<Item = IpAddr>) -> Vec<IpAddr> {
+/// Keeps the order, drops duplicates and returns whether the bounded list is
+/// the complete distinct answer.
+fn distinct(addrs: impl IntoIterator<Item = IpAddr>) -> (Vec<IpAddr>, bool) {
     let mut out: Vec<IpAddr> = Vec::new();
     for ip in addrs {
-        if out.len() == MAX_ANSWERS {
-            break;
-        }
         if !out.contains(&ip) {
+            if out.len() == MAX_ANSWERS {
+                return (out, false);
+            }
             out.push(ip);
         }
     }
-    out
+    (out, true)
 }
 
 impl Resolve for SystemResolver {
@@ -95,11 +96,15 @@ impl Resolve for SystemResolver {
         }
         // Port 0: only the addresses are used; the connector adds the port.
         match asupersync::net::lookup_all((name.clone(), 0_u16)).await {
-            Ok(found) => Resolved::new(
-                name,
-                Source::System,
-                distinct(found.into_iter().map(|a| a.ip())),
-            ),
+            Ok(found) => {
+                let (addrs, complete) = distinct(found.into_iter().map(|a| a.ip()));
+                let answer = Resolved::new(name, Source::System, addrs)?;
+                Ok(if complete {
+                    answer
+                } else {
+                    answer.incomplete()
+                })
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {
                 Err(ResolveError::Cancelled { name })
             }
@@ -137,12 +142,12 @@ mod tests {
     fn answers_keep_order_without_duplicates() {
         assert_eq!(
             distinct([ip("192.0.2.2"), ip("192.0.2.1"), ip("192.0.2.2")]),
-            [ip("192.0.2.2"), ip("192.0.2.1")]
+            (vec![ip("192.0.2.2"), ip("192.0.2.1")], true)
         );
-        assert_eq!(
-            distinct((0..200_u8).map(|n| ip(&format!("10.0.0.{n}")))).len(),
-            MAX_ANSWERS
-        );
+        let sixty_four_loopbacks = (0..64_u8).map(|n| ip(&format!("127.0.0.{n}")));
+        let (bounded, complete) = distinct(sixty_four_loopbacks.chain([ip("192.0.2.1")]));
+        assert_eq!(bounded.len(), MAX_ANSWERS);
+        assert!(!complete, "the 65th distinct answer must be explicit");
     }
 
     #[test]

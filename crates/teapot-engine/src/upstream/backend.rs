@@ -18,6 +18,8 @@ use super::connector::{ConnectError, Connected};
 pub enum Purpose {
     /// A regular HTTP exchange.
     Http,
+    /// One bounded `doctor --target` GET with an exact requested backend.
+    Doctor,
     /// The existing raw replay path.
     Raw,
     /// A connection staged by the existing race path.
@@ -32,6 +34,7 @@ impl fmt::Display for Purpose {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Http => "HTTP",
+            Self::Doctor => "doctor target diagnostic",
             Self::Raw => "raw send (--raw)",
             Self::Race => "the race",
             Self::Retry => "retrying an HTTP/1 pooled connection",

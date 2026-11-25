@@ -88,6 +88,7 @@ pub mod outcome;
 pub mod raw;
 pub mod send;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -173,6 +174,14 @@ pub struct Send {
     pub follow: u8,
     /// Offer native HTTP/2 on eligible TLS connections.
     pub http2: bool,
+    /// Require this exact backend for a bounded diagnostic send. Ordinary
+    /// senders leave it unset and use the configured per-host choice.
+    pub backend: Option<teapot_core::flow::connection::UpstreamBackend>,
+    /// Exact address selected after a diagnostic proved every resolved
+    /// candidate loopback. The connector retains the destination hostname
+    /// for Host and TLS/SNI and never resolves it again. Ordinary senders
+    /// leave this unset.
+    pub pinned_addr: Option<SocketAddr>,
     /// Tags put on every flow the send records (`script:<name>` for
     /// `t.http.send`, bn-33ca). Empty for the commands.
     pub tags: Vec<String>,
@@ -376,6 +385,8 @@ impl Send {
             label,
             follow: 0,
             http2: false,
+            backend: None,
+            pinned_addr: None,
             tags: Vec::new(),
             keep_answer: false,
             job: None,
@@ -396,6 +407,9 @@ pub struct ReplaySettings {
     /// Most response body bytes captured; the rest is read, counted and
     /// recorded as truncated.
     pub capture_cap: u64,
+    /// Optional hard response-body ceiling. Unlike `capture_cap`, crossing
+    /// this stops the read and closes the exchange instead of draining it.
+    pub hard_response_cap: Option<u64>,
     /// Head limits for reading the response.
     pub limits: Limits,
     /// How long one capture record may wait for room in the writer's queue.
@@ -412,6 +426,7 @@ impl ReplaySettings {
         Self {
             time,
             capture_cap: DEFAULT_CAPTURE_CAP,
+            hard_response_cap: None,
             limits: Limits::default(),
             capture_give_up: Duration::from_secs(30),
             piece: 64 * 1024,
@@ -506,6 +521,10 @@ pub(crate) struct Leg<'a> {
     /// bn-sp8v: this request's stream in one exclusive HTTP/2 race.
     pub(crate) h2_race: Option<&'a send::H2RaceSlot>,
     pub(crate) offer: UpstreamOffer,
+    /// [`Send::backend`].
+    pub(crate) backend: Option<teapot_core::flow::connection::UpstreamBackend>,
+    /// [`Send::pinned_addr`].
+    pub(crate) pinned_addr: Option<SocketAddr>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -721,6 +740,16 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         client
     }
 
+    /// A copy that stops an exchange as soon as its response body exceeds
+    /// `limit`; Doctor uses this instead of merely truncating then draining.
+    #[must_use]
+    pub fn with_hard_response_cap(&self, limit: u64) -> Self {
+        let mut client = self.clone();
+        client.settings.capture_cap = client.settings.capture_cap.min(limit);
+        client.settings.hard_response_cap = Some(limit);
+        client
+    }
+
     /// The settings.
     #[must_use]
     pub const fn settings(&self) -> &ReplaySettings {
@@ -731,6 +760,24 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
     #[must_use]
     pub const fn clock(&self) -> &SharedClock {
         &self.clock
+    }
+
+    /// Resolves one canonical name with the connector's production resolver
+    /// without dialing it. Target diagnostics use this to prove every answer
+    /// loopback before pinning one exact address into a send.
+    pub(crate) async fn resolve_name(
+        &self,
+        cx: &Cx,
+        name: &str,
+    ) -> Result<crate::upstream::resolve::Resolved, crate::upstream::resolve::ResolveError> {
+        self.connector.resolve_name(cx, name).await
+    }
+
+    /// Whether this client would route an originated request through an
+    /// upstream proxy rather than dialing the proved target address itself.
+    #[must_use]
+    pub(crate) fn has_upstream_proxy(&self) -> bool {
+        self.connector.has_upstream_proxy()
     }
 
     /// The window and stop path it sends under: a caller that sends many
@@ -844,6 +891,8 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             hold: hold.as_ref(),
             h2_race: h2_race.as_ref(),
             offer: UpstreamOffer::from(send.http2 && hold.is_none() || h2_race.is_some()),
+            backend: send.backend,
+            pinned_addr: send.pinned_addr,
         };
         let ticket = Arc::new(ticket);
         let hop = Box::pin(self.exchange(cx, &leg, &ticket, &mut units, &permit)).await?;
@@ -1112,6 +1161,8 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             hold: None,
             h2_race: None,
             offer: UpstreamOffer::from(send.http2),
+            backend: send.backend,
+            pinned_addr: send.pinned_addr,
         };
         let hop = self.leg(cx, send, &first, units, reserve).await?;
         Ok(self.follow(cx, send, prepared, hop).await)
@@ -1160,6 +1211,10 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 hold: None,
                 h2_race: None,
                 offer: UpstreamOffer::from(send.http2),
+                backend: send.backend,
+                // A diagnostic never follows redirects; do not let a future
+                // caller carry an address pin to another destination.
+                pinned_addr: None,
             };
             let hop = self.leg(cx, send, &leg, &mut None, 1).await;
             match hop {

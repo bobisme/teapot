@@ -2,8 +2,8 @@
 //!
 //! Owner: bn-2sw.
 //!
-//! `doctor` is read-only. It changes nothing on disk, starts no engine and
-//! makes no network request. It works with or without an engine: the handler
+//! The installation checks are read-only. They change nothing on disk, start
+//! no engine and make no network request. They work with or without an engine: the handler
 //! is stamped on both [`Offline`] and [`EngineCtx`] by [`doctor_handlers!`].
 //!
 //! # Shape
@@ -26,7 +26,8 @@
 //!
 //! - `--fix`: every M1 finding is a decision for the owner (modes, a CA, a
 //!   pass file), so nothing is repaired.
-//! - `--target <url>`: M6.
+//! - `--target <url>` is implemented separately in `doctor_target`: its
+//!   explicitly bounded request goes through the running engine's normal gates.
 //! - The browser checks (a Chromium found, its version, and that its sandbox
 //!   starts: renderer seccomp mode from `/proc`, plan 9.1) are bn-1a5's,
 //!   in `commands/browser.rs`, listed in [`CHECKS`].
@@ -36,7 +37,7 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::future::{Future, ready};
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -45,9 +46,9 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use teapot_api::commands::doctor::{CheckStatus, Doctor, DoctorCheck};
+use teapot_api::commands::doctor::{CheckStatus, Doctor, DoctorArgs, DoctorCheck};
 use teapot_api::registry::ClientKind;
-use teapot_api::registry::{CommandError, Handler, NoArgs, Reply};
+use teapot_api::registry::{CommandError, Handler, Reply};
 use teapot_api::socket::dir::{ProjectKey, SocketDirError, SocketPaths};
 use teapot_api::socket::discovery::{Discovered, DiscoveryConfig, LockHolder, discover};
 use teapot_core::dirs::{self, Env};
@@ -428,6 +429,7 @@ pub fn run_checks(cx: &DoctorCx, checks: &[&dyn Check]) -> Vec<DoctorCheck> {
                 ok: outcome.status != CheckStatus::Fail,
                 detail: outcome.detail,
                 fix: outcome.fix,
+                target: None,
             }
         })
         .collect()
@@ -1320,6 +1322,14 @@ impl DoctorHost for EngineCtx {
     }
 }
 
+fn target_needs_engine() -> CommandError {
+    CommandError::system(
+        "engine-not-running",
+        "doctor --target sends a bounded originated GET, so it needs a running engine",
+    )
+    .with_fix("teapot proxy start --detach")
+}
+
 /// Runs every check for `host`.
 ///
 /// # Errors
@@ -1333,20 +1343,35 @@ pub fn doctor(host: &impl DoctorHost) -> Result<Reply<Vec<DoctorCheck>>, Command
 /// Stamps out the `Handler` impl for a context type (the orphan rule allows
 /// it only for a concrete type).
 macro_rules! doctor_handlers {
-    ($ctx:ty) => {
+    ($ctx:ty, $target:expr) => {
         impl Handler<$ctx> for Doctor {
             fn run(
                 ctx: &$ctx,
-                _args: NoArgs,
+                args: DoctorArgs,
             ) -> impl Future<Output = Result<Reply<Vec<DoctorCheck>>, CommandError>> + Send {
-                ready(doctor(ctx))
+                let target = $target;
+                async move {
+                    if args.fingerprint_trial && args.target.is_none() {
+                        return Err(CommandError::usage(
+                            "target-missing",
+                            "--fingerprint-trial needs --target URL",
+                        )
+                        .with_fix("teapot doctor --target https://127.0.0.1:8443/ --fingerprint-trial --dry-run"));
+                    }
+                    match args.target {
+                        Some(url) => target(ctx, &url, args.fingerprint_trial, args.dry_run).await,
+                        None => doctor(ctx),
+                    }
+                }
             }
         }
     };
 }
 
-doctor_handlers!(Offline);
-doctor_handlers!(EngineCtx);
+doctor_handlers!(Offline, |_: &Offline, _: &str, _: bool, _: bool| async {
+    Err(target_needs_engine())
+});
+doctor_handlers!(EngineCtx, super::doctor_target::run);
 
 #[cfg(test)]
 mod tests;

@@ -18,4 +18,5 @@ pub const SURFACES: &[&Surface] = &[
     &crate::m6_http2_protocol::SURFACE,
     // bn-sp8v: Race command protocol (`m6_http2_race.rs`).
     // bn-yzb1: Doctor target option (`m6_doctor_target.rs`).
+    &crate::m6_doctor_target::SURFACE,
 ];

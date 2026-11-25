@@ -5,17 +5,36 @@ expression: pretty(schema)
 {
   "arguments": {
     "$defs": {
-      "NoArgs": {
+      "DoctorArgs": {
         "additionalProperties": false,
-        "description": "Arguments of a command that takes none.",
+        "description": "Arguments for target diagnostics.",
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "description": "Print the exact GET count and send nothing.",
+            "type": "boolean"
+          },
+          "fingerprint_trial": {
+            "default": false,
+            "description": "Compare the optional browser-profile backend after the native\npreflight. A hostname is resolved once and every answer must be\nloopback before one exact address is pinned; an IP literal remains\nnative-only with advice.",
+            "type": "boolean"
+          },
+          "target": {
+            "description": "Optional target URL for diagnostics.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       }
     },
-    "$ref": "#/$defs/NoArgs"
+    "$ref": "#/$defs/DoctorArgs"
   },
   "command": "doctor",
   "destructive": 1,
-  "effect": "read-only",
+  "effect": "mutating",
   "error": {
     "$defs": {
       "Advice": {
@@ -221,6 +240,17 @@ expression: pretty(schema)
           "status": {
             "$ref": "#/$defs/CheckStatus",
             "description": "`ok`, `warn` or `fail`."
+          },
+          "target": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DoctorTargetReport"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`doctor --target`'s bounded traffic report. Absent from installation\nchecks and from `doctor` without a target."
           }
         },
         "required": [
@@ -230,6 +260,130 @@ expression: pretty(schema)
           "detail"
         ],
         "type": "object"
+      },
+      "DoctorTargetAdvice": {
+        "description": "One action the target diagnostic recommends.",
+        "properties": {
+          "command": {
+            "description": "The exact next command, when teapot has one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "The recommendation in one line.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case kind (`impersonate-needed`, `clearance-needed`,\n`owner-allowlist`, `loopback-hostname-needed`, `backend-unavailable`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "DoctorTargetBackend": {
+        "description": "What one explicitly selected upstream backend observed.",
+        "properties": {
+          "advice": {
+            "description": "Backend-specific next steps. Empty means this backend reached content.",
+            "items": {
+              "$ref": "#/$defs/DoctorTargetAdvice"
+            },
+            "type": "array"
+          },
+          "available": {
+            "description": "Whether this build contains the backend. An unavailable backend sends\nno request and has no challenge verdict.",
+            "type": "boolean"
+          },
+          "backend": {
+            "$ref": "#/$defs/UpstreamBackend",
+            "description": "`native` or `impersonate`."
+          },
+          "challenged": {
+            "description": "Whether the M4 classifier found a challenge; null for a dry run or an\nunavailable backend.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "error": {
+            "description": "A bounded backend failure. Earlier backend rows remain as evidence.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "request_planned": {
+            "description": "Whether this invocation sends, or in a dry run would send, one GET\nwith this backend. False when the backend is unavailable or the target\nform cannot safely represent the comparison.",
+            "type": "boolean"
+          },
+          "request_sent": {
+            "description": "Whether request bytes are known to have been sent. Null in a dry run\nor when an absolute deadline made the wire outcome uncertain.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "vendor": {
+            "description": "The classifier's vendor slug, only for a challenge.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "backend",
+          "available",
+          "request_planned"
+        ],
+        "type": "object"
+      },
+      "DoctorTargetReport": {
+        "description": "The bounded network portion of `doctor --target`.",
+        "properties": {
+          "backends": {
+            "description": "One row per planned backend, in request order.",
+            "items": {
+              "$ref": "#/$defs/DoctorTargetBackend"
+            },
+            "type": "array"
+          },
+          "dry_run": {
+            "description": "True when no traffic was sent and no unit was spent.",
+            "type": "boolean"
+          },
+          "requests": {
+            "description": "Number of GETs known sent, or that would be sent in a dry run. A row\nwith `request_sent: null` records a deadline-ambiguous attempt.",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "url": {
+            "description": "The URL checked (userinfo is refused by URL parsing).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "dry_run",
+          "requests",
+          "backends"
+        ],
+        "type": "object"
+      },
+      "UpstreamBackend": {
+        "enum": [
+          "native",
+          "impersonate"
+        ],
+        "type": "string"
       }
     },
     "additionalProperties": false,

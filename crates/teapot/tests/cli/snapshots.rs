@@ -1225,6 +1225,10 @@ fn text_and_json_of_the_remaining_m2_commands() {
 /// a child process, or need one running.
 const NOT_RUN: &[(&str, &str)] = &[
     (
+        "doctor",
+        "target examples need a running engine (m6_doctor_target.rs covers them)",
+    ),
+    (
         "proxy.start",
         "starts an engine (covered by the real-output test)",
     ),

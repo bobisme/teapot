@@ -679,6 +679,8 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             hold,
             h2_race,
             offer,
+            backend,
+            pinned_addr,
             ..
         } = *leg;
         // An H2 race is an exact transport contract, not an H2 preference.
@@ -692,65 +694,71 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             ));
         }
         let egress = Self::validate_clearance(leg)?;
+        let clearance_backend = egress
+            .as_ref()
+            .map(teapot_core::session::EgressIdentity::backend);
+        if backend.is_some() && offer.allows_http2() {
+            return Err(SendError::Unsendable(
+                "an exact diagnostic backend cannot be combined with native HTTP/2 negotiation"
+                    .to_owned(),
+            ));
+        }
+        if backend.is_some() && clearance_backend.is_some() && backend != clearance_backend {
+            return Err(SendError::Unsendable(
+                "the diagnostic backend does not match the applied clearance backend".to_owned(),
+            ));
+        }
+        let expected_backend = backend.or(clearance_backend);
         let target = target_of(destination).inspect_err(|e| {
             if let Some(hold) = hold {
                 hold.fail(e.to_string());
             }
         })?;
         let started = cx.now();
-        let purpose = if prepared.raw {
+        let purpose = if backend.is_some() {
+            Purpose::Doctor
+        } else if prepared.raw {
             Purpose::Raw
         } else if hold.is_some() || h2_race.is_some() {
             Purpose::Race
         } else {
             Purpose::Http
         };
-        let connected =
-            if offer.allows_http2() && !prepared.raw && destination.scheme == Scheme::Https {
-                Box::pin(
-                    self.connect_http2(
-                        cx,
-                        leg,
-                        &target,
-                        ticket,
-                        units,
-                        permit,
-                        egress
-                            .as_ref()
-                            .map(teapot_core::session::EgressIdentity::backend),
-                    ),
-                )
+        let connected = if offer.allows_http2()
+            && !prepared.raw
+            && destination.scheme == Scheme::Https
+        {
+            Box::pin(self.connect_http2(cx, leg, &target, ticket, units, permit, expected_backend))
                 .await?
-            } else {
-                let connect = self.connector.connect_request(
-                    cx,
-                    &target,
-                    permit,
-                    RequestHead::Prepared(&prepared.sent),
-                    purpose,
-                    false,
-                    egress
-                        .as_ref()
-                        .map(teapot_core::session::EgressIdentity::backend),
-                );
-                let conn = match ticket.cut(cx, connect).await {
-                    Err(interruption) => {
-                        if let Some(hold) = hold {
-                            hold.fail(format!("stopped ({})", interruption.reason));
-                        }
-                        return Err(SendError::Stopped(Box::new(interruption)));
+        } else {
+            let connect = self.connector.connect_request(
+                cx,
+                &target,
+                permit,
+                RequestHead::Prepared(&prepared.sent),
+                purpose,
+                false,
+                expected_backend,
+                pinned_addr,
+            );
+            let conn = match ticket.cut(cx, connect).await {
+                Err(interruption) => {
+                    if let Some(hold) = hold {
+                        hold.fail(format!("stopped ({})", interruption.reason));
                     }
-                    Ok(Err(error)) => {
-                        let error = SendError::connect(&error);
-                        if let Some(hold) = hold {
-                            hold.fail(format!("a connection was refused or failed: {error}"));
-                        }
-                        return Err(error);
+                    return Err(SendError::Stopped(Box::new(interruption)));
+                }
+                Ok(Err(error)) => {
+                    let error = SendError::connect(&error);
+                    if let Some(hold) = hold {
+                        hold.fail(format!("a connection was refused or failed: {error}"));
                     }
-                    Ok(Ok(connected)) => connected,
-                };
-                Transport::Http1(Box::new(conn))
+                    return Err(error);
+                }
+                Ok(Ok(connected)) => connected,
             };
+            Transport::Http1(Box::new(conn))
+        };
         let mut connected = connected;
         let pass_lease = match &connected {
             Transport::Http1(conn) => Some(self.gate.lease(
@@ -1875,7 +1883,13 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             } else {
                 time.body_idle
             };
-            let read = timeout(cx.now(), limit, read_some(stream, &mut buf));
+            let read_len = self.settings.hard_response_cap.map_or(buf.len(), |cap| {
+                usize::try_from(cap.saturating_sub(answer.observed).saturating_add(1))
+                    .unwrap_or(usize::MAX)
+                    .min(buf.len())
+                    .max(1)
+            });
+            let read = timeout(cx.now(), limit, read_some(stream, &mut buf[..read_len]));
             let read = ticket.cut(cx, pass_lease.cut(cx, read)).await;
             let n = match read {
                 Err(interruption) => return Read::Stopped(interruption),
@@ -1978,7 +1992,13 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             Event::Framing(_) => None,
             Event::BodyChunk(data) => {
                 answer.take(&data, self.settings.capture_cap);
-                None
+                self.settings.hard_response_cap.and_then(|cap| {
+                    (answer.observed > cap).then(|| {
+                        Read::Unknown(format!(
+                            "the response body exceeded the hard limit of {cap} bytes"
+                        ))
+                    })
+                })
             }
             Event::End(end) => {
                 answer.trailers = end.trailers.map(|t| t.headers);

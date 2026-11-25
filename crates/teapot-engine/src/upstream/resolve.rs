@@ -54,6 +54,10 @@ pub struct Resolved {
     pub source: Source,
     /// Candidate addresses, never empty (see [`Resolved::new`]).
     pub addrs: Vec<IpAddr>,
+    /// Whether the resolver proved that `addrs` contains its complete answer.
+    /// Ordinary connector selection may use a bounded prefix; callers making
+    /// an all-answer security claim must require this to be true.
+    pub complete: bool,
 }
 
 impl Resolved {
@@ -77,7 +81,16 @@ impl Resolved {
             name,
             source,
             addrs,
+            complete: true,
         })
+    }
+
+    /// Marks a bounded answer whose source had at least one additional
+    /// distinct address. This stays explicit instead of silently truncating.
+    #[must_use]
+    pub const fn incomplete(mut self) -> Self {
+        self.complete = false;
+        self
     }
 }
 
