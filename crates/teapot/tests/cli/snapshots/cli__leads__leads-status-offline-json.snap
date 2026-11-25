@@ -1,0 +1,16 @@
+---
+source: crates/teapot/tests/cli/leads.rs
+expression: "serde_json::to_string_pretty(&result).expect(\"json\")"
+---
+{
+  "advice": [],
+  "leads": {
+    "endpoints_dropped": null,
+    "endpoints_evicted": null,
+    "endpoints_limit": 2000,
+    "endpoints_single_session": null,
+    "endpoints_tracked": null,
+    "follower": "not-running",
+    "saturation_policy": "drop-new-endpoints"
+  }
+}

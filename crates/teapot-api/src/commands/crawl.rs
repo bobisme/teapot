@@ -206,7 +206,7 @@ pub struct CrawlStartArgs {
     #[serde(default)]
     pub robots: Option<RobotsChoice>,
     /// Wait for the crawl to end and print its result (Ctrl-C stops the
-    /// waiting, not the crawl: `teapot crawl stop` stops it).
+    /// crawl).
     #[serde(default)]
     pub wait: bool,
     /// Show the seeds, the settings, the units and the state-changing sends
@@ -633,8 +633,8 @@ impl Command for CrawlStart {
     .about(
         "Starts a crawl job from a URL (or from the URLs of the captured flows a filter \
          matches, --from) and returns its job id at once; the crawl runs in the engine. \
-         --wait follows it to the end and prints its result; Ctrl-C stops the waiting, not \
-         the crawl (`teapot crawl stop` stops it). With no --mode the crawl fetches the \
+         --wait follows it to the end and prints its result; Ctrl-C stops the crawl while waiting. \
+         `teapot crawl stop` stops a detached crawl. With no --mode the crawl fetches the \
          seed first (the request an HTTP crawl sends first, once) and guesses: a page that \
          is a JavaScript shell (little text, a mount element such as #root, a script \
          bundle) and a Chromium found: the same job goes on in browser mode; else HTTP. \

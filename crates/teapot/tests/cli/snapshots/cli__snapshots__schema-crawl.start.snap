@@ -155,7 +155,7 @@ expression: pretty(schema)
           },
           "wait": {
             "default": false,
-            "description": "Wait for the crawl to end and print its result (Ctrl-C stops the\nwaiting, not the crawl: `teapot crawl stop` stops it).",
+            "description": "Wait for the crawl to end and print its result (Ctrl-C stops the\ncrawl).",
             "type": "boolean"
           }
         },

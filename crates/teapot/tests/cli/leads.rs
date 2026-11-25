@@ -42,7 +42,13 @@ use crate::m5_surface::{Case, Surface};
 /// The surface of `leads list|show|dismiss|promote` (`m5_surface.rs`).
 pub const SURFACE: Surface = Surface {
     bone: "bn-1ae3",
-    commands: &["leads.list", "leads.show", "leads.dismiss", "leads.promote"],
+    commands: &[
+        "leads.list",
+        "leads.status",
+        "leads.show",
+        "leads.dismiss",
+        "leads.promote",
+    ],
     structural_only: &[
         (
             "leads.show",
@@ -90,6 +96,10 @@ pub const SURFACE: Surface = Surface {
     ],
     shows_captured: &["leads.list", "leads.show"],
     no_captured: &[
+        (
+            "leads.status",
+            "only aggregate endpoint counts and follower state",
+        ),
         (
             "leads.dismiss",
             "the lead's id and rule, the scope, and the reason the caller typed (escaped); no byte a peer sent",
@@ -141,11 +151,31 @@ pub const SURFACE: Surface = Surface {
 
 fn real_output(case: &mut Case<'_>) {
     case(&["leads", "list"], &[0]);
+    case(&["leads", "status"], &[0]);
     case(&["leads", "list", "--untested", "--state", "all"], &[0]);
     case(&["leads", "show", "1"], &[1]);
     case(&["leads", "dismiss", "1", "--scope", "rule"], &[1]);
     // No engine runs: promote says so.
     case(&["leads", "promote", "1"], &[2]);
+}
+
+#[test]
+fn leads_status_offline_has_null_counters_and_published_schema() {
+    let w = World::new();
+    let (exit, result) = w.checked(&["leads", "status"]);
+    assert_eq!(exit, 0);
+    assert_eq!(result["leads"]["follower"], "not-running");
+    assert_eq!(result["leads"]["endpoints_limit"], 2_000);
+    assert!(result["leads"]["endpoints_tracked"].is_null());
+    assert!(result["leads"]["endpoints_evicted"].is_null());
+    assert!(result["leads"]["endpoints_dropped"].is_null());
+    insta::assert_snapshot!(
+        "leads-status-offline-json",
+        serde_json::to_string_pretty(&result).expect("json")
+    );
+    let text = w.run(&["leads", "status"]);
+    assert_eq!(code(&text), 0, "{}", stderr(&text));
+    insta::assert_snapshot!("leads-status-offline-text", stdout(&text));
 }
 
 // ---- The world ----------------------------------------------------------------

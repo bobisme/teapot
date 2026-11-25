@@ -26,10 +26,9 @@
 //! What ending a wait means, from the engine's code (bn-f6h6 design note):
 //! a capture stores nothing (the session is written only when a login is
 //! captured); `intercept queue list` changes nothing; a scan, crawl or fuzz
-//! run goes on (it runs as a job in its own region, and only the wait
-//! ends); a fuzz run with `--macro` and `authz compare` run inside the wait,
-//! so their job ends with it (as `abandoned`); `leads list --wait` only
-//! reads, so ending it changes nothing (the rules go on).
+//! run ends as `caller-gone` when its waiter goes away. A macro fuzz run
+//! always waits. An `authz compare` job continues in the engine if its
+//! waiter leaves. Ending `leads list --wait` leaves the rules running.
 //!
 //! Owner: bn-29ty, bn-f6h6.
 
@@ -88,11 +87,13 @@ impl Wait {
     }
 }
 
-/// The wait of `call`, when `call` is a command sent with `--wait`; `None`
-/// for anything else.
+/// The wait of `call`, for explicit `--wait` and implicit macro fuzz waits.
 #[must_use]
 pub fn describe(call: &Call) -> Option<Wait> {
-    if call.args["wait"] != serde_json::json!(true) {
+    let macro_fuzz = call.command == "fuzz.start" && call.args["macro"].is_string();
+    if call.args["dry_run"].as_bool() == Some(true)
+        || (call.args["wait"].as_bool() != Some(true) && !macro_fuzz)
+    {
         return None;
     }
     let timeout = call.args["timeout"].as_u64();
@@ -122,11 +123,17 @@ pub fn describe(call: &Call) -> Option<Wait> {
                 ended: "stopped waiting for a paused flow".to_owned(),
             })
         }
-        "scan.start" => Some(job_wait("scan")),
-        "crawl.start" => Some(job_wait("crawl")),
-        "fuzz.start" if call.args["macro"].is_string() => Some(inline_wait("fuzz run")),
-        "fuzz.start" => Some(job_wait("fuzz run")),
-        "authz.compare" => Some(inline_wait("comparison")),
+        "scan.start" => Some(inline_wait("scan")),
+        "crawl.start" => Some(inline_wait("crawl")),
+        "fuzz.start" => Some(inline_wait("fuzz run")),
+        "authz.compare" => Some(Wait {
+            title: "Waiting for a job",
+            what: "waiting for the comparison to end".to_owned(),
+            how: "The comparison runs in the engine; its result opens when it ends.".to_owned(),
+            esc: "Esc: stop waiting; the comparison keeps running.".to_owned(),
+            ended: "stopped waiting; the comparison keeps running (the Jobs view shows it)"
+                .to_owned(),
+        }),
         "leads.list" => {
             let seconds = call.args["wait_timeout"]
                 .as_u64()
@@ -146,27 +153,13 @@ pub fn describe(call: &Call) -> Option<Wait> {
     }
 }
 
-/// A job that runs in the engine on its own: only the waiting ends.
-fn job_wait(noun: &str) -> Wait {
-    Wait {
-        title: "Waiting for a job",
-        what: format!("waiting for the {noun} to end"),
-        how: format!("The {noun} runs as a job in the engine; its result opens when it ends."),
-        esc: format!(
-            "Esc: stop waiting; the {noun} goes on (Ctrl+x stops every job, \
-             x in the Jobs view stops one)."
-        ),
-        ended: format!("stopped waiting; the {noun} goes on (the Jobs view shows it)"),
-    }
-}
-
-/// A job that runs inside the wait itself: it ends with the wait.
+/// A job owned by the wait: it ends when the caller goes away.
 fn inline_wait(noun: &str) -> Wait {
     Wait {
         title: "Waiting for a job",
         what: format!("waiting for the {noun} to end"),
-        how: format!("The {noun} runs inside this wait; its result opens when it ends."),
-        esc: format!("Esc: stop waiting and end the {noun} (it runs inside the wait)."),
+        how: format!("The {noun} runs while this wait is open; its result opens when it ends."),
+        esc: format!("Esc: stop waiting and end the {noun}."),
         ended: format!("stopped waiting; the {noun} was ended with it"),
     }
 }

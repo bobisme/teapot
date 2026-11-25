@@ -155,7 +155,7 @@ pub struct JobListed {
     pub waiting: u64,
     /// The session the job sends as, if any.
     pub session: Option<String>,
-    /// Why it ended, as a stable word (`budget-requests`, `operator`,
+    /// Why it ended, as a stable word (`budget-requests`, `operator`, `caller-gone`,
     /// `pass-revoked`, `engine-crashed`, ...); null for a job that
     /// completed or is running.
     pub reason: Option<String>,
@@ -245,9 +245,9 @@ pub struct JobStopped {
     pub state: String,
     /// Why it ended, as a stable word (`operator`); null while it ends.
     pub reason: Option<String>,
-    /// True when this command stopped it; false when it had ended already.
+    /// True when this command stopped it; false when an earlier end or stop won.
     pub stopped_now: bool,
-    /// True when the job has ended (its row says so).
+    /// True when the job row or the script's lifetime confirms it has ended.
     pub ended: bool,
     /// Requests it had sent.
     pub sent: u64,

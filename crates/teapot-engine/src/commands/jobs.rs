@@ -30,8 +30,8 @@
 //! seconds counted in polls (never the wall clock), and says in the result
 //! which happened: `ended` true with the end state from the row, or
 //! `ending`. A script job (`scripts run`, ids from the same counter) has no
-//! row: it is stopped through the stop controller and reported as kind
-//! `script`.
+//! row. The stop controller supplies its winning reason and the tickets to
+//! wait on. The result reports kind `script`.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -57,7 +57,7 @@ use super::projects::{ProjectCtx, existing};
 use crate::clock::{Clock as _, SharedClock};
 use crate::engine::EngineCtx;
 use crate::jobs::{ActiveJob, JobCounters, Jobs};
-use crate::stop::{JobId, StopController, StopReason};
+use crate::stop::{JobId, ScriptStop, StopController};
 
 /// How often `jobs stop` looks whether the job ended.
 pub const POLL: Duration = Duration::from_millis(25);
@@ -404,49 +404,62 @@ async fn wait_for(cx: &Cx, mut done: impl FnMut() -> bool) -> bool {
 }
 
 /// A job the command asked the engine to stop.
-struct Asked {
-    id: u64,
-    kind: String,
-    /// A script job: no row.
-    script: bool,
-    sent: u64,
+enum Asked {
+    Tracked {
+        id: u64,
+        kind: String,
+        sent: u64,
+        stopped_now: bool,
+    },
+    Script {
+        id: u64,
+        stop: ScriptStop,
+    },
 }
 
 fn stopped_after(dir: &ProjectDir, asked: &Asked, gone: bool) -> Result<JobStopped, CommandError> {
-    if asked.script {
-        return Ok(JobStopped {
-            id: asked.id,
-            kind: asked.kind.clone(),
-            state: if gone { "stopped" } else { ENDING }.to_owned(),
-            reason: gone.then(|| "operator".to_owned()),
-            stopped_now: true,
-            ended: gone,
-            sent: asked.sent,
-        });
-    }
-    let conn = open::open_read(dir).map_err(|e| open_error(&e))?;
-    let row = stored(&conn, asked.id)?;
-    Ok(match row {
-        Some(row) if row.state != RUNNING => {
-            let stopped_now = row.state == JobState::Stopped.as_str();
-            JobStopped {
-                id: asked.id,
-                kind: asked.kind.clone(),
-                state: row.state,
-                reason: row.end_reason,
-                stopped_now,
-                ended: true,
-                sent: row.counters.sent,
-            }
+    let (&id, kind, &sent, &stopped_now) = match asked {
+        Asked::Tracked {
+            id,
+            kind,
+            sent,
+            stopped_now,
+        } => (id, kind, sent, stopped_now),
+        Asked::Script { id, stop } => {
+            return Ok(JobStopped {
+                id: *id,
+                kind: "script".to_owned(),
+                state: if gone { "stopped" } else { ENDING }.to_owned(),
+                reason: stop
+                    .reason
+                    .filter(|_| gone)
+                    .map(|reason| reason.to_string()),
+                stopped_now: stop.stopped_now,
+                ended: gone,
+                sent: 0,
+            });
         }
+    };
+    let conn = open::open_read(dir).map_err(|e| open_error(&e))?;
+    let row = stored(&conn, id)?;
+    Ok(match row {
+        Some(row) if row.state != RUNNING => JobStopped {
+            id,
+            kind: row.kind,
+            state: row.state,
+            reason: row.end_reason,
+            stopped_now,
+            ended: true,
+            sent: row.counters.sent,
+        },
         _ => JobStopped {
-            id: asked.id,
-            kind: asked.kind.clone(),
+            id,
+            kind: kind.clone(),
             state: ENDING.to_owned(),
             reason: None,
-            stopped_now: true,
+            stopped_now,
             ended: false,
-            sent: asked.sent,
+            sent,
         },
     })
 }
@@ -493,30 +506,25 @@ fn ask(ctx: &impl JobsCtx, args: &JobsStopArgs) -> Result<Asking, CommandError> 
         .id
         .map_or_else(|| active.keys().copied().collect(), |id| vec![id]);
     for id in ids {
-        if live.jobs.stop_job(JobId(id), "teapot jobs stop").is_some() {
-            let job = active.get(&id);
-            asked.push(Asked {
+        let stopped_now = live.jobs.stop_job(JobId(id), "teapot jobs stop").is_some();
+        let job = active.get(&id);
+        if stopped_now || job.is_some() {
+            let (kind, sent) = if let Some(job) = job {
+                (job.kind.clone(), job.counters.sent)
+            } else {
+                stored(&conn, id)?
+                    .map_or_else(|| (String::new(), 0), |row| (row.kind, row.counters.sent))
+            };
+            asked.push(Asked::Tracked {
                 id,
-                kind: job.map_or_else(String::new, |j| j.kind.clone()),
-                script: false,
-                sent: job.map_or(0, |j| j.counters.sent),
-            });
-        } else if live
-            .stop
-            .in_flight()
-            .iter()
-            .any(|(_, work)| work.job == Some(JobId(id)))
-        {
-            live.stop
-                .stop_job(JobId(id), StopReason::Operator, "teapot jobs stop");
-            asked.push(Asked {
-                id,
-                kind: "script".to_owned(),
-                script: true,
-                sent: 0,
+                kind,
+                sent,
+                stopped_now,
             });
         } else if let Some(row) = stored(&conn, id)? {
             over.push(already_over(&listed(&row, Some(&live), &active), true));
+        } else if let Some(stop) = live.stop.stop_script(JobId(id), "teapot jobs stop") {
+            asked.push(Asked::Script { id, stop });
         } else {
             return Err(no_such_job(&conn, id));
         }
@@ -557,19 +565,16 @@ async fn stop(ctx: &impl JobsCtx, args: &JobsStopArgs) -> Result<Reply<JobsStopp
 /// True once `job` left the engine's running jobs and (for a job with a
 /// row) its end row is written.
 fn job_gone(live: &Live<'_>, dir: &ProjectDir, job: &Asked) -> bool {
-    if job.script {
-        return !live
-            .stop
-            .in_flight()
-            .iter()
-            .any(|(_, work)| work.job == Some(JobId(job.id)));
-    }
-    if live.jobs.status().active.iter().any(|a| a.id == job.id) {
+    let id = match job {
+        Asked::Tracked { id, .. } => *id,
+        Asked::Script { stop, .. } => return live.stop.script_ended(stop),
+    };
+    if live.jobs.status().active.iter().any(|a| a.id == id) {
         return false;
     }
     open::open_read(dir)
         .ok()
-        .and_then(|conn| store::get(&conn, job.id).ok().flatten())
+        .and_then(|conn| store::get(&conn, id).ok().flatten())
         .is_some_and(|row| row.state != RUNNING)
 }
 

@@ -58,7 +58,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example, Redaction};
+use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example, NoArgs, Redaction};
 
 /// Rows `leads list` returns when `--limit` is not given.
 pub const DEFAULT_LIMIT: u32 = 50;
@@ -86,6 +86,60 @@ const LIST_COLUMNS: &[&str] = &[
 
 const fn default_limit() -> u32 {
     DEFAULT_LIMIT
+}
+
+// ---- status -------------------------------------------------------------------
+
+/// Cross-flow endpoint admission counters from the current engine lifetime.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct LeadsStatusResult {
+    /// Passive follower state; `not-running` when there is no engine.
+    pub follower: String,
+    /// Endpoint shapes tracked, or null until the worker is available.
+    pub endpoints_tracked: Option<usize>,
+    /// Maximum number of tracked shapes.
+    pub endpoints_limit: usize,
+    /// Tracked shapes eligible for eviction, or null when unavailable.
+    pub endpoints_single_session: Option<usize>,
+    /// Single-session shapes evicted, or null when unavailable.
+    pub endpoints_evicted: Option<u64>,
+    /// Admission attempts dropped because no single-session shape was available, or null.
+    pub endpoints_dropped: Option<u64>,
+    /// Admission policy when every tracked shape has multiple sessions.
+    pub saturation_policy: String,
+}
+
+/// `teapot leads status`.
+#[derive(Debug)]
+pub struct LeadsStatus;
+
+impl Command for LeadsStatus {
+    type Args = NoArgs;
+    type Output = LeadsStatusResult;
+    const SPEC: CommandSpec = CommandSpec::new(
+        "leads.status",
+        "Show cross-flow endpoint capacity and admission counters",
+        "leads",
+    )
+    .about(
+        "Shows the current engine's cross-flow endpoint capacity, the single-session \
+         endpoints eligible for eviction, evictions and drops. At the 2,000 endpoint limit \
+         the oldest single-session endpoint is evicted; if all 2,000 have been seen in \
+         multiple sessions they can pin the table, and new endpoints are dropped and \
+         counted (repeated attempts count again). On engine restart, counters start from \
+         zero and are recomputed as the follower processes stored flows. Counts can lag by a \
+         follower pass. With no engine, or before the worker starts, counts are null. \
+         Only aggregate counts are shown. Read-only.",
+    )
+    .offline()
+    .examples(&[
+        Example::new("Inspect endpoint capacity", "teapot leads status"),
+        Example::new("Read counters as JSON", "teapot leads status --json"),
+    ])
+    .workflow(&[
+        Example::new("Wait for lead rules", "teapot leads list --wait"),
+        Example::new("Inspect capacity", "teapot leads status --json"),
+    ]);
 }
 
 // ---- list ---------------------------------------------------------------------

@@ -55,7 +55,7 @@ expression: pretty(schema)
           },
           "wait": {
             "default": false,
-            "description": "Answer when the job ends, with every row; without it the command\nanswers at once with the job id.",
+            "description": "Answer when the job ends with up to 2,000 stored rows. Without it\nthe command answers at once with the job id. Ctrl-C ends the wait\nand the job keeps running.",
             "type": "boolean"
           }
         },

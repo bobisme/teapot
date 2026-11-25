@@ -622,8 +622,10 @@ mod cross_rules {
     use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
     use teapot_engine::leads::MAX_LEADS;
     use teapot_engine::leads::cross::{
-        BUNDLE_RULE, Cross, MAX_ENDPOINTS, MAX_FLOWS, MAX_PARAMS, MAX_WALK, Outcome, SESSION_RULE,
+        BUNDLE_RULE, CapacityStatus, Cross, CrossError, Dropped, MAX_CANDIDATES, MAX_ENDPOINTS,
+        MAX_FLOWS, MAX_PARAMS, MAX_SESSIONS, MAX_VALUES, MAX_WALK, Outcome, SESSION_RULE,
     };
+    use teapot_store::blob::BodyEnd;
     use teapot_store::open::open_read;
     use teapot_testbed::endpoints::app::{spa, state};
     use teapot_testbed::server::Testbed;
@@ -824,11 +826,14 @@ mod cross_rules {
         let third = cross.run(&w.leads, scope()).expect("run");
         assert_eq!(third.flows, 1);
         assert_eq!(third.raised, 0, "{third:?}");
-        // A restart (a new Cross over the same store) sees the same flows
-        // again and finds the leads in the store: nothing is raised again.
-        let restarted = cross_for(&w).run(&w.leads, scope()).expect("run");
-        assert_eq!(restarted.raised, 0, "{restarted:?}");
-        assert_eq!(restarted.known, 2, "{restarted:?}");
+        // A restart starts with empty counters and reconstructs the table
+        // from stored flows. Existing leads are counted without being raised again.
+        let restarted = cross_for(&w);
+        assert_eq!(restarted.capacity_status(), CapacityStatus::default());
+        let replay = restarted.run(&w.leads, scope()).expect("run");
+        assert_eq!(replay.raised, 0, "{replay:?}");
+        assert_eq!(replay.known, 2, "{replay:?}");
+        assert_eq!(restarted.capacity_status(), cross.capacity_status());
         let rows = cross_leads(&w);
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|r| r.seen == 1), "seen is not inflated");
@@ -953,6 +958,188 @@ mod cross_rules {
         assert_eq!(out.raised, MAX_PARAMS, "{out:?}");
     }
 
+    fn plant_parameter_overflow(w: &World, id: u64) {
+        let query = (0..=MAX_PARAMS)
+            .map(|i| format!("p{i:03}=a"))
+            .collect::<Vec<_>>()
+            .join("&");
+        plant(w, id, Some("alice"), &format!("/search?{query}"), None);
+    }
+
+    fn plant_script(w: &World, id: i64, path: &str, script: String) {
+        plant(w, u64::try_from(id).expect("flow id"), None, path, None);
+        w.handle()
+            .run_on_writer(move |conn, blobs, _, _| {
+                let blobs = blobs.expect("blob store");
+                let mut body = blobs.writer();
+                body.write(script.as_bytes()).expect("write script");
+                let pending = body.finish(BodyEnd::Complete).expect("finish script");
+                let stored = blobs.store(conn, pending, id).expect("store script");
+                conn.execute(
+                    "INSERT INTO messages (flow_id, kind, headers, raw_head, started_at, \
+                     body_hash, body_captured, body_observed, body_completeness, body_delivery) \
+                     VALUES (?1, 'response', ?2, X'', ?1, ?3, ?4, ?4, 'complete', 'buffered')",
+                    (
+                        id,
+                        Headers::default().to_blob(),
+                        &stored.hash.0[..],
+                        i64::try_from(stored.captured_len).expect("body length"),
+                    ),
+                )
+                .expect("response");
+                conn.execute(
+                    "UPDATE flows SET res_content_type = 'application/javascript' WHERE id = ?1",
+                    [id],
+                )
+                .expect("script content type");
+            })
+            .expect("writer");
+    }
+
+    fn cross_fault_sql(w: &World, sql: &'static str) {
+        w.read(move |conn| conn.execute_batch(sql).expect("fault fixture"));
+    }
+
+    fn assert_cross_replay(w: &World, cross: &Cross, last: u64, lead_count: usize) {
+        assert_eq!(cross.settled(), last);
+        let restarted = cross_for(w);
+        assert_eq!(restarted.dropped(), Dropped::default());
+        let replay = restarted.run(&w.leads, scope()).expect("replay");
+        assert_eq!((replay.raised, replay.known), (0, lead_count), "{replay:?}");
+        assert_eq!(replay.dropped, cross.dropped());
+        assert_eq!(restarted.capacity_status(), cross.capacity_status());
+        assert_eq!(restarted.settled(), last);
+        let rows = cross_leads(w);
+        assert_eq!(rows.len(), lead_count);
+        assert!(rows.iter().all(|row| row.seen == 1), "{rows:?}");
+    }
+
+    #[test]
+    fn cross_drops_survive_a_later_node_read_failure() {
+        let w = world();
+        plant_parameter_overflow(&w, 7);
+        let mut id = 8;
+        for i in 0..=MAX_VALUES {
+            plant(&w, id, Some("alice"), &format!("/filters?q={i}"), None);
+            id += 1;
+        }
+        for i in 0..MAX_SESSIONS {
+            plant(&w, id, Some(&format!("s{i}")), "/filters?q=100", None);
+            id += 1;
+        }
+        plant(&w, id, Some("alice"), "/later", None);
+        // Only node_of reads the template as text. The row walk and scope
+        // reads still succeed, and the store can restore the original node.
+        cross_fault_sql(
+            &w,
+            "UPDATE sitemap_nodes SET template = CAST(X'80' AS TEXT) WHERE template = '/later'",
+        );
+        let cross = cross_for(&w);
+        assert!(matches!(
+            cross.run(&w.leads, scope()),
+            Err(CrossError::Read(_))
+        ));
+        let expected = Dropped {
+            params: 1,
+            sessions: 1,
+            values: 1,
+            ..Dropped::default()
+        };
+        assert_eq!(cross.dropped(), expected);
+        assert_eq!(cross.capacity_status().tracked, 2);
+        assert_eq!(cross.settled(), 0);
+        cross_fault_sql(
+            &w,
+            "UPDATE sitemap_nodes SET template = '/later' WHERE template = CAST(X'80' AS TEXT)",
+        );
+        let retried = cross.run(&w.leads, scope()).expect("retry");
+        assert_eq!((retried.flows, retried.raised), (1, 1), "{retried:?}");
+        assert_eq!(retried.dropped, Dropped::default());
+        assert_eq!(cross.dropped(), expected);
+        assert_cross_replay(&w, &cross, id, 1);
+    }
+
+    #[test]
+    fn cross_drops_survive_a_session_raise_failure() {
+        let w = world();
+        plant_parameter_overflow(&w, 7);
+        plant(&w, 8, Some("alice"), "/filters?a=1&z=1", None);
+        plant(&w, 9, Some("bob"), "/filters?a=2&z=2", None);
+        cross_fault_sql(
+            &w,
+            "CREATE TEMP TRIGGER fail_cross_raise BEFORE INSERT ON main.leads WHEN NEW.point_id = 'query:z'
+             BEGIN SELECT RAISE(ABORT, 'injected session raise failure'); END",
+        );
+        let cross = cross_for(&w);
+        let err = cross
+            .run(&w.leads, scope())
+            .expect_err("session raise fails");
+        assert!(matches!(err, CrossError::Leads(_)), "{err}");
+        assert!(
+            err.to_string().contains("injected session raise failure"),
+            "{err}"
+        );
+        assert_eq!(
+            points(&cross_leads(&w)),
+            BTreeSet::from(["query:a".to_owned()])
+        );
+        assert_eq!(cross.dropped().params, 1);
+        assert_eq!(cross.settled(), 0);
+        cross_fault_sql(&w, "DROP TRIGGER temp.fail_cross_raise");
+        let retried = cross.run(&w.leads, scope()).expect("retry");
+        assert_eq!((retried.flows, retried.raised), (0, 1), "{retried:?}");
+        assert_eq!(retried.dropped, Dropped::default());
+        assert_eq!(cross.dropped().params, 1);
+        assert_eq!(
+            points(&cross_leads(&w)),
+            BTreeSet::from(["query:a".to_owned(), "query:z".to_owned()])
+        );
+        assert_cross_replay(&w, &cross, 9, 2);
+    }
+
+    #[test]
+    fn cross_drops_survive_a_bundle_judgment_failure() {
+        let w = world();
+        let mut script = String::new();
+        for i in 0..=MAX_CANDIDATES {
+            let a = char::from(b'a' + u8::try_from(i / 26).expect("letter"));
+            let b = char::from(b'a' + u8::try_from(i % 26).expect("letter"));
+            writeln!(script, "fetch('/api/route-{a}{b}');").expect("script");
+        }
+        plant_script(&w, 7, "/first.js", script);
+        plant_script(&w, 8, "/second.js", "fetch('/api/new');".to_owned());
+        cross_fault_sql(
+            &w,
+            "CREATE TEMP TRIGGER fail_cross_judge BEFORE INSERT ON main.leads WHEN NEW.template = '/second.js'
+             BEGIN SELECT RAISE(ABORT, 'injected bundle judgment failure'); END",
+        );
+        let cross = cross_for(&w);
+        let err = cross
+            .run(&w.leads, scope())
+            .expect_err("bundle judgment fails");
+        assert!(matches!(err, CrossError::Leads(_)), "{err}");
+        assert!(
+            err.to_string().contains("injected bundle judgment failure"),
+            "{err}"
+        );
+        let rows = cross_leads(&w);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].template, "/first.js");
+        assert_eq!(cross.dropped().urls, 1);
+        assert_eq!(cross.settled(), 0);
+        cross_fault_sql(&w, "DROP TRIGGER temp.fail_cross_judge");
+        let retried = cross.run(&w.leads, scope()).expect("retry");
+        assert_eq!((retried.flows, retried.raised), (0, 1), "{retried:?}");
+        assert_eq!(retried.dropped, Dropped::default());
+        assert_eq!(cross.dropped().urls, 1);
+        assert!(
+            cross_leads(&w)
+                .iter()
+                .any(|row| row.template == "/second.js")
+        );
+        assert_cross_replay(&w, &cross, 8, 2);
+    }
+
     #[test]
     fn a_flow_out_of_scope_or_of_no_session_or_already_compared_raises_nothing() {
         let w = world();
@@ -996,8 +1183,9 @@ mod cross_rules {
     fn a_site_with_100000_endpoints_is_cut_at_the_caps_and_says_what_it_dropped() {
         let w = world();
         let n: u64 = 100_000;
-        // Distinct endpoints `/<letters>?p=<i>` of session "alice", and a
-        // value from "bob" on the first three.
+        // Fill the table, then introduce a new endpoint in two sessions.
+        // Flood it with further single-session endpoints, then revisit it and
+        // the last three endpoints as another session.
         let word = |mut i: u64| {
             let mut s = String::new();
             for _ in 0..5 {
@@ -1007,12 +1195,21 @@ mod cross_rules {
             s
         };
         let blob = Headers::default().to_blob();
-        let mut rows = (0..n + 3)
+        let cap = u64::try_from(MAX_ENDPOINTS).expect("cap");
+        let mut rows = (0..n + 6)
             .map(|i| {
-                let (j, session, value) = if i < n {
+                let (j, session, value) = if i < cap {
                     (i, "alice", i)
+                } else if i == cap {
+                    (n, "alice", 1)
+                } else if i == cap + 1 {
+                    (n, "bob", 2)
+                } else if i < n + 2 {
+                    (i - 2, "alice", i)
+                } else if i < n + 5 {
+                    (n - 3 + i - (n + 2), "bob", 999_999)
                 } else {
-                    (i - n, "bob", 999_999)
+                    (n, "carol", 3)
                 };
                 let path = format!("/{}", word(j));
                 let target = format!("{path}?p={value}");
@@ -1078,7 +1275,7 @@ mod cross_rules {
         w.read(move |conn| {
             conn.execute(
                 "UPDATE sitemap_state SET watermark = ?1",
-                [i64::try_from(7 + n + 3).expect("n")],
+                [i64::try_from(7 + n + 6).expect("n")],
             )
             .expect("watermark");
         });
@@ -1105,18 +1302,19 @@ mod cross_rules {
             }
             assert!(runs < 5_000, "the walk does not end");
         }
-        assert_eq!(flows, n + 3, "every flow is read once");
+        assert_eq!(flows, n + 6, "every flow is read once");
         assert!(
             runs >= (n / u64::try_from(MAX_FLOWS).expect("cap")),
             "{runs} runs"
         );
         let dropped = cross.dropped();
-        assert!(
-            dropped.endpoints == n - u64::try_from(MAX_ENDPOINTS).expect("cap"),
-            "the endpoints past the cap are counted: {dropped:?}"
-        );
-        // Only the three endpoints with two sessions' values raised a lead.
-        assert_eq!(raised, 3, "capped {capped}");
+        assert_eq!(dropped.endpoints, 0, "a single-session victim is available");
+        let capacity = cross.capacity_status();
+        assert_eq!(capacity.tracked, MAX_ENDPOINTS);
+        assert_eq!(capacity.single_session, MAX_ENDPOINTS - 4);
+        assert_eq!((capacity.evicted, capacity.dropped), (n + 1 - cap, 0));
+        // The new pair survives the flood, and the last three also raise.
+        assert_eq!(raised, 4, "capped {capped}");
         assert!(cross_leads(&w).len() <= MAX_LEADS);
         eprintln!(
             "100000 endpoints: {runs} runs, at most {max_lookups} lookups a run, {dropped:?}"
@@ -1460,6 +1658,13 @@ end)
         // and the cross rules to have walked them: it is in the answer of
         // `leads list --wait` itself.
         let listed = engine.rules_after_wait();
+        let status = engine.ok("leads.status", &json!({}));
+        assert_eq!(status["endpoints_limit"], MAX_ENDPOINTS);
+        assert_eq!(status["endpoints_tracked"], 1);
+        assert_eq!(status["endpoints_single_session"], 0);
+        assert_eq!(status["endpoints_evicted"], 0);
+        assert_eq!(status["endpoints_dropped"], 0);
+        assert_eq!(status["saturation_policy"], "drop-new-endpoints");
         assert!(
             listed.iter().any(|r| r == SESSION_RULE),
             "no session lead when the wait returned: {listed:?}\n{}",

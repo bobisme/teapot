@@ -323,7 +323,7 @@ expression: pretty(schema)
             ]
           },
           "reason": {
-            "description": "Why it ended, as a stable word (`budget-requests`, `operator`,\n`pass-revoked`, `engine-crashed`, ...); null for a job that\ncompleted or is running.",
+            "description": "Why it ended, as a stable word (`budget-requests`, `operator`, `caller-gone`,\n`pass-revoked`, `engine-crashed`, ...); null for a job that\ncompleted or is running.",
             "type": [
               "string",
               "null"

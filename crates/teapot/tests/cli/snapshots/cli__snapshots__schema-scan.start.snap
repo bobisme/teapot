@@ -145,7 +145,7 @@ expression: pretty(schema)
           },
           "wait": {
             "default": false,
-            "description": "Wait for the scan to end and print its result (Ctrl-C stops the\nwaiting, not the scan). Exit 3 when it is incomplete or, with\n--fail-on, found something at or above it.",
+            "description": "Wait for the scan to end and print its result (Ctrl-C stops the\nscan). Exit 3 when it is incomplete or, with\n--fail-on, found something at or above it.",
             "type": "boolean"
           }
         },

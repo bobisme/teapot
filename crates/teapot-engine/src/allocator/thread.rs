@@ -25,7 +25,7 @@ use std::thread::JoinHandle;
 use asupersync::channel::oneshot;
 
 use super::{AllocError, Debited, Meter};
-use crate::stop::JobId;
+use crate::stop::JobStopScope;
 
 /// Reservations that may wait for the thread at once.
 pub const QUEUE: usize = 256;
@@ -35,8 +35,8 @@ pub const QUEUE: usize = 256;
 pub(crate) struct Request {
     /// Units wanted.
     pub(crate) wanted: u64,
-    /// The job they are for.
-    pub(crate) job: Option<JobId>,
+    /// The job lifetime the refusal may stop.
+    pub(crate) job: Option<JobStopScope>,
     /// Where the answer goes.
     pub(crate) reply: oneshot::Sender<Result<(), AllocError>>,
 }

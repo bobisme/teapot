@@ -990,6 +990,14 @@ expression: pretty(&listing)
       "summary": "List leads, ranked: what to look at next, with the command that follows it up"
     },
     {
+      "command": "leads status",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "leads.status",
+      "streaming": false,
+      "summary": "Show cross-flow endpoint capacity and admission counters"
+    },
+    {
       "command": "leads show",
       "destructive": 2,
       "effect": "read-only",

@@ -41,7 +41,7 @@ expression: pretty(schema)
           },
           "macro": {
             "default": null,
-            "description": "Fuzz step N of this macro: the steps before it run first in the job\n(binding the values step N needs), step N's request is the one varied,\nand those values are substituted into each sent request. The target is\nnot given with `--macro`.",
+            "description": "Fuzz step N of this macro: the steps before it run first in the job\n(binding the values step N needs), step N's request is the one varied,\nand those values are substituted into each sent request. The target is\nnot given with `--macro`. A macro run waits even without `--wait`.\nIf the caller disconnects, the run stops.",
             "type": [
               "string",
               "null"
@@ -155,7 +155,7 @@ expression: pretty(schema)
           },
           "wait": {
             "default": false,
-            "description": "Wait for the run to end and print its result (Ctrl-C stops the\nwaiting, not the run: `teapot fuzz stop` stops it).",
+            "description": "Wait for the run to end and print its result (Ctrl-C stops the\nrun).",
             "type": "boolean"
           }
         },

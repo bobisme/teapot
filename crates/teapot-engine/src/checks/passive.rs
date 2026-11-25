@@ -258,11 +258,21 @@ struct Shared {
     health: Mutex<Option<Arc<dyn PassiveHealth>>>,
     /// bn-3li3: the lead rules' positions, for `leads list --wait`.
     rules: RulesProgress,
+    /// The last cross-flow capacity snapshot, available after the follower starts.
+    cross_capacity: Mutex<Option<crate::leads::cross::CapacityStatus>>,
 }
 
 impl Shared {
     fn status(&self) -> std::sync::MutexGuard<'_, PassiveStatus> {
         self.status.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn cross_capacity(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Option<crate::leads::cross::CapacityStatus>> {
+        self.cross_capacity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn health(&self) -> Arc<dyn PassiveHealth> {
@@ -346,6 +356,12 @@ impl Passive {
     #[must_use]
     pub fn rules(&self) -> RulesProgress {
         self.shared.rules.clone()
+    }
+
+    /// Value-free cross-flow capacity counters, when the worker exists.
+    #[must_use]
+    pub fn cross_capacity(&self) -> Option<crate::leads::cross::CapacityStatus> {
+        *self.shared.cross_capacity()
     }
 
     /// The runner's numbers.
@@ -656,6 +672,7 @@ async fn follow(
     let mut warned = false;
     // bn-mnn6: the cross-flow lead rules, run once per pass (incremental).
     let cross = Arc::new(crate::leads::cross::Cross::new(project.clone()));
+    *shared.cross_capacity() = Some(cross.capacity_status());
     loop {
         if stopping(&shared) {
             return;
@@ -721,7 +738,8 @@ async fn follow(
         // bn-mnn6: after the site map follower, a bounded pass of the
         // cross-flow lead rules (`crate::leads::cross`): two indexed reads
         // when nothing is new.
-        if let Some(settled) = cross_pass(cx, &ctx, &cross, &reader).await {
+        if let Some((settled, capacity)) = cross_pass(cx, &ctx, &cross, &reader).await {
+            *shared.cross_capacity() = Some(capacity);
             shared.rules.cross_reached(settled);
         }
         let idle = retry || rows.is_empty() || done == at;
@@ -742,7 +760,7 @@ async fn cross_pass(
     ctx: &EngineCtx,
     cross: &Arc<crate::leads::cross::Cross>,
     reader: &Reader,
-) -> Option<u64> {
+) -> Option<(u64, crate::leads::cross::CapacityStatus)> {
     let cross = Arc::clone(cross);
     let leads = Arc::clone(&ctx.leads);
     let scope = ctx.scope.current();
@@ -751,7 +769,7 @@ async fn cross_pass(
             if let Err(e) = cross.run(&leads, scope) {
                 tracing::debug!(error = %e, "the cross-flow lead rules will try again");
             }
-            cross.settled()
+            (cross.settled(), cross.capacity_status())
         })
         .await
 }

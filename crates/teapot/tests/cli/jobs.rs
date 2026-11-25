@@ -14,12 +14,18 @@
 //! advice), of an unknown id (exit 1, nearest ids), with no engine, and
 //! `--all`; `Next:` lines run as printed; hostile text is escaped.
 
+use std::future::{Future as _, poll_fn};
 use std::path::PathBuf;
+use std::pin::pin;
 use std::process::{Command, Output, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use teapot_api::commands::jobs::{JobStopped, JobsStop, JobsStopArgs};
+use teapot_api::registry::Handler as _;
+use teapot_engine::stop::{JobId, StopReason, Work, WorkKind};
 use teapot_store::jobs::{JobCounters, JobEnd, JobState, NewJob, finish, insert, record_counters};
 use teapot_store::project::ProjectDir;
 use time::OffsetDateTime;
@@ -149,7 +155,7 @@ impl Fixture {
         ]
     }
 
-    fn run(&self, args: &[&str]) -> Output {
+    fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_teapot"));
         command
             .args(args)
@@ -164,7 +170,11 @@ impl Fixture {
         for (name, value) in self.vars() {
             command.env(name, value);
         }
-        command.output().expect("teapot runs")
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().expect("teapot runs")
     }
 
     fn redact(&self, text: &str) -> String {
@@ -596,6 +606,215 @@ impl Engine {
                 .expect("engine stopped cleanly");
         }
     }
+}
+
+fn script_history(engine: &Engine, id: JobId, reason: StopReason) {
+    let reasons: Vec<_> = engine
+        .started
+        .engine
+        .stop
+        .status()
+        .history
+        .into_iter()
+        .filter(|stop| stop.job == Some(id))
+        .map(|stop| stop.reason)
+        .collect();
+    assert_eq!(reasons, [reason]);
+}
+
+fn script_audit(fx: &Fixture, id: JobId, reason: StopReason) {
+    let conn = teapot_store::open::open_read(&ProjectDir::new(&fx.root)).expect("open");
+    assert!(
+        teapot_store::jobs::get(&conn, id.0)
+            .expect("job row")
+            .is_none()
+    );
+    let stops: Vec<_> = teapot_store::audit::recent(&conn, 100)
+        .expect("audit")
+        .into_iter()
+        .filter(|event| {
+            event.command == "stop"
+                && event.client == "engine"
+                && serde_json::from_str::<Value>(&event.args).expect("args")["job"] == id.0
+        })
+        .map(|event| event.reason)
+        .collect();
+    assert_eq!(stops, [Some(reason.to_string())]);
+}
+
+#[test]
+fn stop_of_a_live_lua_script_reports_its_end_without_a_row() {
+    let fx = Fixture::new();
+    let engine = Engine::start(&fx);
+    std::fs::write(
+        fx.tmp.path().join("held.lua"),
+        "local t = require('teapot'); while true do t.flows.list('path:/held') end",
+    )
+    .expect("write Lua script");
+    let mut child = fx
+        .command(&["scripts", "run", "held.lua", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start Lua script");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let id = loop {
+        if let Some((_, work)) = engine
+            .started
+            .engine
+            .stop
+            .in_flight()
+            .into_iter()
+            .find(|(_, work)| work.kind == WorkKind::Job && work.label.ends_with(" (held)"))
+        {
+            break work.job.expect("Lua job id");
+        }
+        assert!(
+            child.try_wait().expect("poll script").is_none(),
+            "script exited early"
+        );
+        assert!(Instant::now() < deadline, "Lua script never registered");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let args = ["jobs", "stop", &id.0.to_string()];
+    let stopped = fx.json(&args, 0);
+    assert_eq!(
+        jobs_of_stopped(&stopped),
+        &[json!({
+            "id": id.0, "kind": "script", "state": "stopped", "reason": "operator",
+            "stopped_now": true, "ended": true, "sent": 0,
+        })]
+    );
+    let schema = fx.json(&["schema", "jobs", "stop"], 0);
+    let errors = crate::json_schema::check(&schema["schema"]["result"], &stopped);
+    assert!(errors.is_empty(), "{errors:#?}\n{stopped}");
+    let out = child.wait_with_output().expect("Lua script ended");
+    assert_eq!(code(&out), 4, "{}{}", stdout(&out), stderr(&out));
+    let refused: Value = serde_json::from_str(stderr(&out).trim()).expect("Lua stop error");
+    assert_eq!(refused["error"]["reason"], "operator");
+
+    let again = fx.json(&args, 1);
+    assert_eq!(again["error"]["reason"], "no-such-job");
+    script_history(&engine, id, StopReason::Operator);
+    engine.stop();
+    script_audit(&fx, id, StopReason::Operator);
+}
+
+#[test]
+fn stop_reports_the_ceiling_winner_and_does_not_wait_on_a_replacement_script() {
+    let fx = Fixture::new();
+    let engine = Engine::start(&fx);
+    let ctx = Arc::clone(&engine.started.engine);
+    let id = JobId(100);
+    let (tx, rx) = mpsc::channel();
+    engine
+        .started
+        .engine
+        .tasks
+        .0
+        .try_spawn_with_cx(move |_cx| async move {
+            let admit = || {
+                ctx.stop
+                    .admit_untracked_job(id, Work::new(WorkKind::Job, "script"))
+                    .expect("script")
+            };
+            let life = admit();
+            // Keep the ceiling-stopped script unwinding until the operator command
+            // has observed its interruption and entered the wait.
+            assert!(
+                ctx.stop
+                    .stop_job(id, StopReason::CeilingReached, "script ceiling")
+                    .is_some()
+            );
+            let mut command = pin!(JobsStop::run(
+                ctx.as_ref(),
+                JobsStopArgs {
+                    id: Some(id.0),
+                    all: false
+                }
+            ));
+            assert!(
+                poll_fn(|task| Poll::Ready(command.as_mut().poll(task)))
+                    .await
+                    .is_pending()
+            );
+            drop(life);
+            let replacement = admit();
+            let result = command.await.expect("stop result");
+            assert!(replacement.interruption().is_none());
+            tx.send(result.value.jobs).expect("stop reply");
+        })
+        .expect("spawn");
+
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(30))
+            .expect("stop reply"),
+        [JobStopped {
+            id: id.0,
+            kind: "script".to_owned(),
+            state: "stopped".to_owned(),
+            reason: Some("ceiling-reached".to_owned()),
+            stopped_now: false,
+            ended: true,
+            sent: 0,
+        }]
+    );
+    script_history(&engine, id, StopReason::CeilingReached);
+    engine.stop();
+    script_audit(&fx, id, StopReason::CeilingReached);
+}
+
+#[test]
+fn stop_of_unregistered_script_work_reports_only_the_stop_it_made() {
+    let fx = Fixture::new();
+    let engine = Engine::start(&fx);
+    let id = JobId(100);
+    let ticket = engine
+        .started
+        .engine
+        .stop
+        .admit(Work::new(WorkKind::Job, "unregistered script").in_job(id))
+        .expect("script work");
+    let held = Arc::new(Mutex::new(Some(ticket)));
+    let release = Arc::downgrade(&held);
+    held.lock()
+        .expect("held")
+        .as_ref()
+        .expect("ticket")
+        .on_interrupt(Box::new(move |_| {
+            release
+                .upgrade()
+                .expect("held")
+                .lock()
+                .expect("held")
+                .take();
+        }));
+
+    let args = ["jobs", "stop", &id.0.to_string(), "--format", "text"];
+    let stopped = fx.text(&args, 0);
+    let row: Vec<_> = stopped
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .find(|row| row.first() == Some(&args[2]))
+        .unwrap_or_else(|| panic!("no script row: {stopped}"));
+    assert_eq!(
+        row,
+        [
+            args[2],
+            "script",
+            "stopped",
+            "operator",
+            "stopped-now",
+            "ended",
+            "0"
+        ]
+    );
+    assert!(held.lock().expect("held").is_none());
+    let missing = fx.json(&args[..3], 1);
+    assert_eq!(missing["error"]["reason"], "no-such-job");
+    script_history(&engine, id, StopReason::Operator);
+    engine.stop();
+    script_audit(&fx, id, StopReason::Operator);
 }
 
 #[test]

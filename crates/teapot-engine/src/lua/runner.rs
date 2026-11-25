@@ -25,12 +25,16 @@
 //! The job itself is work on the stop path too ([`submit`], bn-pba0): a
 //! ticket of kind `job` held from submit to its end, so a stop ends a job
 //! that originates nothing (one sleeping, or looping over `t.flows.list`)
-//! as well, and a new job is refused while a pass stop is latched.
+//! as well, and a new job is refused while a pass stop is latched. A Lua
+//! job started inside a row-backed engine job uses [`submit_in_job`]: its
+//! ticket belongs to the parent job instead of registering a second,
+//! independently stoppable lifetime.
 //!
 //! Owner: bn-1qnr.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
@@ -293,7 +297,21 @@ fn job_label(job: JobId, script: &str) -> String {
 /// The refusal, also given to `done`: the stop above, or the check state's
 /// own ([`JobError::Unavailable`]).
 pub fn submit(stop: &StopController, check: &CheckHost, job: Job) -> Result<(), JobError> {
-    submit_with_start(stop, check, job, None)
+    submit_with_start(stop, check, job, None, None, None)
+}
+
+/// Submits a Lua job as child work of the row-backed engine job `parent`.
+/// Parent stops interrupt the Lua coroutine and its operation region; the
+/// Lua id is not registered as a standalone job and cannot outlive or
+/// overwrite the parent's terminal reason.
+pub(crate) fn submit_in_job(
+    stop: &StopController,
+    check: &CheckHost,
+    parent: crate::stop::JobId,
+    job: Job,
+    closed: Arc<AtomicBool>,
+) -> Result<(), JobError> {
+    submit_with_start(stop, check, job, None, Some(parent), Some(closed))
 }
 
 pub(crate) fn submit_with_start(
@@ -301,6 +319,8 @@ pub(crate) fn submit_with_start(
     check: &CheckHost,
     job: Job,
     before_start: Option<JobStartFn>,
+    parent: Option<crate::stop::JobId>,
+    closed: Option<Arc<AtomicBool>>,
 ) -> Result<(), JobError> {
     let id = job.id;
     let script = job
@@ -308,21 +328,18 @@ pub(crate) fn submit_with_start(
         .script
         .clone()
         .unwrap_or_else(|| EVAL_NAME.to_owned());
-    // bn-8gw9: an active check's run is its scan's work: admitted in the
-    // scan job (registered before submit), so `scan stop` and `jobs stop`
-    // of the scan end it, and a stop lists it under the scan.
-    let in_job = if matches!(job.kind, teapot_lua::ops::JobKind::Active(_)) {
-        super::ops::check::scan_job_of(id).unwrap_or_else(|| stop_job(id))
-    } else {
-        stop_job(id)
-    };
-    let mut work = Work::new(WorkKind::Job, job_label(id, &script)).in_job(in_job);
+    let mut work = Work::new(WorkKind::Job, job_label(id, &script));
     // A passive check call is the engine's own work, not the operator's: a
     // stop ends it but does not list or count it (bn-3j26).
     if matches!(job.kind, teapot_lua::ops::JobKind::Passive(_)) {
         work = work.internal();
     }
-    let ticket = match stop.admit(work) {
+    let ticket = if let Some(parent) = parent {
+        stop.admit(work.in_job(parent))
+    } else {
+        stop.admit_untracked_job(stop_job(id), work)
+    };
+    let ticket = match ticket {
         Ok(ticket) => ticket,
         Err(refused) => {
             let error = JobError::Refused(refusal(&refused));
@@ -351,6 +368,12 @@ pub(crate) fn submit_with_start(
     let guard = held.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(ticket) = guard.as_ref() {
         ticket.on_interrupt(Box::new(move |interruption| {
+            if closed
+                .as_ref()
+                .is_some_and(|closed| closed.swap(true, Ordering::AcqRel))
+            {
+                return;
+            }
             canceller.cancel_with(id, stopped_error(&script, interruption));
         }));
     }

@@ -278,6 +278,7 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // bn-1ae3: leads list|show|dismiss (dismiss is `.offline()`); promote needs
     // an engine: no line.
     Registry::register::<teapot_api::commands::leads::LeadsList>,
+    Registry::register::<teapot_api::commands::leads::LeadsStatus>,
     Registry::register::<teapot_api::commands::leads::LeadsShow>,
     Registry::register::<teapot_api::commands::leads::LeadsDismiss>,
     // bn-8gw9: scan status (from the store).
@@ -473,6 +474,7 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::findings::FindingsReopen>,
     // bn-1ae3: leads list|show|dismiss|promote.
     Registry::register::<teapot_api::commands::leads::LeadsList>,
+    Registry::register::<teapot_api::commands::leads::LeadsStatus>,
     Registry::register::<teapot_api::commands::leads::LeadsShow>,
     Registry::register::<teapot_api::commands::leads::LeadsDismiss>,
     Registry::register::<teapot_api::commands::leads::LeadsPromote>,

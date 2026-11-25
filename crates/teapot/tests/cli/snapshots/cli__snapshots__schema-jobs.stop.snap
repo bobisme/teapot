@@ -196,7 +196,7 @@ expression: pretty(schema)
         "description": "One job a `jobs stop` looked at.",
         "properties": {
           "ended": {
-            "description": "True when the job has ended (its row says so).",
+            "description": "True when the job row or the script's lifetime confirms it has ended.",
             "type": "boolean"
           },
           "id": {
@@ -227,7 +227,7 @@ expression: pretty(schema)
             "type": "string"
           },
           "stopped_now": {
-            "description": "True when this command stopped it; false when it had ended already.",
+            "description": "True when this command stopped it; false when an earlier end or stop won.",
             "type": "boolean"
           }
         },

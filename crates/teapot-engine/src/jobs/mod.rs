@@ -622,7 +622,9 @@ impl Shared {
 /// The end state and reason a stop gives a job.
 const fn end_of_stop(reason: StopReason) -> (JobState, &'static str) {
     match reason {
-        StopReason::Operator => (JobState::Stopped, "operator"),
+        StopReason::Operator | StopReason::CallerGone | StopReason::EngineStopping => {
+            (JobState::Stopped, reason.as_str())
+        }
         StopReason::JobBudget => (JobState::Budget, "budget-time"),
         other => (JobState::PassStop, other.as_str()),
     }
@@ -649,6 +651,37 @@ impl std::fmt::Debug for Jobs {
         f.debug_struct("Jobs")
             .field("active", &locked(&self.inner.active).len())
             .finish_non_exhaustive()
+    }
+}
+
+/// Owns a waited job across the handoff from its engine task to the caller.
+/// Dropping the caller stops the job, including if it leaves before receiving
+/// the start acknowledgement. Detached jobs never get this guard.
+pub(crate) struct WaitOwner {
+    jobs: Jobs,
+    id: JobId,
+    armed: bool,
+}
+
+impl WaitOwner {
+    pub(crate) fn new(jobs: &Jobs, id: JobId) -> Self {
+        Self {
+            jobs: jobs.clone(),
+            id,
+            armed: true,
+        }
+    }
+
+    pub(crate) const fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for WaitOwner {
+    fn drop(&mut self) {
+        if self.armed {
+            self.jobs.stop_for_caller(self.id);
+        }
     }
 }
 
@@ -771,15 +804,22 @@ impl Jobs {
             drop(life);
             return Err(error);
         }
-        locked(&self.inner.active).insert(id.0, Arc::clone(&shared));
-        self.inner.started.fetch_add(1, Ordering::Relaxed);
-        // Any stop that reaches the job's life ticket ends it.
+        // Establish the end before publishing ticket interruptions.
+        let weak = Arc::downgrade(&shared);
+        life.bind_job_end(Box::new(move |reason, message| {
+            let (state, end_reason) = end_of_stop(reason);
+            weak.upgrade()
+                .is_some_and(|shared| shared.end_with(state, end_reason, message))
+        }));
+        // Any stop that reaches the job's life ticket cancels the region.
         let weak = Arc::downgrade(&shared);
         life.on_interrupt(Box::new(move |interruption| {
             if let Some(shared) = weak.upgrade() {
                 shared.stop_reached(interruption);
             }
         }));
+        locked(&self.inner.active).insert(id.0, Arc::clone(&shared));
+        self.inner.started.fetch_add(1, Ordering::Relaxed);
         self.arm_time_budget(&shared, budget.max_time);
         tracing::info!(job = id.0, kind = %shared.kind, "job started");
         Ok(JobHandle {
@@ -900,8 +940,7 @@ impl Jobs {
                 shared.id.0,
                 max_time.as_secs()
             );
-            shared.end_with(JobState::Budget, Exhausted::Time.reason(), &message);
-            stop.stop_job(shared.id, StopReason::JobBudget, message);
+            stop.stop_running_job(shared.id, StopReason::JobBudget, &message);
         });
         if let Err(e) = armed {
             // `admit()` still refuses from the deadline on.
@@ -916,14 +955,20 @@ impl Jobs {
         reason = "most callers only want the stop; the record is also in the stop history"
     )]
     pub fn stop_job(&self, id: JobId, message: &str) -> Option<StopRecord> {
-        let shared = locked(&self.inner.active).get(&id.0).cloned()?;
-        shared.end_with(JobState::Stopped, "operator", message);
-        Some(
-            self.inner
-                .parts
-                .stop
-                .stop_job(id, StopReason::Operator, message),
-        )
+        self.inner
+            .parts
+            .stop
+            .stop_running_job(id, StopReason::Operator, message)
+    }
+
+    /// The waiting caller disconnected: preserve that public reason while
+    /// using the same job-scoped interruption that cuts in-flight sends.
+    fn stop_for_caller(&self, id: JobId) {
+        self.inner.parts.stop.stop_running_job(
+            id,
+            StopReason::CallerGone,
+            "the waiting caller went away",
+        );
     }
 
     /// Engine teardown: every running job ends `stopped` (reason
@@ -933,11 +978,10 @@ impl Jobs {
     pub fn shutdown(&self, message: &str) -> usize {
         let running: Vec<Arc<Shared>> = locked(&self.inner.active).values().cloned().collect();
         for shared in &running {
-            shared.end_with(JobState::Stopped, "engine-stopping", message);
             self.inner
                 .parts
                 .stop
-                .stop_job(shared.id, StopReason::Operator, message);
+                .stop_running_job(shared.id, StopReason::EngineStopping, message);
             self.end_job(shared, json!({}));
         }
         if !running.is_empty() && !self.inner.parts.records.flush(FLUSH_AT_STOP) {
@@ -1417,12 +1461,13 @@ impl JobRef {
                     budget.max_time.as_secs()
                 ),
             };
-            self.shared
-                .end_with(JobState::Budget, exhausted.reason(), &message);
             if exhausted == Exhausted::Time {
                 parts
                     .stop
-                    .stop_job(self.shared.id, StopReason::JobBudget, message);
+                    .stop_running_job(self.shared.id, StopReason::JobBudget, &message);
+            } else {
+                self.shared
+                    .end_with(JobState::Budget, exhausted.reason(), &message);
             }
             return Err(self.ended());
         }
@@ -1626,3 +1671,9 @@ impl Drop for Admission {
         }
     }
 }
+
+#[cfg(test)]
+mod wait_owner_tests;
+
+#[cfg(test)]
+mod reservation_stop_tests;

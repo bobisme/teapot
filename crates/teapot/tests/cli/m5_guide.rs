@@ -258,10 +258,13 @@ fn output_of<'a>(ran: &'a [Ran], line: &str) -> &'a Ran {
 fn steady(w: &World, text: &str) -> String {
     let authority = w.tb_origin().trim_start_matches("http://").to_owned();
     let root = w.root().to_string_lossy().into_owned();
+    let canonical_root = w.root().canonicalize().expect("project root");
+    let canonical_root = canonical_root.to_string_lossy();
     let text = text
         .replace(&format!("http://{authority}"), "http://TESTBED")
         .replace(&authority, "TESTBED")
-        .replace(&root, "<root>");
+        .replace(&root, "<root>")
+        .replace(canonical_root.as_ref(), "<root>");
     let text = other_ports(&text);
     let text = hashes(&text);
     let text = measured_columns(&text);
@@ -968,6 +971,7 @@ fn the_findings_guide_walks_from_the_list_to_the_exported_report() {
 const LEADS_WALK: &[Row] = &[
     ("teapot sitemap show app.example.test", 0, ""),
     ("teapot leads list --wait", 0, "leads.list"),
+    ("teapot leads status", 0, "leads.status"),
     ("teapot leads show 1", 0, "leads.show"),
     (
         "teapot leads dismiss 2 --scope endpoint --reason \"static page\"",

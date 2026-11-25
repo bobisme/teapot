@@ -481,11 +481,13 @@ ports = [80]
             submit(&stop, &host, job(1, "return sleep(5)", &tx)).expect("queued");
             submit(&stop, &host, job(2, "return sleep(5)", &tx)).expect("queued");
             recording.wait_started(2);
-            let record = stop.stop_job(
-                stop_job(JobId(1)),
-                StopReason::CeilingReached,
-                "the requests ceiling is exhausted",
-            );
+            let record = stop
+                .stop_job(
+                    stop_job(JobId(1)),
+                    StopReason::CeilingReached,
+                    "the requests ceiling is exhausted",
+                )
+                .expect("script stop");
             let first = rx.recv_timeout(HANG).expect("job 1");
             sleep(cx.now(), Duration::from_secs(6)).await;
             let second = rx.recv_timeout(HANG).expect("job 2");

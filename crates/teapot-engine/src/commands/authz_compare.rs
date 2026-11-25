@@ -13,10 +13,9 @@
 //!    `--dry-run` stops here with the count beside the pass ceiling left
 //!    and the job's budget (`Jobs::plan`).
 //! 3. A job of kind `authz-compare` (settings: the sessions, the reference,
-//!    the methods, the flow count, the units; never a value). Without
-//!    `--wait` it runs on a task of the engine runtime (it outlives the
-//!    command; the reply names it). With `--wait` it runs here and the reply
-//!    lists every row.
+//!    the methods, the flow count, the units; never a value). It runs on
+//!    the engine runtime and outlives the command. With `--wait`, the
+//!    command waits for the job and reads its stored rows.
 //!
 //! Level 2 only with `--methods all`: [`Handler::confirm_detail`] says how
 //! many state-changing requests go out per session.
@@ -25,7 +24,6 @@
 //! starts and reports it.
 
 use std::future::Future;
-use std::sync::Arc;
 
 use asupersync::Cx;
 use asupersync::channel::oneshot;
@@ -39,14 +37,14 @@ use teapot_api::registry::{
 };
 use teapot_core::filter::Filter;
 use teapot_core::session::SessionRef;
+use teapot_store::authz::{MAX_PAGE, ResultRow, by_job_after};
 use teapot_store::config::Config;
 use teapot_store::config::authz::Authz;
 
 use super::flows::{filter_error, open_reader, written};
 use super::session_flag::choose;
 use crate::authz::{
-    CompareEnv, FlowOutcome, RunOutcome, SelectOptions, Selection, StoreSink, Target, notes, run,
-    select,
+    CompareEnv, RunOutcome, SelectOptions, Selection, StoreSink, Target, notes, run, select,
 };
 use crate::discovery::{SITEMAP_WAIT, behind_notice};
 use crate::engine::EngineCtx;
@@ -272,33 +270,77 @@ fn newest_flow(ctx: &EngineCtx) -> u64 {
         .unwrap_or(0)
 }
 
-/// The rows of a finished run, the counts and the first `check` diff.
+/// Read the comparison's durable rows. The end waits for the row writer, so
+/// a short read means evidence was removed or could not be read.
+fn read_rows(ctx: &EngineCtx, job: u64, expected: u64) -> Result<Vec<ResultRow>, CommandError> {
+    if expected == 0 {
+        return Ok(Vec::new());
+    }
+    let reader = open_reader(ctx)?;
+    let mut rows = Vec::new();
+    let mut after = 0;
+    while (rows.len() as u64) < expected {
+        let page = by_job_after(reader.connection(), job, after, MAX_PAGE).map_err(|error| {
+            CommandError::system(
+                "rows-unreadable",
+                format!("could not read comparison job {job}'s rows: {error}"),
+            )
+        })?;
+        let Some(last) = page.last() else {
+            return Err(CommandError::system(
+                "rows-unreadable",
+                format!(
+                    "comparison job {job} stored {expected} rows but only {} can be read",
+                    rows.len()
+                ),
+            ));
+        };
+        after = last.id;
+        rows.extend(page);
+    }
+    Ok(rows)
+}
+
+/// The counts of the full run, including rows past the display limit.
+fn counts(run: &RunOutcome) -> ClassCounts {
+    let mut counts = ClassCounts::default();
+    for cell in run.flows.iter().flat_map(|flow| &flow.cells) {
+        match cell.class {
+            "same" => counts.same += 1,
+            "different" => counts.different += 1,
+            "denied" => counts.denied += 1,
+            "blocked" => counts.blocked += 1,
+            _ => counts.skipped += 1,
+        }
+    }
+    counts
+}
+
+/// Decorate each stored row with its target's presentation and the run's
+/// masking flag. The writer stores rows in target and candidate order.
 fn rows(
     targets: &[Target],
     seen: &Seen,
     run: &RunOutcome,
-) -> (Vec<CompareRow>, ClassCounts, Option<String>) {
+    records: Vec<ResultRow>,
+) -> (Vec<CompareRow>, Option<String>) {
     let mut out = Vec::new();
-    let mut counts = ClassCounts::default();
     let mut first_check = None;
+    let mut records = records.into_iter();
     for (target, flow) in targets.iter().zip(&run.flows) {
         let marks = notes(
             target.reference.as_ref(),
             &flow.cells,
             seen.get(&target.shape_key).map(Vec::as_slice),
         );
-        for (cell, mark) in flow.cells.iter().zip(marks) {
-            let note = mark.map(teapot_core::authz::Surprise::compare_note);
-            match cell.class {
-                "same" => counts.same += 1,
-                "different" => counts.different += 1,
-                "denied" => counts.denied += 1,
-                "blocked" => counts.blocked += 1,
-                _ => counts.skipped += 1,
-            }
-            let diff = match (cell.class, flow.references.first(), cell.candidate) {
+        for ((cell, mark), record) in flow.cells.iter().zip(marks).zip(&mut records) {
+            let diff = match (
+                record.class.as_str(),
+                record.reference_flows.first(),
+                record.candidate_flow,
+            ) {
                 ("same" | "different", Some(r), Some(c)) => {
-                    Some(format!("teapot flows diff {} {}", r.0, c.0))
+                    Some(format!("teapot flows diff {r} {c}"))
                 }
                 _ => None,
             };
@@ -309,40 +351,38 @@ fn rows(
                 first_check = Some(d.clone());
             }
             if out.len() < MAX_ROWS {
-                let mut r = row(target, flow, cell, note, diff);
-                r.surprise = mark;
-                out.push(r);
+                out.push(row(target, record, cell.masked, mark, diff));
             }
         }
     }
-    (out, counts, first_check)
+    (out, first_check)
 }
 
 fn row(
     target: &Target,
-    flow: &FlowOutcome,
-    cell: &crate::authz::Cell,
-    note: Option<&str>,
+    record: ResultRow,
+    masked: bool,
+    surprise: Option<teapot_core::authz::Surprise>,
     diff: Option<String>,
 ) -> CompareRow {
     CompareRow {
-        flow: target.flow.0,
-        shape_key: target.shape_key.clone(),
+        flow: record.flow.unwrap_or(target.flow.0),
+        shape_key: record.shape_key,
         method: target.method.clone(),
         path: target.path.clone(),
         reference: target.reference.as_ref().map(|r| r.as_str().to_owned()),
-        session: cell.session.clone(),
-        class: cell.class.to_owned(),
-        reason: cell.reason.clone(),
-        status: cell.status,
-        length: cell.length,
-        similarity: cell.similarity,
-        masked: cell.masked,
-        references: flow.references.iter().map(|f| f.0).collect(),
-        candidate: cell.candidate.map(|f| f.0),
+        session: record.session,
+        class: record.class,
+        reason: record.reason,
+        status: record.status,
+        length: record.length,
+        similarity: record.similarity,
+        masked,
+        references: record.reference_flows,
+        candidate: record.candidate_flow,
         diff,
-        note: note.map(str::to_owned),
-        surprise: None,
+        note: surprise.map(|mark| mark.compare_note().to_owned()),
+        surprise,
     }
 }
 
@@ -363,8 +403,7 @@ fn stored(run: &RunOutcome, counts: &ClassCounts, flows: usize) -> serde_json::V
 /// not be stored (a comparison `authz matrix` cannot show is no result,
 /// lead, bn-2tqj), else as it ended.
 fn end_job(job: JobHandle, targets: &[Target], run: &RunOutcome) -> JobOutcome {
-    let (_, counts, _) = rows(targets, &Seen::new(), run);
-    let result = stored(run, &counts, targets.len());
+    let result = stored(run, &counts(run), targets.len());
     if run.unstored > 0 {
         let message = format!(
             "{} result rows could not be stored, so authz matrix cannot show them",
@@ -410,18 +449,17 @@ fn finished(
     seen: &Seen,
     run: &RunOutcome,
     ended: &JobOutcome,
+    read: impl FnOnce() -> Result<Vec<ResultRow>, CommandError>,
     notices: [Option<Advice>; 2],
 ) -> Result<Reply<AuthzCompared>, CommandError> {
-    let (rows, counts, first_check) = rows(targets, seen, run);
     out.job = Some(ended.id);
     ended.state.as_str().clone_into(&mut out.state);
     out.sent = run.sent;
     // bn-2umc: one rule in every job report: the sends made that count
     // against a pass ceiling, ceiling or not (the need is the dry run's).
     out.units = ended.counters.units;
-    out.counts = counts;
-    out.summary = summary(&counts);
-    out.rows = rows;
+    out.counts = counts(run);
+    out.summary = summary(&out.counts);
     let done = format!(
         "job {} ended {}: {} requests sent; {}; {} rows stored for authz matrix",
         ended.id,
@@ -436,6 +474,8 @@ fn finished(
         }
         return Err(error.with_advice(Advice::next("teapot jobs list")));
     }
+    let (rows, first_check) = rows(targets, seen, run, read()?);
+    out.rows = rows;
     let mut reply =
         Reply::new(out.clone()).advise(Advice::new(AdviceLevel::Info, "compared", done));
     for notice in notices.into_iter().flatten() {
@@ -520,40 +560,43 @@ async fn compare(
         ..
     } = planned;
     let targets = selection.targets;
+    let (completion, mut finished_run) = oneshot::channel();
+    let id = in_background(
+        ctx,
+        &cx,
+        job_spec,
+        targets,
+        candidates,
+        threshold,
+        args.wait.then_some(completion),
+    )
+    .await?;
     if args.wait {
-        let job = ctx
-            .jobs
-            .start(&cx, job_spec)
-            .await
-            .map_err(|e| start_error(&e))?;
-        let env = CompareEnv {
-            sender: &ctx.sessions,
-            matcher: ctx.challenges.matcher(),
-            same_similarity: threshold,
-        };
-        let sink = StoreSink::new(ctx.capture.clone());
-        let done = Box::pin(run(
-            &cx,
-            &env,
-            &job.job_ref(),
-            &targets,
-            &candidates,
-            Some(&sink),
-            &ctx.clock,
-        ))
-        .await;
-        let ended = end_job(job, &targets, &done);
+        let Completed { targets, run, end } = finished_run.recv(&cx).await.map_err(|_| {
+            CommandError::system(
+                reason::INTERNAL,
+                format!("comparison job {id}'s task ended without a result"),
+            )
+            .with_advice(Advice::next("teapot jobs list"))
+        })?;
         // bn-2tqj: `jobs list` shows the end once this answers.
-        let late = ctx.jobs.end_written(&cx, ended.id).await.advice(ended.id);
+        let late = ctx.jobs.end_written(&cx, id).await.advice(id);
         // bn-1ohf: the site map folds behind the writer: wait for it to
         // reach the newest flow written when the command started, then
         // read; past the bound the words are the map's as it is, and the
         // answer says so.
         let notice = behind_notice(ctx.discovery.progress(), newest, SITEMAP_WAIT).await;
         let seen = seen_in(ctx, &targets);
-        return finished(out, &targets, &seen, &done, &ended, [late, notice]);
+        return finished(
+            out,
+            &targets,
+            &seen,
+            &run,
+            &end,
+            || read_rows(ctx, id, run.stored),
+            [late, notice],
+        );
     }
-    let id = in_background(ctx, &cx, job_spec, targets, candidates, threshold).await?;
     out.job = Some(id);
     "running".clone_into(&mut out.state);
     Ok(Reply::new(out)
@@ -567,9 +610,14 @@ async fn compare(
         .next("teapot jobs list"))
 }
 
-/// Without --wait: the job runs on the engine runtime and outlives the
-/// command (`jobs` module docs, "Where the region lives"); its id once it
-/// started.
+struct Completed {
+    targets: Vec<Target>,
+    run: RunOutcome,
+    end: JobOutcome,
+}
+
+/// The engine task owns the job across both acknowledgements. A waiter
+/// dropping either receiver has no effect on the comparison.
 async fn in_background(
     ctx: &EngineCtx,
     cx: &Cx,
@@ -577,6 +625,7 @@ async fn in_background(
     targets: Vec<Target>,
     candidates: Vec<SessionRef>,
     threshold: f64,
+    completion: Option<oneshot::Sender<Completed>>,
 ) -> Result<u64, CommandError> {
     let (tx, mut rx) = oneshot::channel::<Result<u64, CommandError>>();
     let jobs = ctx.jobs.clone();
@@ -584,7 +633,6 @@ async fn in_background(
     let matcher = ctx.challenges.matcher();
     let sink = StoreSink::new(ctx.capture.clone());
     let clock = ctx.clock.clone();
-    let candidates = Arc::new(candidates);
     let spawned = ctx.tasks.0.try_spawn_with_cx(move |tcx| async move {
         let job = match jobs.start(&tcx, job_spec).await {
             Ok(job) => job,
@@ -616,6 +664,13 @@ async fn in_background(
             sent = done.sent,
             "authz compare ended"
         );
+        if let Some(completion) = completion {
+            let _ = completion.send_blocking(Completed {
+                targets,
+                run: done,
+                end: ended,
+            });
+        }
     });
     if let Err(e) = spawned {
         return Err(CommandError::system(
@@ -757,6 +812,7 @@ mod tests {
                 &Seen::new(),
                 &RunOutcome::default(),
                 &ended(JobState::Completed, None),
+                || Ok(Vec::new()),
                 notices.clone(),
             )
             .expect("a reply");
@@ -770,6 +826,7 @@ mod tests {
                 &Seen::new(),
                 &RunOutcome::default(),
                 &ended(JobState::Stopped, Some("operator")),
+                || panic!("a stopped run does not read its rows for the reply"),
                 notices,
             )
             .expect_err("an error");
@@ -785,6 +842,7 @@ mod tests {
             &Seen::new(),
             &RunOutcome::default(),
             &ended(JobState::Completed, None),
+            || Ok(Vec::new()),
             [None, None],
         )
         .expect("a reply");

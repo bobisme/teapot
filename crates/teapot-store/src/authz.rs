@@ -570,17 +570,32 @@ pub fn reference_of(conn: &Connection, shape_key: &str) -> rusqlite::Result<Opti
 ///
 /// SQLite errors.
 pub fn by_job(conn: &Connection, job: u64, limit: usize) -> rusqlite::Result<Vec<ResultRow>> {
+    by_job_after(conn, job, 0, limit)
+}
+
+/// The next rows of `job` in write order, starting after the last row's id.
+/// Use 0 for the first page. The limit is bounded as in [`by_job`].
+///
+/// # Errors
+/// SQLite errors.
+pub fn by_job_after(
+    conn: &Connection,
+    job: u64,
+    after: i64,
+    limit: usize,
+) -> rusqlite::Result<Vec<ResultRow>> {
     let limit = if limit == 0 {
         MAX_PAGE
     } else {
         limit.min(MAX_PAGE)
     };
     let mut stmt = conn.prepare(&format!(
-        "SELECT {COLUMNS} FROM authz_results AS r WHERE r.job = ?1 ORDER BY r.id LIMIT ?2"
+        "SELECT {COLUMNS} FROM authz_results AS r WHERE r.job = ?1 AND r.id > ?2 ORDER BY r.id LIMIT ?3"
     ))?;
     let rows = stmt.query_map(
         params![
             i64::try_from(job).unwrap_or(i64::MAX),
+            after,
             i64::try_from(limit).unwrap_or(i64::MAX)
         ],
         row,
@@ -677,6 +692,22 @@ mod tests {
         )
         .expect("insert");
         conn
+    }
+
+    #[test]
+    fn job_pages_have_the_same_write_order_as_the_unpaged_read() {
+        let conn = matrix_conn();
+        let expected = by_job(&conn, 7, 0).expect("all rows");
+        let mut read = Vec::new();
+        let mut after = 0;
+        loop {
+            let page = by_job_after(&conn, 7, after, 2).expect("page");
+            let Some(last) = page.last() else { break };
+            after = last.id;
+            read.extend(page);
+        }
+        assert_eq!(read, expected);
+        assert_eq!(read.len(), 7);
     }
 
     /// bn-10kq: surprising first, then by node, host, template; paged by

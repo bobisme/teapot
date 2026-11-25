@@ -1236,11 +1236,17 @@ fn start_error(e: &crate::jobs::StartError) -> CommandError {
 }
 
 /// Starts the job from a task of the engine's runtime and answers its id.
-async fn spawn(ctx: &EngineCtx, prepared: Prepared, cx: &Cx) -> Result<u64, CommandError> {
+async fn spawn(
+    ctx: &EngineCtx,
+    prepared: Prepared,
+    cx: &Cx,
+    wait: bool,
+) -> Result<(u64, Option<crate::jobs::WaitOwner>), CommandError> {
     let engine = ctx.lua.engine().ok_or_else(|| {
         CommandError::system(reason::INTERNAL, "the engine is not ready to run a scan")
     })?;
-    let (tx, mut rx) = oneshot::channel::<Result<u64, CommandError>>();
+    let (tx, mut rx) =
+        oneshot::channel::<Result<(u64, Option<crate::jobs::WaitOwner>), CommandError>>();
     let Prepared {
         job: scan, spec, ..
     } = prepared;
@@ -1263,7 +1269,8 @@ async fn spawn(ctx: &EngineCtx, prepared: Prepared, cx: &Cx) -> Result<u64, Comm
             let mut scan = scan;
             scan.report = first.clone();
             let live = Live::register(id, first);
-            let _ = tx.send_blocking(Ok(id));
+            let owner = wait.then(|| crate::jobs::WaitOwner::new(&engine.jobs, job.id()));
+            let _ = tx.send_blocking(Ok((id, owner)));
             let jr = job.job_ref();
             let link = scan.macro_link.clone();
             let report =
@@ -1431,7 +1438,7 @@ async fn start(ctx: &EngineCtx, args: ScanStartArgs) -> Result<Reply<ScanReport>
     }
     let max_time = prepared.report.settings.max_time_secs;
     let fail_on = prepared.fail_on;
-    let id = spawn(ctx, prepared, &cx).await?;
+    let (id, mut owner) = spawn(ctx, prepared, &cx, args.wait).await?;
     if args.wait {
         let dir: ProjectDir = existing(ctx)?;
         if !wait_end(&cx, &dir, id, max_time.saturating_add(WAIT_GRACE_SECS)).await {
@@ -1443,6 +1450,11 @@ async fn start(ctx: &EngineCtx, args: ScanStartArgs) -> Result<Reply<ScanReport>
                 ),
             ));
         }
+    }
+    // A completed wait, including its bounded timeout, returns ownership to
+    // the engine; a still-running scan remains available through status.
+    if let Some(owner) = &mut owner {
+        owner.disarm();
     }
     let report = report_of(ctx, id)?;
     let mut reply = Reply::new(report.clone());

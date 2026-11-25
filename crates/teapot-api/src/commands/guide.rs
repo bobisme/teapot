@@ -958,6 +958,10 @@ pub const TOPICS: &[Topic] = &[
                 "teapot leads list --wait",
             ),
             step(
+                "See whether endpoint capacity caused evictions or drops",
+                "teapot leads status",
+            ),
+            step(
                 "Read one: where, why it ranks, the flows it was raised on",
                 "teapot leads show 1",
             ),

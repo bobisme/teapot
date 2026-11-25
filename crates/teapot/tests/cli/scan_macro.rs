@@ -12,6 +12,7 @@
 
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::Value;
@@ -607,4 +608,68 @@ fn macro_refuses_a_target_passive_sessions_and_a_lone_step() {
     assert_eq!(exit, 1, "{value:#}");
     assert_eq!(value["error"]["reason"], "bad-step", "{value:#}");
     assert_eq!(seen(&origin).seen.len(), 0, "nothing was sent");
+}
+
+#[test]
+fn waited_macro_scan_disconnect_cancels_its_lua_compute_child() {
+    let world = World::with_scripts(
+        &[],
+        &[
+            ("lab", CHECKS),
+            (
+                "stall-compute",
+                r#"local t = require("teapot")
+t.command("macro.stall", { mutates = false, level = 1 }, function()
+  while true do t.flows.list("path:/compute-never-finishes") end
+end)
+"#,
+            ),
+        ],
+    );
+    world.macro_file(
+        "compute-stall",
+        r#"format = 1
+[[steps]]
+state_changing = false
+[steps.compute]
+command = "macro.stall"
+sets = ["token"]
+[steps.request]
+method = "GET"
+url = "http://TB/hello?token={{token}}"
+
+[[steps]]
+state_changing = false
+[steps.request]
+method = "GET"
+url = "http://TB/hello?qty=1"
+"#,
+    );
+    let (_, status) = world.json(&["proxy", "status"]);
+    let socket = PathBuf::from(
+        status["proxy"]["engine"]["control_socket"]
+            .as_str()
+            .expect("socket"),
+    );
+    let (control, caller) = crate::scan::waiting_caller(
+        &socket,
+        "scan.start",
+        serde_json::json!({
+            "macro": "compute-stall", "step": 2, "points": "query",
+            "checks": "lab.zero", "session": "alice", "wait": true
+        }),
+    );
+    let list = || world.json(&["jobs", "list", "--kind", "scan"]).1;
+    let id = crate::scan::wait_for_job(list, "scan", "running");
+    crate::scan::wait_for_compute_child(id, "scan", |args| world.json(args));
+    control.shutdown(std::net::Shutdown::Both).expect("hang up");
+    caller.join().expect("caller");
+    crate::scan::assert_compute_child_stopped_with_parent(&world.project(), id, "scan", |args| {
+        world.json(args)
+    });
+    assert_eq!(
+        world.testbed().recorder().request_count(),
+        0,
+        "compute sent no request"
+    );
 }

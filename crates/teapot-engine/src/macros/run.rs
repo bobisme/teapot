@@ -115,6 +115,8 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Mutex, PoisonError};
 
 use asupersync::Cx;
@@ -994,7 +996,12 @@ pub async fn run_in_job<R: NameResolve + 'static, D: Dial>(
     let last = until.unwrap_or(mac.steps.len()).min(mac.steps.len());
     for (index, step) in mac.steps.iter().enumerate().take(last) {
         let report = &mut steps[index];
-        if let Err(error) = run_step(
+        // Erase this large future at the step boundary. Besides keeping the
+        // scan/crawl futures tractable for rustc's Send proof, this is one
+        // allocation per network step and negligible beside the request.
+        let running: Pin<
+            Box<dyn Future<Output = Result<(), CommandError>> + std::marker::Send + '_>,
+        > = Box::pin(run_step(
             cx,
             env,
             job,
@@ -1006,9 +1013,8 @@ pub async fn run_in_job<R: NameResolve + 'static, D: Dial>(
             &mut outcome,
             report,
             None,
-        )
-        .await
-        {
+        ));
+        if let Err(error) = running.await {
             outcome.failure = Some(RunFailure::at(index + 1, error));
             break;
         }
@@ -1055,21 +1061,21 @@ pub(crate) async fn run_edited_step<R: NameResolve + 'static, D: Dial>(
         return outcome;
     };
     let mut report = StepReport::new(index, step);
-    if let Err(error) = run_step(
-        cx,
-        env,
-        job,
-        mac,
-        index,
-        step,
-        session,
-        checked,
-        &mut outcome,
-        &mut report,
-        Some(edit),
-    )
-    .await
-    {
+    let running: Pin<Box<dyn Future<Output = Result<(), CommandError>> + std::marker::Send + '_>> =
+        Box::pin(run_step(
+            cx,
+            env,
+            job,
+            mac,
+            index,
+            step,
+            session,
+            checked,
+            &mut outcome,
+            &mut report,
+            Some(edit),
+        ));
+    if let Err(error) = running.await {
         outcome.failure = Some(RunFailure::at(index + 1, error));
     }
     outcome.steps = vec![report];
@@ -1104,7 +1110,7 @@ async fn run_step<R: NameResolve + 'static, D: Dial>(
     // 1. compute.
     if let Some(c) = &step.compute {
         let values = match env.lua {
-            Some(lua) => compute(cx, lua, index, step, c, &outcome.variables).await,
+            Some(lua) => compute(cx, lua, job, index, step, c, &outcome.variables).await,
             None => Err(CommandError::system(
                 "compute-unavailable",
                 format!(
@@ -1417,21 +1423,17 @@ pub fn compute_send_refused(api: &str) -> teapot_lua::ops::OpError {
 }
 
 /// Unmarks and, when the result never came, cancels a compute job.
-struct ComputeGuard<'a> {
-    lua: &'a crate::lua::Lua,
+struct ComputeGuard {
     job: teapot_lua::ops::JobId,
-    armed: bool,
+    child: Option<crate::lua::ParentedJob>,
 }
 
-impl Drop for ComputeGuard<'_> {
+impl Drop for ComputeGuard {
     fn drop(&mut self) {
         COMPUTE_JOBS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.job.0);
-        if self.armed {
-            self.lua.cancel_job(self.job);
-        }
     }
 }
 
@@ -1440,6 +1442,7 @@ impl Drop for ComputeGuard<'_> {
 async fn compute(
     cx: &Cx,
     lua: &crate::lua::Lua,
+    parent: &JobRef,
     index: usize,
     step: &Step,
     c: &Compute,
@@ -1474,33 +1477,37 @@ async fn compute(
         .unwrap_or_else(PoisonError::into_inner)
         .insert(id.0);
     let mut guard = ComputeGuard {
-        lua,
         job: id,
-        armed: true,
+        child: None,
     };
-    let submitted = lua.submit(Job {
-        id,
-        kind: JobKind::Command {
-            name: name.to_owned(),
-            args: Value::Object(args),
+    let submitted = lua.submit_in_job(
+        parent.id(),
+        Job {
+            id,
+            kind: JobKind::Command {
+                name: name.to_owned(),
+                args: Value::Object(args),
+            },
+            caller: Caller {
+                script: Some(script),
+                depth,
+            },
+            done: Box::new(move |result| {
+                let _ = tx.send_blocking(result);
+            }),
         },
-        caller: Caller {
-            script: Some(script),
-            depth,
-        },
-        done: Box::new(move |result| {
-            let _ = tx.send_blocking(result);
-        }),
-    });
+    );
     let result = match submitted {
-        Ok(()) => rx.recv(cx).await.unwrap_or_else(|_| {
-            Err(JobError::Unavailable(
-                "the check state ended before the compute command finished".to_owned(),
-            ))
-        }),
+        Ok(child) => {
+            guard.child = Some(child);
+            rx.recv(cx).await.unwrap_or_else(|_| {
+                Err(JobError::Unavailable(
+                    "the check state ended before the compute command finished".to_owned(),
+                ))
+            })
+        }
         Err(e) => Err(e),
     };
-    guard.armed = false;
     drop(guard);
     let value = result.map_err(|e| {
         let error = crate::lua::commands::job_error(name, e);

@@ -258,6 +258,7 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of::<findings::FindingsReopen>,
     // bn-1ae3: leads list|show|dismiss|promote.
     CommandInfo::of::<leads::LeadsList>,
+    CommandInfo::of::<leads::LeadsStatus>,
     CommandInfo::of::<leads::LeadsShow>,
     CommandInfo::of::<leads::LeadsDismiss>,
     CommandInfo::of::<leads::LeadsPromote>,
