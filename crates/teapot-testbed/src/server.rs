@@ -793,7 +793,15 @@ async fn serve_tls_connection<S: Stream>(
     io: S,
     record: &ConnHandle,
     client_hello: ClientHelloFacts,
+    http2: bool,
 ) {
+    // ALPN selects the request framing before any bytes are interpreted. The
+    // cleartext listener remains HTTP/1 only, so an h2c preface is still
+    // rejected by the ordinary HTTP/1 parser.
+    if http2 {
+        h2::serve(cx, io, record, &client_hello).await;
+        return;
+    }
     let mut conn = Conn::with_client_hello(cx, io, client_hello);
     serve_requests(&mut conn, record).await;
 }
@@ -857,8 +865,10 @@ where
                 Some(acceptor) => {
                     if let Ok(stream) = acceptor.accept(HelloCapture::new(io)).await {
                         let client_hello = stream.get_ref().facts();
-                        handle.alpn(stream.alpn_protocol());
-                        serve_tls_connection(cx, stream, &handle, client_hello).await;
+                        let alpn = stream.alpn_protocol();
+                        let http2 = alpn == Some(b"h2".as_slice());
+                        handle.alpn(alpn);
+                        serve_tls_connection(cx, stream, &handle, client_hello, http2).await;
                     }
                 }
                 None => serve_connection(cx, io, &handle).await,

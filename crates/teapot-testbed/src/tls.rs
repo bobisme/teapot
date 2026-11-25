@@ -109,8 +109,8 @@ pub const H2: &[u8] = b"h2";
 /// As [`mint`], with the acceptor offering `alpn` in that order of preference.
 ///
 /// rustls picks the server's first protocol the client also offered. The
-/// testbed speaks HTTP/1 only, so offering `h2` is for checking that a client
-/// does not choose it (bn-3mn: teapot negotiates `http/1.1` upstream in M1).
+/// testbed dispatches negotiated `h2` connections to its small HTTP/2 peer and
+/// `http/1.1` connections to the ordinary endpoint router.
 ///
 /// # Errors
 /// Fails if rcgen or rustls refuses the material.

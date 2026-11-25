@@ -80,6 +80,7 @@ if [ -z "$netns_why" ] && ! unshare -Urnpm --fork --mount-proc true >/dev/null 2
 fi
 if [ -n "$netns_why" ]; then
     unsupported+=("real_chromium_in_a_private_network|$netns_why")
+    unsupported+=("real_chromium_http2_in_a_private_network|$netns_why")
 fi
 playpen_why=$netns_why
 if [ -z "$playpen_why" ]; then

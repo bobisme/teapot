@@ -33,9 +33,9 @@ pub struct Options {
     pub key_alg: KeyAlg,
     /// Runtime worker threads.
     pub workers: usize,
-    /// The TLS listeners offer `h2` before `http/1.1` (ALPN). The testbed
-    /// still speaks HTTP/1 only: this checks that a client does not pick
-    /// `h2` (see [`super::ConnRecord::alpn`]).
+    /// The TLS listeners offer `h2` before `http/1.1` (ALPN). A client that
+    /// selects `h2` reaches the testbed's HTTP/2 interop peer; other clients
+    /// continue to use the HTTP/1 endpoint router.
     pub offer_h2: bool,
 }
 
