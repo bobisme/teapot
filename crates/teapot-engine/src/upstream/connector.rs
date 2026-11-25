@@ -373,7 +373,7 @@ pub enum ConnectErrorKind {
     #[error("cannot start HTTP/2 upstream driver: {0}")]
     H2Driver(String),
     /// The selected transport is absent in this build or mode.
-    #[error("upstream backend '{0}' is unavailable")]
+    #[error("{}", backend_unavailable_message(*.0))]
     BackendUnavailable(UpstreamBackend),
     /// This send must stay on the native wire.
     #[error("{purpose} requires the native upstream backend; this host selects '{selected}'")]
@@ -417,6 +417,17 @@ pub enum ConnectErrorKind {
         /// Why, in words.
         reason: String,
     },
+}
+
+fn backend_unavailable_message(backend: UpstreamBackend) -> String {
+    if backend != UpstreamBackend::Impersonate {
+        return format!("upstream backend '{backend}' is unavailable");
+    }
+    match teapot_impersonate::availability() {
+        Ok(()) => "upstream backend 'impersonate' is unavailable: transport support is compiled and engine integration is pending"
+            .to_owned(),
+        Err(reason) => format!("upstream backend 'impersonate' is unavailable: {reason}"),
+    }
 }
 
 fn list_refusals(refusals: &[(SocketAddr, String)]) -> String {

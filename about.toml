@@ -8,6 +8,8 @@ accepted = [
     "ISC",
     "Zlib",
     "Unicode-3.0",
+    # Mozilla root-certificate data used by the optional impersonate backend.
+    "CDLA-Permissive-2.0",
     "LicenseRef-MIT-OpenAI-Anthropic-Rider",
     # cssparser, cssparser-macros, dtoa-short, selectors only (deny.toml limits it).
     "MPL-2.0",

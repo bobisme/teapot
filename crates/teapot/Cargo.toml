@@ -13,6 +13,10 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+default = []
+impersonate = ["teapot-engine/impersonate"]
+
 [dependencies]
 # M6 (notes/m6-layout.md): binary dependency rows.
 # bn-3pxi: Bundled testbed dependency for the loopback demo.

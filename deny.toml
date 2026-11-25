@@ -16,6 +16,8 @@ allow = [
     "ISC",
     "Zlib",
     "Unicode-3.0",
+    # Mozilla root-certificate data used only by the optional wreq backend.
+    "CDLA-Permissive-2.0",
 ]
 
 # The OpenAI/Anthropic rider is allowed for these crates only (plan 1.1).

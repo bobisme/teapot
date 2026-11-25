@@ -62,6 +62,21 @@ assertion. The build embeds the checked-in copy for offline use.
 `teapot version --json` reports `public_suffix_list_date` from its header.
 [Official Public Suffix List download](https://publicsuffix.org/list/public_suffix_list.dat)
 
+## Optional impersonate backend (M6)
+
+The `impersonate` feature uses exact release-candidate versions of `wreq` and
+`wreq-util`, with Tokio confined to the private `teapot-impersonate` worker
+thread. The default build leaves those optional dependencies disabled.
+`webpki-root-certs` supplies Mozilla root-certificate data under
+CDLA-Permissive-2.0, which is in the ordinary allow-list. `wreq`, `wreq-util`,
+`btls` and the other Rust dependencies use already accepted permissive
+licences.
+
+`btls-sys 0.5.6` vendors BoringSSL. Cargo metadata reports only the Rust FFI
+wrapper's MIT licence, so section 5 of `about.hbs` separately reproduces the
+complete vendored `deps/boringssl/LICENSE` (Apache-2.0 plus notices for support
+code). Recheck and replace that verbatim section whenever `btls-sys` changes.
+
 ## Checks
 
 `cargo deny check` (config: `deny.toml`) fails if any crate has a licence that is
@@ -71,10 +86,15 @@ the rider, or any other unlisted licence, fails the check.
 
 ## Regenerate THIRD-PARTY-NOTICES
 
-Needs `cargo-about` (`cargo install --locked cargo-about --features cli`).
-Regenerate after any change to the dependency tree (and commit the result):
+Install `cargo-about` at the version used in CI:
 
-    cargo about generate about.hbs -o THIRD-PARTY-NOTICES
+    cargo install --locked cargo-about --version 0.9.3 --features cli
+
+Run `just notices` after any dependency change and commit the result. The
+recipe generates from the locked, all-features workspace graph to cover
+optional backends in the release notice set. It normalizes CRLF line endings
+from registry licence files to LF. CI runs the same recipe and compares the
+result byte-for-byte with the committed file.
 
 The config is `about.toml`; the template is `about.hbs`. cargo-about cannot bundle
 the text of a `LicenseRef-*` licence, so `about.hbs` holds the rider text itself

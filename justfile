@@ -172,7 +172,8 @@ deny:
 
 # Regenerate THIRD-PARTY-NOTICES after any dependency change and commit the result.
 notices:
-    cargo about generate about.hbs -o THIRD-PARTY-NOTICES
+    cargo about generate --all-features --workspace --locked about.hbs -o THIRD-PARTY-NOTICES
+    perl -pi -e 's/\r$//' THIRD-PARTY-NOTICES
 
 # Rewrite files in place to the canonical rustfmt style.
 fmt:

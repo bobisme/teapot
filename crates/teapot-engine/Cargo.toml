@@ -10,6 +10,10 @@ publish.workspace = true
 workspace = true
 
 [features]
+default = []
+# bn-e95q: the optional browser-profile transport (plan 1.4, 5.2).
+impersonate = ["teapot-impersonate/backend"]
+# bn-1d92: the manual watchdog clock, in this crate's integration tests only.
 test-watchdog = ["teapot-lua/test-watchdog"]
 
 [dependencies]
@@ -35,6 +39,7 @@ teapot-api.workspace = true
 teapot-core.workspace = true
 # bn-3pqx (M3): the two Lua states (notes/m3-layout.md); `engine/lua/` hosts them.
 teapot-lua.workspace = true
+teapot-impersonate.workspace = true
 teapot-store.workspace = true
 thiserror.workspace = true
 # bn-lxs: key-level edits of config.toml (same version as teapot-store).
