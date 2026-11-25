@@ -38,7 +38,7 @@ pub const COMMAND: &str = "cmd:";
 pub const ACTION: &str = "ui:";
 
 /// Actions the palette leaves out: itself.
-const HIDDEN: &[ActionId] = &["palette.open"];
+const HIDDEN: &[ActionId] = &["palette.open", crate::overlays::tour::progress::REFRESHED];
 
 /// The palette's entries: every command of `catalog`, then the actions of
 /// `keymap`'s table that are built, with their keys (as `keymap` binds them)
@@ -90,7 +90,11 @@ fn every_context(table: &[ActionDef]) -> Vec<&'static str> {
 pub fn open(app: &mut App) -> Cmd<Msg> {
     // bn-1904: the built-in commands plus the script commands the engine lists.
     let catalog = app.catalog();
-    let palette = Palette::new("Commands", items(&catalog, app.keymap()), ROWS);
+    let mut entries = items(&catalog, app.keymap());
+    if !app.tour().enabled() {
+        entries.retain(|item| item.id != format!("{ACTION}{}", crate::overlays::tour::OPEN));
+    }
+    let palette = Palette::new("Commands", entries, ROWS);
     // The overlay needs the table to map ids back; the keymap is the app's.
     let actions: Vec<ActionId> = app.keymap().table().iter().map(|d| d.id).collect();
     app.open(PaletteOverlay {

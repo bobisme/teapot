@@ -612,6 +612,70 @@ fn queue_resume_wire_host_refusals_keep_the_route_and_hide_header_values() {
 }
 
 #[test]
+fn gzip_json_resume_tags_only_a_material_edit() {
+    let gzip: &[u8] = &[
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 171, 86, 42, 75, 204, 41, 77, 85, 178, 50, 172, 5, 0,
+        210, 226, 209, 239, 11, 0, 0, 0,
+    ];
+    let w = World::new();
+    let proxy = w.start();
+    let (origin, received) = origin();
+    let host = origin.ip().to_string();
+    w.json(&["scope", "add", &host], 0);
+    w.json(
+        &[
+            "intercept",
+            "rules",
+            "add",
+            &format!("host:{host} method:POST"),
+        ],
+        0,
+    );
+    for (value, expected) in [("1", false), ("2", true)] {
+        let mut request = format!("POST http://{origin}/gzip HTTP/1.1\r\nHost: {origin}\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", gzip.len()).into_bytes();
+        request.extend_from_slice(gzip);
+        let reply = send_via(&proxy, request);
+        let paused = wait_paused(&w);
+        let id = paused["id"].as_u64().expect("id").to_string();
+        let flow = paused["flow"].as_u64().expect("flow").to_string();
+        w.json(
+            &[
+                "intercept",
+                "queue",
+                "resume",
+                &id,
+                "--set",
+                &format!("json:value={value}"),
+            ],
+            0,
+        );
+        let sent = received.recv_timeout(GUARD).expect("origin received");
+        assert!(sent.ends_with(format!("{{\"value\":{value}}}").as_bytes()));
+        assert!(
+            reply
+                .recv_timeout(GUARD)
+                .expect("reply")
+                .starts_with("HTTP/1.1 200")
+        );
+        let until = std::time::Instant::now() + GUARD;
+        let shown = loop {
+            let shown = w.json(&["flows", "show", &flow], 0);
+            if shown["flow"]["state"] == "complete" {
+                break shown;
+            }
+            assert!(std::time::Instant::now() < until, "flow did not complete");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let tags = shown["flow"]["tags"].as_array().expect("tags");
+        assert_eq!(
+            tags.iter().any(|tag| tag == "intercept-request-edited"),
+            expected,
+            "{shown:#}"
+        );
+    }
+}
+
+#[test]
 #[allow(
     clippy::too_many_lines,
     reason = "one agent session, in the order the agent runs it"

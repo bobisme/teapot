@@ -1347,6 +1347,15 @@ pub const ACTIONS: &[ActionDef] = &[
 
     // M6 (notes/m6-layout.md): TUI action registrations.
     // bn-2tug: Tour overlay and progress.
+    ActionDef::ui(crate::overlays::tour::OPEN, crate::overlays::tour::open)
+        .hint("tour")
+        .help("Open the project tour when enabled"),
+    ActionDef::ui(
+        crate::overlays::tour::progress::REFRESHED,
+        crate::overlays::tour::progress::refreshed,
+    )
+    .hint("tour")
+    .help("Take in the tour evidence a worker read"),
     // bn-q1xx: WebSocket message pane and editor.
     // bn-3al9: Original/as-sent diff.
     // bn-3gnn: Confirm keys and status actions.

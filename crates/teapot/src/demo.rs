@@ -257,6 +257,7 @@ pub fn run(
             project: Some(project.root().to_owned()),
             pass: None,
             enforce: Some(false),
+            tour: true,
         };
         let code = crate::tui::run(&tui_args, &env.vars, stderr, style);
         if code == Exit::Success.code() {

@@ -24,6 +24,14 @@ const DEMO_MARKER: &str = ".teapot-demo-v1";
 const DEMO_MARKER_PREFIX: &str = "teapot-demo-v1\n";
 const MAX_MARKER_BYTES: u64 = 128;
 
+/// Whether this is the project created by the demo launcher.
+#[must_use]
+pub fn is_demo(project: &ProjectDir) -> bool {
+    project.inspect_existing().is_ok_and(|inspected| {
+        read_demo_marker(inspected.anchored().root()).ok() == Some(inspected.id)
+    })
+}
+
 fn cli_only() -> Ready<Result<Reply<DemoStarted>, CommandError>> {
     ready(Err(CommandError::usage(
         "demo-cli-only",
@@ -317,6 +325,9 @@ mod tests {
             false,
         )
         .expect("prepare");
+        assert!(is_demo(&dir));
+        std::fs::write(dir.root().join(DEMO_MARKER), b"not a demo marker").expect("replace marker");
+        assert!(!is_demo(&dir));
         let scope = Config::load(&dir.config_path())
             .expect("config")
             .section::<teapot_store::config::scope::Scope>()

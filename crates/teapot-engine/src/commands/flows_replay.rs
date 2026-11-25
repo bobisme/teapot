@@ -190,6 +190,7 @@ pub(crate) struct Built {
     pub(crate) destination: Destination,
     /// The source flow's request body completeness, for raw stored bytes.
     source_body: Option<Completeness>,
+    operator_edited: bool,
     notes: Vec<String>,
 }
 
@@ -237,6 +238,7 @@ fn raw_stored(reader: &FlowReader, id: FlowId, flow: &Flow) -> Result<Built, Com
         message: Message::Raw(bytes),
         destination: destination(id, flow)?,
         source_body,
+        operator_edited: false,
         notes: Vec::new(),
     })
 }
@@ -341,6 +343,20 @@ fn edited(
             ApplyErrorKind::Incomplete(body) => incomplete(body.completeness),
             _ => invalid(&e),
         })?;
+    // Check the explicit edit before session and clearance hooks can change
+    // the request. The persisted tag is evidence for the demo tour, not a
+    // claim based on a later comparison of automatically normalised traffic.
+    let source_bytes = source.body.as_ref().and_then(|body| match &body.content {
+        BodyRef::Bytes(bytes) => Some(bytes.as_bytes()),
+        _ => stored.as_deref(),
+    });
+    let operator_edited = edited.is_edited()
+        && crate::operator_edit::request_changed(
+            &source,
+            source_bytes,
+            &edited.request,
+            edited.body(),
+        );
     let notes = edited.notes.iter().map(ToString::to_string).collect();
     let destination = Destination::edited(
         &destination(id, flow)?,
@@ -355,6 +371,7 @@ fn edited(
         },
         destination,
         source_body: None,
+        operator_edited,
         notes,
     })
 }
@@ -380,6 +397,7 @@ pub(crate) fn build(
             message: Message::Raw(bytes),
             destination,
             source_body: None,
+            operator_edited: false,
             notes: Vec::new(),
         });
     }
@@ -912,6 +930,11 @@ async fn replay(
     let send = ReplaySend {
         source_body: built.source_body,
         follow: args.follow,
+        tags: if built.operator_edited {
+            vec!["replay-edited".to_owned()]
+        } else {
+            Vec::new()
+        },
         ..ReplaySend::replay(built.message, built.destination, Some(id))
     };
     // bn-wef0: through `SessionSend`; a raw replay goes as written.

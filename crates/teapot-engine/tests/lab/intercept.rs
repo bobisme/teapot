@@ -37,7 +37,7 @@ use teapot_engine::intercept::queue::{
 };
 use teapot_engine::intercept::{
     self, CLIENT_GONE_TAG, CheckError, DROPPED_TAG, EDITED_TAG, Intercept, InterceptSet,
-    SKIPPED_TAG, TIMED_OUT_TAG,
+    REQUEST_EDITED_TAG, SKIPPED_TAG, TIMED_OUT_TAG,
 };
 use teapot_engine::listener::{self, ListenerStats, RegionMode, ServeConfig};
 use teapot_engine::obs::counters::Counters;
@@ -733,6 +733,7 @@ fn a_matching_request_is_paused_and_resumed_unchanged_reaches_the_peer_byte_iden
     );
     assert!(has_tag(flow, "intercept:app"));
     assert!(!has_tag(flow, EDITED_TAG));
+    assert!(!has_tag(flow, REQUEST_EDITED_TAG));
     assert_eq!((ran.ledger, ran.handed), (0, 0));
     assert_eq!(
         intercept_events(&ran.events),
@@ -741,6 +742,29 @@ fn a_matching_request_is_paused_and_resumed_unchanged_reaches_the_peer_byte_iden
             InterceptChange::Released(Release::Forwarded)
         ]
     );
+}
+
+#[test]
+fn unchanged_request_edit_does_not_mark_tour_evidence() {
+    let (ran, _) = run(
+        91,
+        &Setup::unbound(scope(&[APP]), PAUSE_REQUESTS),
+        |cx, ctl| async move {
+            let mut c = open_and_send(&ctl, &post(APP, "a=1&b=2")).await;
+            let held = ctl.held(&cx).await;
+            let change = RequestChange {
+                request: held.snapshot.request.clone(),
+                body: held.snapshot.request_body.clone(),
+                destination: None,
+            };
+            ctl.queue()
+                .resume(held.id, Decision::Request(Box::new(change)))
+                .expect("resume");
+            read_reply(&mut c).await
+        },
+    );
+    assert_eq!(ran.out.expect("reply").status, 200);
+    assert!(!has_tag(&ran.flows[0], REQUEST_EDITED_TAG));
 }
 
 // ---- edits and scope ---------------------------------------------------------------------
@@ -784,6 +808,7 @@ fn resume_with_an_edit_to_an_out_of_scope_host_is_refused_with_a_403_and_reaches
     let flow = &ran.flows[0];
     assert_eq!(flow.provenance, Provenance::Originated);
     assert!(has_tag(flow, EDITED_TAG) && has_tag(flow, EDITED_CONTENT_TAG));
+    assert!(!has_tag(flow, REQUEST_EDITED_TAG));
     assert_eq!(flow.request_sent, None, "nothing was sent");
     assert_eq!((ran.ledger, ran.handed), (0, 0));
 }
@@ -850,6 +875,7 @@ fn content_edit_spends_no_unit_and_a_destination_change_spends_one_end_to_end() 
     let (content, moved) = (&ran.flows[0], &ran.flows[1]);
     assert_eq!(content.provenance, Provenance::Originated);
     assert!(has_tag(content, EDITED_TAG) && has_tag(content, EDITED_CONTENT_TAG));
+    assert!(has_tag(content, REQUEST_EDITED_TAG));
     assert!(!has_tag(content, EDITED_DESTINATION_TAG));
     assert_eq!(header(&content.request, "x-edited"), None, "as received");
     let sent = content.request_sent.as_ref().expect("as sent");
@@ -1027,6 +1053,7 @@ direction = "response"
     assert!(reply.head.contains("content-length: 7\r\n"), "{reply:?}");
     let flow = &ran.flows[0];
     assert!(has_tag(flow, "intercept:answers") && has_tag(flow, EDITED_TAG));
+    assert!(!has_tag(flow, REQUEST_EDITED_TAG));
     assert_eq!(
         flow.provenance,
         Provenance::Relayed,

@@ -79,7 +79,7 @@ pub struct App {
 
     // bn-1vd: the keymap (defaults plus the user's) with the key dispatcher,
     // the command client, and the last command's reply.
-    keymap: keymap::Keymap,
+    pub(crate) keymap: keymap::Keymap,
     pub(crate) client: Option<client::SharedClient>,
     last_command: Option<actions::CommandDone>,
     // bn-2ws: mouse state (drag in progress).
@@ -132,6 +132,7 @@ pub struct App {
     pub(crate) scan_dialog: crate::overlays::scan_dialog::ScanHandle,
     // M6 (notes/m6-layout.md): application state.
     // bn-2tug: Tour overlay and progress.
+    pub(crate) tour: crate::overlays::tour::progress::TourHandle,
     // bn-q1xx: WebSocket message pane and editor.
     // bn-f6h6: the commands that wait, each on its own thread.
     pub(crate) waits: crate::overlays::result::waiting::Waits,
@@ -211,6 +212,7 @@ impl App {
             scan_dialog: crate::overlays::scan_dialog::ScanHandle::default(),
             // M6 (notes/m6-layout.md): initial application state.
             // bn-2tug: Tour overlay and progress.
+            tour: crate::overlays::tour::progress::TourHandle::default(),
             // bn-q1xx: WebSocket message pane and editor.
             waits: crate::overlays::result::waiting::Waits::default(),
         }
@@ -573,6 +575,7 @@ impl App {
 
                 // M6 (notes/m6-layout.md): tick handling.
                 // bn-2tug: Tour overlay and progress.
+                batch.push(crate::overlays::tour::progress::on_tick(self, dt));
                 // bn-q1xx: WebSocket message pane and editor.
                 // bn-f6h6: the answers of commands that waited.
                 batch.push(crate::overlays::result::waiting::on_tick(self));

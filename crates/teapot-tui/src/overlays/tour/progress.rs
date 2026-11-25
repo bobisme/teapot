@@ -1,0 +1,275 @@
+//! Evidence predicates for the demo tour.
+//!
+//! Completion comes from engine replies, never from input events. Unknown or
+//! incomplete replies do not count as evidence.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use crate::app::client::{Call, SharedClient};
+use crate::app::{App, Msg};
+use crate::render_backend::Cmd;
+use serde_json::{Value, json};
+use teapot_api::commands::flows::{FlowRow, FlowsListed};
+
+/// The engine evidence read finished.
+pub const REFRESHED: &str = "tour.refreshed";
+/// Project-local tour progress file.
+pub const FILE_NAME: &str = "tour.json";
+const POLL_EVERY: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Default)]
+struct State {
+    enabled: bool,
+    file: Option<PathBuf>,
+    done: [bool; 4],
+    polling: bool,
+    elapsed: Option<Duration>,
+    inbox: Option<[bool; 4]>,
+    unsaved: bool,
+    every: Option<Duration>,
+}
+
+/// Shared by the app and an open overlay so refreshes appear immediately.
+#[derive(Debug, Clone, Default)]
+pub struct TourHandle(Arc<Mutex<State>>);
+
+impl TourHandle {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the project opted into the tour.
+    #[must_use]
+    pub fn enabled(&self) -> bool {
+        self.lock().enabled
+    }
+
+    /// Completion states in checklist order.
+    #[must_use]
+    pub fn completed(&self) -> [bool; 4] {
+        self.lock().done
+    }
+
+    /// Sets the refresh period, for simulator tests.
+    pub fn set_poll_every(&self, every: Duration) {
+        self.lock().every = Some(every);
+    }
+}
+
+impl App {
+    /// Access the project's tour progress.
+    #[must_use]
+    pub const fn tour(&self) -> &TourHandle {
+        &self.tour
+    }
+
+    /// Enables the tour and reads completion recorded in the project.
+    #[must_use]
+    pub fn with_tour(mut self, path: PathBuf) -> Self {
+        {
+            let mut state = self.tour.lock();
+            state.enabled = true;
+            state.done = read(&path).unwrap_or_default();
+            state.file = Some(path);
+        }
+        // Do not claim a shortcut in projects where the tour is disabled or
+        // override an existing global binding chosen by the user.
+        if !self
+            .keymap
+            .keys()
+            .bindings()
+            .iter()
+            .any(|b| b.context.is_none() && b.chord == "t")
+            && let Ok(chord) = crate::render_backend::keys::Chord::parse("t")
+        {
+            self.keymap
+                .keys_mut()
+                .bind(&chord, None, super::OPEN, "Open the project tour");
+        }
+        let _ = super::open(&mut self);
+        self
+    }
+}
+
+fn read(path: &std::path::Path) -> Option<[bool; 4]> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(4097)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > 4096 {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn rows(value: Value) -> Option<Vec<FlowRow>> {
+    match serde_json::from_value::<FlowsListed>(value).ok()? {
+        FlowsListed::Rows(rows) => Some(rows),
+        FlowsListed::Count(_) => None,
+    }
+}
+
+fn flow_page(
+    client: &SharedClient,
+    filter: &str,
+    after: Option<&str>,
+) -> Option<(Vec<FlowRow>, Option<String>)> {
+    let envelope = client
+        .call(&Call::new(
+            "flows.list",
+            json!({"filter":[filter], "limit":1000, "after":after}),
+        ))
+        .ok()?;
+    let next = envelope
+        .advice
+        .iter()
+        .find(|a| a.kind == "next-page")
+        .and_then(|a| a.message.strip_prefix("after "))
+        .map(str::to_owned);
+    Some((rows(envelope.value)?, next))
+}
+
+fn evidence(client: &SharedClient, completed: [bool; 4]) -> [bool; 4] {
+    let mut result = [false; 4];
+    // An edit tag is written by the intercept pipeline; require a finished
+    // flow with a response, rather than treating a held or refused flow as
+    // a forwarded request.
+    let mut after = None;
+    if !completed[0] {
+        while let Some((flows, next)) =
+            flow_page(client, "tag:intercept-request-edited", after.as_deref())
+        {
+            result[0] = flows
+                .iter()
+                .any(|flow| flow.state == "complete" && flow.status.is_some());
+            if result[0] || next.is_none() || next == after {
+                break;
+            }
+            after = next;
+        }
+    }
+    let mut after = None;
+    if !completed[1] {
+        while let Some((flows, next)) = flow_page(client, "tag:replay-edited", after.as_deref()) {
+            for flow in flows {
+                if flow.origin == "replay" && flow.parent.is_some() && flow.state == "complete" {
+                    result[1] = true;
+                    break;
+                }
+            }
+            if result[1] || next.is_none() || next == after {
+                break;
+            }
+            after = next;
+        }
+    }
+    if !completed[2]
+        && let Ok(reply) = client.call(&Call::new(
+            "jobs.list",
+            json!({"kind":"scan", "state":"completed", "limit":1}),
+        ))
+    {
+        result[2] = reply.value.as_array().is_some_and(|rows| !rows.is_empty())
+            || reply
+                .value
+                .get("jobs")
+                .and_then(Value::as_array)
+                .is_some_and(|rows| !rows.is_empty());
+    }
+    if !completed[3]
+        && let Ok(reply) = client.call(&Call::new(
+            "findings.list",
+            json!({"state":["all"], "ungrouped":true, "limit":1}),
+        ))
+    {
+        result[3] = reply
+            .value
+            .get("total")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0);
+    }
+    result
+}
+
+/// Poll in the background at most once per interval while enabled.
+pub(crate) fn on_tick(app: &App, dt: Duration) -> Cmd<Msg> {
+    let Some(client) = app.client.clone() else {
+        return Cmd::None;
+    };
+    let completed = {
+        let mut state = app.tour.lock();
+        if !state.enabled
+            || state.polling
+            || (state.done.iter().all(|done| *done) && !state.unsaved)
+        {
+            return Cmd::None;
+        }
+        let elapsed = state.elapsed.map(|elapsed| elapsed.saturating_add(dt));
+        if elapsed.is_some_and(|elapsed| elapsed < state.every.unwrap_or(POLL_EVERY)) {
+            state.elapsed = elapsed;
+            return Cmd::None;
+        }
+        state.polling = true;
+        state.elapsed = Some(Duration::ZERO);
+        state.done
+    };
+    let handle = app.tour.clone();
+    Cmd::task(move || {
+        let found = evidence(&client, completed);
+        handle.lock().inbox = Some(found);
+        Msg::Action(REFRESHED)
+    })
+}
+
+/// Apply the latest evidence and retain completed items across restarts.
+pub fn refreshed(app: &mut App) -> Cmd<Msg> {
+    let mut state = app.tour.lock();
+    state.polling = false;
+    if let Some(evidence) = state.inbox.take() {
+        let before = state.done;
+        for (done, seen) in state.done.iter_mut().zip(evidence) {
+            *done |= seen;
+        }
+        state.unsaved |= state.done != before;
+    }
+    if state.unsaved
+        && let Some(path) = &state.file
+    {
+        match save(path, state.done) {
+            Ok(()) => state.unsaved = false,
+            Err(error) => tracing::warn!(%error, "could not save tour progress"),
+        }
+    }
+    Cmd::None
+}
+
+fn save(path: &std::path::Path, done: [bool; 4]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let result = (|| {
+        file.write_all(&serde_json::to_vec(&done)?)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}

@@ -69,6 +69,8 @@ use queue::{HoldId, InterceptQueue, QueueError, RequestChange};
 
 /// Tag on a flow resumed with an edit.
 pub const EDITED_TAG: &str = "intercept-edited";
+/// Tag on a changed intercepted request queued for forwarding upstream.
+pub const REQUEST_EDITED_TAG: &str = "intercept-request-edited";
 /// Tag on a dropped flow.
 pub const DROPPED_TAG: &str = "intercept-dropped";
 /// Tag on a request that was paused when the engine stopped (state `error`).
