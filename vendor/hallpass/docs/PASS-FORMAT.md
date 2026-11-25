@@ -25,7 +25,7 @@ label = "sip-edge"
 address = "192.0.2.10"
 protocol = "udp"
 ports = [5060, "10000-10100"]
-hostname = "sip.example.net"   # what the owner calls it; grants nothing
+hostname = "sip.example.net"   # a DNS name the owner uses for it; grants nothing
 
 [[destination]]
 label = "web"
@@ -44,8 +44,61 @@ requests = 500
   `revokd`) would otherwise drop a restriction without anyone noticing.
 - **Text fields** (`name`, `owner`, `reference`, `operator`, `label`,
   `revoked_reason`, `hostname`) must be quoted strings on one line: no
-  control characters (newline, tab), no leading or trailing spaces, not
-  empty.
+  control characters (newline, tab), no Unicode line or paragraph
+  separator (U+2028, U+2029) and no Unicode format character, no leading
+  or trailing spaces, not empty. The format characters are general
+  category Cf of Unicode 16.0 and the whole Tags block: the bidirectional
+  controls (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069),
+  the zero-width space and joiners (U+200B to U+200D), the word joiner and
+  invisible operators (U+2060 to U+2064), the soft hyphen (U+00AD), the
+  byte order mark (U+FEFF), the interlinear annotation controls (U+FFF9 to
+  U+FFFB), the tag characters (U+E0000 to U+E007F) and a few others. A
+  bidirectional control reorders the text around it, and most of the
+  others are invisible, so an owner or reference could read as something
+  other than the bytes the owner approved, and two passes that differ
+  could look the same. Two more groups are refused for the same reason:
+  - the other invisible characters: every default-ignorable code point
+    of Unicode 16.0 (`Default_Ignorable_Code_Point`). Beyond the format
+    characters, these are the combining grapheme joiner (U+034F), the
+    Hangul fillers (U+115F, U+1160, U+3164, U+FFA0), two Khmer inherent
+    vowels (U+17B4, U+17B5), the variation selectors (U+180B to U+180F,
+    U+FE00 to U+FE0F, U+E0100 to U+E01EF) and the code points reserved as
+    ignorable (U+2065, U+FFF0 to U+FFF8 and the rest of U+E0000 to
+    U+E0FFF);
+  - every space other than the ASCII space U+0020 (general category Zs):
+    the no-break space (U+00A0), U+1680, the en, em and other fixed-width
+    spaces (U+2000 to U+200A), U+202F, U+205F and the ideographic space
+    (U+3000). Each looks like a plain space.
+
+  `--note` refuses them too. A pass that holds one fails to load, with
+  the field and the character named, for example:
+  - `approval.owner: contains a Unicode format character (U+200B)`;
+  - `name: contains an invisible character (U+3164)`;
+  - `approval.reference: contains a look-alike space (U+00A0)`.
+
+  Right-to-left text itself (Arabic, Hebrew) is accepted: only the
+  controls are refused. These refusals are new
+  after 0.2.0; a pass written earlier that holds such a character must be
+  re-approved without it. `hallpass approval-id` applies the same rules to
+  `--owner` and `--reference`, so it never prints an id that no pass can
+  carry. Text output escapes these characters as `\u{...}` wherever it
+  shows caller- or pass-supplied text; JSON carries the exact text.
+- **The whole file** refuses the same characters, comments, keys and
+  whitespace included, and every control character other than a tab and
+  a line end (LF or CRLF). The owner approves, and a reviewer reads, every
+  byte of the file: a bidirectional control in a comment can reorder how
+  the rest of its line shows in an editor or a code review tool, and a
+  zero-width character can hide text. The problem gives the line and the
+  column (from 1, in characters) and names the character:
+  - `(file): line 18, column 40 holds a bidirectional text control (U+202E)`;
+  - `(file): the file starts with a byte order mark (U+FEFF)`.
+
+  A character inside a string value is reported once, by its field's own
+  rule. The first 16 characters are reported one by one, and one more
+  problem counts the rest. This is new after 0.2.0: a pass that holds such
+  a character outside its text fields, such as in a comment or as a byte
+  order mark, no longer loads. Delete the character, then have the owner
+  approve the edited file.
 - **Numbers** (`format`, ports, ceilings) are plain decimal digits. TOML's
   other spellings are refused: `0x10`, `0o17`, `0b110`, `1_000`, `+6`. A
   reviewer who reads `0x10` as 10 would approve less than the 16 a tool
@@ -56,7 +109,10 @@ requests = 500
   `\"` and `\\` are accepted; a single-quoted string has no escapes.
 - **The file** must be UTF-8, at most 1 MiB, a regular file (not a symbolic
   link), owned by the effective user or root, and not writable by group or others (mode 0600 or 0644; `init`
-  writes 0600).
+  writes 0600). The directory that holds it should not be writable by group or others unless it has the sticky bit. If others can write it, `spend`, `adopt` and `reconcile-references` are refused (`chmod o-w DIR`); if only the group can, commands warn. Its last line must end with a newline: a last line without
+  one may be a save cut short. `init` writes the newline. A file modified in
+  the last quarter second is read twice; see [Changing a
+  pass](#changing-a-pass).
 - **Field paths** in problems are dotted: `approval.valid_until`,
   `ceilings.calls`, `destination[2].ports`. Destinations count from 1, in
   file order.
@@ -81,6 +137,21 @@ lets a caller charge any subset of declared counters. Older format-1 readers
 reject the new key through their unknown-key check. Each debit uses the rule
 in its current pass revision. Historical ledger records retain their original
 charges. `permits` checks window and destination only.
+
+The rule applies to **every debit under the pass**, whatever kind of work it
+records. It does not apply only to the debits you have in mind. If the pass
+also meters other work, such as scans, each of those debits must charge every
+required counter too, and each charge must be a positive amount. With
+`required_counters_v1 = ["requests", "bytes"]`, a scan is refused unless it
+charges both:
+
+```sh
+hallpass spend pass.toml --charge requests=1 --charge bytes=24 --to 192.0.2.10:443/tcp
+```
+
+Charges must be strictly positive, so a unit that has no bytes to report
+cannot satisfy `bytes`. If the owner does not mean the rule for that work,
+put it in a separate pass with its own `required_counters_v1`, or with none.
 
 Place `require_target_v1 = true` before any table header to require a literal
 destination on every debit. For example, the top level of a metered pass
@@ -107,7 +178,7 @@ A targetless debit returns `target-required` after digest and window checks.
 | `reference` | yes | where the written approval is, for example "email of 2026-11-18" (text, at most 200) |
 | `operator` | yes | who runs the test (text, at most 200) |
 | `valid_from` | yes | the first instant the pass is valid (inclusive) |
-| `valid_until` | yes | the first instant it is no longer valid (exclusive); must be later than `valid_from` |
+| `valid_until` | yes | the first instant it is no longer valid (exclusive); must be later than `valid_from`. `check`, `status` and `lint` warn (exit codes unchanged) about a window longer than 90 days, one that has ended, or one that opens more than 30 days ahead |
 | `revoked` | yes | `true` or `false`. Write `false` explicitly |
 | `revoked_reason` | no | text, at most 500; only with `revoked = true` |
 
@@ -127,13 +198,14 @@ spend of every running tool that asks.
 
 | Key | Required | Rule |
 |---|---|---|
-| `label` | yes | unique within the pass; same characters as `id`. Every decision names it |
+| `label` | yes | unique within the pass, ignoring ASCII letter case (`web` and `WEB` are refused together: people read, type and match labels); same characters as `id`. Every decision names it |
 | `address` | one of the two | one literal IP address |
 | `network` | one of the two | one CIDR network (`192.0.2.0/28`, `2001:db8::/120`) |
 | `protocol` | yes | `"tcp"` or `"udp"` |
 | `ports` | yes | `443`, `[80, 443]`, `"8000-8100"`, or a list mixing ports and range strings: `[5060, "10000-10100"]` |
-| `hostname` | no | what the owner calls this destination. **Informational only: it grants nothing**, and hallpass never resolves it. A value that is an IP address is refused (put it in `address`) |
+| `hostname` | no | what the owner calls this destination. It must be a DNS host name: at most 253 characters of ASCII letters, digits, `.`, `-` and `_`, whose last dot-separated part is not a number (`10`, `0x7f`). It is not an IP address (put that in `address`). Free text such as `"ExampleCo CDN edge"` is refused. **Informational only: it grants nothing**, and hallpass never resolves it |
 | `names` | no | the only host names this destination is approved for, as a list: `names = ["app.example.com", "admin.example.com"]`. **It narrows and never grants**: see below |
+| `overlap_acknowledged` | no | on a destination with `names`: the labels of the nameless destinations whose overlap with this `names` list the owner accepts, as a list: `overlap_acknowledged = ["wide"]`. Each label must name another destination that has no `names`; an empty list, a repeated label, the destination itself or an unknown label is refused. It changes no decision: see "Reviewing an overlap". **A hallpass older than this key refuses the pass as having an unknown key** |
 | `whole_network_approved` | no | `true` only when the written approval names this whole network; needed for a network broader than the cap. Not allowed with `address` |
 
 ### Names
@@ -172,7 +244,32 @@ Suppose `web` grants TCP port 443 on `192.0.2.10` for the name
 `192.0.2.0/28` with no names, an unnamed request to `192.0.2.10:443/tcp`
 also qualifies through `subnet` during the approval window. Run
 `hallpass lint PASS` to see both labels, the shared service and the example
-decision. The stable finding code is `name-restriction-overlap`.
+decision. The stable finding code is `name-restriction-overlap`. `check` and
+`status` print the same overlap as a warning, and `check` still exits 0.
+
+To accept an overlap, add the other destination's label to
+`overlap_acknowledged` on the named destination:
+
+```toml
+[[destination]]
+label = "app"
+address = "192.0.2.10"
+protocol = "tcp"
+ports = 443
+names = ["app.example.com"]
+overlap_acknowledged = ["subnet"]
+```
+
+One entry names exactly one overlap (`app` with `subnet`); an acknowledgement
+does not cover another pair. It never changes a decision: `subnet` still
+allows the unnamed request. `status` then prints one `Note:` line instead of
+a warning on every call. `check`, `lint` and `diff` still list the overlap in
+full and mark it acknowledged, so a reviewer sees it. If the two destinations
+do not overlap (a port or address was edited), `check`, `status` and `lint`
+warn that the acknowledgement covers nothing, so it can be removed. Because
+the key is part of the approved bytes, adding it is a pass change that
+`diff` shows as `destination[app].overlap_acknowledged` with review
+required.
 
 ### Address spelling
 
@@ -247,7 +344,15 @@ JSON reports each total as a decimal string to preserve its exact value.
 ### Ports and protocols
 
 Ports are 1-65535. A range is `"start-end"` (inclusive, start not above end,
-no spaces, no leading zeros). An empty list is refused.
+no spaces, no leading zeros). An empty list is refused, and so is a port
+listed twice in one destination: `[443, 443]`, or `[80, "1-1024"]`, whose
+range holds 80 again. The problem names the port. Ranges that only touch,
+such as `["1-80", "81-100"]`, are accepted.
+
+`hallpass lint` gives a `wide-port-grant` finding for a destination that
+grants more than 1,024 ports, or every port (`"1-65535"`), with the count.
+A test normally reaches a few services, so such a grant is more often a
+shortcut than what the owner approved. It is advice only: the pass loads.
 
 Only `tcp` and `udp` are accepted: every consumer's transport maps onto one
 of them (TLS, HTTP/1 and HTTP/2 are tcp; QUIC, DTLS and RTP are udp), and
@@ -275,6 +380,45 @@ bytes. Any edit changes it, a comment included. A tool records it at the
 start of a run, and passes it to `spend --digest` to be refused
 (`pass-changed`) if the pass was edited during the run. The digest is only
 printed for a pass that validates.
+
+## Changing a pass
+
+Replace a pass in one step, so that no command reads it half-written.
+Write the new version to a file in the same directory, make it private,
+check it, then `mv` it over the old file:
+
+```sh
+cp engagement.pass.toml engagement.pass.toml.new
+$EDITOR engagement.pass.toml.new
+chmod 600 engagement.pass.toml.new
+hallpass check engagement.pass.toml.new
+mv engagement.pass.toml.new engagement.pass.toml
+```
+
+`mv` within one directory renames the file in one step: a command that has
+already opened the pass reads the old version, and every later one reads
+the new version. The path stays the same, so the ledger beside it carries
+on. A revision kept under a second name with the same id has no ledger
+beside it and is refused as `ledger-elsewhere`.
+
+Most editors, and `cat > FILE`, save by writing the file at its path in
+pieces, starting from an empty file. For a moment the path holds only the
+first part, and that part can be a valid pass that grants more than the
+whole: the pass without its last `names` line, for example. So hallpass
+reads a pass whose modification time is less than a quarter second old
+again once that quarter second has passed (2.25 seconds when the time has
+no fraction of a second, as on file systems that keep whole seconds). If
+the bytes, the size or the modification time changed, the pass is refused
+as `invalid-pass` (the file changed while hallpass was reading it); run the
+command again once the save has finished. A pass modified longer ago is
+read once, with no wait.
+
+A save that pauses for more than a quarter second part-way can still be read
+part-way. Replace the pass with `mv`, and pin the digest (`--digest`, or
+`expect_digest` in Rust) in any tool that spends while the owner may change
+the pass. A pinned spend refuses every pass that differs from the pinned
+bytes, a part-written one included: `pass-changed`, or `invalid-pass` when
+the save is caught in progress.
 
 ## Ledger
 
@@ -306,6 +450,19 @@ edit it. It is JSON Lines:
   `carried` amounts count as spent; `witness` is what the witness recorded
   before (or null). hallpass 0.1 does not know this line and fails closed
   on a ledger that has one.
+- A **reference reconciliation** is a line of its own too, written by
+  `hallpass reconcile-references FILE --adoption SEQ --references LIST
+  --reason TEXT` after an adoption that may have lost lines:
+
+  ```text
+  {"seq":5,"time":"…","event":"reconcile-references","adoption":3,"reason":"every reference in the shift 17 journals","digest":"sha256:…","references":["unit-1","unit-2"],"prev":"sha256:…"}
+  ```
+
+  `adoption` is the latest adoption before it that may have lost lines;
+  `references` are the caller references the operator listed as possibly
+  in those lines. It counts nothing. A hallpass from before it does not
+  know this line and fails closed (`ledger-corrupt`) on a ledger that has
+  one. See "`reconcile-references`" in [the specification](spec.md).
 - **The witness.** Each spend also writes
   `$XDG_STATE_HOME/hallpass/<pass id>.witness` (default
   `~/.local/state/hallpass/`), one JSON object with the last sequence
@@ -332,7 +489,7 @@ edit it. It is JSON Lines:
 | destinations | 1024 |
 | counters | 64 |
 | ceiling total | 10^12 |
-| note on a spend | 500 characters, one line: no control characters, line separators or bidirectional controls |
+| note on a spend | 500 characters, one line: no control characters, line separators, Unicode format characters (such as bidirectional controls and zero-width characters), other invisible characters or spaces other than the ASCII space |
 
 ### Versioned debit records
 
@@ -352,9 +509,15 @@ previous ledger line, respectively.
 ~~~
 
 The note and receipt are optional. The receipt is present only if the caller
-opts in. A caller reference is nonblank, at most 128 characters, and excludes
-control characters and Unicode formatting and line controls that disguise
-text. The target list is optional and records the approved literals and
+opts in. A new caller reference is nonblank, at most 128 characters, has
+no leading or trailing spaces, and holds no control character, line or
+paragraph separator, Unicode format character, other invisible character
+or space other than the ASCII space (the characters a pass text field
+refuses), so a reference cannot differ from another only by a character
+that does not show or a look-alike space. A reader still
+accepts a reference recorded under the earlier rule, which
+refused only control characters, line separators and bidirectional
+controls. The target list is optional and records the approved literals and
 matched labels in request order. Each name is the canonical request name, if
 supplied. Targets, names and labels reflect the pass checked at the recorded
 digest, so later edits do not rewrite prior receipts. Store only approved

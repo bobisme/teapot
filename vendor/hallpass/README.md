@@ -15,6 +15,9 @@ The whole project in one page: [docs/spec.md](docs/spec.md). The file
 format: [docs/PASS-FORMAT.md](docs/PASS-FORMAT.md). Why it is built this
 way: [docs/DESIGN.md](docs/DESIGN.md). Calling hallpass from another tool:
 [docs/INTEGRATING.md](docs/INTEGRATING.md).
+A first shift, from written approval to handoff: [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md).
+Every call verifies the whole ledger, so for many small units read
+[Cost per call and batching](docs/INTEGRATING.md#cost-per-call-and-batching).
 
 ## Build
 
@@ -43,7 +46,7 @@ JSON callers should check the returned `command`, `result` and exit code.
 | If you need to… | Start with |
 |---|---|
 | Retain the precise approval an owner signed | `verify-approval --archive DIR` |
-| Check whether proposed endpoint scope only narrows, or see remaining budget after an edit | `diff --containment --at TIMESTAMP`, `diff --budget-impact` |
+| Check whether a proposed revision only narrows (endpoints, window, ceilings, requirements), or see remaining budget after an edit | `diff --containment --at TIMESTAMP`, `diff --budget-impact` |
 | Find restrictions an owner's regression suite fails to protect | `test-pass --strength` |
 | Compare a consumer's declared capabilities with the pass requirements | `consumer-coverage` |
 | Estimate how many identical units fit, or where a varied sequence first exceeds budget | `capacity`, `rehearse` |
@@ -112,24 +115,31 @@ RECORDED: 1 calls for 192.0.2.10:5060/udp by destination sip-edge (1 of 6 spent,
 
 $ hallpass ledger engagement.pass.toml
 Ledger of pass example-2026-11 (engagement.pass.toml.ledger)
-    seq  time                  counter                 n  digest               note
-      1  2026-11-20T09:00:00Z  calls                   1  sha256:b28f258fae01  first call
+    seq  time                  counter                 n  digest               details
+      1  2026-11-20T09:00:00Z  calls                   1  sha256:b28f258fae01  note: first call
 Totals:
   calls            1 spent of 6
-Ledger: 1 line(s) after the header, chain verified, the witness matches
+Ledger: logical entries after the header: 1; chain verified, the witness matches
 Current pass digest: sha256:…
 ```
 
 `spend --to` checks the destination, the approval window, revocation and the
 requested charges under the writer locks. A policy refusal adds no debit.
+The ledger keeps the checked destination only with `--record-target`. Add it
+when an audit should replay the endpoint later; see
+[Retaining and checking history](#retaining-and-checking-history).
 With `require_target_v1 = true`, omitting `--to` refuses the debit.
-Other passes allow a targetless debit. An owner can use
+Other passes allow a targetless debit, and `spend` then warns that no
+destination was checked. An owner can use
 `required_counters_v1` to require several counters on every debit. Supply
 their costs together, for example `--charge requests=1 --charge bytes=100`.
 The sixth `spend` of `calls` succeeds and the seventh is refused (exit 2),
 assuming one call per spend under the example approval. Concurrent CLI
 processes sharing the ledger and witness use the same ceiling. Set
 `revoked = true` in the file and the next CLI `spend` or `permits` refuses.
+To change a pass that is in use, write the new version to a file in the same
+directory, `chmod 600` it, and `mv` it over the old file, so that no command
+reads a half-saved pass. See [Changing a pass](docs/PASS-FORMAT.md#changing-a-pass).
 
 If the ledger goes missing after the local witness recorded a debit, hallpass
 reports the missing history. Restore the ledger if available. If it was lost,
@@ -138,7 +148,7 @@ preview adoption and review the totals before recording recovery. Set
 
 ```text
 $ hallpass status engagement.pass.toml
-hallpass status: error: the ledger engagement.pass.toml.ledger for pass `example-2026-11` is missing, but the witness ~/.local/state/hallpass/example-2026-11.witness says hallpass recorded 1 ledger line(s) for this pass id (spent: calls 1); the ledger was last seen at … Put the ledger back beside the pass …; if it is really lost, run `hallpass adopt engagement.pass.toml --reason "..."` …
+hallpass status: error: the ledger engagement.pass.toml.ledger for pass `example-2026-11` is missing, but the witness ~/.local/state/hallpass/example-2026-11.witness says its last logical ledger sequence was 1 (spent: calls 1); the ledger was last seen at … Put the ledger back beside the pass …; if it is really lost, run `hallpass adopt engagement.pass.toml --reason "..."` …
 
 $ hallpass adopt engagement.pass.toml --preview --json
 …
@@ -194,6 +204,10 @@ What it guards against:
   a ceiling hold across commands and concurrent processes.
 - **A pass that changed mid-run**: the digest identifies the exact file;
   `spend --digest` refuses if it changed.
+- **A pass read while it is being saved**: a pass modified in the last
+  quarter second is read again once it has gone that long unchanged, and refused as
+  `invalid-pass` if it changed meanwhile. A pass whose last line has no
+  newline is refused too.
 - **Damaged state**: CLI `permits` and `spend` return an error if the pass
   is unreadable or the ledger fails verification.
 - **A lost, replaced or rewound ledger**: a small witness in
@@ -216,7 +230,10 @@ What it does not guard against:
   accidents and casual edits, not a deliberate cheat;
 - the same pass used from two machines or user accounts (each has its own
   witness);
-- a wrong system clock (the window uses the decision clock; status and spends warn if it is strictly earlier than the last ledger event);
+- a wrong system clock (the window uses the decision clock; status, permits and spends warn if it is strictly earlier than the latest time recorded in the ledger);
+- a save over the pass that pauses for more than a quarter second part-way:
+  replace the pass with `mv`, and pin the digest (`--digest`) when
+  spending while the owner may change the pass;
 - network file systems where `flock` is unreliable;
 - what happens inside a long step after a tool has asked (revocation takes
   effect at the next question).
@@ -245,23 +262,40 @@ temporary directory, so the suite never touches your real witnesses.
 
 For lost spend replies, historical endpoint audits and ledger backup comparison, see [Reading accounting evidence](docs/EVIDENCE.md).
 
-Create a private archive directory, then retain the exact approved pass bytes:
+Create a private archive directory, then retain the exact approved pass bytes
+with the owner's signature, and keep the checked target with each spend:
 
 ```sh
 mkdir -m 700 approval-archive
-hallpass archive engagement.pass.toml approval-archive
+hallpass verify-approval engagement.pass.toml --signature engagement.pass.toml.sig \
+  --allowed-signers trusted_signers --principal owner@example.org --archive approval-archive
+hallpass spend engagement.pass.toml calls --to 192.0.2.10:5060/udp --record-target
+hallpass audit-receipts engagement.pass.toml approval-archive \
+  --allowed-signers trusted_signers --principal owner@example.org
 hallpass --format json ledger engagement.pass.toml
-hallpass --format text retrieve approval-archive "$reviewed_digest" > reviewed-pass.toml
+hallpass retrieve approval-archive "$reviewed_digest" --output reviewed-pass.toml
 hallpass --format json checkpoint engagement.pass.toml > checkpoint.json
 ```
 
 Use the full pass digest from the ledger entry as `reviewed_digest`.
+`--output FILE` creates the file with mode 0600 and refuses an existing file or a link; a `>` redirect would use your umask, and under `umask 002` the 0664 file is one `diff` and `archive` refuse.
 Retain the checkpoint separately with the report. `retrieve` in text mode writes
 exact original UTF-8 bytes, including comments and the original ending; JSON
 mode instead emits metadata and a JSON string. The archive is user-owned and
 may contain sensitive approval text. Its directory must be private and its
 entries private regular files. Archive retention is opt-in and ordinary spends
 do not depend on it. A matching digest identifies bytes, not who approved them.
+`hallpass archive engagement.pass.toml approval-archive` stores the bytes
+without a signature: an audit then puts every debit decided under them in an
+`approval-unverified` gap and is not `complete`. The audit verifies each
+recorded signature again only with `--allowed-signers` and a trusted signers
+file you control; without it no audit is `complete`. That file decides whose
+keys count. `--principal` decides who must have approved: name the owner, or
+the audit is not `complete` either, because each record names its own
+principal. An audit verifies each signature as of the time its revision was
+first used, so a key that expired later still counts. Signing is in
+[Signing and verifying an approval](docs/INTEGRATING.md#signing-and-verifying-an-approval),
+and what an audit proves is in [EVIDENCE.md](docs/EVIDENCE.md#what-an-audit-proves).
 
 In a separate account, verify a ledger without creating a witness:
 

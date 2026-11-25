@@ -1,7 +1,7 @@
 //! Read-only approval review helpers. These intentionally make no ledger or
 //! authorization changes: review output is evidence for an owner, never a
 //! permission to spend.
-use crate::{Decision, HostName, LoadedPass, Pass, Target, stamp};
+use crate::{Decision, HostName, LoadedPass, Pass, Problem, Target, stamp};
 use serde::Serialize;
 use sha2::{Digest as ShaDigest, Sha256};
 use std::collections::BTreeSet;
@@ -14,16 +14,80 @@ use toml::Value;
 mod containment;
 pub use containment::{Containment, endpoint_containment};
 mod examples;
-pub use examples::{DecisionExample, ExampleDecision, ExampleReport, decision_examples};
+pub use examples::{
+    DecisionExample, ExampleDecision, ExampleReport, decision_examples, decision_examples_with,
+};
 mod coverage;
 pub use coverage::{Capabilities, CoverageFinding, CoverageReport, consumer_coverage};
+mod text;
+pub use text::{CommentChange, TextChanges, text_changes};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct FieldChange {
     pub field: String,
-    pub before: String,
-    pub after: String,
+    /// A JSON string, number or null (absent).
+    pub before: serde_json::Value,
+    /// A JSON string, number or null (absent).
+    pub after: serde_json::Value,
     pub review_required: bool,
+}
+
+/// A change outside the endpoint rules that gives the pass more authority.
+#[derive(Clone, Debug, Serialize)]
+pub struct Loosening {
+    /// The field, named as in `changes`.
+    pub field: String,
+    pub before: serde_json::Value,
+    pub after: serde_json::Value,
+}
+
+/// A ceiling change loosens when the limit is raised, or when a new counter
+/// becomes spendable without NEW requiring every debit to charge it. A counter
+/// with no ceiling cannot be spent at all (`unknown-counter`), so removing a
+/// ceiling narrows. Any other field here is the approver or operator:
+/// authority passes to someone else.
+fn ceiling_loosens(a: &Pass, b: &Pass, field: &str) -> bool {
+    let Some(name) = field.strip_prefix("ceilings.") else {
+        return true;
+    };
+    match (a.ceilings.get(name), b.ceilings.get(name)) {
+        (None, Some(_)) => !b.required_counters.iter().any(|c| c == name),
+        (Some(x), Some(y)) => y > x,
+        _ => false,
+    }
+}
+
+/// The non-endpoint changes that loosen the pass.
+///
+/// Each is a change diff marks `[review required]`, other than the destination
+/// rules (which the endpoint proof judges): a longer
+/// window, a higher or new ceiling, a dropped requirement, an un-revoke, or a
+/// different approver or operator. A change that only narrows is not listed.
+#[must_use]
+pub fn non_endpoint_loosenings(old: &LoadedPass, new: &LoadedPass) -> Vec<Loosening> {
+    let (a, b) = (&old.pass, &new.pass);
+    diff(old, new)
+        .changes
+        .into_iter()
+        .filter(|c| c.review_required && !c.field.starts_with("destination["))
+        .filter(|c| match c.field.as_str() {
+            "approval.valid_from" => b.approval.valid_from < a.approval.valid_from,
+            "approval.valid_until" => b.approval.valid_until > a.approval.valid_until,
+            "approval.revoked" => a.approval.revoked && !b.approval.revoked,
+            "approval.revoked_reason" => false,
+            "require_target_v1" => a.require_target && !b.require_target,
+            "required_counters_v1" => a
+                .required_counters
+                .iter()
+                .any(|name| !b.required_counters.contains(name)),
+            field => ceiling_loosens(a, b, field),
+        })
+        .map(|c| Loosening {
+            field: c.field,
+            before: c.before,
+            after: c.after,
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -36,8 +100,62 @@ pub struct DiffReport {
     pub changes: Vec<FieldChange>,
     pub introduced: Vec<String>,
     pub removed: Vec<String>,
+    /// What each introduced destination grants, in label order.
+    pub introduced_grants: Vec<DestinationGrant>,
+    /// What each removed destination granted, in label order.
+    pub removed_grants: Vec<DestinationGrant>,
+    /// Name-restriction overlaps in the new pass that involve an introduced
+    /// destination and were not already in the old pass.
+    pub name_overlap_warnings: Vec<NameOverlapWarning>,
     pub order_changed: bool,
     pub review_required: bool,
+}
+
+/// The full grant of one destination, as plain values.
+#[derive(Clone, Debug, Serialize)]
+pub struct DestinationGrant {
+    pub label: String,
+    /// `address` for a single host, `network` otherwise.
+    pub scope: &'static str,
+    /// The literal address or the CIDR network.
+    pub network: String,
+    pub protocol: String,
+    /// Normalized ranges, such as `443, 8000-8010`.
+    pub ports: String,
+    /// The approved host names; empty means any name.
+    pub names: Vec<String>,
+    pub hostname: Option<String>,
+    pub whole_network_approved: bool,
+    /// Labels whose overlap with this destination's names the owner accepted.
+    pub overlap_acknowledged: Vec<String>,
+}
+
+fn grant(d: &crate::Destination) -> DestinationGrant {
+    let mut names = d
+        .names
+        .iter()
+        .map(|n| n.as_str().to_owned())
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    DestinationGrant {
+        label: d.label.clone(),
+        scope: if d.network.is_host() {
+            "address"
+        } else {
+            "network"
+        },
+        network: d.network.to_string(),
+        protocol: d.protocol.to_string(),
+        ports: ports_text(&d.ports.normalized_ranges()),
+        names,
+        hostname: d.hostname.clone(),
+        whole_network_approved: d.whole_network_approved,
+        overlap_acknowledged: {
+            let mut labels = d.overlap_acknowledged.clone();
+            labels.sort_unstable();
+            labels
+        },
+    }
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -48,7 +166,20 @@ fn change(
     after: impl ToString,
     review: bool,
 ) {
-    let (before, after) = (before.to_string(), after.to_string());
+    let (before, after) = (
+        serde_json::Value::String(before.to_string()),
+        serde_json::Value::String(after.to_string()),
+    );
+    change_value(out, field, before, after, review);
+}
+
+fn change_value(
+    out: &mut Vec<FieldChange>,
+    field: impl Into<String>,
+    before: serde_json::Value,
+    after: serde_json::Value,
+    review: bool,
+) {
     if before != after {
         out.push(FieldChange {
             field: field.into(),
@@ -57,6 +188,21 @@ fn change(
             review_required: review,
         });
     }
+}
+
+/// Ports as `status` prints them: `443, 8443` and `10000-10100`.
+fn ports_text(ranges: &[(u16, u16)]) -> String {
+    ranges
+        .iter()
+        .map(|&(start, end)| {
+            if start == end {
+                start.to_string()
+            } else {
+                format!("{start}-{end}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn exact_stamp(instant: OffsetDateTime) -> String {
@@ -112,11 +258,11 @@ pub fn diff(old: &LoadedPass, new: &LoadedPass) -> DiffReport {
         b.approval.revoked,
         true,
     );
-    change(
+    change_value(
         &mut changes,
         "approval.revoked_reason",
-        format!("{:?}", a.approval.revoked_reason),
-        format!("{:?}", b.approval.revoked_reason),
+        serde_json::json!(a.approval.revoked_reason),
+        serde_json::json!(b.approval.revoked_reason),
         true,
     );
     change(&mut changes, "name", &a.name, &b.name, false);
@@ -137,9 +283,14 @@ pub fn diff(old: &LoadedPass, new: &LoadedPass) -> DiffReport {
         let Some(y) = b.destinations.iter().find(|d| d.label == *label) else {
             continue;
         };
+        let field = if x.network.is_host() && y.network.is_host() {
+            "address"
+        } else {
+            "network"
+        };
         change(
             &mut changes,
-            format!("destination[{label}].address"),
+            format!("destination[{label}].{field}"),
             x.network,
             y.network,
             true,
@@ -154,25 +305,15 @@ pub fn diff(old: &LoadedPass, new: &LoadedPass) -> DiffReport {
         change(
             &mut changes,
             format!("destination[{label}].ports"),
-            x.ports
-                .normalized_ranges()
-                .iter()
-                .map(|r| format!("{}-{}", r.0, r.1))
-                .collect::<Vec<_>>()
-                .join(","),
-            y.ports
-                .normalized_ranges()
-                .iter()
-                .map(|r| format!("{}-{}", r.0, r.1))
-                .collect::<Vec<_>>()
-                .join(","),
+            ports_text(&x.ports.normalized_ranges()),
+            ports_text(&y.ports.normalized_ranges()),
             true,
         );
-        change(
+        change_value(
             &mut changes,
             format!("destination[{label}].hostname"),
-            format!("{:?}", x.hostname),
-            format!("{:?}", y.hostname),
+            serde_json::json!(x.hostname),
+            serde_json::json!(y.hostname),
             false,
         );
         let mut old_names = x.names.iter().map(HostName::as_str).collect::<Vec<_>>();
@@ -184,6 +325,18 @@ pub fn diff(old: &LoadedPass, new: &LoadedPass) -> DiffReport {
             format!("destination[{label}].names"),
             old_names.join(","),
             new_names.join(","),
+            true,
+        );
+        let sorted = |d: &crate::Destination| {
+            let mut labels = d.overlap_acknowledged.clone();
+            labels.sort_unstable();
+            labels.join(",")
+        };
+        change(
+            &mut changes,
+            format!("destination[{label}].overlap_acknowledged"),
+            sorted(x),
+            sorted(y),
             true,
         );
         change(
@@ -210,11 +363,11 @@ pub fn diff(old: &LoadedPass, new: &LoadedPass) -> DiffReport {
     );
     let counters: BTreeSet<_> = a.ceilings.keys().chain(b.ceilings.keys()).collect();
     for counter in counters {
-        change(
+        change_value(
             &mut changes,
             format!("ceilings.{counter}"),
-            format!("{:?}", a.ceilings.get(counter)),
-            format!("{:?}", b.ceilings.get(counter)),
+            serde_json::json!(a.ceilings.get(counter)),
+            serde_json::json!(b.ceilings.get(counter)),
             true,
         );
     }
@@ -228,6 +381,26 @@ pub fn diff(old: &LoadedPass, new: &LoadedPass) -> DiffReport {
             .iter()
             .map(|d| &d.label)
             .filter(|l| old_labels.contains(*l)));
+    let grants = |pass: &Pass, labels: &[String]| {
+        labels
+            .iter()
+            .filter_map(|l| pass.destinations.iter().find(|d| d.label == *l))
+            .map(grant)
+            .collect::<Vec<_>>()
+    };
+    let introduced_grants = grants(b, &introduced);
+    let removed_grants = grants(a, &removed);
+    let old_overlaps = name_overlap_warnings(a)
+        .into_iter()
+        .map(|w| (w.named_label, w.unnamed_label))
+        .collect::<BTreeSet<_>>();
+    let name_overlap_warnings = name_overlap_warnings(b)
+        .into_iter()
+        .filter(|w| {
+            (introduced.contains(&w.named_label) || introduced.contains(&w.unnamed_label))
+                && !old_overlaps.contains(&(w.named_label.clone(), w.unnamed_label.clone()))
+        })
+        .collect();
     let approval_changed = a.id != b.id;
     let review_required = approval_changed
         || order_changed
@@ -243,6 +416,9 @@ pub fn diff(old: &LoadedPass, new: &LoadedPass) -> DiffReport {
         changes,
         introduced,
         removed,
+        introduced_grants,
+        removed_grants,
+        name_overlap_warnings,
         order_changed,
         review_required,
     }
@@ -260,6 +436,8 @@ pub struct OverlapFinding {
     pub port_end: u16,
     pub effective: bool,
     pub inactive_reason: Option<String>,
+    /// The owner acknowledged this pair in `overlap_acknowledged`.
+    pub acknowledged: bool,
 }
 
 /// One row per contiguous interval of common ports. Both lists are bounded.
@@ -267,6 +445,68 @@ pub struct OverlapFinding {
 pub struct LintReport {
     pub findings: Vec<OverlapFinding>,
     pub truncated: bool,
+    /// The destinations that grant more than [`WIDE_PORT_GRANT`] ports, by
+    /// label.
+    pub port_findings: Vec<PortGrantFinding>,
+}
+
+/// The most ports one destination grants without a lint finding: 1,024.
+///
+/// A test normally reaches a few services, so a grant of more ports, or of
+/// every port (`"1-65535"`), is more often a shortcut or a typo than what
+/// the owner approved. Advice only: the owner may approve it.
+pub const WIDE_PORT_GRANT: u32 = 1024;
+
+/// A destination that grants more than [`WIDE_PORT_GRANT`] ports.
+#[derive(Clone, Debug, Serialize)]
+pub struct PortGrantFinding {
+    /// `wide-port-grant`.
+    pub code: &'static str,
+    pub label: String,
+    pub protocol: String,
+    /// The ports, sorted and merged, as `1-1024, 8080`.
+    pub ports: String,
+    /// How many ports the destination grants.
+    pub port_count: u32,
+    pub message: String,
+}
+
+/// A [`PortGrantFinding`] for each destination of `pass` that grants more
+/// than [`WIDE_PORT_GRANT`] ports, sorted by label.
+fn port_grant_findings(pass: &Pass) -> Vec<PortGrantFinding> {
+    let mut out: Vec<PortGrantFinding> = pass
+        .destinations
+        .iter()
+        .filter_map(|d| {
+            let ranges = d.ports.normalized_ranges();
+            let count: u32 = ranges
+                .iter()
+                .map(|&(start, end)| u32::from(end) - u32::from(start) + 1)
+                .sum();
+            if count <= WIDE_PORT_GRANT {
+                return None;
+            }
+            let ports = ports_text(&ranges);
+            let how_many = if count == u32::from(u16::MAX) {
+                "every port, 1-65535".to_owned()
+            } else {
+                format!("{count} ports ({ports}), more than the {WIDE_PORT_GRANT} that raise no finding")
+            };
+            Some(PortGrantFinding {
+                code: "wide-port-grant",
+                label: d.label.clone(),
+                protocol: d.protocol.to_string(),
+                message: format!(
+                    "destination `{}` grants {how_many}, on {}; check that the owner's written approval names these ports",
+                    d.label, d.protocol
+                ),
+                ports,
+                port_count: count,
+            })
+        })
+        .collect();
+    out.sort_unstable_by(|a, b| a.label.cmp(&b.label));
+    out
 }
 
 fn overlap_example(net: crate::Network, excluded: &BTreeSet<u32>) -> IpAddr {
@@ -297,7 +537,8 @@ fn overlap_example(net: crate::Network, excluded: &BTreeSet<u32>) -> IpAddr {
     }
 }
 
-/// Find a concrete unnamed request in each shared network and port interval.
+/// Find a concrete unnamed request in each shared network and port interval,
+/// and each destination that grants more than [`WIDE_PORT_GRANT`] ports.
 #[must_use]
 pub fn lint(pass: &Pass, now: OffsetDateTime) -> LintReport {
     const LIMIT: usize = 256;
@@ -322,6 +563,7 @@ pub fn lint(pass: &Pass, now: OffsetDateTime) -> LintReport {
     let mut report = LintReport {
         findings: vec![],
         truncated: false,
+        port_findings: port_grant_findings(pass),
     };
     for (named, left) in rules.iter().filter(|(d, _)| !d.names.is_empty()) {
         for (unnamed, right) in rules.iter().filter(|(d, _)| d.names.is_empty()) {
@@ -365,6 +607,7 @@ pub fn lint(pass: &Pass, now: OffsetDateTime) -> LintReport {
                         port_end: end,
                         effective,
                         inactive_reason,
+                        acknowledged: named.overlap_acknowledged.contains(&unnamed.label),
                     });
                 }
                 if b <= d {
@@ -379,15 +622,167 @@ pub fn lint(pass: &Pass, now: OffsetDateTime) -> LintReport {
     report
 }
 
+/// The longest approval window that raises no warning: 90 days.
+///
+/// A written
+/// authorization for a security test normally covers an engagement of days or
+/// weeks; a quarter is the longest ordinary engagement, and a longer window is
+/// more often a typo (`2062` for `2026`) than a plan. The owner may still
+/// approve one.
+pub const LONG_WINDOW_DAYS: i64 = 90;
+/// How far ahead of the instant a window may open without a warning: 30 days.
+pub const FAR_START_DAYS: i64 = 30;
+
+/// A warning about an implausible approval window. Advice only: the window is
+/// the owner's decision, so none of these refuses anything.
+#[derive(Clone, Debug, Serialize)]
+pub struct WindowWarning {
+    /// `window-too-long`, `window-ended` or `window-starts-far-ahead`.
+    pub code: &'static str,
+    pub message: String,
+}
+
+/// Warnings about the approval window of `pass`, judged at `now` when given.
+///
+/// `window-too-long` needs no clock. `window-ended` and
+/// `window-starts-far-ahead` need `now` and are skipped for a revoked pass,
+/// which is already refused by name.
+#[must_use]
+pub fn window_warnings(pass: &Pass, now: Option<OffsetDateTime>) -> Vec<WindowWarning> {
+    let a = &pass.approval;
+    let mut out = Vec::new();
+    let length = a.valid_until - a.valid_from;
+    if length > Duration::days(LONG_WINDOW_DAYS) {
+        out.push(WindowWarning {
+            code: "window-too-long",
+            message: format!(
+                "the approval window is {} days long, more than the {LONG_WINDOW_DAYS} days that raise no warning; check valid_from and valid_until against the owner's written approval for a typo",
+                length.whole_days()
+            ),
+        });
+    }
+    if let Some(now) = now.filter(|_| !a.revoked) {
+        if now >= a.valid_until {
+            out.push(WindowWarning {
+                code: "window-ended",
+                message: format!(
+                    "the approval window ended at {} and every request is refused as expired; check valid_until, or get a new written approval",
+                    exact_stamp(a.valid_until)
+                ),
+            });
+        } else if a.valid_from - now > Duration::days(FAR_START_DAYS) {
+            out.push(WindowWarning {
+                code: "window-starts-far-ahead",
+                message: format!(
+                    "the approval window opens at {}, {} days after now, more than the {FAR_START_DAYS} days that raise no warning; check valid_from for a typo",
+                    exact_stamp(a.valid_from),
+                    (a.valid_from - now).whole_days()
+                ),
+            });
+        }
+    }
+    out
+}
+
+/// One pair of destinations where a nameless rule defeats a `names` list.
+#[derive(Clone, Debug, Serialize)]
+pub struct NameOverlapWarning {
+    /// `name-restriction-overlap`, or `overlap-acknowledgement-unmatched`
+    /// for an acknowledgement in the pass that names no overlap.
+    pub code: &'static str,
+    pub named_label: String,
+    pub unnamed_label: String,
+    /// The owner wrote this pair in `overlap_acknowledged`. Advice only: the
+    /// overlap still exists and decisions are unchanged.
+    pub acknowledged: bool,
+    pub message: String,
+}
+
+/// Advice for `check`, `status` and `diff` about name-restriction overlaps.
+///
+/// One entry per pair that `lint` reports as `name-restriction-overlap`, and
+/// one for each acknowledgement (`overlap_acknowledged`) whose pair does not
+/// overlap. The pass stays valid; the names list may have no effect for the shared addresses. An
+/// acknowledged pair is still listed, marked `acknowledged`, so a command can
+/// show it as a note and `check` and `lint` can keep showing it in full.
+#[must_use]
+pub fn name_overlap_warnings(pass: &Pass) -> Vec<NameOverlapWarning> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    let report = lint(pass, pass.approval.valid_from);
+    for f in report.findings {
+        if !seen.insert((f.named_label.clone(), f.unnamed_label.clone())) {
+            continue;
+        }
+        let acknowledged = f.acknowledged;
+        let mut message = format!(
+            "destination `{}` restricts names, but destination `{}` allows the same addresses and ports without names, so the names list may have no effect there; run `hallpass lint` for details",
+            f.named_label, f.unnamed_label
+        );
+        if acknowledged {
+            message.push_str(
+                "; the owner acknowledged this overlap in the pass (`overlap_acknowledged`), and it still applies",
+            );
+        }
+        out.push(NameOverlapWarning {
+            code: f.code,
+            named_label: f.named_label,
+            unnamed_label: f.unnamed_label,
+            acknowledged,
+            message,
+        });
+    }
+    // With the list cut short, a missing pair proves nothing.
+    if !report.truncated {
+        for d in &pass.destinations {
+            for label in &d.overlap_acknowledged {
+                if seen.contains(&(d.label.clone(), label.clone())) {
+                    continue;
+                }
+                out.push(NameOverlapWarning {
+                    code: "overlap-acknowledgement-unmatched",
+                    named_label: d.label.clone(),
+                    unnamed_label: label.clone(),
+                    acknowledged: false,
+                    message: format!(
+                        "destination `{}` acknowledges an overlap with `{label}`, but the two share no address, protocol and port, so the acknowledgement covers nothing; remove it from `overlap_acknowledged`",
+                        d.label
+                    ),
+                });
+            }
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Breadth {
     pub ipv4: String,
     pub ipv6: String,
 }
 
+pub use crate::pass::approval_identity_warnings;
+
 /// Derive the stable format-1 approval identifier from its written identity.
-#[must_use]
-pub fn approval_id(owner: &str, reference: &str) -> String {
+///
+/// `owner` and `reference` are checked first, as `approval.owner` and
+/// `approval.reference` of a pass are checked when it loads, so an id is
+/// only given for an owner and reference that a pass can hold.
+///
+/// # Errors
+///
+/// Every problem with `owner` or `reference`, with its field
+/// (`approval.owner` or `approval.reference`) and the message
+/// [`Pass::parse`] gives for it: empty, longer than 200 characters, leading
+/// or trailing spaces, a control character, or a character that can make
+/// text display as something else (a line separator, a Unicode format
+/// character, another invisible character or a space other than the ASCII
+/// space), named with its code point.
+pub fn approval_id(owner: &str, reference: &str) -> Result<String, Vec<Problem>> {
+    let problems = crate::pass::approval_identity_problems(owner, reference);
+    if !problems.is_empty() {
+        return Err(problems);
+    }
     let mut h = Sha256::new();
     h.update(b"hallpass/approval/v1\0");
     h.update(owner.as_bytes());
@@ -398,7 +793,7 @@ pub fn approval_id(owner: &str, reference: &str) -> String {
     for byte in digest {
         let _ = write!(hex, "{byte:02x}");
     }
-    format!("hp1-{}", &hex[..52])
+    Ok(format!("hp1-{}", &hex[..52]))
 }
 #[must_use]
 pub fn breadth(pass: &Pass) -> Breadth {
@@ -624,6 +1019,43 @@ pub fn cases_with_strength(
     Ok((baseline, report))
 }
 
+/// The network one bit wider, when that change only loosens the pass and
+/// still validates. The error says why the mutation was skipped.
+fn widened(destination: &crate::Destination) -> Result<crate::Network, String> {
+    let net = destination.network;
+    let Some(prefix) = net.prefix().checked_sub(1) else {
+        return Err("the network already covers every address".to_owned());
+    };
+    let (cap, floor) = match net.addr() {
+        IpAddr::V4(_) => (crate::pass::IPV4_CAP, crate::pass::IPV4_FLOOR),
+        IpAddr::V6(_) => (crate::pass::IPV6_CAP, crate::pass::IPV6_FLOOR),
+    };
+    if prefix < floor {
+        return Err(format!(
+            "/{prefix} is broader than /{floor}, the widest network a pass accepts"
+        ));
+    }
+    if prefix < cap && !destination.whole_network_approved {
+        return Err(format!(
+            "/{prefix} is broader than the /{cap} breadth cap and the destination has no whole_network_approved"
+        ));
+    }
+    if net.addr().is_ipv4() && net.prefix() == 31 {
+        return Err("a /30 does not treat its first and last addresses as hosts, so it would not only loosen".to_owned());
+    }
+    let base = match net.addr() {
+        IpAddr::V4(a) => {
+            let mask = u32::MAX << (32 - u32::from(prefix));
+            IpAddr::V4((u32::from(a) & mask).into())
+        }
+        IpAddr::V6(a) => {
+            let mask = u128::MAX << (128 - u32::from(prefix));
+            IpAddr::V6((u128::from(a) & mask).into())
+        }
+    };
+    crate::address::parse_network(&format!("{base}/{prefix}")).map_err(|e| e.to_string())
+}
+
 #[allow(clippy::too_many_lines)]
 fn strength_report(
     pass: &Pass,
@@ -635,8 +1067,23 @@ fn strength_report(
 
     #[derive(Clone)]
     enum Edit {
-        RemoveNames { index: usize },
-        AddPort { index: usize, port: u16 },
+        RemoveNames {
+            index: usize,
+        },
+        AddPort {
+            index: usize,
+            port: u16,
+        },
+        Widen {
+            index: usize,
+            network: crate::Network,
+        },
+        OtherTransport {
+            index: usize,
+            label: String,
+        },
+        ValidFrom(OffsetDateTime),
+        ValidUntil(OffsetDateTime),
     }
     struct Candidate {
         label: String,
@@ -667,6 +1114,9 @@ fn strength_report(
         }));
     }
     let mut candidates = Vec::new();
+    // Mutations that cannot be run: (label, changed term, reason). Reported as
+    // skipped, never as survived.
+    let mut skipped: Vec<(String, String, String)> = Vec::new();
     let mut candidate_overflow = false;
     for (index, destination) in pass.destinations.iter().enumerate() {
         if !destination.names.is_empty() {
@@ -726,6 +1176,121 @@ fn strength_report(
         if candidate_overflow {
             break;
         }
+        let kind = if destination.network.is_host() {
+            "address"
+        } else {
+            "network"
+        };
+        match widened(destination) {
+            Ok(network) => {
+                candidate_overflow = push_candidate(
+                    &mut candidates,
+                    Candidate {
+                        label: destination.label.clone(),
+                        changed_term: format!(
+                            "destination[{}].{kind}: widen {} to {network}",
+                            destination.label, destination.network
+                        ),
+                        edit: Edit::Widen { index, network },
+                    },
+                    MAX_MUTATIONS,
+                );
+            }
+            Err(reason) => skipped.push((
+                destination.label.clone(),
+                format!(
+                    "destination[{}].{kind}: widen by one bit",
+                    destination.label
+                ),
+                reason,
+            )),
+        }
+        if candidate_overflow {
+            break;
+        }
+        let other = match destination.protocol {
+            crate::Protocol::Tcp => crate::Protocol::Udp,
+            crate::Protocol::Udp => crate::Protocol::Tcp,
+        };
+        let extra = format!("{}-{other}", destination.label);
+        if pass.destinations.iter().any(|d| d.label == extra) {
+            skipped.push((
+                destination.label.clone(),
+                format!(
+                    "destination[{}].protocol: also allow {other}",
+                    destination.label
+                ),
+                format!("the added destination label `{extra}` is already used"),
+            ));
+        } else {
+            candidate_overflow = push_candidate(
+                &mut candidates,
+                Candidate {
+                    label: destination.label.clone(),
+                    changed_term: format!(
+                        "destination[{}].protocol: also allow {other}",
+                        destination.label
+                    ),
+                    edit: Edit::OtherTransport {
+                        index,
+                        label: extra,
+                    },
+                },
+                MAX_MUTATIONS,
+            );
+        }
+        if candidate_overflow {
+            break;
+        }
+    }
+    if !candidate_overflow {
+        let step = Duration::SECOND;
+        let window = [
+            (
+                "approval.valid_from: one second earlier",
+                pass.approval.valid_from.checked_sub(step),
+                true,
+            ),
+            (
+                "approval.valid_until: one second later",
+                pass.approval.valid_until.checked_add(step),
+                false,
+            ),
+        ];
+        for (term, moved, from) in window {
+            match moved.and_then(crate::decision::in_utc) {
+                Some(instant) => {
+                    candidate_overflow = push_candidate(
+                        &mut candidates,
+                        Candidate {
+                            label: "approval".to_owned(),
+                            changed_term: term.to_owned(),
+                            edit: if from {
+                                Edit::ValidFrom(instant)
+                            } else {
+                                Edit::ValidUntil(instant)
+                            },
+                        },
+                        MAX_MUTATIONS,
+                    );
+                }
+                None => skipped.push((
+                    "approval".to_owned(),
+                    term.to_owned(),
+                    "the moved instant is outside the years 0001 to 9999 in UTC".to_owned(),
+                )),
+            }
+            if candidate_overflow {
+                break;
+            }
+        }
+    }
+    for name in pass.ceilings.keys() {
+        skipped.push((
+            "ceilings".to_owned(),
+            format!("ceilings.{name}: raise"),
+            "a case cannot spend, so a ceiling change cannot change any case result".to_owned(),
+        ));
     }
     let mut evaluations = baseline.len();
     let mut reports = Vec::new();
@@ -743,6 +1308,18 @@ fn strength_report(
                 mutated.destinations[*index].ports = crate::PortSet::from_ranges(ranges)
                     .map_err(|error| format!("cannot apply adjacent port mutation: {error}"))?;
             }
+            Edit::Widen { index, network } => mutated.destinations[*index].network = *network,
+            Edit::OtherTransport { index, label } => {
+                let mut extra = mutated.destinations[*index].clone();
+                extra.protocol = match extra.protocol {
+                    crate::Protocol::Tcp => crate::Protocol::Udp,
+                    crate::Protocol::Udp => crate::Protocol::Tcp,
+                };
+                extra.label.clone_from(label);
+                mutated.destinations.push(extra);
+            }
+            Edit::ValidFrom(instant) => mutated.approval.valid_from = *instant,
+            Edit::ValidUntil(instant) => mutated.approval.valid_until = *instant,
         }
         let changed = evaluate_cases(&mutated, parsed);
         evaluations += changed.len();
@@ -758,7 +1335,17 @@ fn strength_report(
             "first_distinguishing_case": first,
         }));
     }
-    let truncated = candidate_overflow || reports.len() < candidates.len();
+    let tested = reports.len();
+    let truncated = candidate_overflow || tested < candidates.len();
+    for (label, changed_term, reason) in &skipped {
+        reports.push(serde_json::json!({
+            "label": label,
+            "changed_term": changed_term,
+            "status": "skipped",
+            "reason": reason,
+            "first_distinguishing_case": null,
+        }));
+    }
     let survivors = reports
         .iter()
         .filter(|row| row["status"] == "survived")
@@ -775,8 +1362,9 @@ fn strength_report(
         "baseline": if baseline_failed { "failed" } else { "passed" },
         "baseline_cases": baseline.len(),
         "baseline_mismatches": baseline.iter().filter(|row| row["match"] != true).count(),
-        "mutations_tested": reports.len(),
+        "mutations_tested": tested,
         "mutations_survived": survivors,
+        "mutations_skipped": skipped.len(),
         "evaluations": evaluations,
         "truncated": truncated,
         "mutations": reports,

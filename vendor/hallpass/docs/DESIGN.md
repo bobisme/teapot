@@ -146,6 +146,22 @@ reuses `permits_named` unchanged, so the two can never disagree. `spend`
 without a target stays, for callers that count something with no single
 destination; it can only be stricter to give one.
 
+A spend without a target that is allowed, or a preview that would allow
+it, has a warning that no destination was checked and that the owner can
+add `require_target_v1 = true`. Without the warning, a forgotten `--to`,
+or a wrapper that drops it, records a debit that nobody checked against
+scope, and nothing says so. A pass with the term refuses such a debit, so
+the warning follows from the decision and needs no second reading of the
+pass. The term stays opt-in. `init` writes it as a commented line, because
+an approval term is the owner's to write, and the template must not add a
+term the owner did not approve.
+
+The spend reply is a view of the decision, not of the ledger line. Every
+reply has the same keys, with null where a key does not apply, so a caller
+decodes one shape whatever the flags. The ledger line keeps its compact
+encoding, which omits absent values, because the chain hashes its exact
+bytes and existing ledgers must still verify.
+
 By default the ledger omits targets. Callers can opt into a debit receipt
 with checked targets and labels using `--record-target`. The command line reports a line it cannot read as a JSON error
 object when `--format json` is on it, because a caller that reads JSON and
@@ -197,11 +213,23 @@ tool that pinned the old digest, which is the point.
 - **Notes are operator text** and end up on terminals. A note is one line
   without control characters; since 0.2 a new note may also not contain
   the Unicode line and paragraph separators or bidirectional controls
-  (which can make text display as something else, as in "Trojan Source").
-  Reading keeps the 0.1 rule, so a ledger written by 0.1 stays readable.
-  Text output escapes every such character as `\u{...}` (and `\` as `\\`,
-  so an escape cannot be faked); JSON keeps the exact text, as JSON
-  escaping already makes it one line.
+  (which can make text display as something else, as in "Trojan Source"),
+  and after 0.2.0 no other Unicode format character either (zero-width and
+  tag characters, the soft hyphen, the byte order mark: invisible, so two
+  texts that differ look the same). Nor may it contain another
+  default-ignorable character (the combining grapheme joiner, the
+  variation selectors, the Hangul fillers) or a space other than the
+  ASCII space (the no-break, em and ideographic spaces, which look like a
+  plain space). New caller references and reasons follow the same rule,
+  and so do pass text fields and `approval-id`. A pass file refuses them
+  anywhere, comments included, with every control character but a tab
+  and a line end: the owner approves every byte. The tables are written by
+  hand from Unicode 16.0, with no dependency, and a test pins them to
+  lists taken from Python's `unicodedata` and `DerivedCoreProperties.txt`. Reading keeps the earlier, looser rules (for
+  notes the 0.1 rule), so an older ledger stays readable. Text output escapes every such
+  character as `\u{...}` (and `\` as `\\`, so an escape cannot be
+  faked), and a quoted value also escapes its quotes, once; JSON keeps the
+  exact text, as JSON escaping already makes it one line.
 - **Edits**: the spent amount of a counter is the sum over all entries with
   that name, whatever their digest. Raising a total takes effect; no edit
   resets the count. Changing the pass `id` makes the ledger foreign and is
@@ -237,9 +265,15 @@ witness catches them.
   witness follows it (warning). If the ledger was copied, the first copy
   spent from wins and the other becomes `ledger-changed`, so two copies can
   never both be spent from. Two pass files with the same id and separate
-  ledgers are noticed the same way, and a second pass reusing an id without
-  a ledger is `ledger-missing`; the message names where the other ledger
-  is and says to give one pass its own id.
+  ledgers are noticed the same way. A second pass reusing an id without a
+  ledger is `ledger-elsewhere` when the ledger where the witness last saw
+  it is intact (opened under the usual rules, fully verified, ending with
+  the witnessed line), else `ledger-missing`. The first is the common
+  case of an amended approval saved as a new file: the message names the
+  live ledger and its pass file, says to replace that file's content with
+  the revision, and `adopt` refuses, since adopting would fork the
+  history. A ledger that cannot be verified there falls back to
+  `ledger-missing`, so the path in the witness never decides a count.
 - **Order of writes**: ledger first (appended and synced), witness second
   (written aside, synced, renamed, directory synced). A crash between the
   two leaves the witness one line behind, which the rule above accepts: no
@@ -254,13 +288,25 @@ witness catches them.
   that order, so they cannot deadlock. The witness lock serializes writers
   of the same id across different ledgers (copies), which the ledger lock
   alone cannot. Readers take only a shared ledger lock and read the
-  witness, which is replaced atomically by rename.
+  witness, which is replaced atomically by rename. A reader holds the lock
+  only while it reads. The audits with `--allowed-signers` read each signed
+  revision's archived bytes, record and signature into memory under the
+  lock (a pass is at most 1 MiB, a signature at most 64 KiB), release it,
+  and only then run `ssh-keygen`, once per digest (and once more for each
+  further `--principal` until one verifies). Before, they ran it under
+  the lock, so every spend on the pass waited for it. `ssh-keygen` gets
+  copies of those bytes and of the trusted signers file, read once, in a
+  private temporary directory, so it verifies exactly what the audit read
+  and reports; a file swapped out and back meanwhile changes nothing.
 - **A ledger without a witness** (a pass brought from another machine or
   user, or a ledger from 0.1) is accepted with a warning, and `spend`
   records a witness for it, even when the spend is then refused. Refusing
   would make a legitimate move impossible; the warning says that until a
   witness exists, a loss would go unnoticed. `hallpass adopt` records the
-  same acknowledgment explicitly in the ledger.
+  same acknowledgment explicitly in the ledger. A guarded spend
+  (`--require-new-ref`) on a nonempty ledger records no witness: it cannot
+  show that a reference is new in a ledger that may be a partial copy, so
+  it refuses and names `adopt`, after which it checks references again.
 - **Adoption** (`hallpass adopt FILE --reason TEXT`) is the one way past
   `ledger-missing` and `ledger-changed`. It writes an `adopt` line into the
   chain with the reason, the pass digest and the witness's previous record,
@@ -273,7 +319,20 @@ witness catches them.
   owner's, and more budget is a raised ceiling in the pass or a new pass.
   Adopting twice carries nothing the second time (the totals already
   include the first carry), so a retry after a failed witness write does
-  not double-count.
+  not double-count. A carry keeps totals, not caller references: an
+  adoption that records a previous witness of at least one line, or
+  carries anything, accepted a ledger without lines hallpass had recorded,
+  so the reference guard stays inconclusive on that ledger until the
+  operator records, in a reference reconciliation line, which references
+  may be in the lost lines (from the run records, with a reason): then
+  listed references are duplicates and others are checked again. Only an
+  explicit list in the ledger lets a reference that may be lost pass as
+  new, and a later loss makes references inconclusive again. An adoption
+  without a witness appends to the ledger as it stands and loses no
+  reference. The existing `witness` and `carried` fields tell the two
+  apart, so telling them apart needed no new field. The reconciliation
+  is a new kind of line, which an older hallpass refuses as damage rather
+  than skipping.
 - **State directory failures**: `spend` and `adopt` fail closed
   (`witness-unavailable`) when there is no state directory (neither
   `XDG_STATE_HOME` nor `HOME` is an absolute path), it cannot be created,
@@ -304,13 +363,58 @@ witness catches them.
   the approval. A ledger readable or writable by group or others is refused.
 - `init` creates with `O_EXCL` and mode 0600 and never overwrites, not even
   through a dangling link.
+- One function reads a pass file, for every command and the library. The
+  bytes it returns are the ones parsed and the ones digested. After reading
+  it `fstat`s the open file. If the modification time is less than 0.25 s
+  old, it waits until 0.25 s after that time, reads the open file again, and
+  requires the same bytes, size and modification time, or the pass is
+  `invalid-pass`. A save in place truncates the file and writes it in
+  pieces, and a prefix that ends at a line boundary can be a valid pass
+  that grants more than the whole (the evaluator's 4 KiB writes, one of
+  them ending just before the last `names` line). Editors and tools
+  normally pause microseconds between writes, and Linux throttles a writer
+  for at most 200 ms at a time, so 0.25 s leaves a margin and keeps the
+  delay short. Only a command that reads the pass within 0.25 s of a write
+  waits. A modification time
+  with no fraction of a second may be a whole-second file system's
+  rounding, so 2 s is added to it. The second read uses the open file: a
+  pass replaced by `mv` meanwhile is read as it was when it was opened.
+  The status-change time is not used: `chmod` and `mv` change it without
+  changing the bytes.
+- The directory that holds the pass, the ledger and the lock is checked
+  for write by group or others without the sticky bit, because the file
+  modes do not stop a `rename` into such a directory. The attack that
+  matters is not a stranger's file, which the owner check refuses: it is
+  the operator's own older revision (`eng.pass.toml.old`, a backup, an
+  archived copy) moved over the current pass by another user. It has the
+  right owner, mode 0600 and the same id, and the ledger beside it matches,
+  so an unpinned spend would run under an older, wider approval. The same
+  user can unlink the pass and ledger or take the lock file. So a directory
+  that any user can write, without the sticky bit, fails closed: `spend`,
+  `adopt` and `reconcile-references` are refused (`shared-directory`, fix
+  `chmod o-w DIR` or `chmod +t DIR`) and the read-only commands warn. This
+  is a compatibility change. A directory only the group can write is a
+  warning, not a refusal: team directories under umask 002 are common, and
+  the group is usually the team. Group write is warned about whatever the
+  group's members, as for the pass file, because a group of one cannot be
+  told from a larger one cheaply. The state directory is held to a stricter
+  rule: it is refused unless mode 0700 (see The witness). Parent
+  directories are not checked.
+- A pass whose last byte is not a newline is refused. A cut inside a line
+  can still parse and change the approval (`ports = 443` read as
+  `ports = 44`). TOML does not require the newline, so a pass saved by an
+  editor set not to add one is refused until the newline is added.
+- Rejected: a file lease, which tells whether any process has the file
+  open for writing, but needs the file's owner and a signal handler, which
+  needs `unsafe` code.
 
 ## The test clock
 
-`HALLPASS_UNSAFE_TEST_CLOCK=<RFC 3339>` sets "now" for `status`, `permits`
-and `spend`. It is honoured only by debug builds (`cargo build`, `cargo
-test`) and by builds with the `test-clock` feature; a release build prints
-that it ignores the variable and uses the real clock. When it is honoured,
+`HALLPASS_UNSAFE_TEST_CLOCK=<RFC 3339>` sets "now" for the commands that
+read the clock, which [spec.md](spec.md#test-clock) lists. It is honoured
+only by debug builds (`cargo build`, `cargo test`) and by builds with the
+`test-clock` feature; a release build prints that it ignores the variable
+and uses the real clock. When it is honoured,
 every command prints a warning on standard error and the JSON output says
 `"test_clock": true`. The name says what it is, so nobody sets it by
 accident. To run the integration tests against a release build use
@@ -360,6 +464,16 @@ No locking crate: the standard library has file locks.
   could be edited undetected until the next spend updates the witness.
 - **Locks are advisory and local.** `flock` does not work reliably on some
   network file systems. Keep the pass on a local disk.
+- **A pass saved in place.** A save that truncates the pass and writes it
+  in pieces leaves a prefix on disk, and the prefix can be a valid pass
+  that grants more. hallpass reads a pass modified in the last 0.25 s again
+  0.25 s after the modification and refuses it if anything changed, and it
+  refuses a last line without a newline. A save that pauses for more than
+  0.25 s part-way, or a writer that sets the modification time back, can
+  still be read part-way. Replace a pass by writing the new version in the
+  same directory, `chmod 600`, then `mv` over the old file; a tool that
+  spends while the owner may change the pass should pin the digest
+  (`--digest`, `expect_digest`).
 - **The window uses the caller's clock.** Changing the system clock moves
   the window. CLI spends sample time after preparatory witness writes under the writer locks;
   status, permits and previews sample after verifying their evidence. A
@@ -396,11 +510,198 @@ require usable witness evidence.
 Ledger decisions scan the complete chain line by line, hashing the original
 bytes. Summary reads retain totals, the tail, and the requested witnessed
 prefix instead of retaining every event or line hash. Retained memory therefore
-depends on counter names and the largest line, while each decision still takes
+depends on counter names, the largest line and at most 16 recorded targets
+already checked, while each decision still takes
 linear time in the number of ledger lines. Full-history reads retain events for
 listing. A separately retained checkpoint commits to an exact prefix but does
 not establish who approved it or authenticate a checkpoint rewritten alongside
 the ledger.
+
+### Cost per call
+
+Every `permits`, `status`, `spend` and spend preview verifies the whole ledger
+once: it reads every byte, hashes every line, checks each `seq` and `prev`,
+and decodes and validates every record. No call verifies twice. A line in the
+spelling hallpass writes is read directly (`src/ledger/written.rs`): keys in
+hallpass's order, no spaces, and strings whose only escapes are `\"` and
+`\\`. Every spend and debit line that hallpass writes has this spelling,
+whatever its note, caller reference or names say, because that text has no
+control characters. Any other spelling (an adoption, or a line that another
+program wrote) goes to `serde_json`. Both accept the same lines with the same
+values, and property tests compare them.
+
+`cargo test --release --test ledger_scale -- --ignored --nocapture` measures
+this with two mixes of lines:
+
+- **Plain** (about 300 bytes a line): half legacy spends, a quarter debits
+  and a quarter debits with a caller reference and a recorded target, with
+  whole-second times.
+- **Receipts** (about 490 bytes a line): every line is a debit of two
+  counters with a note, a caller reference and a recorded target with a
+  request name, as `spend --caller-ref REF --record-target --note NOTE`
+  writes it with the real clock, so times have fractions of a second. One
+  note in four has non-ASCII text and one in eight has quotation marks. The
+  test checks that its lines are, byte for byte, the lines that real spends
+  write.
+
+The numbers below are medians of three runs, alternating before and after
+bn-iyn, on a loaded 32-core AMD Threadripper 9970X with SHA extensions. The
+ledger is on tmpfs, so the sync after each append costs nothing here. These
+are not the figures for a real disk: see "On a real disk" below, where a
+spend costs about 15 ms more.
+
+In milliseconds per call, all on tmpfs. `permits` and `spend` call the library; CLI `spend`
+starts the binary for each call. For the receipts mix, both spends record a
+receipt with `--require-new-ref`. The last column is spends a second from 16
+threads together.
+
+| Mix | Ledger lines | Size | Read and hash | `permits` | `spend` | CLI `spend` | 16 spenders |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| plain | 1,000 | 0.3 MB | 0.17 | 0.44 → 0.36 | 0.48 → 0.40 | 1.4 → 1.3 | 1,360 → 1,580 |
+| plain | 10,000 | 3.0 MB | 1.7 | 4.2 → 3.3 | 4.2 → 3.2 | 6.5 → 4.7 | 194 → 247 |
+| plain | 100,000 | 30 MB | 18.7 | 43 → 36 | 42 → 34 | 46 → 37 | 23 → 28 |
+| receipts | 1,000 | 0.5 MB | 0.25 | 0.99 → 0.57 | 1.06 → 0.63 | 2.2 → 1.5 | 707 → 1,090 |
+| receipts | 10,000 | 4.9 MB | 2.7 | 10.2 → 5.8 | 9.9 → 5.9 | 12.1 → 7.4 | 92 → 159 |
+| receipts | 100,000 | 49 MB | 30.0 | 100 → 60 | 102 → 63 | 102 → 63 | 10 → 16 |
+
+`permits`, `status` and `receipt` cost the same. Before bn-2n0, a plain call
+at 100,000 lines took about 150 ms (tmpfs).
+
+**On a real disk.** A spend appends one line and then syncs it (fsync), and
+the sync dominates. The figures below were measured on 2026-11-23 with a
+release build of the CLI, on the ext4 home disk (an NVMe drive, `/dev/nvme1n1p1`,
+not tmpfs), with `XDG_STATE_HOME` on the same disk. The machine was loaded
+by other builds (load average 26 to 41 on 64 CPUs), and the disk was shared.
+Ledgers of 10,000 and 100,000 lines were synthesized (one line of about 430
+bytes each, 4.3 MB and 43 MB, the receipts style) and adopted. Each row is
+three runs, shown as the lowest and highest of the three medians. Each run
+times 30 `permits` calls, 40 plain `spend` calls and 40 guarded spends
+(`--caller-ref REF --require-new-ref`), then 100 more guarded spends in a
+row from one process, then 8 processes with 25 guarded spends each. All are
+CLI calls. Times are in milliseconds, throughputs in spends a second.
+
+| Ledger lines | `permits` | `spend` | guarded `spend` | 1 process | 8 processes | 8 processes, p50 | 8 processes, p99 |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 (small) | 0.7 to 0.8 | 14.2 to 15.4 | 15.2 to 15.8 | 62 to 66 | 62 to 71 | 110 to 116 | 127 to 489 |
+| 10,000 | 6.0 to 18.5 | 20.7 to 22.2 | 21.7 to 21.8 | 44 to 49 | 40 to 51 | 148 to 171 | 239 to 602 |
+| 100,000 | 47 to 48 | 64 to 72 | 71 to 81 | 11 to 15 | 12 to 13 | 573 to 621 | 906 to 1,560 |
+
+Read-only calls match the tmpfs figures (one run of `permits` at 10,000 lines
+read 18.5 ms because of the load; the other two read 6 ms). A spend costs
+about 15 ms more than a read: the sync. The sync time varies with what else
+the disk is doing. The best spend took 13 to 15 ms in every run, and a
+second set of runs on the same ledger, made while the disk was busy, gave 24
+to 30 ms. So plan for about 15 ms a spend, and 30 ms on a busy disk: one
+process does about 60 spends a second at best, and 35 to 40 on a busy disk.
+In one run of 3,000 guarded spends in a row on a small ledger (the
+evaluator's `perf.py real 3000`, same disk, loaded), the total was 74.8 s,
+which is 40 spends a second (25 ms a spend). Spends on one pass run one at a
+time, so 8 processes get the same total as one (40 to 70 a second on a small
+ledger), and each waits for the other seven: the p50 is about 8 times the
+cost of one spend.
+
+"Read and hash" is the floor for a call that checks every byte: it reads the
+ledger and hashes each line, and decodes nothing. It costs about 0.6 ms a
+MB. Before bn-iyn, a line with a string that had a non-ASCII character, a
+quotation mark or a backslash (in a note, for example) went to `serde_json`,
+and such a line cost about 1.6 times as much. At 29,533 receipt lines (15
+MB), a CLI call took about 40 ms when every note had a non-ASCII character
+and about 25 ms when every note was ASCII. Both now take about 19 to 21 ms.
+In a profile of the ASCII case before bn-iyn, SHA-256 took about 25% of a
+call, finding the end of each string and checking its UTF-8 one string at a
+time about 22%, the other validation (the set of charged counters, the note
+and reference checks, parsing the digest and the time) about 18%, and memory
+allocation about 8%. Now reading and hashing (with one UTF-8 check a line)
+are about 45% of a call, reading the fields about 16%, validation about 15%
+and allocation about 10%.
+
+**Practical size.** The cost follows the size of the ledger more than its
+number of lines: a call costs about 1.2 ms per MB, that is about 0.35 µs per
+plain line and about 0.6 µs per receipt line. A CLI call adds about 0.7 ms
+to start the process and load the pass. Up to 10,000 lines, a read-only call takes a
+few milliseconds, and a spend about 20 ms on the ext4 disk. At 100,000 receipt lines (49 MB), a call takes about 60
+ms. Spends hold both locks while they verify, so the spends on one pass run
+one at a time: on tmpfs, all callers together sustain about 16 spends a
+second at that size, and on the ext4 disk about 12 (see "On a real disk"). Cost grows linearly: 1,000,000 receipt lines would take about 0.6 s
+per call. Keep the ledger of one pass below about 100,000 lines and 50 MB.
+
+**Waiting for the lock.** With no `--lock-timeout-ms`, a spend that finds
+the writer lock busy takes the blocking `flock`, so the kernel queues the
+waiters and wakes them, and no waiter is starved. The notice after about 2
+seconds comes from a helper thread with a timer; it never touches the lock.
+With `--lock-timeout-ms`, a spend polls with short sleeps (50 µs to 5 ms)
+until the limit, because a blocked `flock` cannot be cancelled: a helper that
+gave up at the limit could still take the lock afterwards. Pollers are not
+queued, so under heavy contention a bounded wait is not fair, and one waiter
+can lose many races in a row. Before bn-mti the CLI always polled, even with
+no limit, because it always set the notice callback.
+
+A read (`permits`, `status`, `ledger`, an audit) takes a shared lock on the
+ledger in the same way: blocking without `--lock-timeout-ms`, polling with
+it, and with the same notice after about 2 seconds. Readers do not wait for
+one another, only for a writer. The library's reads have no request to
+carry the limit, so `with_lock_wait` keeps it in a thread-local scope for
+the duration of the call. Each wait takes the time it waited from that one
+budget, so a command that takes several locks (`compare-backups`) waits no
+longer in total than its limit.
+
+Latency of one CLI `spend`, with 8 writer processes each making 50 spends
+against one pass (an earlier run on the same ext4 home disk, not repeated
+here; a release build, receipts-style lines; the script is the evaluator's
+`race.py`). For the current blocking-lock numbers, see the table above: at
+100,000 lines the p50 is about 0.6 s and the total about 12 spends a second.
+
+| Ledger lines | Waiting | p50 | p99 | max | Spends a second |
+|---:|---|---:|---:|---:|---:|
+| 10,000 | polling every 20 ms (before) | 14 ms | 1,117 ms | 1,679 ms | 72 |
+| 10,000 | blocking lock (now) | 106 ms | 125 ms | 131 ms | 74 |
+| 100,000 | polling every 20 ms (before) | 61 ms | 3,742 ms | 5,767 ms | 17 |
+| 100,000 | blocking lock (now) | 497 ms | 593 ms | 602 ms | 16 |
+
+Throughput is the same: one spend at a time. What changed is who waits. With
+polling, a lucky process spent many times in a row and the others waited
+seconds. Now the waits are even, and each is about (writers x cost of one
+call): at 100,000 lines, 8 x 63 ms is about 500 ms.
+
+**Choosing `--lock-timeout-ms`.** Set it above the expected wait, which is
+(writers on this pass x cost of one call) with a margin of several times
+that. For 8 writers at 100,000 lines that wait is about 0.6 s (measured p50
+0.57 to 0.62 s, p99 0.9 to 1.6 s on the ext4 disk), so 5,000 ms is safe. Because a bounded wait polls, its worst case is longer than the
+figure above, so a limit close to the typical wait can give a spurious
+`lock-timeout`; nothing is recorded when it does, and the caller can run the
+command again. If every writer can wait, leave the limit off: that is the
+fair path.
+
+**Batch with `--n`.** The cost depends on the number of lines, not on the
+amounts. A caller that counts every request at a high rate should spend once
+per group: `hallpass spend PASS requests --n 50` (or `--charge requests=50
+--charge bytes=N`) immediately before the first send of the group records one
+line for the group. A recorded spend is final, so a group that stops early
+still counts its unsent part. Batching can count more than was sent, never
+less. Choose the group size so that the ledger stays below about 100,000
+lines for the whole engagement. For example, 10,000,000 requests in groups of
+100 make 100,000 lines.
+
+**Incremental verification was considered and not adopted.** To skip the
+prefix that an earlier call verified, a call must know that the prefix has
+not changed since. There are two ways, and neither is worth its cost:
+
+- Trust file metadata (size, inode, change time). The cost per call would be
+  flat. But a changed middle line would be found only when the metadata
+  shows a change, or by a full verification. A write that does not change the
+  metadata (storage damage, or a raw device write) would go unnoticed on
+  every call. That moves detection from every call to fewer calls.
+- Keep a digest of the verified prefix and its totals, for example beside the
+  witness. Detection stays on every call, because the call still hashes every
+  byte, so this saves only the decoding. The "read and hash" column shows the
+  most it can save: about half of a call. In exchange, ceiling decisions would
+  depend on a cached copy of the totals in the state directory instead of the
+  ledger. A later release that tightens a validation rule would also not
+  check the cached prefix again.
+
+Batching reduces the number of lines, and so every cost, by the group size.
+If larger ledgers become necessary, revisit the prefix digest: it is the
+design that keeps detection on every call.
 
 ### Recorded spends are final
 

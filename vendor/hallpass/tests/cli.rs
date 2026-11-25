@@ -103,6 +103,7 @@ fn hallpass() -> Command {
     command
         .env_remove(CLOCK)
         .env_remove("FORMAT")
+        .env_remove("HALLPASS_FORMAT")
         .env("HOME", &home)
         .env("XDG_STATE_HOME", home.join("state"));
     command
@@ -547,9 +548,14 @@ fn spend_until_ceiling_reached() {
     );
     assert_eq!(out["seq"], 1);
     assert_eq!(
-        out["warnings"],
-        serde_json::json!([]),
-        "a first spend has nothing to warn about"
+        out["warnings"].as_array().map(Vec::len),
+        Some(1),
+        "a first spend warns only that it checked no destination: {out}"
+    );
+    assert!(
+        out["warnings"][0]
+            .as_str()
+            .is_some_and(|w| w.starts_with("no destination was checked"))
     );
     assert_eq!(spend(&file, "calls", NOW).0, 0);
     assert_eq!(spend(&file, "calls", NOW).0, 0);
@@ -856,7 +862,7 @@ fn spend_fails_closed_on_corrupt_ledger() {
                 .into_iter()
                 .chain(b"{\"seq\":2}\n".iter().copied())
                 .collect(),
-            "complete ledger entry",
+            "complete spend record",
         ),
     ] {
         fs::write(&ledger, &damaged).expect("damage");
@@ -1020,7 +1026,7 @@ fn ledger_lists_entries_and_totals() {
     let stdout = String::from_utf8_lossy(&text.stdout);
     assert!(stdout.contains("matrix run 1"), "{stdout}");
     assert!(
-        stdout.contains("3 line(s) after the header, chain verified, the witness matches"),
+        stdout.contains("logical entries after the header: 3; chain verified, the witness matches"),
         "{stdout}"
     );
     assert!(stdout.contains(&digest[..19]), "{stdout}");
@@ -1134,7 +1140,12 @@ fn deleting_the_ledger_does_not_reset_the_count() {
         );
         let message = out["error"]["message"].as_str().expect("message");
         assert!(message.contains("spent: calls 4"), "{message}");
-        assert!(message.contains("hallpass adopt"), "{message}");
+        // Only commands that write advise adoption; reads never do.
+        assert_eq!(
+            message.contains("hallpass adopt"),
+            matches!(args[0], "spend" | "status"),
+            "{message}"
+        );
     }
     let text = run(&["status", s(&file)], Some(NOW));
     assert_eq!(code(&text), 1);
@@ -1232,9 +1243,17 @@ fn a_pass_moved_without_its_ledger_is_refused_and_with_it_accepted() {
     let moved = case.path("archive/p.toml");
     fs::rename(&file, &moved).expect("move pass");
     let (rc, out) = spend(&moved, "calls", NOW);
-    assert_eq!((rc, error_code(&out)), (1, Some("ledger-missing")), "{out}");
+    // The ledger is intact where the witness saw it, so it is not lost.
+    assert_eq!(
+        (rc, error_code(&out)),
+        (1, Some("ledger-elsewhere")),
+        "{out}"
+    );
     let message = out["error"]["message"].as_str().expect("m");
-    assert!(message.contains("last seen at"), "{message}");
+    assert!(
+        message.contains("No pass file is beside the live ledger"),
+        "{message}"
+    );
     assert!(message.contains("p.toml.ledger"), "{message}");
     fs::rename(
         case.path("p.toml.ledger"),
@@ -1247,7 +1266,9 @@ fn a_pass_moved_without_its_ledger_is_refused_and_with_it_accepted() {
     let warning = out["warnings"][0].as_str().expect("warning");
     assert!(warning.contains("moved or copied"), "{warning}");
     let (_, out) = spend(&moved, "calls", NOW);
-    assert_eq!(out["warnings"].as_array().map(Vec::len), Some(0));
+    // Only the warning about the missing --to remains.
+    assert_eq!(out["warnings"].as_array().map(Vec::len), Some(1));
+    assert!(!out["warnings"].to_string().contains("moved or copied"));
 }
 
 #[test]
@@ -1477,7 +1498,7 @@ fn discover_every_command_from_machine_help() {
             human.contains("Examples") && human.contains("Agent workflow"),
             "{name}"
         );
-        assert!(!human.contains("--json"), "{name}");
+        assert!(human.contains("--json"), "{name}");
     }
     assert_eq!(json(&["help", "cases"], None).1["topic"], "test-pass");
     assert_eq!(json(&["help", "missing-command"], None).0, 1);
@@ -1492,10 +1513,10 @@ fn format_selection_covers_meta_errors_and_literal_arguments() {
         vec!["--version", "--json"],
         vec!["--json", "version"],
         vec!["version", "--json"],
-        vec!["--format", "text", "version", "--json"],
+        vec!["--format", "json", "version", "--json"],
     ] {
         let out = hallpass()
-            .env("FORMAT", "invalid")
+            .env("HALLPASS_FORMAT", "invalid")
             .args(args)
             .output()
             .expect("version");
@@ -1506,7 +1527,7 @@ fn format_selection_covers_meta_errors_and_literal_arguments() {
         );
     }
     let out = hallpass()
-        .env("FORMAT", "json")
+        .env("HALLPASS_FORMAT", "json")
         .args(["version", "--format=pretty"])
         .output()
         .expect("pretty");
@@ -1525,7 +1546,7 @@ fn format_selection_covers_meta_errors_and_literal_arguments() {
         vec!["--format", "--json", "spend"],
     ] {
         let out = hallpass()
-            .env("FORMAT", "json")
+            .env("HALLPASS_FORMAT", "json")
             .args(args)
             .output()
             .expect("usage");
@@ -1548,7 +1569,7 @@ fn format_selection_covers_meta_errors_and_literal_arguments() {
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("OK"));
     let out = hallpass()
-        .env("FORMAT", "json")
+        .env("HALLPASS_FORMAT", "json")
         .current_dir(case.dir.path())
         .args(["check", "--", "--json"])
         .output()
@@ -1589,12 +1610,12 @@ fn usage_errors_are_json_when_json_was_asked_for() {
         assert_ne!(out["error"]["message"], "", "{args:?}");
         assert_eq!(out["warnings"], serde_json::json!([]));
     }
-    // The other spelling of the option, and the text on standard error.
+    // The other spelling of the option; nothing on standard error.
     let output = run(&["--format=json", "spend"], None);
     assert_eq!(code(&output), 1);
     let out: Value = serde_json::from_slice(&output.stdout).expect("json");
     assert_eq!(out["error"]["code"], "usage");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Usage:"));
+    assert_eq!(output.stderr, b"");
     // Text mode prints nothing on standard output.
     let output = run(&["spend"], None);
     assert_eq!(output.stdout, b"");
@@ -1941,12 +1962,16 @@ fn caller_kit_consumes_genuine_production_decisions() {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/conformance/check.py");
     assert!(
         Command::new("python3")
+            .arg("-B")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
             .arg(&script)
             .status()
             .expect("run offline client corpus")
             .success()
     );
     let mut reference = Command::new("python3")
+        .arg("-B")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
         .arg(script)
         .arg("--stdin-cases")
         .stdin(Stdio::piped())
@@ -2170,7 +2195,7 @@ fn charged_unit_preview_and_receipt_bind_every_target_in_order() {
             .iter()
             .any(|w| {
                 w.as_str()
-                    .is_some_and(|w| w.contains("precedes the last ledger entry"))
+                    .is_some_and(|w| w.contains("the latest time recorded in the ledger"))
             })
     );
     assert_eq!(fs::read(&ledger).expect("unchanged ledger"), bytes_before);
@@ -2188,7 +2213,7 @@ fn status_warns_on_strict_clock_rollback_for_each_event_kind() {
             .iter()
             .any(|w| {
                 w.as_str()
-                    .is_some_and(|s| s.contains("precedes the last ledger entry"))
+                    .is_some_and(|s| s.contains("the latest time recorded in the ledger"))
             })
     };
     assert_eq!(spend(&file, "calls", NOW).0, 0);

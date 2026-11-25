@@ -5,7 +5,7 @@
 # Creates a new temporary directory, prints it, and leaves it in place.
 set -eu
 
-REV=44f749ac158e8378705bab80d855ed0a1f634a54
+REV=7c06ea837ab6aa98858dc18e4be1fbaf6f3e85ff
 here=$(cd "$(dirname "$0")" && pwd)
 
 if [ $# -ne 1 ]; then

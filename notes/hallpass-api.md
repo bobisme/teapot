@@ -1,10 +1,10 @@
 # hallpass API that teapot depends on
 
-Pinned revision: `44f749ac158e8378705bab80d855ed0a1f634a54` ("Close ten reviewed and integrated Hallpass improvements", 2026-11-22), version 0.2.0, `MIT OR Apache-2.0`, Unix only. First read on 2026-11-19 at `df90119` (version 0.1.0); refreshed on 2026-11-22 by bn-rf42 for the caller references on spends (`SpendChargesRequest.caller_ref`, `docs/EVIDENCE.md`) that bn-6e58 needs. bn-6e58 calls `spend_charges` and `evidence::lookup_receipt`. "Changes at 0.2.0" below lists what moved for the surface teapot uses. `spikes/hallpass-pin` builds against it on Rust 1.100.0 and has ten tests for the points below. hallpass declares no `rust-version`; edition 2024.
+Pinned revision: `7c06ea837ab6aa98858dc18e4be1fbaf6f3e85ff` ("Report atomic batch ceiling refusals truthfully", 2026-11-25), version 0.2.0, `MIT OR Apache-2.0`, Unix only. First read on 2026-11-19 at `df90119` (version 0.1.0); refreshed on 2026-11-22 by bn-rf42 for caller references, then on 2026-11-25 by bn-34h6 for atomic multi-reference batches. Teapot calls `spend_charges` and `evidence::lookup_receipt`; its `Spender` now also exposes `spend_charges_batch` for the dependent compound-job integration. "Changes at 0.2.0" and "Atomic batches at 7c06ea8" below list what moved for the surface teapot uses. `spikes/hallpass-pin` builds against the original 0.2.0 surface on Rust 1.100.0 and has ten tests for those points. hallpass declares no `rust-version`; edition 2024.
 
 Dependency: `hallpass = { path = "vendor/hallpass", default-features = false }` in the root `[workspace.dependencies]`; `crates/teapot-engine` uses `hallpass.workspace = true`. `vendor/hallpass` is a read-only snapshot of the pinned revision (`vendor/README.md`; one appended `[workspace]` table in its `Cargo.toml`, checked by `vendor/verify-hallpass.sh`), excluded from the workspace members, so `just check` does not format or lint it. The `cli` feature (default) is only clap and the binary, so turning it off drops clap. Library dependencies: `rustix` (new in 0.2.0: `geteuid` for the pass owner check, `accessat`), `serde`, `serde_json`, `sha2`, `thiserror`, `time`, `toml`. hallpass re-exports `time`; the `time::macros` need `time` as a direct dependency of the caller, so teapot should depend on `time` itself.
 
-hallpass has no git remote and is not on crates.io, hence the snapshot (decided 2026-11-19). When it has a remote, bone bn-2pp "Replace vendored hallpass with a pinned git or crates.io dependency" swaps the path for a pinned git dependency and removes `vendor/`. `tests/hallpass_vendored.rs` in the engine proves the dependency links.
+hallpass has a GitHub `origin` but this pinned local revision was not pushed by bn-34h6, and hallpass is not on crates.io. Teapot therefore keeps the snapshot. Once the revision is published and reviewed, bone bn-2pp "Replace vendored hallpass with a pinned git or crates.io dependency" swaps the path for a pinned git dependency and removes `vendor/`. `tests/hallpass_vendored.rs` in the engine proves the dependency links.
 
 ## Surface
 
@@ -19,6 +19,7 @@ hallpass has no git remote and is not on crates.io, hence the snapshot (decided 
 | `Pass::check_window(now, needed) -> Result<(), Refusal>`, `Pass::window_at(now) -> WindowState` | Window and revocation only |
 | `Pass::destination_for(ip, port, protocol)` | Matching destination; ignores window and names |
 | `spend(path, &SpendRequest, now) -> Result<SpendOutcome, Error>`, `spend_in(.., &StateDir)` | Locks, re-reads the pass, verifies the whole ledger and its witness, syncs. `SpendRequest` is `#[non_exhaustive]` since 0.2.0: build it with `SpendRequest::new(counter, amount)` (amount 1..=MAX_CEILING), then set `note`, `expect_digest`, `needed`; teapot leaves `lock_timeout` (`None`: wait for the locks, as before), `target`, `name` and `additional_targets` (none: a block pays for requests the gate checks one by one) at their defaults. A refusal comes back in `SpendOutcome.refusal`, nothing recorded; anything that prevents a sure decision is an `Err`. `spend` finds the witness directory from `XDG_STATE_HOME` or `HOME`; tests use `spend_in` with a temporary `StateDir` |
+| `spend_charges_batch(path, &SpendChargesBatchRequest, now)`, `_in`, `_with_clock_in` | Atomically decides 1 to `MAX_DEBIT_BATCH_UNITS` (1024) distinct referenced units under one witness/ledger lock. Each unit is a `SpendChargesRequest` with one charge of amount 1 on the common counter, `require_new_ref = true`, and zero or one target (retained when present). A refusal names the one-based `refused_unit` and commits none. A ceiling refusal separately reports actual pre-batch spend, full-batch projection and zero committed units. Success returns one `SpendChargesBatchUnitOutcome` per unit with its own logical sequence and ordinary receipt. One synced `debit-batch` JSON line contains the whole batch, so a short append is invalid rather than a paid prefix; after a synced-line/witness failure, reconcile each caller reference in the verified ledger. |
 | `Pass` fields | `id`, `name`, `approval` (`owner`, `reference`, `operator`, `valid_from`, `valid_until`, `revoked`, `revoked_reason`), `destinations`, `ceilings`. `Pass`, `Destination`, `Approval` and `RefusalCode` are `#[non_exhaustive]`: they cannot be built outside hallpass except by `Pass::parse(text)`, and a `match` on `RefusalCode` needs a wildcard arm |
 
 ### State directory for embedded engines
@@ -108,9 +109,28 @@ results (`tests/fixtures/hallpass-df90119/`).
   `LockTimeout` (the last only with a `lock_timeout`, which teapot does not
   set). `stamp` no longer panics outside the years 1 to 9999 in UTC.
 
+## Atomic batches at 7c06ea8 (bn-34h6)
+
+- `SpendChargesBatchRequest` validates the whole compound reservation before
+  creating a ledger, then re-evaluates every reference, destination, window,
+  digest and progressively projected ceiling under the shared writer locks.
+  Input order fixes both refusal order and per-unit evidence order.
+- Success appends and syncs one `event = "debit-batch"` record and publishes a
+  witness for its final logical sequence. Every unit still appears to ledger
+  and receipt readers as an ordinary one-unit `LedgerDebit` with a distinct
+  sequence and receipt. Older Hallpass builds fail closed on the new line
+  shape.
+- A refusal leaves every unit unrecorded. A complete append followed by a
+  witness failure leaves every unit visible and counted; every strict byte
+  prefix of the serialized batch is ledger damage, never a valid paid prefix.
+  The upstream focused test enumerates every byte cut deterministically.
+- A ceiling refusal does not call prospective units "already spent": it names
+  the durable pre-batch spend, full-batch projection, first crossing unit and
+  that `0/N` batch units committed.
+
 ## Open questions for the hallpass project
 
-1. Publish hallpass to a git remote or crates.io, so teapot can drop the vendored snapshot (decided for teapot on 2026-11-19: vendored until then, now at `44f749ac`; bn-2pp does the swap). Licence files: done, `44f749ac` carries `LICENSE-MIT` and `LICENSE-APACHE`.
+1. Push the pinned Hallpass revision to its git remote or publish it to crates.io, so teapot can drop the vendored snapshot (decided for teapot on 2026-11-19: vendored until then, now at `7c06ea8`; bn-2pp does the swap). Licence files: done; the snapshot carries `LICENSE-MIT` and `LICENSE-APACHE`.
 2. Move playpen's pass-watch edit judgement (`pass::PassWatch`: what a re-read pass permits, changed `id` or owner, changed destination in use) into the hallpass library, so teapot and playpen apply one rule. teapot re-reads every second and playpen every two.
 3. Exit codes: hallpass and playpen use 2 for "refused" and 1 for any other error. teapot uses 1 usage, 2 system error, 3 gate failed, 4 refused. Decided 2026-11-19: teapot keeps its five codes, and where it wraps hallpass or playpen it translates their 2 into 4. hallpass and playpen do not change. Closed.
 4. Optional, not needed for M1: a `HostName` constructor that accepts a Unicode name and converts it to `xn--` form, or a statement that this stays the caller's job. Wildcards are not asked for; the plan lives with their absence.

@@ -38,13 +38,17 @@ the owner's approval.
 A read-only snapshot of `hallpass`, the engagement-rules library teapot's pass
 gate depends on (`notes/hallpass-api.md`).
 
-- Revision: `44f749ac158e8378705bab80d855ed0a1f634a54` ("Close ten reviewed and
-  integrated Hallpass improvements", 2026-11-22), version 0.2.0. Refreshed from
-  `df90119` (2026-11-19) by bn-rf42 for the caller references on spends that
-  bn-6e58 needs; hallpass's own suite passed in a clean export of this revision
-  (256 tests, 0 failed). Nothing in teapot calls the new API yet.
-- Source: the owner's local checkout `~/src/hallpass`. It has no git remote and
-  is not on crates.io, so a git or registry dependency is not possible yet.
+- Revision: `7c06ea837ab6aa98858dc18e4be1fbaf6f3e85ff` ("Report atomic batch
+  ceiling refusals truthfully", 2026-11-25), version 0.2.0. Refreshed from
+  `44f749ac` (2026-11-22) by bn-34h6 for atomic, all-or-none compound-job
+  accounting. The latest review-fix validation reran 42 focused tests plus
+  formatting and clippy; the full Hallpass suite was not run in this worker
+  lane.
+- Source: the owner's local checkout `~/src/hallpass`, whose `origin` is
+  `https://github.com/bobisme/hallpass.git`. This local revision was not pushed
+  by bn-34h6 and Hallpass is not on crates.io, so Teapot retains the read-only
+  snapshot until the revision is published and reviewed for a pinned remote
+  dependency.
 - Licence: `MIT OR Apache-2.0` (declared in its `Cargo.toml`; since this
   revision the snapshot carries `LICENSE-MIT` and `LICENSE-APACHE`).
 - Used as `hallpass = { path = "vendor/hallpass", default-features = false }`.
@@ -94,9 +98,10 @@ match.
 Checksum of the tracked tree, from the root of the repository:
 
     git ls-files -s vendor/hallpass | sha256sum
-    b23b87402628cddbf67604a2f707e143f1733995f4df43f96af3d5788f476a7e
+    9fe58cc1fcbee7bbdcb343d2eca02594fda065461c57253fbfa9de2ca1da107a
 
 ### Removal
 
 The bone "Replace vendored hallpass with a pinned git or crates.io dependency"
-removes `vendor/` once hallpass has a remote.
+removes `vendor/` once the pinned revision is published and that migration is
+reviewed.

@@ -67,17 +67,32 @@ pub use address::{
     AddressError, Ipv6Transition, Network, Protocol, Target, embedded_ipv4, ipv6_transition,
     parse_address, parse_network,
 };
-pub use archive::{archive_pass, archive_pass_bytes, retrieve_pass};
-pub use decision::{Decision, Refusal, RefusalCode, WindowState, span, stamp};
-pub use error::{Error, MissingLedger};
-pub use files::{Digest, LoadedPass, MAX_PASS_BYTES, load, load_with_bytes};
+pub use archive::{
+    APPROVAL_NAMESPACE, ArchivedSignature, MAX_SIGNATURE_BYTES, Provenance, SignedApproval,
+    archive_pass, archive_pass_bytes, archive_provenance, archive_verified_signature,
+    retrieve_pass,
+};
+pub use decision::{
+    Decision, Refusal, RefusalCode, WindowState, span, span_left, span_until, stamp,
+    whole_seconds_up,
+};
+pub use error::{ElsewhereLedger, Error, MissingLedger};
+pub use files::{
+    Digest, LoadedPass, LockWait, MAX_PASS_BYTES, load, load_with_bytes, open_input,
+    shared_directory_warning, with_lock_wait,
+};
 pub use ledger::{
     AdoptCase, AdoptOutcome, AdoptPreview, Adoption, Charge, ChargeOutcome, Checkpoint,
-    CheckpointStatus, DebitCharge, DebitReceipt, LedgerDebit, LedgerEntry, LedgerView,
-    MAX_CALLER_REF, MAX_NOTE, RecordedTarget, ReferenceEvidence, SpendChargesOutcome,
-    SpendChargesRequest, SpendOutcome, SpendRequest, Tally, WitnessStatus, adopt, adopt_guarded,
-    display_safe, export_checkpoint, ledger_path, preview_adopt, preview_spend_in,
-    preview_spend_with_clock_in, read_ledger, read_summary, spend, spend_charges, spend_charges_in,
+    CheckpointExport, CheckpointStatus, DebitCharge, DebitReceipt, LedgerDebit, LedgerEntry,
+    LedgerView, MAX_CALLER_REF, MAX_DEBIT_BATCH_UNITS, MAX_NOTE, MAX_RECONCILED_REFERENCES,
+    MAX_REFERENCE_LIST_BYTES, ReconcileReferencesOutcome, RecordedTarget, ReferenceEvidence,
+    ReferenceReconciliation, SpendChargesBatchOutcome, SpendChargesBatchRequest,
+    SpendChargesBatchUnitOutcome, SpendChargesOutcome, SpendChargesRequest, SpendOutcome,
+    SpendRequest, Tally, WitnessRelation, WitnessStatus, adopt, adopt_guarded, display_quoted,
+    display_safe, export_checkpoint, export_checkpoint_observed, ledger_path, preview_adopt,
+    preview_spend_in, preview_spend_with_clock_in, read_ledger, read_reference_list, read_summary,
+    reconcile_references, rfc3339, spend, spend_charges, spend_charges_batch,
+    spend_charges_batch_in, spend_charges_batch_with_clock_in, spend_charges_in,
     spend_charges_with_clock_in, spend_in, spend_with_clock_in, tally, verify_checkpoint,
 };
 pub use ledger::{capacity, evidence, scenario};
@@ -87,7 +102,7 @@ pub use pass::{
     MAX_COUNTERS, MAX_DESTINATIONS, Pass, Problem, is_counter_name,
 };
 pub use ports::PortSet;
-pub use template::{TEMPLATE, write_template};
+pub use template::{TEMPLATE, write_new_private, write_template};
 pub use time;
 pub use witness::{StateDir, Witnessed, totals_text};
 

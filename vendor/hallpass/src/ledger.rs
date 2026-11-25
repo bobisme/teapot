@@ -2,9 +2,11 @@
 //! whole engagement and not only for one command.
 //!
 //! The ledger is `<pass file>.ledger`, beside the pass, mode 0600. It is
-//! JSON Lines: a header line naming the pass id, then one line per spend.
-//! Every entry carries its sequence number and the SHA-256 of the line
-//! before it, so a damaged, reordered or cut line is detected. A ledger that
+//! JSON Lines: a header line naming the pass id, then one line per scalar
+//! event or atomic batch. Every event carries its first sequence number and
+//! the SHA-256 of the line before it; a batch assigns a distinct logical
+//! sequence to each unit in its one line. A damaged, reordered or cut line is
+//! detected. A ledger that
 //! cannot be read exactly fails closed: nothing more can be spent.
 //!
 //! [`spend`] takes an exclusive lock on the ledger, re-reads the pass from
@@ -29,8 +31,10 @@ use time::{Duration, OffsetDateTime};
 
 use crate::address::Target;
 use crate::decision::{Refusal, RefusalCode, in_utc, stamp};
-use crate::error::{Error, MissingLedger};
-use crate::files::{Digest, LoadedPass, WriterWait, load, open_no_follow};
+use crate::error::{ElsewhereLedger, Error, MissingLedger};
+use crate::files::{
+    Digest, LoadedPass, LockBudget, load, lock_shared, open_no_follow, with_requested_wait,
+};
 use crate::name::HostName;
 use crate::pass::{MAX_CEILING, is_counter_name};
 use crate::request::{TargetRefusal, decide_targets};
@@ -44,14 +48,21 @@ mod evidence_charges;
 mod evidence_manifest;
 mod reference;
 pub mod scenario;
+mod written;
 pub use debit::*;
-use debit::{DebitLine, parse_debit};
-pub use reference::ReferenceEvidence;
+use debit::{DEBIT_BATCH_EVENT, DebitBatchLine, DebitLine, parse_debit, parse_debit_batch};
+pub use reference::{
+    MAX_RECONCILED_REFERENCES, MAX_REFERENCE_LIST_BYTES, ReconcileReferencesOutcome,
+    ReferenceEvidence, ReferenceReconciliation, read_reference_list, reconcile_references,
+};
+use reference::{ReconcileLine, parse_reconcile};
 
 /// The ledger format version.
 const LEDGER_VERSION: u32 = 1;
 /// The longest note a spend may carry, in characters.
 pub const MAX_NOTE: usize = 500;
+/// The read buffer for a scan of the whole ledger (fewer, larger reads).
+const SCAN_BUFFER: usize = 1 << 16;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -114,9 +125,15 @@ pub struct SpendRequest<'a> {
     /// the work this spend pays for may take. Zero means "right now"; a
     /// negative duration is a usage error.
     pub needed: Duration,
-    /// Maximum total wait for the writer locks on a real spend. Zero asks once
-    /// per lock; None waits indefinitely. This excludes post-lock I/O.
+    /// Maximum total wait for the locks: both writer locks on a real spend,
+    /// the shared ledger lock on a preview. Zero asks once per lock; None
+    /// waits indefinitely, or as an enclosing [`crate::with_lock_wait`]
+    /// allows. This excludes post-lock I/O.
     pub lock_timeout: Option<std::time::Duration>,
+    /// Called once, from the waiting thread, when a lock has been busy for
+    /// about two seconds. The library prints nothing itself. None uses the
+    /// function of an enclosing [`crate::with_lock_wait`], if any.
+    pub on_lock_wait: Option<fn(&crate::files::LockWait)>,
     /// What is about to be touched. When set, the spend is also refused,
     /// and nothing is recorded, unless the pass permits this target now
     /// (as [`crate::Pass::permits_named`] decides, with `name` and
@@ -142,6 +159,7 @@ impl<'a> SpendRequest<'a> {
             expect_digest: None,
             needed: Duration::ZERO,
             lock_timeout: None,
+            on_lock_wait: None,
             target: None,
             name: None,
             additional_targets: &[],
@@ -213,11 +231,111 @@ pub fn ledger_path(pass_path: &Path) -> PathBuf {
     pass_path.with_file_name(name)
 }
 
-/// Characters a note may not contain when it is written, beyond control
-/// characters: the Unicode line and paragraph separators (some viewers break
-/// lines at them) and the bidirectional formatting controls (they reorder how
-/// the text around them is displayed, so a note could disguise itself).
-const fn is_disguising(c: char) -> bool {
+/// The Unicode format characters (general category Cf in Unicode 16.0), as
+/// inclusive ranges of code points. They include the zero-width space,
+/// joiners and word joiner, the soft hyphen, the byte order mark, the
+/// bidirectional controls, the interlinear annotation controls and the tag
+/// characters: most are invisible, and the others change how the text around
+/// them is shown.
+const FORMAT_CHARACTERS: [(u32, u32); 21] = [
+    (0x00ad, 0x00ad),
+    (0x0600, 0x0605),
+    (0x061c, 0x061c),
+    (0x06dd, 0x06dd),
+    (0x070f, 0x070f),
+    (0x0890, 0x0891),
+    (0x08e2, 0x08e2),
+    (0x180e, 0x180e),
+    (0x200b, 0x200f),
+    (0x202a, 0x202e),
+    (0x2060, 0x2064),
+    (0x2066, 0x206f),
+    (0xfeff, 0xfeff),
+    (0xfff9, 0xfffb),
+    (0x110bd, 0x110bd),
+    (0x110cd, 0x110cd),
+    (0x13430, 0x1343f),
+    (0x1bca0, 0x1bca3),
+    (0x1d173, 0x1d17a),
+    (0xe0001, 0xe0001),
+    (0xe0020, 0xe007f),
+];
+
+/// The default-ignorable code points (`Default_Ignorable_Code_Point` in
+/// `DerivedCoreProperties.txt` of Unicode 16.0), as inclusive ranges. A
+/// viewer that does not support one shows nothing for it. Most are also
+/// format characters; the others are the combining grapheme joiner (U+034F),
+/// the Hangul fillers (U+115F, U+1160, U+3164, U+FFA0), two Khmer inherent
+/// vowels (U+17B4, U+17B5), the variation selectors (U+180B to U+180F,
+/// U+FE00 to U+FE0F, U+E0100 to U+E01EF) and code points reserved as
+/// ignorable (U+2065, U+FFF0 to U+FFF8 and the rest of U+E0000 to U+E0FFF).
+const DEFAULT_IGNORABLE: [(u32, u32); 17] = [
+    (0x00ad, 0x00ad),
+    (0x034f, 0x034f),
+    (0x061c, 0x061c),
+    (0x115f, 0x1160),
+    (0x17b4, 0x17b5),
+    (0x180b, 0x180f),
+    (0x200b, 0x200f),
+    (0x202a, 0x202e),
+    (0x2060, 0x206f),
+    (0x3164, 0x3164),
+    (0xfe00, 0xfe0f),
+    (0xfeff, 0xfeff),
+    (0xffa0, 0xffa0),
+    (0xfff0, 0xfff8),
+    (0x1bca0, 0x1bca3),
+    (0x1d173, 0x1d17a),
+    (0xe0000, 0xe0fff),
+];
+
+/// The space separators (general category Zs in Unicode 16.0) other than
+/// the ASCII space U+0020, as inclusive ranges: the no-break space, the
+/// Ogham space mark, the en, em and other fixed-width spaces, the narrow
+/// no-break space, the medium mathematical space and the ideographic space.
+/// Each looks like a plain space, or like nothing.
+const SPACE_SEPARATORS: [(u32, u32); 6] = [
+    (0x00a0, 0x00a0),
+    (0x1680, 0x1680),
+    (0x2000, 0x200a),
+    (0x202f, 0x202f),
+    (0x205f, 0x205f),
+    (0x3000, 0x3000),
+];
+
+/// Whether code point `c` is in one of the inclusive ranges of `table`.
+fn in_table(table: &[(u32, u32)], c: u32) -> bool {
+    table
+        .iter()
+        .any(|&(first, last)| (first..=last).contains(&c))
+}
+
+/// Characters that can make text display as something other than its
+/// characters, beyond control characters: the Unicode line and paragraph
+/// separators (some viewers break lines at them), every Unicode format
+/// character ([`FORMAT_CHARACTERS`]), every default-ignorable code point
+/// ([`DEFAULT_IGNORABLE`]) and every space other than the ASCII space
+/// ([`SPACE_SEPARATORS`]). A bidirectional control reorders the text around
+/// it; a zero-width, tag or other ignorable character is invisible, and a
+/// no-break or em space looks like a plain space, so text that holds one
+/// looks like text that does not. New notes, reasons and caller references
+/// and pass text may not contain them, and text output escapes them.
+pub fn is_disguising(c: char) -> bool {
+    let c = u32::from(c);
+    c >= 0xa0
+        && (c == 0x2028
+            || c == 0x2029
+            || in_table(&FORMAT_CHARACTERS, c)
+            || in_table(&DEFAULT_IGNORABLE, c)
+            || in_table(&SPACE_SEPARATORS, c))
+}
+
+/// The disguising characters refused before every format character was: the
+/// line and paragraph separators and the bidirectional controls. Reading a
+/// ledger checks a recorded caller reference or reason against this set
+/// only, so a line written earlier, which may hold another format character,
+/// stays readable.
+const fn is_line_or_bidi_control(c: char) -> bool {
     matches!(
         c,
         '\u{2028}'
@@ -230,39 +348,108 @@ const fn is_disguising(c: char) -> bool {
     )
 }
 
+/// A disguising character for a message: what it is and its code point, as
+/// in "a bidirectional text control (U+202E)" or "a look-alike space
+/// (U+00A0)".
+pub fn describe_disguising(c: char) -> String {
+    let n = u32::from(c);
+    let kind = match c {
+        '\u{2028}' => "a line separator",
+        '\u{2029}' => "a paragraph separator",
+        c if is_line_or_bidi_control(c) => "a bidirectional text control",
+        _ if in_table(&FORMAT_CHARACTERS, n) => "a Unicode format character",
+        _ if in_table(&SPACE_SEPARATORS, n) => "a look-alike space",
+        _ => "an invisible character",
+    };
+    format!("{kind} (U+{n:04X})")
+}
+
 /// `text` made safe to print on a terminal as part of one line.
 ///
-/// Control characters, line separators and bidirectional controls are
-/// written as `\u{…}`, and a backslash as `\\`, so the escaping cannot be
-/// forged either. Other text is unchanged.
+/// Control characters, line and paragraph separators, Unicode format
+/// characters (bidirectional controls, zero-width and tag characters, the
+/// soft hyphen), the other invisible characters (variation selectors, the
+/// Hangul fillers) and the spaces other than the ASCII space (the others of
+/// [`is_disguising`]) are written as `\u{…}`, and a backslash as `\\`, so
+/// the escaping cannot be forged either. Other text is unchanged.
 #[must_use]
 pub fn display_safe(text: &str) -> std::borrow::Cow<'_, str> {
-    let unsafe_char = |c: char| c == '\\' || c.is_control() || is_disguising(c);
-    if !text.chars().any(unsafe_char) {
+    if !text.chars().any(|c| c == '\\' || needs_escape(c)) {
         return std::borrow::Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len() + 8);
+    push_escaped(&mut out, text, false);
+    std::borrow::Cow::Owned(out)
+}
+
+/// `text` as one quoted value in a line of text output, escaped once.
+///
+/// The value is in double quotes. A double quote inside is written as `\"`,
+/// and everything else is escaped as [`display_safe`] escapes it. Each
+/// character is escaped once, so the value cannot end its quotes early or
+/// pass for more than one value, and undoing the escapes (`\"`, `\\` and
+/// `\u{…}`) gives `text` back.
+#[must_use]
+pub fn display_quoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    push_escaped(&mut out, text, true);
+    out.push('"');
+    out
+}
+
+/// Whether [`display_safe`] writes `c` as `\u{…}`.
+fn needs_escape(c: char) -> bool {
+    c.is_control() || is_disguising(c)
+}
+
+/// Append `text` to `out` escaped once: a backslash as `\\`, with `quote` a
+/// double quote as `\"`, and each character of [`needs_escape`] as `\u{…}`.
+fn push_escaped(out: &mut String, text: &str, quote: bool) {
     for c in text.chars() {
         if c == '\\' {
             out.push_str("\\\\");
-        } else if unsafe_char(c) {
+        } else if quote && c == '"' {
+            out.push_str("\\\"");
+        } else if needs_escape(c) {
             let _ = write!(out, "\\u{{{:04x}}}", u32::from(c));
         } else {
             out.push(c);
         }
     }
-    std::borrow::Cow::Owned(out)
+}
+
+/// Whether `text` has a control character (`char::is_control`). ASCII text,
+/// the usual case, is checked byte by byte without decoding characters: its
+/// control characters are the bytes below 0x20 and 0x7f. Every byte is
+/// checked, without stopping early, so that the loop runs on many at once.
+fn has_control(text: &str) -> bool {
+    if text.is_ascii() {
+        text.bytes().fold(0, |found, b| {
+            found | u8::from(b < 0x20) | u8::from(b == 0x7f)
+        }) != 0
+    } else {
+        text.chars().any(char::is_control)
+    }
+}
+
+/// Whether `text` has more than `max` characters. A text of at most `max`
+/// bytes has at most `max` characters, so only a longer one is counted.
+fn longer_than(text: &str, max: usize) -> bool {
+    text.len() > max && text.chars().count() > max
 }
 
 /// Check a note before it is recorded: one plain line, at most
-/// [`MAX_NOTE`] characters, without control characters, line separators or
-/// bidirectional controls.
+/// [`MAX_NOTE`] characters, without control characters or the disguising
+/// characters of [`is_disguising`] (line separators, Unicode format
+/// characters such as bidirectional controls and zero-width characters,
+/// other invisible characters and look-alike spaces).
 fn check_new_note(note: &str) -> Result<(), String> {
-    if note.chars().any(is_disguising) {
-        return Err(
-            "the note contains a line separator or a bidirectional text control, which can make it display as something else; write one plain line"
-                .to_owned(),
-        );
+    if let Some(c) = note.chars().find(|c| is_disguising(*c)) {
+        return Err(format!(
+            "the note contains {}, which can make it display as something else; write one plain line without it",
+            describe_disguising(c)
+        ));
     }
     check_note(note)
 }
@@ -271,13 +458,13 @@ fn check_new_note(note: &str) -> Result<(), String> {
 /// the rule hallpass 0.1 wrote notes under, so older ledgers stay readable;
 /// new notes must also pass [`check_new_note`].
 fn check_note(note: &str) -> Result<(), String> {
-    if note.chars().any(char::is_control) {
+    if has_control(note) {
         return Err(
             "the note contains a control character (such as a newline); write one plain line"
                 .to_owned(),
         );
     }
-    if note.chars().count() > MAX_NOTE {
+    if longer_than(note, MAX_NOTE) {
         return Err(format!(
             "the note is longer than {MAX_NOTE} characters; shorten it"
         ));
@@ -366,7 +553,7 @@ pub enum WitnessStatus {
     /// only ever added, so the count cannot have gone down; they are
     /// counted.
     Extended {
-        /// Lines after the witnessed one.
+        /// Logical entries after the witnessed one.
         added: u64,
     },
     /// There is a ledger but no witness for this pass id: a pass brought
@@ -411,10 +598,21 @@ pub struct LedgerView {
     pub debits: Vec<LedgerDebit>,
     /// Every adoption, in order.
     pub adoptions: Vec<Adoption>,
+    /// Every reference reconciliation, in order.
+    pub reconciliations: Vec<ReferenceReconciliation>,
+    /// The latest adoption that may have lost lines, and so caller
+    /// references, when no reference reconciliation follows it: until one
+    /// does, guarded spends are refused as `reference-inconclusive`. `None`
+    /// when no adoption may have lost lines, or the latest one is reconciled.
+    pub unreconciled_adoption: Option<u64>,
     /// The totals (spends and carried amounts).
     pub tally: Tally,
-    /// Timestamp of the latest recorded event, if any.
+    /// The time of the last logical entry, if any. An entry after one written with a
+    /// clock set ahead can have an earlier time: see `latest_time`.
     pub last_time: Option<OffsetDateTime>,
+    /// The latest time recorded on any entry, and the sequence number of the
+    /// first entry that records it. A decision clock before it was set back.
+    pub latest_time: Option<(OffsetDateTime, u64)>,
     /// Number of adoption records.
     pub adoption_count: u64,
     /// How the ledger compares with its witness.
@@ -434,14 +632,25 @@ struct Parsed {
     entries: Vec<LedgerEntry>,
     debits: Vec<LedgerDebit>,
     adoptions: Vec<Adoption>,
-    /// The hash of every line; index 0 is the header, index `n` the line
-    /// with sequence number `n`.
+    reconciliations: Vec<ReferenceReconciliation>,
+    /// The latest adoption that may have lost lines, if any.
+    lossy_adoption: Option<u64>,
+    /// The adoption that the latest reference reconciliation names, if any.
+    reconciled_adoption: Option<u64>,
+    /// The hash of the last physical line scanned.
     tail: Digest,
     prefix: Option<(u64, Digest)>,
     last_time: Option<OffsetDateTime>,
+    /// The latest time on any line, and the first line that records it.
+    latest: Option<(OffsetDateTime, u64)>,
     adoption_count: u64,
     /// The last sequence number (0 when there are only the header).
     seq: u64,
+    /// Recorded targets this scan already found valid, so that a target
+    /// repeated on many lines is checked once (see `debit::KNOWN_TARGETS`).
+    valid_targets: Vec<RecordedTarget>,
+    /// The pass digest text this scan read last, and its value.
+    last_digest: Option<(String, Digest)>,
 }
 
 impl Parsed {
@@ -460,14 +669,113 @@ impl Parsed {
     const fn tail(&self) -> Digest {
         self.tail
     }
+
+    /// The latest adoption that may have lost lines, unless a reference
+    /// reconciliation names it.
+    fn unreconciled_adoption(&self) -> Option<u64> {
+        self.lossy_adoption
+            .filter(|seq| self.reconciled_adoption != Some(*seq))
+    }
+
+    /// The pass digest that a spend or debit line records as `text`. A
+    /// digest's value depends only on its text, and a line usually repeats
+    /// the digest of the line before, so that text is compared, not parsed
+    /// again.
+    fn pass_digest(&mut self, text: &str) -> Option<Digest> {
+        if let Some((last, digest)) = &self.last_digest
+            && last == text
+        {
+            return Some(*digest);
+        }
+        let digest = text.parse::<Digest>().ok()?;
+        self.last_digest = Some((text.to_owned(), digest));
+        Some(digest)
+    }
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
 enum Line {
     Spend(Entry),
     Debit(DebitLine),
+    DebitBatch(DebitBatchLine),
     Adopt(AdoptLine),
+    Reconcile(ReconcileLine),
+}
+
+/// Which record shape a ledger line has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    Spend,
+    Debit,
+    DebitBatch,
+    Adopt,
+    Reconcile,
+}
+
+impl Line {
+    /// Decode one ledger line as one of the four record shapes.
+    ///
+    /// This accepts exactly the lines that an untagged enum of the four shapes
+    /// accepts, but it does not first buffer every line into an untyped value
+    /// (which cost more than hashing the line). Each shape refuses unknown
+    /// fields and requires a field that the other three refuse (`counter`,
+    /// `charges`, `carried`, `references`), so at most one shape decodes a
+    /// line, and the order of the attempts cannot change the result. The
+    /// likely shape is tried first, because a failed attempt costs more than
+    /// a decode.
+    ///
+    /// The reference reconciliation is the newest shape. A hallpass from
+    /// before it has only the other shapes, each refusing the field
+    /// `references`, so it decodes no shape from such a line and stops with
+    /// `ledger-corrupt` at that line: it fails closed, and never counts
+    /// around the line or skips it.
+    ///
+    /// Every line is checked as UTF-8 once, as a whole. A line that is not
+    /// UTF-8 is not JSON either, so this refuses nothing that JSON decoding
+    /// accepts. A line in the exact spelling hallpass writes is then read
+    /// directly ([`written`]), with the same result as `serde_json`.
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let text = std::str::from_utf8(bytes).ok()?;
+        if let Some(line) = written::read(text) {
+            return Some(line);
+        }
+        let attempt = |shape: Shape| match shape {
+            Shape::Spend => serde_json::from_str(text).ok().map(Self::Spend),
+            Shape::Debit => serde_json::from_str(text).ok().map(Self::Debit),
+            Shape::DebitBatch => serde_json::from_str(text).ok().map(Self::DebitBatch),
+            Shape::Adopt => serde_json::from_str(text).ok().map(Self::Adopt),
+            Shape::Reconcile => serde_json::from_str(text).ok().map(Self::Reconcile),
+        };
+        let first = Shape::guess(text);
+        attempt(first).or_else(|| {
+            [
+                Shape::Spend,
+                Shape::Debit,
+                Shape::DebitBatch,
+                Shape::Adopt,
+                Shape::Reconcile,
+            ]
+            .into_iter()
+            .filter(|shape| *shape != first)
+            .find_map(attempt)
+        })
+    }
+}
+
+impl Shape {
+    /// The shape to try first: only a guess, see [`Line::decode`].
+    fn guess(text: &str) -> Self {
+        if text.contains("\"charges\":") {
+            Self::Debit
+        } else if text.contains("\"units\":") {
+            Self::DebitBatch
+        } else if text.contains("\"carried\":") {
+            Self::Adopt
+        } else if text.contains("\"references\":") {
+            Self::Reconcile
+        } else {
+            Self::Spend
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -495,6 +803,12 @@ struct WitnessLine {
 
 /// Add `n` to `counter` in `totals`, refusing a sum beyond any ceiling.
 fn add(totals: &mut BTreeMap<String, u64>, counter: &str, n: u64) -> Option<()> {
+    // Look up before inserting: a scan adds to the same few counters on every
+    // line, and an owned key would be allocated (and dropped) each time.
+    if let Some(total) = totals.get_mut(counter) {
+        *total = total.checked_add(n).filter(|t| *t <= MAX_CEILING)?;
+        return Some(());
+    }
     let total = totals.entry(counter.to_owned()).or_insert(0);
     *total = total.checked_add(n).filter(|t| *t <= MAX_CEILING)?;
     Some(())
@@ -515,6 +829,7 @@ enum VerifiedEvent {
     Spend(LedgerEntry),
     Debit(LedgerDebit),
     Adopt(Adoption),
+    Reconcile(ReferenceReconciliation),
 }
 
 type Visitor<'a> = dyn FnMut(&VerifiedEvent) -> Result<(), Error> + 'a;
@@ -531,6 +846,7 @@ fn record_checkpoint(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn scan_ledger(
     path: &Path,
     reader: impl BufRead,
@@ -539,16 +855,21 @@ fn scan_ledger(
     mut checkpoints: Option<(&std::collections::BTreeSet<u64>, &mut BTreeMap<u64, Digest>)>,
     visit: &mut Visitor<'_>,
 ) -> Result<Parsed, Error> {
+    // Whether the line being checked is the last in the file, for the advice.
+    let at_end = std::cell::Cell::new(false);
     let corrupt = |line: usize, detail: &str| Error::LedgerCorrupt {
         path: path.to_path_buf(),
         line,
         detail: detail.to_owned(),
+        last: at_end.get(),
+        complete: false,
     };
     let mut reader = reader;
     let mut first = Vec::new();
     reader
         .read_until(b'\n', &mut first)
         .map_err(|e| Error::io(path, &e))?;
+    at_end.set(reader.fill_buf().is_ok_and(<[u8]>::is_empty));
     if first.is_empty() {
         return Err(corrupt(
             1,
@@ -572,11 +893,17 @@ fn scan_ledger(
         entries: Vec::new(),
         debits: Vec::new(),
         adoptions: Vec::new(),
+        reconciliations: Vec::new(),
+        lossy_adoption: None,
+        reconciled_adoption: None,
         tail: Digest::of(&first),
         prefix: (requested == Some(0)).then(|| (0, Digest::of(&first))),
         last_time: None,
+        latest: None,
         adoption_count: 0,
         seq: 0,
+        valid_targets: Vec::new(),
+        last_digest: None,
     };
     record_checkpoint(&mut checkpoints, 0, parsed.tail);
     let mut number = 1;
@@ -591,15 +918,40 @@ fn scan_ledger(
             break;
         }
         number += 1;
+        at_end.set(reader.fill_buf().is_ok_and(<[u8]>::is_empty));
         if line.pop() != Some(b'\n') {
             return Err(corrupt(number, "the last line is cut short (no line end)"));
         }
-        let record: Line = serde_json::from_slice(&line)
-            .map_err(|_| corrupt(number, "the line is not a complete ledger entry"))?;
-        let (seq, prev) = match &record {
-            Line::Spend(e) => (e.seq, &e.prev),
-            Line::Debit(e) => (e.seq, &e.prev),
-            Line::Adopt(a) => (a.seq, &a.prev),
+        let record = Line::decode(&line).ok_or_else(|| {
+            if let Some(detail) = unknown_event(&line).or_else(|| invalid_record(&line)) {
+                // The line is whole JSON, so it was not cut short.
+                return Error::LedgerCorrupt {
+                    path: path.to_path_buf(),
+                    line: number,
+                    detail,
+                    last: at_end.get(),
+                    complete: true,
+                };
+            }
+            corrupt(number, "the line is not a complete ledger entry")
+        })?;
+        let (seq, last_seq, prev) = match &record {
+            Line::Spend(e) => (e.seq, e.seq, &e.prev),
+            Line::Debit(e) => (e.seq, e.seq, &e.prev),
+            Line::DebitBatch(e) => {
+                let Some(last) = e
+                    .units
+                    .len()
+                    .checked_sub(1)
+                    .and_then(|n| u64::try_from(n).ok())
+                    .and_then(|n| e.seq.checked_add(n))
+                else {
+                    return Err(corrupt(number, "the debit batch sequence range is invalid"));
+                };
+                (e.seq, last, &e.prev)
+            }
+            Line::Adopt(a) => (a.seq, a.seq, &a.prev),
+            Line::Reconcile(r) => (r.seq, r.seq, &r.prev),
         };
         if seq != parsed.seq + 1 {
             return Err(corrupt(
@@ -607,42 +959,164 @@ fn scan_ledger(
                 "the sequence number is out of order (a line is missing or was moved)",
             ));
         }
-        if *prev != parsed.tail().to_string() {
+        if !parsed.tail().is_written_as(prev) {
             return Err(corrupt(
                 number,
-                "the line does not follow the one before it (a line was changed, removed or moved)",
+                &format!(
+                    "line {number} does not follow line {}: one of the two was changed, or a line between them was removed or moved",
+                    number - 1
+                ),
             ));
         }
-        let event = match record {
-            Line::Spend(entry) => parse_spend(&mut parsed, entry).map(VerifiedEvent::Spend),
-            Line::Debit(debit) => parse_debit(&mut parsed, debit).map(VerifiedEvent::Debit),
-            Line::Adopt(adopt) => parse_adopt(&mut parsed, adopt).map(VerifiedEvent::Adopt),
+        let events = match record {
+            Line::Spend(entry) => parse_spend(&mut parsed, entry)
+                .map(VerifiedEvent::Spend)
+                .map(|event| vec![event]),
+            Line::Debit(debit) => parse_debit(&mut parsed, debit)
+                .map(VerifiedEvent::Debit)
+                .map(|event| vec![event]),
+            Line::DebitBatch(batch) => parse_debit_batch(&mut parsed, batch)
+                .map(|debits| debits.into_iter().map(VerifiedEvent::Debit).collect()),
+            Line::Adopt(adopt) => parse_adopt(&mut parsed, adopt)
+                .map(VerifiedEvent::Adopt)
+                .map(|event| vec![event]),
+            Line::Reconcile(line) => parse_reconcile(&mut parsed, line)
+                .map(VerifiedEvent::Reconcile)
+                .map(|event| vec![event]),
         }
         .map_err(|detail| corrupt(number, detail))?;
-        visit(&event)?;
-        if collect {
-            match event {
-                VerifiedEvent::Spend(entry) => parsed.entries.push(entry),
-                VerifiedEvent::Debit(debit) => parsed.debits.push(debit),
-                VerifiedEvent::Adopt(adopt) => parsed.adoptions.push(adopt),
+        for event in events {
+            visit(&event)?;
+            if collect {
+                match event {
+                    VerifiedEvent::Spend(entry) => parsed.entries.push(entry),
+                    VerifiedEvent::Debit(debit) => parsed.debits.push(debit),
+                    VerifiedEvent::Adopt(adopt) => parsed.adoptions.push(adopt),
+                    VerifiedEvent::Reconcile(r) => parsed.reconciliations.push(r),
+                }
             }
         }
-        parsed.seq = seq;
+        parsed.seq = last_seq;
+        if let Some(time) = parsed.last_time
+            && parsed.latest.is_none_or(|(latest, _)| time > latest)
+        {
+            parsed.latest = Some((time, seq));
+        }
         parsed.tail = Digest::of(&line);
-        record_checkpoint(&mut checkpoints, seq, parsed.tail);
-        if requested == Some(seq) {
-            parsed.prefix = Some((seq, parsed.tail));
+        record_checkpoint(&mut checkpoints, last_seq, parsed.tail);
+        if requested == Some(last_seq) {
+            parsed.prefix = Some((last_seq, parsed.tail));
         }
     }
     Ok(parsed)
+}
+
+/// The events that the line shapes of this hallpass record.
+const KNOWN_EVENTS: [&str; 4] = [
+    "debit",
+    DEBIT_BATCH_EVENT,
+    "adopt",
+    reference::RECONCILE_EVENT,
+];
+
+/// For a line that no shape decodes: when it is a complete JSON object
+/// whose `event` this hallpass does not know, say so. A newer hallpass may
+/// have written it, and it is not a line cut short.
+fn unknown_event(line: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(line).ok()?;
+    let event = value.get("event")?.as_str()?;
+    (!KNOWN_EVENTS.contains(&event)).then(|| {
+        format!(
+            "the line is a complete record of an event this hallpass does not know ({}), perhaps written by a newer hallpass: read this ledger with that one",
+            display_quoted(event)
+        )
+    })
+}
+
+/// For a line that no shape decodes but that is a complete JSON object: say
+/// which record it looks like and which value is not valid, so the damage is
+/// not mistaken for a line cut short.
+fn invalid_record(line: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(line).ok()?;
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    value.as_object()?;
+    let (record, error) = match Shape::guess(text) {
+        Shape::Debit => ("debit", serde_json::from_str::<DebitLine>(text).err()),
+        Shape::DebitBatch => (
+            "debit batch",
+            serde_json::from_str::<DebitBatchLine>(text).err(),
+        ),
+        Shape::Adopt => ("adoption", serde_json::from_str::<AdoptLine>(text).err()),
+        Shape::Reconcile => (
+            "reconciliation",
+            serde_json::from_str::<reference::ReconcileLine>(text).err(),
+        ),
+        Shape::Spend => ("spend", serde_json::from_str::<Entry>(text).err()),
+    };
+    let error = error?;
+    let full = error.to_string();
+    let reason = full
+        .rsplit_once(" at line ")
+        .map_or(full.as_str(), |(reason, _)| reason);
+    let field = text
+        .get(..error.column().saturating_sub(1))
+        .filter(|_| {
+            error.classify() == serde_json::error::Category::Data && reason.starts_with("invalid ")
+        })
+        .map(key_path)
+        .filter(|path| !path.is_empty());
+    Some(field.map_or_else(
+        || format!("the line is a complete {record} record, but it is not valid ({reason})"),
+        |name| {
+            format!(
+                "the line is a complete {record} record, but the value of {} is not valid ({reason})",
+                display_quoted(&name)
+            )
+        },
+    ))
+}
+
+/// The object keys that enclose the end of a JSON prefix, joined by `.`, such
+/// as `carried.requests` for a prefix that stops inside that value.
+fn key_path(head: &str) -> String {
+    let mut keys: Vec<String> = Vec::new();
+    let mut depth = 0_usize;
+    let mut chars = head.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                keys.truncate(depth);
+            }
+            '"' => {
+                let mut name = String::new();
+                while let Some(d) = chars.next() {
+                    match d {
+                        '\\' => {
+                            chars.next();
+                        }
+                        '"' => break,
+                        _ => name.push(d),
+                    }
+                }
+                if chars.peek() == Some(&':') {
+                    keys.truncate(depth.saturating_sub(1));
+                    keys.push(name);
+                }
+            }
+            _ => {}
+        }
+    }
+    keys.join(".")
 }
 
 fn parse_spend(parsed: &mut Parsed, entry: Entry) -> Result<LedgerEntry, &'static str> {
     if !is_counter_name(&entry.counter) || entry.n == 0 || entry.n > MAX_CEILING {
         return Err("the counter name or amount is not valid");
     }
-    let (Ok(digest), Ok(time)) = (
-        entry.digest.parse::<Digest>(),
+    let (Some(digest), Ok(time)) = (
+        parsed.pass_digest(&entry.digest),
         OffsetDateTime::parse(&entry.time, &Rfc3339),
     ) else {
         return Err("the time, digest or note is not valid");
@@ -677,7 +1151,7 @@ fn parse_adopt(parsed: &mut Parsed, line: AdoptLine) -> Result<Adoption, &'stati
         return Err(bad);
     };
     if line.event != "adopt"
-        || check_reason(&line.reason).is_err()
+        || !valid_recorded_reason(&line.reason)
         || !valid_totals(&line.carried)
         || line.carried.values().any(|n| *n == 0)
     {
@@ -705,6 +1179,9 @@ fn parse_adopt(parsed: &mut Parsed, line: AdoptLine) -> Result<Adoption, &'stati
         add(&mut parsed.tally.spent, counter, *n)
             .ok_or("the recorded amounts add up beyond any ceiling")?;
     }
+    if reference::may_lose_references(&line.carried, previous.as_ref()) {
+        parsed.lossy_adoption = Some(line.seq);
+    }
     Ok(Adoption {
         seq: line.seq,
         time,
@@ -715,12 +1192,23 @@ fn parse_adopt(parsed: &mut Parsed, line: AdoptLine) -> Result<Adoption, &'stati
     })
 }
 
-/// Check an adoption reason: required, and a note in every other way.
+/// Check a new adoption reason: required, and a new note in every other way.
 fn check_reason(reason: &str) -> Result<(), String> {
     if reason.trim().is_empty() {
         return Err("the reason is empty; say why the ledger is being adopted".to_owned());
     }
     check_new_note(reason).map_err(|m| m.replace("the note", "the reason"))
+}
+
+/// Check a recorded adoption or reconciliation reason: nonblank, printable,
+/// at most [`MAX_NOTE`] characters, without a line separator or
+/// bidirectional control. This is the rule reasons were written under
+/// before every Unicode format character was refused, so a ledger written
+/// earlier stays readable; a new reason must pass [`check_reason`].
+fn valid_recorded_reason(reason: &str) -> bool {
+    !reason.trim().is_empty()
+        && !reason.chars().any(is_line_or_bidi_control)
+        && check_note(reason).is_ok()
 }
 
 fn check_private(path: &Path, file: &fs::File) -> Result<(), Error> {
@@ -731,6 +1219,7 @@ fn check_private(path: &Path, file: &fs::File) -> Result<(), Error> {
             mode: meta.mode() & 0o7777,
             who: "other users can read or change the ledger",
             fix: "600",
+            advice: "check that no other user or process changed it, since hallpass, not the owner, wrote this ledger",
         });
     }
     Ok(())
@@ -766,7 +1255,7 @@ fn read_shared(
     }
     let file = open_no_follow(&path, OpenOptions::new().read(true))?;
     check_private(&path, &file)?;
-    file.lock_shared().map_err(|e| Error::io(&path, &e))?;
+    lock_shared(&file, &path)?;
     let parsed = parse_ledger(
         &path,
         BufReader::new(&file),
@@ -801,16 +1290,7 @@ fn compare(
     match (parsed, witness) {
         (None, None) => Ok((WitnessStatus::Fresh, None)),
         (None, Some(w)) if w.seq == 0 => Ok((WitnessStatus::Fresh, None)),
-        (None, Some(w)) => Err(Error::LedgerMissing(Box::new(MissingLedger {
-            path: ledger.to_path_buf(),
-            pass: pass_path.to_path_buf(),
-            pass_id: pass_id.to_owned(),
-            witness: witness_file,
-            seq: w.seq,
-            last_seen: w.ledger.clone(),
-            totals: w.totals.clone(),
-            updated: w.updated.clone(),
-        }))),
+        (None, Some(w)) => Err(missing_ledger(pass_path, ledger, w, witness_file, pass_id)),
         (Some(_), None) => Ok((WitnessStatus::Missing, None)),
         (Some(p), Some(w)) => {
             let here = ledger_identity(ledger);
@@ -827,7 +1307,7 @@ fn compare(
             }
             let mut detail = if w.seq > p.seq {
                 format!(
-                    "the witness recorded {} line(s) after the header (spent: {}) on {}, but this ledger has only {}: lines were removed, or this is an older copy",
+                    "the witness recorded logical sequence {} (spent: {}) on {}, but this ledger ends at sequence {}: entries were removed, or this is an older copy",
                     w.seq,
                     totals_text(&w.totals),
                     w.updated,
@@ -859,6 +1339,65 @@ fn compare(
     }
 }
 
+/// The error for a pass with no ledger beside it whose witness recorded
+/// lines: [`Error::LedgerElsewhere`] when the ledger is intact where the
+/// witness last saw it, else [`Error::LedgerMissing`].
+fn missing_ledger(
+    pass_path: &Path,
+    ledger: &Path,
+    w: &Witnessed,
+    witness_file: PathBuf,
+    pass_id: &str,
+) -> Error {
+    if let Some(live) = intact_elsewhere(ledger, w, pass_id) {
+        let live_pass = live
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".ledger"))
+            .filter(|name| !name.is_empty())
+            .map(|name| live.with_file_name(name))
+            .filter(|pass| fs::symlink_metadata(pass).is_ok_and(|m| m.file_type().is_file()));
+        return Error::LedgerElsewhere(Box::new(ElsewhereLedger {
+            path: ledger.to_path_buf(),
+            pass: pass_path.to_path_buf(),
+            pass_id: pass_id.to_owned(),
+            witness: witness_file,
+            seq: w.seq,
+            live,
+            live_pass,
+            totals: w.totals.clone(),
+            updated: w.updated.clone(),
+        }));
+    }
+    Error::LedgerMissing(Box::new(MissingLedger {
+        path: ledger.to_path_buf(),
+        pass: pass_path.to_path_buf(),
+        pass_id: pass_id.to_owned(),
+        witness: witness_file,
+        seq: w.seq,
+        last_seen: w.ledger.clone(),
+        totals: w.totals.clone(),
+        updated: w.updated.clone(),
+    }))
+}
+
+/// The ledger of `pass_id` where the witness last saw it, when that is not
+/// `ledger` and it is intact: it opens under the rules for any ledger (not a
+/// link, a regular file, private), its whole chain verifies, it belongs to
+/// `pass_id`, and its last line is exactly the one the witness recorded.
+/// Anything else, including a ledger that has grown past the witness, is
+/// `None`: the ledger is then reported missing, as before.
+fn intact_elsewhere(ledger: &Path, w: &Witnessed, pass_id: &str) -> Option<PathBuf> {
+    let seen = Path::new(&w.ledger);
+    if !seen.is_absolute() || w.ledger == ledger_identity(ledger) {
+        return None;
+    }
+    let parsed = inspect_candidate(seen, Some(w.seq))
+        .and_then(|p| p.for_pass(seen, pass_id))
+        .ok()?;
+    (parsed.seq == w.seq && parsed.prefix == Some((w.seq, w.tail))).then(|| seen.to_path_buf())
+}
+
 /// Warnings for a comparison that did not fail. `writing` is true when the
 /// caller is about to record (or has recorded) a new witness.
 fn warnings(
@@ -873,10 +1412,10 @@ fn warnings(
             "there was no witness for pass `{pass_id}` (a pass brought from another machine, user or state directory?); one is recorded now, so from here on a lost or rewound ledger is noticed"
         )),
         WitnessStatus::Missing => out.push(format!(
-            "there is no witness for pass `{pass_id}` (a pass brought from another machine, user or state directory?); the next spend records one, and until then a lost or rewound ledger would not be noticed"
+            "there is no witness for pass `{pass_id}` (a pass brought from another machine, user or state directory?); an allowed spend records one, and so does a spend refused by the pass itself (a ceiling, a destination, the dates); a spend that --require-new-ref refuses for want of a witness, and a --dry-run preview, record none. Until one is recorded, a lost or rewound ledger would not be noticed"
         )),
         WitnessStatus::Extended { added } => out.push(format!(
-            "the ledger has {added} line(s) after the last one the witness recorded (a spend that stopped before updating the witness, or a hallpass that keeps none); they are counted"
+            "the ledger extends the witness by {added} logical entries (a spend, debit batch, adoption or reference reconciliation stopped before updating the witness, or a hallpass that keeps none); they are counted"
         )),
         WitnessStatus::NotChecked { reason } => {
             out.push(format!("the ledger was not checked against its witness: {reason}"));
@@ -934,7 +1473,7 @@ fn visit_view(
     let file = if exists(&path)? {
         let file = open_no_follow(&path, OpenOptions::new().read(true))?;
         check_private(&path, &file)?;
-        file.lock_shared().map_err(|e| Error::io(&path, &e))?;
+        lock_shared(&file, &path)?;
         Some(file)
     } else {
         None
@@ -948,8 +1487,8 @@ fn visit_view(
     let parsed = file
         .as_ref()
         .map(|f| {
-            scan_ledger(&path, BufReader::new(f), collect, requested, None, visit)?
-                .for_pass(&path, id)
+            let reader = BufReader::with_capacity(SCAN_BUFFER, f);
+            scan_ledger(&path, reader, collect, requested, None, visit)?.for_pass(&path, id)
         })
         .transpose()?;
     let (witness, moved) = match saved_witness {
@@ -961,7 +1500,8 @@ fn visit_view(
         ),
         Ok(w) => compare(&loaded.path, &path, parsed.as_ref(), w.as_ref(), state, id)?,
     };
-    let warnings = warnings(&witness, moved.as_ref(), id, false);
+    let mut warnings = warnings(&witness, moved.as_ref(), id, false);
+    warnings.extend(crate::files::shared_directory_warning(&loaded.path));
     let exists = parsed.is_some();
     let parsed = parsed.unwrap_or_else(|| Parsed {
         pass_id: id.clone(),
@@ -969,12 +1509,19 @@ fn visit_view(
         entries: Vec::new(),
         debits: Vec::new(),
         adoptions: Vec::new(),
+        reconciliations: Vec::new(),
+        lossy_adoption: None,
+        reconciled_adoption: None,
         tail: Digest::of(b""),
         prefix: None,
         last_time: None,
+        latest: None,
         adoption_count: 0,
         seq: 0,
+        valid_targets: Vec::new(),
+        last_digest: None,
     });
+    let unreconciled_adoption = parsed.unreconciled_adoption();
     Ok(LedgerView {
         path,
         exists,
@@ -985,10 +1532,13 @@ fn visit_view(
             hash: parsed.tail.to_string(),
         }),
         entries: parsed.entries,
+        unreconciled_adoption,
         debits: parsed.debits,
         adoptions: parsed.adoptions,
+        reconciliations: parsed.reconciliations,
         tally: parsed.tally,
         last_time: parsed.last_time,
+        latest_time: parsed.latest,
         adoption_count: parsed.adoption_count,
         witness,
         moved_from: moved,
@@ -1017,8 +1567,53 @@ pub enum CheckpointStatus {
     Exact,
     /// The ledger extends the committed line.
     Extended(u64),
-    /// The valid ledger is shorter than, or differs from, the commitment.
+    /// The valid ledger differs from the commitment. Exit 2.
     Mismatch,
+    /// The valid ledger is of the same pass but ends before the committed
+    /// line, as an older copy does. Still a mismatch to a caller.
+    Shorter,
+    /// The valid ledger belongs to another pass. Still a mismatch to a caller.
+    Foreign,
+}
+
+impl CheckpointStatus {
+    /// The relation word shared with `compare-backups`.
+    #[must_use]
+    pub const fn relation(&self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Extended(_) => "extended",
+            Self::Shorter => "shorter",
+            Self::Foreign => "foreign",
+            Self::Mismatch => "mismatch",
+        }
+    }
+}
+
+/// How the local witness relates to an exported checkpoint, observed under
+/// the same lock as the export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WitnessRelation {
+    /// The witness records exactly the exported tail.
+    Matches,
+    /// The witness records a verified older prefix of the exported ledger.
+    Lags {
+        /// Sequence the witness recorded.
+        witnessed: u64,
+        /// Sequence of the exported checkpoint.
+        exported: u64,
+    },
+    /// There is no witness for this pass.
+    Absent,
+}
+
+/// Outcome of a checkpoint export.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckpointExport {
+    /// No ledger exists and no witness records a spend: nothing to commit to.
+    Empty,
+    /// A checkpoint of the verified ledger, with the observed witness relation.
+    Exported(Checkpoint, WitnessRelation),
 }
 
 /// Export a checkpoint and say whether local witness corroboration exists.
@@ -1029,10 +1624,44 @@ pub fn export_checkpoint(
     loaded: &LoadedPass,
     state: &StateDir,
 ) -> Result<(Checkpoint, bool), Error> {
+    match export_checkpoint_observed(loaded, state)? {
+        CheckpointExport::Exported(checkpoint, relation) => {
+            Ok((checkpoint, relation != WitnessRelation::Absent))
+        }
+        CheckpointExport::Empty => Err(Error::io(
+            &ledger_path(&loaded.path),
+            &std::io::Error::from(std::io::ErrorKind::NotFound),
+        )),
+    }
+}
+
+/// Export a checkpoint and report how the witness relates to it. A pass with
+/// no ledger and no witnessed spend exports [`CheckpointExport::Empty`].
+///
+/// # Errors
+/// If the ledger or local witness is unusable or contradicts the ledger.
+pub fn export_checkpoint_observed(
+    loaded: &LoadedPass,
+    state: &StateDir,
+) -> Result<CheckpointExport, Error> {
     let path = ledger_path(&loaded.path);
+    if matches!(std::fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        let witness = state.read(&loaded.pass.id)?;
+        // A witness of recorded spends with no ledger is an error here.
+        compare(
+            &loaded.path,
+            &path,
+            None,
+            witness.as_ref(),
+            state,
+            &loaded.pass.id,
+        )?;
+        return Ok(CheckpointExport::Empty);
+    }
     let file = open_no_follow(&path, OpenOptions::new().read(true))?;
     check_private(&path, &file)?;
-    file.lock_shared().map_err(|e| Error::io(&path, &e))?;
+    lock_shared(&file, &path)?;
     let witness = state.read(&loaded.pass.id)?;
     let parsed = parse_ledger(
         &path,
@@ -1049,14 +1678,22 @@ pub fn export_checkpoint(
         state,
         &loaded.pass.id,
     )?;
-    Ok((
+    let relation = match witness.as_ref() {
+        None => WitnessRelation::Absent,
+        Some(w) if w.seq == parsed.seq => WitnessRelation::Matches,
+        Some(w) => WitnessRelation::Lags {
+            witnessed: w.seq,
+            exported: parsed.seq,
+        },
+    };
+    Ok(CheckpointExport::Exported(
         Checkpoint {
             version: 1,
             pass_id: loaded.pass.id.clone(),
             seq: parsed.seq,
             hash: parsed.tail.to_string(),
         },
-        witness.is_some(),
+        relation,
     ))
 }
 
@@ -1073,7 +1710,13 @@ pub fn verify_checkpoint(path: &Path, checkpoint: &Checkpoint) -> Result<Checkpo
     }
     let hash = checkpoint.hash.parse::<Digest>().map_err(Error::Usage)?;
     let parsed = inspect_candidate(path, Some(checkpoint.seq))?;
-    if parsed.pass_id != checkpoint.pass_id || parsed.prefix != Some((checkpoint.seq, hash)) {
+    if parsed.pass_id != checkpoint.pass_id {
+        return Ok(CheckpointStatus::Foreign);
+    }
+    if parsed.seq < checkpoint.seq {
+        return Ok(CheckpointStatus::Shorter);
+    }
+    if parsed.prefix != Some((checkpoint.seq, hash)) {
         return Ok(CheckpointStatus::Mismatch);
     }
     if parsed.seq == checkpoint.seq {
@@ -1087,7 +1730,7 @@ pub fn verify_checkpoint(path: &Path, checkpoint: &Checkpoint) -> Result<Checkpo
 fn inspect_candidate(path: &Path, requested: Option<u64>) -> Result<Parsed, Error> {
     let file = open_no_follow(path, OpenOptions::new().read(true))?;
     check_private(path, &file)?;
-    file.lock_shared().map_err(|e| Error::io(path, &e))?;
+    lock_shared(&file, path)?;
     scan_ledger(
         path,
         BufReader::new(&file),
@@ -1104,7 +1747,7 @@ fn inspect_candidate_checkpoints(
 ) -> Result<(Parsed, BTreeMap<u64, Digest>), Error> {
     let file = open_no_follow(path, OpenOptions::new().read(true))?;
     check_private(path, &file)?;
-    file.lock_shared().map_err(|e| Error::io(path, &e))?;
+    lock_shared(&file, path)?;
     let mut found = BTreeMap::new();
     let parsed = scan_ledger(
         path,
@@ -1188,6 +1831,20 @@ fn decide_spend_targets(
         });
     }
     Ok(labels)
+}
+
+/// Refuse the first charged name that is not a ceiling of the pass.
+///
+/// Runs before [`check_required_charges`], so a misspelt counter is named as
+/// unknown rather than as a missing required counter.
+fn check_known_counters<'a>(
+    pass: &crate::Pass,
+    counters: impl IntoIterator<Item = &'a str>,
+) -> Result<(), Refusal> {
+    for counter in counters {
+        declared_ceiling(pass, counter)?;
+    }
+    Ok(())
 }
 
 /// Apply the same mandatory-charge policy after scope checks for every debit shape.
@@ -1283,17 +1940,35 @@ fn lock_for_writing(
     lock_timeout: Option<std::time::Duration>,
     visit: &mut Visitor<'_>,
 ) -> Result<Locked, Error> {
+    lock_for_writing_notifying(pass_path, state, adopting, guard, lock_timeout, None, visit)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lock_for_writing_notifying(
+    pass_path: &Path,
+    state: &StateDir,
+    adopting: bool,
+    guard: Option<&str>,
+    lock_timeout: Option<std::time::Duration>,
+    on_wait: Option<fn(&crate::files::LockWait)>,
+    visit: &mut Visitor<'_>,
+) -> Result<Locked, Error> {
+    crate::files::refuse_world_writable_directory(pass_path)?;
+    if let Some(token) = guard {
+        check_token_shape(token, pass_path)?;
+    }
     let id = load(pass_path)?.pass.id;
-    let wait = WriterWait::new(lock_timeout);
+    let wait = LockBudget::requested(lock_timeout, on_wait);
     let witness_lock = state.lock(&id, wait)?;
     let witness = state.read(&id)?;
     if let Some(expected) = guard {
-        let current = preview_adopt(pass_path, state)
-            .map_err(|_| Error::Usage("stale adoption preview; nothing was recorded".into()))?;
+        let current = preview_adopt(pass_path, state).map_err(|e| match e {
+            // The preview's own refusal, so that both say the same.
+            Error::LedgerElsewhere(_) => e,
+            _ => stale_token(pass_path),
+        })?;
         if current.token != expected {
-            return Err(Error::Usage(
-                "stale adoption preview; nothing was recorded".into(),
-            ));
+            return Err(stale_token(pass_path));
         }
     }
     let path = ledger_path(pass_path);
@@ -1306,6 +1981,14 @@ fn lock_for_writing(
                     "there is no ledger and no witness of any spend for this pass: nothing to adopt. Nothing was recorded".to_owned(),
                 ));
             };
+            // A ledger intact where the witness last saw it is not lost:
+            // adopting would start a second history for this id.
+            let witness_file = state.witness_path(&id).unwrap_or_default();
+            if let refused @ Error::LedgerElsewhere(_) =
+                missing_ledger(pass_path, &path, known, witness_file, &id)
+            {
+                return Err(refused);
+            }
             check_projected_witness_size(state, &id, &path, 1, &known.totals)?;
         } else {
             compare(pass_path, &path, None, witness.as_ref(), state, &id)?;
@@ -1315,9 +1998,7 @@ fn lock_for_writing(
             if snapshot.pass.id != id
                 || expected != adoption_token(&snapshot, &path, None, witness.as_ref())
             {
-                return Err(Error::Usage(
-                    "stale adoption preview; nothing was recorded".into(),
-                ));
+                return Err(stale_token(pass_path));
             }
             guarded_missing_pass = Some(snapshot);
         }
@@ -1341,7 +2022,7 @@ fn lock_for_writing(
     }
     let parsed = scan_ledger(
         &path,
-        BufReader::new(&file),
+        BufReader::with_capacity(SCAN_BUFFER, &file),
         false,
         witness.as_ref().map(|w| w.seq),
         None,
@@ -1353,9 +2034,7 @@ fn lock_for_writing(
             expected != adoption_token(&loaded, &path, Some(&parsed), witness.as_ref())
         })
     {
-        return Err(Error::Usage(
-            "stale adoption preview; nothing was recorded".into(),
-        ));
+        return Err(stale_token(pass_path));
     }
 
     Ok(Locked {
@@ -1369,7 +2048,9 @@ fn lock_for_writing(
     })
 }
 
-fn rfc3339(now: OffsetDateTime) -> String {
+/// A recorded time exactly as the ledger writes it (UTC, full precision).
+#[must_use]
+pub fn rfc3339(now: OffsetDateTime) -> String {
     in_utc(now)
         .and_then(|utc| utc.format(&Rfc3339).ok())
         .unwrap_or_else(|| stamp(now))
@@ -1495,26 +2176,26 @@ pub fn spend_with_clock_in(
     clock: impl FnOnce() -> OffsetDateTime,
 ) -> Result<SpendOutcome, Error> {
     validate_request(request)?;
-    let mut locked = lock_for_writing(
+    let mut locked = lock_for_writing_notifying(
         pass_path,
         state,
         false,
         None,
         request.lock_timeout,
+        request.on_lock_wait,
         &mut |_| Ok(()),
     )?;
     let id = locked.loaded.pass.id.clone();
     let (here, warnings) = prepare_witness(pass_path, &locked, state, true)?;
     let now = clock();
     check_clock(now)?;
-    let last = locked.parsed.last_time;
     let mut outcome = evaluate_spend(
         &locked.loaded,
         request,
         &locked.parsed.tally,
         now,
         warnings,
-        last,
+        locked.parsed.latest,
     );
     if outcome.refusal.is_some() {
         return Ok(outcome);
@@ -1556,14 +2237,26 @@ pub fn spend_with_clock_in(
     Ok(outcome)
 }
 
+/// The warning for a decision clock before `latest`, the latest time recorded
+/// in the ledger and the line that records it, when it is before.
+fn clock_rollback_warning(
+    now: OffsetDateTime,
+    latest: Option<(OffsetDateTime, u64)>,
+) -> Option<String> {
+    let (time, seq) = latest.filter(|(time, _)| now < *time)?;
+    Some(format!(
+        "the decision clock ({}) precedes {}, the latest time recorded in the ledger (sequence {seq}); check the system clock before continuing",
+        stamp(now),
+        stamp(time)
+    ))
+}
+
 fn warn_clock_rollback(
     now: OffsetDateTime,
-    last_time: Option<OffsetDateTime>,
+    latest: Option<(OffsetDateTime, u64)>,
     warnings: &mut Vec<String>,
 ) {
-    if let Some(previous) = last_time.filter(|t| now < *t) {
-        warnings.push(format!("the decision clock ({}) precedes the last ledger entry ({}); check the system clock before continuing", stamp(now), stamp(previous)));
-    }
+    warnings.extend(clock_rollback_warning(now, latest));
 }
 
 fn evaluate_spend(
@@ -1572,9 +2265,9 @@ fn evaluate_spend(
     tally: &Tally,
     now: OffsetDateTime,
     mut warnings: Vec<String>,
-    last_time: Option<OffsetDateTime>,
+    latest: Option<(OffsetDateTime, u64)>,
 ) -> SpendOutcome {
-    warn_clock_rollback(now, last_time, &mut warnings);
+    warn_clock_rollback(now, latest, &mut warnings);
     let total = loaded.pass.ceilings.get(request.counter).copied();
     let spent = tally.spent(request.counter);
     let mut outcome = SpendOutcome {
@@ -1593,7 +2286,8 @@ fn evaluate_spend(
         warnings,
     };
     match decide_spend_targets(loaded, request, now) {
-        Ok(labels) => match check_required_charges(&loaded.pass, |name| name == request.counter)
+        Ok(labels) => match check_known_counters(&loaded.pass, [request.counter])
+            .and_then(|()| check_required_charges(&loaded.pass, |name| name == request.counter))
             .and_then(|()| decide_ceiling(&loaded.pass, request.counter, request.amount, spent))
         {
             Ok(()) => {
@@ -1636,12 +2330,10 @@ pub fn preview_spend_with_clock_in(
     clock: impl FnOnce() -> OffsetDateTime,
 ) -> Result<SpendOutcome, Error> {
     validate_request(request)?;
-    if request.lock_timeout.is_some() {
-        return Err(Error::Usage(
-            "a lock timeout applies only to a committing spend".into(),
-        ));
-    }
-    let (loaded, mut view) = preview_snapshot(path, state)?;
+    let (loaded, mut view) =
+        with_requested_wait(request.lock_timeout, request.on_lock_wait, || {
+            preview_snapshot(path, state)
+        })?;
     let now = clock();
     check_clock(now)?;
     let outcome = evaluate_spend(
@@ -1650,7 +2342,7 @@ pub fn preview_spend_with_clock_in(
         &view.tally,
         now,
         std::mem::take(&mut view.warnings),
-        view.last_time,
+        view.latest_time,
     );
     if outcome.refusal.is_none() {
         let projected = view.tally.spent(request.counter) + request.amount;
@@ -1663,12 +2355,21 @@ pub fn preview_spend_with_clock_in(
 }
 
 impl LedgerView {
+    /// A warning when the decision clock `now` is before the latest time
+    /// recorded in the ledger, naming that time and its sequence number: the
+    /// clock was set back, or a line was written with a clock set ahead.
+    /// Spends, previews, `permits` and `status` give it.
+    #[must_use]
+    pub fn clock_warning(&self, now: OffsetDateTime) -> Option<String> {
+        clock_rollback_warning(now, self.latest_time)
+    }
+
     fn check_next_witness(&self, state: &StateDir, id: &str) -> Result<(), Error> {
         check_projected_witness_size(
             state,
             id,
             &self.path,
-            self.tally.entries + self.adoption_count + 1,
+            self.tip.as_ref().map_or(0, |tip| tip.seq) + 1,
             &self.tally.spent,
         )
     }
@@ -1753,6 +2454,7 @@ fn prepare_witness(
         // new, not because it came from somewhere else.
         warnings.clear();
     }
+    warnings.extend(crate::files::shared_directory_warning(pass_path));
     if !preserve_unanchored && (status != WitnessStatus::Matches || moved.is_some()) {
         state.write(
             id,
@@ -1812,6 +2514,40 @@ pub struct AdoptPreview {
     pub token: String,
 }
 
+impl AdoptPreview {
+    /// Whether this adoption would accept a ledger that may lack lines, and
+    /// so caller references, that hallpass had recorded. After it, every
+    /// guarded spend (`--require-new-ref`) on this ledger is refused as
+    /// `reference-inconclusive` until a reference reconciliation follows, as
+    /// for [`Adoption::makes_references_inconclusive`].
+    #[must_use]
+    pub fn makes_references_inconclusive(&self) -> bool {
+        reference::may_lose_references(&self.carried, self.previous.as_ref())
+    }
+}
+
+impl Adoption {
+    /// Whether this adoption accepted a ledger that may lack lines, and so
+    /// caller references, that hallpass had recorded: it carried an amount,
+    /// or recorded a previous witness of at least one line. From it on,
+    /// every guarded spend (`--require-new-ref`) on this ledger is refused
+    /// as `reference-inconclusive`, until a reference reconciliation
+    /// ([`crate::reconcile_references`]) names it or a later such adoption.
+    #[must_use]
+    pub fn makes_references_inconclusive(&self) -> bool {
+        reference::may_lose_references(&self.carried, self.previous.as_ref())
+    }
+}
+
+/// The refusal when the ledger and its witness agree, for `adopt` and its
+/// preview alike.
+fn nothing_to_adopt(ledger: &Path) -> Error {
+    Error::Usage(format!(
+        "the ledger {} matches its witness, so there is nothing to adopt. Adopt only after the ledger was lost or changed, or when it has no witness; run `hallpass status` to see the current count. Nothing was recorded",
+        ledger.display()
+    ))
+}
+
 fn carry(present: &BTreeMap<String, u64>, witness: Option<&Witnessed>) -> BTreeMap<String, u64> {
     let mut carried = BTreeMap::new();
     if let Some(w) = witness {
@@ -1842,6 +2578,29 @@ fn adoption_token(
     format!("v1:{}", Digest::of(input.to_string().as_bytes()))
 }
 
+/// Refuse an adoption token that is not shaped like one `adopt --preview`
+/// prints (`v1:` and a digest), before any lock is taken.
+fn check_token_shape(token: &str, pass_path: &Path) -> Result<(), Error> {
+    if token
+        .strip_prefix("v1:")
+        .is_some_and(|d| d.parse::<Digest>().is_ok())
+    {
+        return Ok(());
+    }
+    Err(Error::Usage(format!(
+        "`{token}` is not an adoption token (a token looks like v1:sha256:<64 hex digits>); nothing was recorded. Run `hallpass adopt {} --preview` and use the token it prints",
+        pass_path.display()
+    )))
+}
+
+/// The refusal for a well-formed token that no longer matches.
+fn stale_token(pass_path: &Path) -> Error {
+    Error::Usage(format!(
+        "the adoption token is stale: the pass, the ledger or the witness changed since that preview; nothing was recorded. Run `hallpass adopt {} --preview` again and use the new token",
+        pass_path.display()
+    ))
+}
+
 /// Inspect an adoptable state without creating files or locks.
 ///
 /// # Errors
@@ -1853,7 +2612,7 @@ pub fn preview_adopt(pass_path: &Path, state: &StateDir) -> Result<AdoptPreview,
     let file = if exists(&path)? {
         let file = open_no_follow(&path, OpenOptions::new().read(true))?;
         check_private(&path, &file)?;
-        file.lock_shared().map_err(|e| Error::io(&path, &e))?;
+        lock_shared(&file, &path)?;
         Some(file)
     } else {
         None
@@ -1882,7 +2641,7 @@ pub fn preview_adopt(pass_path: &Path, state: &StateDir) -> Result<AdoptPreview,
         Err(Error::LedgerMissing(_)) => AdoptCase::LedgerMissing,
         Err(Error::LedgerChanged { .. }) => AdoptCase::LedgerChanged,
         Ok((WitnessStatus::Missing, _)) => AdoptCase::NoWitness,
-        Ok(_) => return Err(Error::Usage("nothing to adopt".into())),
+        Ok(_) => return Err(nothing_to_adopt(&path)),
         Err(e) => return Err(e),
     };
     check_preview_write_access(pass_path, &path, parsed.is_some(), state, id)?;
@@ -1991,10 +2750,7 @@ pub fn adopt_guarded(
             Err(Error::LedgerChanged { .. }) => AdoptCase::LedgerChanged,
             Ok((WitnessStatus::Missing, _)) => AdoptCase::NoWitness,
             Ok(_) => {
-                return Err(Error::Usage(format!(
-                    "the ledger {} matches its witness: nothing to adopt. Nothing was recorded",
-                    locked.path.display()
-                )));
+                return Err(nothing_to_adopt(&locked.path));
             }
             Err(e) => return Err(e),
         }
@@ -2145,7 +2901,7 @@ mod tests {
             assert_eq!(
                 out.warnings
                     .iter()
-                    .any(|s| s.contains("precedes the last ledger entry")),
+                    .any(|s| s.contains("the latest time recorded in the ledger")),
                 warn
             );
         }
@@ -2268,7 +3024,7 @@ mod tests {
         let id = &loaded.pass.id;
         let ledger = ledger_path(&path);
         let witness_path = state.witness_path(id).expect("witness");
-        let fixture_lock = state.lock(id, WriterWait::default()).expect("lock");
+        let fixture_lock = state.lock(id, LockBudget::default()).expect("lock");
         let mut witness = Witnessed {
             ledger: ledger_identity(&ledger),
             seq: 1,
@@ -2673,7 +3429,7 @@ mod tests {
         foreign.pass_id = "another-id".to_owned();
         assert_eq!(
             verify_checkpoint(&ledger, &foreign).expect("valid foreign ledger"),
-            CheckpointStatus::Mismatch
+            CheckpointStatus::Foreign
         );
         let mut bad_suffix = fs::read(&ledger).expect("read");
         bad_suffix.extend_from_slice(b"{broken}\n");
@@ -3023,6 +3779,70 @@ mod tests {
         assert_eq!(display_safe("x\u{2028}y"), "x\\u{2028}y");
         // An escaped-looking note cannot pass for an escape.
         assert_eq!(display_safe("\\u{000a}"), "\\\\u{000a}");
+        // Invisible format characters show.
+        assert_eq!(display_safe("a\u{200b}b"), "a\\u{200b}b");
+        assert_eq!(display_safe("\u{feff}a\u{ad}"), "\\u{feff}a\\u{00ad}");
+        assert_eq!(display_safe("t\u{e0065}"), "t\\u{e0065}");
+        // So do the other invisible characters and the look-alike spaces;
+        // the ASCII space stays a space.
+        assert_eq!(display_safe("a\u{34f}b\u{fe0f}"), "a\\u{034f}b\\u{fe0f}");
+        assert_eq!(display_safe("\u{3164}x\u{e0100}"), "\\u{3164}x\\u{e0100}");
+        assert_eq!(display_safe("a\u{a0}b c\u{2003}"), "a\\u{00a0}b c\\u{2003}");
+        // A quote needs no escape outside quotes.
+        assert_eq!(display_safe("a\"b"), "a\"b");
+    }
+
+    #[test]
+    fn describe_disguising_names_the_kind_of_character() {
+        for (c, shown) in [
+            ('\u{2028}', "a line separator (U+2028)"),
+            ('\u{202e}', "a bidirectional text control (U+202E)"),
+            ('\u{200b}', "a Unicode format character (U+200B)"),
+            ('\u{e0001}', "a Unicode format character (U+E0001)"),
+            ('\u{a0}', "a look-alike space (U+00A0)"),
+            ('\u{3000}', "a look-alike space (U+3000)"),
+            ('\u{34f}', "an invisible character (U+034F)"),
+            ('\u{fe0f}', "an invisible character (U+FE0F)"),
+            ('\u{e0000}', "an invisible character (U+E0000)"),
+        ] {
+            assert!(is_disguising(c), "{shown}");
+            assert_eq!(describe_disguising(c), shown);
+        }
+    }
+
+    #[test]
+    fn display_quoted_escapes_each_character_once() {
+        assert_eq!(display_quoted("plain"), "\"plain\"");
+        assert_eq!(display_quoted("q\"uote"), "\"q\\\"uote\"");
+        assert_eq!(display_quoted("back\\slash"), "\"back\\\\slash\"");
+        assert_eq!(display_quoted("a\u{200b}\n"), "\"a\\u{200b}\\u{000a}\"");
+        assert_eq!(display_quoted(""), "\"\"");
+    }
+
+    /// Undo [`display_quoted`]: the text between the quotes, with `\"`,
+    /// `\\` and `\u{…}` decoded; `None` for anything else.
+    fn unquote(shown: &str) -> Option<String> {
+        let inner = shown.strip_prefix('"')?.strip_suffix('"')?;
+        let mut out = String::new();
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => return None,
+                '\\' => match chars.next()? {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'u' => {
+                        let rest = chars.as_str().strip_prefix('{')?;
+                        let end = rest.find('}')?;
+                        out.push(char::from_u32(u32::from_str_radix(&rest[..end], 16).ok()?)?);
+                        chars = rest[end + 1..].chars();
+                    }
+                    _ => return None,
+                },
+                c => out.push(c),
+            }
+        }
+        Some(out)
     }
 
     proptest::proptest! {
@@ -3030,6 +3850,13 @@ mod tests {
         fn display_safe_is_one_plain_line(text in ".*") {
             let shown = display_safe(&text);
             proptest::prop_assert!(!shown.chars().any(|c| c.is_control() || is_disguising(c)));
+        }
+
+        #[test]
+        fn display_quoted_is_one_value_that_decodes_back(text in ".*") {
+            let shown = display_quoted(&text);
+            proptest::prop_assert!(!shown.chars().any(|c| c.is_control() || is_disguising(c)));
+            proptest::prop_assert_eq!(unquote(&shown), Some(text));
         }
     }
 
@@ -3266,9 +4093,9 @@ mod tests {
         let other = other_dir.join("test.pass.toml");
         fs::copy(&path, &other).expect("copy");
         // A second pass with the same id and no ledger: refused, naming
-        // where the ledger of that id was last seen.
+        // where the intact ledger of that id is.
         match spend_in(&other, &request("calls", 1), NOW, &state) {
-            Err(e @ Error::LedgerMissing(_)) => {
+            Err(e @ Error::LedgerElsewhere(_)) => {
                 assert!(
                     e.to_string()
                         .contains(&ledger_identity(&ledger_path(&path)))
@@ -3370,7 +4197,7 @@ mod tests {
         let elsewhere = StateDir::new(dir.path().join("other-machine"));
         let v = view(&path, &elsewhere).expect("read");
         assert_eq!(v.witness, WitnessStatus::Missing);
-        assert!(v.warnings[0].contains("next spend records one"));
+        assert!(v.warnings[0].contains("an allowed spend records one"));
         assert!(
             !dir.path().join("other-machine").exists(),
             "reading wrote nothing"

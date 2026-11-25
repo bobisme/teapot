@@ -307,7 +307,7 @@ fn a_replay_whose_timeout_would_cross_valid_until_is_refused_and_reaches_no_peer
     // hallpass's own refusal: the work, the time left and the window end.
     assert!(
         line.contains("up to 30 s")
-            && line.contains("only 20 s")
+            && line.contains("20 s remain")
             && line.contains("valid until 2030-01-01T00:01:00Z"),
         "names the needed time, the time left and the window end: {line}"
     );

@@ -35,11 +35,11 @@ fn guide(name: &str) -> Guide {
         ),
         "init" => (
             &["hallpass init engagement.pass.toml"],
-            "Choose a new file. Fill in the owner's written approval, then run hallpass check on that file. The private template grants nothing.",
+            "Choose a new file and fill in the owner's written approval. If each debit must include a destination or specific counters, uncomment require_target_v1 or required_counters_v1 in the template. Set the approved totals under [ceilings], then run hallpass check on the filled pass.",
         ),
         "check" => (
             &["hallpass --format json check engagement.pass.toml"],
-            "On an invalid pass, correct each problems[].field using the owner's approval. After validation, use status to inspect the live window, balances and witness.",
+            "On an invalid pass, correct each problems[].field using the owner's approval. Read warnings: a window-too-long, window-ended or window-starts-far-ahead warning means the window may be a typo (check judges it by the clock, or the test clock in a debug build); a name-restriction-overlap warning means another destination allows the same addresses without names, so run lint for details. The pass stays valid and check exits 0. After validation, use status to inspect the live window, balances and witness.",
         ),
         "rehearse" => (
             &["hallpass --format json rehearse docs/required-counters.toml docs/rehearse.toml"],
@@ -69,33 +69,37 @@ fn guide(name: &str) -> Guide {
                 "hallpass --format json spend docs/required-counters.toml --charge requests=1 --charge bytes=24 --to 192.0.2.10:443/tcp@app.example.org --dry-run",
                 "hallpass --format json spend engagement.pass.toml calls --to 192.0.2.10:5060/udp --caller-ref batch-42 --require-new-ref --digest \"$digest\"",
             ],
-            "Use COUNTER with optional --n, or repeat --charge COUNTER=N. Read require_target from check or status. When true, supply --to for every debit. A targetless request returns refusal.code=target-required. Retain a checked target only with --record-target. Preview with --dry-run, then submit with the reviewed digest and required targets and charges. Use --caller-ref with --require-new-ref to deny duplicates under the writer locks. Require exit 0, command=spend, result=allowed, a positive seq, test_clock=false and a reply matching the request. A preview reserves nothing. On duplicate-reference, reconcile reference_evidence.sequences with your run record and receipt. After a lost reply, uncertain error or reference-inconclusive refusal, reconcile with the ledger and your run record before retrying.",
+            "Use COUNTER with optional --n, or repeat --charge COUNTER=N. Read require_target from check or status. When true, supply --to for every debit. A targetless request returns refusal.code=target-required. When false, a debit without --to checks no destination and has a warning that says so. Retain a checked target only with --record-target; audit-receipts can replay only retained targets. Preview with --dry-run, then submit with the reviewed digest and required targets and charges. Use --caller-ref with --require-new-ref to deny duplicates under the writer locks. Require exit 0, command=spend, result=allowed, a positive seq, test_clock=false and a reply matching the request. A preview reserves nothing. On duplicate-reference, reconcile reference_evidence.sequences (and reconciled_at, the reference reconciliations that list it) with your run record and receipt. After an adoption that may have lost lines, reference-inconclusive lasts until reconcile-references records the references from your run records. After a lost reply, uncertain error or reference-inconclusive refusal, reconcile with the ledger and your run record before retrying.",
         ),
         "digest" => (
             &["hallpass --format json digest engagement.pass.toml"],
             "Read digest from the reviewed bytes and supply that exact value to permits --digest or spend --digest. A changed pass requires fresh review.",
         ),
         "ledger" => (
-            &["hallpass --format json ledger engagement.pass.toml --counter calls"],
-            "Use the pass path. Read the verified events, sequences, totals and witness status. Reconcile an uncertain spend with your run record before considering a retry.",
+            &[
+                "hallpass --format json ledger engagement.pass.toml --counter calls",
+                "hallpass --format json ledger engagement.pass.toml --tail 20",
+            ],
+            "Use the pass path. --tail N shows the last N entries and --since SEQ shows entries with seq >= SEQ; together they give the intersection (since first, then the last N of those), and both apply after --counter. The whole chain is verified first, a tampered earlier line still fails, and totals stay for the whole ledger. A slice sets shown to {from, to, of} (null when unsliced); --tail 0 and a --since past the end show no entries. Read the verified events, sequences, totals and witness status. Reconcile an uncertain spend with your run record before considering a retry.",
         ),
         "archive" => (
             &[
                 "mkdir -m 700 approval-archive",
                 "hallpass --format json archive engagement.pass.toml approval-archive",
             ],
-            "Create a private directory once. Archive each reviewed revision there and save its digest. Use retrieve with that digest to recover the exact approved text.",
+            "Create a private directory once. Archive each reviewed revision there and save its digest. Use retrieve with that digest to recover the exact approved text. archive stores bytes only and reports provenance: unsigned, or signature-recorded when verify-approval --archive already recorded a signature for these bytes (that record is kept). The audits are complete only when run with --allowed-signers and --principal, and every revision's recorded signature verifies again for a principal named.",
         ),
         "retrieve" => (
             &["hallpass --format json retrieve approval-archive \"$digest\""],
-            "Supply the full digest from archive or ledger. Read bytes for the exact pass text. Select --format text when redirecting the original bytes to a file.",
+            "Supply the full digest from archive or ledger. Read bytes for the exact pass text. To keep the bytes as a file, use --output FILE: it creates a new file with mode 0600 and refuses an existing file or a link. Redirecting --format text output makes a file with your umask's mode, which diff and archive refuse when group or others can write it.",
         ),
         "verify-approval" => (
             &[
                 "hallpass --format json verify-approval engagement.pass.toml --signature engagement.pass.toml.sig --allowed-signers trusted_signers --principal owner@example.org",
                 "hallpass --format json verify-approval engagement.pass.toml --signature engagement.pass.toml.sig --allowed-signers trusted_signers --principal owner@example.org --archive approval-archive",
+                "hallpass --format json verify-approval engagement.pass.toml --signature engagement.pass.toml.sig --allowed-signers trusted_signers --principal owner@example.org --at 2026-11-20T09:00:00Z",
             ],
-            "Select the principal and trusted signers independently. On exit 0 and result=verified, pin the returned digest with permits --digest or spend --digest. With --archive, the exact verified bytes are retained after signature success; keep the detached signature, trust file and expected principal separately to verify them again. Those live operations check current policy.",
+            "Select the principal and trusted signers independently. On exit 0 and result=verified, pin the returned digest with permits --digest or spend --digest. The signer key's valid-after and valid-before window in the trusted signers file is checked as of now; use --at TIME to check an approval as of the time it was first used. A key outside its window is unverified with reason key-not-valid-at-time. With --archive, the exact verified bytes, the signature and a record of the principal and trust file digest are retained after signature success, and the reply's provenance is signature-recorded. An earlier, different record for the same bytes is kept, with a warning. Keep the trust file and expected principal separately: the audits verify the signatures again only with --allowed-signers and --principal. Those live operations check current policy.",
         ),
         "diff" => (
             &[
@@ -104,7 +108,7 @@ fn guide(name: &str) -> Guide {
                 "hallpass --format json diff current.toml proposed.toml --containment --at 2026-11-20T09:00:00Z",
                 "hallpass --format json diff reviewed.pass.toml proposed.pass.toml --examples --at 2026-11-20T09:00:00Z",
             ],
-            "Inspect review_required, changes and destination order. For replayable decision changes supply --examples with an explicit offset timestamp. Inspect examples.rows and truncated. For an endpoint containment proof at that instant, use --containment --at. Only contained exits 0 in this mode. An empty sample cannot establish policy equivalence. Use --budget-impact to compare both ceilings against the current ledger. Inspect over_proposed even on exit 0. A different approval ID makes the projection inapplicable (exit 2).",
+            "Inspect review_required, changes and destination order. When the digests differ and same_declared_fields is true, text_changes says what differs (comments, layout or value-spelling) and comment_changes lists each comment only one file has; comments are signed and digested like every other byte. For replayable decision changes supply --examples with an explicit offset timestamp. Inspect examples.rows (newly allowed first) and truncated; refusal-code-only changes are counted, and listed with --refusal-changes. Rows with bypasses_names_of come first: NEW allows them, without a name or with an unlisted one, through a nameless destination it adds or changes, although the destination named there restricts that address and port to names. For a containment verdict at that instant, use --containment --at. The verdict covers the whole pass: containment.endpoint_result is the endpoint proof alone, and containment.loosenings lists each later window end, earlier window start, higher or newly spendable ceiling, dropped required counter or require_target, un-revoke or changed approver or operator. Only contained exits 0 in this mode; a revoked NEW, or one whose window is closed at the instant, admits nothing and is contained (new-admits-nothing), but OLD closed with NEW open is inconclusive; widened means something other than the endpoints loosens. An expansion lists up to eight counterexamples, each in a widened class that no earlier one is in: a NEW destination and port range that no single OLD destination covers, an IPv4 network or broadcast address that NEW no longer excludes, or a bypassed names list (unnamed and with an unlisted name, listed first). more_counterexamples is true when the list is not empty and some widened class has no counterexample in it (a class may hold no new allowance), the eight are not enough, or a work limit leaves the classes unknown; false with a non-empty list means every widened class has one. An empty sample cannot establish policy equivalence. Use --budget-impact to compare both ceilings against the live ledger: the one beside NEW, or the one beside OLD when NEW has none. Inspect budget_impact.ledger and ledger_source. Inspect over_proposed even on exit 0. A different approval ID makes the projection inapplicable (exit 2).",
         ),
         "consumer-coverage" => (
             &[
@@ -114,20 +118,20 @@ fn guide(name: &str) -> Guide {
         ),
         "lint" => (
             &["hallpass --format json lint engagement.pass.toml"],
-            "Inspect findings for overlapping destination names and ports, and truncated for omitted findings. Lint is advisory and can return exit 0 with findings.",
+            "Inspect findings for overlapping destination names and ports and for destinations that grant more than 1024 ports (wide-port-grant), truncated for omitted overlaps, and warnings. Lint is advisory and can return exit 0 with findings.",
         ),
         "test-pass" => (
             &[
                 "hallpass --format json test-pass docs/review-approval.toml docs/review-suite.toml",
                 "hallpass --format json test-pass engagement.pass.toml owner-suite.toml --strength",
             ],
-            "Run the bundled example from the checkout, or supply your own pass and suite paths. Each case provides id, at, to and expected, with optional name and duration. --strength evaluates the baseline, then bounded in-memory copies with destination names removed or an adjacent valid port added. Inspect mutation_strength.mutations and first_distinguishing_case. Survivors and partial analysis exit 2; survivors are review prompts. All evaluations are offline.",
+            "Run the bundled example from the checkout, or supply your own pass and suite paths. Each case provides id, at, to and expected, with optional name and duration. --strength evaluates the baseline, then bounded in-memory copies with destination names removed, an adjacent valid port added, a network widened by one bit, the other transport added, or the window moved one second wider. Mutations that cannot be observed or would not validate, such as ceilings, are reported as skipped. Inspect mutation_strength.mutations and first_distinguishing_case. Survivors and partial analysis exit 2; survivors are review prompts. All evaluations are offline.",
         ),
         "approval-id" => (
             &[
                 "hallpass --format json approval-id --owner 'Example Corp' --reference 'approval-42'",
             ],
-            "Use the id in revisions of the same written approval. Preserve the owner and reference strings exactly. Distinct approvals need distinct identities and budgets.",
+            "Use the id in revisions of the same written approval. Preserve the owner and reference strings exactly. They follow the rules of approval.owner and approval.reference: an owner or reference a pass could not hold, such as one with a zero-width or no-break space, is a usage error that names the field and the character, and no id is printed. Distinct approvals need distinct identities and budgets.",
         ),
         _ => return history_guide(name),
     };
@@ -141,33 +145,36 @@ fn history_guide(name: &str) -> Guide {
             "After a lost spend reply, supply the exact reference from your durable run record. Compare matching sequences, digests, charges and retained targets. Found exits 0. Absent or ambiguous exits 2. Reconcile before retrying. A receipt records a debit and cannot establish that the external action occurred.",
         ),
         "audit-receipts" => (
-            &["hallpass --format json audit-receipts engagement.pass.toml approval-archive"],
-            "Archive each reviewed revision before spending with --record-target. Replay retained endpoints at their recorded instant, then inspect mismatches, gaps and the independent witness status. Complete exits 0. Incomplete or mismatch exits 2. A damaged input exits 1.",
+            &[
+                "hallpass --format json audit-receipts engagement.pass.toml approval-archive --allowed-signers trusted_signers --principal owner@example.org",
+                "hallpass --format json audit-receipts engagement.pass.toml approval-archive --allowed-signers trusted_signers --principal owner@example.org --principal owner@example.net",
+            ],
+            "Archive each reviewed revision with verify-approval --archive before spending with --record-target. Supply your own trusted signers file with --allowed-signers and the owner's principal with --principal: the file decides whose keys count, and --principal decides who must have approved. The audit runs ssh-keygen -Y verify again for each recorded signature over the archived bytes, once per digest and principal until one verifies (repeat --principal for an owner with several), as of the time the revision was first used (--signatures-as-of now for the current time). Replay retained endpoints at their recorded instant, then inspect mismatches, gaps, revisions, signatures and the independent witness status. Complete exits 0 only when every revision used is signature-verified for a principal named, so never without --allowed-signers and --principal: a signature record alone is signature-recorded with a signature-not-reverified gap, and a signature verified only for the principal its record names is a signer-not-pinned gap. A rejected signature is a signature-rejected gap with a reason, such as key-not-valid-at-time for a key outside its valid-after or valid-before window; revisions without a record are approval-unverified gaps. A revision archived before a pass rule it breaks is a revision-unparsable gap, and its signature is still verified: never edit archived bytes; re-run the audit with the hallpass version that recorded the work, or accept the gap. Incomplete or mismatch exits 2. A damaged input, an unreadable trusted signers file, or an ssh-keygen that cannot run when a recorded signature needs verifying, exits 1.",
         ),
         "audit-charges" => (
             &[
-                "hallpass audit-charges engagement.pass.toml approval-archive",
-                "hallpass --format json audit-charges engagement.pass.toml approval-archive",
+                "hallpass audit-charges engagement.pass.toml approval-archive --allowed-signers trusted_signers --principal owner@example.org",
+                "hallpass --format json audit-charges engagement.pass.toml approval-archive --allowed-signers trusted_signers --principal owner@example.org",
             ],
-            "Replay each recorded charge against its archived revision and earlier totals. Mismatches and gaps can coexist; carry is not an original debit. The witness is reported separately. This checks accounting, not external work or endpoints.",
+            "Replay each recorded charge against its archived revision and earlier totals. Mismatches and gaps can coexist; carry is not an original debit. Supply your own trusted signers file with --allowed-signers and the owner's principal with --principal so that each recorded signature is verified again, as in audit-receipts. Inspect revisions for each digest used, with its first and last sequence, first use, verification time and provenance; complete needs every one signature-verified for a principal named, so never without --allowed-signers and --principal. The witness is reported separately. This checks accounting, not external work or endpoints.",
         ),
         "reconcile" => (
             &[
                 "hallpass reconcile engagement.pass.toml manifest.json",
                 "hallpass --format json reconcile engagement.pass.toml manifest.json",
             ],
-            "Compare a version 1 local manifest with the available verified ledger in one pass. See docs/EVIDENCE.md for the JSON schema. Missing or duplicate references and mismatched or unrecorded details exit 2; invalid input or history exits 1. This is accounting evidence, not proof of external work.",
+            "Compare a version 1 local manifest with the available verified ledger in one pass. See docs/EVIDENCE.md for the JSON schema. Read rows[].differences: each entry names a field that differs, the candidate sequence, the manifest value (expected) and the ledger value (recorded); null means that side has none. Missing or duplicate references and mismatched or unrecorded details exit 2; invalid input or history exits 1. This is accounting evidence, not proof of external work.",
         ),
         "compare-backups" => (
             &[
                 "hallpass --format json compare-backups engagement.pass.toml backup-a.ledger backup-b.ledger",
                 "hallpass --format json compare-backups engagement.pass.toml --ancestry backup-a.ledger backup-b.ledger",
             ],
-            "Supply up to 32 candidate ledger files and the pass identifying the witness. Inspect each verified tip, relation and tip_group, then review the assessment. By default distinct extensions are ambiguous. With --ancestry, verified prefix links and maximal groups distinguish successive backups from competing branches. Recheck the chosen file after restoration. Per-file input failures exit 1, preserving other rows.",
+            "Supply up to 32 candidate ledger files and the pass identifying the witness. Inspect each verified tip, relation and tip_group, then review the assessment. By default distinct extensions are ambiguous. With --ancestry, verified prefix links and maximal groups distinguish successive backups from competing branches. Only candidates that extend the witness are compared, so empty prefix_links does not mean the backups are unrelated. Recheck the chosen file after restoration. Per-file input failures exit 1, preserving other rows.",
         ),
         "checkpoint" => (
             &["hallpass --format json checkpoint engagement.pass.toml > checkpoint.json"],
-            "After a ledger exists, retain this JSON separately from it. Use verify-checkpoint on the ledger and the retained JSON to check the history later.",
+            "After a ledger exists, retain this JSON separately from it. Before the first spend it exits 2 with result empty and exports nothing. JSON witness.relation says matches, lags or absent. Use verify-checkpoint on the ledger and the retained JSON to check the history later.",
         ),
         "verify-checkpoint" => (
             &[
@@ -180,7 +187,14 @@ fn history_guide(name: &str) -> Guide {
                 "hallpass --format json adopt engagement.pass.toml --preview",
                 "hallpass --format json adopt engagement.pass.toml --reason 'restored from backup' --token \"$token\"",
             ],
-            "Use this for recovery. Inspect case, present, carry and totals in the preview. After reviewing them, supply its token and a reason to record the adoption. A stale token requires a new review. An appended adoption still counts after a witness update failure.",
+            "Use this for recovery. Inspect case, present, carry, totals and warnings in the preview: an adoption that carries totals leaves later --require-new-ref spends reference-inconclusive until reconcile-references records the references that may be in the lost lines. After reviewing them, supply its token and a reason to record the adoption. A stale token requires a new review. An appended adoption still counts after a witness update failure. A ledger that is intact where the witness last saw it is not adopted (ledger-elsewhere): replace that pass file's content instead.",
+        ),
+        "reconcile-references" => (
+            &[
+                "hallpass --format json ledger engagement.pass.toml",
+                "hallpass --format json reconcile-references engagement.pass.toml --adoption 1 --references lost-references.json --reason 'every reference in the run journals of shift 17'",
+            ],
+            "Use this after an adoption that may have lost lines, when guarded spends are refused as reference-inconclusive. Read unreconciled_adoption from ledger. From your run records, list every caller reference that may be in the lost lines, in a JSON file {\"version\": 1, \"pass_id\": ID, \"references\": [...]}, and give a reason. A listed reference is then refused as duplicate-reference; any other is checked against the ledger. A reference left off the list is accepted as new, so list every reference your run records used on this pass. Another adoption that may lose lines needs its own reconciliation. A reconciliation permits nothing and changes no count.",
         ),
         _ => unreachable!("missing help for {name}"),
     };
