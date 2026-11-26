@@ -2,3 +2,4 @@
 {"ts":"2026-11-26T08:08:41.672958441Z","author":"teapot-dev","event":"ReviewersRequested","data":{"review_id":"cr-3nvacx","reviewers":["teapot-security"]}}
 {"ts":"2026-11-26T08:09:22.854321998Z","author":"teapot-security","event":"ReviewerVoted","data":{"review_id":"cr-3nvacx","vote":"lgtm","reason":"LGTM: exact commit 18229e0226e7826e59218204a651efc8eaef69fb; docs-only patch SHA-256 96ba543a1f9786764c9858ed4750618004d90d0d8515459a46b6100b46035a80; rejected prototype evidence and code removal independently verified.","target_commit":"18229e0226e7826e59218204a651efc8eaef69fb"}}
 {"ts":"2026-11-26T08:09:23.769774423Z","author":"teapot-security","event":"ReviewApproved","data":{"review_id":"cr-3nvacx","target_commit":"18229e0226e7826e59218204a651efc8eaef69fb"}}
+{"ts":"2026-11-26T08:11:08.907742253Z","author":"teapot-dev","event":"ReviewMerged","data":{"review_id":"cr-3nvacx","final_commit":"9fd2654b661f2d121407dabfaf44d404e6116278"}}
