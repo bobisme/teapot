@@ -96,6 +96,39 @@ impl Fixture {
         fs::read_to_string(runs[0].join(file)).unwrap_or_default()
     }
 
+    fn live_log(&self, pid: u32, file: &str) -> String {
+        let path = self.tmp.path().join("log").join(pid.to_string()).join(file);
+        match fs::read_to_string(&path) {
+            Ok(log) => log,
+            // Launched reports the spawned PID before the fake creates its log.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => panic!("read {}: {error}", path.display()),
+        }
+    }
+
+    fn wait_for_cdp(&self, session: &mut Session, file: &str, observed: impl Fn(&str) -> bool) {
+        let mut pid = None;
+        let mut log = String::new();
+        for _ in 0..200 {
+            match session.try_next() {
+                Some(SessionEvent::Launched(launched)) => pid = Some(launched.pid),
+                Some(SessionEvent::Done(result)) => {
+                    panic!("browser ended before the expected CDP command: {result:?}")
+                }
+                None => {}
+            }
+            if let Some(pid) = pid {
+                log = self.live_log(pid, file);
+                if log.lines().any(&observed) {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pid = pid.expect("browser never launched");
+        panic!("browser {pid} did not record the expected CDP command in {file}: {log}");
+    }
+
     fn spec(&self, exe: PathBuf, headless: bool) -> SessionSpec {
         let profile = Profile::create(&self.cache()).expect("profile");
         let proxy = std::net::SocketAddr::from(([127, 0, 0, 1], 18080));
@@ -226,6 +259,23 @@ fn headless_loads_over_the_pipe_and_removes_the_profile() {
 }
 
 #[test]
+fn live_cdp_log_can_start_after_the_launch_pid_is_known() {
+    let fx = Fixture::new();
+    let pid = 42;
+    assert!(
+        fx.live_log(pid, "cdp").is_empty(),
+        "child has not logged yet"
+    );
+
+    let run = fx.tmp.path().join("log").join(pid.to_string());
+    fs::create_dir(&run).expect("fake browser log directory");
+    assert!(fx.live_log(pid, "cdp").is_empty(), "no CDP commands yet");
+
+    fs::write(run.join("cdp"), "Runtime.evaluate\n").expect("first CDP command");
+    assert_eq!(fx.live_log(pid, "cdp"), "Runtime.evaluate\n");
+}
+
+#[test]
 fn persistent_headless_session_survives_first_load_until_cancelled() {
     let fx = Fixture::new();
     let exe = fx.exe("chromium", FAKE_BROWSER);
@@ -233,25 +283,7 @@ fn persistent_headless_session_survives_first_load_until_cancelled() {
     spec.keep_open = true;
     let profile = spec.launch.profile.root().to_owned();
     let mut session = Session::start(spec);
-    let mut launched = false;
-    for _ in 0..200 {
-        match session.try_next() {
-            Some(SessionEvent::Launched(_)) => launched = true,
-            Some(SessionEvent::Done(result)) => {
-                panic!("persistent browser ended early: {result:?}")
-            }
-            None => {}
-        }
-        if launched && fx.log("cdp").lines().any(|line| line == "Runtime.evaluate") {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(launched, "browser never launched");
-    assert!(
-        fx.log("cdp").lines().any(|line| line == "Runtime.evaluate"),
-        "first page load did not complete"
-    );
+    fx.wait_for_cdp(&mut session, "cdp", |line| line == "Runtime.evaluate");
     assert!(
         session.try_next().is_none(),
         "session ended after first load"
@@ -275,34 +307,10 @@ fn persistent_headless_session_arms_and_resumes_a_target_after_first_load() {
         .extra_env
         .push(("FAKE_BROWSER_POPUP".to_owned(), PathBuf::from("1")));
     let mut session = Session::start(spec);
-    let mut launched = false;
-    for _ in 0..200 {
-        match session.try_next() {
-            Some(SessionEvent::Launched(_)) => launched = true,
-            Some(SessionEvent::Done(result)) => {
-                panic!("persistent browser ended before its popup was resumed: {result:?}")
-            }
-            None => {}
-        }
-        if launched {
-            let log = fx.log("cdp-json");
-            if log
-                .lines()
-                .any(|line| line.contains("Runtime.runIfWaitingForDebugger") && line.contains("S2"))
-            {
-                session.terminate_and_wait();
-                return;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let log = if launched {
-        fx.log("cdp-json")
-    } else {
-        String::new()
-    };
+    fx.wait_for_cdp(&mut session, "cdp-json", |line| {
+        line.contains("Runtime.runIfWaitingForDebugger") && line.contains("S2")
+    });
     session.terminate_and_wait();
-    panic!("auto-attached target was not armed and resumed: {log}");
 }
 
 #[test]
