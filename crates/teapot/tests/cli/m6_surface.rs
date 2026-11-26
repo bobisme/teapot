@@ -2,12 +2,18 @@
 //!
 //! Each command owner registers its own surface under its slot. The shared
 //! CLI snapshot checks consume these rows alongside the M5 surfaces.
+//!
+//! The SOCKS, bot-protection and demo walks remain for bn-28pg. WebSocket
+//! and HTTP/2 replay surfaces are approval-held (bn-2je8, bn-hty8), and
+//! bn-33km is unfinished; none are covered by this partial slice.
 
 pub use crate::m5_surface::Surface;
 
 /// The M6 additions to the command surface checks.
 pub const SURFACES: &[&Surface] = &[
     // M6 (notes/m6-layout.md): one surface per owning bone.
+    // bn-2m4t: clearance revocation.
+    CLEARANCES,
     // bn-2je8: WebSocket commands (`m6_websocket.rs`).
     // bn-3pxi: Demo (`m6_demo.rs`).
     &crate::m6_demo::SURFACE,
@@ -20,3 +26,149 @@ pub const SURFACES: &[&Surface] = &[
     // bn-yzb1: Doctor target option (`m6_doctor_target.rs`).
     &crate::m6_doctor_target::SURFACE,
 ];
+
+// Existing coverage is in the sessions guide and shared snapshot tables.
+const CLEARANCES: &Surface = &Surface {
+    bone: "bn-2m4t",
+    commands: &["clearances.drop"],
+    ..Surface::EMPTY
+};
+
+// A new declaration in the M6 slot must be mapped and given a surface.
+const M6_DECLARATIONS: &[(&str, &str)] = &[
+    ("clearances::ClearancesDrop", "clearances.drop"),
+    ("demo::Demo", "demo"),
+];
+
+#[test]
+fn every_landed_m6_command_has_exactly_one_surface() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use teapot_api::commands::all;
+
+    let registry = include_str!("../../../teapot-api/src/commands/mod.rs");
+    let slot = registry
+        .split("// M6 (notes/m6-layout.md): register each command")
+        .nth(1)
+        .expect("M6 registry slot")
+        .split("\n];")
+        .next()
+        .expect("end of slot");
+    let declarations: BTreeSet<_> = slot
+        .lines()
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix("CommandInfo::of::<")?
+                .split_once('>')
+                .map(|(name, _)| name)
+        })
+        .collect();
+    let mapped: BTreeSet<_> = M6_DECLARATIONS.iter().map(|(decl, _)| *decl).collect();
+    assert_eq!(
+        declarations, mapped,
+        "update the M6 declaration mapping and register a surface"
+    );
+
+    let infos = all().expect("registry");
+    let mut owners = BTreeMap::new();
+    for surface in SURFACES {
+        assert!(!surface.bone.is_empty(), "surface without a bone");
+        for &command in surface.commands {
+            assert!(
+                infos.iter().any(|info| info.name() == command),
+                "{}: {command} is not registered",
+                surface.bone
+            );
+            assert!(
+                owners.insert(command, surface.bone).is_none(),
+                "{command} has multiple M6 surfaces"
+            );
+        }
+        for name in surface
+            .structural_only
+            .iter()
+            .chain(surface.not_run)
+            .chain(surface.no_captured)
+            .chain(surface.escape_tested_in)
+            .map(|(name, _)| *name)
+            .chain(surface.fixtures.iter().map(|(name, _)| *name))
+            .chain(surface.shows_captured.iter().copied())
+        {
+            assert!(
+                surface.commands.contains(&name),
+                "{}: row names unowned {name}",
+                surface.bone
+            );
+        }
+    }
+    for &(_, command) in M6_DECLARATIONS {
+        assert!(owners.contains_key(command), "{command} has no M6 surface");
+    }
+}
+
+#[test]
+fn printed_m6_lines_run_against_the_testbed() {
+    use crate::exit_codes::{code, stderr, stdout};
+    use teapot_api::commands::guide::split_command_line;
+    let world = crate::macros_run::World::new(&[]);
+    let mut ran = 0;
+    for surface in SURFACES {
+        for &(line, expected) in surface.printed_as_is {
+            let words = split_command_line(line);
+            assert_eq!(words.first().map(String::as_str), Some("teapot"), "{line}");
+            let args: Vec<_> = words.iter().skip(1).map(String::as_str).collect();
+            let out = world.run(&args);
+            assert_eq!(
+                code(&out),
+                expected,
+                "{}: {line}\n{}{}",
+                surface.bone,
+                stdout(&out),
+                stderr(&out)
+            );
+            ran += 1;
+        }
+    }
+    assert!(ran >= 2, "the registered printed rows disappeared");
+}
+
+#[test]
+fn http2_guide_runs_in_order_against_the_testbed() {
+    use crate::exit_codes::{code, stderr, stdout};
+    use teapot_api::commands::guide::{split_command_line, topic};
+    let world = crate::macros_run::World::new(&[]);
+    crate::m5_guide::browse_all(&world, &["/hello"]);
+    // The testbed request above is HTTP/1. Seed an HTTP/2 capture so the
+    // guide's filtered export has a matching flow as well.
+    let har = format!(
+        r#"{{"log":{{"version":"1.2","creator":{{"name":"test"}},"entries":[{{"startedDateTime":"2026-11-19T10:00:00Z","request":{{"method":"GET","url":"{}/hello","httpVersion":"HTTP/2","headers":[],"bodySize":0}},"response":{{"status":200,"statusText":"OK","httpVersion":"HTTP/2","headers":[],"bodySize":2,"content":{{"size":2,"text":"ok"}}}}}}]}}}}"#,
+        world.tb_origin()
+    );
+    let path = world.root().join("h2.har");
+    std::fs::write(&path, har).expect("HAR fixture");
+    let imported = world.run(&["flows", "import", &path.to_string_lossy()]);
+    assert_eq!(code(&imported), 0, "{}", stderr(&imported));
+    let expected = [
+        "teapot flows list proto:h2 --fields id,proto,host,path",
+        "teapot flows list 'proto:h1 or proto:ws' --json",
+        "teapot flows show @last --part headers --json",
+        "teapot flows export proto:h2 --as har",
+    ];
+    let guide = topic("http2").expect("http2 topic");
+    assert_eq!(
+        guide.steps.iter().map(|s| s.command).collect::<Vec<_>>(),
+        expected
+    );
+    for step in guide.steps {
+        let words = split_command_line(step.command);
+        let args: Vec<_> = words.iter().skip(1).map(String::as_str).collect();
+        let out = world.run(&args);
+        assert_eq!(
+            code(&out),
+            0,
+            "{}\n{}{}",
+            step.command,
+            stdout(&out),
+            stderr(&out)
+        );
+    }
+}
