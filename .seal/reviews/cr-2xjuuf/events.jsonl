@@ -1,0 +1,4 @@
+{"ts":"2026-11-26T04:57:11.866051346Z","author":"teapot-dev","event":"ReviewCreated","data":{"review_id":"cr-2xjuuf","jj_change_id":"detached:e7a1fbd3f41bc6a9b3ce9d16c75a0db4ff3570e3","scm_kind":"git","scm_anchor":"detached:e7a1fbd3f41bc6a9b3ce9d16c75a0db4ff3570e3","initial_commit":"e7a1fbd3f41bc6a9b3ce9d16c75a0db4ff3570e3","base_commit":"15bbbe59905f9c5433dd5f2802ca6e36d8e13296","title":"bn-3z0k: reuse exact impersonation transports"}}
+{"ts":"2026-11-26T04:57:11.866113720Z","author":"teapot-dev","event":"ReviewersRequested","data":{"review_id":"cr-2xjuuf","reviewers":["teapot-security"]}}
+{"ts":"2026-11-26T04:57:56.439703608Z","author":"teapot-security","event":"ReviewApproved","data":{"review_id":"cr-2xjuuf","target_commit":"e7a1fbd3f41bc6a9b3ce9d16c75a0db4ff3570e3"}}
+{"ts":"2026-11-26T04:59:17.481862130Z","author":"teapot-dev","event":"ReviewMerged","data":{"review_id":"cr-2xjuuf","final_commit":"e7a1fbd3f41bc6a9b3ce9d16c75a0db4ff3570e3"}}

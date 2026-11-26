@@ -20,8 +20,8 @@ use teapot_core::names::canonical::WireHost;
 #[cfg(feature = "test-hooks")]
 use teapot_impersonate::WireDispatchPause;
 use teapot_impersonate::{
-    AuthorizationGate, BrowserProfile, ImpersonateClient, RequestCancellation, RequestScope,
-    SendPermit, TransactionEvidence, profile_for_request,
+    AddressEvidence, AuthorizationGate, BrowserProfile, ImpersonateClient, RequestCancellation,
+    RequestScope, SendPermit, TransactionEvidence, profile_for_request,
 };
 
 use super::backend::{Backend, BackendOpen};
@@ -684,12 +684,11 @@ fn deliver(
 ) {
     let response = permit.send_controlled(request, cancellation);
     let response = match response {
-        Ok(response) if response.resolver_calls == 1 => response,
-        Ok(_) => {
-            let error = "checked resolver was not called exactly once".to_owned();
-            finish_dispatch(dispatch, Err(error.clone()));
-            finish_response(dispatch, Some(error));
-            return;
+        Ok(response) => {
+            match response.address_evidence {
+                AddressEvidence::FreshCheckedDial | AddressEvidence::ReusedExactTransport => {}
+            }
+            response
         }
         Err(error) => {
             finish_dispatch(dispatch, Err(error.clone()));
