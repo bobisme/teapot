@@ -32,9 +32,18 @@ use crate::registry::{ErrorClass, Failure};
 /// The socket's file name inside its project directory.
 pub const SOCKET_NAME: &str = "control.sock";
 
-/// The longest socket path Linux accepts: `sun_path` is 108 bytes and ends
-/// with a NUL.
-pub const MAX_SOCKET_PATH: usize = 107;
+/// The target's `sockaddr_un.sun_path` capacity in bytes, reserving one byte
+/// for the terminating NUL.
+pub const MAX_SOCKET_PATH: usize = {
+    // Infer the array length from the field type so struct padding is irrelevant.
+    const fn sun_path_len<const N: usize>(
+        _: fn(&libc::sockaddr_un) -> &[libc::c_char; N],
+    ) -> usize {
+        N
+    }
+
+    sun_path_len(|addr| &addr.sun_path) - 1
+};
 
 /// A project ID, validated as 32 lower-case hex digits, so it is always a
 /// single safe path component.
@@ -565,25 +574,29 @@ mod tests {
 
     #[test]
     fn path_too_long_is_a_typed_error_with_the_fix() {
-        let long = PathBuf::from("/").join("r".repeat(70));
-        let err = SocketPaths::new(&long, &key()).expect_err("too long");
-        let SocketDirError::PathTooLong { len, max, .. } = &err else {
+        #[cfg(target_os = "linux")]
+        assert_eq!(MAX_SOCKET_PATH, 107);
+        #[cfg(target_os = "macos")]
+        assert_eq!(MAX_SOCKET_PATH, 103);
+
+        let project = key();
+        let path_overhead = project.as_str().len() + SOCKET_NAME.len() + 3; // three slashes
+        let mut runtime_name = "r".repeat(MAX_SOCKET_PATH - path_overhead);
+        let root = Path::new("/");
+        let fits = SocketPaths::new(&root.join(&runtime_name), &project).expect("fits exactly");
+        assert_eq!(fits.socket().as_os_str().len(), MAX_SOCKET_PATH);
+        let addr = std::os::unix::net::SocketAddr::from_pathname(fits.socket()).expect("fits std");
+        assert_eq!(addr.as_pathname(), Some(fits.socket()));
+
+        runtime_name.push('r');
+        let err = SocketPaths::new(&root.join(&runtime_name), &project).expect_err("one byte over");
+        let SocketDirError::PathTooLong { path, len, max } = &err else {
             panic!("{err}");
         };
-        // "/" + 70 + "/" + 32 + "/" + 12
-        assert_eq!((*len, *max), (117, 107));
+        assert_eq!((*len, *max), (MAX_SOCKET_PATH + 1, MAX_SOCKET_PATH));
+        assert!(std::os::unix::net::SocketAddr::from_pathname(path).is_err());
         assert_eq!(err.reason(), reason::SOCKET_PATH_TOO_LONG);
         assert!(err.fix().expect("fix").contains("XDG_RUNTIME_DIR"));
-        // 107 bytes exactly is accepted.
-        let fits = PathBuf::from("/").join("r".repeat(60));
-        assert_eq!(
-            SocketPaths::new(&fits, &key())
-                .expect("fits")
-                .socket()
-                .as_os_str()
-                .len(),
-            107
-        );
     }
 
     #[test]
