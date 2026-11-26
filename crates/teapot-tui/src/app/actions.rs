@@ -1266,6 +1266,16 @@ pub const ACTIONS: &[ActionDef] = &[
         .keys(&[(JOBS, "Tab"), (JOBS, "BackTab")])
         .hint("pane")
         .help("Move the keys between the list of jobs and the detail (the result grid)"),
+    ActionDef::ui("jobs-view.summary-up", crate::views::jobs::race_summary_up)
+        .keys(&[(JOBS, "[")])
+        .hint("summary up")
+        .help("Scroll the race summary up")
+        .group(crate::views::jobs::MOVE),
+    ActionDef::ui("jobs-view.summary-down", crate::views::jobs::race_summary_down)
+        .keys(&[(JOBS, "]")])
+        .hint("summary down")
+        .help("Scroll the race summary down")
+        .group(crate::views::jobs::MOVE),
     ActionDef::ui("jobs-view.enter", crate::views::jobs::enter)
         .keys(&[(JOBS, "Enter")])
         .hint("open")

@@ -39,10 +39,13 @@
 //!   never sorts a page), `m` shows the matched rows only. A running job's
 //!   grid appends rows as they land, and follows the tail when the selection
 //!   is on the last row of an ascending `seq` order.
-//! - **race**: the grouped table of the race (state, status, length, how many,
-//!   whether they count as a success). No command reads a finished race's
-//!   stored result, so the table is the reply of a `flows race` this session
-//!   ran (held for the last [`MAX_RACES`]); any other race job shows its row.
+//! - **race**: a cell-selectable grid of the grouped answers (count, state,
+//!   status, length and success), with a row per flow so each can be opened.
+//!   A group without a flow still gets a row. At most [`MAX_RACE_ROWS`] rows
+//!   are drawn. The summary scrolls with `[` and `]` or the mouse wheel,
+//!   independently of the grid. No command reads a finished race's stored result, so this is
+//!   the reply of a `flows race` this session ran (the last [`MAX_RACES`]);
+//!   any other race job shows its row and explains the missing results.
 //! - anything else (authz compare, macro runs): the row's numbers.
 //!
 //! # Calls
@@ -104,7 +107,7 @@ pub const MOVE: ActionGroup = ActionGroup {
     chord: "↑↓",
     hint: "move",
     help: "Move: j/k or Up/Down, PageUp/PageDown, Home/End (g g, G); h/l or Left/Right across \
-           the result grid's columns",
+           the result grid's columns; [ and ] scroll a race summary",
 };
 
 /// Hit target of the list's area (the wheel).
@@ -115,6 +118,8 @@ pub const LIST_ROW: &str = "jobs.row";
 pub const GRID_PANE: &str = "jobs.grid";
 /// Hit target of a result cell (`row * columns + column`).
 pub const GRID_CELL: &str = "jobs.cell";
+/// Scrollable race summary above the result grid.
+pub const RACE_SUMMARY: &str = "jobs.race-summary";
 
 /// Rows of one `jobs list` page.
 pub const PAGE: u32 = 100;
@@ -138,6 +143,15 @@ pub const MAX_ENDPOINTS: usize = 50;
 pub const REFRESH: Duration = Duration::from_secs(2);
 
 /// The result grid's columns: header and width.
+const RACE_COLUMNS: [(&str, u16); 6] = [
+    ("count", 6),
+    ("state", 16),
+    ("status", 7),
+    ("length", 9),
+    ("success", 8),
+    ("flow", 9),
+];
+const MAX_RACE_ROWS: usize = 100;
 const COLUMNS: [(&str, u16); 9] = [
     ("payload", 24),
     ("status", 6),
@@ -156,7 +170,7 @@ pub enum Pane {
     /// The list of jobs.
     #[default]
     List,
-    /// The detail (the result grid of a fuzz job, else its text).
+    /// The detail (a fuzz or race grid, otherwise text).
     Detail,
 }
 
@@ -297,6 +311,8 @@ pub struct JobsView {
     built: Cell<usize>,
     fuzz: FuzzState,
     races: Vec<FlowRaced>,
+    race_grid: Grid,
+    race_grid_job: Option<u64>,
     last_race: Option<u64>,
     inbox: Arc<Mutex<Inbox>>,
     /// A flow `o` asked Flows to show, once its filter lands.
@@ -334,6 +350,8 @@ impl Default for JobsView {
             built: Cell::new(0),
             fuzz: FuzzState::new(),
             races: Vec::new(),
+            race_grid: Grid::new(GRID_PANE, GRID_CELL),
+            race_grid_job: None,
             last_race: None,
             inbox: Arc::default(),
             pending_open: None,
@@ -481,6 +499,12 @@ impl JobsView {
         self.races.len()
     }
 
+    /// Selected cell in the race result grid.
+    #[must_use]
+    pub const fn race_selected(&self) -> GridPos {
+        self.race_grid.selected()
+    }
+
     /// Sets the period of the periodic read (default [`REFRESH`]); for tests.
     pub const fn set_refresh(&mut self, every: Duration) {
         self.refresh = every;
@@ -513,6 +537,7 @@ impl JobsView {
         if self.races.len() > MAX_RACES {
             self.races.remove(0);
         }
+        self.reconcile_race_grid();
     }
 
     // --- lines ---------------------------------------------------------------
@@ -551,6 +576,53 @@ impl JobsView {
         self.selected_row()
             .filter(|r| r.kind == "fuzz")
             .map(|r| r.id)
+    }
+
+    fn selected_race(&self) -> Option<&FlowRaced> {
+        let job = self.selected_row().filter(|r| r.kind == "race")?;
+        self.races.iter().find(|r| r.job == Some(job.id))
+    }
+
+    fn reconcile_race_grid(&mut self) {
+        let job = self.selected_race().and_then(|r| r.job);
+        if self.race_grid_job == job {
+            let pos = self.race_grid.selected();
+            self.race_grid.select(GridPos {
+                row: pos.row.min(self.race_rows().saturating_sub(1)),
+                col: pos.col,
+            });
+        } else {
+            self.race_grid_job = job;
+            self.race_grid.select(GridPos::default());
+            self.detail_scroll.set(0);
+        }
+    }
+
+    fn race_rows(&self) -> usize {
+        self.selected_race().map_or(0, |r| {
+            r.groups
+                .iter()
+                .take(MAX_RACE_ROWS + 1)
+                .fold(0usize, |n, g| n.saturating_add(g.flows.len().max(1)))
+                .min(MAX_RACE_ROWS)
+        })
+    }
+
+    fn race_row(
+        &self,
+        mut row: usize,
+    ) -> Option<(&teapot_api::commands::flows_race::RaceGroup, Option<u64>)> {
+        if row >= MAX_RACE_ROWS {
+            return None;
+        }
+        for group in &self.selected_race()?.groups {
+            let count = group.flows.len().max(1);
+            if row < count {
+                return Some((group, group.flows.get(row).copied()));
+            }
+            row -= count;
+        }
+        None
     }
 
     /// Moves the selection by `delta` jobs.
@@ -601,6 +673,7 @@ impl JobsView {
         self.detail = None;
         self.detail_scroll.set(0);
         self.list_offset.set(0);
+        self.reconcile_race_grid();
     }
 }
 
@@ -699,12 +772,30 @@ pub(crate) fn on_mouse(app: &mut App, mouse: &Mouse) -> Cmd<Msg> {
         app.jobs.step(wheel.rows());
         return after_move(app);
     }
+    if app.jobs.selected_race().is_some()
+        && let Some(wheel) = wheel_over_any(mouse, &[RACE_SUMMARY])
+    {
+        let at = app
+            .jobs
+            .detail_scroll
+            .get()
+            .saturating_add_signed(wheel.rows());
+        app.jobs.detail_scroll.set(at);
+        return Cmd::None;
+    }
     if app.jobs.fuzz_selected_job().is_some() {
         let (rows, cols) = (app.jobs.fuzz.total, COLUMNS.len());
         if app.jobs.fuzz.grid.on_mouse(mouse, rows, cols) {
             app.jobs.pane = Pane::Detail;
             app.jobs.fuzz.problem = None;
             return ensure_window(app, false);
+        }
+    }
+    if app.jobs.selected_race().is_some() {
+        let rows = app.jobs.race_rows();
+        if app.jobs.race_grid.on_mouse(mouse, rows, RACE_COLUMNS.len()) {
+            app.jobs.pane = Pane::Detail;
+            return Cmd::None;
         }
     }
     Cmd::None
@@ -850,6 +941,7 @@ fn ensure_window(app: &mut App, force: bool) -> Cmd<Msg> {
 /// What follows a move of the selection: its detail, its rows, maybe a page.
 fn after_move(app: &mut App) -> Cmd<Msg> {
     app.jobs.detail_scroll.set(0);
+    app.jobs.reconcile_race_grid();
     Cmd::Batch(vec![
         prefetch(app),
         ensure_detail(app, false),
@@ -940,6 +1032,7 @@ fn take_page(app: &mut App, page: load::Page) {
         }
     }
     v.relocate();
+    v.reconcile_race_grid();
 }
 
 fn take_results(app: &mut App, read: load::ResultsRead) {
@@ -1104,6 +1197,33 @@ fn go(app: &mut App, to: Go) -> Cmd<Msg> {
             f.problem = None;
             ensure_window(app, false)
         }
+        (Pane::Detail, None) if app.jobs.selected_race().is_some() => {
+            let rows = app.jobs.race_rows();
+            let grid = &mut app.jobs.race_grid;
+            let GridPos { row, col } = grid.selected();
+            let last_row = rows.saturating_sub(1);
+            let page = grid.page();
+            let pos = match to {
+                Go::Rows(d) => GridPos {
+                    row: row.saturating_add_signed(d).min(last_row),
+                    col,
+                },
+                Go::Pages(d) => GridPos {
+                    row: row
+                        .saturating_add_signed(d.saturating_mul(isize::try_from(page).unwrap_or(1)))
+                        .min(last_row),
+                    col,
+                },
+                Go::Cols(d) => GridPos {
+                    row: row.min(last_row),
+                    col: col.saturating_add_signed(d).min(RACE_COLUMNS.len() - 1),
+                },
+                Go::First => GridPos { row: 0, col },
+                Go::Last => GridPos { row: last_row, col },
+            };
+            grid.select(pos);
+            Cmd::None
+        }
         (Pane::Detail, None) => {
             let page = isize::try_from(app.jobs.list_page.get().max(1)).unwrap_or(1);
             let delta = match to {
@@ -1172,6 +1292,26 @@ pub fn last(app: &mut App) -> Cmd<Msg> {
     go(app, Go::Last)
 }
 
+/// Scroll the race summary independently of the selected result cell.
+pub fn race_summary_up(app: &mut App) -> Cmd<Msg> {
+    if app.jobs.selected_race().is_some() {
+        app.jobs
+            .detail_scroll
+            .set(app.jobs.detail_scroll.get().saturating_sub(1));
+    }
+    Cmd::None
+}
+
+/// Scroll the race summary independently of the selected result cell.
+pub fn race_summary_down(app: &mut App) -> Cmd<Msg> {
+    if app.jobs.selected_race().is_some() {
+        app.jobs
+            .detail_scroll
+            .set(app.jobs.detail_scroll.get().saturating_add(1));
+    }
+    Cmd::None
+}
+
 /// Tab: the keys move between the list and the detail.
 pub const fn switch_focus(app: &mut App) -> Cmd<Msg> {
     let v = &mut app.jobs;
@@ -1197,6 +1337,18 @@ pub fn open_flow(app: &mut App) -> Cmd<Msg> {
 }
 
 fn open_flow_of_row(app: &mut App) -> Cmd<Msg> {
+    if app.jobs.selected_race().is_some() {
+        let id = app
+            .jobs
+            .race_row(app.jobs.race_grid.selected().row)
+            .and_then(|(_, flow)| flow);
+        return if let Some(id) = id {
+            open_flow_id(app, id)
+        } else {
+            app.show_result(Role::Warning, "This race result has no flow");
+            Cmd::None
+        };
+    }
     let f = &app.jobs.fuzz;
     let row = f.grid.selected().row;
     if app.jobs.fuzz_selected_job().is_none() {

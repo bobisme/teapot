@@ -6,19 +6,19 @@
  #7     crawl         completed     [#.......]    89/500 ref 14 blk 0  1m05s
  #6     race          completed                       20 ref 0 blk 0  1m05s
  Detail
+ Summary 1-3/4 · [ ] or wheel scroll
  #6 race · completed
- sent 20 · refused 0 · blocked 0 · errors 1
- units 20 · waiting 0 · elapsed 1m05s of 10m00s
- started 2026-11-22T10:00:00Z · session alice · numbers as stored
-
- Race
  POST /coupon/redeem on https://shop.test:443 · 20 requests · released
- last bytes released 20 · spread 1200 ns · other traffic to the host while
-   held 0
- 3 counted as success (2xx) · --once: more than one is a finding
+ HTTP/1 last bytes released 20 · spread 1200 ns · other traffic while held 0
+ 5 result rows · Enter opens flow
+row     count  state            status  length    success  flow
+1       3      answered         200     31        yes      101
+2       3      answered         200     31        yes      102
+3       3      answered         200     31        yes      103
+4       17     answered         409     18        no       104
+5       17     answered         409     18        no       105
 
- How the answers ended (the largest group last)
-x stop · Tab pane · s sort · m matched · o flow · f running · Ctrl-R reread
+x stop · Tab pane · [ ] summary · Enter/o flow · f running · Ctrl-R reread
 
 
  q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  h column  Left column  ? help
