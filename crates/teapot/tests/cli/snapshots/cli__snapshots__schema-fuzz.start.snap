@@ -173,7 +173,7 @@ expression: pretty(schema)
           },
           "target": {
             "default": null,
-            "description": "The flow whose request is varied: an id, `@last` or `@-n`. With\n`--raw-file`, a flow (its destination) or an `http(s)` URL (the\ndestination; the request is the template). Left out with `--macro`,\nwhose step N is the request varied.",
+            "description": "The flow whose request is varied: an ID, `@last`, `@-n` or `@sel`. With\n`--raw-file`, a flow (its destination) or an `http(s)` URL (the\ndestination; the request is the template). Left out with `--macro`,\nwhose step N is the request varied.",
             "type": [
               "string",
               "null"

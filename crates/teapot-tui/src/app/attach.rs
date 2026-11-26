@@ -320,7 +320,7 @@ impl AttachedClient {
     /// the latest selection.
     fn bound(&self, call: &Call) -> Value {
         let mut args = call.args.clone();
-        if clients_api::bind_selection(&mut args, &self.client) > 0
+        if clients_api::bind_selection(&mut args, &call.command, &self.client) > 0
             && let Some(selection) = &self.selection
             && !selection.wait_published(SELECTION_WAIT)
         {

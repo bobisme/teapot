@@ -188,10 +188,13 @@ upstream-proxy mode. See
   and [M6 attach at 100,000 flows](../notes/m6-attach-100k.md).
 - The TUI request editor requires a complete text request within its body
   window (1 MiB) and has no raw toggle. Use `requests send` for a new request
-  from scratch, or `flows replay --request` for a larger edited request.
-  Use numeric IDs where a CLI argument takes multiple flow IDs. `@sel` is a
-  TUI selection, and it cannot be mixed into an ID list. See `bn-14o` and
-  the [request editor](../crates/teapot-tui/src/overlays/request_editor.rs).
+  from scratch, or `flows replay --request` for a larger edited request. See
+  `bn-14o` and the [request editor](../crates/teapot-tui/src/overlays/request_editor.rs).
+- Single-flow selector arguments accept `@last`, `@-n` and `@sel`. `@sel` also
+  works in documented comma-separated flow ID lists. Repeated IDs collapse
+  where the command treats the list as a set; commands whose list position
+  carries meaning, such as one flow per macro step, keep repeats. `@sel` needs
+  an attached client (and `--client` when more than one is attached).
 - The engine's I/O worker count and listener backlog are set explicitly to
   avoid undersized runtime defaults. It checks for client disconnects while
   waiting upstream and uses idle timeouts. For slow or bursty workloads,

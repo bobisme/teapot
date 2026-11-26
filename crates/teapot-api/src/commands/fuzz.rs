@@ -161,7 +161,7 @@ pub struct FuzzStartArgs {
     /// Requires `--ref`.
     #[serde(default)]
     pub run: Option<String>,
-    /// The flow whose request is varied: an id, `@last` or `@-n`. With
+    /// The flow whose request is varied: an ID, `@last`, `@-n` or `@sel`. With
     /// `--raw-file`, a flow (its destination) or an `http(s)` URL (the
     /// destination; the request is the template). Left out with `--macro`,
     /// whose step N is the request varied.

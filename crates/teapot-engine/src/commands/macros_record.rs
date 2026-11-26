@@ -50,6 +50,7 @@ use teapot_store::export::redact::Redactor;
 use teapot_store::macros::{MacroDir, MacroError, WriteMode};
 use teapot_store::query::{BodyRead, FlowReader};
 use teapot_store::record::MessageKind;
+use teapot_store::selector::{Selector, SelectorError};
 use teapot_store::sessions::{self as store, SessionStoreError};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -355,6 +356,12 @@ fn parse_from(text: &str) -> Result<Vec<u64>, CommandError> {
         let part = part.trim();
         if part.is_empty() {
             continue;
+        }
+        if matches!(part.parse::<Selector>(), Ok(Selector::Selection)) {
+            return Err(super::flows::selector_error(
+                &SelectorError::NeedsTui,
+                "list",
+            ));
         }
         let id: u64 = part
             .parse()
@@ -1162,6 +1169,9 @@ mod tests {
     #[test]
     fn from_is_parsed_folded_and_bounded() {
         assert_eq!(parse_from("5, 3,5,,9").expect("ids"), [3, 5, 9]);
+        let unavailable = parse_from("3,@sel").expect_err("selection needs the engine");
+        assert_eq!(unavailable.reason(), "needs-tui");
+        assert_eq!(unavailable.fix(), Some("teapot flows list"));
         assert!(parse_from("").is_err());
         assert!(parse_from("1,x").is_err());
         assert!(parse_from("0").is_err());

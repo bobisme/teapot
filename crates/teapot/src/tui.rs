@@ -131,7 +131,11 @@ pub fn wants_tui(args: &[OsString]) -> Option<TuiArgs> {
 /// # Errors
 ///
 /// Exit 1 when `client` cannot be a client ID.
-pub fn bind_client(client: Option<&str>, args: &mut serde_json::Value) -> Result<(), CommandError> {
+pub fn bind_client(
+    client: Option<&str>,
+    command: &str,
+    args: &mut serde_json::Value,
+) -> Result<(), CommandError> {
     let Some(client) = client else {
         return Ok(());
     };
@@ -145,7 +149,7 @@ pub fn bind_client(client: Option<&str>, args: &mut serde_json::Value) -> Result
         )
         .with_fix("teapot clients list"));
     }
-    clients_api::bind_selection(args, client);
+    clients_api::bind_selection(args, command, client);
     Ok(())
 }
 
@@ -160,7 +164,11 @@ pub fn apply_globals(
     catalog: &crate::cli::Catalog,
 ) -> Result<(), CommandError> {
     parsed.apply_globals(catalog)?;
-    bind_client(parsed.globals.client.as_deref(), &mut parsed.args)
+    bind_client(
+        parsed.globals.client.as_deref(),
+        parsed.info.name(),
+        &mut parsed.args,
+    )
 }
 
 /// An engine this process started for the TUI.
@@ -736,11 +744,11 @@ mod tests {
     #[test]
     fn client_binds_bare_selectors_and_is_checked() {
         let mut args = json!({"flow": "@sel"});
-        bind_client(Some("tui-2"), &mut args).expect("valid");
+        bind_client(Some("tui-2"), "flows.show", &mut args).expect("valid");
         assert_eq!(args, json!({"flow": "@sel:tui-2"}));
-        let err = bind_client(Some("a b"), &mut args).expect_err("invalid");
+        let err = bind_client(Some("a b"), "flows.show", &mut args).expect_err("invalid");
         assert_eq!(err.exit(), Exit::Usage);
-        bind_client(None, &mut args).expect("nothing to do");
+        bind_client(None, "flows.show", &mut args).expect("nothing to do");
     }
 
     fn env_in(root: &Path) -> Env {

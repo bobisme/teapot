@@ -21,7 +21,7 @@ expression: pretty(schema)
             "type": "array"
           },
           "target": {
-            "description": "The flows: comma-separated IDs, `@last` or `@-n`; or a filter (one\nquoted argument).",
+            "description": "The flows: comma-separated IDs or selectors (`@last`, `@-n`, `@sel`);\nor a filter (one quoted argument). In a list, repeats name a flow once.",
             "type": "string"
           }
         },

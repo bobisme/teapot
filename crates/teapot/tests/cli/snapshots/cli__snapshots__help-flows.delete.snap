@@ -7,8 +7,8 @@ Delete flows and the bodies only they hold
 Usage: teapot flows delete [OPTIONS] <FLOW|FILTER>
 
 Arguments:
-  <FLOW|FILTER>  The flows: comma-separated IDs, `@last` or `@-n`; or a filter (one
-                 quoted argument).
+  <FLOW|FILTER>  The flows: comma-separated IDs or selectors (`@last`, `@-n`, `@sel`);
+                 or a filter (one quoted argument). In a list, repeats name a flow once.
 
 Options:
   -h, --help  Print help

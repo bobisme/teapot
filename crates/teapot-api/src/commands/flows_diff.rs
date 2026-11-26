@@ -34,9 +34,9 @@ const fn default_context() -> u32 {
 /// Arguments of `teapot flows diff`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct FlowsDiffArgs {
-    /// The first flow: an ID, `@last` or `@-n`.
+    /// The first flow: an ID, `@last`, `@-n` or `@sel`.
     pub a: String,
-    /// The second flow: an ID, `@last` or `@-n`.
+    /// The second flow: an ID, `@last`, `@-n` or `@sel`.
     pub b: String,
     /// What the text shows: `all` (default), `request`, `response`,
     /// `headers` (both messages' start lines and headers) or `body`

@@ -15,7 +15,7 @@ expression: pretty(schema)
           },
           "flow": {
             "default": null,
-            "description": "The flow whose request is raced: an id, `@last` or `@-n`. Not with\n`--macro`.",
+            "description": "The flow whose request is raced: an ID, `@last`, `@-n` or `@sel`. Not with\n`--macro`.",
             "type": [
               "string",
               "null"
@@ -93,7 +93,7 @@ expression: pretty(schema)
           },
           "with": {
             "default": [],
-            "description": "Another flow raced against it, once. Repeatable. All requests must go\nto one host.",
+            "description": "Another flow raced against it, once: an ID, `@last`, `@-n` or `@sel`.\nRepeatable. All requests must go\nto one host.",
             "items": {
               "type": "string"
             },

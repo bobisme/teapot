@@ -72,7 +72,8 @@ pub struct SessionsCaptureArgs {
     /// (the login macro is `login-<name>`; `anon` and `default` are
     /// reserved).
     pub name: String,
-    /// The login flow: an ID, `@last` or `@-N`. Works with no engine.
+    /// The login flow: an ID, `@last`, `@-N` or `@sel`. `@sel` needs an engine;
+    /// the other selectors work with no engine.
     #[serde(default)]
     pub from: Option<String>,
     /// Wait for the next login seen on the main listener (after this

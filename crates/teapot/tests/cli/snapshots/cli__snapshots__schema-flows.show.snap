@@ -19,7 +19,7 @@ expression: pretty(schema)
             "type": "boolean"
           },
           "flow": {
-            "description": "The flow: an ID, `@last` or `@-n`.",
+            "description": "The flow: an ID, `@last`, `@-n` or `@sel`.",
             "type": "string"
           },
           "max_body": {

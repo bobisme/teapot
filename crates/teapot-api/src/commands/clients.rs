@@ -8,8 +8,9 @@
 //! publishes its selection with `clients select`. `clients list` shows who is
 //! attached and what each has selected.
 //!
-//! `@sel` in a command's arguments is resolved by the engine when the
-//! command is accepted (`teapot_engine::commands::clients`): with one TUI
+//! `@sel` in a flow selector is resolved by the engine when the command is
+//! accepted (`teapot_engine::commands::clients`), including each entry in
+//! documented comma-separated flow ID lists: with one TUI
 //! attached it is that TUI's selection; with several it is refused with
 //! the list, unless the caller named the client, which is `@sel:<client>`
 //! ([`bind_selection`]: the CLI's `--client`, and every TUI for its own
@@ -71,34 +72,101 @@ pub fn sel_target(value: &str) -> Option<Option<&str>> {
         .map(Some)
 }
 
-/// Every string argument that is a selector: the top-level strings and the
-/// strings in top-level arrays, as the registry's argument shapes allow.
-pub fn selector_values(args: &mut Value) -> impl Iterator<Item = &mut String> {
-    let fields: Vec<&mut Value> = match args {
-        Value::Object(map) => map.values_mut().collect(),
-        _ => Vec::new(),
-    };
-    fields
-        .into_iter()
-        .flat_map(|v| match v {
-            Value::Array(items) => items.iter_mut().collect::<Vec<_>>(),
-            other => vec![other],
-        })
-        .filter_map(|v| match v {
-            Value::String(s) if sel_target(s).is_some() => Some(s),
-            _ => None,
-        })
+/// The fields whose argument grammar is a comma-separated flow ID list.
+#[must_use]
+pub fn comma_flow_id_fields(command: &str) -> &'static [&'static str] {
+    match command {
+        "flows.tag" | "flows.delete" => &["target"],
+        "macros.create" => &["from"],
+        "macros.check" => &["flows", "again"],
+        _ => &[],
+    }
 }
 
-/// Makes every bare `@sel` in `args` name `client` (`@sel:<client>`): the
-/// CLI's `--client`, and a TUI for its own commands. Returns how many were
-/// bound. A selector that already names a client is left as it is.
-pub fn bind_selection(args: &mut Value, client: &str) -> usize {
+/// Every string argument that can contain a selector: top-level strings and
+/// array entries, with comma-separated expansion only for commands whose
+/// schema defines a comma-separated flow ID list.
+pub fn selector_values<'a>(
+    args: &'a mut Value,
+    command: &str,
+) -> impl Iterator<Item = &'a mut String> + 'a {
+    // These arguments are comma-separated flow ID lists. Keep list parsing
+    // scoped to fields whose command contract defines that grammar; arbitrary
+    // prose that happens to contain commas must not become selectors.
+    let list_fields = comma_flow_id_fields(command);
+    let mut values = Vec::new();
+    if let Value::Object(map) = args {
+        for (name, value) in map {
+            let is_list = list_fields.contains(&name.as_str());
+            match value {
+                Value::String(s)
+                    if sel_target(s).is_some()
+                        || (is_list
+                            && s.contains(',')
+                            && s.split(',').any(|part| sel_target(part.trim()).is_some())) =>
+                {
+                    values.push(s);
+                }
+                Value::Array(items) => {
+                    values.extend(items.iter_mut().filter_map(|item| {
+                        match item {
+                            Value::String(s)
+                                if sel_target(s).is_some()
+                                    || (is_list
+                                        && s.contains(',')
+                                        && s.split(',')
+                                            .any(|part| sel_target(part.trim()).is_some())) =>
+                            {
+                                Some(s)
+                            }
+                            _ => None,
+                        }
+                    }));
+                }
+                _ => {}
+            }
+        }
+    }
+    values.into_iter()
+}
+
+/// Makes every bare `@sel` in selector arguments name `client`
+/// (`@sel:<client>`).
+///
+/// This is used for the CLI's `--client` and a TUI's own commands.
+/// Comma-separated ID lists are handled according to their command schema.
+/// Returns the number of arguments bound. A selector that already names a
+/// client is left as it is.
+pub fn bind_selection(args: &mut Value, command: &str, client: &str) -> usize {
     let mut bound = 0;
-    for value in selector_values(args) {
+    for value in selector_values(args, command) {
         if value == SEL {
             *value = format!("{SEL}:{client}");
             bound += 1;
+        } else if value.contains(',') {
+            let mut changed = false;
+            let rewritten = value
+                .split(',')
+                .map(|part| {
+                    let trimmed = part.trim();
+                    if trimmed == SEL {
+                        changed = true;
+                        let leading = part.len() - part.trim_start().len();
+                        format!(
+                            "{}{SEL}:{client}{}",
+                            &part[..leading],
+                            &part[part.trim_end().len()..]
+                        )
+                    } else {
+                        part.to_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            if changed {
+                *value = rewritten;
+                bound += 1;
+            }
         }
     }
     bound
@@ -242,7 +310,8 @@ impl Command for ClientsList {
     )
     .about(
         "Every client holding `clients attach` open, oldest first, with the flow it has \
-         selected. With one TUI attached `@sel` is its selection; with several, name one \
+         selected. `@sel` works in single-flow selectors and comma-separated flow ID lists. \
+         With one TUI attached it is that TUI's selection; with several, name one \
          with `--client` (`teapot flows show @sel --client tui-2`). With no engine running \
          the list is empty.",
     )
@@ -292,7 +361,7 @@ mod tests {
             "text": "about @sel",
             "n": 3,
         });
-        assert_eq!(bind_selection(&mut args, "tui-1"), 2);
+        assert_eq!(bind_selection(&mut args, "flows.tag", "tui-1"), 2);
         assert_eq!(
             args,
             json!({
@@ -302,6 +371,22 @@ mod tests {
                 "n": 3,
             })
         );
-        assert_eq!(bind_selection(&mut args, "tui-1"), 0);
+        assert_eq!(bind_selection(&mut args, "flows.show", "tui-1"), 0);
+    }
+
+    #[test]
+    fn binding_handles_only_documented_comma_id_lists() {
+        let mut args = json!({
+            "target": "12, @sel, @sel:tui-9",
+            "text": "12, @sel",
+        });
+        assert_eq!(bind_selection(&mut args, "flows.tag", "tui-1"), 1);
+        assert_eq!(
+            args,
+            json!({
+                "target": "12, @sel:tui-1, @sel:tui-9",
+                "text": "12, @sel",
+            })
+        );
     }
 }

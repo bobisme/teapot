@@ -9,11 +9,11 @@ expression: pretty(schema)
         "description": "Arguments of `teapot flows diff`.",
         "properties": {
           "a": {
-            "description": "The first flow: an ID, `@last` or `@-n`.",
+            "description": "The first flow: an ID, `@last`, `@-n` or `@sel`.",
             "type": "string"
           },
           "b": {
-            "description": "The second flow: an ID, `@last` or `@-n`.",
+            "description": "The second flow: an ID, `@last`, `@-n` or `@sel`.",
             "type": "string"
           },
           "context": {

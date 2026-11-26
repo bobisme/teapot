@@ -114,7 +114,7 @@ pub struct FlowsRaceArgs {
     /// Requires `--ref`.
     #[serde(default)]
     pub run: Option<String>,
-    /// The flow whose request is raced: an id, `@last` or `@-n`. Not with
+    /// The flow whose request is raced: an ID, `@last`, `@-n` or `@sel`. Not with
     /// `--macro`.
     #[serde(default)]
     pub flow: Option<String>,
@@ -122,7 +122,8 @@ pub struct FlowsRaceArgs {
     /// all). Default 20; with `--with`, 1.
     #[serde(default)]
     pub times: Option<u32>,
-    /// Another flow raced against it, once. Repeatable. All requests must go
+    /// Another flow raced against it, once: an ID, `@last`, `@-n` or `@sel`.
+    /// Repeatable. All requests must go
     /// to one host.
     #[serde(default)]
     pub with: Vec<String>,

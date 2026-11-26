@@ -4,7 +4,7 @@
 //! Owner: bn-pfv.
 //!
 //! All three name flows the same way: `<target>` is one argument, either a
-//! comma-separated list of flow selectors (`412`, `412,413`, `@last`, `@-2`)
+//! comma-separated list of flow selectors (`412`, `412,413`, `@last`, `@-2`, `@sel`)
 //! or a filter in the filter language (`'host:api.example.com status:5xx'`,
 //! `tag:todo`). Selectors name flows that must exist; a filter names whatever
 //! matches now. Quote a filter that has several terms, so it stays one
@@ -25,8 +25,8 @@ pub const LISTED_MAX: usize = 1000;
 /// Arguments of `teapot flows tag`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct FlowsTagArgs {
-    /// The flows: comma-separated IDs, `@last` or `@-n`; or a filter (one
-    /// quoted argument).
+    /// The flows: comma-separated IDs or selectors (`@last`, `@-n`, `@sel`);
+    /// or a filter (one quoted argument). In a list, repeats name a flow once.
     pub target: String,
     /// The tags to add (to remove with `--remove`): letters, digits and
     /// `_ - . : / @ + =`, up to 64 bytes each.
@@ -104,7 +104,7 @@ impl Command for FlowsTag {
 /// Arguments of `teapot flows note`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct FlowsNoteArgs {
-    /// The flow: an ID, `@last` or `@-n`.
+    /// The flow: an ID, `@last`, `@-n` or `@sel`.
     pub flow: String,
     /// The note text (up to 64 KiB). Replaces any note the flow has.
     #[serde(default)]
@@ -167,8 +167,8 @@ impl Command for FlowsNote {
 /// Arguments of `teapot flows delete`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct FlowsDeleteArgs {
-    /// The flows: comma-separated IDs, `@last` or `@-n`; or a filter (one
-    /// quoted argument).
+    /// The flows: comma-separated IDs or selectors (`@last`, `@-n`, `@sel`);
+    /// or a filter (one quoted argument). In a list, repeats name a flow once.
     pub target: String,
     /// List the flows that would be deleted, and delete nothing.
     #[serde(default)]

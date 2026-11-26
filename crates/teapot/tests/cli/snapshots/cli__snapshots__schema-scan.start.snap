@@ -163,7 +163,7 @@ expression: pretty(schema)
           },
           "target": {
             "default": null,
-            "description": "What to scan: a flow (`412`, `@last`), a URL (the flows under that\nprefix), or a filter of `flows list`. Default: every in-scope flow.",
+            "description": "What to scan: a flow (`412`, `@last`, `@-n` or `@sel`), a URL (the flows under that\nprefix), or a filter of `flows list`. Default: every in-scope flow.",
             "type": [
               "string",
               "null"

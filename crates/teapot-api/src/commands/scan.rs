@@ -11,7 +11,7 @@
 //! # What is scanned
 //!
 //! The positional argument selects in-scope flows of history: a flow id
-//! (`412`, `@last`: that flow's endpoint), a URL (the flows under that
+//! (`412`, `@last`, `@-n` or `@sel`: that flow's endpoint), a URL (the flows under that
 //! prefix: same scheme, host and port, a path that starts with it), or a
 //! filter of `flows list`. Nothing: every in-scope flow. A URL with no flow
 //! under it is refused (`no-history`) with `crawl start` as the fix: a scan
@@ -105,7 +105,7 @@ pub struct ScanStartArgs {
     /// Requires `--ref`.
     #[serde(default)]
     pub run: Option<String>,
-    /// What to scan: a flow (`412`, `@last`), a URL (the flows under that
+    /// What to scan: a flow (`412`, `@last`, `@-n` or `@sel`), a URL (the flows under that
     /// prefix), or a filter of `flows list`. Default: every in-scope flow.
     #[serde(default)]
     pub target: Option<String>,
