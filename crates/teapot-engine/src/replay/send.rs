@@ -1357,7 +1357,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             }
             Ok(Ok(Negotiated::Http1(_))) => {
                 group.complete_error(&SendError::Connect(
-                    "the peer did not negotiate HTTP/2 for the single-packet race".to_owned(),
+                    "the peer did not negotiate HTTP/2 as required for the race".to_owned(),
                 ));
                 return;
             }
