@@ -1,0 +1,4 @@
+{"ts":"2026-11-26T00:24:35.509392405Z","author":"teapot-dev","event":"ReviewCreated","data":{"review_id":"cr-31hk29","jj_change_id":"detached:e378fb67aa596b96c5def533f9bd679bc867ccd9","scm_kind":"git","scm_anchor":"detached:e378fb67aa596b96c5def533f9bd679bc867ccd9","initial_commit":"e378fb67aa596b96c5def533f9bd679bc867ccd9","base_commit":"d4ccb68815332fecbe1796d2a2a66e41f4282844","title":"bn-3mj5: Verify landed M6 CLI surfaces and guide walks"}}
+{"ts":"2026-11-26T00:24:35.509478164Z","author":"teapot-dev","event":"ReviewersRequested","data":{"review_id":"cr-31hk29","reviewers":["teapot-security"]}}
+{"ts":"2026-11-26T00:25:01.009868376Z","author":"teapot-security","event":"ReviewApproved","data":{"review_id":"cr-31hk29","target_commit":"e378fb67aa596b96c5def533f9bd679bc867ccd9"}}
+{"ts":"2026-11-26T00:25:25.713428502Z","author":"teapot-dev","event":"ReviewMerged","data":{"review_id":"cr-31hk29","final_commit":"e378fb67aa596b96c5def533f9bd679bc867ccd9"}}
