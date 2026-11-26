@@ -833,10 +833,97 @@ verified cleanly.
 | Read a decoded gzip response | 10.62/0.89 ms | 11.06/6.16 ms | 1.10/0.76 ms |
 
 The segmented warm gzip sample was 6.9× the historical p95, while the
-unpaused run of the same corpus measured a lower p95 than the baseline.
-`bn-1p8p` tracks a paired segmented repeat and profiling if it persists.
-This is a store reader sample. The decoded CLI windows above exercise a
-separate workload and improved at all offsets.
+unpaused run of the same corpus measured a lower p95 than the baseline. It
+prompted the paired segmented repeat below. This is a store reader sample.
+The decoded CLI windows above exercise a separate workload and improved at
+all offsets.
+
+##### Paired segmented gzip repeat (`bn-1p8p`)
+
+The qualification rebuilt the historical tree and the then-current main with
+`cargo bench --locked --offline -p teapot-store --bench store_100k --no-run`.
+The complete get/body-read section is byte-identical between the two benchmark
+sources, SHA-256
+`146abe5dd98cd2079007e7c8def2aa307036cca9d46aff8d839a7e79b0fa06b0`.
+The current harness has two additional filter queries before that section, so
+the full-process cache history is not identical even though the measured
+workload is. The frozen artifacts were:
+
+| Arm | Revision | Executable SHA-256 | Benchmark source SHA-256 | `Cargo.lock` SHA-256 |
+|---|---|---|---|---|
+| Historical | `7a083463065c8141165e83009edc3d3675290c2a` | `4b68b1f542058a03fec577ddb5ec3a800bd3050384eb3f79ca8650165e084139` | `24a4bcf7eed373a70573bfdf5e9ea5149f3e362087aeca4875360c137fbf4681` | `0d7eda70c914e33f5082c457b68fb89921884ab86e062bb04b11c3b5d5e0ead6` |
+| Current | `2990529d2089bd01e0c3d76e1ce058d6b1bb1603` | `0c2b2b7b9f64433065c82cac8477f747d2ee0af1deedf5abdc15c312380f718e` | `6832743b853d133751ea294d1a64485773a6b5e65c32f913acd25bd9d66c3861` | `3d0b52780073fdeca094c7479387a4a6284b457f24fcbc814834b895714e041b` |
+
+An initial historical arm completed the exact 100,000-flow, 25%-body,
+99-pause workload with a 0.54 ms warm decoded-gzip p95. It began at load1
+3.009 and CPU pressure `some avg10=0.00`, and ended at 9.248 and 1.16. The
+original rule applied the pressure gate after the whole process, so the whole
+pair was excluded and the current arm was not started. One-second samples
+showed that pressure rose in the roughly 14.6-second backup and verification
+tail after the warm-gzip line. The exclusion remains preserved; it was not
+retroactively counted.
+
+The retry used a phase-aware rule. Every arm first had to remain at load1 at
+or below 12 and CPU pressure `some avg10` at or below 0.20 for ten seconds.
+The driver then sampled host pressure and every PID visible to it once per
+second. A known compiler, test, or browser process, a sampling gap over 1.75
+seconds, external process CPU more than 0.5 core above the calibrated idle
+average, or a single-process one-second burst more than 0.5 core above idle
+excluded the whole pair. At the warm decoded-gzip line, the primary boundary
+also had to remain at load1 at or below 12 and CPU pressure `some avg10` at or
+below 0.20. Backup and verification were integrity work, not part of the
+latency qualification, and the next arm waited until the ten-second idle gate
+passed again. The PID namespace exposed at most three processes to the driver;
+the load and pressure counters remained host-wide, but overlap detection
+cannot claim visibility beyond that namespace.
+
+Independent review found that the first controller recorded the primary-host
+boundary but failed to require its `clean` value in the final expression.
+Attempt 2's historical arm recorded `primary_host.clean=false`: CPU pressure
+peaked at `some avg10=0.54` and was 0.44 at the boundary, with a 27.45-core
+busy peak. Recomputing with the corrected expression excludes the whole pair.
+The raw controller decision remains recorded but is not accepted. A single
+current/historical replacement pair then ran with the corrected expression.
+
+| Trial | Corrected status | Order | Historical warm gzip p95 | Current warm gzip p95 | Current change |
+|---|---|---|---:|---:|---:|
+| Original attempt 1 | Qualified | Historical, current | 0.60 ms | 0.60 ms | 0.00% |
+| Original attempt 2 | Excluded: historical primary boundary | Current, historical | 0.65 ms | 0.58 ms | −10.77% |
+| Original attempt 3 | Qualified | Historical, current | 0.57 ms | 0.62 ms | +8.77% |
+| Corrected replacement | Qualified | Current, historical | 0.63 ms | 0.60 ms | −4.76% |
+
+The three corrected qualified pairs cover both orders. Their paired changes
+have a 0.00% median and range from −4.76% to +8.77%; the excluded −10.77%
+pair contributes neither to that median nor the range. No qualified pair shows
+a current elevation over 10%, so the original 6.16 ms warm p95 did not persist
+and there is no evidence for a production cache regression or cache-path
+change.
+
+The six original-retry arms and two replacement arms all returned
+successfully, produced 100 warm gzip reads and 99 segmentation pauses,
+verified the project and backup cleanly, and left their scratch roots empty.
+No worker overlap was visible. Preflight load1 ranged from 1.23 to 3.79 and
+preflight CPU pressure `some avg10` from 0.00 to 0.13. External
+visible-process CPU during the primary windows was about 0.001 core. These
+integrity facts do not reinstate the excluded pair.
+
+Raw retry logs, one-second host/PID samples, JSONL and the recomputed summary
+are under `target/bn-1p8p/evidence/pairs-2990529d/`; the corrected replacement
+is under `target/bn-1p8p/evidence/replacement-2990529d/`. Their `SHA256SUMS`
+hashes are respectively
+`9b69da52ddd2a41c8a0af1c62c8e0d5105c0dc63ed6a2e136b5b1b29c20a4f6b`
+and `b9d49decc61e9453d4ad175171574890493be190cdacd6fc48563dc26820217c`.
+The original and replacement JSONL hashes are
+`de251ce2e208b8f3fa080213f46194b021a1c0c76c038cda9d8e72e450d0ba4b`
+and `672f84c6206b245abf3f2fc4609596223d7c10b6fdf3020fb778429944a015e2`.
+The combined corrected summary under `target/bn-1p8p/evidence/final-corrected/`
+has SHA-256
+`b6ac86e2262a7ae842203432b524d01e0bddcfb8254b86e5be046c84f9325b01`.
+The excluded first attempt is under `target/bn-1p8p/evidence/pairs-5d146319/`;
+its JSONL, historical log and host-sample hashes are respectively
+`a75221c4f9952691665567ee4900226f7ba186351662001cdd8ba7cf5f746e43`,
+`e326c430a21f1effc90fb3487716ac371cbdcfd4ef2253ccb35ca6932404cce5`
+and `196566b61eb65afd10767d326de334e48859c1dd0ac475d730be1b71f92ff682`.
 
 #### TUI filter at 100,000 rows
 
