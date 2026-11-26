@@ -16,7 +16,7 @@ archive is available, download the archive for your platform and its adjacent
 Verify the checksum in the download directory, unpack the archive, and copy
 `teapot` to a directory on your PATH. Keep the included `THIRD-PARTY-NOTICES`
 with the binary. The archive's `INSTALL` file has the same instructions.
-Linux is the developed and tested platform.
+The first packaged release targets Linux x86_64 with glibc.
 
 To build from source instead, install the Rust version in `rust-toolchain.toml`
 and run `cargo install --path crates/teapot --locked`. The release build and
@@ -43,6 +43,7 @@ browser crawl. Only test systems you are allowed to test.
 - [Scan, findings, leads, fuzz and race](docs/testing.md)
 - [HTTP/2, WebSocket, SOCKS5 and bot protection](docs/protocols.md)
 - [Lua scripts, agents and troubleshooting](docs/automation.md)
+- [Supported platforms and known limits](docs/limits.md)
 
 The CLI is the current reference: `teapot --help` lists commands,
 `teapot <command> --help` describes one, `teapot guide` lists task recipes,

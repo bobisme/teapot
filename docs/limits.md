@@ -8,11 +8,11 @@ local prerequisites. `teapot guide limits` covers the engagement controls.
 
 | Component | Qualification and what to use |
 | --- | --- |
-| Linux x86_64 with glibc (`x86_64-unknown-linux-gnu`) | The only qualified platform. A local release-profile archive passed executable, checksum, notices and build-metadata checks. Use this target for release verification. See [Packaging](packaging.md) and `bn-jyc2` for the installed-binary milestone exit. |
-| macOS (including arm64) | Not supported by the first packaged release because no native macOS build, capture or browser smoke run was available to qualify it. A future macOS release would use Teapot's application gate because Playpen requires Linux. The target-specific control-socket bound is implemented and source-checked, but that is not native platform qualification. |
+| Linux x86_64 with glibc (`x86_64-unknown-linux-gnu`) | The first packaged release targets this platform only. An earlier local release-profile archive passed executable, checksum, notices and build-metadata checks. The installed-binary milestone exit is tracked in `bn-jyc2`. See [Packaging](packaging.md) and [M6 exit](../notes/m6-exit.md). |
+| macOS (including arm64) | The first packaged release excludes macOS. Native build, capture and browser smoke checks remain unqualified (`bn-1x31`). The target-specific control-socket length fix landed in `868f9049`. A future macOS release would rely on Teapot's application gate because Playpen requires Linux. |
 | Linux arm64, other Linux targets and Windows | Unqualified. Windows is outside the first-release scope. Use Linux x86_64 with glibc. See [Plan §12](../notes/plan.md#12-risks) and `bn-2nx`. |
-| Hosted release | The Linux draft workflow landed in `9863f17b`. A hosted tagged build, archive smoke and draft upload still need qualification (`bn-d6cm`). Use the local recipe in [Packaging](packaging.md) for a locally verified archive. The cold native build is memory-intensive and the hosted workflow uses one Cargo job. |
-| Browser | Chrome for Testing 147 is the first-release browser qualification in the plan. The recorded version is 147.0.7727.15. Teapot discovers installed Chromium-based browsers and bundles none. Other builds of Chromium, Chrome, Brave and Edge are outside this qualification. The browser test record documents separate CI runs and pins. Set `browser.path` to a qualified executable, or use HTTP crawl without a browser. See [M1 exit](../notes/m1-exit.md), [Plan §9.1](../notes/plan.md#91-crawler), [Browser tests](../notes/browser-tests.md) and `bn-1z1b`. |
+| Hosted release | The Linux draft workflow landed in `9863f17b`. Hosted qualification for the tagged build, archive smoke and draft upload is tracked in `bn-d6cm`. Use the local recipe in [Packaging](packaging.md) for a locally verified archive. The cold native build is memory-intensive and the workflow uses one Cargo job. |
+| Browser | Chrome for Testing 147 is the browser baseline in the plan. M1 recorded Chrome for Testing 147.0.7727.15 on Linux. The later browser suite has its own CI pins and results. Browser smoke on the packaged candidate is tracked in `bn-jyc2`. Teapot discovers installed Chromium-based browsers and bundles none. Other Chromium, Chrome, Brave and Edge builds and anti-detection browsers are outside the first-release baseline. Set `browser.path` to the baseline executable, or use HTTP crawl without a browser. See [M1 exit](../notes/m1-exit.md), [Plan §9.1](../notes/plan.md#91-crawler), [Browser tests](../notes/browser-tests.md) and `bn-1z1b`. |
 
 Release-profile archives enable the optional impersonation backend. Default
 development builds can omit it. Check `teapot version --json` before relying
@@ -27,7 +27,7 @@ upstream-proxy mode. See
 | Limit | What to use and where it is tracked |
 | --- | --- |
 | HTTP/3 and QUIC | Use a client configured for HTTP/1.1 or TLS-negotiated HTTP/2. QUIC is outside Teapot's proxy coverage. See [Plan §2](../notes/plan.md#2-what-teapot-is). |
-| Cleartext HTTP/2 (`h2c`) and WebSocket over HTTP/2 | Use HTTP/1.1 for cleartext and for WebSocket upgrades. TLS HTTP/2 is available on the intercepted and upstream legs (`bn-ksw5`, `66af331d` and `bn-1nh4`, `b68aadc7`). Translation between HTTP/1.1 and HTTP/2, including streaming and supported trailers, landed in `bn-817c`, `68c9fffa`. See `teapot guide http2`. |
+| Cleartext HTTP/2 (`h2c`) and WebSocket over HTTP/2 | Use HTTP/1.1 for cleartext and for WebSocket upgrades. The preview lacked HTTP/2 inspection. TLS HTTP/2 landed on the intercepted and upstream legs (`bn-ksw5`, `66af331d` and `bn-1nh4`, `b68aadc7`). Translation between HTTP/1.1 and HTTP/2, including streaming and supported trailers, landed in `bn-817c`, `68c9fffa`. See `teapot guide http2`. |
 | WebSocket message handling | HTTP/1.1 upgrades and bounded message capture work. Lua hooks can process eligible whole messages. Public message queue, edit and injection commands are pending `bn-2je8`, even though the engine pieces landed (`bn-2f58`, `7193f49f` and `bn-cad7`, `2fedfc0c`). Oversized messages skip whole-message handling. Teapot strips extension offers and treats unexpected compressed messages as opaque. Use the peer's own tooling when you need those messages in full. See `teapot guide lua-api` and [Protocols](protocols.md). |
 | TLS below 1.2 and legacy ciphers | The native interception path requires TLS 1.2 or newer and compatible ciphers. For an authorized legacy or certificate-pinned host, use `ignore-hosts` to tunnel it without inspecting its contents. See [Plan §6.3 and §12](../notes/plan.md#63-proxy-and-tls). |
 | SOCKS5 | The listener supports `CONNECT` without authentication. There is no `BIND`, `UDP ASSOCIATE` or upstream SOCKS5 chaining. Keep the unauthenticated listener on loopback. Use HTTP `CONNECT` for upstream chaining. See `teapot guide socks`, `bn-rii2` and [Plan §6.3](../notes/plan.md#63-proxy-and-tls). |
@@ -43,7 +43,12 @@ upstream-proxy mode. See
   to check the actual enforcement state. The TUI stays outside Playpen and
   can attach to a separately enforced engine. The TUI's automatic enforced
   launcher and compatibility with the current Playpen accounting contract
-  are still tracked in `bn-qfk4`. See [Plan §9.5](../notes/plan.md#95-engagement-rules-hallpass).
+  are tracked in `bn-qfk4`. The M0 Playpen spike and the M5 browser-suite
+  run exercised their own Linux test setups. The hosted nightly skips the
+  real Playpen test. See [M0 spikes](../notes/m0-spikes.md),
+  [M5 browser results](../notes/m5-exit.md#8-browser-tests),
+  [Browser tests](../notes/browser-tests.md) and
+  [Plan §9.5](../notes/plan.md#95-engagement-rules-hallpass).
 - Playpen cannot enforce a pass containing a loopback destination. Use
   `teapot demo` for local practice, or `--no-enforce` for an explicitly
   unenforced local run. Use a separately hosted, authorized target when
@@ -64,35 +69,50 @@ upstream-proxy mode. See
   Playpen can see only its address. Pass windows depend on the system clock
   and widening a pass requires an engine restart. See `teapot pass show` and
   [Hallpass integration](../notes/hallpass-api.md).
-- Hallpass spends require ledger and witness I/O. Ordinary traffic draws
-  units in blocks and unused units may be lost on a forced kill. Check
-  available units with `teapot pass show`. A debit records accounting, and a
-  request with an unknown outcome may already have acted. Check capture and
+- Hallpass spends require ledger and witness I/O. Teapot-generated requests
+  and relayed requests whose destination changed draw `requests` units in
+  blocks (`bn-ppz`). Unchanged client traffic and content-only edits spend no
+  unit. If the pass sets no `requests` counter, nothing is spent. A clean stop
+  saves unused units for a later
+  engine bound to the same pass (`bn-isq4`). A forced kill can lose units
+  still in hand. Check available units with `teapot pass show`. A request
+  with an unknown outcome may already have acted. Check capture and
   application state before deciding to repeat it. Early Hallpass 0.1 risks
-  are superseded by the pinned 0.2.0 snapshot with witness verification and
-  explicit handling of embedded IPv4 forms. The vendor dependency remains
+  are superseded by the pinned 0.2.0 snapshot (`bn-rf42`, `1aacf20b`) with
+  witness verification and explicit handling of embedded IPv4 forms.
+  `bn-ppz` added a [manual Playpen spend test](../crates/teapot/tests/cli/enforce_spend.rs)
+  for ledger and witness writes. Current Playpen accounting compatibility
+  is tracked in `bn-qfk4`. The vendor dependency remains
   until a reviewed pinned remote revision is available (`bn-2pp`). See
   [Hallpass integration](../notes/hallpass-api.md) and [Vendor pins](../vendor/README.md).
 
 ## Browser crawl, sessions and challenges
 
-- Browser crawl explores one interaction deep with bounded time and actions.
-  It can miss multi-step wizards, drag-and-drop and canvas paths. Explore
-  these manually through the authorized proxy and start a crawl at a known
-  signed-in page. A page reliant on a refused off-scope subresource may fail
-  to render. Read the job's refusal list and use HTTP crawl for pages that
-  need no JavaScript. See [Plan §9.1](../notes/plan.md#91-crawler).
-- Browser crawl uses named session cookies or an origin-bound header and
+- Browser crawl explores one interaction deep. It caps each page at 16
+  states, 100 actions and 120 seconds, and leaves pages that never go quiet
+  at `[crawl] quiet-max`. It dismisses dialogs, denies downloads and
+  permissions, closes new windows and bypasses service workers. Explore
+  multi-step wizards, drag-and-drop, canvas paths and other missed actions
+  manually through the authorized proxy. Seed authenticated areas from a
+  known signed-in page. A page reliant on a refused off-scope subresource
+  may fail to render, and the job stops at its refusal cap. Read the job's
+  refusal list and use HTTP crawl for pages that need no JavaScript. See
+  `teapot crawl start --help`, `bn-11yf` and
+  [Plan §9.1](../notes/plan.md#91-crawler).
+- Browser crawl uses named session cookies or origin-bound headers and
   stops at logout. Refresh the identity and restart the crawl, or use HTTP
-  crawl with a login macro. Header sessions fixed the M4 cookie-only limit
-  (`bn-3pp4`, `b45c51a6`). Browser-flow session attribution was fixed in
-  `bn-y140` (`a39438b1`). See [M4 exit §8–10](../notes/m4-exit.md#8-left-out-of-m4-and-where-it-went)
+  crawl with a login macro (`bn-1lsm`). Header sessions fixed the M4
+  cookie-only limit (`bn-3pp4`, `b45c51a6`). Browser-flow session attribution
+  was fixed in `bn-y140` (`a39438b1`). See [M4 exit §8–10](../notes/m4-exit.md#8-left-out-of-m4-and-where-it-went)
   and `teapot crawl start --help`.
 - Chromium's flags and background traffic vary by build. Teapot refuses a
   browser whose sandbox it cannot verify and rejects likely browser-owned
   traffic at the proxy (`bn-1hox`, `1361b668`). Teapot alone cannot police
   connections that bypass the proxy, including browser UDP. Use a compatible
   Playpen setup when the engagement requires independent egress controls.
+  Browser profiles and crash reports are redirected to a private temporary
+  profile (`bn-1a5`), and stale profiles are swept on startup
+  (`bn-19s7`, `f4bdffae`).
   See [Browser tests](../notes/browser-tests.md) and [Plan §12](../notes/plan.md#12-risks).
 - Challenge detection and the optional switch to the browser-profile
   transport are available (`bn-1mm9`, `17a07ae7` and `bn-1mm4`, `044fd6c9`).
@@ -108,7 +128,9 @@ upstream-proxy mode. See
   CAPTCHAs or guarantee success. Use manual authorized clearance or ask the
   target owner to allowlist the test source when needed. Diagnostic or solver
   success gives no guarantee that later traffic will pass. Manual clearance
-  is scoped to its exact host and bound to its recorded identity. See
+  is scoped to its exact host and bound to its recorded identity. The
+  earlier manual-only limit was lifted for eligible jobs by `bn-33km`
+  (`15bbbe59`). The M5 browser run predates this solver. See
   `teapot guide bot-protection` and [Protocols and bot protection](protocols.md).
 - `authz compare` flags matching responses from a non-reference identity for
   review. Shared data can legitimately read `same`, including on public
@@ -117,8 +139,11 @@ upstream-proxy mode. See
   (`97e2b88a`). See [M4 exit](../notes/m4-exit.md#8-left-out-of-m4-and-where-it-went).
 - Macro correlation is heuristic and can miss values created client-side.
   Use `macros check` to review unexplained values and `macros verify` only
-  where repeating the sequence is authorized and safe. An unknown outcome
-  on a state-changing request requires human reconciliation before a retry.
+  where repeating the sequence is authorized and safe. The two commands
+  limit total body reads to 32 MiB per invocation (`bn-2pgl`). Use a smaller
+  flow set or sequence when the budget cuts the evidence. An unknown
+  outcome on a state-changing request requires human reconciliation before
+  a retry.
   See [Plan §9.3](../notes/plan.md#93-sessions-and-authorization) and
   [Plan §9.8](../notes/plan.md#98-macros-with-automatic-correlation).
 
@@ -139,9 +164,10 @@ upstream-proxy mode. See
   diff can still be misleading. See `bn-1s43` and [M3 exit §8](../notes/m3-exit.md#8-residual-trust-risks-accepted-by-the-lead-2026-11-21-from-bn-1s43).
 - The hook and check states are separate. Keep shared values in `t.store`.
   Hooks cannot send requests or call commands. `tls_connect` can observe and
-  tag a connection. Only a running engine can list dynamic script commands
-  and their help. Hook health disables repeated failures, while script
-  commands and jobs are not counted in that hook threshold. Passive checks
+  tag a connection. Use `commands list` and command help against a running
+  engine for dynamic script commands. The static schema lists built-ins.
+  Hook health disables a script after 20 consecutive hook failures by
+  default. Script commands and jobs are outside that threshold. Passive checks
   and lead rules have their own counters. The instruction limiter applies to
   every script and adds cost to tight Lua loops. Use `teapot guide scripts` and
   `teapot guide lua-api` for state and command restrictions. See
@@ -151,7 +177,7 @@ upstream-proxy mode. See
   operations, compilation and sorting. Binary chunks through `load` and
   closing pending variables during Lua-thread recycling remain residual
   risks. Some check-thread work outside calls, resumes and compilation is
-  unwatched. The M3 exit recorded no dedicated stuck-compile test. Prefer
+  unwatched. Prefer
   bounded inputs and Teapot's regular-expression API for matching untrusted
   text. See `bn-240q` and [M3 exit §9](../notes/m3-exit.md#9-ways-a-script-can-still-hold-a-lua-thread-past-its-limits).
 - While the Lua thread is stuck or being replaced, traffic can continue
@@ -221,11 +247,15 @@ upstream-proxy mode. See
 
 | Earlier limit or defect | Landed evidence |
 | --- | --- |
-| M3 Lua lacked `t.sessions`, passive and active checks, leads, findings, HTML selectors and the check templates | `bn-1vwh` in M4 and the M5 check, Lua API and template work tracked in [Plan §8](../notes/plan.md#8-lua-scripting) and [M5 exit](../notes/m5-exit.md). The error shape and per-check health are shared across the Lua APIs, and the per-resume instruction limit was tested in `bn-3tp9`. |
-| M3 live body reads could exceed the recorded length, dynamic commands could look unknown under load, and already-queued hooks could run after health disable | The live-body regression is recorded in [M3 exit §4](../notes/m3-exit.md#4-watch-items-from-the-bone-comments). `bn-mn8z` fixed discovery and `bn-2eis` (`5a21e810`) fixed queued disable. |
+| M3 Lua lacked `t.sessions`, passive and active checks, leads, findings, HTML selectors and the check templates | `bn-1vwh` in M4 and the M5 check, Lua API and template work tracked in [Plan §8](../notes/plan.md#8-lua-scripting) and [M5 exit](../notes/m5-exit.md). `bn-kmq3` (`e28c0edb`) unified the hook and check error shapes, and the per-resume instruction limit was tested in `bn-3tp9`. |
+| M3 live body reads could exceed the recorded length, dynamic commands could look unknown under load, and already-queued hooks could run after health disable | `bn-35lx` (`56e4bdf8`) fixed the live-body read. `bn-mn8z` fixed discovery and `bn-2eis` (`5a21e810`) fixed queued disable. See [M3 exit §4](../notes/m3-exit.md#4-watch-items-from-the-bone-comments). |
+| M3 trust confirmation could fail to identify the bytes on display | `bn-1s43` shows the digest and review details before the typed confirmation, which pins approval to those bytes. See [M3 exit §8](../notes/m3-exit.md#8-residual-trust-risks-accepted-by-the-lead-2026-11-21-from-bn-1s43). |
+| M3 script listing lacked structured hooks and lint counts, and command declarations used `help` for the listed `summary` | `bn-2kig` (`35ce68c1`) added structured rows, lint counts and the command `summary` field. See [M3 exit §10](../notes/m3-exit.md#10-findings-for-m4-and-m5-planning-and-bone-texts-for-the-lead). |
+| M3 lacked a dedicated stuck-compile test | `bn-a8jf` added a check-state compiler watchdog regression in the opt-in `just lua-faults-slow` suite. See [Lua fault tests](../crates/teapot-engine/tests/lab/lua_faults.rs). |
 | M3 loader and tool gaps, including locked `lua eval`, challenge signatures, config key metadata and slow host/method hook filters | `bn-2mrh`, `bn-1jao`, `bn-3pxd` and `bn-2476`. The M3 CLI and TUI polish findings are tracked as `bn-20av`, `bn-2k43`, `bn-2w4y`, `bn-2m82`, `bn-2e30`, `bn-dqg3`, `bn-3gnn` and `bn-7121`. Input before the first TUI frame is intentionally discarded (`bn-2nfo`, `4f907494`), while keys buffered after a terminal capability reply are retained (`bn-32iq`, `90d574f1`). |
 | M4 shape canonicalization, parameter grouping cost, repeated gate name extraction and literal macro correlation checks | `bn-iq7y`, `bn-22fg`, `bn-3dh0` and `bn-36pg`, tracked in [M4 exit §8](../notes/m4-exit.md#8-left-out-of-m4-and-where-it-went). |
 | M4 job and session UI gaps and retry provenance | M5 ships the Jobs view. `bn-29ty` (`d171c0fe`) fixed the five TUI interaction issues. `bn-2p5n`, `bn-jo96`, `bn-y9m6`, `bn-y140` and `bn-wg0a` fixed the exit defects, including the wrong capture at `@last`, stale comparison reference and missing retry parent. See [M4 exit §10](../notes/m4-exit.md#10-defects-the-suites-found-and-what-happened-to-each). |
+| M4 job start, challenge reporting, containment and macro replay defects | `bn-2tqj` fixed the start-row race. `bn-2iph`, `bn-2avz` and `bn-1u4m` fixed challenge reporting, in-flight work at job end and accounting on dial refusal. `bn-1cnz` reduced Chromium autofill noise. `bn-25pv` fixed custom header correlation and `bn-slr6` fixed the macro confirmation command. See [M4 exit §10](../notes/m4-exit.md#10-defects-the-suites-found-and-what-happened-to-each). |
 | M5 reporting, budget and job lifetime gaps | Named bounded check errors landed in `bn-14rc` (`fdd8bdb4`). Passive execution timing excludes queue wait (`bn-9o6r`, `a21da189`). `bn-1tot` standardized caller/wait behavior (`f970e9d9`). Macro finding reproduction refreshes values within bounds (`bn-11tu`, `5e5510bb`). Test engines use an isolated Hallpass witness (`bn-1bnr`, `c7177832`). |
 | M5 diagnostic leakage, Findings and Leads presentation, and help gaps | `bn-2abf` removed regex pattern disclosure. `bn-2tkf` and `bn-nqg1` landed in `1efe0bdf`. `bn-314i` addressed the scan help gaps. The serial lab build and virtual-time/real-thread test handoff were addressed by `bn-9ipr` and `bn-3u59`. See [M5 exit follow-ups](../notes/m5-exit.md#moved-to-m6-bn-pze0). |
 | M5 catalogue identity, XXE re-verification, and point writer behavior | `bn-1w1t`, `bn-3v5w`, `bn-ldf6`, `bn-1hr5` (`374065e1`), `bn-2gvy` (`13288ee9`) and `bn-2j4o` (`20870278`). |
