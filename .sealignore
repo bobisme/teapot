@@ -5,6 +5,7 @@
 .seal/
 .maw.toml
 .edict.toml
+!/.edict.toml
 .botbox.json
 .claude/
 opencode.json
