@@ -491,6 +491,11 @@ const STRUCTURAL_ONLY: &[(&str, &str)] = &[
         "jobs.lookup",
         "succeeds only for a reference a job recorded, and the scratch project has none; jobs.rs checks its real output and stable unknown/invalid-ref errors, while this module snapshots the complete schema",
     ),
+    // bn-u4h5: current accounting snapshots of caller-grouped work.
+    (
+        "runs.show",
+        "succeeds only for a run with durable referenced members, and a scratch project has none; jobs.rs checks its offline JSON result and stable unknown/invalid-run errors",
+    ),
     // bn-1w9: flows diff.
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
     (
@@ -1384,6 +1389,8 @@ const EXAMPLE_EXITS: &[(&str, i32)] = &[
     // bn-2tc: requests send.
     // bn-1gah: requests lookup: no reference is recorded in a scratch project.
     ("teapot requests lookup order-7", 1),
+    // bn-u4h5: no run members are recorded in a scratch project.
+    ("teapot runs show nightly-2026-11-25 --json", 1),
     // bn-1w9: flows diff.
     ("teapot flows diff 412 431", 1),
     // bn-2u5o: no such flow in a scratch project.
@@ -1830,6 +1837,10 @@ const NO_CAPTURED: &[(&str, &str)] = &[
     (
         "jobs.lookup",
         "a caller reference, fixed job kind/state/reason words, destination addresses, and Hallpass receipt facts; no peer payload bytes",
+    ),
+    (
+        "runs.show",
+        "caller run/reference keys, fixed job kind/state/reason words, destination addresses, and Hallpass receipt facts from jobs/requests lookup; no stored flow request or response payload fields",
     ),
     ("proxy.start", "engine facts and addresses"),
     ("proxy.stop", "engine facts"),

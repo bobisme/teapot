@@ -197,6 +197,8 @@ pub struct RefCharge {
 pub struct SendRef {
     /// The reference.
     pub reference: String,
+    /// The caller's grouping key, when this send belongs to a run.
+    pub run: Option<String>,
     /// The last transition recorded.
     pub state: RefState,
     /// The engine instance that recorded it.
@@ -254,7 +256,7 @@ pub enum RefError {
 /// [`RefError::InUse`] when it is already recorded, [`RefError::Invalid`],
 /// or SQLite's error.
 pub fn record(conn: &Connection, reference: &str, engine: &str, at: i64) -> Result<(), RefError> {
-    insert(conn, reference, engine, at, None)
+    insert(conn, reference, engine, at, None, None)
 }
 
 /// [`record`] with where the send's units come from (bn-6e58).
@@ -269,7 +271,25 @@ pub fn record_with(
     at: i64,
     accounting: &Accounting,
 ) -> Result<(), RefError> {
-    insert(conn, reference, engine, at, Some(accounting))
+    insert(conn, reference, engine, at, Some(accounting), None)
+}
+
+/// [`record_with`] with an optional caller run grouping. The membership is
+/// part of the same insert as the reference and is therefore durable before
+/// any debit can be attempted.
+///
+/// # Errors
+///
+/// As [`record`].
+pub fn record_with_run(
+    conn: &Connection,
+    reference: &str,
+    engine: &str,
+    at: i64,
+    accounting: &Accounting,
+    run: Option<&str>,
+) -> Result<(), RefError> {
+    insert(conn, reference, engine, at, Some(accounting), run)
 }
 
 fn insert(
@@ -278,8 +298,9 @@ fn insert(
     engine: &str,
     at: i64,
     accounting: Option<&Accounting>,
+    run: Option<&str>,
 ) -> Result<(), RefError> {
-    if !is_valid(reference) {
+    if !is_valid(reference) || run.is_some_and(|run| !is_valid(run)) {
         return Err(RefError::Invalid);
     }
     let (pass_id, pass_path) = match accounting {
@@ -289,15 +310,16 @@ fn insert(
         _ => (None, None),
     };
     match conn.execute(
-        "INSERT INTO send_refs (ref, state, engine, recorded_at, accounting, pass_id, pass_path) \
-         VALUES (?1, 'recorded', ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO send_refs (ref, state, engine, recorded_at, accounting, pass_id, pass_path, run) \
+         VALUES (?1, 'recorded', ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             reference,
             engine,
             at,
             accounting.map(Accounting::as_str),
             pass_id,
-            pass_path
+            pass_path,
+            run,
         ],
     ) {
         Ok(_) => Ok(()),
@@ -450,7 +472,7 @@ pub fn get(conn: &Connection, reference: &str) -> Result<Option<SendRef>, RefErr
     let row = conn
         .query_row(
             "SELECT state, engine, recorded_at, dispatching_at, ended_at, units_admitted, \
-             units_used, reason, hops, accounting, pass_id, pass_path, charges \
+             units_used, reason, hops, accounting, pass_id, pass_path, charges, run \
              FROM send_refs WHERE ref = ?1",
             [reference],
             |r| {
@@ -469,6 +491,7 @@ pub fn get(conn: &Connection, reference: &str) -> Result<Option<SendRef>, RefErr
                         r.get::<_, Option<String>>(10)?,
                         r.get::<_, Option<String>>(11)?,
                         r.get::<_, String>(12)?,
+                        r.get::<_, Option<String>>(13)?,
                     ),
                 ))
             },
@@ -484,7 +507,7 @@ pub fn get(conn: &Connection, reference: &str) -> Result<Option<SendRef>, RefErr
         used,
         reason,
         hops,
-        (accounting, pass_id, pass_path, charges),
+        (accounting, pass_id, pass_path, charges, run),
     )) = row
     else {
         return Ok(None);
@@ -509,6 +532,7 @@ pub fn get(conn: &Connection, reference: &str) -> Result<Option<SendRef>, RefErr
     })?;
     Ok(Some(SendRef {
         reference: reference.to_owned(),
+        run,
         state,
         engine,
         recorded_at,
@@ -666,6 +690,35 @@ mod tests {
             Err(RefError::WrongState { .. })
         ));
         assert_eq!(get(&c, "nope").expect("get"), None);
+    }
+
+    #[test]
+    fn run_membership_is_part_of_the_initial_reference_insert() {
+        let c = conn();
+        record_with_run(
+            &c,
+            "send-1",
+            "engine-a",
+            10,
+            &Accounting::NoPass,
+            Some("batch-7"),
+        )
+        .expect("record in run");
+        assert_eq!(
+            get(&c, "send-1").expect("get").expect("row").run.as_deref(),
+            Some("batch-7")
+        );
+        assert!(matches!(
+            record_with_run(
+                &c,
+                "send-2",
+                "engine-a",
+                11,
+                &Accounting::NoPass,
+                Some("bad/run")
+            ),
+            Err(RefError::Invalid)
+        ));
     }
 
     #[test]

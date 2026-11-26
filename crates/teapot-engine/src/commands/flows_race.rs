@@ -506,6 +506,9 @@ fn spec(ctx: &EngineCtx, args: &FlowsRaceArgs, p: &Planned) -> JobSpec {
     if let Some(reference) = &args.job_reference {
         spec = spec.reference(ctx.project_id.to_string(), reference);
     }
+    if let Some(run) = &args.run {
+        spec = spec.run(run);
+    }
     spec
 }
 
@@ -1146,7 +1149,14 @@ impl Handler<EngineCtx> for FlowsRace {
         ctx: &EngineCtx,
         args: FlowsRaceArgs,
     ) -> impl Future<Output = Result<Reply<FlowRaced>, CommandError>> + std::marker::Send {
-        race_flows(ctx, args)
+        let checked = teapot_api::commands::requests::check_run_ref(
+            args.run.as_deref(),
+            args.job_reference.as_deref(),
+        );
+        async move {
+            checked?;
+            race_flows(ctx, args).await
+        }
     }
 
     fn confirm_detail(_ctx: &EngineCtx, args: &FlowsRaceArgs) -> Option<String> {

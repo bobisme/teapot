@@ -390,6 +390,14 @@ expression: pretty(&listing)
       "summary": "Look up a send by its reference"
     },
     {
+      "command": "runs show",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "runs.show",
+      "streaming": false,
+      "summary": "Show a run's current members and verified accounting"
+    },
+    {
       "command": "flows diff",
       "destructive": 1,
       "effect": "read-only",

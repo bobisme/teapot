@@ -35,7 +35,11 @@
 //! its stop region and its job row exist like any other job's. The new
 //! cookies are learned on the way, by the session sender's normal learning
 //! of every answer. The login's own steps go through a copy of the sender
-//! that never acts on their answers (no login inside a login).
+//! that never acts on their answers (no login inside a login). For a
+//! standalone `requests send --ref --run`, only the sender that wins the
+//! session turn makes this relogin job a deterministic referenced member of
+//! the same run; waiters share the resulting jar, not its cost. Without
+//! `--run`, the existing unreferenced/shared behavior is unchanged.
 //!
 //! # How a login ends
 //!
@@ -70,6 +74,7 @@ use std::time::Duration;
 
 use asupersync::Cx;
 use asupersync::sync::OwnedMutexGuard;
+use hallpass::Digest;
 use serde_json::json;
 use teapot_api::registry::{CommandError, ErrorClass, Failure as _};
 use teapot_core::flow::FlowId;
@@ -82,11 +87,14 @@ use teapot_store::macros::MacroDir;
 use teapot_store::project::ProjectDir;
 
 use super::{SessionSend, Sessions};
+use crate::allocator::UnitSource;
 use crate::clock::SharedClock;
 use crate::jobs::{JobRef, JobSpec, Jobs};
 use crate::macros::run::{
-    MacroEnv, MacroOutcome, SecretSource, StepOutcome, StoreSecrets, Variables, run_in_job,
+    MacroEnv, MacroOutcome, SecretSource, StepOutcome, StoreSecrets, Variables,
+    run_in_job_with_units,
 };
+use crate::replay::RunAttribution;
 use crate::stop::{JobId, Work};
 use crate::upstream::dial::{Dial, TcpDialer};
 use crate::upstream::resolve::Resolve;
@@ -94,6 +102,29 @@ use crate::upstream::system_resolver::ProductionResolver;
 
 /// The job kind of a login run for a send made outside a job.
 pub const JOB_KIND: &str = "relogin";
+
+/// Stable job reference of the one login-turn winner for a run member.
+/// The caller's reference is hashed so the internal key remains short and
+/// uses the public reference grammar.
+fn run_reference(
+    attribution: &RunAttribution,
+    session: &SessionName,
+    generation: u64,
+    attempt: u64,
+) -> String {
+    // A job reference is unique for the life of a project. Include the run,
+    // outer member, session, login generation and serialized attempt so a
+    // later attempt is a distinct cost while every waiter for this turn names
+    // the same job.
+    let identity = format!(
+        "{}\0{}\0{}\0{generation}\0{attempt}",
+        attribution.run,
+        attribution.reference,
+        session.as_str(),
+    );
+    let digest = Digest::of(identity.as_bytes()).to_string();
+    format!("relogin:{}", digest.trim_start_matches("sha256:"))
+}
 
 /// `re-logged-in`: this send ran the login and it finished.
 pub const RELOGGED_IN: &str = "re-logged-in";
@@ -136,6 +167,7 @@ pub trait Login<R, D: Dial>: Send + Sync {
         cx: &'a Cx,
         sender: &'a SessionSend<R, D>,
         job: &'a JobRef,
+        units: UnitSource,
         mac: &'a Macro,
         session: &'a SessionRef,
     ) -> LoginRun<'a>;
@@ -205,6 +237,7 @@ where
         cx: &'a Cx,
         sender: &'a SessionSend<R, D>,
         job: &'a JobRef,
+        units: UnitSource,
         mac: &'a Macro,
         session: &'a SessionRef,
     ) -> LoginRun<'a> {
@@ -215,7 +248,7 @@ where
                 secrets: &self.secrets,
                 lua: None,
             };
-            Box::pin(run_in_job(
+            Box::pin(run_in_job_with_units(
                 cx,
                 &env,
                 job,
@@ -223,6 +256,7 @@ where
                 Some(session),
                 Variables::new(),
                 None,
+                units,
             ))
             .await
         })
@@ -280,6 +314,7 @@ impl Login<ProductionResolver, TcpDialer> for EngineLogin {
         cx: &'a Cx,
         sender: &'a SessionSend<ProductionResolver, TcpDialer>,
         job: &'a JobRef,
+        units: UnitSource,
         mac: &'a Macro,
         session: &'a SessionRef,
     ) -> LoginRun<'a> {
@@ -292,7 +327,7 @@ impl Login<ProductionResolver, TcpDialer> for EngineLogin {
                 secrets: &secrets,
                 lua: ctx.as_deref().map(|c| &c.lua),
             };
-            Box::pin(run_in_job(
+            Box::pin(run_in_job_with_units(
                 cx,
                 &env,
                 job,
@@ -300,6 +335,7 @@ impl Login<ProductionResolver, TcpDialer> for EngineLogin {
                 Some(session),
                 Variables::new(),
                 None,
+                units,
             ))
             .await
         })
@@ -491,6 +527,9 @@ pub(super) struct Seen<'a> {
     pub(super) sent: u64,
     /// The caller's job (`SendOptions::in_job`), if any.
     pub(super) job: Option<&'a JobRef>,
+    /// A standalone referenced send's run identity. The login-turn winner
+    /// becomes a separate job member of this run; waiters do not.
+    pub(super) run: Option<&'a RunAttribution>,
     /// The work a wait for the turn is, on the stop path.
     pub(super) work: Work,
     /// The flows that show it (the logged-out answer, and a retry's).
@@ -618,7 +657,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             state.attempts += 1;
             (generation, state.attempts)
         };
-        let handled = Box::pin(self.run_login(cx, hook, &login, &seen, generation)).await;
+        let handled = Box::pin(self.run_login(cx, hook, &login, &seen, generation, attempt)).await;
         let generation = {
             let mut state = per.state();
             if handled.action == RELOGGED_IN {
@@ -724,6 +763,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         login: &MacroName,
         seen: &Seen<'_>,
         generation: u64,
+        attempt: u64,
     ) -> Handled {
         let mac = match hook.load(login) {
             Ok(mac) => mac,
@@ -733,20 +773,33 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         let sender = self.for_login();
         let (outcome, job) = if let Some(job) = seen.job {
             let nested = job.nested();
-            let outcome = hook.run(cx, &sender, &nested, &mac, &session).await;
+            let outcome = hook
+                .run(cx, &sender, &nested, UnitSource::Shared, &mac, &session)
+                .await;
             (outcome, job.id())
         } else {
-            let spec = JobSpec::new(
+            let mut spec = JobSpec::new(
                 JOB_KIND,
                 json!({"session": seen.name.as_str(), "macro": login.as_str()}),
             )
             .session(seen.name.as_str());
+            if let Some(run) = seen.run {
+                spec = spec
+                    .reference(
+                        &run.project,
+                        run_reference(run, seen.name, generation, attempt),
+                    )
+                    .run(&run.run);
+            }
             let handle = match hook.jobs().start(cx, spec).await {
                 Ok(handle) => handle,
                 Err(e) => return stopped(generation, e.reason()),
             };
+            let units = seen
+                .run
+                .map_or(UnitSource::Shared, |_| handle.job_ref().units());
             let outcome = hook
-                .run(cx, &sender, &handle.job_ref(), &mac, &session)
+                .run(cx, &sender, &handle.job_ref(), units, &mac, &session)
                 .await;
             let id = handle.id();
             let flows: Vec<u64> = outcome
@@ -833,5 +886,28 @@ mod tests {
         };
         assert_eq!(no_login.not_retried(), NO_LOGIN);
         assert_eq!(Handled::new(REPORTED, 0).not_retried(), NO_LOGIN);
+    }
+
+    fn attribution(run: &str) -> RunAttribution {
+        RunAttribution {
+            project: "0123456789abcdef0123456789abcdef".to_owned(),
+            run: run.to_owned(),
+            reference: "outer-send".to_owned(),
+        }
+    }
+
+    #[test]
+    fn run_login_reference_separates_runs_and_later_generations() {
+        let alice = SessionName::new("alice").expect("session");
+        let first = run_reference(&attribution("run-a"), &alice, 4, 1);
+        assert_eq!(first, run_reference(&attribution("run-a"), &alice, 4, 1));
+        assert_ne!(first, run_reference(&attribution("run-b"), &alice, 4, 1));
+        assert_ne!(first, run_reference(&attribution("run-a"), &alice, 5, 1));
+        assert_ne!(
+            first,
+            run_reference(&attribution("run-a"), &alice, 4, 2),
+            "a stopped login may be tried again in the same generation"
+        );
+        assert!(teapot_store::send_refs::is_valid(&first));
     }
 }

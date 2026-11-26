@@ -717,6 +717,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             name: &name,
             sent: sent_generation,
             job,
+            run: again.request.send.run.as_ref(),
             work: work_of(&again.request.send, &name),
             evidence: logged_out.flow.into_iter().collect(),
         };
@@ -764,6 +765,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
                 name: &name,
                 sent: generation,
                 job,
+                run: again.request.send.run.as_ref(),
                 work: work_of(&again.request.send, &name),
                 evidence: logged_out.flow.into_iter().chain(again_out.flow).collect(),
             };
@@ -808,6 +810,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             name: &name,
             sent: again.generation,
             job: again.request.options.job.as_ref().map(|j| &j.0),
+            run: again.request.send.run.as_ref(),
             work: work_of(&again.request.send, &name),
             evidence: logged_out.flow.into_iter().collect(),
         };

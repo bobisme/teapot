@@ -20,6 +20,8 @@ Options:
                              is its own Hallpass debit, verified with `jobs lookup`.
       --reference <SESSION>  The session the references are sent as. Default: the session each
                              flow was recorded with (a flow with none is skipped).
+      --run <RUN>            Group this referenced job in the current `runs show` snapshot.
+                             Requires `--ref`.
       --sessions <SESSIONS>  The sessions to send as, comma-separated (`alice,bob,anon`); `anon`
                              sends with no credentials. At most 8.
       --wait                 Answer when the job ends with up to 2,000 stored rows. Without it

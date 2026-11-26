@@ -1,0 +1,508 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "RunsShowArgs": {
+        "description": "Arguments of `teapot runs show RUN`.",
+        "properties": {
+          "run": {
+            "description": "The caller grouping key given with `--run`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/RunsShowArgs"
+  },
+  "command": "runs show",
+  "destructive": 1,
+  "effect": "read-only",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "runs.show",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "LookupAccounting": {
+        "description": "What a referenced operation was charged, verified against the hallpass ledger\nat lookup time (bn-6e58).",
+        "properties": {
+          "charges": {
+            "description": "The operation's debits, first first.",
+            "items": {
+              "$ref": "#/$defs/LookupCharge"
+            },
+            "type": "array"
+          },
+          "established": {
+            "description": "True only when every debit the operation recorded has exactly one\nmatching receipt in the ledger with the same sequence, digest and\namount, the ledger holds no debit for the reference that the record lacks,\nand the record is final. False means the charge is NOT established:\ndo not take `units.charged` as the operation's cost; `why` says what is\nmissing.",
+            "type": "boolean"
+          },
+          "message": {
+            "description": "One sentence: what the ledger shows.",
+            "type": "string"
+          },
+          "pass": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/LookupPass"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The pass the debits were made against; null when none."
+          },
+          "units": {
+            "$ref": "#/$defs/LookupUnits",
+            "description": "Charged, used and unused units."
+          },
+          "why": {
+            "description": "The reason when not established: `no-pass` (the project had no pass:\nnothing was charged), `not-metered` (the pass sets no `requests`\nceiling: nothing was charged), `not-dedicated` (the operation's units\nwere not recorded per reference), `receipt-error` (the pass, its\nledger or the witness could not be checked), `receipt-ambiguous`\n(a reference occurs more than once), `receipt-absent` (a recorded\ndebit is not in the ledger), `digest-differs`, `charge-differs` (the\nreceipt's sequence, counter or amount differs from the record),\n`record-invalid` (a stored job debit is outside its deterministic\nproject/job/ordinal namespace, duplicated, or beyond its\ndurable high-water),\n`record-incomplete` (the operation has no recorded end, or the ledger\nholds a debit of it the record lacks). Null when established.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "established",
+          "message",
+          "charges",
+          "units"
+        ],
+        "type": "object"
+      },
+      "LookupCharge": {
+        "description": "One hallpass debit of a referenced operation, checked against the ledger\n(bn-6e58).",
+        "properties": {
+          "amount": {
+            "description": "Units debited: as recorded, or the receipt's when the operation record\ndid not get to name it; null when unknown.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "digest": {
+            "description": "The pass digest of the debit; null when unknown.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hop": {
+            "description": "The zero-based request/debit ordinal within the referenced operation.\nRequest lookups use send-hop order; job lookups use originated-request\norder.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "matches": {
+            "description": "The ledger sequences of the matching receipts (at most 64).",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "receipt": {
+            "description": "What hallpass's receipts say of the reference: `found` (exactly one\ndebit), `absent` (none in the ledger's history), `ambiguous` (more\nthan one) or `error` (the pass, the ledger or the witness could not\nbe checked).",
+            "type": "string"
+          },
+          "receipt_amount": {
+            "description": "The `requests` units the receipt shows for this debit, when it is\nfound once with a single `requests` charge; null otherwise (absent,\nambiguous, unreadable, another counter or several charges).\n`units.charged` is the sum of these.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "recorded": {
+            "description": "True when the operation record names this debit; false when only the\nledger shows it (the record was cut short after hallpass recorded it).",
+            "type": "boolean"
+          },
+          "reference": {
+            "description": "The exact hallpass caller reference for this debit. Its grammar is\nspecific to the command that created the debit.",
+            "type": "string"
+          },
+          "sequence": {
+            "description": "The ledger sequence: as recorded, or the receipt's when the operation\nrecord did not get to name it; null when unknown.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "target": {
+            "description": "The target stored with the debit (`ADDR:PORT/PROTO`); null when none\nwas stored (for example, the destination was a host name).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "hop",
+          "reference",
+          "recorded",
+          "receipt",
+          "matches"
+        ],
+        "type": "object"
+      },
+      "LookupPass": {
+        "description": "The pass a referenced operation's units were debited against (bn-6e58).",
+        "properties": {
+          "digest": {
+            "description": "The digest the first debit was decided under; null when there was\nnone.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "The pass's id.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The pass file; its ledger is beside it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "path"
+        ],
+        "type": "object"
+      },
+      "LookupUnits": {
+        "description": "Units of a referenced operation (bn-6e58).",
+        "properties": {
+          "charged": {
+            "description": "Units the ledger charged to the operation: the sum of the receipts'\n`receipt_amount` over its debits that hallpass's receipts show\nexactly once. Never taken from teapot's own row, the pass's totals or\nthe project's counters; null when a receipt could not be read or is\nambiguous, or a found receipt has no single `requests` amount.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "unused": {
+            "description": "Charged and not used (a debit whose request was never written);\nnull when either is unknown.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "used": {
+            "description": "Units its requests used (requests that left, or may have left, one\nper flow), from the operation record; null while the record does not\nsay (in progress, or cut short after admission).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "RunAccounting": {
+        "description": "Aggregate accounting over the current members of a run.",
+        "properties": {
+          "established": {
+            "description": "True only when every current member is individually established.",
+            "type": "boolean"
+          },
+          "member_count": {
+            "description": "Number of current durable members.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "message": {
+            "description": "One sentence explaining the snapshot verdict.",
+            "type": "string"
+          },
+          "units": {
+            "$ref": "#/$defs/LookupUnits",
+            "description": "Sums of member units. A field is null when any member's matching\nfield is unknown; never infer a missing cost from pass totals."
+          },
+          "why": {
+            "description": "`member-unestablished` when any current member is not established.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "established",
+          "message",
+          "member_count",
+          "units"
+        ],
+        "type": "object"
+      },
+      "RunMember": {
+        "description": "One referenced operation in a run snapshot.",
+        "properties": {
+          "accounting": {
+            "$ref": "#/$defs/LookupAccounting",
+            "description": "This member's full receipt-backed accounting."
+          },
+          "established": {
+            "description": "Whether this member is final and its individual accounting is\nestablished.",
+            "type": "boolean"
+          },
+          "job": {
+            "description": "The stored job id; null for a send.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "kind": {
+            "description": "The job kind; null for a send.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "member": {
+            "description": "`send` or `job`.",
+            "type": "string"
+          },
+          "ref": {
+            "description": "The caller's reference for this operation.",
+            "type": "string"
+          },
+          "state": {
+            "description": "The send or job state at this snapshot.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "member",
+          "ref",
+          "state",
+          "established",
+          "accounting"
+        ],
+        "type": "object"
+      },
+      "RunShown": {
+        "description": "The current durable membership and accounting of a caller-named run.",
+        "properties": {
+          "accounting": {
+            "$ref": "#/$defs/RunAccounting",
+            "description": "The current aggregate verdict and unit sums."
+          },
+          "members": {
+            "description": "Every durable member carrying this name at read time.",
+            "items": {
+              "$ref": "#/$defs/RunMember"
+            },
+            "type": "array"
+          },
+          "run": {
+            "description": "The caller's run name.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run",
+          "members",
+          "accounting"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "run": {
+        "$ref": "#/$defs/RunShown"
+      }
+    },
+    "required": [
+      "run",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Show a run's current members and verified accounting"
+}

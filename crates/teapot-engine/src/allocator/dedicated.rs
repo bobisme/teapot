@@ -13,11 +13,13 @@
 //! send (the block allocator, as before), [`UnitSource::Dedicated`] for a
 //! referenced `requests send`, and [`UnitSource::Reserved`] for the actual
 //! sends of a compound command that owns one up-front reservation. A clone
-//! of the send (the one retry after a login) shares the same source. With
+//! of the send (the one retry after a login), and a CSRF source fetch, share
+//! the same source. With
 //! dedicated units its debits continue the send's ordinal; with reserved
-//! units it consumes the next unit already held by the command. A login
-//! macro's steps are sends of their own (shared): they are not in the
-//! reference's or parent command's accounting.
+//! units it consumes the next unit already held by the command. Login macro
+//! steps are sends of their own: without a caller run they retain shared
+//! accounting; for `requests send --run`, the turn winner is a separate
+//! referenced job member of that run.
 //!
 //! # The derived reference
 //!

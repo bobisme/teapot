@@ -23,6 +23,8 @@ use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::process::Stdio;
 
 use serde_json::Value;
+use teapot_api::commands::runs::RunsShow;
+use teapot_api::registry::CommandInfo;
 use teapot_engine::allocator::spender::{Charge, SpendChargesRequest, StateDir};
 use teapot_engine::allocator::{Spender as _, StateDirSpender};
 
@@ -69,6 +71,56 @@ fn one_established_charge(lookup: &Value) -> (String, u64) {
         c["reference"].as_str().expect("reference").to_owned(),
         sequence,
     )
+}
+
+fn established_run(snapshot: &Value) {
+    let info = CommandInfo::of::<RunsShow>().expect("runs show schema");
+    let errors = crate::json_schema::check(&info.schema().result, snapshot);
+    assert!(errors.is_empty(), "run schema: {errors:#?}\n{snapshot:#}");
+    let run = &snapshot["run"];
+    assert_eq!(run["run"], "verified-run", "{snapshot:#}");
+    let members = run["members"].as_array().expect("run members");
+    assert_eq!(members.len(), 2, "{snapshot:#}");
+    let member = |reference: &str| {
+        members
+            .iter()
+            .find(|member| member["ref"] == reference)
+            .unwrap_or_else(|| panic!("missing {reference}: {snapshot:#}"))
+    };
+    let send = member("verified-send");
+    let job = member("verified-race");
+    assert_eq!(send["member"], "send", "{send:#}");
+    assert_eq!(job["member"], "job", "{job:#}");
+    for (member, turns) in [(send, 1), (job, 2)] {
+        assert_eq!(member["established"], true, "{member:#}");
+        let accounting = &member["accounting"];
+        assert_eq!(accounting["established"], true, "{member:#}");
+        assert_eq!(accounting["why"], Value::Null, "{member:#}");
+        assert_eq!(accounting["units"]["charged"], turns, "{member:#}");
+        assert_eq!(accounting["units"]["used"], turns, "{member:#}");
+        assert_eq!(accounting["units"]["unused"], 0, "{member:#}");
+        let charges = accounting["charges"].as_array().expect("charges");
+        assert_eq!(charges.len(), turns, "{member:#}");
+        assert!(
+            charges.iter().all(|charge| {
+                charge["recorded"] == true
+                    && charge["receipt"] == "found"
+                    && charge["amount"] == 1
+                    && charge["receipt_amount"] == 1
+                    && charge["matches"]
+                        .as_array()
+                        .is_some_and(|matches| matches.len() == 1)
+            }),
+            "receipt-backed member: {member:#}"
+        );
+    }
+    let aggregate = &run["accounting"];
+    assert_eq!(aggregate["established"], true, "{snapshot:#}");
+    assert_eq!(aggregate["why"], Value::Null, "{snapshot:#}");
+    assert_eq!(aggregate["member_count"], 2, "{snapshot:#}");
+    assert_eq!(aggregate["units"]["charged"], 3, "{snapshot:#}");
+    assert_eq!(aggregate["units"]["used"], 3, "{snapshot:#}");
+    assert_eq!(aggregate["units"]["unused"], 0, "{snapshot:#}");
 }
 
 fn requests_status(w: &World) -> Value {
@@ -156,6 +208,83 @@ fn two_references_after_a_shared_block_are_each_charged_their_own_debit() {
     assert_eq!(one_established_charge(&w.found("run-1.a")), (ref_a, seq_a));
     assert_eq!(one_established_charge(&w.found("run-1.b")), (ref_b, seq_b));
     assert_eq!(w.origin.count(), 3, "a lookup sent something");
+}
+
+/// Acceptance for run accounting: a real referenced send and a real
+/// referenced job debit the metered Hallpass ledger, survive an engine
+/// restart, and produce the same established receipt-backed aggregate with
+/// the engine stopped.
+#[test]
+fn a_metered_send_and_job_form_one_verified_run_after_restart_and_offline() {
+    let w = World::new();
+    let (exit, sent) = w.json(&[
+        "requests",
+        "send",
+        "GET",
+        &w.url("/health"),
+        "--ref",
+        "verified-send",
+        "--run",
+        "verified-run",
+    ]);
+    assert_eq!(exit, 0, "{sent:#}");
+    let (exit, raced) = w.json(&[
+        "flows",
+        "race",
+        "@last",
+        "--times",
+        "2",
+        "--ref",
+        "verified-race",
+        "--run",
+        "verified-run",
+        "--yes",
+    ]);
+    assert_eq!(exit, 0, "{raced:#}");
+    assert_eq!(w.origin.count(), 3, "one send and two race members");
+
+    let (exit, running) = w.json(&["runs", "show", "verified-run"]);
+    assert_eq!(exit, 0, "{running:#}");
+    established_run(&running);
+
+    w.stop_engine();
+    w.start_engine();
+    let (exit, restarted) = w.json(&["runs", "show", "verified-run"]);
+    assert_eq!(exit, 0, "{restarted:#}");
+    established_run(&restarted);
+    assert_eq!(restarted["run"], running["run"], "durable restart");
+
+    w.stop_engine();
+    let (exit, offline) = w.json(&["runs", "show", "verified-run"]);
+    assert_eq!(exit, 0, "{offline:#}");
+    established_run(&offline);
+    assert_eq!(offline["run"], running["run"], "offline receipt lookup");
+    assert_eq!(w.origin.count(), 3, "run lookup never sends");
+}
+
+/// Job dry runs return before `Jobs::start`, but reference grammar remains a
+/// command invariant and is rejected by the handler's shared preflight.
+#[test]
+fn a_job_dry_run_rejects_an_invalid_reference_before_planning() {
+    let w = World::new();
+    let (exit, value) = w.json(&[
+        "crawl",
+        "start",
+        &w.url("/health"),
+        "--dry-run",
+        "--ref",
+        "bad/ref",
+        "--run",
+        "batch-7",
+    ]);
+    assert_eq!(exit, 1, "{value:#}");
+    assert_eq!(value["error"]["reason"], "invalid-ref", "{value:#}");
+    assert_eq!(
+        value["error"]["message"],
+        "`bad/ref` is not a send reference: it has a character other than A-Z a-z 0-9 . _ : -",
+        "{value:#}"
+    );
+    assert_eq!(w.origin.count(), 0, "invalid dry run reached the origin");
 }
 
 /// The Scourge reproduction (two-projects-pass): two engines live on one

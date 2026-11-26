@@ -21,6 +21,8 @@ Options:
                                   `race.condition` finding.
       --ref <REF>                 A caller reference for this race job. Each race member and earlier
                                   macro step is its own Hallpass debit, verified with `jobs lookup`.
+      --run <RUN>                 Group this referenced job in the current `runs show` snapshot.
+                                  Requires `--ref`.
       --session <NAME|anon|none>  `NAME`: send as that session. `anon`: with no credentials. `none`:
                                   the request as recorded. Default: the project default, else none.
       --step <N>                  With `--macro`: the step to race, from 1.

@@ -145,6 +145,14 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "run": {
+            "default": null,
+            "description": "Group this referenced job in the current `runs show` snapshot.\nRequires `--ref`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "session": {
             "default": null,
             "description": "`NAME`: send as that session. `anon`: no credentials. `none`: the flow\nas recorded. Default: the project default session, else none.",

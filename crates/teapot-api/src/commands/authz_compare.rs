@@ -128,6 +128,10 @@ pub struct AuthzCompareArgs {
     /// is its own Hallpass debit, verified with `jobs lookup`.
     #[serde(default, rename = "ref")]
     pub job_reference: Option<String>,
+    /// Group this referenced job in the current `runs show` snapshot.
+    /// Requires `--ref`.
+    #[serde(default)]
+    pub run: Option<String>,
     /// Filter terms selecting the flows (`host:app.example.test`,
     /// `shape:s1-...`); every term must match. The flows this command sent
     /// itself are never selected.
@@ -315,6 +319,7 @@ impl Command for AuthzCompare {
     .ascii_text()
     .args(&[
         ArgHint::flag("ref").value_name("REF"),
+        ArgHint::flag("run").value_name("RUN"),
         ArgHint::positional("filter").value_name("FILTER"),
         ArgHint::flag("sessions").value_name("SESSIONS"),
         ArgHint::flag("reference").value_name("SESSION"),

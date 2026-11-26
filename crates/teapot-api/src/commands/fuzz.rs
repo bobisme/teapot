@@ -157,6 +157,10 @@ pub struct FuzzStartArgs {
     /// as its own Hallpass debit and can be verified with `jobs lookup`.
     #[serde(default, rename = "ref")]
     pub job_reference: Option<String>,
+    /// Group this referenced job in the current `runs show` snapshot.
+    /// Requires `--ref`.
+    #[serde(default)]
+    pub run: Option<String>,
     /// The flow whose request is varied: an id, `@last` or `@-n`. With
     /// `--raw-file`, a flow (its destination) or an `http(s)` URL (the
     /// destination; the request is the template). Left out with `--macro`,
@@ -583,6 +587,7 @@ impl Command for FuzzStart {
     .ascii_text()
     .args(&[
         ArgHint::flag("ref").value_name("REF"),
+        ArgHint::flag("run").value_name("RUN"),
         ArgHint::positional("target")
                 .redact(Redaction::Url).value_name("FLOW"),
         ArgHint::flag("at").value_name("SPEC"),

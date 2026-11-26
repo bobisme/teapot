@@ -274,6 +274,8 @@ pub struct JobSpec {
     /// An optional caller reference and the project id that namespaces its
     /// Hallpass references.
     pub reference: Option<JobReference>,
+    /// Optional caller grouping key, valid only with [`Self::reference`].
+    pub run: Option<String>,
     /// Whether this job explicitly permits a contained challenge solve.
     pub challenge_solve: bool,
     /// Whether a challenge solve should show its Chromium window.
@@ -302,6 +304,7 @@ impl JobSpec {
             rate: None,
             concurrency: None,
             reference: None,
+            run: None,
             challenge_solve: false,
             challenge_headed: false,
         }
@@ -350,6 +353,13 @@ impl JobSpec {
             project: project.into(),
             reference: reference.into(),
         });
+        self
+    }
+
+    /// Group this referenced job in the current snapshot named `run`.
+    #[must_use]
+    pub fn run(mut self, run: impl Into<String>) -> Self {
+        self.run = Some(run.into());
         self
     }
 
@@ -404,6 +414,12 @@ pub enum StartError {
     /// The caller reference is outside the shared reference grammar.
     #[error("{0}")]
     InvalidReference(String),
+    /// The caller run is outside the shared reference grammar.
+    #[error("{0}")]
+    InvalidRun(String),
+    /// A run cannot be made durable without a referenced row.
+    #[error("--run groups durable referenced operations and therefore requires --ref")]
+    RunRequiresReference,
 }
 
 impl Failure for StartError {
@@ -411,7 +427,10 @@ impl Failure for StartError {
         match self {
             Self::Refused(e) => e.class(),
             Self::NotRecorded(_) | Self::RowLate(_) | Self::Region(_) => ErrorClass::System,
-            Self::Lane(_) | Self::InvalidReference(_) => ErrorClass::Usage,
+            Self::Lane(_)
+            | Self::InvalidReference(_)
+            | Self::InvalidRun(_)
+            | Self::RunRequiresReference => ErrorClass::Usage,
             Self::ReferenceInUse(_) => ErrorClass::Refused,
         }
     }
@@ -425,6 +444,8 @@ impl Failure for StartError {
             Self::Lane(e) => e.reason(),
             Self::ReferenceInUse(_) => "ref-in-use",
             Self::InvalidReference(_) => "invalid-ref",
+            Self::InvalidRun(_) => "invalid-run",
+            Self::RunRequiresReference => "run-requires-ref",
         }
     }
 
@@ -439,6 +460,8 @@ impl Failure for StartError {
             Self::InvalidReference(_) => {
                 Some("use 1 to 128 bytes of A-Z a-z 0-9 . _ : -".to_owned())
             }
+            Self::InvalidRun(_) => Some("use 1 to 128 bytes of A-Z a-z 0-9 . _ : -".to_owned()),
+            Self::RunRequiresReference => Some("add --ref REF, or remove --run".to_owned()),
         }
     }
 }
@@ -975,6 +998,13 @@ impl Jobs {
             teapot_api::commands::requests::check_ref(&reference.reference)
                 .map_err(|e| StartError::InvalidReference(e.message().to_owned()))?;
         }
+        if let Some(run) = &spec.run {
+            teapot_api::commands::requests::check_run(run)
+                .map_err(|e| StartError::InvalidRun(e.message().to_owned()))?;
+            if spec.reference.is_none() {
+                return Err(StartError::RunRequiresReference);
+            }
+        }
         let lane = self.inner.lanes.lane(spec.rate, spec.concurrency)?;
         parts.records.ready().map_err(StartError::NotRecorded)?;
         let id = JobId(crate::lua::next_job_id().0);
@@ -1053,6 +1083,7 @@ impl Jobs {
             max_requests: Some(budget.max_requests),
             max_time: Some(budget.max_time),
             reference,
+            run: spec.run,
             accounting: accounting.clone(),
             pass_path,
         })));

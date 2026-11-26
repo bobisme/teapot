@@ -1410,6 +1410,7 @@ mod challenge_tests {
                 max_requests: None,
                 max_time: None,
                 reference: None,
+                run: None,
                 accounting: None,
                 pass_path: None,
             },
@@ -1480,6 +1481,25 @@ mod challenge_tests {
             assert!(
                 source.matches("challenge_error(").count() >= errors,
                 "{name} must decorate implicit post-job error exits"
+            );
+        }
+    }
+
+    /// bn-u4h5: these handlers can return their dry-run plan before a job is
+    /// started, so all five must invoke the shared reference/run preflight.
+    #[test]
+    fn every_run_capable_job_uses_the_shared_reference_preflight() {
+        for (name, source) in [
+            ("crawl start", include_str!("crawl.rs")),
+            ("scan start", include_str!("scan.rs")),
+            ("fuzz start", include_str!("fuzz.rs")),
+            ("flows race", include_str!("flows_race.rs")),
+            ("authz compare", include_str!("authz_compare.rs")),
+        ] {
+            assert_eq!(
+                source.matches("check_run_ref(").count(),
+                1,
+                "{name} must call the shared reference/run preflight exactly once"
             );
         }
     }
@@ -1607,6 +1627,7 @@ requests = 10
                 max_requests: Some(10),
                 max_time: Some(Duration::from_secs(60)),
                 reference: Some("nightly".to_owned()),
+                run: None,
                 accounting: Some(Accounting::Dedicated {
                     pass_id: loaded.pass.id,
                     pass_path: pass_path.to_string_lossy().into_owned(),
@@ -1731,6 +1752,7 @@ requests = 10
                 max_requests: Some(10),
                 max_time: Some(Duration::from_secs(60)),
                 reference: Some(reference.to_owned()),
+                run: None,
                 accounting: Some(Accounting::Dedicated {
                     pass_id: loaded.pass.id,
                     pass_path: pass_path.to_string_lossy().into_owned(),
@@ -1844,6 +1866,7 @@ requests = 10
                 max_requests: Some(10),
                 max_time: Some(Duration::from_secs(60)),
                 reference: Some("nightly".to_owned()),
+                run: None,
                 accounting: Some(Accounting::Dedicated {
                     pass_id: loaded.pass.id,
                     pass_path: pass_path.to_string_lossy().into_owned(),

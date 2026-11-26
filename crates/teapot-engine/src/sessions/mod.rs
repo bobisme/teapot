@@ -1133,6 +1133,9 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         cx: &Cx,
         request: SessionRequest,
     ) -> Result<PreparedSend, SessionSendError> {
+        // `plain` means no recursive CSRF preparation. A source-page GET is
+        // still an ordinary session request for logged-out/relogin purposes.
+        let again = self.again_for(&request);
         let Attached {
             send,
             applied,
@@ -1146,12 +1149,12 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             session,
             options,
             csrf: csrf::Before::default(),
-            again: None,
+            again,
         })
     }
 
     /// bn-1143: one send with no CSRF step before it (the source fetch, so
-    /// it never fetches again).
+    /// it never fetches again). Normal logged-out handling still applies.
     pub(crate) async fn send_plain(
         &self,
         cx: &Cx,

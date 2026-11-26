@@ -1,0 +1,49 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Show a run's current members and verified accounting
+
+Usage: teapot runs show [OPTIONS] <RUN>
+
+Arguments:
+  <RUN>  The caller grouping key given with `--run`.
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Reads every referenced send and job recorded with `--run RUN` and returns one current snapshot without sending anything. A run is a grouping key, not a mutable object: there is no close operation, and adding another member later changes the next snapshot. `accounting.established` is true only when every current member is final and its own receipt-backed accounting is established. Aggregate charged, used and unused units are sums only when every member has that value; otherwise the field is null. Each member retains its complete individual accounting so agents can identify exactly what is incomplete. An unknown name exits 1 with `unknown-run`. Works with the engine stopped and never infers cost from pass totals.
+
+Examples:
+  # Show the current run snapshot as JSON
+  teapot runs show nightly-2026-11-25 --json
+
+Agent workflow:
+  # Start a referenced job in a run
+  teapot scan start --ref scan-1 --run nightly-2026-11-25
+
+  # Add a referenced one-off send
+  teapot requests send GET https://app.example.test/health --ref health-1 --run nightly-2026-11-25
+
+  # Read the current receipt-backed aggregate
+  teapot runs show nightly-2026-11-25 --json
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

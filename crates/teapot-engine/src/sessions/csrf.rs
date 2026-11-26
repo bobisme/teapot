@@ -548,7 +548,15 @@ async fn fetch<R: Resolve + 'static, D: Dial>(
     send.label = label.chars().take(MAX_LABEL).collect();
     send.job = original.send.job;
     send.units = original.send.units.clone();
-    send.tags = vec![SOURCE_TAG.to_owned()];
+    // A standalone referenced send's source fetch is still work of that
+    // run member. If this fetch discovers the session is logged out, only
+    // its login-turn winner may create the separate relogin job in the run.
+    send.run.clone_from(&original.send.run);
+    // Keep the original operation tags. In particular, a referenced send's
+    // CSRF source request uses that member's dedicated units, so its flow
+    // must retain `send-ref:REF` for lookup's used-unit accounting.
+    send.tags.clone_from(&original.send.tags);
+    send.tags.push(SOURCE_TAG.to_owned());
     let job = original.options.job.as_ref().map(|j| &j.0);
     let admission = match job {
         Some(job) => {

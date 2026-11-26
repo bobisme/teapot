@@ -85,6 +85,7 @@ impl Fixture {
                 max_requests: Some(500),
                 max_time: Some(Duration::from_secs(600)),
                 reference: None,
+                run: None,
                 accounting: None,
                 pass_path: None,
             },
@@ -169,6 +170,7 @@ impl Fixture {
                 max_requests: Some(10),
                 max_time: Some(Duration::from_secs(60)),
                 reference: Some("nightly".to_owned()),
+                run: None,
                 accounting: Some(Accounting::NoPass),
                 pass_path: None,
             },
@@ -190,6 +192,72 @@ impl Fixture {
             },
         )
         .expect("finish");
+    }
+
+    /// One final referenced job and one final referenced send in the same
+    /// no-pass run, for the offline aggregate surface.
+    fn run_members(&self) {
+        let dir = ProjectDir::new(&self.root);
+        let acquired = dir.acquire("test").expect("acquire");
+        let conn = teapot_store::open::open_write(&dir, &acquired.lock).expect("open");
+        insert(
+            &conn,
+            &NewJob {
+                id: 10,
+                kind: "scan".to_owned(),
+                instance: "test-engine".to_owned(),
+                started_at: T0,
+                session: None,
+                scope: json!([]),
+                settings: json!({}),
+                pass: None,
+                max_requests: Some(10),
+                max_time: Some(Duration::from_secs(60)),
+                reference: Some("run-job".to_owned()),
+                run: Some("batch-7".to_owned()),
+                accounting: Some(Accounting::NoPass),
+                pass_path: None,
+            },
+        )
+        .expect("job");
+        finish(
+            &conn,
+            10,
+            &JobEnd {
+                state: JobState::Completed,
+                ended_at: T0 + time::Duration::seconds(1),
+                reason: None,
+                result: json!({}),
+                counters: JobCounters {
+                    sent: 2,
+                    units: 2,
+                    ..JobCounters::default()
+                },
+            },
+        )
+        .expect("finish");
+        let at = i64::try_from(T0.unix_timestamp_nanos()).expect("time fits");
+        teapot_store::send_refs::record_with_run(
+            &conn,
+            "run-send",
+            "test-engine",
+            at + 2,
+            &Accounting::NoPass,
+            Some("batch-7"),
+        )
+        .expect("send row");
+        teapot_store::send_refs::dispatching(&conn, "run-send", 1, at + 3).expect("dispatching");
+        teapot_store::send_refs::complete(
+            &conn,
+            "run-send",
+            &[teapot_store::send_refs::RefHop {
+                flow: None,
+                outcome: "complete".to_owned(),
+            }],
+            1,
+            at + 4,
+        )
+        .expect("complete");
     }
 
     fn vars(&self) -> [(&'static str, PathBuf); 5] {
@@ -1040,4 +1108,42 @@ fn lookup_keeps_a_no_pass_job_explicitly_unestablished() {
     assert_eq!(missing["error"]["reason"], "unknown-ref");
     let invalid = fx.json(&["jobs", "lookup", "not valid"], 1);
     assert_eq!(invalid["error"]["reason"], "invalid-ref");
+}
+
+#[test]
+fn runs_show_is_an_offline_json_snapshot_with_each_member_accounting() {
+    let fx = Fixture::new();
+    fx.run_members();
+    let shown = fx.json(&["runs", "show", "batch-7"], 0);
+    let run = &shown["run"];
+    assert_eq!(run["run"], "batch-7", "{shown:#}");
+    let members = run["members"].as_array().expect("members");
+    assert_eq!(members.len(), 2, "{shown:#}");
+    assert_eq!(
+        members
+            .iter()
+            .map(|member| member["ref"].as_str().expect("ref"))
+            .collect::<Vec<_>>(),
+        ["run-job", "run-send"]
+    );
+    assert!(members.iter().all(|member| {
+        member["established"] == false && member["accounting"]["why"] == "no-pass"
+    }));
+    for captured_field in ["flow", "request", "response", "body", "headers"] {
+        assert!(
+            members
+                .iter()
+                .all(|member| member.get(captured_field).is_none()),
+            "runs show must not expose captured {captured_field} data: {shown:#}"
+        );
+    }
+    assert_eq!(run["accounting"]["established"], false);
+    assert_eq!(run["accounting"]["why"], "member-unestablished");
+    assert_eq!(run["accounting"]["member_count"], 2);
+    assert_eq!(run["accounting"]["units"]["used"], 3);
+
+    let missing = fx.json(&["runs", "show", "missing"], 1);
+    assert_eq!(missing["error"]["reason"], "unknown-run");
+    let invalid = fx.json(&["runs", "show", "not/valid"], 1);
+    assert_eq!(invalid["error"]["reason"], "invalid-run");
 }

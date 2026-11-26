@@ -114,6 +114,7 @@ fn job(conn: &Connection, id: u64, reference: Option<&str>) {
             max_requests: None,
             max_time: None,
             reference: None,
+            run: None,
             accounting: None,
             pass_path: None,
         },

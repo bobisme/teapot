@@ -26,6 +26,8 @@
 //! Version 9 is `sql/v9_m6.sql`: shared M6 fields and tables.
 //! Version 10 is `sql/v10_header_index.sql`: a shared header dictionary and
 //! rebuilt URL index, preserving the body index.
+//! Version 11 is `sql/v11_run_groups.sql` (bn-u4h5): caller run grouping on
+//! referenced sends and jobs.
 //!
 //! Migrations run only under the engine lock (plan 5.1): see
 //! [`crate::project::ProjectDir::acquire`]. Every connection checks the result
@@ -115,6 +117,10 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 10,
         sql: &[include_str!("../sql/v10_header_index.sql")],
+    },
+    Migration {
+        version: 11,
+        sql: &[include_str!("../sql/v11_run_groups.sql")],
     },
 ];
 
@@ -503,12 +509,18 @@ mod tests {
             .expect("fault cleared");
 
         assert_eq!(
-            migrate(&mut conn).expect("v10"),
+            apply(&mut conn, &MIGRATIONS[..10]).expect("v10"),
             Migrated { from: 9, to: 10 }
         );
-        check(&conn).expect("exactly the clean-create schema");
+        let mut clean = Connection::open_in_memory().expect("clean v10");
+        apply(&mut clean, &MIGRATIONS[..10]).expect("fresh v10");
         assert_eq!(
-            migrate(&mut conn).expect("repeat"),
+            objects(&conn).expect("upgraded objects"),
+            objects(&clean).expect("fresh objects"),
+            "the v9 upgrade and fresh v10 schema must match"
+        );
+        assert_eq!(
+            apply(&mut conn, &MIGRATIONS[..10]).expect("repeat"),
             Migrated { from: 10, to: 10 }
         );
         for table in [

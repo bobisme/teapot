@@ -33,6 +33,8 @@ Options:
                                   as its own Hallpass debit and can be verified with `jobs lookup`.
       --robots <list|follow>      `list` (default `[crawl] robots`): `robots.txt` Disallow paths are
                                   listed, not fetched; `follow`: fetched. Never obeyed as a rule. [possible values: list, follow]
+      --run <RUN>                 Group this referenced job in the current `runs show` snapshot.
+                                  Requires `--ref`.
       --session <NAME|anon|none>  `NAME`: crawl as that session. `anon`: no credentials. `none`: no
                                   session. Default: the project's default session (`sessions use`),
                                   else none.

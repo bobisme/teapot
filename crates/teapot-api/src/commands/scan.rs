@@ -101,6 +101,10 @@ pub struct ScanStartArgs {
     /// as its own Hallpass debit and can be verified with `jobs lookup`.
     #[serde(default, rename = "ref")]
     pub job_reference: Option<String>,
+    /// Group this referenced job in the current `runs show` snapshot.
+    /// Requires `--ref`.
+    #[serde(default)]
+    pub run: Option<String>,
     /// What to scan: a flow (`412`, `@last`), a URL (the flows under that
     /// prefix), or a filter of `flows list`. Default: every in-scope flow.
     #[serde(default)]
@@ -670,6 +674,7 @@ impl Command for ScanStart {
     .ascii_text()
     .args(&[
         ArgHint::flag("ref").value_name("REF"),
+        ArgHint::flag("run").value_name("RUN"),
         ArgHint::positional("target")
                 .redact(Redaction::Url).value_name("FILTER|URL|FLOW"),
         ArgHint::flag("checks").value_name("IDS"),
