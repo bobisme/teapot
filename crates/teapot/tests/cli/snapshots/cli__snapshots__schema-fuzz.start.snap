@@ -39,6 +39,11 @@ expression: pretty(schema)
             },
             "type": "array"
           },
+          "headed": {
+            "default": false,
+            "description": "Show the contained browser when a challenge needs operator action.",
+            "type": "boolean"
+          },
           "macro": {
             "default": null,
             "description": "Fuzz step N of this macro: the steps before it run first in the job\n(binding the values step N needs), step N's request is the one varied,\nand those values are substituted into each sent request. The target is\nnot given with `--macro`. A macro run waits even without `--wait`.\nIf the caller disconnects, the run stops.",
@@ -92,6 +97,11 @@ expression: pretty(schema)
             "$ref": "#/$defs/Mode",
             "default": "sniper",
             "description": "`sniper` (default): one position at a time. `pitchfork`: one list per\nposition, walked together. `cluster`: every combination."
+          },
+          "no_solve": {
+            "default": false,
+            "description": "Do not open a contained browser to acquire a challenge clearance.",
+            "type": "boolean"
           },
           "payloads": {
             "default": [],

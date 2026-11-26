@@ -112,7 +112,7 @@ log="target/browser-tests/run-$(date -u +%Y%m%dT%H%M%SZ).log"
 junit=target/nextest/browser/junit.xml
 rm -f "$junit"
 echo "browser-tests: running tests named *$RULE* (ignored ones), one at a time; log: $log"
-cargo nextest run --workspace --locked --profile browser --run-ignored only --test-threads 1 --no-fail-fast \
+cargo nextest run --workspace --locked --features teapot/impersonate --profile browser --run-ignored only --test-threads 1 --no-fail-fast \
     --status-level pass --final-status-level fail -E "$filter" 2>&1 | tee "$log"
 status=${PIPESTATUS[0]}
 

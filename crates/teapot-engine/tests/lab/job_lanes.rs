@@ -923,6 +923,7 @@ fn blocked_host_job(
                 limits: JobLimits::default(),
                 records: Arc::clone(&records) as Arc<dyn JobRecords>,
                 challenge_host_limit: challenges.config().host_limit,
+                challenge_solve: true,
             });
             let job = jobs
                 .start(&cx, JobSpec::new("crawl", json!({})))
@@ -1418,6 +1419,7 @@ fn quick_world(dir: &std::path::Path, text: &str) -> (World, std::path::PathBuf)
         limits: JobLimits::default(),
         records: Arc::clone(&records) as Arc<dyn JobRecords>,
         challenge_host_limit: 3,
+        challenge_solve: true,
     });
     (
         World {

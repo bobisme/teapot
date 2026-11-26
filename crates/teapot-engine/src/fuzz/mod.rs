@@ -376,7 +376,9 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
     let blocked = answered.blocked().cloned();
     // A host that answers with challenges three times in a row is stopped:
     // the next admission says so.
-    let _ = job.record_block(&request_target.host, blocked.as_ref());
+    if !answered.job_block_accounted() {
+        let _ = job.record_block(&request_target.host, blocked.as_ref());
+    }
     if answered.relogin.as_ref().is_some_and(|used| used.paused) {
         return Err(Stop::Paused);
     }

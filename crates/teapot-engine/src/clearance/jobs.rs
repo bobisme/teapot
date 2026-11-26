@@ -1,12 +1,819 @@
-//! Job-listener acquisition boundary.
+//! Contained clearance acquisition for jobs.
 //!
-//! The solver owned by bn-33km supplies only credentials and its admitted
-//! destination. It cannot assert an egress value: acquisition and resumed job
-//! traffic use the same runtime provider as manual capture and replay.
+//! A solve is subordinate to the paused job: its private listener uses a
+//! nested [`crate::jobs::JobRef`], so it cannot deadlock behind the paused
+//! request's host lane, while every browser request still consumes the
+//! parent's request/pass budgets and stop authority. The listener applies no
+//! job session. Its flows have origin `clearance-solve`, name the challenged
+//! flow as parent and carry [`CLEARANCE_SOLVE_TAG`].
+//!
+//! This module deliberately knows only JavaScript/browser clearance cookies.
+//! It does not recognize or claim to solve image CAPTCHAs.
 
-use teapot_core::flow::Destination;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::task::Poll;
+use std::time::Duration;
+
+use asupersync::Cx;
+use asupersync::sync::Notify;
+use asupersync::time::sleep;
+use teapot_core::challenge::Challenge;
+use teapot_core::flow::{Destination, FlowId, Scheme};
+use teapot_core::session::Secret;
 
 use super::{CapturedClearance, Clearances, RecordError, Recorded};
+
+/// Tag on every browser flow made for a solve.
+pub const CLEARANCE_SOLVE_TAG: &str = "clearance-solve";
+/// Tag on the one resumed request after a solve.
+pub const CLEARANCE_RETRY_TAG: &str = "retry:clearance";
+/// Stable refusal when the solve-specific request budget is exhausted.
+pub const SOLVE_REQUEST_BUDGET: &str = "clearance-solve-request-budget";
+/// Stable refusal when the solve-specific time budget is exhausted.
+pub const SOLVE_TIME_BUDGET: &str = "clearance-solve-time-budget";
+
+/// A solve may cause at most this many browser requests (documents and
+/// subresources together). The paused job's smaller remaining budget wins.
+pub const MAX_REQUESTS: u64 = 64;
+/// Engine-clock budget of one browser solve.
+pub const MAX_TIME: Duration = Duration::from_secs(90);
+/// Poll interval for a browser process and the capture seam.
+const POLL: Duration = Duration::from_millis(50);
+
+/// Everything a browser driver receives for one contained solve.
+#[derive(Debug, Clone)]
+pub struct SolveRequest {
+    /// The paused job. The driver opens its listener with `nested()`.
+    pub job: crate::jobs::JobRef,
+    /// URL to load: the challenged URL for GET, otherwise its origin.
+    pub url: String,
+    /// Exact challenged destination.
+    pub destination: Destination,
+    /// Challenged flow to which every solve flow is linked.
+    pub parent: Option<FlowId>,
+    /// Challenge vendor, used only to select configured cookie names and tag
+    /// the solve flows.
+    pub vendor: String,
+    /// Show the browser window for operator interaction.
+    pub headed: bool,
+}
+
+/// Non-secret result of a successful solve.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Solved {
+    /// Canonical exact host whose clearance was recorded.
+    pub host: String,
+    /// Non-secret identity of the exact record this solve emitted.
+    pub record_id: teapot_core::session::ClearanceRecordId,
+}
+
+/// Why one contained solve did not produce a clearance.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SolveError {
+    /// The job/config disabled solving.
+    #[error("clearance solving is disabled for this job")]
+    Disabled,
+    /// No supported Chromium executable is installed. The caller preserves
+    /// ordinary challenge handling and does not stop the host for this.
+    #[error("no Chromium is available for a contained clearance solve")]
+    Unavailable,
+    /// The engine is ending.
+    #[error("the engine stopped while solving the clearance")]
+    EngineStopped,
+    /// This job already consumed its one solve generation for the exact
+    /// canonical host.
+    #[error("this job already used its one clearance solve for this host")]
+    AlreadyAttempted,
+    /// Another destination on this host is currently being solved. Its
+    /// clearance result cannot safely be reused for this request context.
+    #[error("another clearance solve for this host is active with incompatible parameters")]
+    IncompatibleActive,
+    /// This compatible caller shared the solve, but another paused send owns
+    /// the generation's single retry.
+    #[error("another paused request owns this host's one clearance retry")]
+    SharedRetryClaimed,
+    /// The browser/listener could not be prepared or started.
+    #[error("the clearance browser could not start: {0}")]
+    Browser(String),
+    /// The job or solve budget ended the browser.
+    #[error("the clearance solve ended without a clearance: {0}")]
+    Budget(String),
+    /// Browser completed without a configured clearance cookie.
+    #[error("the browser completed without a usable clearance (image CAPTCHAs are not solved)")]
+    NoClearance,
+}
+
+/// Browser boundary used by the session sender. Deterministic tests install a
+/// fake; production installs [`EngineSolver`] after `EngineCtx` is assembled.
+pub trait Solver: Send + Sync {
+    /// Run one solve and return only after the browser and private listener
+    /// have been cleaned up.
+    fn solve<'a>(
+        &'a self,
+        cx: &'a Cx,
+        request: SolveRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<Solved, SolveError>> + Send + 'a>>;
+}
+
+/// Serializes overlapping solves for one canonical host.
+///
+/// Compatible callers already paused on the same solve parameters share the
+/// browser generation, but only its owner receives the clearance for the
+/// host's single retry. Other destinations, URLs, vendors, or interaction
+/// modes do not start a second browser and do not consume an incompatible
+/// result. Each job separately retains its one-generation-per-canonical-host
+/// lifetime ledger. An owner cancelled mid-solve publishes a failure to its
+/// compatible waiters.
+pub struct CoalescingSolver {
+    inner: Arc<dyn Solver>,
+    active: Arc<Mutex<HashMap<String, Weak<SharedSolve>>>>,
+}
+
+impl std::fmt::Debug for CoalescingSolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoalescingSolver").finish_non_exhaustive()
+    }
+}
+
+impl CoalescingSolver {
+    /// Wrap one engine or test solver.
+    #[must_use]
+    pub fn new(inner: Arc<dyn Solver>) -> Self {
+        Self {
+            inner,
+            active: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn flight(
+        &self,
+        request: &SolveRequest,
+        host: &str,
+        compatibility: &SolveCompatibility,
+    ) -> Result<SolveRole, SolveError> {
+        loop {
+            let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(existing) = active.get(host)
+                && existing.strong_count() > 0
+            {
+                let existing = existing.clone();
+                drop(active);
+                let Some(shared) = existing.upgrade() else {
+                    continue;
+                };
+                if shared.compatibility != *compatibility {
+                    return Err(SolveError::IncompatibleActive);
+                }
+                let permit = request
+                    .job
+                    .join_clearance_solve(host)
+                    .ok_or(SolveError::AlreadyAttempted)?;
+                return Ok(SolveRole::Waiter(shared, permit));
+            }
+            let Some(permit) = request.job.start_clearance_solve(host) else {
+                drop(active);
+                return Err(SolveError::AlreadyAttempted);
+            };
+            let shared = Arc::new(SharedSolve::new(
+                host.to_owned(),
+                compatibility.clone(),
+                Arc::downgrade(&self.active),
+            ));
+            active.insert(host.to_owned(), Arc::downgrade(&shared));
+            drop(active);
+            return Ok(SolveRole::Owner(shared, permit));
+        }
+    }
+
+    async fn wait_for_shared(
+        request: &SolveRequest,
+        shared: &SharedSolve,
+    ) -> Result<Solved, SolveError> {
+        loop {
+            let mut solved = pin!(shared.notify.notified());
+            solved.as_mut().enable();
+            let mut ended = pin!(request.job.ending_notified());
+            ended.as_mut().enable();
+            let result = shared
+                .result
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(result) = result {
+                return result;
+            }
+            if request.job.ending().is_some() {
+                return Err(SolveError::EngineStopped);
+            }
+            poll_fn(|cx| {
+                if solved.as_mut().poll(cx).is_ready() || ended.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+        }
+    }
+
+    async fn run(&self, cx: &Cx, request: SolveRequest) -> Result<Solved, SolveError> {
+        let host = teapot_store::clearances::canonical_host(&request.destination.host)
+            .map_err(|_| SolveError::Browser("the challenged host is invalid".to_owned()))?;
+        let compatibility = SolveCompatibility::of(&request);
+        match self.flight(&request, &host, &compatibility)? {
+            SolveRole::Waiter(shared, permit) => {
+                let result = Self::wait_for_shared(&request, &shared).await;
+                if matches!(&result, Err(SolveError::Unavailable)) {
+                    permit.unavailable();
+                } else {
+                    permit.complete();
+                }
+                match result {
+                    Ok(_) => Err(SolveError::SharedRetryClaimed),
+                    Err(error) => Err(error),
+                }
+            }
+            SolveRole::Owner(shared, permit) => {
+                let owner = SolveOwner::new(shared);
+                let result = self.inner.solve(cx, request).await;
+                if matches!(&result, Err(SolveError::Unavailable)) {
+                    permit.unavailable();
+                } else {
+                    permit.complete();
+                }
+                owner.finish(result)
+            }
+        }
+    }
+}
+
+/// Parameters that can change what browser work a solve performs or which
+/// cookie family its result represents. Only an exact match may share a
+/// generation; provenance (`parent`) intentionally remains owner-specific.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SolveCompatibility {
+    destination: crate::jobs::HostKey,
+    url: String,
+    vendor: String,
+    headed: bool,
+}
+
+impl SolveCompatibility {
+    fn of(request: &SolveRequest) -> Self {
+        Self {
+            destination: crate::jobs::HostKey::new(
+                request.destination.scheme.as_str(),
+                &request.destination.host,
+                request.destination.port,
+            ),
+            url: request.url.clone(),
+            vendor: request.vendor.clone(),
+            headed: request.headed,
+        }
+    }
+}
+
+impl Solver for CoalescingSolver {
+    fn solve<'a>(
+        &'a self,
+        cx: &'a Cx,
+        request: SolveRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<Solved, SolveError>> + Send + 'a>> {
+        Box::pin(self.run(cx, request))
+    }
+}
+
+/// Per-listener capture and solve-budget state.
+#[derive(Debug)]
+pub struct JobCapture {
+    clearances: Clearances,
+    cookie_names: Arc<BTreeMap<String, BTreeSet<String>>>,
+    destination: Destination,
+    parent: Option<FlowId>,
+    vendor: String,
+    began: Duration,
+    requests: AtomicU64,
+    exhausted: AtomicBool,
+    capability: super::capture::CaptureCapability,
+    flights: Arc<Mutex<BTreeSet<crate::jobs::HostKey>>>,
+    capture: Mutex<CaptureState>,
+}
+
+#[derive(Debug, Default)]
+struct CaptureState {
+    /// Monotonic identity of the last capability-authenticated request head.
+    authorized: u64,
+    /// Only a request authenticated after this challenge-arm watermark may
+    /// supply the clearance. This excludes cookies sent on the challenged
+    /// exchange itself and requests already in flight before its response.
+    pending_after: Option<u64>,
+    recorded: Option<Solved>,
+}
+
+impl JobCapture {
+    /// A capture owned by one exact challenged destination and browser.
+    #[must_use]
+    pub fn new(
+        clearances: Clearances,
+        cookie_names: Arc<BTreeMap<String, BTreeSet<String>>>,
+        destination: Destination,
+        parent: Option<FlowId>,
+        vendor: String,
+        began: Duration,
+        capability: super::capture::CaptureCapability,
+    ) -> Self {
+        Self {
+            clearances,
+            cookie_names,
+            destination,
+            parent,
+            vendor,
+            began,
+            requests: AtomicU64::new(0),
+            exhausted: AtomicBool::new(false),
+            capability,
+            flights: Arc::new(Mutex::new(BTreeSet::new())),
+            capture: Mutex::new(CaptureState::default()),
+        }
+    }
+
+    /// The challenged flow to use as every solve flow's parent.
+    #[must_use]
+    pub const fn parent(&self) -> Option<FlowId> {
+        self.parent
+    }
+
+    /// Exact scheme/host/port lane whose already-held turn this solve may
+    /// borrow.
+    #[must_use]
+    pub fn challenged_key(&self) -> crate::jobs::HostKey {
+        crate::jobs::HostKey::new(
+            self.destination.scheme.as_str(),
+            &self.destination.host,
+            self.destination.port,
+        )
+    }
+
+    /// The tags applied to every solve flow. Neither contains credentials.
+    #[must_use]
+    pub fn tags(&self) -> [String; 2] {
+        [
+            CLEARANCE_SOLVE_TAG.to_owned(),
+            format!("clearance-solve:{}", self.vendor),
+        ]
+    }
+
+    /// Refuse before admission when the solve's own budget is exhausted.
+    ///
+    /// # Errors
+    ///
+    /// [`SOLVE_TIME_BUDGET`] or [`SOLVE_REQUEST_BUDGET`] when its contained
+    /// solve budget has been exhausted.
+    pub fn admit(&self, now: Duration) -> Result<(), &'static str> {
+        if now.saturating_sub(self.began) >= MAX_TIME {
+            return Err(SOLVE_TIME_BUDGET);
+        }
+        let n = self.requests.fetch_add(1, Ordering::AcqRel);
+        if n >= MAX_REQUESTS {
+            self.exhausted.store(true, Ordering::Release);
+            return Err(SOLVE_REQUEST_BUDGET);
+        }
+        Ok(())
+    }
+
+    /// Whether one attempt past the 64-request ceiling has ended this solve.
+    #[must_use]
+    pub fn exhausted(&self) -> bool {
+        self.exhausted.load(Ordering::Acquire)
+    }
+
+    /// Consume the private driver header before capture and return the exact
+    /// authentic request head for this relay flight.
+    pub(crate) fn authorize_event(
+        &self,
+        facts: &teapot_core::flow::ConnectionFacts,
+        event: &mut teapot_core::codec::event::Event,
+    ) -> Option<AuthenticBrowserRequest> {
+        if !self.capability.consume(event)
+            || super::capture::CaptureSession::for_operator(facts).is_none()
+        {
+            return None;
+        }
+        let (Some(_connection), teapot_core::codec::event::Event::Head(head)) = (facts.id, event)
+        else {
+            return None;
+        };
+        let mut capture = self.capture.lock().unwrap_or_else(PoisonError::into_inner);
+        capture.authorized = capture.authorized.saturating_add(1);
+        Some(AuthenticBrowserRequest {
+            sequence: capture.authorized,
+            headers: head.headers.clone(),
+        })
+    }
+
+    /// Reserve one in-flight request for a solve destination. This local
+    /// serialization prevents concurrent browser fetches from all borrowing
+    /// the challenged request's one already-held lane.
+    pub fn enter(&self, destination: &Destination) -> Option<SolveFlight> {
+        teapot_store::clearances::canonical_host(&destination.host).ok()?;
+        let key = crate::jobs::HostKey::new(
+            destination.scheme.as_str(),
+            &destination.host,
+            destination.port,
+        );
+        let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
+        if !flights.insert(key.clone()) {
+            return None;
+        }
+        drop(flights);
+        Some(SolveFlight {
+            key,
+            flights: Arc::clone(&self.flights),
+        })
+    }
+
+    /// Mark the exact host after its response was classified as the expected
+    /// vendor's challenge.
+    pub(crate) fn note_challenge(
+        &self,
+        destination: &Destination,
+        challenge: &Challenge,
+        request: Option<&AuthenticBrowserRequest>,
+    ) {
+        if destination.scheme != Scheme::Https
+            || !same_host(destination, &self.destination)
+            || challenge.vendor != self.vendor
+            || !self.cookie_names.contains_key(&challenge.vendor)
+            || request.is_none()
+        {
+            return;
+        }
+        let mut capture = self.capture.lock().unwrap_or_else(PoisonError::into_inner);
+        if capture.recorded.is_some() {
+            return;
+        }
+        // Arm after the response was classified. A capability-authenticated
+        // request that was already parsed (including the challenged request)
+        // cannot satisfy this challenge with a preexisting cookie.
+        capture.pending_after = Some(capture.authorized);
+    }
+
+    /// Observe a credential-bearing request after it reached the upstream
+    /// socket. The browser's own User-Agent and client hints are retained;
+    /// the driver never supplies or overrides them.
+    ///
+    /// # Errors
+    ///
+    /// [`super::capture::ObserveError`] when the candidate cookies or
+    /// browser identity headers are malformed, or storage fails.
+    pub(crate) fn observe_request(
+        &self,
+        destination: &Destination,
+        request: Option<&AuthenticBrowserRequest>,
+        earned_at: time::OffsetDateTime,
+    ) -> Result<Option<Solved>, super::capture::ObserveError> {
+        let Some(request) = request else {
+            return Ok(None);
+        };
+        if destination.scheme != Scheme::Https || !same_host(destination, &self.destination) {
+            return Ok(None);
+        }
+        // Keep the pending transition held through durable persistence and
+        // publication. Two credential-bearing requests cannot replace one
+        // another and leave the solver holding the older identity.
+        let mut capture = self.capture.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(pending_after) = capture.pending_after else {
+            return Ok(None);
+        };
+        if capture.recorded.is_some() || request.sequence <= pending_after {
+            return Ok(None);
+        }
+        let Some(selected) = self.cookie_names.get(&self.vendor) else {
+            return Ok(None);
+        };
+        let cookies = super::capture::selected_cookies(&request.headers, selected)?;
+        if cookies.is_empty() {
+            return Ok(None);
+        }
+        let user_agent = super::capture::one_header(&request.headers, b"user-agent")
+            .ok_or(super::capture::ObserveError::UserAgent)?;
+        let client_hints = super::capture::client_hints(&request.headers)?;
+        let recorded = record(
+            &self.clearances,
+            destination,
+            CapturedClearance {
+                cookies,
+                user_agent: Secret::new(user_agent),
+                client_hints,
+                earned_at,
+                expires_at: None,
+            },
+        )?;
+        let solved = Solved {
+            host: recorded.host().to_owned(),
+            record_id: recorded.record_id(),
+        };
+        capture.recorded = Some(solved.clone());
+        capture.pending_after = None;
+        drop(capture);
+        Ok(Some(solved))
+    }
+
+    /// A clearance recorded by this exact listener.
+    #[must_use]
+    pub fn recorded(&self) -> Option<Solved> {
+        self.capture
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .recorded
+            .clone()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AuthenticBrowserRequest {
+    sequence: u64,
+    headers: teapot_core::flow::Headers,
+}
+
+/// One locally serialized solve-browser request.
+#[derive(Debug)]
+pub struct SolveFlight {
+    key: crate::jobs::HostKey,
+    flights: Arc<Mutex<BTreeSet<crate::jobs::HostKey>>>,
+}
+
+impl Drop for SolveFlight {
+    fn drop(&mut self) {
+        self.flights
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.key);
+    }
+}
+
+fn same_host(a: &Destination, b: &Destination) -> bool {
+    a.port == b.port
+        && a.scheme == b.scheme
+        && teapot_store::clearances::canonical_host(&a.host).ok()
+            == teapot_store::clearances::canonical_host(&b.host).ok()
+}
+
+/// Production solver using the engine's one Chromium launch path.
+pub struct EngineSolver {
+    engine: Weak<crate::engine::EngineCtx>,
+    cookie_names: Arc<BTreeMap<String, BTreeSet<String>>>,
+}
+
+#[derive(Debug)]
+struct SharedSolve {
+    result: Mutex<Option<Result<Solved, SolveError>>>,
+    notify: Notify,
+    host: String,
+    compatibility: SolveCompatibility,
+    active: Weak<Mutex<HashMap<String, Weak<Self>>>>,
+}
+
+impl SharedSolve {
+    fn new(
+        host: String,
+        compatibility: SolveCompatibility,
+        active: Weak<Mutex<HashMap<String, Weak<Self>>>>,
+    ) -> Self {
+        Self {
+            result: Mutex::new(None),
+            notify: Notify::new(),
+            host,
+            compatibility,
+            active,
+        }
+    }
+}
+
+impl Drop for SharedSolve {
+    fn drop(&mut self) {
+        if let Some(active) = self.active.upgrade() {
+            let mut active = active.lock().unwrap_or_else(PoisonError::into_inner);
+            if active
+                .get(&self.host)
+                .is_some_and(|entry| std::ptr::eq(entry.as_ptr(), self))
+            {
+                active.remove(&self.host);
+            }
+        }
+    }
+}
+
+enum SolveRole {
+    Owner(Arc<SharedSolve>, crate::jobs::ClearanceSolvePermit),
+    Waiter(Arc<SharedSolve>, crate::jobs::ClearanceSolvePermit),
+}
+
+struct SolveOwner {
+    shared: Arc<SharedSolve>,
+    finished: bool,
+}
+
+impl SolveOwner {
+    const fn new(shared: Arc<SharedSolve>) -> Self {
+        Self {
+            shared,
+            finished: false,
+        }
+    }
+
+    fn finish(mut self, result: Result<Solved, SolveError>) -> Result<Solved, SolveError> {
+        *self
+            .shared
+            .result
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(result.clone());
+        self.shared.notify.notify_waiters();
+        self.finished = true;
+        result
+    }
+}
+
+impl Drop for SolveOwner {
+    fn drop(&mut self) {
+        if !self.finished {
+            *self
+                .shared
+                .result
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(Err(SolveError::EngineStopped));
+            self.shared.notify.notify_waiters();
+        }
+    }
+}
+
+trait PrivateShutdown {
+    fn shutdown_private(&self);
+}
+
+impl PrivateShutdown for crate::jobs::listener::JobListener {
+    fn shutdown_private(&self) {
+        self.shutdown();
+    }
+}
+
+struct PrivateListener<T: PrivateShutdown = crate::jobs::listener::JobListener>(Option<T>);
+
+impl PrivateListener<crate::jobs::listener::JobListener> {
+    const fn new(listener: crate::jobs::listener::JobListener) -> Self {
+        Self(Some(listener))
+    }
+
+    const fn addr(&self) -> std::net::SocketAddr {
+        self.0.as_ref().expect("private listener is open").addr()
+    }
+
+    async fn close(mut self, cx: &Cx) {
+        if let Some(listener) = self.0.take() {
+            listener.close(cx).await;
+        }
+    }
+}
+
+impl<T: PrivateShutdown> Drop for PrivateListener<T> {
+    fn drop(&mut self) {
+        if let Some(listener) = &self.0 {
+            listener.shutdown_private();
+        }
+    }
+}
+
+impl std::fmt::Debug for EngineSolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineSolver").finish_non_exhaustive()
+    }
+}
+
+impl EngineSolver {
+    /// Build the engine-owned solver. The weak reference prevents a session
+    /// sender from extending engine lifetime during shutdown.
+    #[must_use]
+    pub fn new(
+        engine: Weak<crate::engine::EngineCtx>,
+        cookie_names: BTreeMap<String, BTreeSet<String>>,
+    ) -> Self {
+        Self {
+            engine,
+            cookie_names: Arc::new(cookie_names),
+        }
+    }
+
+    async fn run(&self, cx: &Cx, request: SolveRequest) -> Result<Solved, SolveError> {
+        if !request.job.challenge_solve_enabled() {
+            return Err(SolveError::Disabled);
+        }
+        let engine = self.engine.upgrade().ok_or(SolveError::EngineStopped)?;
+        let setup = match crate::commands::browser::crawl_browser(&engine, !request.headed) {
+            Ok(setup) => setup,
+            Err(error) if error.reason() == "browser-not-found" => {
+                return Err(SolveError::Unavailable);
+            }
+            Err(error) => return Err(SolveError::Browser(error.to_string())),
+        };
+        // Profile creation precedes binding the private port. Any failure
+        // therefore leaves no listener to leak.
+        let profile = crate::browser::profile::Profile::create(&setup.cache).map_err(|error| {
+            SolveError::Browser(format!("cannot make browser profile: {error}"))
+        })?;
+        let began = engine.clock.monotonic();
+        let capability = super::capture::CaptureCapability::issue()
+            .map_err(|error| SolveError::Browser(error.to_string()))?;
+        let capture = Arc::new(JobCapture::new(
+            engine.clearances.clone(),
+            Arc::clone(&self.cookie_names),
+            request.destination.clone(),
+            request.parent,
+            request.vendor,
+            began,
+            capability.clone(),
+        ));
+        let listener = PrivateListener::new(
+            crate::jobs::listener::JobListener::open_clearance_solve(
+                &engine,
+                &request.job,
+                Arc::clone(&capture),
+            )
+            .map_err(|error| SolveError::Browser(error.to_string()))?,
+        );
+        let mut browser =
+            crate::browser::launch::Session::start(crate::browser::launch::SessionSpec {
+                launch: crate::browser::launch::LaunchSpec {
+                    executable: setup.found.executable,
+                    found_by: setup.found.found_by,
+                    profile,
+                    proxy: listener.addr(),
+                    spki_pin: setup.spki_pin,
+                    headless: !request.headed,
+                    config_args: setup.config_args,
+                    start_url: None,
+                    purpose: crate::browser::launch::Purpose::Crawl,
+                    extra_env: setup.extra_env,
+                    clock: engine.clock.clone(),
+                },
+                url: Some(request.url),
+                timeout: MAX_TIME,
+                capture_capability: Some(Secret::new(capability.header_value())),
+                keep_open: true,
+            });
+        let result = loop {
+            if let Some(solved) = capture.recorded() {
+                break Ok(solved);
+            }
+            if let Some(ending) = request.job.ending() {
+                break Err(SolveError::Budget(format!("job ended as {ending}")));
+            }
+            if engine.clock.monotonic().saturating_sub(began) >= MAX_TIME {
+                break Err(SolveError::Budget(format!(
+                    "time budget of {} seconds was exhausted",
+                    MAX_TIME.as_secs()
+                )));
+            }
+            if capture.exhausted() {
+                break Err(SolveError::Budget(format!(
+                    "request budget of {MAX_REQUESTS} attempts was exhausted"
+                )));
+            }
+            match browser.try_next() {
+                Some(crate::browser::launch::SessionEvent::Done(done)) => {
+                    break match *done {
+                        Ok(_) => capture.recorded().ok_or(SolveError::NoClearance),
+                        Err((error, _)) => Err(SolveError::Browser(error.to_string())),
+                    };
+                }
+                None if browser.vanished() => {
+                    break Err(SolveError::Browser(
+                        "the browser worker ended without a result".to_owned(),
+                    ));
+                }
+                Some(crate::browser::launch::SessionEvent::Launched(_)) | None => {}
+            }
+            sleep(cx.now(), POLL).await;
+        };
+        browser.terminate_and_wait();
+        listener.close(cx).await;
+        result
+    }
+}
+
+impl Solver for EngineSolver {
+    fn solve<'a>(
+        &'a self,
+        cx: &'a Cx,
+        request: SolveRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<Solved, SolveError>> + Send + 'a>> {
+        Box::pin(self.run(cx, request))
+    }
+}
 
 /// Record credentials observed on a clearance-solving job listener.
 ///
@@ -20,4 +827,230 @@ pub fn record(
     captured: CapturedClearance,
 ) -> Result<Recorded, RecordError> {
     clearances.record(destination, captured)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use teapot_core::challenge::Challenge;
+    use teapot_core::codec::event::Event;
+    use teapot_core::codec::limits::Limits;
+    use teapot_core::codec::reader::{MessageReader, Step as ReadStep};
+    use teapot_core::flow::connection::UpstreamBackend;
+    use teapot_core::flow::{ConnectionFacts, ConnectionId, Destination, Scheme};
+    use teapot_core::session::{EgressIdentity, TransportGeneration};
+
+    use super::{PrivateListener, PrivateShutdown, SharedSolve, SolveCompatibility};
+    use crate::clearance::FixedEgress;
+    use crate::clock::Clock as _;
+
+    struct Shared(std::sync::Arc<AtomicBool>);
+
+    impl PrivateShutdown for Shared {
+        fn shutdown_private(&self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn cancelling_a_solve_drops_and_shuts_down_its_private_listener() {
+        let stopped = std::sync::Arc::new(AtomicBool::new(false));
+        drop(PrivateListener(Some(Shared(std::sync::Arc::clone(
+            &stopped,
+        )))));
+        assert!(stopped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn completed_singleflight_removes_its_host_key() {
+        let active = Arc::new(Mutex::new(HashMap::new()));
+        let host = "app.example".to_owned();
+        let compatibility = SolveCompatibility {
+            destination: crate::jobs::HostKey::new("https", &host, 443),
+            url: "https://app.example/".to_owned(),
+            vendor: "cloudflare".to_owned(),
+            headed: false,
+        };
+        let shared = Arc::new(SharedSolve::new(
+            host.clone(),
+            compatibility,
+            Arc::downgrade(&active),
+        ));
+        active
+            .lock()
+            .expect("active map")
+            .insert(host, Arc::downgrade(&shared));
+
+        drop(shared);
+
+        assert!(active.lock().expect("active map").is_empty());
+    }
+
+    #[test]
+    fn solve_flights_serialize_one_destination_without_blocking_another_host() {
+        let capture = super::JobCapture::new(
+            super::Clearances::memory(crate::clock::SystemClock::shared()),
+            Arc::new(BTreeMap::default()),
+            destination("challenged.example"),
+            None,
+            "cloudflare".to_owned(),
+            std::time::Duration::ZERO,
+            super::super::capture::CaptureCapability::issue().expect("capability"),
+        );
+        let challenged = destination("challenged.example");
+        let subresource = destination("static.example");
+        let mut other_port = challenged.clone();
+        other_port.port = 8443;
+
+        let held = capture.enter(&challenged).expect("first challenged flight");
+        assert!(
+            capture.enter(&challenged).is_none(),
+            "same host is serialized"
+        );
+        let other = capture
+            .enter(&subresource)
+            .expect("another host has an independent lane");
+        let port = capture
+            .enter(&other_port)
+            .expect("the same hostname on another port has an independent lane");
+        drop(held);
+        assert!(
+            capture.enter(&challenged).is_some(),
+            "release reopens the lane"
+        );
+        drop(other);
+        drop(port);
+    }
+
+    #[test]
+    fn job_capture_rejects_forged_loopback_credentials_and_accepts_its_exact_capability() {
+        let clock = crate::clock::SystemClock::shared();
+        let clearances = super::Clearances::memory(clock.clone());
+        let generation =
+            TransportGeneration::parse("00000000000000000000000000000033").expect("generation");
+        clearances.bind_egress_provider(Arc::new(FixedEgress::new(EgressIdentity::direct(
+            generation,
+            UpstreamBackend::Native,
+        ))));
+        let capability = super::super::capture::CaptureCapability::issue().expect("capability");
+        let capture = super::JobCapture::new(
+            clearances.clone(),
+            Arc::new(BTreeMap::from([(
+                "cloudflare".to_owned(),
+                ["cf_clearance".to_owned()].into(),
+            )])),
+            destination("challenged.example"),
+            None,
+            "cloudflare".to_owned(),
+            std::time::Duration::ZERO,
+            capability.clone(),
+        );
+        let authorized = facts(7);
+        let mut event = request_event(capability.header_value(), "preceded-challenge");
+        let authentic = capture
+            .authorize_event(&authorized, &mut event)
+            .expect("exact request is authorized");
+        let Event::Head(head) = event else {
+            panic!("request head")
+        };
+        assert!(
+            !head.headers.contains(b"x-teapot-capture"),
+            "private capability is consumed before capture"
+        );
+        capture.note_challenge(
+            &destination("challenged.example"),
+            &Challenge {
+                vendor: "cloudflare".to_owned(),
+                signature_id: "fixture".to_owned(),
+            },
+            Some(&authentic),
+        );
+        let now = clock.now_utc();
+        let mut edited = head.headers;
+        edited.set(b"user-agent", b"Edited-Working-Request/1".to_vec());
+        edited.set(b"cookie", b"cf_clearance=edited".to_vec());
+        assert_eq!(
+            edited.get(b"user-agent"),
+            Some(&b"Edited-Working-Request/1"[..])
+        );
+
+        assert_eq!(
+            capture
+                .observe_request(&destination("challenged.example"), None, now)
+                .expect("forged observation"),
+            None
+        );
+        assert_eq!(clearances.count(), 0);
+        assert_eq!(
+            capture
+                .observe_request(&destination("challenged.example"), Some(&authentic), now)
+                .expect("challenged request observation"),
+            None,
+            "the challenged request's preexisting cookie cannot satisfy its own challenge"
+        );
+        let mut later_event = request_event(capability.header_value(), "marker");
+        let later = capture
+            .authorize_event(&authorized, &mut later_event)
+            .expect("subsequent request is authorized");
+        assert!(
+            capture
+                .observe_request(&destination("challenged.example"), Some(&later), now)
+                .expect("subsequent authorized observation")
+                .is_some()
+        );
+        assert_eq!(clearances.count(), 1);
+        let mut applied = teapot_core::flow::Headers::new();
+        clearances
+            .apply(&destination("challenged.example"), &mut applied)
+            .expect("apply captured clearance")
+            .expect("captured record");
+        assert_eq!(applied.get(b"user-agent"), Some(&b"Fixture/1"[..]));
+        assert_eq!(applied.get(b"cookie"), Some(&b"cf_clearance=marker"[..]));
+        capture.note_challenge(
+            &destination("challenged.example"),
+            &Challenge {
+                vendor: "cloudflare".to_owned(),
+                signature_id: "again".to_owned(),
+            },
+            Some(&authentic),
+        );
+        assert_eq!(
+            capture
+                .observe_request(&destination("challenged.example"), Some(&authentic), now)
+                .expect("terminal capture stays terminal"),
+            None
+        );
+        assert_eq!(clearances.count(), 1, "recording prevents re-arm");
+    }
+
+    fn facts(id: u64) -> ConnectionFacts {
+        ConnectionFacts {
+            id: Some(ConnectionId(id)),
+            client_addr: Some("127.0.0.1:50000".parse().expect("client")),
+            listener_addr: Some("127.0.0.1:8080".parse().expect("listener")),
+            ..ConnectionFacts::default()
+        }
+    }
+
+    fn request_event(capability: &str, cookie: &str) -> Event {
+        let raw = format!(
+            "GET https://challenged.example/ HTTP/1.1\r\nHost: challenged.example\r\nX-Teapot-Capture: {capability}\r\nUser-Agent: Fixture/1\r\nCookie: cf_clearance={cookie}\r\n\r\n"
+        );
+        let mut reader = MessageReader::requests(Limits::default());
+        match reader.feed(raw.as_bytes()) {
+            ReadStep::Event { event, .. } => event,
+            other => panic!("request head: {other:?}"),
+        }
+    }
+
+    fn destination(host: &str) -> Destination {
+        Destination {
+            scheme: Scheme::Https,
+            host: host.to_owned(),
+            port: 443,
+        }
+    }
 }

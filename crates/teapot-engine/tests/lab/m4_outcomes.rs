@@ -874,6 +874,7 @@ where
                     limits: JobLimits::default(),
                     records,
                     challenge_host_limit: 3,
+                    challenge_solve: true,
                 });
                 let connector = RelayParts::new(Arc::new(gate.clone()), Vec::new()).connector(
                     &clock,
@@ -2384,6 +2385,7 @@ fn measure_the_start_of_a_job_with_the_real_row_writer() {
             limits: JobLimits::default(),
             records,
             challenge_host_limit: 3,
+            challenge_solve: true,
         });
         let mut took = Vec::with_capacity(STARTS);
         for _ in 0..STARTS {

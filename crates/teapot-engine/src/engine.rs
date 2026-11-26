@@ -1365,6 +1365,7 @@ pub fn run(
         },
         // bn-32mb: `[challenge] host-limit`, for each job's blocked hosts.
         challenge_host_limit: installed.challenge.challenges().config().host_limit,
+        challenge_solve: installed.challenge.challenges().config().solve,
     });
 
     // bn-wef0: load the sessions (`teapot_store::sessions`, `config::sessions`).
@@ -1464,6 +1465,9 @@ pub fn run(
         Arc::new(move || pass_in_force(&switch_gate)),
         clock.clone(),
     );
+    let clearance_cookie_names = challenge_section
+        .clearance_cookie_names()
+        .map_err(EngineError::ClearanceConfig)?;
 
     let (command_worker, mutations) =
         crate::commands::writer::Worker::start().map_err(EngineError::CommandWriter)?;
@@ -1588,6 +1592,14 @@ pub fn run(
         .attach_login(Arc::new(crate::sessions::login::EngineLogin::new(
             &engine_ctx,
         )));
+    if crate::commands::browser::clearance_solver_available(&engine_ctx) {
+        engine_ctx.sessions.attach_clearance_solver(Arc::new(
+            crate::clearance::jobs::EngineSolver::new(
+                Arc::downgrade(&engine_ctx),
+                clearance_cookie_names,
+            ),
+        ));
+    }
 
     // bn-1jao: the scripts' challenge signatures reach the matcher after
     // each load (`crate::challenge::signatures`).

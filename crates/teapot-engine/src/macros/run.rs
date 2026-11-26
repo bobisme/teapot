@@ -1299,7 +1299,9 @@ async fn run_step<R: NameResolve + 'static, D: Dial>(
     // Every answer is reported, so the job's per-host count of challenges
     // sees this one too (`JobRef::record_block`).
     let blocked = answered.blocked().cloned();
-    job.record_block(&target.host, blocked.as_ref());
+    if !answered.job_block_accounted() {
+        job.record_block(&target.host, blocked.as_ref());
+    }
     let blocked = blocked.is_some();
     // bn-k64x: a logged-out answer was handled by the sender (a login, the
     // one retry of a GET or HEAD step, or a pause); the step's answer is

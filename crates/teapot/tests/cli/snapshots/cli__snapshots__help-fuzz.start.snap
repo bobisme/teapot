@@ -23,6 +23,8 @@ Options:
       --extract <NAME=regex:PATTERN|NAME=json:PATH>
           A value to keep from each answer, `NAME=regex:PATTERN` (the first
           group) or `NAME=json:PATH`. Repeat for more (at most 8). Redacted.
+      --headed
+          Show the contained browser when a challenge needs operator action.
       --macro <NAME>
           Fuzz step N of this macro: the steps before it run first in the job
           (binding the values step N needs), step N's request is the one varied,
@@ -48,6 +50,8 @@ Options:
       --mode <sniper|pitchfork|cluster>
           `sniper` (default): one position at a time. `pitchfork`: one list per
           position, walked together. `cluster`: every combination. [default: sniper] [possible values: sniper, pitchfork, cluster]
+      --no-solve
+          Do not open a contained browser to acquire a challenge clearance.
       --payloads <SOURCE>
           Where the payloads come from: a file (one per line), `range:A-B[:STEP]`,
           `list:NAME` (a bundled list) or `cmd:NAME` (a Lua command that only

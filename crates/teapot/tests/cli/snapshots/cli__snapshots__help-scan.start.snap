@@ -20,6 +20,8 @@ Options:
           With --wait: exit 3 (reason `findings`) when an open finding of this
           scan is this severity or worse (`info`, `low`, `medium`, `high`,
           `critical`).
+      --headed
+          Show the contained browser when a challenge needs operator action.
       --macro <NAME>
           Scan step N of this macro instead of flows of history: the steps
           before it run first in the job (binding the values step N needs), and
@@ -36,6 +38,8 @@ Options:
       --methods <get|all>
           `get` (default: GET and HEAD endpoints only) or `all` (every method:
           state-changing requests are repeated; needs --yes).
+      --no-solve
+          Do not open a contained browser to acquire a challenge clearance.
       --passive
           Run the passive checks over the selected flows (sends nothing).
           Alone, only them.

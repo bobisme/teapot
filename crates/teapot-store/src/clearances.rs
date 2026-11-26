@@ -16,7 +16,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use teapot_core::names::canonical::{NameError, WireHost, canonicalize_server_name};
-use teapot_core::session::{Clearance, MAX_HEADER_VALUE_LEN, MAX_SECRET_LEN, Secret};
+use teapot_core::session::{
+    Clearance, ClearanceRecordId, MAX_HEADER_VALUE_LEN, MAX_SECRET_LEN, Secret,
+};
 use time::OffsetDateTime;
 
 /// Most cookies kept in one clearance.
@@ -384,6 +386,24 @@ pub fn hosts(conn: &Connection, now: OffsetDateTime) -> Result<Vec<String>, Clea
 pub fn revoke(conn: &Connection, host: &str) -> Result<bool, ClearanceError> {
     let host = canonical_host(host)?;
     Ok(conn.execute("DELETE FROM clearances WHERE host = ?1", [host])? > 0)
+}
+
+/// Removes `host` only when it still names the exact credential record the
+/// caller observed. A newer concurrent/operator replacement is preserved.
+///
+/// # Errors
+///
+/// [`ClearanceError`] when the host or database is invalid.
+pub fn revoke_record(
+    conn: &Connection,
+    host: &str,
+    record_id: ClearanceRecordId,
+) -> Result<bool, ClearanceError> {
+    let host = canonical_host(host)?;
+    Ok(conn.execute(
+        "DELETE FROM clearances WHERE host = ?1 AND record_id = ?2",
+        params![host, record_id.to_string()],
+    )? > 0)
 }
 
 /// Removes records expired at or before `now` and returns the number removed.

@@ -524,6 +524,15 @@ fn a_scan_without_yes_off_a_terminal_is_refused_and_a_dry_run_is_not() {
 }
 
 #[test]
+fn headed_and_no_solve_are_rejected_together_for_scan() {
+    let w = World::new(1_000);
+    let flow = w.import("/app/vuln/xss/html?page=1").to_string();
+    let (exit, error) = w.scan(&["start", &flow, "--headed", "--no-solve", "--dry-run"]);
+    assert_eq!(exit, 1, "{error:#}");
+    assert_eq!(error["error"]["reason"], "headed-without-solve");
+}
+
+#[test]
 fn a_url_with_no_history_exits_1_naming_crawl_start() {
     let w = World::new(1_000);
     let url = format!("http://127.0.0.1:{}/app/never/", w.port());

@@ -216,8 +216,26 @@ fn client_fingerprint(facts: Option<&ClientHelloFacts>) -> Option<[u8; 32]> {
     let (extensions, alpn) = (facts.extensions()?, facts.alpn()?);
     let mut hash = Sha256::new();
     hash.update(b"teapot-testbed-client-hello-v1");
-    hash.update(u16::try_from(extensions.len()).ok()?.to_be_bytes());
+    let mut normalized_extensions = Vec::with_capacity(extensions.len());
     for extension in extensions {
+        // Chromium intentionally permutes extensions and rotates GREASE
+        // code points between otherwise identical handshakes. The fixture
+        // binds the offered extension set, not those anti-fingerprinting
+        // randomizations.
+        let normalized = if crate::server::is_grease(*extension) {
+            0x0a0a
+        } else {
+            *extension
+        };
+        normalized_extensions.push(normalized);
+    }
+    normalized_extensions.sort_unstable();
+    hash.update(
+        u16::try_from(normalized_extensions.len())
+            .ok()?
+            .to_be_bytes(),
+    );
+    for extension in normalized_extensions {
         hash.update(extension.to_be_bytes());
     }
     hash.update(u8::try_from(alpn.len()).ok()?.to_be_bytes());
@@ -329,6 +347,9 @@ fn clearance_challenge<S: Stream>(conn: &Conn<S>, req: &Request) -> Out {
     let Some(user_agent) = user_agent(req) else {
         return cloudflare("A bounded User-Agent header is required.", None);
     };
+    if req.param("hold") == Some("1") {
+        return cloudflare("Waiting for the test operator to stop this solve.", None);
+    }
     let Some(token) = issue(&host, &user_agent, now(req), conn.client_hello()) else {
         return cloudflare("A bounded TLS ClientHello fingerprint is required.", None);
     };
@@ -545,6 +566,36 @@ mod tests {
             Some(&facts),
         ));
         assert!(issue("testbed", "Fixture Browser/1", FIXED_NOW, None).is_none());
+    }
+
+    #[test]
+    fn clearance_fingerprint_normalizes_grease_code_points_only() {
+        let a = ClientHelloFacts::Parsed {
+            extensions: vec![0x0a0a, 0, 16, 43, 51],
+            alpn: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        };
+        let b = ClientHelloFacts::Parsed {
+            extensions: vec![51, 0xfafa, 43, 0, 16],
+            alpn: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        };
+        let changed = ClientHelloFacts::Parsed {
+            extensions: vec![0xfafa, 0, 13, 16, 43, 51],
+            alpn: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        };
+        let grease_lookalike = ClientHelloFacts::Parsed {
+            extensions: vec![0x1a2a, 0, 16, 43, 51],
+            alpn: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        };
+        assert_eq!(client_fingerprint(Some(&a)), client_fingerprint(Some(&b)));
+        assert_ne!(
+            client_fingerprint(Some(&a)),
+            client_fingerprint(Some(&changed))
+        );
+        assert_ne!(
+            client_fingerprint(Some(&a)),
+            client_fingerprint(Some(&grease_lookalike)),
+            "a non-GREASE extension whose nibbles merely resemble GREASE is preserved"
+        );
     }
 
     #[test]

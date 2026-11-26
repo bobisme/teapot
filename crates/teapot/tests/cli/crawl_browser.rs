@@ -32,6 +32,7 @@
 //! Every wait has a hang guard of 30 s or more; nothing asserts a wall-clock
 //! duration; everything is on `127.0.0.1`.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -156,7 +157,7 @@ struct World {
 
 impl World {
     fn new(ports: &[u16], fake: bool, playwright: Option<PathBuf>) -> Self {
-        Self::make(ports, fake, playwright, None)
+        Self::make_with(ports, fake, playwright, None, false)
     }
 
     fn make(
@@ -164,6 +165,20 @@ impl World {
         fake: bool,
         playwright: Option<PathBuf>,
         display: Option<&'static str>,
+    ) -> Self {
+        Self::make_with(ports, fake, playwright, display, false)
+    }
+
+    fn challenge(ports: &[u16], playwright: PathBuf) -> Self {
+        Self::make_with(ports, false, Some(playwright), None, true)
+    }
+
+    fn make_with(
+        ports: &[u16],
+        fake: bool,
+        playwright: Option<PathBuf>,
+        display: Option<&'static str>,
+        challenge_fixture: bool,
     ) -> Self {
         let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
         for dir in ["bin", "p", "fake-log", "tmp"] {
@@ -173,6 +188,7 @@ impl World {
         // `target/` is longer than a Unix socket allows.
         let (run, run_dir) = crate::test_support::short_tempdir();
         fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700)).expect("chmod");
+        fs::create_dir(run_dir.join("tmp")).expect("short browser tmp");
         if fake {
             let exe = tmp.path().join("bin").join("chromium");
             // The browser runs with its profile as HOME: the log path is
@@ -189,19 +205,37 @@ impl World {
             playwright,
             display,
         };
-        world.write_pass();
-        let (exit, value) = world.json(&[
+        world.write_pass(challenge_fixture);
+        if challenge_fixture {
+            let store = world.root().join("p/.teapot");
+            fs::create_dir_all(&store).expect("project metadata");
+            fs::write(
+                store.join("config.toml"),
+                "[challenge]\nclearance-cookies = { cloudflare = [\"teapot_clearance\"] }\n",
+            )
+            .expect("challenge config");
+        }
+        let pass = world.root().join("engagement.pass.toml");
+        let mut start = vec![
             "proxy",
             "start",
             "--detach",
             "--listen",
             "127.0.0.1:0",
             "--pass",
-            &world.root().join("engagement.pass.toml").to_string_lossy(),
-        ]);
+            pass.to_str().expect("pass path"),
+        ];
+        if challenge_fixture {
+            start.push("--insecure");
+        }
+        let (exit, value) = world.json(&start);
         assert_eq!(exit, 0, "{value:#}");
         let (exit, value) = world.json(&["scope", "add", "127.0.0.1"]);
         assert_eq!(exit, 0, "{value:#}");
+        if challenge_fixture {
+            let (exit, value) = world.json(&["scope", "add", "localhost"]);
+            assert_eq!(exit, 0, "{value:#}");
+        }
         world
     }
 
@@ -209,7 +243,7 @@ impl World {
         self.tmp.path()
     }
 
-    fn write_pass(&self) {
+    fn write_pass(&self, challenge_fixture: bool) {
         let stamp = |at: OffsetDateTime| {
             at.replace_nanosecond(0)
                 .expect("ns")
@@ -218,11 +252,16 @@ impl World {
         };
         let now = OffsetDateTime::now_utc();
         let ports: Vec<String> = self.ports.iter().map(u16::to_string).collect();
+        let names = if challenge_fixture {
+            "names = [\"localhost\"]\n"
+        } else {
+            ""
+        };
         let text = format!(
             "format = 1\nid = \"teapot-crawl-browser-cli\"\nname = \"teapot browser crawl cli tests\"\n\n\
              [approval]\nowner = \"teapot tests (loopback only)\"\nreference = \"bn-11yf\"\n\
              operator = \"teapot tests\"\nvalid_from = {}\nvalid_until = {}\nrevoked = false\n\n\
-             [[destination]]\nlabel = \"loopback\"\naddress = \"127.0.0.1\"\nprotocol = \"tcp\"\nports = [{}]\n",
+             [[destination]]\nlabel = \"loopback\"\naddress = \"127.0.0.1\"\n{names}protocol = \"tcp\"\nports = [{}]\n",
             stamp(now - time::Duration::hours(1)),
             stamp(now + time::Duration::days(1)),
             ports.join(", "),
@@ -239,7 +278,9 @@ impl World {
             .arg("--project")
             .arg(self.root().join("p"))
             .env("HOME", self.root())
-            .env("TMPDIR", self.root().join("tmp"))
+            // Chromium's ProcessSingleton appends a socket name to TMPDIR;
+            // the target-backed test root is too deep for Linux sun_path.
+            .env("TMPDIR", self.run_dir.join("tmp"))
             .env("PATH", self.root().join("bin"))
             .env("XDG_RUNTIME_DIR", &self.run_dir)
             .env("XDG_DATA_HOME", self.root().join("data"))
@@ -270,6 +311,15 @@ impl World {
         let mut all = args.to_vec();
         all.push("--json");
         let out = self.run(&all);
+        if code(&out) != 0 {
+            eprintln!(
+                "teapot {:?} exited {}\nstdout:\n{}\nstderr:\n{}",
+                args,
+                code(&out),
+                stdout(&out),
+                stderr(&out)
+            );
+        }
         let text = if code(&out) == 0 {
             stdout(&out)
         } else {
@@ -296,6 +346,20 @@ impl World {
             .map_or_else(|_| Vec::new(), |d| d.flatten().map(|e| e.path()).collect())
     }
 
+    fn engine_logs(&self) -> String {
+        let root = self.root().join("state/teapot/logs");
+        let mut out = String::new();
+        let Ok(entries) = fs::read_dir(root) else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            if let Ok(text) = fs::read_to_string(entry.path()) {
+                let _ = write!(out, "\n--- {} ---\n{text}", entry.path().display());
+            }
+        }
+        out
+    }
+
     /// The PIDs the fake browser logged.
     fn fake_pids(&self) -> Vec<u32> {
         fs::read_dir(self.root().join("fake-log")).map_or_else(
@@ -306,6 +370,46 @@ impl World {
                     .collect()
             },
         )
+    }
+
+    /// Browser processes whose command line still names this world's
+    /// throwaway profile directory.
+    fn live_profile_pids(&self) -> Vec<u32> {
+        let marker = self
+            .root()
+            .join(".cache/teapot/browser-profiles")
+            .to_string_lossy()
+            .as_bytes()
+            .to_vec();
+        fs::read_dir("/proc").map_or_else(
+            |_| Vec::new(),
+            |entries| {
+                entries
+                    .flatten()
+                    .filter_map(|entry| {
+                        let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+                        let cmdline = fs::read(entry.path().join("cmdline")).ok()?;
+                        cmdline
+                            .windows(marker.len())
+                            .any(|window| window == marker)
+                            .then_some(pid)
+                    })
+                    .collect()
+            },
+        )
+    }
+
+    fn profile_proxy_port(pid: u32) -> u16 {
+        let cmdline = fs::read(format!("/proc/{pid}/cmdline")).expect("browser command line");
+        cmdline
+            .split(|byte| *byte == 0)
+            .find_map(|arg| {
+                let text = std::str::from_utf8(arg).ok()?;
+                text.strip_prefix("--proxy-server=http://127.0.0.1:")?
+                    .parse()
+                    .ok()
+            })
+            .expect("private solve-listener port")
     }
 
     /// Polls `crawl status JOB` until it is not running (hang guard: 600
@@ -549,6 +653,199 @@ fn session(w: &World, name: &str, cookie: &str) {
         &format!("sid=@{name}.txt"),
     ]);
     assert_eq!(exit, 0, "{value:#}");
+}
+
+#[test]
+#[ignore = "needs Playwright's Chromium; run with --ignored"]
+fn real_chromium_scan_captures_testbed_clearance_retries_once_and_cleans_up() {
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.https_addr();
+    let w = World::challenge(&[at.port()], playwright());
+    let url = format!(
+        "https://localhost:{}/app/challenge/clearance?q=seed",
+        at.port()
+    );
+
+    // Seed history with the challenged flow; ordinary requests do not own a
+    // job and therefore cannot solve it themselves.
+    let (exit, seeded) = w.json(&["requests", "send", "GET", &url]);
+    assert_eq!(exit, 0, "{seeded:#}");
+    let flow = seeded["sent"]["flow"]
+        .as_u64()
+        .expect("challenged flow")
+        .to_string();
+    assert_eq!(seeded["sent"]["status"], 403, "{seeded:#}");
+    assert!(
+        seeded["sent"]["hops"][0]["tags"]
+            .as_array()
+            .is_some_and(|tags| tags.iter().any(|tag| tag == "challenge")),
+        "the seed flow must be classified as blocked by a challenge: {seeded:#}"
+    );
+
+    let (exit, scan) = w.json(&[
+        "scan",
+        "start",
+        &flow,
+        "--checks",
+        "xss.reflected",
+        "--max-requests",
+        "12",
+        "--max-time",
+        "120",
+        "--wait",
+        "--yes",
+    ]);
+    assert_eq!(exit, 0, "{scan:#}\n{}", w.engine_logs());
+    assert_eq!(scan["scan"]["state"], "completed", "{scan:#}");
+    let job = scan["scan"]["job"].as_u64().expect("scan job").to_string();
+    let (exit, findings) = w.json(&["findings", "list", "--job", &job, "--ungrouped"]);
+    assert_eq!(exit, 0, "{findings:#}");
+    assert_eq!(
+        findings["findings"]["total"], 0,
+        "clearance acquisition is not a finding: {findings:#}"
+    );
+
+    // This fixture accepts only the cookie paired with the exact captured
+    // browser User-Agent and TLS fingerprint. A completed 200 retry is thus
+    // an end-to-end witness of real Chromium capture and application.
+    let (exit, retries) = w.json(&["flows", "list", "tag:retry:clearance"]);
+    assert_eq!(exit, 0, "{retries:#}");
+    let retry_rows = retries["flows"].as_array().expect("retry flows");
+    assert_eq!(retry_rows.len(), 1, "one bounded retry: {retries:#}");
+    assert_eq!(retry_rows[0]["status"], 200, "{retries:#}");
+    let blocked = retry_rows[0]["parent"]
+        .as_u64()
+        .expect("retry links to the blocked job flow");
+    let (exit, blocked_flow) = w.json(&["flows", "show", &blocked.to_string()]);
+    assert_eq!(exit, 0, "{blocked_flow:#}");
+    assert_eq!(blocked_flow["flow"]["status"], 403, "{blocked_flow:#}");
+    assert_eq!(blocked_flow["flow"]["origin"], "scan", "{blocked_flow:#}");
+    assert!(
+        blocked_flow["flow"]["tags"]
+            .as_array()
+            .is_some_and(|tags| tags.iter().any(|tag| tag == "challenge")),
+        "the retry parent is the blocked challenged job flow: {blocked_flow:#}"
+    );
+
+    let (exit, solve) = w.json(&["flows", "list", "tag:clearance-solve"]);
+    assert_eq!(exit, 0, "{solve:#}");
+    let solve_rows = solve["flows"].as_array().expect("solve flows");
+    assert!(
+        solve_rows.len() >= 2,
+        "challenge and cookie reload: {solve:#}"
+    );
+    assert!(
+        solve_rows
+            .iter()
+            .all(|row| row["origin"] == "clearance-solve"),
+        "{solve:#}"
+    );
+    assert!(
+        solve_rows.iter().all(|row| row["parent"] == blocked),
+        "every solve flow links to the blocked job flow: {solve:#}"
+    );
+
+    let (exit, dropped) = w.json(&["clearances", "drop", "localhost"]);
+    assert_eq!(exit, 0, "{dropped:#}");
+    assert_eq!(dropped["clearance"]["dropped"], true, "{dropped:#}");
+
+    assert!(w.profiles().is_empty(), "profiles left: {:?}", w.profiles());
+    assert!(
+        w.live_profile_pids().is_empty(),
+        "browser processes left: {:?}",
+        w.live_profile_pids()
+    );
+    let (exit, status) = w.json(&["proxy", "status"]);
+    assert_eq!(exit, 0, "{status:#}");
+    assert_eq!(
+        status["proxy"]["health"]["pending"]["active_jobs"], 0,
+        "{status:#}"
+    );
+}
+
+#[test]
+#[ignore = "needs Playwright's Chromium; run with --ignored"]
+fn real_chromium_teapot_stop_during_clearance_solve_reaps_browser_and_closes_private_listener() {
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.https_addr();
+    let w = World::challenge(&[at.port()], playwright());
+    let url = format!(
+        "https://localhost:{}/app/challenge/clearance?hold=1",
+        at.port()
+    );
+    let (exit, seeded) = w.json(&["requests", "send", "GET", &url]);
+    assert_eq!(exit, 0, "{seeded:#}");
+    let flow = seeded["sent"]["flow"]
+        .as_u64()
+        .expect("challenged flow")
+        .to_string();
+    let (exit, started) = w.json(&[
+        "scan",
+        "start",
+        &flow,
+        "--checks",
+        "xss.reflected",
+        "--max-requests",
+        "12",
+        "--max-time",
+        "120",
+        "--yes",
+    ]);
+    assert_eq!(exit, 0, "{started:#}\n{}", w.engine_logs());
+    let job = started["scan"]["job"].as_u64().expect("scan job");
+    let mut pid = None;
+    for _ in 0..300 {
+        pid = w.live_profile_pids().into_iter().next();
+        if pid.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let pid = pid.unwrap_or_else(|| panic!("clearance browser did not start: {}", w.engine_logs()));
+    let port = World::profile_proxy_port(pid);
+    TcpStream::connect_timeout(
+        &SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_secs(1),
+    )
+    .expect("private solve listener is live before stop");
+
+    let (exit, stopped) = w.json(&["stop"]);
+    assert_eq!(exit, 0, "{stopped:#}");
+    for _ in 0..300 {
+        if gone(pid)
+            && TcpStream::connect_timeout(
+                &SocketAddr::from(([127, 0, 0, 1], port)),
+                Duration::from_millis(50),
+            )
+            .is_err()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(gone(pid), "clearance browser {pid} survived teapot stop");
+    assert!(
+        TcpStream::connect_timeout(
+            &SocketAddr::from(([127, 0, 0, 1], port)),
+            Duration::from_millis(100),
+        )
+        .is_err(),
+        "private solve listener {port} survived teapot stop for job {job}"
+    );
+    assert!(w.profiles().is_empty(), "profiles left: {:?}", w.profiles());
+    let (exit, jobs) = w.json(&["jobs", "list"]);
+    assert_eq!(exit, 0, "{jobs:#}");
+    let row = jobs["jobs"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["id"] == job))
+        .unwrap_or_else(|| panic!("stopped scan job {job} is not listed: {jobs:#}"));
+    assert_eq!(row["state"], "stopped", "{row:#}");
 }
 
 #[test]

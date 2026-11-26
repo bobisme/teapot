@@ -160,6 +160,7 @@ use std::time::Duration;
 
 use asupersync::Cx;
 use asupersync::runtime::TaskHandle;
+use asupersync::sync::{Notified, Notify};
 use hallpass::stamp;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -179,7 +180,7 @@ pub use region::{JobRegion, RegionError};
 pub use teapot_store::jobs::{JobCounters, JobState};
 
 use crate::allocator::{Allocator, ChargeLog, Dedicated, DedicatedCharge, Draw, UnitSource};
-use crate::challenge::{Blocked, HostBlocks, HostVerdict};
+use crate::challenge::{Blocked, HostBlocks, HostStop, HostVerdict};
 use crate::clock::SharedClock;
 use crate::gate::Gate;
 use crate::gate::scope::ScopeSnapshot;
@@ -244,6 +245,8 @@ pub struct JobsParts {
     /// `[challenge] host-limit`: blocked responses in a row from one host
     /// that stop a job's work on it.
     pub challenge_host_limit: u32,
+    /// Whether `[challenge] solve` permits contained job solves.
+    pub challenge_solve: bool,
 }
 
 /// The job kind of a clearance solve.
@@ -271,6 +274,10 @@ pub struct JobSpec {
     /// An optional caller reference and the project id that namespaces its
     /// Hallpass references.
     pub reference: Option<JobReference>,
+    /// Whether this job explicitly permits a contained challenge solve.
+    pub challenge_solve: bool,
+    /// Whether a challenge solve should show its Chromium window.
+    pub challenge_headed: bool,
 }
 
 /// A caller-attributed job reference.
@@ -295,6 +302,8 @@ impl JobSpec {
             rate: None,
             concurrency: None,
             reference: None,
+            challenge_solve: false,
+            challenge_headed: false,
         }
     }
 
@@ -341,6 +350,27 @@ impl JobSpec {
             project: project.into(),
             reference: reference.into(),
         });
+        self
+    }
+
+    /// Explicitly permit contained browser clearance solving for this job.
+    #[must_use]
+    pub const fn solve(mut self) -> Self {
+        self.challenge_solve = true;
+        self
+    }
+
+    /// Disable contained browser clearance solving for this job.
+    #[must_use]
+    pub const fn no_solve(mut self) -> Self {
+        self.challenge_solve = false;
+        self
+    }
+
+    /// Show the browser window if this job needs a clearance solve.
+    #[must_use]
+    pub const fn headed_solve(mut self, headed: bool) -> Self {
+        self.challenge_headed = headed;
         self
     }
 }
@@ -597,6 +627,8 @@ struct Shared {
     started_at: OffsetDateTime,
     account: Mutex<Account>,
     end: Mutex<Option<End>>,
+    /// Wakes solve waiters immediately when this job ends.
+    end_notify: Notify,
     /// The end row was written (or queued): it is written once.
     recorded: AtomicBool,
     /// Counted events since the counters were last written.
@@ -620,6 +652,20 @@ struct Shared {
     /// these back for their CLI/TUI envelope instead of relying on a hop a
     /// crawl, fuzz or scan consumer has already reduced.
     challenge_notices: Mutex<ChallengeNotices>,
+    /// Config plus the job's `--no-solve` control.
+    challenge_solve: bool,
+    /// Whether the solve browser is visible.
+    challenge_headed: bool,
+    /// Exact-host solve failures retained in the job result.
+    challenge_solve_errors: Mutex<Vec<(String, String)>>,
+    /// One contained solve generation per canonical host for this job.
+    clearance_solves: Mutex<BTreeMap<String, ClearanceSolveUse>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ClearanceSolveUse {
+    Active(u32),
+    Done,
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -685,6 +731,8 @@ impl Shared {
             reason: reason.to_owned(),
             message: message.to_owned(),
         });
+        drop(end);
+        self.end_notify.notify_waiters();
         true
     }
 
@@ -959,6 +1007,7 @@ impl Jobs {
             started_at,
             account: Mutex::new(Account::new(budget, parts.clock.monotonic())),
             end: Mutex::new(None),
+            end_notify: Notify::new(),
             recorded: AtomicBool::new(false),
             unwritten: AtomicU64::new(0),
             region,
@@ -970,6 +1019,10 @@ impl Jobs {
             units: Mutex::new(UnitSource::Shared),
             listeners: Mutex::new(Vec::new()),
             challenge_notices: Mutex::new(ChallengeNotices::default()),
+            challenge_solve: parts.challenge_solve && spec.challenge_solve,
+            challenge_headed: spec.challenge_headed,
+            challenge_solve_errors: Mutex::new(Vec::new()),
+            clearance_solves: Mutex::new(BTreeMap::new()),
         });
         let scope = serde_json::to_value(&*parts.scope.current())
             .ok()
@@ -1046,6 +1099,7 @@ impl Jobs {
                 jobs: self.clone(),
                 shared,
                 nested: false,
+                nested_host: None,
                 scope: None,
             },
             life: Some(life),
@@ -1279,6 +1333,16 @@ impl Jobs {
             .unwrap_or_default()
     }
 
+    /// Bounded, credential-free contained-solve failures for a live job.
+    #[must_use]
+    pub(crate) fn challenge_solve_errors(&self, id: u64) -> Vec<(String, String)> {
+        locked(&self.inner.active)
+            .get(&id)
+            .map_or_else(Vec::new, |shared| {
+                locked(&shared.challenge_solve_errors).clone()
+            })
+    }
+
     /// One counted event: the counters are written every
     /// [`COUNTERS_EVERY`] events.
     fn counted(&self, shared: &Shared) {
@@ -1341,6 +1405,10 @@ impl Jobs {
         let skipped = shared.skipped.load(Ordering::Relaxed);
         if skipped > 0 && !result.contains_key("skipped_host_blocked") {
             result.insert("skipped_host_blocked".to_owned(), json!(skipped));
+        }
+        let solve_errors = locked(&shared.challenge_solve_errors).clone();
+        if !solve_errors.is_empty() && !result.contains_key("clearance_solve_errors") {
+            result.insert("clearance_solve_errors".to_owned(), json!(solve_errors));
         }
         let challenge_notices = add_challenge_notices(shared, &mut result);
         let result = Value::Object(result);
@@ -1498,7 +1566,55 @@ pub struct JobRef {
     /// bn-k64x: admits without a turn of the per-host limiter
     /// ([`JobRef::nested`]).
     nested: bool,
+    /// A solve borrows the already-held lane only for its challenged host;
+    /// subresources to every other host use the ordinary shared lanes.
+    nested_host: Option<HostKey>,
     scope: Option<Arc<RequestScope>>,
+}
+
+/// One participant in the job's single solve generation for a canonical
+/// host. Completion permanently closes that host for this job.
+#[derive(Debug)]
+pub(crate) struct ClearanceSolvePermit {
+    shared: Arc<Shared>,
+    host: String,
+    settled: bool,
+}
+
+impl ClearanceSolvePermit {
+    pub(crate) fn complete(mut self) {
+        locked(&self.shared.clearance_solves).insert(self.host.clone(), ClearanceSolveUse::Done);
+        self.settled = true;
+    }
+
+    /// Release a generation that explicitly discovered no browser before an
+    /// attempt began. Cancellation is deliberately not this path: once the
+    /// solve future owns a permit, dropping it consumes the host lifetime.
+    pub(crate) fn unavailable(mut self) {
+        let mut solves = locked(&self.shared.clearance_solves);
+        let Some(ClearanceSolveUse::Active(active)) = solves.get_mut(&self.host) else {
+            self.settled = true;
+            return;
+        };
+        *active = active.saturating_sub(1);
+        if *active == 0 {
+            solves.remove(&self.host);
+        }
+        drop(solves);
+        self.settled = true;
+    }
+}
+
+impl Drop for ClearanceSolvePermit {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        // Dropping a polled solve future is a cancellation, not evidence that
+        // Chromium was unavailable before launch. Fail closed: the browser
+        // may have acted, so this job has consumed its host-wide generation.
+        locked(&self.shared.clearance_solves).insert(self.host.clone(), ClearanceSolveUse::Done);
+    }
 }
 
 /// A local ceiling shared by a job's nested admissions.
@@ -1589,6 +1705,46 @@ mod request_scope_tests {
 }
 
 impl JobRef {
+    pub(crate) fn ending_notified(&self) -> Notified<'_> {
+        self.shared.end_notify.notified()
+    }
+
+    /// Starts this job's only solve generation for canonical `host`.
+    pub(crate) fn start_clearance_solve(&self, host: &str) -> Option<ClearanceSolvePermit> {
+        let host = lanes::canonical_host(host);
+        let mut solves = locked(&self.shared.clearance_solves);
+        if solves.contains_key(&host) {
+            return None;
+        }
+        solves.insert(host.clone(), ClearanceSolveUse::Active(1));
+        drop(solves);
+        Some(ClearanceSolvePermit {
+            shared: Arc::clone(&self.shared),
+            host,
+            settled: false,
+        })
+    }
+
+    /// Joins an already active generation, or joins a concurrent generation
+    /// another job owns. A completed generation can never reopen.
+    pub(crate) fn join_clearance_solve(&self, host: &str) -> Option<ClearanceSolvePermit> {
+        let host = lanes::canonical_host(host);
+        let mut solves = locked(&self.shared.clearance_solves);
+        match solves.get_mut(&host) {
+            Some(ClearanceSolveUse::Done) => return None,
+            Some(ClearanceSolveUse::Active(active)) => *active = active.saturating_add(1),
+            None => {
+                solves.insert(host.clone(), ClearanceSolveUse::Active(1));
+            }
+        }
+        drop(solves);
+        Some(ClearanceSolvePermit {
+            shared: Arc::clone(&self.shared),
+            host,
+            settled: false,
+        })
+    }
+
     /// bn-k64x: the same job, for requests made INSIDE one of its admitted
     /// requests while that request's admission is still held: a session's
     /// re-login and its one retry, a job's one retry of an unknown-outcome
@@ -1604,6 +1760,21 @@ impl JobRef {
             jobs: self.jobs.clone(),
             shared: Arc::clone(&self.shared),
             nested: true,
+            nested_host: None,
+            scope: self.scope.clone(),
+        }
+    }
+
+    /// Nested work that may borrow the caller's held lane only for one exact
+    /// scheme/host/port key. Every other destination retains normal
+    /// rate/concurrency isolation.
+    #[must_use]
+    pub fn nested_for_host(&self, host: &HostKey) -> Self {
+        Self {
+            jobs: self.jobs.clone(),
+            shared: Arc::clone(&self.shared),
+            nested: true,
+            nested_host: Some(host.clone()),
             scope: self.scope.clone(),
         }
     }
@@ -1642,6 +1813,26 @@ impl JobRef {
     #[must_use]
     pub fn session(&self) -> Option<&str> {
         self.shared.session.as_deref()
+    }
+
+    /// Whether config and the job's `--no-solve` control permit a solve.
+    #[must_use]
+    pub fn challenge_solve_enabled(&self) -> bool {
+        self.shared.challenge_solve
+    }
+
+    /// Whether this job asked for a visible solve browser.
+    #[must_use]
+    pub fn challenge_solve_headed(&self) -> bool {
+        self.shared.challenge_headed
+    }
+
+    /// Retain a bounded, credential-free solve error in the job result.
+    pub fn record_challenge_solve_error(&self, host: &str, message: &str) {
+        let mut errors = locked(&self.shared.challenge_solve_errors);
+        if errors.len() < CHALLENGE_NOTICES_LISTED {
+            errors.push((lanes::canonical_host(host), message.to_owned()));
+        }
     }
 
     /// Retains one automatic backend decision for the job's result and the
@@ -1790,7 +1981,7 @@ impl JobRef {
         let mut admission = self.admit_now(label).map_err(AdmitError::from)?;
         admission.scope = scope;
         // bn-k64x: inside a held admission, no second turn (`nested`).
-        if self.nested {
+        if self.nested && self.nested_host.as_ref().is_none_or(|host| host == &key) {
             return Ok(admission);
         }
         let turn =
@@ -1859,10 +2050,33 @@ impl JobRef {
         verdict
     }
 
+    /// Stop a host immediately after the one clearance retry was challenged
+    /// again, independent of the ordinary configurable host-limit.
+    pub fn stop_after_clearance_retry(&self, host: &str, blocked: &Blocked) -> HostVerdict {
+        let host = lanes::canonical_host(host);
+        let verdict = locked(&self.shared.blocks).stop_after_clearance_retry(&host, blocked);
+        if let HostVerdict::Stopped(stop) = &verdict {
+            tracing::info!(job = self.shared.id.0, host = %stop.host, "clearance retry remained challenged; stopped host");
+        }
+        verdict
+    }
+
     /// True when the job stopped work on `host`.
     #[must_use]
     pub fn host_stopped(&self, host: &str) -> bool {
         locked(&self.shared.blocks).is_stopped(&lanes::canonical_host(host))
+    }
+
+    /// The durable-in-this-job stop evidence for `host`, when its blocked
+    /// threshold or terminal clearance retry already stopped it.
+    #[must_use]
+    pub fn stopped_host(&self, host: &str) -> Option<HostStop> {
+        let host = lanes::canonical_host(host);
+        locked(&self.shared.blocks)
+            .stopped()
+            .iter()
+            .find(|stop| stop.host == host)
+            .cloned()
     }
 
     fn admit_now(&self, label: impl Into<String>) -> Result<Admission, JobEnded> {
@@ -2108,3 +2322,39 @@ mod wait_owner_tests;
 
 #[cfg(test)]
 mod reservation_stop_tests;
+
+#[cfg(test)]
+mod solve_controls_tests {
+    use super::JobSpec;
+
+    #[test]
+    fn job_kinds_cannot_solve_without_explicit_command_authority() {
+        for kind in [
+            "replay",
+            "authz-compare",
+            "race",
+            "minimise",
+            "macro-run",
+            "macro-verify",
+        ] {
+            assert!(!JobSpec::new(kind, serde_json::json!({})).challenge_solve);
+        }
+        assert!(
+            JobSpec::new("replay-macro", serde_json::json!({}))
+                .solve()
+                .headed_solve(true)
+                .challenge_solve
+        );
+        assert!(
+            JobSpec::new("scan", serde_json::json!({}))
+                .solve()
+                .challenge_solve
+        );
+        assert!(
+            !JobSpec::new("scan", serde_json::json!({}))
+                .solve()
+                .no_solve()
+                .challenge_solve
+        );
+    }
+}

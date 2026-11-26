@@ -562,6 +562,12 @@ fn check_macro_options(args: &FuzzStartArgs) -> Result<(), CommandError> {
 
 fn check_options(args: &FuzzStartArgs) -> Result<(), CommandError> {
     let bad = |why: String| usage(reasons::BAD_OPTION, why);
+    if args.headed && args.no_solve {
+        return Err(usage(
+            "headed-without-solve",
+            "--headed shows the contained solve browser, so it cannot be combined with --no-solve",
+        ));
+    }
     if args.baseline.is_some_and(|n| n > MAX_BASELINE) {
         return Err(bad(format!("--baseline takes 0 to {MAX_BASELINE}")));
     }
@@ -910,7 +916,12 @@ async fn prepare(ctx: &EngineCtx, args: &FuzzStartArgs) -> Result<Prepared, Comm
         extract: extract.iter().map(|e| e.name().to_owned()).collect(),
         notes,
     };
-    let mut spec = JobSpec::new(JOB_KIND, json!(stored)).max_requests(max_requests);
+    let mut spec = JobSpec::new(JOB_KIND, json!(stored))
+        .max_requests(max_requests)
+        .headed_solve(args.headed);
+    if !args.no_solve {
+        spec = spec.solve();
+    }
     if let Some(SessionRef::Named(name)) = &chosen.reference {
         spec = spec.session(name.as_str());
     }
@@ -1089,7 +1100,12 @@ fn prepare_macro(
         extract: extract.iter().map(|e| e.name().to_owned()).collect(),
         notes,
     };
-    let mut spec = JobSpec::new(JOB_KIND, json!(stored)).max_requests(max_requests);
+    let mut spec = JobSpec::new(JOB_KIND, json!(stored))
+        .max_requests(max_requests)
+        .headed_solve(args.headed);
+    if !args.no_solve {
+        spec = spec.solve();
+    }
     if let Some(SessionRef::Named(named)) = &chosen.reference {
         spec = spec.session(named.as_str());
     }

@@ -2,6 +2,10 @@
 //! returns through the ordinary response pipeline.
 
 #![cfg(feature = "impersonate")]
+#![allow(
+    clippy::redundant_pub_crate,
+    reason = "selected lab helpers are shared with the sibling clearance-job tests"
+)]
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -29,19 +33,19 @@ use teapot_core::flow::{
 use teapot_core::names::canonical::canonicalize_server_name;
 use teapot_core::scope::{Scope, ScopeEntry};
 use teapot_core::session::{
-    LoggedOutRule, Secret, Session, SessionName, SessionRef, TransportGeneration,
+    EgressIdentity, LoggedOutRule, Secret, Session, SessionName, SessionRef, TransportGeneration,
 };
 use teapot_engine::allocator::Allocator;
 use teapot_engine::capture::bus::{BusConfig, EventBus, EventKind, FlowTransition, Item};
 use teapot_engine::challenge::{AUTO_IMPERSONATE_OFF, ChallengeSwitcher};
-use teapot_engine::clearance::{CapturedClearance, Clearances, ConfiguredEgress};
+use teapot_engine::clearance::{CapturedClearance, Clearances, ConfiguredEgress, FixedEgress};
 use teapot_engine::commands::projects::EngineAudit;
 use teapot_engine::dispatch::{ConnContext, ConnSettings};
 use teapot_engine::gate::load::{self, PassLocation, PassSource};
 use teapot_engine::gate::window::{RequestTime, Window};
 use teapot_engine::gate::{Gate, GateSettings, RelayPolicy};
 use teapot_engine::jobs::listener::JobTraffic;
-use teapot_engine::jobs::{JobRecords, JobSpec, Jobs, JobsParts, MemoryRecords};
+use teapot_engine::jobs::{JobRecords, JobSpec, Jobs, JobsParts, MemoryRecords, RequestTarget};
 use teapot_engine::obs::counters::Counters;
 use teapot_engine::pipeline::provenance::ListenerRole;
 use teapot_engine::pipeline::stage::{Stage, StageSlot, Stages};
@@ -75,7 +79,7 @@ use teapot_store::record::MessageKind;
 use teapot_store::writer::WriterConfig;
 use time::OffsetDateTime;
 
-const HOST: &str = "profile.example.test";
+pub(super) const HOST: &str = "profile.example.test";
 const FIREFOX_UA: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:151.0) Gecko/20100101 Firefox/151.0";
 const REPLAY_TIME: RequestTime = RequestTime {
     connect: Duration::from_secs(2),
@@ -209,7 +213,7 @@ fn serve_challenge_then_ok(
 /// Serves the planned responses, then keeps counting loopback connections
 /// briefly. An unsafe retry would therefore be observed in bytes instead of
 /// only inferred from the returned hop list.
-fn serve_responses_and_count(
+pub(super) fn serve_responses_and_count(
     listener: TcpListener,
     responses: Vec<Vec<u8>>,
 ) -> (mpsc::Receiver<Vec<Vec<u8>>>, thread::JoinHandle<()>) {
@@ -266,7 +270,7 @@ fn serve_responses_and_count(
     (requests_rx, peer)
 }
 
-fn unbound(clock: teapot_engine::clock::SharedClock) -> Arc<Gate> {
+pub(super) fn unbound(clock: teapot_engine::clock::SharedClock) -> Arc<Gate> {
     Arc::new(Gate::unbound(
         GateSettings {
             required: false,
@@ -342,7 +346,7 @@ fn replay_request_with_method(address: SocketAddr, scheme: Scheme, method: &str)
     )
 }
 
-fn replay_request(address: SocketAddr, scheme: Scheme) -> Replay {
+pub(super) fn replay_request(address: SocketAddr, scheme: Scheme) -> Replay {
     replay_request_with_method(address, scheme, "GET")
 }
 
@@ -356,12 +360,23 @@ fn replay_client(
     replay_client_with_stop(clock, gate, backends, backend, address).0
 }
 
-fn tcp_replay_client(
+pub(super) fn tcp_replay_client(
     clock: teapot_engine::clock::SharedClock,
     gate: &Arc<Gate>,
     backends: Arc<BackendChoice>,
     backend: Arc<ImpersonateBackend>,
     address: SocketAddr,
+) -> ReplayClient<ScriptedResolver, TcpDialer> {
+    tcp_replay_client_with_time(clock, gate, backends, backend, address, REPLAY_TIME)
+}
+
+pub(super) fn tcp_replay_client_with_time(
+    clock: teapot_engine::clock::SharedClock,
+    gate: &Arc<Gate>,
+    backends: Arc<BackendChoice>,
+    backend: Arc<ImpersonateBackend>,
+    address: SocketAddr,
+    request_time: RequestTime,
 ) -> ReplayClient<ScriptedResolver, TcpDialer> {
     gate.scope().replace(exact_scope());
     let resolver = Arc::new(ScriptedResolver::new().script(HOST, [Step::answer([address.ip()])]));
@@ -377,13 +392,13 @@ fn tcp_replay_client(
     let stop = StopController::new((**gate).clone(), clock.clone());
     ReplayClient::new(ReplayParts {
         connector: Arc::new(connector),
-        window: Window::new((**gate).clone(), stop, clock.clone(), REPLAY_TIME),
+        window: Window::new((**gate).clone(), stop, clock.clone(), request_time),
         gate: (**gate).clone(),
         allocator: Allocator::off(),
         capture: None,
         bus: EventBus::new(BusConfig::default(), Counters::shared()),
         clock,
-        settings: ReplaySettings::new(REPLAY_TIME),
+        settings: ReplaySettings::new(request_time),
     })
 }
 
@@ -431,11 +446,36 @@ fn replay_client_with_stop_and_time(
     (client, stop)
 }
 
-fn retry_jobs(clock: &teapot_engine::clock::SharedClock, gate: &Arc<Gate>) -> Jobs {
+pub(super) fn retry_jobs(clock: &teapot_engine::clock::SharedClock, gate: &Arc<Gate>) -> Jobs {
+    retry_jobs_with_time(clock, gate, REPLAY_TIME)
+}
+
+pub(super) fn retry_jobs_with_host_limit(
+    clock: &teapot_engine::clock::SharedClock,
+    gate: &Arc<Gate>,
+    challenge_host_limit: u32,
+) -> Jobs {
+    retry_jobs_with_time_and_host_limit(clock, gate, REPLAY_TIME, challenge_host_limit)
+}
+
+pub(super) fn retry_jobs_with_time(
+    clock: &teapot_engine::clock::SharedClock,
+    gate: &Arc<Gate>,
+    request_time: RequestTime,
+) -> Jobs {
+    retry_jobs_with_time_and_host_limit(clock, gate, request_time, 3)
+}
+
+fn retry_jobs_with_time_and_host_limit(
+    clock: &teapot_engine::clock::SharedClock,
+    gate: &Arc<Gate>,
+    request_time: RequestTime,
+    challenge_host_limit: u32,
+) -> Jobs {
     let stop = StopController::new((**gate).clone(), clock.clone());
     Jobs::new(JobsParts {
         stop: stop.clone(),
-        window: Window::new((**gate).clone(), stop, clock.clone(), REPLAY_TIME),
+        window: Window::new((**gate).clone(), stop, clock.clone(), request_time),
         allocator: Allocator::off(),
         clock: clock.clone(),
         gate: (**gate).clone(),
@@ -443,7 +483,8 @@ fn retry_jobs(clock: &teapot_engine::clock::SharedClock, gate: &Arc<Gate>) -> Jo
         instance: "impersonate-retry-lab".to_owned(),
         limits: JobLimits::default(),
         records: MemoryRecords::new() as Arc<dyn JobRecords>,
-        challenge_host_limit: 3,
+        challenge_host_limit,
+        challenge_solve: true,
     })
 }
 
@@ -456,6 +497,7 @@ fn run_challenged_job_request(
     Vec<teapot_engine::challenge::SwitchNotice>,
     UpstreamBackend,
     Vec<Event>,
+    teapot_store::jobs::JobCounters,
 ) {
     let clock = LabClock::default().shared();
     let gate = unbound(clock.clone());
@@ -478,7 +520,7 @@ fn run_challenged_job_request(
     );
     let jobs = retry_jobs(&clock, &gate);
     let sender = SessionSend::new(replay, Sessions::new(clock)).with_challenge_switch(switcher);
-    let (sent, notices) = on_runtime(move |cx| async move {
+    let (sent, notices, counters) = on_runtime(move |cx| async move {
         let handle = jobs
             .start(&cx, JobSpec::new("scan", json!({})).max_requests(8))
             .await
@@ -497,15 +539,19 @@ fn run_challenged_job_request(
             )
             .await
             .expect("challenged job request");
+        if !sent.job_block_accounted() {
+            job.record_block(HOST, sent.blocked());
+        }
+        let counters = job.counters();
         drop(job);
         let _ = handle.finish(json!({}));
         let notices = jobs.challenge_notices(id);
         jobs.shutdown("challenge resend safety test complete");
-        (sent, notices)
+        (sent, notices, counters)
     });
     let host = canonicalize_server_name(HOST.as_bytes()).expect("host");
     let backend = backends.for_host(&host);
-    (sent, notices, backend, audit.events())
+    (sent, notices, backend, audit.events(), counters)
 }
 
 fn logged_out_sessions(clock: teapot_engine::clock::SharedClock) -> (Sessions, SessionRef) {
@@ -534,6 +580,36 @@ fn clearance(expires_at: Option<time::OffsetDateTime>) -> CapturedClearance {
     }
 }
 
+/// One real durable row whose writer has been shut down. Revocation must
+/// report `Unavailable` and retain the in-memory record.
+pub(super) fn clearance_with_stopped_writer(
+    clock: teapot_engine::clock::SharedClock,
+) -> (Clearances, teapot_core::session::ClearanceRecordId) {
+    let mut store = AuditStore::start();
+    let clearances = teapot_engine::clearance::start(&store.dir, store.handle(), clock);
+    clearances.bind_egress_provider(Arc::new(FixedEgress::new(EgressIdentity::direct(
+        generation(),
+        UpstreamBackend::Native,
+    ))));
+    let recorded = clearances
+        .record(
+            &Destination {
+                scheme: Scheme::Https,
+                host: HOST.to_owned(),
+                port: 443,
+            },
+            clearance(None),
+        )
+        .expect("durable clearance");
+    store
+        .supervisor
+        .take()
+        .expect("writer running")
+        .shutdown()
+        .expect("stop clearance writer");
+    (clearances, recorded.record_id())
+}
+
 fn assert_no_peer(listener: &TcpListener) {
     listener.set_nonblocking(true).expect("nonblocking peer");
     thread::sleep(Duration::from_millis(25));
@@ -546,7 +622,7 @@ fn assert_no_peer(listener: &TcpListener) {
     );
 }
 
-fn on_runtime<T>(scenario: impl AsyncFnOnce(asupersync::Cx) -> T) -> T {
+pub(super) fn on_runtime<T>(scenario: impl AsyncFnOnce(asupersync::Cx) -> T) -> T {
     let runtime = RuntimeBuilder::new()
         .worker_threads(1)
         .build()
@@ -634,6 +710,10 @@ fn checked_loopback_request_uses_one_resolution_and_the_same_response_pipeline()
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the real peer, backend switch, job accounting, audit, and retry assertions form one transport regression"
+)]
 fn first_native_challenge_switches_and_retries_one_job_request_on_loopback() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
     let address = listener.local_addr().expect("peer address");
@@ -660,7 +740,7 @@ fn first_native_challenge_switches_and_retries_one_job_request_on_loopback() {
     );
     let jobs = retry_jobs(&clock, &gate);
     let sender = SessionSend::new(replay, Sessions::new(clock)).with_challenge_switch(switcher);
-    let (sent, notices, result) = on_runtime(move |cx| async move {
+    let (sent, notices, result, counters) = on_runtime(move |cx| async move {
         let handle = jobs
             .start(&cx, JobSpec::new("crawl", json!({})).max_requests(4))
             .await
@@ -670,6 +750,14 @@ fn first_native_challenge_switches_and_retries_one_job_request_on_loopback() {
         let mut replay = replay_request(address, Scheme::Http);
         replay.kind = WorkKind::Job;
         replay.job = Some(job.id());
+        let admission = job
+            .admit(
+                &cx,
+                "original backend challenge",
+                &RequestTarget::new("http", HOST, address.port()),
+            )
+            .await
+            .expect("original admitted");
         let sent = sender
             .send(
                 &cx,
@@ -678,14 +766,24 @@ fn first_native_challenge_switches_and_retries_one_job_request_on_loopback() {
             )
             .await
             .expect("challenge retry result");
+        admission.sent();
+        if !sent.job_block_accounted() {
+            job.record_block(HOST, sent.blocked());
+        }
+        let counters = job.counters();
         drop(job);
         let outcome = handle.finish(json!({}));
         let notices = jobs.challenge_notices(id);
         jobs.shutdown("challenge retry test complete");
-        (sent, notices, outcome.result)
+        (sent, notices, outcome.result, counters)
     });
     let hop = sent.replayed.hops.first().expect("retry hop");
     assert_eq!(hop.status, Some(200), "retry answer: {hop:?}");
+    assert_eq!(counters.sent, 2, "original and backend retry count once");
+    assert_eq!(
+        counters.blocked, 1,
+        "the original native challenge is counted before the answered retry"
+    );
     assert!(
         hop.tags.iter().any(|tag| tag == "retry:challenge-backend"),
         "retry flow tag: {hop:?}"
@@ -729,7 +827,7 @@ fn direct_head_challenge_switches_and_retries_exactly_once() {
     let challenge = b"HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
     let (requests_rx, peer) = serve_responses_and_count(listener, vec![challenge]);
 
-    let (sent, notices, backend, audits) = run_challenged_job_request(address, "HEAD", 0);
+    let (sent, notices, backend, audits, _) = run_challenged_job_request(address, "HEAD", 0);
     let requests = requests_rx
         .recv_timeout(Duration::from_secs(3))
         .expect("counted HEAD requests");
@@ -752,6 +850,36 @@ fn direct_head_challenge_switches_and_retries_exactly_once() {
 }
 
 #[test]
+fn backend_switched_challenge_is_counted_before_any_clearance_followup() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let challenge = b"HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+    let (requests_rx, peer) =
+        serve_responses_and_count(listener, vec![challenge.clone(), challenge]);
+
+    let (sent, notices, backend, audits, counters) = run_challenged_job_request(address, "GET", 0);
+    let requests = requests_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("counted requests");
+    peer.join().expect("peer");
+
+    assert_eq!(
+        requests.len(),
+        2,
+        "only the backend retry follows the original"
+    );
+    assert!(sent.blocked().is_some(), "backend retry remains challenged");
+    assert!(
+        sent.job_block_accounted(),
+        "the backend-switched challenge was already counted before solve consideration"
+    );
+    assert_eq!(counters.blocked, 2, "both challenges count exactly once");
+    assert_eq!(backend, UpstreamBackend::Impersonate);
+    assert_eq!(notices.len(), 1);
+    assert_eq!(audits.len(), 1);
+}
+
+#[test]
 fn state_changing_challenges_switch_and_advise_without_resending_bytes() {
     for method in ["POST", "PUT", "PATCH", "DELETE"] {
         let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
@@ -759,7 +887,7 @@ fn state_changing_challenges_switch_and_advise_without_resending_bytes() {
         let challenge = b"HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
         let (requests_rx, peer) = serve_responses_and_count(listener, vec![challenge]);
 
-        let (sent, notices, backend, audits) = run_challenged_job_request(address, method, 0);
+        let (sent, notices, backend, audits, _) = run_challenged_job_request(address, method, 0);
         let requests = requests_rx
             .recv_timeout(Duration::from_secs(3))
             .unwrap_or_else(|_| panic!("counted {method} requests"));
@@ -791,7 +919,7 @@ fn later_redirect_challenge_switches_and_advise_without_replaying_the_chain() {
     let challenge = b"HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
     let (requests_rx, peer) = serve_responses_and_count(listener, vec![redirect, challenge]);
 
-    let (sent, notices, backend, audits) = run_challenged_job_request(address, "GET", 1);
+    let (sent, notices, backend, audits, _) = run_challenged_job_request(address, "GET", 1);
     let requests = requests_rx
         .recv_timeout(Duration::from_secs(3))
         .expect("counted redirect requests");
@@ -2119,6 +2247,7 @@ fn job_stop_after_worker_handoff_has_no_exact_written_state_or_peer_bytes() {
         limits: JobLimits::default(),
         records: MemoryRecords::new() as Arc<dyn JobRecords>,
         challenge_host_limit: 3,
+        challenge_solve: true,
     });
     let resolver = Arc::new(ScriptedResolver::new().script(HOST, [Step::answer([address.ip()])]));
     let net = Arc::new(VirtualNet::new());
@@ -2280,6 +2409,7 @@ fn response_head_flush_proves_action_without_claiming_synthetic_wire_bytes() {
         limits: JobLimits::default(),
         records: MemoryRecords::new() as Arc<dyn JobRecords>,
         challenge_host_limit: 3,
+        challenge_solve: true,
     });
     let resolver = Arc::new(ScriptedResolver::new().script(HOST, [Step::answer([address.ip()])]));
     let net = Arc::new(VirtualNet::new());
@@ -2854,6 +2984,7 @@ fn backend_capacity_refuses_a_second_job_request_without_spending_its_budget() {
         limits: JobLimits::default(),
         records: MemoryRecords::new() as Arc<dyn JobRecords>,
         challenge_host_limit: 3,
+        challenge_solve: true,
     });
     let resolver = Arc::new(ScriptedResolver::new().script(
         HOST,

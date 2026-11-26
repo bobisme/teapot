@@ -78,6 +78,12 @@ fn check_args(args: &FlowsReplayArgs) -> Result<(), CommandError> {
             "give the flow to replay, or --macro NAME --step N to replay a macro's step",
         )));
     }
+    if args.solve || args.headed {
+        return Err(usage_fix(CommandError::usage(
+            reason::INVALID_ARGUMENTS,
+            "--solve and --headed apply only to --macro replay jobs; a plain flow replay has no job and never solves challenges",
+        )));
+    }
     if args.times == 0 || args.times > MAX_TIMES {
         return Err(CommandError::usage(
             reason::INVALID_ARGUMENTS,
@@ -1175,5 +1181,22 @@ mod wire_evidence_tests {
             batch_challenge_advices(&challenges, &batch).is_empty(),
             "detection advice remains first-per-host"
         );
+    }
+
+    #[test]
+    fn plain_replay_rejects_clearance_solver_controls() {
+        let mut args = FlowsReplayArgs {
+            flow: Some("1".to_owned()),
+            times: 1,
+            solve: true,
+            ..FlowsReplayArgs::default()
+        };
+        let error = check_args(&args).expect_err("plain replay has no solve job");
+        assert!(error.message().contains("apply only to --macro"));
+
+        args.solve = false;
+        args.headed = true;
+        let error = check_args(&args).expect_err("plain replay has no headed solve");
+        assert!(error.message().contains("apply only to --macro"));
     }
 }

@@ -929,6 +929,7 @@ where
                 limits: JobLimits::default(),
                 records: MemoryRecords::new() as Arc<dyn JobRecords>,
                 challenge_host_limit: 3,
+                challenge_solve: true,
             });
             let sessions = Sessions::new(clock.clone());
             sessions.load(sessions_of(clock.now_utc()));

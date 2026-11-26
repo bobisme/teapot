@@ -35,7 +35,7 @@ struct Inner {
 
 const PENDING_FOR: Duration = Duration::from_mins(5);
 const AUTHORIZED_FOR: Duration = Duration::from_mins(5);
-const CAPABILITY_HEADER: &[u8] = b"x-teapot-capture";
+pub(crate) const CAPABILITY_HEADER: &[u8] = b"x-teapot-capture";
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
 /// Absolute lifetime of one built-in browser's manual-capture capability.
@@ -107,10 +107,78 @@ impl std::fmt::Debug for CaptureCapability {
 }
 
 impl CaptureCapability {
+    /// Issue a fresh unforgeable browser-driver capability.
+    ///
+    /// # Errors
+    ///
+    /// [`CapabilityError`] when the operating system random source fails.
+    pub fn issue() -> Result<Self, CapabilityError> {
+        let mut random = [0_u8; 32];
+        getrandom::fill(&mut random).map_err(|_| CapabilityError)?;
+        let mut encoded = String::with_capacity(random.len() * 2);
+        for byte in random {
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+        Ok(Self {
+            value: Secret::new(encoded),
+        })
+    }
+
     /// Header value injected by the browser driver.
     #[must_use]
     pub fn header_value(&self) -> &str {
         self.value.expose_secret()
+    }
+
+    /// Consume this capability from a request before it enters the flow
+    /// model. The raw head is discarded whenever the private name appears.
+    pub(crate) fn consume(&self, event: &mut Event) -> bool {
+        match event {
+            Event::Head(head) => {
+                let supplied: Vec<Vec<u8>> = head
+                    .headers
+                    .get_all(CAPABILITY_HEADER)
+                    .map(<[u8]>::to_vec)
+                    .collect();
+                if supplied.is_empty() {
+                    self.scrub_raw(&mut head.raw);
+                    return false;
+                }
+                head.headers.retain(|header| !header.is(CAPABILITY_HEADER));
+                head.raw.clear();
+                supplied.len() == 1
+                    && supplied[0].as_slice() == self.header_value().as_bytes()
+                    && matches!(head.start, StartLine::Request { .. })
+            }
+            Event::HeadOverLimit(over) => {
+                let had_header = over.headers.contains(CAPABILITY_HEADER);
+                over.headers.retain(|header| !header.is(CAPABILITY_HEADER));
+                if had_header {
+                    over.raw.clear();
+                } else {
+                    self.scrub_raw(&mut over.raw);
+                }
+                false
+            }
+            Event::Interrupted(interrupted) => {
+                if let Interrupted::Head { raw } = interrupted.as_mut() {
+                    self.scrub_raw(raw);
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn scrub_raw(&self, raw: &mut Vec<u8>) {
+        if contains_ascii_case_insensitive(raw, CAPABILITY_HEADER)
+            || raw
+                .windows(self.header_value().len())
+                .any(|window| window == self.header_value().as_bytes())
+        {
+            raw.clear();
+        }
     }
 }
 
@@ -268,18 +336,9 @@ impl ManualCapture {
     ///
     /// [`CapabilityError`] when the operating system random source fails.
     pub fn arm(&self, now: Duration) -> Result<(Self, CaptureCapability), CapabilityError> {
-        let mut random = [0_u8; 32];
-        getrandom::fill(&mut random).map_err(|_| CapabilityError)?;
-        let mut encoded = String::with_capacity(random.len() * 2);
-        for byte in random {
-            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
-            encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
-        }
-        let capability = CaptureCapability {
-            value: Secret::new(encoded),
-        };
+        let capability = CaptureCapability::issue()?;
         let mut arm = [0_u8; 16];
-        arm.copy_from_slice(&random[..16]);
+        getrandom::fill(&mut arm).map_err(|_| CapabilityError)?;
         Ok((
             Self {
                 inner: Arc::clone(&self.inner),
@@ -539,7 +598,7 @@ fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
-fn one_header(headers: &teapot_core::flow::Headers, name: &[u8]) -> Option<String> {
+pub(crate) fn one_header(headers: &teapot_core::flow::Headers, name: &[u8]) -> Option<String> {
     let mut values = headers.get_all(name);
     let value = values.next()?;
     if values.next().is_some() || value.is_empty() || value.len() > 8 * 1024 {
@@ -549,7 +608,7 @@ fn one_header(headers: &teapot_core::flow::Headers, name: &[u8]) -> Option<Strin
     (!value.bytes().any(|byte| matches!(byte, 0 | b'\r' | b'\n'))).then(|| value.to_owned())
 }
 
-fn selected_cookies(
+pub(crate) fn selected_cookies(
     headers: &teapot_core::flow::Headers,
     selected: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, Secret>, ObserveError> {
@@ -579,7 +638,7 @@ fn selected_cookies(
     Ok(found)
 }
 
-fn client_hints(
+pub(crate) fn client_hints(
     headers: &teapot_core::flow::Headers,
 ) -> Result<BTreeMap<String, Secret>, ObserveError> {
     let mut hints = BTreeMap::new();
@@ -703,6 +762,38 @@ mod tests {
         let debug = format!("{capability:?}");
         assert!(!debug.contains(capability.header_value()));
         assert_eq!(debug, "CaptureCapability { .. }");
+    }
+
+    #[test]
+    fn solve_capability_scrubs_over_limit_and_interrupted_heads() {
+        let capability = CaptureCapability {
+            value: Secret::new("private-solve-capability-marker"),
+        };
+        let raw = format!(
+            "GET / HTTP/1.1\r\nHost: app.test\r\nX-Teapot-Capture: {}\r\nX-Fill: {}",
+            capability.header_value(),
+            "a".repeat(128)
+        );
+        let mut reader = MessageReader::requests(Limits::default().with_max_head_bytes(96));
+        let mut over = match reader.feed(raw.as_bytes()) {
+            ReadStep::Event { event, .. } => event,
+            other => panic!("over-limit request head: {other:?}"),
+        };
+        assert!(!capability.consume(&mut over));
+        let Event::HeadOverLimit(over) = over else {
+            panic!("expected over-limit head")
+        };
+        assert!(!over.headers.contains(CAPABILITY_HEADER));
+        assert_eq!(over.raw, Vec::<u8>::new());
+
+        let mut interrupted = Event::Interrupted(Box::new(Interrupted::Head {
+            raw: format!("X-Teapot-Capture: {}", capability.header_value()).into_bytes(),
+        }));
+        assert!(!capability.consume(&mut interrupted));
+        let Event::Interrupted(interrupted) = interrupted else {
+            unreachable!()
+        };
+        assert!(matches!(*interrupted, Interrupted::Head { ref raw } if raw.is_empty()));
     }
 
     #[test]

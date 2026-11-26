@@ -624,6 +624,7 @@ where
                 limits: JobLimits::default(),
                 records: records.clone(),
                 challenge_host_limit: 3,
+                challenge_solve: true,
             });
             let connector = RelayParts {
                 shared: Some(OwnListeners::new(vec![PROXY.parse().expect("addr")])),

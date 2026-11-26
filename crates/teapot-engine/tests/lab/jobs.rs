@@ -155,6 +155,7 @@ fn world_on(dir: &Path, text: &str, limits: JobLimits, metered: bool, spend_on: 
         limits,
         records: Arc::clone(&records) as Arc<dyn JobRecords>,
         challenge_host_limit: 3,
+        challenge_solve: true,
     });
     World {
         gate,
@@ -891,6 +892,7 @@ fn an_unrecorded_job_debit_ends_the_job_before_any_request_can_continue() {
             limits: JobLimits::default(),
             records,
             challenge_host_limit: 3,
+            challenge_solve: true,
         });
         let job = jobs
             .start(

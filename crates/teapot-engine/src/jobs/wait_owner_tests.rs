@@ -82,6 +82,7 @@ fn jobs() -> (Jobs, Arc<MemoryRecords>) {
         limits: JobLimits::default(),
         records: Arc::clone(&records) as Arc<dyn JobRecords>,
         challenge_host_limit: 3,
+        challenge_solve: true,
     });
     (jobs, records)
 }

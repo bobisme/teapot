@@ -165,7 +165,35 @@ fn challenge_advices(ctx: &impl JobsCtx, id: u64) -> Vec<Advice> {
     if let Some(overflow) = challenge_overflow_advice(summary.dropped, summary.dropped_switched) {
         advice.push(overflow);
     }
+    let solve_errors = ctx.live().map_or_else(
+        || stored_solve_errors(ctx, id),
+        |live| {
+            let errors = live.jobs.challenge_solve_errors(id);
+            if errors.is_empty() {
+                stored_solve_errors(ctx, id)
+            } else {
+                errors
+            }
+        },
+    );
+    for (host, error) in solve_errors {
+        advice.push(Advice::new(
+            AdviceLevel::Warn,
+            "clearance-solve-failed",
+            format!("contained clearance solve for {host} failed: {error}"),
+        ));
+    }
     advice
+}
+
+fn stored_solve_errors(ctx: &impl JobsCtx, id: u64) -> Vec<(String, String)> {
+    open_store(ctx)
+        .ok()
+        .and_then(|conn| store::get(&conn, id).ok().flatten())
+        .and_then(|row| row.result)
+        .and_then(|value| value.get("clearance_solve_errors").cloned())
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default()
 }
 
 fn stored_challenge_summary(ctx: &impl JobsCtx, id: u64) -> ChallengeNotices {
@@ -1361,7 +1389,7 @@ mod challenge_tests {
     }
 
     #[test]
-    fn offline_job_status_recovers_dropped_switch_undo_from_the_store() {
+    fn offline_job_status_recovers_switch_undo_and_solve_failure_from_the_store() {
         let tmp = tempfile::tempdir().expect("project");
         let dir = ProjectDir::new(tmp.path());
         let acquired = dir.acquire("challenge-status-test").expect("project store");
@@ -1398,6 +1426,7 @@ mod challenge_tests {
                     "challenge_notices_dropped": 1,
                     "challenge_notices_dropped_switched": true,
                     "challenge_notices_dropped_undo": crate::challenge::AUTO_IMPERSONATE_OFF,
+                    "clearance_solve_errors": [["app.example", "browser process exited"]],
                 }),
                 counters: JobCounters::default(),
             },
@@ -1408,12 +1437,23 @@ mod challenge_tests {
 
         let ctx = Offline::new(Some(tmp.path().to_owned()));
         let reply = challenge_advice(&ctx, 41, Reply::new(()));
-        let advice = reply.advice.last().expect("persisted overflow advice");
+        let advice = reply
+            .advice
+            .iter()
+            .find(|advice| advice.kind == "challenge-backend-truncated")
+            .expect("persisted overflow advice");
         assert_eq!(advice.kind, "challenge-backend-truncated");
         assert_eq!(
             advice.command.as_deref(),
             Some(crate::challenge::AUTO_IMPERSONATE_OFF)
         );
+        let solve = reply
+            .advice
+            .iter()
+            .find(|advice| advice.kind == "clearance-solve-failed")
+            .expect("persisted solve failure advice");
+        assert!(solve.message.contains("app.example"));
+        assert!(solve.message.contains("browser process exited"));
     }
 
     #[test]

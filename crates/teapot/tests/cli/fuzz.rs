@@ -635,6 +635,38 @@ fn a_budget_of_fifty_ends_the_run_at_fifty_and_a_dry_run_sends_nothing() {
     assert_eq!(w.seen("GET /status").len(), before + 50 + 3);
 }
 
+#[test]
+fn headed_and_no_solve_are_rejected_for_flow_and_macro_fuzz() {
+    let w = World::new();
+    let id = w.record("GET", STATUS, &[]).to_string();
+    let (exit, error) = w.fuzz(&[
+        "start",
+        &id,
+        "--at",
+        "query:id",
+        "--payloads",
+        "range:1-2",
+        "--headed",
+        "--no-solve",
+        "--dry-run",
+    ]);
+    assert_eq!(exit, 1, "{error:#}");
+    assert_eq!(error["error"]["reason"], "headed-without-solve");
+
+    let macro_world = crate::macros_run::World::new(&[]);
+    macro_world.macro_file("checkout", crate::macros_run::CHECKOUT);
+    let (exit, error) = macro_world.json(&[
+        "fuzz",
+        "start",
+        "--macro",
+        "checkout",
+        "--headed",
+        "--no-solve",
+    ]);
+    assert_eq!(exit, 1, "{error:#}");
+    assert_eq!(error["error"]["reason"], "headed-without-solve");
+}
+
 /// Acceptance 2: a POST base without `--methods all --yes` is refused before
 /// any send; with both it runs and every request repeats the action.
 #[test]

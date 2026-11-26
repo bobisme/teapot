@@ -101,6 +101,9 @@ fn check_args(args: &FlowsReplayArgs) -> Result<(String, u32), CommandError> {
         return Err(usage("--macro NAME needs --step N (from 1)")
             .with_fix(format!("teapot macros show {name}")));
     };
+    if args.headed && !args.solve {
+        return Err(usage("--headed needs --solve for a macro replay"));
+    }
     for (given, flag) in [
         (args.as_sent, "--as-sent"),
         (args.raw_file.is_some(), "--raw-file"),
@@ -549,6 +552,9 @@ pub(super) async fn replay_macro(
     if let Some(s) = &session {
         spec = spec.session(s.as_str());
     }
+    if args.solve {
+        spec = spec.solve().headed_solve(args.headed);
+    }
     let job = ctx.jobs.start(&cx, spec).await.map_err(|e| {
         let mut error = CommandError::new(e.class(), e.reason(), e.to_string());
         if let Some(fix) = e.fix() {
@@ -724,5 +730,24 @@ mod tests {
         assert_eq!(written_name(&edit("json:a.b=1")).as_deref(), Some("b"));
         assert_eq!(written_name(&edit("form:csrf=x")).as_deref(), Some("csrf"));
         assert_eq!(written_name(&edit("path:=/x")), None);
+    }
+
+    #[test]
+    fn macro_replay_requires_solve_before_headed_and_accepts_explicit_opt_in() {
+        let mut args = FlowsReplayArgs {
+            macro_name: Some("login".to_owned()),
+            step: Some(1),
+            times: 1,
+            headed: true,
+            ..FlowsReplayArgs::default()
+        };
+        let error = check_args(&args).expect_err("headed is subordinate to solve");
+        assert!(error.message().contains("--headed needs --solve"));
+
+        args.solve = true;
+        assert_eq!(
+            check_args(&args).expect("explicit solve controls"),
+            ("login".to_owned(), 1)
+        );
     }
 }

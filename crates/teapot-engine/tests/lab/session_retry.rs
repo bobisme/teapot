@@ -410,6 +410,7 @@ where
                 limits: JobLimits::default(),
                 records: Arc::clone(&records) as _,
                 challenge_host_limit: 3,
+                challenge_solve: true,
             });
             let connector = RelayParts::new(Arc::new(gate.clone()), Vec::new()).connector(
                 &clock,
