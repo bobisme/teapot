@@ -205,7 +205,7 @@ name_enum! {
         /// HTTP/1 last-byte release.
         #[default]
         Http1LastByte = "http1-last-byte",
-        /// HTTP/2 single-packet protocol.
+        /// HTTP/2 plaintext single-write release. The serialized name is retained for compatibility.
         Http2SinglePacket = "http2-single-packet",
     }
 }

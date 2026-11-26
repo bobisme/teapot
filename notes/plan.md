@@ -195,7 +195,7 @@ Where teapot runs hallpass or playpen and reports their result, it translates th
 | Leads queue | yes | Passive "worth a look" list, separate from findings (9.6) |
 | Request minimiser and one-line reproduction | yes | `flows minimise`, `findings repro` (9.7) |
 | Macros with automatic correlation | yes | Multi-step sequences that stay valid on replay (9.8) |
-| Race-condition testing (Turbo Intruder) | yes | `flows race`; HTTP/1 last-byte sync in M5, HTTP/2 single-packet with M6 (9.9) |
+| Race-condition testing (Turbo Intruder) | yes | `flows race`; HTTP/1 last-byte sync in M5, HTTP/2 terminal frames released in one plaintext transport write with M6 (9.9) |
 | API import and inference | 1.1 | OpenAPI, Postman, GraphQL introspection in; OpenAPI out; documented against observed (9.11) |
 | Hidden parameter discovery (Param Miner) | 1.1 | `params discover` (9.13) |
 | JWT workbench | 1.1 | `token` (9.14) |
@@ -609,7 +609,7 @@ teapot flows export <ids|filter>         --as har|curl|httpie|raw
 teapot flows import <file.har>
 teapot flows tag|note|delete …
 teapot flows minimise <id>               smallest request with the same response; --keep <filter>
-teapot flows race <id> --times 20        send copies so they arrive together
+teapot flows race <id> --times 20        stage copies and release them together
 teapot requests send <method> <url>      send a new request (curl-like), or --raw <file>
 
 teapot intercept rules add|list|remove   pause flows matching a filter
@@ -1071,10 +1071,10 @@ A macro is a recorded sequence of requests that can be run again and stay valid:
 
 Both exist because teapot owns its HTTP stack down to the byte.
 
-**Race conditions (M5).** `teapot flows race 412 --times 20` sends copies of a request so that the server processes them at the same moment.
+**Race conditions (M5).** `teapot flows race 412 --times 20` stages copies of a request and synchronizes their release.
 
 - HTTP/1: open the connections first, send each request except its last byte, then release all the last bytes together.
-- HTTP/2 (with M6): all requests on one connection, completed in a single packet.
+- HTTP/2 (with M6): stage every stream on one fresh HTTPS HTTP/2 connection. A successful release submits all held terminal frames in one plaintext transport write. Syscall counts, TLS record boundaries, TCP segmentation, NIC packet boundaries and peer arrival timing are outside this guarantee. The serialized protocol token `http2-single-packet` is retained for compatibility and refers to this release procedure.
 - `--with 415` races different requests against each other. `--macro … --step n` races one step of a sequence.
 - The result table groups responses by status and body so the anomaly stands out: "19 × 409 Conflict, 1 × 200 OK" is nothing; "20 × 200 OK" on a one-time coupon is a finding.
 - Needs the native backend. Counts as 20 requests against the pass; with `--macro` the earlier steps' units are reserved with them (9.5). A race request is never retried. A race is a job (7.2) and needs `--yes` on a request that is not `GET` or `HEAD`.
@@ -1310,7 +1310,7 @@ Two names for what ships: M1 and M2 together are the **capture preview** (HTTP/1
 
 **M6. Harden and widen.**
 
-- HTTP/2 on asupersync's sans-io connection, and the single-packet race on it. WebSocket intercept and edit. SOCKS5 mode.
+- HTTP/2 on asupersync's sans-io connection, including the race that releases all held terminal frames in one plaintext transport write on one fresh HTTPS HTTP/2 connection (9.9). WebSocket intercept and edit. SOCKS5 mode.
 - `impersonate` backend, automatic clearance capture through the browser driver, `doctor --target`.
 - `teapot demo` and its tour.
 - Performance pass. Packaging (binaries, with the licence rider). Documentation.
@@ -1471,7 +1471,8 @@ Facts the plan relies on, and how each was established.
 | hallpass has no git remote | `git remote -v` in `~/src/hallpass` is empty, 2026-11-19 |
 | hallpass writes its ledger beside the pass and a witness under `$XDG_STATE_HOME/hallpass` (default `~/.local/state/hallpass`); playpen keeps the host's file tree and replaces only the runtime directory, so a spend inside the sandbox should work | Stated with the decision of 2026-11-19 (16.4). Not run: the M2 allocator's acceptance tests perform a real spend inside the sandbox |
 | hallpass at `df90119`: `permits_named`, `HostName`, `MAX_NAMES`, refusal codes and canonical-name rules as in 9.5; builds on 1.100.0 with `default-features = false` | Read `src/` and `docs/`; `spikes/hallpass-pin` has ten passing tests against it (bn-263) |
-| Nuclei template format, race techniques (last-byte sync, single-packet), smuggling variants, parameter-guessing by batching | From memory, not re-read for this plan; each is re-checked when its milestone starts |
+| Nuclei template format, HTTP/1 last-byte synchronization, smuggling variants, parameter-guessing by batching | From memory, not re-read for this plan; each is re-checked when its milestone starts |
+| HTTP/2 race release | The contract for one plaintext transport write was adopted on 2026-11-26 in `bn-2nbm`. See [the HTTP/2 race qualification](m6-exit.md#http2-race-qualification) for the counted-write and TLS VirtualNet evidence and its limits. |
 | asupersync nightly gates limited to `simd-intrinsics` and `nightly-outcome-try` (probe-disabled on stable) | Source read by a research agent; consistent with the spike |
 | asupersync TLS accepts raw rustls configs and arbitrary streams | Confirmed in spike 1: `TlsAcceptor::new(ServerConfig)` with a custom resolver over a wrapped stream, `TlsConnector` over a counting stream. Corrected: no ClientHello hook, `accept` takes no read-ahead bytes, `TlsConnectorBuilder` drops non-CA roots (6.3) |
 | asupersync's HTTP/1 parser is strict; no public upgrade/`CONNECT` handoff; HTTP/2 exposed only as sans-io core or a listener | Source read by a research agent. Not exercised: spike 1 did not use asupersync's HTTP stack, and its CONNECT path on raw TCP plus httparse needed nothing from it, which supports 1.3 |
