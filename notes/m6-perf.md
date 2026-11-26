@@ -644,10 +644,79 @@ for each traffic case, and verified all status codes and decoded window bytes.
 | 4 KiB decoded window at 19,995,904 | 56.61 ms | 35.43 ms | Lower |
 
 `bn-1q9l` tracks the one adverse legacy HTTP comparison above 10%. The
-historical load was much higher and CPU accounting uses discrete ticks. A
-paired run with a longer CPU sample is needed to establish a regression. The
-relay rates and window timings also reflect the different loads. The decoded
-windows stayed flat across offsets on this run.
+historical load was much higher, project scratch moved from tmpfs to ext4,
+and CPU accounting used 10 ms ticks. These differences limit the comparison
+of CPU use, relay rates, and window timings. The decoded windows stayed flat
+across offsets on the M6 run.
+
+##### Paired relay CPU repeat (`bn-1q9l`)
+
+Rebuilt `7a083463065c8141165e83009edc3d3675290c2a` and
+`29b923835c1e20f0a8edf1de0890509b3671ad1b` from Git archives with
+`cargo build --release --locked --offline -p teapot -p teapot-testbed`.
+The repeat used the same Threadripper 9970X, Linux `7.2.8-arch1-2`,
+rustc `1.100.0`, and curl `8.22.0`. The rebuilt native binaries for the M6
+revision match the earlier release hashes. Each trial verified the detached
+engine's executable and used its revision's loopback testbed.
+
+| Revision | Rebuilt `teapot` SHA-256 | Rebuilt `teapot-testbed` SHA-256 |
+|---|---|---|
+| `7a083463065c` | `f83beb612744ed30f7202bbd0581c58df63c9696f4b45179d5eab36d4aab2451` | `0b7aa22cfbb07df19225e24be424494d151bd12a7d36f16c5143717b28e72e23` |
+| `29b923835c1e` | `791fd577f91355c5fa718f1f3a76307f58eab0bde4c4dff86dec9fc139772d97` | `534f9c94e8f8adb4204f1502c860dcd1c3d12ba79ae0c014aca92e813df29dbb` |
+
+Within each pair, both arms used fresh projects on the same filesystem. The
+driver alternated revision order across qualified pairs and used a separate
+short `/tmp` control directory for each engine. Each engine started with
+`--no-enforce --detach --listen 127.0.0.1:0`. Each operation ran
+`proxy status --json`, verified the running engine PID, and opened a new curl
+connection through the engine for `/hello`, checking HTTP 200 and the exact
+response body. The legacy sample used ten operations with a 500 ms sleep
+after each. The paced sample used 60 operations at the same cadence. The
+dense sample used 1,000 serial operations without the sleep and included a
+250 ms drain after the final GET.
+
+The CPU clock measured user and system time for the detached engine. The
+driver also recorded `/proc/<pid>/stat` ticks for the legacy metric. The
+idle-adjusted cost subtracts the preceding idle CPU rate times the workload's
+elapsed time, then divides by the number of status-plus-GET operations. The
+idle sample lasted five seconds for legacy and dense trials and 15 seconds
+for paced trials. The Python 3.14.7 driver sampled host load, CPU pressure,
+utilization, and compiler or test activity every half-second. Each arm had
+to stay at or below 12 for one-minute load, 0.05% for CPU pressure `some
+avg10`, and eight busy logical CPUs per sampling interval. A sampling gap
+over 1.5 seconds or more than one tick in a detected build or test process
+excluded the whole pair. The initial limit for wall time under CPU pressure
+was 0.10%. A 21.56-second host-only control with no active build or test
+processes measured 0.103%, with `some avg10` at 0.00% and a peak of 3.34 busy
+logical CPUs. Fresh pairs used a 0.20% limit after that control. Earlier
+excluded pairs stayed excluded.
+
+| Ten-burst repeat | Qualified pairs | Median engine CPU per operation, pre-M6 / M6 | Raw paired changes | Median engine CPU % of one core, pre-M6 / M6 |
+|---|---:|---:|---:|---:|
+| ext4 | 2 | 7.281 / 7.406 ms | +8.93%, −4.97% | 1.41% / 1.43% |
+| tmpfs | 2 | 7.325 / 7.453 ms | +5.67%, −2.16% | 1.42% / 1.44% |
+
+The eight qualified ten-burst arms ran at load1 1.51–3.75 and CPU pressure
+`some avg10` 0.00%. Each workload window accumulated seven or eight CPU ticks.
+One tick accounted for about 0.19 percentage points of a core over a window.
+The original +20.1% comparison did not recur at the original cadence.
+
+The single qualified dense pair ran pre-M6 first on ext4. Each revision
+completed 1,000 status calls and 1,000 GETs. Raw engine CPU increased from
+1.376 to 1.604 ms per operation (+16.53%). After the idle adjustment it
+increased from 1.274 to 1.417 ms (+11.15%). The workload windows lasted 13.38
+and 17.99 seconds. Their peak one-minute loads were 8.35 and 6.71, their peak
+CPU pressures `some avg10` were both 0.00%, and neither showed build or test
+activity. A reverse-order dense pair is needed to test whether the increase
+persists across pairs at the same pace.
+
+The qualification rules excluded six legacy tmpfs pairs, all three 60-op
+ext4 attempts, and six dense ext4 attempts. These totals include interrupted
+pairs. The quiet window ended before dense tmpfs or paced tmpfs ran. The
+original-cadence result qualifies independently of those missing runs. The
+driver, raw JSONL, qualification summary, build logs, and binary hashes are
+under `target/bn-1q9l/` in the `bn-1q9l` workspace. The evidence snapshot
+and its `SHA256SUMS` are under `/tmp/teapot-bn-1q9l-evidence.nWCaX1/final/`.
 
 #### Store at 100,000 flows
 
