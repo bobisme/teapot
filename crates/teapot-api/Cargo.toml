@@ -12,6 +12,8 @@ workspace = true
 # asupersync for the control-socket server only; the client is plain std.
 [dependencies]
 asupersync.workspace = true
+# The target's Unix socket address layout supplies the control path limit.
+libc = "0.2"
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
