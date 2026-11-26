@@ -41,6 +41,7 @@ use std::os::unix::fs::{
 use std::os::unix::io::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 
 use teapot_core::dirs::{self, DirsError, Env};
 
@@ -176,7 +177,7 @@ impl ProjectDir {
                 actual: lock.path().to_owned(),
             });
         }
-        lock_namespace(&root_dir, &self.root)?;
+        let (lock, root_dir) = lock_namespace(lock, root_dir, &self.root)?;
         let anchored = Self {
             root: fd_path(&root_dir),
             store: fd_path(&store_dir),
@@ -255,7 +256,7 @@ impl ProjectDir {
                 actual: lock.path().to_owned(),
             });
         }
-        lock_namespace(&inspected.root_dir, &self.root)?;
+        let (lock, root_dir) = lock_namespace(lock, inspected.root_dir, &self.root)?;
         let (id, created, migrated) = anchored.initialize_store()?;
         if id != inspected.id {
             return Err(ProjectError::Changed {
@@ -267,7 +268,7 @@ impl ProjectDir {
             id,
             created,
             migrated,
-            root_dir: inspected.root_dir,
+            root_dir,
             store_dir: inspected.store_dir,
         };
         self.validate_acquired(&acquired)?;
@@ -422,7 +423,7 @@ pub struct Acquired {
     /// Schema versions before and after.
     pub migrated: Migrated,
     /// The project-root inode paired with `store_dir`.
-    root_dir: File,
+    root_dir: Arc<File>,
     /// The store inode held across destructive maintenance.
     store_dir: File,
 }
@@ -658,9 +659,16 @@ fn io_error(path: &Path, source: io::Error) -> ProjectError {
     }
 }
 
-fn lock_namespace(root: &File, path: &Path) -> Result<(), ProjectError> {
+fn lock_namespace(
+    lock: EngineLock,
+    root: File,
+    path: &Path,
+) -> Result<(EngineLock, Arc<File>), ProjectError> {
     match root.try_lock() {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            let root = Arc::new(root);
+            Ok((lock.with_locked_root(Arc::clone(&root)), root))
+        }
         Err(TryLockError::WouldBlock) => Err(ProjectError::Changed {
             path: path.to_owned(),
         }),
@@ -979,6 +987,31 @@ mod tests {
         assert!(err.to_string().contains("instance one"));
         drop(first);
         dir.acquire("two").expect("after release");
+    }
+
+    #[test]
+    fn dropping_the_engines_lock_releases_the_project_with_its_root_still_open() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path());
+        let acquired = dir.acquire("engine").expect("initial acquisition");
+        // The engine moves just the lock into its control state. The
+        // acquired root handle can still be open when control is dropped.
+        let engine_lock = acquired.lock;
+        let namespace_probe = open_directory(dir.root()).expect("open root");
+        assert!(matches!(
+            namespace_probe.try_lock(),
+            Err(TryLockError::WouldBlock)
+        ));
+        drop(engine_lock);
+        assert_eq!(
+            EngineLock::holder(&dir.lock_path()).expect("check engine"),
+            None
+        );
+        let next = dir
+            .acquire("writer")
+            .expect("project is available after the engine releases its lock");
+        assert_eq!(next.id, acquired.id);
+        assert!(same_directory(&acquired.root_dir, dir.root()).expect("original root still open"));
     }
 
     #[test]

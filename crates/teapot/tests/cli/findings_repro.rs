@@ -689,13 +689,16 @@ impl Bed {
         assert_eq!(exit, 0, "{value:#}");
     }
 
-    fn stop(&self) {
-        let _ = self.run(&["proxy", "stop", "--timeout", "10"]);
+    fn stop(&self) -> Output {
+        self.run(&["proxy", "stop", "--timeout", "10", "--json"])
     }
 
     /// Stops the engine, writes the store, starts the engine again.
     fn plant<R>(&self, f: impl FnOnce(&mut Connection) -> R) -> R {
-        self.stop();
+        let out = self.stop();
+        assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+        let value = json_of(&out);
+        assert_eq!(value["proxy"]["stopped"], true, "{value:#}");
         let r = seed_conn(&self.project(), f);
         self.start();
         r
@@ -819,7 +822,7 @@ impl Drop for Bed {
         for issue in left {
             self.fix(issue, false);
         }
-        self.stop();
+        let _ = self.stop();
     }
 }
 
