@@ -7,5 +7,6 @@ name. `teapot guide authz` compares responses across identities and anonymous
 access. Review differences before treating them as authorization defects.
 
 `teapot guide crawl` covers HTTP and browser discovery, scope and budgets.
-Browser crawl uses cookies for authentication and does not re-login. Captured
-traffic builds a site map and parameter inventory; see `teapot guide sitemap`.
+Browser crawl uses session cookies or origin-bound session headers and stops
+when the session logs out. Captured traffic builds a site map and parameter
+inventory. See `teapot guide sitemap`.
