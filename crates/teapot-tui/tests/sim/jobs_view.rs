@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use teapot_api::commands::crawl::{CrawlAuth, CrawlCut, CrawlReport, CrawlSettings, ReasonCount};
 use teapot_api::commands::findings::SeverityCounts;
 use teapot_api::commands::flows::FlowRow;
-use teapot_api::commands::flows_race::{FlowRaced, RaceGroup};
+use teapot_api::commands::flows_race::{FlowRaced, RaceFinding, RaceGroup};
 use teapot_api::commands::fuzz::{
     FuzzPosition, FuzzReport, FuzzResults, FuzzRow, FuzzSort, StatusCount,
 };
@@ -1295,7 +1295,9 @@ fn a_race_shows_the_grouped_table_of_the_reply_this_session_ran() {
     fake.with(|e| {
         e.races.insert(6, race_reply(6));
     });
-    let (mut sim, _feed) = app(&fake);
+    let (mut sim, feed) = app(&fake);
+    feed.commit(vec![flow_row(104)]);
+    sim.event(&Event::Dirty);
     // Another race (job 6), run from the `:` line of this session.
     sim.key(Key::char(':'));
     sim.type_text("flows race 40 --once --yes");
@@ -1309,13 +1311,33 @@ fn a_race_shows_the_grouped_table_of_the_reply_this_session_ran() {
     let small = sim.screen(SMALL.0, SMALL.1);
     let words = flat(&sim.screen(LARGE.0, LARGE.1));
     for needle in [
-        "POST /coupon/redeem on https://shop.test:443 · 20 requests · released",
+        "POST /coupon/redeem on https://shop.test:443 · 20 requests",
         "3 counted as success (2xx) · --once: more than one is a finding",
-        "3 answered 200 31 success 101, 102, 103",
-        "17 answered 409 18 104, 105",
+        "HTTP/1 last bytes released 20",
+        "5 result rows",
+        "3 answered 200 31 yes 101",
+        "17 answered 409 18 no 104",
     ] {
         assert!(words.contains(needle), "{needle}: {words}");
     }
+    assert_snapshot("jobs_race_160x48", &sim.screen(LARGE.0, LARGE.1));
+    key(&mut sim, KeyCode::Tab);
+    sim.key(Key::char('l'));
+    sim.key(Key::char('j'));
+    assert_eq!(
+        sim.model().jobs().race_selected(),
+        GridPos { row: 1, col: 1 }
+    );
+    let screen = sim.screen(LARGE.0, LARGE.1);
+    let (x, y) = screen.find("104").expect("second group flow");
+    sim.click(x, y);
+    assert_eq!(
+        sim.model().jobs().race_selected(),
+        GridPos { row: 3, col: 5 }
+    );
+    key(&mut sim, KeyCode::Enter);
+    assert_eq!(sim.model().shell().view(), View::Flows);
+    sim.key(Key::char('7'));
     // A race this session did not run shows its row and says why.
     fake.with(|e| {
         e.jobs
@@ -1329,6 +1351,311 @@ fn a_race_shows_the_grouped_table_of_the_reply_this_session_ran() {
         "{words}"
     );
     assert_snapshot("jobs_race_80x24", &small);
+}
+
+#[test]
+fn race_http2_and_empty_results_are_reported() {
+    let fake = Fake::default();
+    shop(&fake);
+    fake.with(|e| {
+        let mut race = race_reply(6);
+        race.protocol = "http2-single-packet".to_owned();
+        race.final_frames_in_one_write = 18;
+        race.release_ambiguous = 2;
+        race.release_bytes_written = None;
+        race.release_bytes_attempted = 180;
+        race.groups.clear();
+        e.races.insert(6, race);
+    });
+    let (mut sim, _feed) = app(&fake);
+    sim.key(Key::char(':'));
+    sim.type_text("flows race 40 --http2 --yes");
+    key(&mut sim, KeyCode::Enter);
+    key(&mut sim, KeyCode::Esc);
+    sim.event(&Event::Tick);
+    sim.key(Key::char('7'));
+    sim.event(&Event::Tick);
+    select(&mut sim, 6);
+    let screen = sim.screen(LARGE.0, LARGE.1);
+    let words = flat(&screen);
+    assert!(
+        words.contains("HTTP/2 terminal frames in one write 18"),
+        "{words}"
+    );
+    assert!(words.contains("ambiguous 2"), "{words}");
+    assert!(words.contains("No grouped answers"), "{words}");
+    assert!(!words.contains("last bytes"), "{words}");
+    assert_snapshot("jobs_race_http2_empty_160x48", &screen);
+    let small = sim.screen(SMALL.0, SMALL.1);
+    assert!(flat(&small).contains("HTTP/2 terminal frames in one write 18"));
+    assert_snapshot("jobs_race_http2_empty_80x24", &small);
+}
+
+#[test]
+fn narrow_race_summary_scrolls_to_release_success_and_finding_without_losing_grid() {
+    let fake = Fake::default();
+    shop(&fake);
+    fake.with(|e| {
+        let mut race = race_reply(6);
+        race.protocol = "http2-single-packet".to_owned();
+        race.path = format!("/{}", "long-path-segment/".repeat(5));
+        race.host = format!("https://{}.test:443", "long-host".repeat(5));
+        race.final_frames_in_one_write = 18;
+        race.release_ambiguous = 2;
+        race.release_bytes_attempted = 180;
+        race.finding = Some(RaceFinding {
+            id: 73,
+            new: true,
+            check: "race.condition".to_owned(),
+        });
+        e.races.insert(6, race);
+    });
+    let (mut sim, _feed) = app(&fake);
+    sim.key(Key::char(':'));
+    sim.type_text("flows race 40 --http2 --once --yes");
+    key(&mut sim, KeyCode::Enter);
+    key(&mut sim, KeyCode::Esc);
+    sim.event(&Event::Tick);
+    sim.key(Key::char('7'));
+    sim.event(&Event::Tick);
+    select(&mut sim, 6);
+    key(&mut sim, KeyCode::Tab);
+    sim.key(Key::char('j'));
+    let mut seen = String::new();
+    for _ in 0..20 {
+        let screen = sim.screen(SMALL.0, SMALL.1);
+        let text = flat(&screen);
+        assert!(
+            text.contains("5 result rows"),
+            "grid remains visible: {text}"
+        );
+        seen.push_str(&text);
+        sim.key(Key::char(']'));
+    }
+    for fact in [
+        "HTTP/2 terminal frames in one write 18",
+        "ambiguous 2",
+        "3 counted as success",
+        "--once: more than one is a finding",
+        "finding #73",
+        "teapot findings show 73",
+    ] {
+        assert!(seen.contains(fact), "missing {fact}: {seen}");
+    }
+    assert_eq!(sim.model().jobs().race_selected().row, 1);
+    let screen = sim.screen(SMALL.0, SMALL.1);
+    let (x, y) = screen.find("Summary").expect("summary control");
+    sim.event(&Event::Mouse(Mouse::new(MouseKind::ScrollUp, x, y)));
+    let previous = flat(&sim.screen(SMALL.0, SMALL.1));
+    sim.key(Key::char('['));
+    assert_ne!(flat(&sim.screen(SMALL.0, SMALL.1)), previous);
+}
+
+#[test]
+fn refreshed_job_list_resets_race_selection_before_opening_the_new_flow() {
+    let fake = Fake::default();
+    shop(&fake);
+    fake.with(|e| {
+        e.races.insert(6, race_reply(6));
+    });
+    let (mut sim, feed) = app(&fake);
+    feed.commit(vec![flow_row(40)]);
+    sim.event(&Event::Dirty);
+    sim.key(Key::char(':'));
+    sim.type_text("flows race 40 --yes");
+    key(&mut sim, KeyCode::Enter);
+    key(&mut sim, KeyCode::Esc);
+    sim.event(&Event::Tick);
+    fake.with(|e| {
+        e.races.clear();
+        let mut shorter = race_reply(5);
+        shorter.groups.truncate(1);
+        shorter.groups[0].flows = vec![40];
+        e.races.insert(5, shorter);
+        e.jobs
+            .iter_mut()
+            .find(|job| job.id == 5)
+            .expect("job 5")
+            .kind = "race".to_owned();
+    });
+    sim.key(Key::char(':'));
+    sim.type_text("flows race 40 --yes");
+    key(&mut sim, KeyCode::Enter);
+    key(&mut sim, KeyCode::Esc);
+    sim.event(&Event::Tick);
+    assert_eq!(sim.model().jobs().races_held(), 2);
+    sim.key(Key::char('7'));
+    sim.event(&Event::Tick);
+    select(&mut sim, 6);
+    key(&mut sim, KeyCode::Tab);
+    sim.key(Key::char('G'));
+    sim.key(Key::char('l'));
+    assert_eq!(
+        sim.model().jobs().race_selected(),
+        GridPos { row: 4, col: 1 }
+    );
+    fake.with(|e| e.jobs.retain(|job| job.id != 6));
+    tick(&mut sim);
+    assert_eq!(sim.model().jobs().selected_id(), Some(5));
+    assert_eq!(sim.model().jobs().race_selected(), GridPos::default());
+    let screen = sim.screen(SMALL.0, SMALL.1);
+    assert!(flat(&screen).contains("40"));
+    key(&mut sim, KeyCode::Enter);
+    assert_eq!(sim.model().shell().view(), View::Flows);
+    assert_eq!(sim.model().selected_flow(), Some(40));
+}
+
+#[test]
+fn race_result_grid_bounds_large_results_and_handles_a_missing_flow() {
+    let fake = Fake::default();
+    shop(&fake);
+    fake.with(|e| {
+        let mut race = race_reply(6);
+        race.groups = vec![
+            RaceGroup {
+                state: "failed".to_owned(),
+                status: None,
+                length: None,
+                success: false,
+                count: 1,
+                flows: vec![],
+            },
+            RaceGroup {
+                state: "answered".to_owned(),
+                status: Some(200),
+                length: Some(5),
+                success: true,
+                count: 150,
+                flows: (1000..1150).collect(),
+            },
+        ];
+        e.races.insert(6, race);
+    });
+    let (mut sim, _feed) = app(&fake);
+    sim.key(Key::char(':'));
+    sim.type_text("flows race 40 --yes");
+    key(&mut sim, KeyCode::Enter);
+    key(&mut sim, KeyCode::Esc);
+    sim.event(&Event::Tick);
+    sim.key(Key::char('7'));
+    sim.event(&Event::Tick);
+    select(&mut sim, 6);
+    let screen = sim.screen(SMALL.0, SMALL.1);
+    assert!(flat(&screen).contains("first 100 result rows"));
+    key(&mut sim, KeyCode::Tab);
+    key(&mut sim, KeyCode::Enter);
+    assert!(status(&sim).contains("no flow"));
+    sim.key(Key::char('G'));
+    assert_eq!(sim.model().jobs().race_selected().row, 99);
+    assert_snapshot("jobs_race_large_80x24", &sim.screen(SMALL.0, SMALL.1));
+}
+
+// Exercise the actual Jobs view through the native terminal input and hit map.
+struct RacePty(App);
+
+impl teapot_tui::render_backend::Model for RacePty {
+    type Msg = teapot_tui::app::Msg;
+
+    fn init(&mut self) -> teapot_tui::render_backend::Cmd<Self::Msg> {
+        teapot_tui::render_backend::Model::init(&mut self.0)
+    }
+
+    fn update(&mut self, msg: Self::Msg) -> teapot_tui::render_backend::Cmd<Self::Msg> {
+        teapot_tui::render_backend::Model::update(&mut self.0, msg)
+    }
+
+    fn view(&self, surface: &mut teapot_tui::render_backend::Surface<'_, '_>) {
+        teapot_tui::render_backend::Model::view(&self.0, surface);
+        let pos = self.0.jobs().race_selected();
+        surface.print(
+            0,
+            u16::try_from(pos.row).unwrap_or(0),
+            &format!("race-pty-{}-{}", pos.row, pos.col),
+            teapot_tui::render_backend::Style::default(),
+        );
+    }
+}
+
+#[test]
+fn race_pty_child() {
+    if std::env::var_os("TEAPOT_RACE_PTY").is_none() {
+        return;
+    }
+    let fake = Fake::default();
+    shop(&fake);
+    fake.with(|e| {
+        e.races.insert(6, race_reply(6));
+    });
+    let (mut sim, _feed) = app(&fake);
+    sim.key(Key::char(':'));
+    sim.type_text("flows race 40 --yes");
+    key(&mut sim, KeyCode::Enter);
+    key(&mut sim, KeyCode::Esc);
+    sim.event(&Event::Tick);
+    sim.key(Key::char('7'));
+    sim.event(&Event::Tick);
+    select(&mut sim, 6);
+    let app = std::mem::replace(sim.model_mut(), App::new(LogBuffer::default()));
+    teapot_tui::render_backend::run(RacePty(app)).expect("run race view on pty");
+}
+
+#[test]
+fn race_grid_accepts_keyboard_and_mouse_on_a_pty() {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Instant;
+    for (width, height, click) in [(80, 24, "64;18"), (160, 48, "151;17")] {
+        let exe = std::env::current_exe().expect("test executable");
+        let inner = format!(
+            "stty cols {width} rows {height}; {} --exact jobs_view::race_pty_child --nocapture --test-threads=1",
+            exe.display()
+        );
+        let mut child = Command::new("script")
+            .args(["-qec", &inner, "/dev/null"])
+            .env("TEAPOT_RACE_PTY", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("script");
+        let mut input = child.stdin.take().expect("stdin");
+        let mut output = child.stdout.take().expect("stdout");
+        let (tx, rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut buf = [0; 4096];
+            while let Ok(n) = output.read(&mut buf) {
+                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut seen = String::new();
+        let mut stage = 0;
+        while Instant::now() < deadline {
+            if let Ok(bytes) = rx.recv_timeout(Duration::from_millis(100)) {
+                seen.push_str(&String::from_utf8_lossy(&bytes));
+            }
+            if stage == 0 && seen.contains("race-pty-0-0") {
+                input.write_all(b"\tjl").expect("keyboard");
+                input.flush().expect("flush");
+                stage = 1;
+            } else if stage == 1 && seen.contains("race-pty-1-1") {
+                write!(input, "\x1b[<0;{click}M\x1b[<0;{click}m").expect("mouse");
+                input.flush().expect("flush");
+                stage = 2;
+            } else if stage == 2 && seen.contains("race-pty-3-5") {
+                stage = 3;
+                break;
+            }
+        }
+        drop(input);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = reader.join();
+        assert_eq!(stage, 3, "{width} columns: {seen:?}");
+    }
 }
 
 #[test]

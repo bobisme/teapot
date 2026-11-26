@@ -1,0 +1,24 @@
+ teapot shop  proxy :8080  intercept -
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
+ 6 jobs · 2 running · every state · newest first
+ #9     fuzz          running       [........]    40/500 ref 0 blk 0  1m05s
+ #8     scan          running       [#.......]  143/1000 ref 3 blk 2  1m05s
+ #7     crawl         completed     [#.......]    89/500 ref 14 blk 0  1m05s
+ #6     race          completed                       20 ref 0 blk 0  1m05s
+▸Detail
+ Summary 1-3/4 · [ ] or wheel scroll
+ #6 race · completed
+ POST /coupon/redeem on https://shop.test:443 · 20 requests · released
+ HTTP/1 last bytes released 20 · spread 1200 ns · other traffic while held 0
+ first 100 result rows · Enter opens flow
+row     count  state            status  length    success  flow
+95      150    answered         200     5         yes      1093
+96      150    answered         200     5         yes      1094
+97      150    answered         200     5         yes      1095
+98      150    answered         200     5         yes      1096
+99      150    answered         200     5         yes      1097
+100     150    answered         200     5         yes      1098
+x stop · Tab pane · [ ] summary · Enter/o flow · f running · Ctrl-R reread
+
+ This race result has no flow
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  h column  Left column  ? help

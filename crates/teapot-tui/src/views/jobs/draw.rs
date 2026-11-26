@@ -12,7 +12,9 @@ use teapot_api::commands::jobs::JobListed;
 use teapot_api::commands::scan::ScanReport;
 
 use super::load::Detail;
-use super::{COLUMNS, JobsView, LIST_PANE, LIST_ROW, ListLine, MAX_ENDPOINTS, Pane, live};
+use super::{
+    COLUMNS, JobsView, LIST_PANE, LIST_ROW, ListLine, MAX_ENDPOINTS, Pane, RACE_COLUMNS, live,
+};
 use crate::app::App;
 use crate::render_backend::grid::{GridCell, GridColumn, GridSpec, fit};
 use crate::render_backend::{Line, Rect, Role, Span, Surface};
@@ -488,7 +490,6 @@ fn fuzz_lines(r: &FuzzReport, lines: &mut Vec<DLine>) {
 
 /// The race's grouped table, from the reply of the `flows race` that ran it.
 fn race_lines(r: &FlowRaced, lines: &mut Vec<DLine>) {
-    section(lines, "Race");
     lines.push(DLine::new(
         format!(
             "{} {} on {} · {} requests · {}",
@@ -500,14 +501,29 @@ fn race_lines(r: &FlowRaced, lines: &mut Vec<DLine>) {
         ),
         Role::Text,
     ));
-    lines.push(DLine::new(
-        format!(
-            "last bytes released {} · spread {} · other traffic to the host while held {}",
+    let release = match r.protocol.as_str() {
+        "http1-last-byte" => format!(
+            "HTTP/1 last bytes released {} · spread {}",
             r.released,
             r.release_spread_ns
-                .map_or_else(|| "-".to_owned(), |ns| format!("{ns} ns")),
-            r.relayed_during
+                .map_or_else(|| "-".to_owned(), |ns| format!("{ns} ns"))
         ),
+        "http2-single-packet" => format!(
+            "HTTP/2 terminal frames in one write {} · ambiguous {} · bytes {}/{}",
+            r.final_frames_in_one_write,
+            r.release_ambiguous,
+            r.release_bytes_written
+                .map_or_else(|| "unknown".to_owned(), |n| n.to_string()),
+            r.release_bytes_attempted
+        ),
+        _ => format!(
+            "protocol {} · released {}",
+            words(&r.protocol, 40),
+            r.released
+        ),
+    };
+    lines.push(DLine::new(
+        format!("{release} · other traffic while held {}", r.relayed_during),
         if r.relayed_during > 0 {
             Role::Warning
         } else {
@@ -540,30 +556,6 @@ fn race_lines(r: &FlowRaced, lines: &mut Vec<DLine>) {
                 f.id
             ),
             Role::Error,
-        ));
-    }
-    section(lines, "How the answers ended (the largest group last)");
-    lines.push(DLine::new(
-        format!(
-            "  {:>5}  {:<15} {:>6} {:>9}  {}",
-            "count", "state", "status", "length", "success / flows"
-        ),
-        Role::Muted,
-    ));
-    for g in &r.groups {
-        let flows: Vec<String> = g.flows.iter().take(6).map(ToString::to_string).collect();
-        let more = if g.flows.len() > 6 { ", …" } else { "" };
-        lines.push(DLine::new(
-            format!(
-                "  {:>5}  {:<15} {:>6} {:>9}  {}{}{more}",
-                g.count,
-                words(&g.state, 15),
-                g.status.map_or_else(|| "-".to_owned(), |s| s.to_string()),
-                g.length.map_or_else(|| "-".to_owned(), |l| l.to_string()),
-                if g.success { "success  " } else { "" },
-                flows.join(", "),
-            ),
-            if g.success { Role::Warning } else { Role::Text },
         ));
     }
 }
@@ -764,6 +756,15 @@ impl JobsView {
         };
         let width = usize::from(body.width);
         let mut lines = self.detail_lines(job);
+        if job.kind == "race" && self.selected_race().is_some() {
+            if lines.len() > 4 {
+                let rest = lines.split_off(4);
+                lines.truncate(1);
+                lines.extend(rest);
+            }
+            self.draw_race(surface, body, &flowed(lines, width));
+            return;
+        }
         if job.kind == "fuzz" {
             // The grid wants the room: what the run varies and how it came
             // out come first, then the budget lines (the list row has them
@@ -789,6 +790,118 @@ impl JobsView {
             .min(lines.len().saturating_sub(fits));
         self.detail_scroll.set(offset);
         draw_lines(surface, body, &lines[offset..], width);
+    }
+
+    fn draw_race_summary(&self, surface: &mut Surface<'_, '_>, body: Rect, lines: &[DLine]) -> u16 {
+        let height = usize::from(body.height);
+        let room = height
+            .saturating_sub(8)
+            .max(2)
+            .min(height.saturating_sub(2))
+            .min(lines.len().saturating_add(1));
+        let visible = room.saturating_sub(1);
+        let offset = self
+            .detail_scroll
+            .get()
+            .min(lines.len().saturating_sub(visible));
+        self.detail_scroll.set(offset);
+        if room > 0 {
+            let end = (offset + visible).min(lines.len());
+            muted(
+                surface,
+                body.row(0),
+                &format!(
+                    " Summary {}-{end}/{} · [ ] or wheel scroll",
+                    if end == 0 { 0 } else { offset + 1 },
+                    lines.len()
+                ),
+                Role::Header,
+            );
+            let summary = Rect::new(
+                body.x,
+                body.y + 1,
+                body.width,
+                u16::try_from(visible).unwrap_or(0),
+            );
+            draw_lines(
+                surface,
+                summary,
+                &lines[offset..end],
+                usize::from(body.width),
+            );
+            surface.record_hit(
+                Rect::new(body.x, body.y, body.width, u16::try_from(room).unwrap_or(0)),
+                super::RACE_SUMMARY,
+                0,
+            );
+        }
+        u16::try_from(room).unwrap_or(0)
+    }
+
+    fn draw_race(&self, surface: &mut Surface<'_, '_>, body: Rect, lines: &[DLine]) {
+        let used = self.draw_race_summary(surface, body, lines);
+        let area = Rect::new(
+            body.x,
+            body.y + used,
+            body.width,
+            body.height.saturating_sub(used),
+        );
+        if area.height < 2 {
+            return;
+        }
+        let rows = self.race_rows();
+        let truncated = self.selected_race().is_some_and(|race| {
+            race.groups
+                .iter()
+                .take(super::MAX_RACE_ROWS + 1)
+                .fold(0usize, |n, group| {
+                    n.saturating_add(group.flows.len().max(1))
+                })
+                > super::MAX_RACE_ROWS
+        });
+        muted(
+            surface,
+            area.row(0),
+            &format!(
+                " {}{rows} result rows · Enter opens flow",
+                if truncated { "first " } else { "" }
+            ),
+            Role::Header,
+        );
+        if rows == 0 {
+            muted(surface, area.row(1), " No grouped answers.", Role::Muted);
+            return;
+        }
+        let columns: Vec<_> = RACE_COLUMNS
+            .iter()
+            .map(|(name, width)| GridColumn::new(*name, *width))
+            .collect();
+        let spec = GridSpec {
+            corner: "row",
+            row_header_width: 7,
+            columns: &columns,
+            rows,
+        };
+        self.race_grid.draw(
+            surface,
+            Rect::new(area.x, area.y + 1, area.width, area.height - 1),
+            &spec,
+            |r| Cow::Owned((r + 1).to_string()),
+            |r, c| {
+                let Some((g, flow)) = self.race_row(r) else {
+                    return GridCell::new("", Role::Muted);
+                };
+                let text = match c {
+                    0 => g.count.to_string(),
+                    1 => g.state.chars().take(super::MAX_CELL_CHARS).collect(),
+                    2 => g.status.map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                    3 => g.length.map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                    4 => if g.success { "yes" } else { "no" }.to_owned(),
+                    _ => flow.map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                };
+                GridCell::new(text, if g.success { Role::Warning } else { Role::Text })
+            },
+        );
     }
 
     /// The fuzz job: its summary above, the result grid below.
@@ -928,7 +1041,11 @@ impl JobsView {
             self.draw_list(surface, list);
             self.draw_detail(surface, detail);
         }
-        let hint = "x stop · Tab pane · s sort · m matched · o flow · f running · Ctrl-R reread";
+        let hint = if self.selected_race().is_some() {
+            "x stop · Tab pane · [ ] summary · Enter/o flow · f running · Ctrl-R reread"
+        } else {
+            "x stop · Tab pane · s sort · m matched · o flow · f running · Ctrl-R reread"
+        };
         muted(surface, area.row(area.height - 1), hint, Role::Muted);
     }
 }
