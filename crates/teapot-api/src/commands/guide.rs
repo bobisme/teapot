@@ -486,9 +486,13 @@ pub const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "limits",
-        title: "Keep testing inside an engagement",
+        title: "Supported platforms, known limits and engagement controls",
         summary: "attach a pass, pin names, check what a target would be allowed",
         steps: &[
+            step(
+                "Check your build's target and features. Supported platforms, browser qualification, protocol limits and workarounds are in the repository's docs/limits.md",
+                "teapot version --json",
+            ),
             step(
                 "Attach the engagement's pass file",
                 "teapot pass attach engagement.pass.toml",

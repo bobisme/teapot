@@ -2,31 +2,34 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: text
 ---
-Keep testing inside an engagement
+Supported platforms, known limits and engagement controls
 
-1. Attach the engagement's pass file
+1. Check your build's target and features. Supported platforms, browser qualification, protocol limits and workarounds are in the repository's docs/limits.md
+   teapot version --json
+
+2. Attach the engagement's pass file
    teapot pass attach engagement.pass.toml
 
-2. How teapot applies it
+3. How teapot applies it
    teapot pass show
 
-3. Would this target be allowed, and why not
+4. Would this target be allowed, and why not
    teapot pass check app.example.test:443
 
-4. Names the pass lists that could be pinned
+5. Names the pass lists that could be pinned
    teapot hosts suggest
 
-5. Pin a name to the address the pass allows
+6. Pin a name to the address the pass allows
    teapot hosts add app.example.test=192.0.2.10
 
-6. What is pinned
+7. What is pinned
    teapot hosts list
 
-7. Unpin it
+8. Unpin it
    teapot hosts remove app.example.test
 
-8. Start the engine under the pass, with its policy locked
+9. Start the engine under the pass, with its policy locked
    teapot proxy start --pass engagement.pass.toml --enforce --detach
 
-9. Detach the pass (refused while the policy is locked)
+10. Detach the pass (refused while the policy is locked)
    teapot pass detach --yes
