@@ -27,6 +27,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -89,6 +90,7 @@ pub struct EngineLock {
     path: PathBuf,
     holder: Holder,
     previous: Option<Holder>,
+    locked_root: Option<Arc<File>>,
 }
 
 impl EngineLock {
@@ -177,7 +179,15 @@ impl EngineLock {
             path: path.to_owned(),
             holder,
             previous,
+            locked_root: None,
         })
+    }
+
+    /// Keeps the acquired project's root flock with the engine lock even
+    /// when the caller takes only this field from `Acquired`.
+    pub(crate) fn with_locked_root(mut self, root: Arc<File>) -> Self {
+        self.locked_root = Some(root);
+        self
     }
 
     /// Reads who holds the lock at `path`, without taking it: `None` when
@@ -294,8 +304,13 @@ impl EngineLock {
 
 impl Drop for EngineLock {
     fn drop(&mut self) {
-        // A clean shutdown empties the file, so the next engine's `previous`
-        // is `None`. Closing the file releases the lock.
+        // Stop waiters watch the engine lock and can start a new acquisition
+        // as soon as its holder record is cleared. Release the namespace
+        // first, even if another descriptor still pins the root inode.
+        if let Some(root) = &self.locked_root {
+            let _ = root.unlock();
+        }
+        // A clean shutdown leaves the next engine's `previous` empty.
         let _ = self.file.set_len(0);
         let _ = self.file.unlock();
     }
