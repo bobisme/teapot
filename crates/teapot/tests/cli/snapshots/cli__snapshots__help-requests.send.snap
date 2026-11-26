@@ -33,8 +33,14 @@ Options:
                                    own ledger debit under a reference derived from REF instead of
                                    coming from the shared block, so the lookup can show what the send
                                    was charged; it counts against the same ceiling. A CSRF source fetch
-                                   or a login's steps the session makes are charged to the shared
-                                   block, not to REF.
+                                   is charged to this send. Login steps stay shared unless `--run` is
+                                   used; then the login-turn winner is a separate job member of the run.
+      --run <RUN>                  Group this referenced send with other referenced sends and jobs.
+                                   The name uses the same 1-to-128-byte grammar as `--ref`. Runs have
+                                   no close operation: `teapot runs show RUN` reports the current
+                                   durable membership snapshot, and is established only when every
+                                   current member is final and individually established. Requires
+                                   `--ref` and is not a secret.
       --session <NAME|anon|none>   `NAME`: send as that session. `anon`: send with no credentials
                                    (Cookie, Authorization and every session's extra header names are
                                    removed). `none`: no session, overriding the project default.
@@ -80,7 +86,7 @@ Sessions:
 --session NAME sends the request as that session: its cookies, and its headers only to the origins it names. `--session anon` sends with NO credentials: Cookie, Authorization and every extra header name any session declares are removed. `--session none` sends no session at all. Without --session the project default (`teapot sessions use`) applies, then none: PASS --session EXPLICITLY, so the result does not depend on what the project default is. The result names the session used and where the choice came from (`session.source`: flag, default, none) and the names of headers the origin rule kept off (`withheld`; never a value). A paused session exits 4 (session-paused), an unknown one exits 1 (no-such-session).
 
 References (for a caller that must learn what happened if the reply is lost):
---ref REF names the send with a reference of your own: 1 to 128 bytes of A-Z a-z 0-9 . _ : -, unique in the project. It is recorded in the project before anything is admitted or dialled, with each step as it happens (refused, dispatching, then completed or failed with every hop's flow). A session with a CSRF source may fetch its token before the send is admitted; a crash there reads uncertain with the dial not started. A second send with the same reference is refused before it is admitted (exit 4, `ref-in-use`) and sends nothing, so a retry under one reference never sends twice. If the reply is lost, `teapot requests lookup REF` says what became of it, also after an engine restart or with the engine stopped: recover with the lookup, never by sending again. Each flow the send records is tagged `send-ref:REF`. The reference is not a secret: the audit log keeps it as typed. `--dry-run` records nothing and does not use the reference.
+--ref REF names the send with a reference of your own: 1 to 128 bytes of A-Z a-z 0-9 . _ : -, unique in the project. It is recorded in the project before anything is admitted or dialled, with each step as it happens (refused, dispatching, then completed or failed with every hop's flow). A session with a CSRF source may fetch its token before the send is admitted; a crash there reads uncertain with the dial not started. A second send with the same reference is refused before it is admitted (exit 4, `ref-in-use`) and sends nothing, so a retry under one reference never sends twice. If the reply is lost, `teapot requests lookup REF` says what became of it, also after an engine restart or with the engine stopped: recover with the lookup, never by sending again. Each flow the send records is tagged `send-ref:REF`. The reference is not a secret: the audit log keeps it as typed. `--run RUN` groups this send with other durable referenced work and requires --ref; `runs show RUN --json` returns the current membership and receipt-backed aggregate. Runs have no close operation, so later members change later snapshots. A CSRF source fetch is charged to this send. If this standalone send wins an automatic login turn under --run, the login is a separate deterministic job member of the run; waiters do not share its cost. Without --run, login steps keep their existing shared accounting. `--dry-run` records nothing and does not use the reference.
 
 Examples:
   # A GET
@@ -103,6 +109,9 @@ Examples:
 
   # With a reference of your own, to look it up if the reply is lost
   teapot requests send POST https://app.example.test/api/items --body '{"qty":1}' --ref order-7
+
+  # Group referenced work for one aggregate lookup
+  teapot requests send GET https://app.example.test/health --ref health-1 --run nightly-2026-11-25
 
 Agent workflow:
   # Put the target in scope (an empty scope refuses it)

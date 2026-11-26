@@ -62,7 +62,9 @@ its fixtures. The module files stay under `lab-tests/`.
 4. **Schema.** bn-24ce adds version 9. Coordinate additions with the lead.
    bn-208i uses a separate version 10 migration so existing version 9
    projects can upgrade without changing their original schema contract.
-   Keep the version 8 and version 9 migration regressions.
+   bn-u4h5 appends version 11 for run grouping so deployed version 10
+   projects upgrade without editing either historical migration. Keep the
+   version 8, version 9 and version 10 migration regressions.
 5. **Sending.** Scan, fuzz, race, minimise, active checks and repro verification
    use `ctx.sessions` and, inside a job, `JobRef::admit` before sending.
    Preserve the existing per-host and global limits. Refused sends cost no
@@ -156,6 +158,7 @@ testbed/endpoints/app/demo.rs           bn-3pxi
 testbed/server/h2.rs                    bn-3t5d
 crates/teapot-impersonate/src/lib.rs     bn-e95q (inactive, empty default feature set)
 crates/teapot-store/tests/schema_m6.rs  bn-24ce
+crates/teapot-store/tests/schema_v11.rs bn-u4h5
 ```
 
 The lab harness declares `h2_{driver,client,upstream,translation,replay,race}`,
@@ -191,13 +194,17 @@ declared changes to existing commands. Prefer the new surface entries for
 M6 additions and maintain existing M5 rows when an existing contract
 changes. No warning suppressions were added for the placeholders.
 
-## Schema v9 and shared types
+## Schema history and shared types
 
 `schema_m5.rs` pins migration 8 in the catalog and exercises a v7 project
 migrating to the current schema. The current-version assertion lives in
-`version_nine_is_the_one_m6_migration` in `crates/teapot-store/tests/schema_m6.rs`.
-That test file also covers the direct upgrade from a populated v8 project
-and the integrity checks used by `projects verify`.
+`version_nine_keeps_the_original_m6_migration` in
+`crates/teapot-store/tests/schema_m6.rs`. That test file also covers the
+direct upgrade from a populated v8 project and the integrity checks used by
+`projects verify`. bn-208i owns the append-only version 10 header-index
+migration. bn-u4h5 owns the append-only version 11 run-group migration and
+its populated v10-to-v11, rollback/retry, idempotence and fresh-schema
+regressions in `schema_v11.rs`; neither changes the version 9 contract.
 
 | Shared contract | Where and who fills it |
 |---|---|
@@ -225,6 +232,7 @@ bn-25os, bn-wru7, bn-pze0 and bn-1hh0 group the work and own no source files.
 |---|---|---|---|---|---|
 | bn-10qc | Layout | This note, declarations, stubs and surface bridge | M5 layout, plan and both spikes | Shared files table below | bn-1vd4, bn-283, bn-32hs, bn-z698 |
 | bn-24ce | Shared types and v9 | `store/sql/v9_m6.sql`, schema test and shared declarations above | v8 and current serialization | Mode parsing, flow/WS store readers and writers, `MIGRATIONS`, status, race and doctor args | bn-10qc |
+| bn-u4h5 | Run grouping and v11 | `store/sql/v11_run_groups.sql`, `store/runs.rs`, `store/tests/schema_v11.rs` | Referenced send/job accounting and v10 schema | Append-only `MIGRATIONS` entry, run command surfaces and accounting tests | bn-6e58, bn-208i |
 
 ### Native HTTP/2
 
@@ -348,7 +356,9 @@ It introduces no schema migration.
 | `store/config/mod.rs` | `SECTIONS` slots reserved for a separate config section if needed | bn-1ym2, bn-2f58, bn-rii2, bn-1mm4, bn-33km |
 | `store/config/proxy.rs` | Mode, H2 limits and negotiation fields; order common key metadata updates | bn-24ce, bn-1ym2, bn-ksw5 |
 | `store/config/challenge.rs` | Settings fields; order common key metadata updates | bn-2m4t, bn-1mm4, bn-33km |
-| `store/schema.rs`, `store/sql/v9_m6.sql` | `MIGRATIONS` and v9 | bn-24ce |
+| `store/sql/v9_m6.sql` | Historical v9 contract | bn-24ce |
+| `store/sql/v10_header_index.sql` | Historical v10 contract | bn-208i |
+| `store/schema.rs`, `store/sql/v11_run_groups.sql`, `store/tests/schema_v11.rs` | Append-only `MIGRATIONS` v11 and v10-to-v11 regressions | bn-u4h5 |
 | `engine/engine.rs` | Context fields/initializers, start-up before/after registry, shutdown before listener cancellation | bn-x7lj, bn-1peh, bn-2f58, bn-rii2, bn-1nh4, bn-1mm9 |
 | `engine/engine.rs` | `health()` live counts | bn-ksw5, bn-1nh4, bn-2f58, bn-1peh, bn-vqs4 |
 | `engine/obs/status.rs` | `HealthSnapshot` fields and defaults | bn-24ce defines them; bn-ksw5, bn-1nh4, bn-2f58, bn-1peh fill live values |

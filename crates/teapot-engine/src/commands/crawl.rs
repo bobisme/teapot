@@ -518,6 +518,9 @@ fn prepare(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Prepared, CommandEr
     if let Some(reference) = &args.job_reference {
         spec = spec.reference(ctx.project_id.to_string(), reference);
     }
+    if let Some(run) = &args.run {
+        spec = spec.run(run);
+    }
     Ok(Prepared {
         stored,
         plan: CrawlPlan {
@@ -1307,7 +1310,14 @@ impl Handler<EngineCtx> for CrawlStart {
         ctx: &EngineCtx,
         args: CrawlStartArgs,
     ) -> impl Future<Output = Result<Reply<CrawlReport>, CommandError>> + Send {
-        start(ctx, args)
+        let checked = teapot_api::commands::requests::check_run_ref(
+            args.run.as_deref(),
+            args.job_reference.as_deref(),
+        );
+        async move {
+            checked?;
+            start(ctx, args).await
+        }
     }
 
     /// bn-slr6 (lead items 6, 7): `--forms all` is level 2; its

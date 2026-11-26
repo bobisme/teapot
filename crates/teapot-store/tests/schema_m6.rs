@@ -24,9 +24,9 @@ fn version_nine_keeps_the_original_m6_migration() {
 }
 
 fn assert_migrated_job_defaults(conn: &Connection) {
-    let row: (Option<String>, Option<String>, Option<String>, String, i64) = conn
+    let row: (Option<String>, Option<String>, Option<String>, String, i64, Option<String>) = conn
         .query_row(
-            "SELECT reference, accounting, pass_path, charges, charge_next FROM jobs WHERE id = 7",
+            "SELECT reference, accounting, pass_path, charges, charge_next, run FROM jobs WHERE id = 7",
             [],
             |row| {
                 Ok((
@@ -35,11 +35,12 @@ fn assert_migrated_job_defaults(conn: &Connection) {
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
         .expect("v8 job");
-    assert_eq!(row, (None, None, None, "[]".to_owned(), 0));
+    assert_eq!(row, (None, None, None, "[]".to_owned(), 0, None));
 }
 
 #[test]
@@ -114,15 +115,32 @@ fn a_populated_v8_project_migrates_under_the_engine_lock_and_verifies() {
     );
     let conn = open_write(&dir, &acquired.lock).expect("write connection checks the schema");
     assert_eq!(schema::version(&conn).expect("version"), LATEST);
-    let state: String = conn
+    let state: (String, Option<String>) = conn
         .query_row(
-            "SELECT state FROM send_refs WHERE ref = 'm5-record'",
+            "SELECT state, run FROM send_refs WHERE ref = 'm5-record'",
             [],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .expect("v8 send reference");
-    assert_eq!(state, "recorded");
+    assert_eq!(state, ("recorded".to_owned(), None));
     assert_migrated_job_defaults(&conn);
+    assert!(
+        conn.execute("UPDATE send_refs SET run = 'bad/run'", [])
+            .is_err(),
+        "run names use the public reference grammar"
+    );
+    conn.execute("UPDATE send_refs SET run = 'legacy-batch'", [])
+        .expect("group legacy send");
+    assert!(
+        conn.execute("UPDATE jobs SET run = 'legacy-batch' WHERE id = 7", [])
+            .is_err(),
+        "a job run requires its durable caller reference"
+    );
+    conn.execute(
+        "UPDATE jobs SET reference = 'legacy-job', run = 'legacy-batch' WHERE id = 7",
+        [],
+    )
+    .expect("group referenced legacy job");
     let flow = FlowReader::open(&dir)
         .expect("reader")
         .get(FlowId(1))

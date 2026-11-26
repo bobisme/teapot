@@ -54,6 +54,7 @@ pub mod proxy;
 pub mod requests;
 pub mod rules;
 pub mod run;
+pub mod runs;
 pub mod scan;
 pub mod schema;
 pub mod scope;
@@ -144,6 +145,8 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of::<requests::RequestsSend>,
     // bn-1gah: requests lookup.
     CommandInfo::of::<requests::RequestsLookup>,
+    // bn-u4h5: current accounting snapshot across referenced work.
+    CommandInfo::of::<runs::RunsShow>,
     // bn-1w9: flows diff.
     CommandInfo::of::<flows_diff::FlowsDiff>,
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
@@ -309,6 +312,32 @@ mod tests {
         let before = names.len();
         names.dedup();
         assert_eq!(before, names.len(), "duplicate command names");
+    }
+
+    /// bn-u4h5: every job command that accepts `--run` also exposes the
+    /// referenced-job key that the shared preflight validates before a dry
+    /// run can return a plan.
+    #[test]
+    fn every_run_capable_job_declares_ref_and_run() {
+        let infos = all().expect("declarations are valid");
+        for name in [
+            "crawl.start",
+            "scan.start",
+            "fuzz.start",
+            "flows.race",
+            "authz.compare",
+        ] {
+            let info = infos
+                .iter()
+                .find(|info| info.name() == name)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            for argument in ["ref", "run"] {
+                let arg = info
+                    .arg(argument)
+                    .unwrap_or_else(|| panic!("{name} must declare {argument}"));
+                assert_eq!(arg.long, argument, "{name} --{argument}");
+            }
+        }
     }
 
     /// bn-37b2: argument names that can carry a header, a cookie, a body, a

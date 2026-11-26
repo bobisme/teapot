@@ -110,6 +110,10 @@ pub struct FlowsRaceArgs {
     /// macro step is its own Hallpass debit, verified with `jobs lookup`.
     #[serde(default, rename = "ref")]
     pub job_reference: Option<String>,
+    /// Group this referenced job in the current `runs show` snapshot.
+    /// Requires `--ref`.
+    #[serde(default)]
+    pub run: Option<String>,
     /// The flow whose request is raced: an id, `@last` or `@-n`. Not with
     /// `--macro`.
     #[serde(default)]
@@ -297,6 +301,7 @@ impl Command for FlowsRace {
     .ascii_text()
     .args(&[
         ArgHint::flag("ref").value_name("REF"),
+        ArgHint::flag("run").value_name("RUN"),
         ArgHint::positional("flow").value_name("FLOW"),
         ArgHint::flag("times").value_name("N"),
         ArgHint::flag("with")

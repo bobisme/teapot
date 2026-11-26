@@ -148,6 +148,21 @@ pub enum Message {
     Raw(Vec<u8>),
 }
 
+/// Durable grouping identity of a standalone referenced send.
+///
+/// It is carried only so an automatic relogin can create its own referenced
+/// job member in the same run. It never changes how the request itself is
+/// admitted or charged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunAttribution {
+    /// Stable project id that namespaces the internal job reference.
+    pub project: String,
+    /// The caller's run grouping key.
+    pub run: String,
+    /// The caller's referenced-send key.
+    pub reference: String,
+}
+
 /// One send, as a command describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Send {
@@ -210,6 +225,10 @@ pub struct Send {
     /// request it writes, the first and every redirect hop. A clone (a
     /// retry after a login) shares it.
     pub units: UnitSource,
+    /// Grouping identity for a standalone `requests send --ref --run`.
+    /// Job sends leave this unset because their login runs nested in the
+    /// existing job member.
+    pub run: Option<RunAttribution>,
 }
 
 /// What a session does to each request a send writes (bn-wef0,
@@ -393,6 +412,7 @@ impl Send {
             session: None,
             resend_if_unknown: false,
             units: UnitSource::Shared,
+            run: None,
         }
     }
 }

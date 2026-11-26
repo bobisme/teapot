@@ -164,6 +164,10 @@ pub struct CrawlStartArgs {
     /// as its own Hallpass debit and can be verified with `jobs lookup`.
     #[serde(default, rename = "ref")]
     pub job_reference: Option<String>,
+    /// Group this referenced job in the current `runs show` snapshot.
+    /// Requires `--ref`.
+    #[serde(default)]
+    pub run: Option<String>,
     /// The URL to start from (`http` or `https`, in scope).
     #[serde(default)]
     pub url: Option<String>,
@@ -734,6 +738,7 @@ impl Command for CrawlStart {
     .ascii_text()
     .args(&[
         ArgHint::flag("ref").value_name("REF"),
+        ArgHint::flag("run").value_name("RUN"),
         ArgHint::positional("url")
                 .redact(Redaction::Url).value_name("URL"),
         ArgHint::flag("from").value_name("FILTER"),

@@ -88,10 +88,18 @@ pub struct RequestsSendArgs {
     /// own ledger debit under a reference derived from REF instead of
     /// coming from the shared block, so the lookup can show what the send
     /// was charged; it counts against the same ceiling. A CSRF source fetch
-    /// or a login's steps the session makes are charged to the shared
-    /// block, not to REF.
+    /// is charged to this send. Login steps stay shared unless `--run` is
+    /// used; then the login-turn winner is a separate job member of the run.
     #[serde(default, rename = "ref")]
     pub reference: Option<String>,
+    /// Group this referenced send with other referenced sends and jobs.
+    /// The name uses the same 1-to-128-byte grammar as `--ref`. Runs have
+    /// no close operation: `teapot runs show RUN` reports the current
+    /// durable membership snapshot, and is established only when every
+    /// current member is final and individually established. Requires
+    /// `--ref` and is not a secret.
+    #[serde(default)]
+    pub run: Option<String>,
 }
 
 /// bn-1gah: the longest reference, in bytes.
@@ -130,6 +138,53 @@ pub fn check_ref(reference: &str) -> Result<(), crate::registry::CommandError> {
         ),
     )
     .with_fix("teapot requests send GET https://app.example.test/health --ref order-7"))
+}
+
+/// `RUN` is a valid caller grouping key, using the reference grammar.
+///
+/// # Errors
+///
+/// Exit 1, reason `invalid-run`.
+pub fn check_run(run: &str) -> Result<(), crate::registry::CommandError> {
+    if (1..=MAX_REF).contains(&run.len())
+        && run
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    {
+        Ok(())
+    } else {
+        Err(crate::registry::CommandError::usage(
+            "invalid-run",
+            "RUN must be 1 to 128 bytes of A-Z a-z 0-9 . _ : -",
+        )
+        .with_fix("pass a stable grouping key such as --run nightly-2026-11-25"))
+    }
+}
+
+/// Validates an optional reference, then that a run is well formed and has
+/// the required reference.
+///
+/// # Errors
+///
+/// Exit 1, reason `invalid-ref`, `invalid-run` or `run-requires-ref`.
+pub fn check_run_ref(
+    run: Option<&str>,
+    reference: Option<&str>,
+) -> Result<(), crate::registry::CommandError> {
+    if let Some(reference) = reference {
+        check_ref(reference)?;
+    }
+    let Some(run) = run else { return Ok(()) };
+    check_run(run)?;
+    if reference.is_some() {
+        Ok(())
+    } else {
+        Err(crate::registry::CommandError::usage(
+            "run-requires-ref",
+            "--run groups durable referenced operations and therefore requires --ref",
+        )
+        .with_fix("add --ref REF, or remove --run"))
+    }
 }
 
 /// One request of a send: the first, or a followed redirect.
@@ -294,7 +349,15 @@ impl Command for RequestsSend {
              of it, also after an engine restart or with the engine stopped: recover \
              with the lookup, never by sending again. Each flow the send records is \
              tagged `send-ref:REF`. The reference is not a secret: the audit log keeps \
-             it as typed. `--dry-run` records nothing and does not use the reference.",
+             it as typed. `--run RUN` groups this send with other durable referenced \
+             work and requires --ref; `runs show RUN --json` returns the current \
+             membership and receipt-backed aggregate. Runs have no close operation, so \
+             later members change later snapshots. A CSRF source fetch is charged to \
+             this send. If this standalone send wins an automatic login turn under \
+             --run, the login is a separate deterministic job member of the run; \
+             waiters do not share its cost. Without --run, login steps keep their \
+             existing shared accounting. `--dry-run` records nothing and does not use \
+             the reference.",
         )
         .mutating()
         .sends()
@@ -322,6 +385,9 @@ impl Command for RequestsSend {
             ArgHint::flag("timeout").value_name("SECS"),
             // bn-1gah: the caller's own opaque key, kept as typed.
             ArgHint::flag("ref").redact(Redaction::Kept).value_name("REF"),
+            ArgHint::flag("run")
+                .redact(Redaction::Kept)
+                .value_name("RUN"),
         ])
         .columns(&[
             "flow",
@@ -358,6 +424,10 @@ impl Command for RequestsSend {
             Example::new(
                 "With a reference of your own, to look it up if the reply is lost",
                 "teapot requests send POST https://app.example.test/api/items --body '{\"qty\":1}' --ref order-7",
+            ),
+            Example::new(
+                "Group referenced work for one aggregate lookup",
+                "teapot requests send GET https://app.example.test/health --ref health-1 --run nightly-2026-11-25",
             ),
         ])
         .workflow(&[
@@ -639,8 +709,9 @@ impl Command for RequestsLookup {
          treat `units.charged` as the send's cost; `why` names what is missing \
          (`no-pass`, `not-metered`, `not-dedicated`, `receipt-error`, \
          `receipt-ambiguous`, `receipt-absent`, `digest-differs`, `charge-differs`, \
-         `record-invalid`, `record-incomplete`) and `message` says it in words. A CSRF source fetch or \
-         a login's steps the session made are not in the accounting.",
+         `record-invalid`, `record-incomplete`) and `message` says it in words. A CSRF source fetch \
+         is in this send's accounting. Login steps are separate: under `--run`, the login-turn \
+         winner is its own job member; without `--run`, login keeps shared accounting.",
     )
     .args(&[ArgHint::positional("ref")
         .redact(Redaction::Kept)
@@ -750,6 +821,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_run_uses_the_reference_grammar_and_requires_a_reference() {
+        check_run_ref(Some("nightly-7"), Some("scan-7")).expect("valid pair");
+        let malformed_ref =
+            check_run_ref(Some("nightly-7"), Some("scan/7")).expect_err("ref grammar");
+        assert_eq!(malformed_ref.reason(), "invalid-ref");
+        let missing = check_run_ref(Some("nightly-7"), None).expect_err("needs ref");
+        assert_eq!(missing.reason(), "run-requires-ref");
+        assert!(missing.fix().is_some_and(|fix| fix.contains("--ref")));
+        let malformed = check_run_ref(Some("nightly/7"), Some("scan-7")).expect_err("grammar");
+        assert_eq!(malformed.reason(), "invalid-run");
+    }
+
     /// The lookup reads only and sends nothing, so it is in the passive
     /// checks' read-only set and in no containment case.
     #[test]
@@ -771,8 +855,10 @@ mod tests {
             "method": "GET",
             "url": "http://127.0.0.1:1/x?token=T1",
             "ref": "order-7",
+            "run": "nightly-7",
         }));
         assert_eq!(row["ref"], "order-7", "{row:#}");
+        assert_eq!(row["run"], "nightly-7", "{row:#}");
         assert_ne!(row["url"], "http://127.0.0.1:1/x?token=T1", "{row:#}");
         let lookup = CommandInfo::of::<RequestsLookup>().expect("lookup");
         assert_eq!(

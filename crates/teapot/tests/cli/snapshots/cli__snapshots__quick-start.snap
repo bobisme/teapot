@@ -126,6 +126,7 @@ Commands:
   teapot rules revoke            Withdraw a map-local rule's approval
   teapot rules toggle            Switch a rule off or on
   teapot run                     Run a command with the proxy and CA variables set
+  teapot runs show               Show a run's current members and verified accounting
   teapot scan start              Scan the endpoints of history with the active checks, within a budget
   teapot scan status             Show a scan's progress or result
   teapot scan stop               Stop a running scan and show what ran and what did not

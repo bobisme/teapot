@@ -240,6 +240,9 @@ fn spec(ctx: &EngineCtx, args: &AuthzCompareArgs, p: &Planned) -> JobSpec {
     if let Some(reference) = &args.job_reference {
         spec = spec.reference(ctx.project_id.to_string(), reference);
     }
+    if let Some(run) = &args.run {
+        spec = spec.run(run);
+    }
     spec
 }
 
@@ -703,7 +706,14 @@ impl Handler<EngineCtx> for AuthzCompare {
         ctx: &EngineCtx,
         args: AuthzCompareArgs,
     ) -> impl Future<Output = Result<Reply<AuthzCompared>, CommandError>> + Send {
-        compare(ctx, args)
+        let checked = teapot_api::commands::requests::check_run_ref(
+            args.run.as_deref(),
+            args.job_reference.as_deref(),
+        );
+        async move {
+            checked?;
+            compare(ctx, args).await
+        }
     }
 
     fn confirm_detail(ctx: &EngineCtx, args: &AuthzCompareArgs) -> Option<String> {

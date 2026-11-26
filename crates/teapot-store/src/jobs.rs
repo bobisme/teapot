@@ -171,6 +171,8 @@ pub struct NewJob {
     pub max_time: Option<Duration>,
     /// The caller's opaque job reference, when this is an attributed job.
     pub reference: Option<String>,
+    /// The caller's grouping key. Present only with [`Self::reference`].
+    pub run: Option<String>,
     /// Where a referenced job's units come from.
     pub accounting: Option<Accounting>,
     /// The pass file whose receipts verify dedicated debits.
@@ -245,6 +247,8 @@ pub struct JobRow {
     pub result: Option<serde_json::Value>,
     /// The caller's job reference.
     pub reference: Option<String>,
+    /// The caller's run grouping key.
+    pub run: Option<String>,
     /// How its units were accounted.
     pub accounting: Option<Accounting>,
     /// The pass file used to verify receipts.
@@ -322,6 +326,18 @@ pub fn insert(conn: &Connection, job: &NewJob) -> Result<(), JobsError> {
             "job reference `{reference}` is already in use"
         )));
     }
+    if job.run.is_some() && job.reference.is_none() {
+        return Err(JobsError::Invalid(
+            "a job run requires a caller reference".to_owned(),
+        ));
+    }
+    if job
+        .run
+        .as_deref()
+        .is_some_and(|run| !crate::send_refs::is_valid(run))
+    {
+        return Err(JobsError::Invalid("not a valid run".to_owned()));
+    }
     let max_time = job
         .max_time
         .map(|d| {
@@ -333,8 +349,8 @@ pub fn insert(conn: &Connection, job: &NewJob) -> Result<(), JobsError> {
         .transpose()?;
     conn.execute(
         "INSERT INTO jobs (id, kind, state, instance, started_at, session, scope, settings, \
-         pass_id, pass_digest, max_requests, max_time_ns, reference, accounting, pass_path) \
-         VALUES (?1, ?2, 'running', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+         pass_id, pass_digest, max_requests, max_time_ns, reference, accounting, pass_path, run) \
+         VALUES (?1, ?2, 'running', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         params![
             int("id", job.id)?,
             job.kind,
@@ -352,6 +368,7 @@ pub fn insert(conn: &Connection, job: &NewJob) -> Result<(), JobsError> {
             job.reference,
             job.accounting.as_ref().map(Accounting::as_str),
             job.pass_path,
+            job.run,
         ],
     )?;
     Ok(())
@@ -582,7 +599,7 @@ pub fn nearest_ids(conn: &Connection, id: u64, n: usize) -> Result<Vec<u64>, Job
 
 const COLUMNS: &str = "id, kind, state, instance, started_at, ended_at, session, scope, settings, \
      pass_id, pass_digest, max_requests, max_time_ns, sent, refused, blocked, errors, units, \
-     own_traffic_refused, end_reason, result, reference, accounting, pass_path, charges, charge_next";
+     own_traffic_refused, end_reason, result, reference, accounting, pass_path, charges, charge_next, run";
 
 fn json(text: &str) -> serde_json::Value {
     // A value the table's json_valid check let in always parses; anything
@@ -634,6 +651,7 @@ fn row_of(r: &Row<'_>) -> rusqlite::Result<JobRow> {
         end_reason: r.get(19)?,
         result: r.get::<_, Option<String>>(20)?.map(|t| json(&t)),
         reference: r.get(21)?,
+        run: r.get(26)?,
         accounting,
         pass_path,
         charges: serde_json::from_str(&r.get::<_, String>(24)?).unwrap_or_default(),
@@ -756,6 +774,7 @@ mod tests {
             max_requests: Some(50),
             max_time: Some(Duration::from_secs(60)),
             reference: None,
+            run: None,
             accounting: None,
             pass_path: None,
         }
@@ -792,6 +811,26 @@ mod tests {
         assert_eq!(row.session.as_deref(), Some("alice"));
         let unbound = get(&conn, 8).expect("get").expect("row");
         assert_eq!(unbound.pass, None, "unbound: no pass id and no digest");
+    }
+
+    #[test]
+    fn a_run_is_durable_only_with_the_referenced_job_insert() {
+        let conn = conn();
+        let mut grouped = new_job(9, false);
+        grouped.reference = Some("scan-9".to_owned());
+        grouped.run = Some("batch-7".to_owned());
+        insert(&conn, &grouped).expect("insert grouped job");
+        assert_eq!(
+            get(&conn, 9).expect("get").expect("row").run.as_deref(),
+            Some("batch-7")
+        );
+
+        let mut missing_ref = new_job(10, false);
+        missing_ref.run = Some("batch-7".to_owned());
+        assert!(matches!(
+            insert(&conn, &missing_ref),
+            Err(JobsError::Invalid(message)) if message.contains("requires")
+        ));
     }
 
     #[test]

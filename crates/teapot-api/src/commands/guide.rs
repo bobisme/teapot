@@ -339,12 +339,16 @@ pub const TOPICS: &[Topic] = &[
             ),
             // bn-1gah: a reference for a reply that may be lost.
             step(
-                "If you must be able to learn what happened when the reply is lost (a script, an agent), give the send a reference of your own; a second send with it is refused and sends nothing",
-                "teapot requests send POST https://app.example.test/api/items --body '{\"qty\":1}' --ref order-7",
+                "If you must be able to learn what happened when the reply is lost (a script, an agent), give the send a reference of your own; --run groups it with other referenced work; a second send with the same reference is refused and sends nothing",
+                "teapot requests send POST https://app.example.test/api/items --body '{\"qty\":1}' --ref order-7 --run order-batch",
             ),
             step(
                 "Reply lost: recover with the lookup, never by sending again (refused, completed with its flows, in-progress, or uncertain with what is known)",
                 "teapot requests lookup order-7",
+            ),
+            step(
+                "Read the current members and receipt-backed aggregate of the run; there is no close operation, so later members change later snapshots",
+                "teapot runs show order-batch --json",
             ),
             step("Compare the two sends", "teapot flows diff @-1 @last"),
         ],

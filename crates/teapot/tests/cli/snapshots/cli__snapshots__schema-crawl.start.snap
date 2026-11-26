@@ -150,6 +150,14 @@ expression: pretty(schema)
             "default": null,
             "description": "`list` (default `[crawl] robots`): `robots.txt` Disallow paths are\nlisted, not fetched; `follow`: fetched. Never obeyed as a rule."
           },
+          "run": {
+            "default": null,
+            "description": "Group this referenced job in the current `runs show` snapshot.\nRequires `--ref`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "session": {
             "default": null,
             "description": "`NAME`: crawl as that session. `anon`: no credentials. `none`: no\nsession. Default: the project's default session (`sessions use`),\nelse none.",

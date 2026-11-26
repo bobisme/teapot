@@ -57,6 +57,14 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "run": {
+            "default": null,
+            "description": "Group this referenced job in the current `runs show` snapshot.\nRequires `--ref`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "sessions": {
             "description": "The sessions to send as, comma-separated (`alice,bob,anon`); `anon`\nsends with no credentials. At most 8.",
             "type": "string"

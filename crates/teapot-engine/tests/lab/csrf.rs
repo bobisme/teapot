@@ -617,12 +617,11 @@ fn with_no_value_seen_the_source_page_is_fetched_once_first() {
             .update(&alice_name(), |s| s.csrf = CsrfState::new())
             .expect("alice");
         // The Referer is the source: one GET of it, then the POST.
+        let mut referenced = recorded_post(APP, true);
+        referenced.tags.push("send-ref:csrf-member".to_owned());
         let fetched = ctl
             .sender
-            .send(
-                &cx,
-                SessionRequest::new(recorded_post(APP, true), as_alice()),
-            )
+            .send(&cx, SessionRequest::new(referenced, as_alice()))
             .await
             .expect("send");
         // Forget again, no Referer and no recorded page: nothing to fetch.
@@ -659,6 +658,11 @@ fn with_no_value_seen_the_source_page_is_fetched_once_first() {
         .expect("the source flow");
     assert_eq!(target(source), "/app/profile");
     assert!(tags(source).contains(&SOURCE_TAG));
+    assert!(
+        tags(source).contains(&"send-ref:csrf-member"),
+        "the charged source fetch must remain attributable to its referenced member: {:?}",
+        tags(source)
+    );
     assert_eq!(
         source
             .response

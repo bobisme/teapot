@@ -60,7 +60,15 @@ expression: pretty(schema)
           },
           "ref": {
             "default": null,
-            "description": "A reference of your own for this send, 1 to 128 bytes of\n`A-Z a-z 0-9 . _ : -`, unique in the project. Recorded before\nanything is admitted; a second send with it is refused\n(`ref-in-use`) and sends nothing. Recover a lost reply with\n`teapot requests lookup REF`. Not a secret: the audit log keeps it\nas typed. `--dry-run` records nothing and does not use it. Under a\npass with a `requests` ceiling, each request of the send (the\nfirst, each redirect hop, a retry after a login) is charged as its\nown ledger debit under a reference derived from REF instead of\ncoming from the shared block, so the lookup can show what the send\nwas charged; it counts against the same ceiling. A CSRF source fetch\nor a login's steps the session makes are charged to the shared\nblock, not to REF.",
+            "description": "A reference of your own for this send, 1 to 128 bytes of\n`A-Z a-z 0-9 . _ : -`, unique in the project. Recorded before\nanything is admitted; a second send with it is refused\n(`ref-in-use`) and sends nothing. Recover a lost reply with\n`teapot requests lookup REF`. Not a secret: the audit log keeps it\nas typed. `--dry-run` records nothing and does not use it. Under a\npass with a `requests` ceiling, each request of the send (the\nfirst, each redirect hop, a retry after a login) is charged as its\nown ledger debit under a reference derived from REF instead of\ncoming from the shared block, so the lookup can show what the send\nwas charged; it counts against the same ceiling. A CSRF source fetch\nis charged to this send. Login steps stay shared unless `--run` is\nused; then the login-turn winner is a separate job member of the run.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run": {
+            "default": null,
+            "description": "Group this referenced send with other referenced sends and jobs.\nThe name uses the same 1-to-128-byte grammar as `--ref`. Runs have\nno close operation: `teapot runs show RUN` reports the current\ndurable membership snapshot, and is established only when every\ncurrent member is final and individually established. Requires\n`--ref` and is not a secret.",
             "type": [
               "string",
               "null"

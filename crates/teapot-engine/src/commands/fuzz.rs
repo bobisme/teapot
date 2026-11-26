@@ -934,6 +934,9 @@ async fn prepare(ctx: &EngineCtx, args: &FuzzStartArgs) -> Result<Prepared, Comm
     if let Some(reference) = &args.job_reference {
         spec = spec.reference(ctx.project_id.to_string(), reference);
     }
+    if let Some(run) = &args.run {
+        spec = spec.run(run);
+    }
     // bn-2b2e: `--preset content` builds `positions` and `lists` in `content_inputs`.
     // bn-2ouu: `--macro NAME --step N` runs the earlier steps before the job.
     Ok(Prepared {
@@ -1117,6 +1120,9 @@ fn prepare_macro(
     }
     if let Some(reference) = &args.job_reference {
         spec = spec.reference(ctx.project_id.to_string(), reference);
+    }
+    if let Some(run) = &args.run {
+        spec = spec.run(run);
     }
     let listed = format!("{} {}", clip(&method), clip(&path));
     Ok(Prepared {
@@ -1799,7 +1805,14 @@ impl Handler<EngineCtx> for FuzzStart {
         ctx: &EngineCtx,
         args: FuzzStartArgs,
     ) -> impl Future<Output = Result<Reply<FuzzReport>, CommandError>> + Send {
-        start(ctx, args)
+        let checked = teapot_api::commands::requests::check_run_ref(
+            args.run.as_deref(),
+            args.job_reference.as_deref(),
+        );
+        async move {
+            checked?;
+            start(ctx, args).await
+        }
     }
 
     /// `--methods all` is level 2: its confirmation says what it repeats and

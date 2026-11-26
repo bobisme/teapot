@@ -72,6 +72,9 @@ Options:
       --ref <REF>
           A caller reference for this job. Each originated request is charged
           as its own Hallpass debit and can be verified with `jobs lookup`.
+      --run <RUN>
+          Group this referenced job in the current `runs show` snapshot.
+          Requires `--ref`.
       --session <NAME|anon|none>
           `NAME`: send as that session. `anon`: no credentials. `none`: the flow
           as recorded. Default: the project default session, else none.

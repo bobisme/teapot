@@ -2565,6 +2565,7 @@ fn a_job_row_precedes_concurrent_writer_calls_after_a_capture_batch() {
         max_requests: None,
         max_time: None,
         reference: None,
+        run: None,
         accounting: None,
         pass_path: None,
     })));
@@ -2653,6 +2654,7 @@ fn queued_job_rows_go_to_the_store_writer_in_one_trip() {
         max_requests: None,
         max_time: None,
         reference: None,
+        run: None,
         accounting: None,
         pass_path: None,
     };

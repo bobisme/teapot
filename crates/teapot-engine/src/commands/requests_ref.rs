@@ -224,6 +224,7 @@ impl Ledger {
         cx: &Cx,
         ctx: &EngineCtx,
         reference: &str,
+        run: Option<&str>,
     ) -> Result<Self, CommandError> {
         check_ref(reference)?;
         let key = (ctx.instance.clone(), reference.to_owned());
@@ -237,6 +238,7 @@ impl Ledger {
             ns(ctx.clock.now_utc()),
         );
         let accounting = accounting_of(ctx);
+        let run = run.map(str::to_owned);
         let units = match &accounting {
             Accounting::Dedicated { .. } => UnitSource::Dedicated(Dedicated::new(
                 &ctx.project_id.to_string(),
@@ -251,12 +253,13 @@ impl Ledger {
         let written = writer_wait(
             cx,
             ctx.capture.run_on_writer_async(move |conn, _, _, _| {
-                teapot_store::writer::WriterJobOutcome::no_flow_change(store::record_with(
+                teapot_store::writer::WriterJobOutcome::no_flow_change(store::record_with_run(
                     conn,
                     &owned,
                     &engine,
                     at,
                     &accounting,
+                    run.as_deref(),
                 ))
             }),
         )

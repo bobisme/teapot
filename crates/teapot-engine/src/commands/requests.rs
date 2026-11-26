@@ -580,9 +580,9 @@ impl Handler<EngineCtx> for RequestsSend {
     ) -> impl Future<Output = Result<Reply<RequestSent>, CommandError>> + Send {
         // bn-1gah: a malformed reference is refused before anything else.
         let reference = args.reference.clone();
-        let checked = reference
-            .as_deref()
-            .map_or(Ok(()), teapot_api::commands::requests::check_ref);
+        let run = args.run.clone();
+        let checked =
+            teapot_api::commands::requests::check_run_ref(run.as_deref(), reference.as_deref());
         let built = checked.and_then(|()| build(ctx, &args));
         async move {
             let built = built?;
@@ -619,6 +619,13 @@ impl Handler<EngineCtx> for RequestsSend {
             if let Some(r) = &reference {
                 send.tags.push(teapot_store::send_refs::tag_of(r));
             }
+            if let (Some(run), Some(reference)) = (&run, &reference) {
+                send.run = Some(crate::replay::RunAttribution {
+                    project: ctx.project_id.to_string(),
+                    run: run.clone(),
+                    reference: reference.clone(),
+                });
+            }
             // The bytes as the command built them: a session's values are
             // never printed.
             let bytes = match &send.message {
@@ -628,7 +635,9 @@ impl Handler<EngineCtx> for RequestsSend {
             // bn-1gah: the reference is recorded before anything is
             // admitted; a reference already recorded is refused here.
             let ledger = match reference.as_deref() {
-                Some(r) => Some(super::requests_ref::Ledger::record(&cx, ctx, r).await?),
+                Some(r) => {
+                    Some(super::requests_ref::Ledger::record(&cx, ctx, r, run.as_deref()).await?)
+                }
                 None => None,
             };
             // bn-6e58: each request of a referenced send is its own debit.
@@ -697,9 +706,9 @@ pub fn localize(
     use serde_json::Value;
     // bn-1gah: a malformed reference is refused at parse, in the CLI's own
     // process, before the engine is asked.
-    if let Some(Value::String(reference)) = args.get("ref") {
-        teapot_api::commands::requests::check_ref(reference)?;
-    }
+    let run = args.get("run").and_then(Value::as_str);
+    let reference = args.get("ref").and_then(Value::as_str);
+    teapot_api::commands::requests::check_run_ref(run, reference)?;
     let absolute = |path: &str| cwd.join(path).to_string_lossy().into_owned();
     // `@x` is a file, `@@x` the text `@x`; anything else is itself.
     let file_ref = |text: &str| -> Option<String> {

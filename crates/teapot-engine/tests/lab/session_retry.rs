@@ -57,7 +57,9 @@ use teapot_engine::jobs::{JobRef, JobSpec, Jobs, JobsParts, MemoryRecords, Reque
 use teapot_engine::macros::run::SecretSource;
 use teapot_engine::obs::counters::Counters;
 use teapot_engine::relay::http1::RelayParts;
-use teapot_engine::replay::{Message, ReplayClient, ReplayParts, ReplaySettings, Send as Replay};
+use teapot_engine::replay::{
+    Message, ReplayClient, ReplayParts, ReplaySettings, RunAttribution, Send as Replay,
+};
 use teapot_engine::sessions::login::{self, MacroLogin};
 use teapot_engine::sessions::sender::{RELOGIN_RETRY_TAG, RETRY_UNKNOWN_TAG};
 use teapot_engine::sessions::{
@@ -503,6 +505,32 @@ fn replay(method: &str, target: &str) -> Replay {
     send
 }
 
+/// A state-changing send whose missing form token makes CSRF fetch the
+/// logged-out `/app/api/me` page before the original request is sent.
+fn csrf_post(run: Option<RunAttribution>) -> Replay {
+    let mut req = request("GET", "/app/api/basket");
+    req.line.as_mut().expect("request line").method = WireBytes::from("POST");
+    req.headers
+        .push("Content-Type", "application/x-www-form-urlencoded");
+    req.headers
+        .push("Referer", format!("http://{APP}/app/api/me").as_bytes());
+    let mut send = Replay::replay(
+        Message::Request {
+            request: Box::new(req),
+            body: Some(b"csrf_token=stale&item=teapot".to_vec()),
+        },
+        Destination {
+            scheme: Scheme::Http,
+            host: APP.to_owned(),
+            port: 80,
+        },
+        None,
+    );
+    send.keep_answer = true;
+    send.run = run;
+    send
+}
+
 fn alice_ref() -> Option<SessionRef> {
     Some(SessionRef::Named(alice_name()))
 }
@@ -750,7 +778,14 @@ fn twenty_concurrent_logged_out_sends_cause_one_login() {
             tasks.push(
                 cx.spawn(move |tcx| async move {
                     name_task(&tcx, format!("sender-{i}"));
-                    as_alice(&tcx, &sender, "GET", "/app/api/me")
+                    let mut send = replay("GET", "/app/api/me");
+                    send.run = Some(RunAttribution {
+                        project: "0123456789abcdef0123456789abcdef".to_owned(),
+                        run: "concurrent-login".to_owned(),
+                        reference: format!("outer-{i}"),
+                    });
+                    sender
+                        .send(&tcx, SessionRequest::new(send, alice_ref()))
                         .await
                         .map(|s| (status(&s), s.relogin.map(|r| (r.action, r.retried))))
                         .map_err(|e| reason_of(&e))
@@ -762,9 +797,15 @@ fn twenty_concurrent_logged_out_sends_cause_one_login() {
         for mut task in tasks {
             out.push(task.join(&cx).await.expect("joined"));
         }
-        (out, state::counter("login_ok"), paused(&ctl.sender))
+        let jobs = ctl
+            .records
+            .all()
+            .into_iter()
+            .map(|row| (row.job.kind, row.job.run, row.job.reference))
+            .collect::<Vec<_>>();
+        (out, state::counter("login_ok"), paused(&ctl.sender), jobs)
     });
-    let (out, logins, is_paused) = ran.out;
+    let (out, logins, is_paused, jobs) = ran.out;
     // Asserted at the peer.
     assert_eq!(logins, 1, "one login for {CONCURRENT} senders");
     assert!(!is_paused);
@@ -784,6 +825,83 @@ fn twenty_concurrent_logged_out_sends_cause_one_login() {
     }
     assert_eq!(ran_it, 1, "one sender ran it, the others shared it");
     assert_eq!(on(&ran.flows, "/app/login"), 2);
+    assert_eq!(jobs.len(), 1, "waiters do not create or share login costs");
+    assert_eq!(jobs[0].0, login::JOB_KIND);
+    assert_eq!(jobs[0].1.as_deref(), Some("concurrent-login"));
+    assert!(
+        jobs[0]
+            .2
+            .as_deref()
+            .is_some_and(|reference| reference.starts_with("relogin:")),
+        "the winner owns one deterministic referenced login job: {jobs:?}"
+    );
+}
+
+#[test]
+fn a_logged_out_csrf_source_attributes_login_only_when_the_outer_send_has_a_run() {
+    let grouped = run(41, Some(LOGIN), RULE, PASSWORD, |cx, ctl| async move {
+        let request = csrf_post(Some(RunAttribution {
+            project: "0123456789abcdef0123456789abcdef".to_owned(),
+            run: "csrf-login-run".to_owned(),
+            reference: "outer-csrf".to_owned(),
+        }));
+        let sent = ctl
+            .sender
+            .send(&cx, SessionRequest::new(request, alice_ref()))
+            .await
+            .expect("CSRF send");
+        (sent, ctl.records.all(), state::counter("login_ok"))
+    });
+    let (sent, jobs, logins) = grouped.out;
+    assert!(sent.csrf.fetched.is_some(), "a real CSRF source fetch ran");
+    assert_eq!(logins, 1, "the logged-out source caused one login");
+    assert_eq!(on(&grouped.flows, "/app/api/me"), 2, "source plus retry");
+    assert_eq!(on(&grouped.flows, "/app/login"), 2, "login macro steps");
+    assert_eq!(on(&grouped.flows, "/app/api/basket"), 1, "outer send");
+    assert_eq!(
+        grouped.units, 5,
+        "source, login steps, retry and outer send"
+    );
+    assert_eq!(jobs.len(), 1, "only the login-turn winner owns a job");
+    let winner = &jobs[0];
+    assert_eq!(winner.job.kind, login::JOB_KIND);
+    assert_eq!(winner.job.run.as_deref(), Some("csrf-login-run"));
+    assert!(
+        winner
+            .job
+            .reference
+            .as_deref()
+            .is_some_and(|reference| reference.starts_with("relogin:")),
+        "winner has the deterministic internal reference: {winner:?}"
+    );
+    assert!(matches!(
+        winner.job.accounting,
+        Some(teapot_store::send_refs::Accounting::Dedicated { .. })
+    ));
+    assert_eq!(winner.counters.units, 2, "the login used its two turns");
+    assert_eq!(winner.charges.len(), 2, "both login turns were charged");
+    assert!(winner.charges.iter().all(|charge| charge.amount == 1));
+
+    let shared = run(42, Some(LOGIN), RULE, PASSWORD, |cx, ctl| async move {
+        let sent = ctl
+            .sender
+            .send(&cx, SessionRequest::new(csrf_post(None), alice_ref()))
+            .await
+            .expect("CSRF send");
+        (sent, ctl.records.all(), state::counter("login_ok"))
+    });
+    let (sent, jobs, logins) = shared.out;
+    assert!(sent.csrf.fetched.is_some());
+    assert_eq!(logins, 1);
+    assert_eq!(shared.units, 5);
+    assert_eq!(jobs.len(), 1);
+    let login = &jobs[0];
+    assert_eq!(login.job.kind, teapot_engine::sessions::login::JOB_KIND);
+    assert_eq!(login.job.run, None, "no-run behavior remains shared");
+    assert_eq!(login.job.reference, None, "no-run job is not attributed");
+    assert_eq!(login.job.accounting, None, "no-run uses the shared block");
+    assert!(login.charges.is_empty(), "no dedicated member charges");
+    assert_eq!(login.counters.units, 2);
 }
 
 // ---- the no-retry rules -----------------------------------------------------------------
