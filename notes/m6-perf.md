@@ -642,6 +642,72 @@ their raw `perf stat` hashes are
 `74b69de8ffaae8f764ce23a886606e4c7c09ddb0083bcc43154069cc20a61bf3`
 and `685038b32f16ab0b12e27c39648747fb5ba9897e91fec70456bf3dbf31497ab2`.
 
+#### Rejected reusable impersonation bridge (`bn-3lsc`)
+
+The engine still creates one `teapot-impersonate-bridge` OS thread for every
+accepted request. A bounded prototype replaced that with one backend-lifetime
+worker and a capacity-one synchronous handoff while leaving `SendPermit` as
+the sole admission gate. It also included deterministic shutdown, queued
+cancellation, terminal-error and partial-drain witnesses. Focused bridge,
+busy, worker-handoff deadline/cancellation and response-head evidence tests
+passed. One existing test,
+`authoritative_pass_revocation_before_worker_start_is_dormant_and_zero_peer`,
+failed identically after restoring the original per-request thread path; it is
+a pre-existing base failure, not positive qualification evidence for the
+prototype. No reusable-bridge production or test code was retained.
+
+The exact release-feature baseline and candidate were built from
+`bc3b81ea6775`; the rejected source/test patch SHA-256 was
+`7d1caaa7c9ea399123628bbb8d241d76037e8188d53ade59b254895388316be0`.
+An initial run suggested a large improvement, but its retained summary omitted
+feature-native samples and full per-arm host state, so it was not decisive.
+The final qualification reran the exact same binaries and preserved verbatim
+controller stdout, stderr, pre/post timestamps, load, both CPU-pressure lines,
+filtered Cargo/rustc/nextest inventories, exit codes and line counts.
+
+Two contaminated preflights were rejected before starting an origin or load:
+their process inventories are preserved separately. The counted
+baseline/candidate/candidate/baseline sequence had no build process and CPU
+pressure `some`/`full avg10` was 0.00 before and after every arm. Every arm
+returned exactly three feature-native, three impersonate and three overload
+records plus one completion record with exit zero.
+
+| Whole A/B pair | Per-request thread median req/s | Reusable bridge median req/s | Change |
+|---|---:|---:|---:|
+| Baseline then candidate | 2,622 | 2,593 | -1.1% |
+| Candidate then baseline | 2,444 | 2,569 | +5.1% |
+| All six trials per binary | 2,540 | 2,580 | +1.6% |
+
+Every overload probe returned only HTTP 200 or the existing HTTP 403 busy
+refusal. The candidate's six feature-native trials delivered 12,995
+requests/s median, leaving candidate impersonation 80.1% slower. An attach-only
+2,000-request counter pair favored the candidate, but did not override the
+required whole-pair throughput gate:
+
+| Counter | Per-request thread | Reusable bridge | Change |
+|---|---:|---:|---:|
+| Requests/s | 2,282 | 2,867 | +25.6% |
+| Task-clock | 2.090 s | 1.692 s | -19.0% |
+| Cycles | 7.387 billion | 6.208 billion | -16.0% |
+| Instructions | 15.789 billion | 14.064 billion | -10.9% |
+
+Neither qualified whole-pair ordering independently improved throughput by
+more than 10%, so the prototype failed its retention gate and was rejected.
+The baseline, candidate and testbed SHA-256 values are respectively
+`03a1ee663d1aca99b4f8102dfcdf3a4a3d0922b45b8b33d32bc44662b79cc2db`,
+`66399abbeef628f6bc759c9138769ad82ac79ddbf85f3d553c1d833ba36dadbe`
+and `de8bd61ab7488ef7685871d015c332dfbeb1c7df75c2245d7a8dfaa01c09e095`.
+Raw qualification evidence is under `target/m6-perf/bn-3lsc-ab/rerun/`.
+`qualification.json` hashes to
+`5c3497e77ed92aa512122d188e9a284f3f0ac7fc25f7258b5fe0eacae5f29f78`,
+`counter-qualification.json` to
+`c7e6bef85b0a811a017162e5873ba5a9f0ff61fb58a8c81d7203d33708ef5a12`,
+and the complete file manifest to
+`9b1997d78ccb112ffd7eac944514c86c2218a4f5a0f7331e1e7f5e71fef4397e`.
+The two no-run preflight exclusions hash to
+`09c3b6c6ad1593f9ebfe4cdf702f9ac80d240cdfaf12ce78022a3568b40e3756`
+and `32df4c252f20bd6b8543de5c52812a4fbf3d8540d4f11541383993c7df873936`.
+
 ### Pre-M6 baseline repeats
 
 The [pre-M6 baseline](m6-perf-baseline.md) was recorded under substantial CPU
