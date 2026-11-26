@@ -518,8 +518,8 @@ pub struct Response {
     pub headers: Vec<(String, Vec<u8>)>,
     /// Encoded response chunks. Automatic decompression is disabled.
     pub body: ResponseBody,
-    /// Number of calls into the address-pinning resolver.
-    pub resolver_calls: usize,
+    /// How this transaction stayed bound to its exact checked transport.
+    pub address_evidence: AddressEvidence,
     /// Name of the private worker thread, for diagnostics.
     pub worker_thread: String,
 }
@@ -530,10 +530,19 @@ impl fmt::Debug for Response {
             .field("status", &self.status)
             .field("headers", &RedactedHeaders(self.headers.len()))
             .field("body", &"<encoded body stream>")
-            .field("resolver_calls", &self.resolver_calls)
+            .field("address_evidence", &self.address_evidence)
             .field("worker_thread", &self.worker_thread)
             .finish()
     }
+}
+
+/// Evidence that a transaction used only its exact gate-checked transport.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AddressEvidence {
+    /// The private resolver ran exactly once and returned only the checked address.
+    FreshCheckedDial,
+    /// An already-open connection from the same complete transport identity was reused.
+    ReusedExactTransport,
 }
 
 /// Receiver for encoded response chunks from the bounded worker channel.
@@ -614,7 +623,7 @@ impl Drop for ResponseBody {
 struct ResponseHead {
     status: u16,
     headers: Vec<(String, Vec<u8>)>,
-    resolver_calls: usize,
+    address_evidence: AddressEvidence,
     worker_thread: String,
 }
 
@@ -1085,7 +1094,7 @@ impl SendPermit<'_> {
                 busy,
                 released: AtomicBool::new(false),
             },
-            resolver_calls: head.resolver_calls,
+            address_evidence: head.address_evidence,
             worker_thread: head.worker_thread,
         })
     }
@@ -1128,6 +1137,7 @@ fn worker_main(
         return;
     };
     let _ = ready_tx.send(Ok(()));
+    let mut cached_client = None;
 
     while let Ok(command) = rx.recv() {
         match command {
@@ -1145,6 +1155,7 @@ fn worker_main(
                     gate_id,
                     stop.clone(),
                     &trust,
+                    &mut cached_client,
                     head,
                     body,
                     terminal,
@@ -1155,6 +1166,35 @@ fn worker_main(
             Command::Shutdown => break,
         }
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TransportIdentity {
+    profile: BrowserProfile,
+    scheme: String,
+    tls_server_name: String,
+    checked_addr: SocketAddr,
+    host_header: String,
+    accept_invalid_certificate: bool,
+}
+
+impl From<&RequestScope> for TransportIdentity {
+    fn from(scope: &RequestScope) -> Self {
+        Self {
+            profile: scope.profile,
+            scheme: scope.scheme.clone(),
+            tls_server_name: scope.tls_server_name.clone(),
+            checked_addr: scope.checked_addr,
+            host_header: scope.host_header.clone(),
+            accept_invalid_certificate: scope.accept_invalid_certificate,
+        }
+    }
+}
+
+struct CachedClient {
+    identity: TransportIdentity,
+    client: wreq::Client,
+    resolver_calls: Arc<AtomicUsize>,
 }
 
 #[derive(Clone)]
@@ -1205,6 +1245,7 @@ async fn deliver_one(
     gate_id: u64,
     stop: Arc<WakeFlag>,
     trust: &wreq::tls::trust::CertStore,
+    cached_client: &mut Option<CachedClient>,
     head: mpsc::SyncSender<Result<ResponseHead, String>>,
     body: mpsc::SyncSender<Vec<u8>>,
     terminal: Arc<Mutex<Option<String>>>,
@@ -1219,6 +1260,7 @@ async fn deliver_one(
         gate_id,
         stop,
         trust,
+        cached_client,
         false,
         &mut head,
         &body,
@@ -1244,20 +1286,25 @@ async fn send_one_with_options(
     gate_id: u64,
     stop: Arc<WakeFlag>,
     trust: &wreq::tls::trust::CertStore,
+    cached_client: &mut Option<CachedClient>,
     claim: bool,
     head: &mut Option<mpsc::SyncSender<Result<ResponseHead, String>>>,
     body: &mpsc::SyncSender<Vec<u8>>,
     #[cfg(feature = "test-hooks")] pauses: WorkerPauses,
 ) -> Result<(), String> {
-    validate_authorization(&request, &generation, gate_id, claim)?;
+    if let Err(error) = validate_authorization(&request, &generation, gate_id, claim) {
+        cached_client.take();
+        return Err(error);
+    }
     let now = Instant::now();
-    let configured_deadline = now
-        .checked_add(max_duration)
-        .ok_or_else(|| "request deadline overflow".to_owned())?;
+    let Some(configured_deadline) = now.checked_add(max_duration) else {
+        cached_client.take();
+        return Err("request deadline overflow".to_owned());
+    };
     let absolute_deadline = request.authorization.valid_until.min(configured_deadline);
     let dispatch_deadline = request.authorization.dispatch_deadline.clone();
     let approved_generation = request.authorization.generation;
-    tokio::select! {
+    let result = tokio::select! {
         biased;
         () = watch_dispatch_deadline(dispatch_deadline) => {
             Err("request authorization dispatch deadline expired during transport".to_owned())
@@ -1278,13 +1325,21 @@ async fn send_one_with_options(
             request,
             cancellation,
             generation,
-            WorkerTransport { gate_id, trust },
+            WorkerTransport {
+                gate_id,
+                trust,
+                cached_client: &mut *cached_client,
+            },
             head,
             body,
             #[cfg(feature = "test-hooks")]
             pauses,
         ) => result,
+    };
+    if result.is_err() {
+        cached_client.take();
     }
+    result
 }
 
 async fn watch_dispatch_deadline(deadline: Option<DispatchDeadline>) {
@@ -1295,10 +1350,10 @@ async fn watch_dispatch_deadline(deadline: Option<DispatchDeadline>) {
     tokio::time::sleep_until(tokio::time::Instant::from_std(deadline.valid_until)).await;
 }
 
-#[derive(Clone, Copy)]
 struct WorkerTransport<'a> {
     gate_id: u64,
     trust: &'a wreq::tls::trust::CertStore,
+    cached_client: &'a mut Option<CachedClient>,
 }
 
 async fn send_one_inner(
@@ -1312,34 +1367,13 @@ async fn send_one_inner(
 ) -> Result<(), String> {
     validate_request_scope(&request.scope)?;
     validate_authorization(&request, &generation, transport.gate_id, false)?;
-    let calls = Arc::new(AtomicUsize::new(0));
-    let resolver = CheckedResolver {
-        expected_name: request.scope.tls_server_name.clone(),
-        checked_addr: request.scope.checked_addr,
-        calls: calls.clone(),
+    let (client, resolver_calls, resolver_calls_before, reused_identity) = exact_transport_client(
+        &request.scope,
+        transport.trust,
+        transport.cached_client,
         #[cfg(feature = "test-hooks")]
-        wire_pause: pauses.before_connect.clone(),
-    };
-
-    let client = wreq::Client::builder()
-        .emulation(wreq_profile(request.scope.profile)?)
-        // wreq 6.0.0-rc.31 cannot decouple HTTP/2 :authority from the URI
-        // authority used for TLS SNI. Restrict the backend to HTTP/1 so the one
-        // approved Host field is the only application routing authority.
-        .http1_only()
-        .dns_resolver(resolver)
-        .no_proxy()
-        .retry(wreq::retry::Policy::never())
-        .no_gzip()
-        .no_brotli()
-        .no_zstd()
-        .no_deflate()
-        .redirect(wreq::redirect::Policy::none())
-        .tls_cert_store(transport.trust.clone())
-        .tls_cert_verification(!request.scope.accept_invalid_certificate)
-        .connect_timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|error| format!("build wreq client: {}", wreq_error_kind(&error)))?;
+        pauses.before_connect.clone(),
+    )?;
 
     // Pass the exact URI validated before authorization. Passing a String lets
     // wreq fall back to url::Url and silently rewrite invalid raw paths.
@@ -1386,10 +1420,26 @@ async fn send_one_inner(
     }
     let status = response.status().as_u16();
     let headers = filtered_response_headers(response.headers())?;
+    let resolver_calls_after = resolver_calls.load(Ordering::SeqCst);
+    let resolver_delta = resolver_calls_after
+        .checked_sub(resolver_calls_before)
+        .ok_or_else(|| "checked resolver call counter moved backwards".to_owned())?;
+    let address_evidence = match (reused_identity, resolver_delta) {
+        (_, 1) => AddressEvidence::FreshCheckedDial,
+        (true, 0) => AddressEvidence::ReusedExactTransport,
+        (false, 0) => {
+            return Err("fresh impersonate client did not use the checked resolver".to_owned());
+        }
+        (_, calls) => {
+            return Err(format!(
+                "checked resolver was called {calls} times for one transaction"
+            ));
+        }
+    };
     let response_head = ResponseHead {
         status,
         headers,
-        resolver_calls: calls.load(Ordering::SeqCst),
+        address_evidence,
         worker_thread: thread::current().name().unwrap_or("unnamed").to_owned(),
     };
     head.take()
@@ -1406,6 +1456,66 @@ async fn send_one_inner(
         }
     }
     Ok(())
+}
+
+fn exact_transport_client(
+    scope: &RequestScope,
+    trust: &wreq::tls::trust::CertStore,
+    cached_client: &mut Option<CachedClient>,
+    #[cfg(feature = "test-hooks")] wire_pause: Option<WireDispatchPause>,
+) -> Result<(wreq::Client, Arc<AtomicUsize>, usize, bool), String> {
+    let identity = TransportIdentity::from(scope);
+    let reused_identity = cached_client
+        .as_ref()
+        .is_some_and(|cached| cached.identity == identity);
+    if !reused_identity {
+        // A client owns its connection pool. Never let one survive an exact
+        // transport-identity change: wreq keys a pool by URI authority, not by
+        // teapot's separately checked address and Host-field policy.
+        cached_client.take();
+        let resolver_calls = Arc::new(AtomicUsize::new(0));
+        let resolver = CheckedResolver {
+            expected_name: scope.tls_server_name.clone(),
+            checked_addr: scope.checked_addr,
+            calls: resolver_calls.clone(),
+            #[cfg(feature = "test-hooks")]
+            wire_pause,
+        };
+        let client = wreq::Client::builder()
+            .emulation(wreq_profile(scope.profile)?)
+            // wreq 6.0.0-rc.31 cannot decouple HTTP/2 :authority from the URI
+            // authority used for TLS SNI. Restrict the backend to HTTP/1 so the one
+            // approved Host field is the only application routing authority.
+            .http1_only()
+            .dns_resolver(resolver)
+            .no_proxy()
+            .retry(wreq::retry::Policy::never())
+            .no_gzip()
+            .no_brotli()
+            .no_zstd()
+            .no_deflate()
+            .redirect(wreq::redirect::Policy::none())
+            .tls_cert_store(trust.clone())
+            .tls_cert_verification(!scope.accept_invalid_certificate)
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|error| format!("build wreq client: {}", wreq_error_kind(&error)))?;
+        *cached_client = Some(CachedClient {
+            identity,
+            client,
+            resolver_calls,
+        });
+    }
+    let cached = cached_client
+        .as_ref()
+        .expect("the exact transport client was built");
+    let resolver_calls_before = cached.resolver_calls.load(Ordering::SeqCst);
+    Ok((
+        cached.client.clone(),
+        cached.resolver_calls.clone(),
+        resolver_calls_before,
+        reused_identity,
+    ))
 }
 
 /// Removes every response field scoped to the wreq-to-origin connection.
@@ -1830,7 +1940,7 @@ pub fn available_profiles() -> Vec<String> {
 mod tests {
     use std::{
         io::{Read, Write},
-        net::TcpListener,
+        net::{TcpListener, TcpStream},
         sync::mpsc,
     };
 
@@ -1934,6 +2044,339 @@ mod tests {
             let _ = stream.write_all(&wire_response);
         });
         (address, server)
+    }
+
+    fn read_request_head(stream: &mut TcpStream) -> io::Result<()> {
+        let mut request = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let count = stream.read(&mut chunk)?;
+            if count == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "peer closed before request head",
+                ));
+            }
+            request.extend_from_slice(&chunk[..count]);
+        }
+        Ok(())
+    }
+
+    fn serve_two_keep_alive_requests() -> (SocketAddr, thread::JoinHandle<usize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind keep-alive server");
+        let address = listener.local_addr().expect("keep-alive server address");
+        let server = thread::spawn(move || {
+            let (mut first, _) = listener.accept().expect("accept first connection");
+            read_request_head(&mut first).expect("read first request");
+            first
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .expect("write first response");
+            first
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .expect("bound keep-alive wait");
+
+            match read_request_head(&mut first) {
+                Ok(()) => {
+                    first
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .expect("write second response");
+                    1
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    let (mut second, _) = listener.accept().expect("accept changed transport");
+                    read_request_head(&mut second).expect("read second request");
+                    second
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .expect("write second response");
+                    2
+                }
+                Err(error) => panic!("read second keep-alive request: {error}"),
+            }
+        });
+        (address, server)
+    }
+
+    #[derive(Clone, Copy)]
+    enum InvalidationResponse {
+        Stall,
+        Truncate,
+        Flood,
+    }
+
+    fn accept_within(listener: &TcpListener, duration: Duration) -> TcpStream {
+        listener
+            .set_nonblocking(true)
+            .expect("make invalidation listener nonblocking");
+        let deadline = Instant::now() + duration;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => return stream,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "fresh connection did not arrive");
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("accept fresh connection: {error}"),
+            }
+        }
+    }
+
+    fn serve_invalidation_sequence(
+        second: InvalidationResponse,
+    ) -> (SocketAddr, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind invalidation server");
+        let address = listener.local_addr().expect("invalidation server address");
+        let server = thread::spawn(move || {
+            let (mut first, _) = listener.accept().expect("accept cached connection");
+            read_request_head(&mut first).expect("read cache-populating request");
+            first
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .expect("write cache-populating response");
+            read_request_head(&mut first).expect("read invalidating request");
+
+            match second {
+                InvalidationResponse::Stall => {
+                    first
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n")
+                        .expect("write stalled response head");
+                    first
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .expect("bound stalled connection wait");
+                    let mut byte = [0_u8; 1];
+                    let _ = first.read(&mut byte);
+                }
+                InvalidationResponse::Truncate => {
+                    first
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nxy")
+                        .expect("write truncated response");
+                }
+                InvalidationResponse::Flood => {
+                    first
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\n")
+                        .expect("write flooding response head");
+                    let payload = vec![b'x'; 64 * 1024];
+                    for _ in 0..16 {
+                        if first.write_all(&payload).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            drop(first);
+
+            let mut fresh = accept_within(&listener, Duration::from_secs(2));
+            read_request_head(&mut fresh).expect("read request after invalidation");
+            fresh
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .expect("write response after invalidation");
+        });
+        (address, server)
+    }
+
+    #[test]
+    fn transport_identity_contains_every_connection_policy_field_only() {
+        let address = "127.0.0.1:41001".parse().expect("base address");
+        let base = ordinary_scope(address);
+        let identity = TransportIdentity::from(&base);
+
+        let key_changes = [
+            RequestScope {
+                profile: BrowserProfile::Chrome(149),
+                ..base.clone()
+            },
+            RequestScope {
+                scheme: "https".to_owned(),
+                ..base.clone()
+            },
+            RequestScope {
+                tls_server_name: "other.invalid".to_owned(),
+                ..base.clone()
+            },
+            RequestScope {
+                checked_addr: "127.0.0.1:41002".parse().expect("alternate address"),
+                ..base.clone()
+            },
+            RequestScope {
+                host_header: "other.example".to_owned(),
+                ..base.clone()
+            },
+            RequestScope {
+                accept_invalid_certificate: true,
+                ..base.clone()
+            },
+        ];
+        for changed in key_changes {
+            assert_ne!(identity, TransportIdentity::from(&changed));
+        }
+
+        let request_only_changes = RequestScope {
+            head: true,
+            path_and_query: "/different?query=yes".to_owned(),
+            user_agent: "different user agent".to_owned(),
+            headers: vec![("X-Request-Only".to_owned(), "yes".to_owned())],
+            ..base
+        };
+        assert_eq!(identity, TransportIdentity::from(&request_only_changes));
+    }
+
+    #[test]
+    fn exact_transport_identity_reuses_one_checked_connection() {
+        let (address, server) = serve_two_keep_alive_requests();
+        let (gate, client) = test_client();
+
+        let first = send(&client, ordinary_request(&gate, address)).expect("first response");
+        assert_eq!(first.address_evidence, AddressEvidence::FreshCheckedDial);
+        assert_eq!(first.body.collect_limited(2).expect("first body"), b"ok");
+
+        let second = send(&client, ordinary_request(&gate, address)).expect("second response");
+        assert_eq!(
+            second.address_evidence,
+            AddressEvidence::ReusedExactTransport
+        );
+        assert_eq!(second.body.collect_limited(2).expect("second body"), b"ok");
+        assert_eq!(server.join().expect("join keep-alive server"), 1);
+    }
+
+    #[test]
+    fn transport_key_change_drops_the_old_pool_before_dial() {
+        let (address, server) = serve_two_keep_alive_requests();
+        let (gate, client) = test_client();
+
+        let first = send(&client, ordinary_request(&gate, address)).expect("first response");
+        assert_eq!(first.address_evidence, AddressEvidence::FreshCheckedDial);
+        assert_eq!(first.body.collect_limited(2).expect("first body"), b"ok");
+
+        let mut changed = ordinary_scope(address);
+        changed.host_header = "changed-host.example".to_owned();
+        let second = send(&client, request(&gate, changed)).expect("changed-key response");
+        assert_eq!(second.address_evidence, AddressEvidence::FreshCheckedDial);
+        assert_eq!(second.body.collect_limited(2).expect("second body"), b"ok");
+        assert_eq!(server.join().expect("join changed-key server"), 2);
+    }
+
+    fn populate_exact_transport(
+        gate: &AuthorizationGate,
+        client: &ImpersonateClient,
+        address: SocketAddr,
+    ) {
+        let first = send(client, ordinary_request(gate, address)).expect("populate cache");
+        assert_eq!(first.address_evidence, AddressEvidence::FreshCheckedDial);
+        assert_eq!(first.body.collect_limited(2).expect("populate body"), b"ok");
+    }
+
+    fn assert_fresh_transport_after_invalidation(
+        gate: &AuthorizationGate,
+        client: &ImpersonateClient,
+        address: SocketAddr,
+    ) {
+        let fresh =
+            send(client, ordinary_request(gate, address)).expect("request after invalidation");
+        assert_eq!(fresh.address_evidence, AddressEvidence::FreshCheckedDial);
+        assert_eq!(fresh.body.collect_limited(2).expect("fresh body"), b"ok");
+    }
+
+    #[test]
+    fn cancellation_revocation_and_deadline_drop_the_cached_transport() {
+        for control in ["cancellation", "revocation", "deadline"] {
+            let (address, server) = serve_invalidation_sequence(InvalidationResponse::Stall);
+            let (gate, client) = test_client();
+            populate_exact_transport(&gate, &client, address);
+
+            let scope = ordinary_scope(address);
+            let request = if control == "deadline" {
+                Request {
+                    authorization: gate
+                        .authorize_for(Duration::from_millis(300), &scope)
+                        .expect("authorize bounded request"),
+                    scope,
+                }
+            } else {
+                request(&gate, scope)
+            };
+            let cancellation = RequestCancellation::new();
+            let response = client
+                .try_reserve()
+                .expect("reserve invalidating request")
+                .send_controlled(request, &cancellation)
+                .expect("receive invalidating response head");
+            assert_eq!(
+                response.address_evidence,
+                AddressEvidence::ReusedExactTransport,
+                "{control}"
+            );
+
+            match control {
+                "cancellation" => {
+                    cancellation.cancel();
+                }
+                "revocation" => gate.revoke(),
+                "deadline" => {}
+                _ => unreachable!(),
+            }
+            let error = response
+                .body
+                .collect_limited(4)
+                .expect_err("control must stop stalled body");
+            let expected = match control {
+                "cancellation" => "cancelled",
+                "revocation" => "revoked",
+                "deadline" => "deadline",
+                _ => unreachable!(),
+            };
+            assert!(error.contains(expected), "{control}: {error}");
+
+            assert_fresh_transport_after_invalidation(&gate, &client, address);
+            server.join().expect("join invalidation server");
+        }
+    }
+
+    #[test]
+    fn transport_error_drops_the_cached_transport() {
+        let (address, server) = serve_invalidation_sequence(InvalidationResponse::Truncate);
+        let (gate, client) = test_client();
+        populate_exact_transport(&gate, &client, address);
+
+        let response = send(&client, ordinary_request(&gate, address)).expect("truncated head");
+        assert_eq!(
+            response.address_evidence,
+            AddressEvidence::ReusedExactTransport
+        );
+        let error = response
+            .body
+            .collect_limited(4)
+            .expect_err("truncated body must fail");
+        assert!(error.contains("read wreq response"), "{error}");
+
+        assert_fresh_transport_after_invalidation(&gate, &client, address);
+        server.join().expect("join transport-error server");
+    }
+
+    #[test]
+    fn partial_body_drain_drops_the_cached_transport() {
+        let (address, server) = serve_invalidation_sequence(InvalidationResponse::Flood);
+        let (gate, client) = test_client();
+        populate_exact_transport(&gate, &client, address);
+
+        let response =
+            send(&client, ordinary_request(&gate, address)).expect("flood response head");
+        assert_eq!(
+            response.address_evidence,
+            AddressEvidence::ReusedExactTransport
+        );
+        drop(response.body);
+
+        assert_fresh_transport_after_invalidation(&gate, &client, address);
+        server.join().expect("join partial-drain server");
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -2167,7 +2610,7 @@ mod tests {
                 busy: Arc::new(AtomicBool::new(true)),
                 released: AtomicBool::new(false),
             },
-            resolver_calls: 1,
+            address_evidence: AddressEvidence::FreshCheckedDial,
             worker_thread: "teapot-impersonate-tokio".to_owned(),
         };
         let response_debug = format!("response={response:?}");
@@ -2245,7 +2688,7 @@ mod tests {
         )
         .expect("send request");
         assert_eq!(response.status, 200);
-        assert_eq!(response.resolver_calls, 1);
+        assert_eq!(response.address_evidence, AddressEvidence::FreshCheckedDial);
         assert_eq!(response.worker_thread, "teapot-impersonate-tokio");
         assert_eq!(
             response.body.collect_limited(2).expect("collect body"),

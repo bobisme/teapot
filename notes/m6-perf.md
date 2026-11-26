@@ -568,6 +568,80 @@ concurrent callers, every overload probe returned 2 successes and 30 HTTP
 The alternate remains opt-in. `bn-3z0k` tracks profiling the serial cost
 under the existing authorization and single-request bound.
 
+#### Exact-transport client reuse (`bn-3z0k`)
+
+A quiet repeat of the archived binaries reproduced the serial loss before
+changing production code. The feature binary above delivered 1,249 requests/s
+median (1,241–1,254), while its native backend delivered 12,598 requests/s.
+Attach-only counters over 2,000 requests attributed 3.639 s task-clock,
+13.069 billion cycles and 31.278 billion instructions to impersonation, about
+6.1 times native task-clock and 6.2 times native instructions. Static
+inspection found that the private worker built a new `wreq::Client`, including
+its connection pool, for every request.
+
+The bounded change retains one `wreq::Client` in the existing single-flight
+worker. Its exact transport identity contains the browser profile, scheme, TLS
+server name, checked socket address, Host field, and certificate-verification
+mode. A change to any field drops the old client before building another. The
+cache also drops on cancellation, revocation, either deadline, transport or
+body-stream error, receiver loss, and partial body drain. A clean, fully
+drained response is the only path that retains it. Authorization, the checked
+resolver, the global busy/refusal bound, and response backpressure are
+unchanged. Each response carries typed `FreshCheckedDial` or
+`ReusedExactTransport` evidence; a fresh client must call the checked resolver
+exactly once, while reuse is accepted only for the complete identity with no
+new resolver call.
+
+The release-feature candidate SHA-256 was
+`87c7c10c82a9574299027b538db68d43b84923c5b595174a96984c112dee8d69`.
+After its release build, CPU pressure `some avg10` returned to 0.00, no build
+or test process remained, and load1 decayed from 14.81 to 3.24 before samples
+were counted. Three trials used the archived native and testbed binaries above
+and the same 2,000-request harness.
+
+| Build and backend | Requests/s (range) | Idle RSS range | Peak RSS range |
+|---|---:|---:|---:|
+| Archived default build, native | 12,806 (12,572–13,555) | 45,932–46,260 KiB | 66,044–66,696 KiB |
+| Candidate feature build, native | 13,195 (11,891–14,596) | 49,512–50,512 KiB | 68,676–71,528 KiB |
+| Candidate feature build, impersonate | 2,368 (2,193–2,673) | 49,540–49,956 KiB | 67,660–68,300 KiB |
+
+Relative to the qualified 1,249 requests/s pre-change repeat, exact-client
+reuse improved median serial impersonation throughput by 89.6%. The overload
+probe still exercised the one-request guard: each 32-request trial returned
+20–23 HTTP 403 busy refusals, with the faster accepted requests allowing
+9–12 serial successes during the burst. The cached path nevertheless remained
+82.1% below the same candidate binary's native backend.
+
+One attach-only counter pair in the same quiet window isolated the cache's
+effect further:
+
+| 2,000 impersonated requests under `perf stat` | Archived feature binary | Cached candidate | Change |
+|---|---:|---:|---:|
+| Requests/s | 947 | 2,328 | +145.9% |
+| Task-clock | 4.415 s | 2.172 s | −50.8% |
+| Cycles | 15.890 billion | 7.410 billion | −53.4% |
+| Instructions | 33.277 billion | 16.480 billion | −50.5% |
+| Process CPU ticks | 410 | 191 | −53.4% |
+| Private impersonation-worker ticks | 82 | 6 | −92.7% |
+
+The remaining cost is independently larger than 10%. The private transport
+worker is no longer the dominant sampled thread; `lua-check` still used 69
+ticks and engine worker/writer activity remained. The engine also creates one
+`teapot-impersonate-bridge` OS thread per request and rebuilds a synthetic
+response. `bn-3lsc` tracks that separate bounded optimization; it must preserve
+the same cancellation, evidence, deadline, backpressure, authorization, and
+single-flight semantics rather than broadening this cache change.
+
+Raw evidence is under `target/m6-perf/bn-3z0k-cached/`. The three-trial JSONL
+SHA-256 is
+`20366fc562daa33388195e0ebb75eef2a083ae1fe749109eaf105509b65c32ec`.
+The baseline/candidate counter JSON hashes are
+`f26a40ac4dd430bf7ef6403b47f9a1d2d1350f0f9d3e2ce261a9311ba0377297`
+and `e4fec1ab24e7dfc0db278c9c845088432d3c32aa9e7b97a330e5fce3ae2450c0`;
+their raw `perf stat` hashes are
+`74b69de8ffaae8f764ce23a886606e4c7c09ddb0083bcc43154069cc20a61bf3`
+and `685038b32f16ab0b12e27c39648747fb5ba9897e91fec70456bf3dbf31497ab2`.
+
 ### Pre-M6 baseline repeats
 
 The [pre-M6 baseline](m6-perf-baseline.md) was recorded under substantial CPU
