@@ -535,21 +535,41 @@ impl WsPayload {
             },
             _ => return None,
         };
-        Some(Self {
+        Some(Self::with_content(body, content))
+    }
+
+    const fn with_content(body: &Body, content: BodyContent) -> Self {
+        Self {
             content,
             observed_len: body.observed_len,
             completeness: body.completeness,
             delivery: body.delivery,
-        })
+        }
     }
 }
 
 impl WsRecord {
+    /// Builds the record from an owned message, moving its inline payload
+    /// into the queue.
+    #[must_use]
+    pub fn from_owned_message(flow: FlowId, mut message: WsMessage) -> Option<Self> {
+        let BodyRef::Bytes(bytes) = &mut message.payload.content else {
+            return Self::from_message(flow, &message);
+        };
+        let content = BodyContent::Bytes(std::mem::take(&mut bytes.0));
+        let payload = WsPayload::with_content(&message.payload, content);
+        Self::with_payload(flow, &message, payload)
+    }
+
     /// The record for a message from the flow model. `None` when its payload
     /// is a [`BodyRef`] variant this build does not know.
     #[must_use]
     pub fn from_message(flow: FlowId, message: &WsMessage) -> Option<Self> {
         let payload = WsPayload::from_body(&message.payload)?;
+        Self::with_payload(flow, message, payload)
+    }
+
+    fn with_payload(flow: FlowId, message: &WsMessage, payload: WsPayload) -> Option<Self> {
         let received_payload = match &message.received_payload {
             Some(body) => Some(WsPayload::from_body(body)?),
             None => None,

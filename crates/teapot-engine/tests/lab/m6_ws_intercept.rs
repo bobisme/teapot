@@ -762,6 +762,16 @@ fn fragmented_edit_releases_control_first_and_store_keeps_both_payloads() {
         rows.contains(&StoredWs {
             direction: "client_to_server".to_owned(),
             opcode: "text".to_owned(),
+            sent: b"after".to_vec(),
+            provenance: "relayed".to_owned(),
+            received: None,
+        }),
+        "{rows:#?}"
+    );
+    assert!(
+        rows.contains(&StoredWs {
+            direction: "client_to_server".to_owned(),
+            opcode: "text".to_owned(),
             sent: b"pause forward".to_vec(),
             provenance: "relayed".to_owned(),
             received: None,
@@ -876,29 +886,50 @@ fn one_read_keeps_later_messages_and_controls_behind_the_first_pause() {
         move |cx, net| async move {
             let mut stream = client(&net);
             handshake(&mut stream, false).await;
+            let miss = [
+                masked(false, 1, b"no "),
+                masked(true, 9, b"middle"),
+                masked(true, 0, b"match"),
+            ]
+            .concat();
             let first_wire = masked(true, 1, b"pause one");
             let second_wire = masked(true, 1, b"pause two");
             let ping_wire = masked(true, 9, b"after-two");
+            let retained_wire = first_wire.len() + second_wire.len() + ping_wire.len();
             stream
-                .write_all(&[first_wire, second_wire, ping_wire].concat())
+                .write_all(&[miss.clone(), first_wire, second_wire, ping_wire].concat())
                 .await
                 .expect("one coalesced write");
 
+            let miss_echo = [
+                encode_frame(false, 1, b"no "),
+                encode_frame(true, 10, b"middle"),
+                encode_frame(true, 0, b"match"),
+            ]
+            .concat();
+            assert_eq!(read_exact(&mut stream, miss_echo.len()).await, miss_echo);
             let first = wait_paused(&cx, &intercept).await;
             assert_eq!(
-                intercept
-                    .queue()
-                    .websocket_get(first.id)
-                    .expect("first held")
-                    .snapshot
-                    .payload,
-                b"pause one"
+                first.retained_bytes,
+                (retained_wire + 4 * b"pause one".len()) as u64
             );
+            let held = intercept
+                .queue()
+                .websocket_get(first.id)
+                .expect("first held");
+            assert_eq!(held.snapshot.payload, b"pause one");
             sleep(cx.now(), Duration::from_millis(10)).await;
-            assert!(
-                frames_after_head(&net.handle(addr(ORIGIN)).connections()[0].far.received)
-                    .is_empty(),
-                "later data or ping bypassed the first decision"
+            let peer = net.handle(addr(ORIGIN)).connections();
+            let wire = &peer[0].far.received;
+            let head_end = wire
+                .windows(4)
+                .position(|part| part == b"\r\n\r\n")
+                .expect("request head")
+                + 4;
+            assert_eq!(
+                &wire[head_end..],
+                miss,
+                "the miss must keep its exact fragments, mask and interleaved control"
             );
 
             intercept
@@ -908,19 +939,15 @@ fn one_read_keeps_later_messages_and_controls_behind_the_first_pause() {
             assert_eq!(read_exact(&mut stream, first_echo.len()).await, first_echo);
 
             let second = wait_paused(&cx, &intercept).await;
-            assert_eq!(
-                intercept
-                    .queue()
-                    .websocket_get(second.id)
-                    .expect("second held")
-                    .snapshot
-                    .payload,
-                b"pause two"
-            );
+            let held = intercept
+                .queue()
+                .websocket_get(second.id)
+                .expect("second held");
+            assert_eq!(held.snapshot.payload, b"pause two");
             sleep(cx.now(), Duration::from_millis(10)).await;
             assert_eq!(
-                frames_after_head(&net.handle(addr(ORIGIN)).connections()[0].far.received),
-                vec![(true, 1, b"pause one".to_vec())],
+                frames_after_head(&net.handle(addr(ORIGIN)).connections()[0].far.received)[3..],
+                [(true, 1, b"pause one".to_vec())],
                 "the later ping must remain after the second data decision"
             );
 
@@ -940,9 +967,9 @@ fn one_read_keeps_later_messages_and_controls_behind_the_first_pause() {
     );
 
     let frames = frames_after_head(&net.handle(addr(ORIGIN)).connections()[0].far.received);
-    assert_eq!(frames[0], (true, 1, b"pause one".to_vec()));
-    assert_eq!(frames[1], (true, 1, b"two edited".to_vec()));
-    assert_eq!(frames[2], (true, 9, b"after-two".to_vec()));
+    assert_eq!(frames[3], (true, 1, b"pause one".to_vec()));
+    assert_eq!(frames[4], (true, 1, b"two edited".to_vec()));
+    assert_eq!(frames[5], (true, 9, b"after-two".to_vec()));
 }
 
 #[test]
