@@ -16,6 +16,7 @@ default_agent = "teapot-dev"
 channel = "teapot"
 install_command = "just install"
 check_command = "just check"
+critical_approvers = ["teapot-lead"]
 
 # Companion tools to enable
 [tools]
