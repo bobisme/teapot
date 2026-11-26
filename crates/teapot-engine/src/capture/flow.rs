@@ -145,6 +145,17 @@ impl<S: RecordSink + Marks + Clone> FlowCapture<S> {
 }
 
 impl<S: RecordSink> FlowCapture<S> {
+    /// Captures a read of WebSocket messages, which carry no bus transition.
+    pub(crate) async fn record_websocket_batch<G: Future<Output = ()>>(
+        &mut self,
+        messages: impl ExactSizeIterator<Item = teapot_core::flow::WsMessage>,
+        give_up: impl Fn() -> G,
+    ) {
+        self.recorder
+            .record_websocket_batch(messages, give_up)
+            .await;
+    }
+
     /// Records one piece of a body (`FlowRecorder::record_chunk`: a wait
     /// that gives up skips the piece and leaves capture on). A piece is not a
     /// transition, so nothing is published (bn-25s).

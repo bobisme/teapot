@@ -61,11 +61,12 @@ use teapot_core::flow::{
 use super::WsLimits;
 use super::frames::{Captured, FrameSpan, Observed, Observer};
 use super::handshake::{COMPRESSED_TAG, HANDSHAKE_TAG_PREFIX, RAW_UPGRADE_TAG, Switch};
+use super::intercept::WebSocketIntercept;
 use crate::capture::flow::{FlowCapture, Marks};
 use crate::clock::SharedClock;
 use crate::gate::{Lease, RevokeReason};
 use crate::lua::events::{WS_SKIPPED_TAG, WsAction, WsHooks};
-use crate::pipeline::capture::{CaptureEvent, FlowChange, RecordSink};
+use crate::pipeline::capture::{CaptureEvent, FlowChange, MAX_WEBSOCKET_BATCH_RECORDS, RecordSink};
 use crate::stream::is_cancelled;
 
 /// Bytes moved per read.
@@ -105,7 +106,7 @@ pub struct WsCapture<'a, S> {
     /// bn-2f58: live operator interception, after Lua. Connections that
     /// enter the whole-message hold path read this handle's current rules
     /// for every message rather than keeping a compiled snapshot.
-    pub intercept: Option<super::intercept::WebSocketIntercept>,
+    pub intercept: Option<WebSocketIntercept>,
     /// bn-cad7: relay-owned injection lane registration. `None` when the
     /// flow has no stored id/destination or this is not a valid WebSocket.
     pub injection: Option<super::inject::Registered>,
@@ -217,6 +218,19 @@ struct FailedInjection {
     interruption: crate::stop::Interruption,
 }
 
+#[derive(Clone, Copy)]
+struct HoldPolicy<'a> {
+    limit: Option<u64>,
+    miss_check: Option<&'a WebSocketIntercept>,
+}
+
+#[derive(Default)]
+enum ReadCapture {
+    #[default]
+    Ordinary,
+    BeforeWrite,
+}
+
 impl Hold {
     /// The held bytes of `span` (empty when they were released already).
     fn bytes(&self, span: &FrameSpan) -> &[u8] {
@@ -264,6 +278,8 @@ struct Pump {
     moved: u64,
     observer: Option<Observer>,
     found: Vec<Observed>,
+    /// Complete rule misses in the read buffer await capture before writing.
+    read_capture: ReadCapture,
     /// bn-2nel: holding for hooks; `None` relays as read.
     hold: Option<Hold>,
     /// bn-2nel: bytes released by the hold, to write next.
@@ -312,6 +328,7 @@ impl Pump {
             moved: 0,
             observer,
             found: Vec::new(),
+            read_capture: ReadCapture::Ordinary,
             hold,
             out: Vec::new(),
             out_at: 0,
@@ -326,7 +343,7 @@ impl Pump {
         };
         if let Some(observer) = &mut pump.observer {
             observer.feed(&pump.buf, &mut pump.found);
-            pump.spans.extend(observer.take_spans());
+            pump.spans = observer.take_spans();
         }
         if let Some(hold) = &mut pump.hold {
             hold.held.extend_from_slice(&pump.buf);
@@ -398,6 +415,31 @@ impl Pump {
         }
     }
 
+    /// Keeps a read of complete rule misses in the read buffer so it can
+    /// be written unchanged once the recorder has drained its messages.
+    fn prepare_rule_misses(&mut self, intercept: Option<&WebSocketIntercept>) -> bool {
+        let (Some(hold), Some(observer), Some(intercept)) =
+            (&mut self.hold, &mut self.observer, intercept)
+        else {
+            return false;
+        };
+        if hold.open
+            || hold.passing
+            || !hold.held.is_empty()
+            || self.found.is_empty()
+            || observer.tracked_span_count() != self.found.len()
+            || self.found.len() > MAX_WEBSOCKET_BATCH_RECORDS
+            || !observer.at_message_boundary()
+            || !intercept.batch_misses(self.direction, &self.found)
+        {
+            return false;
+        }
+        hold.from = observer.position();
+        observer.clear_spans();
+        self.read_capture = ReadCapture::BeforeWrite;
+        true
+    }
+
     /// Polls only this direction's operator decision. A timeout is a queue
     /// release, not the connection idle timeout. Cancellation leaves the
     /// waiter for relay teardown, where dropping it removes the queue row.
@@ -458,7 +500,7 @@ impl Pump {
         from: &mut R,
         to: &mut W,
         progressed: &mut bool,
-        hold_limit: Option<u64>,
+        policy: HoldPolicy<'_>,
     ) -> Poll<Result<(), (Side, io::Error)>>
     where
         R: AsyncRead + Unpin,
@@ -581,7 +623,7 @@ impl Pump {
             // inactive may enter whole-message holding later, but only at a
             // boundary where no prefix has already gone on unheld.
             if self.hold.is_none()
-                && let Some(limit) = hold_limit
+                && let Some(limit) = policy.limit
                 && let Some(observer) = &mut self.observer
                 && observer.at_message_boundary()
             {
@@ -611,9 +653,15 @@ impl Pump {
                         *progressed = true;
                         if let Some(observer) = &mut self.observer {
                             observer.feed(&self.buf[..n], &mut self.found);
-                            self.spans.extend(observer.take_spans());
                         }
-                        // bn-2nel: held, not written; the recorder releases it.
+                        // Capture must precede a write that can cancel the
+                        // relay. The raw bytes stay here until the drain.
+                        if self.prepare_rule_misses(policy.miss_check) {
+                            return Poll::Pending;
+                        }
+                        if let Some(observer) = &mut self.observer {
+                            self.spans = observer.take_spans();
+                        }
                         if let Some(hold) = &mut self.hold {
                             hold.held.extend_from_slice(&self.buf[..n]);
                             self.filled = 0;
@@ -697,7 +745,7 @@ where
         }
     };
     let plain = matches!(switch, Switch::WebSocket { extensions: false });
-    let initial_hold = rec.hold_limit(plain, &limits);
+    let initial_hold = rec.hold_policy(plain, &limits).limit;
     let (mut up, mut down) = pumps(observers, early, initial_hold);
     let idle = limits.idle;
     let mut timer = pin!(asupersync::time::sleep(cx.now(), idle));
@@ -734,12 +782,12 @@ where
             } else {
                 false
             };
-            let hold_limit = rec.hold_limit(plain, &limits);
-            let up_state = up.poll(cx, task, client, server, &mut progressed, hold_limit);
+            let policy = rec.hold_policy(plain, &limits);
+            let up_state = up.poll(cx, task, client, server, &mut progressed, policy);
             if let Poll::Ready(Err((side, e))) = up_state {
                 return Poll::Ready(Some(failed(side, &e, true)));
             }
-            let down_state = down.poll(cx, task, server, client, &mut progressed, hold_limit);
+            let down_state = down.poll(cx, task, server, client, &mut progressed, policy);
             if let Poll::Ready(Err((side, e))) = down_state {
                 return Poll::Ready(Some(failed(side, &e, false)));
             }
@@ -821,7 +869,7 @@ struct Recorder<'a, S> {
     /// bn-2nel: the flow's hooks, and the tags they already put on it.
     hooks: Option<WsHooks>,
     /// bn-2f58: operator interception after `hooks`.
-    intercept: Option<super::intercept::WebSocketIntercept>,
+    intercept: Option<WebSocketIntercept>,
     tagged: std::collections::BTreeSet<String>,
 }
 
@@ -829,17 +877,26 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
     /// Whole-message retention is only safe for an uncompressed WebSocket.
     /// Lua has the historical capture cap; operator-only connections use the
     /// stricter live per-message byte budget.
-    fn hold_limit(&self, plain: bool, limits: &WsLimits) -> Option<u64> {
+    fn hold_policy(&self, plain: bool, limits: &WsLimits) -> HoldPolicy<'_> {
         if !plain {
-            return None;
+            return HoldPolicy {
+                limit: None,
+                miss_check: None,
+            };
         }
         if self.hooks.is_some() {
-            return Some(limits.message_cap.saturating_add(HOLD_SLACK));
+            return HoldPolicy {
+                limit: Some(limits.message_cap.saturating_add(HOLD_SLACK)),
+                miss_check: None,
+            };
         }
-        self.intercept
-            .as_ref()
-            .and_then(|intercept| intercept.payload_hold_cap(limits.message_cap))
-            .map(|cap| cap.saturating_add(HOLD_SLACK))
+        let miss_check = self.intercept.as_ref();
+        HoldPolicy {
+            limit: miss_check
+                .and_then(|intercept| intercept.payload_hold_cap(limits.message_cap))
+                .map(|cap| cap.saturating_add(HOLD_SLACK)),
+            miss_check,
+        }
     }
 
     async fn record(&mut self, event: CaptureEvent) {
@@ -869,6 +926,26 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
         .await;
     }
 
+    async fn capture_misses(&mut self, pump: &mut Pump) {
+        let direction = pump.direction;
+        let at = self.capture.clock.now_utc();
+        let seq = &mut self.seq;
+        let give_up = self.capture.give_up;
+        let cx = self.cx;
+        let messages = pump.found.drain(..).map(|observed| {
+            let Observed::Message(captured) = observed else {
+                unreachable!("complete rule-miss batch contains only messages");
+            };
+            let message = Self::message(direction, captured, *seq, at);
+            *seq += 1;
+            message
+        });
+        self.capture
+            .recorder
+            .record_websocket_batch(messages, || asupersync::time::sleep(cx.now(), give_up))
+            .await;
+    }
+
     /// Records everything `pump` found, in order; with a hold, runs the
     /// hooks of each whole data message and releases what goes on (module
     /// docs).
@@ -896,6 +973,13 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
         if pump.pending.is_some() {
             return;
         }
+        if matches!(
+            std::mem::take(&mut pump.read_capture),
+            ReadCapture::BeforeWrite
+        ) {
+            self.capture_misses(pump).await;
+            return;
+        }
         let direction = pump.direction;
         let mut spans = std::mem::take(&mut pump.spans).into_iter();
         let mut found = std::mem::take(&mut pump.found).into_iter();
@@ -912,7 +996,8 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
                     let holdable = captured.completeness == Completeness::Complete
                         && !captured.compressed
                         && matches!(captured.opcode, WsOpcode::Text | WsOpcode::Binary);
-                    let message = self.message(direction, captured);
+                    let message =
+                        Self::message(direction, captured, self.seq, self.capture.clock.now_utc());
                     self.seq += 1;
                     let final_message = if let Some(span) = completing {
                         self.place(pump, span, message, holdable).await
@@ -1183,11 +1268,16 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
         }
     }
 
-    fn message(&self, direction: WsDirection, captured: Captured) -> WsMessage {
+    fn message(
+        direction: WsDirection,
+        captured: Captured,
+        seq: u64,
+        at: time::OffsetDateTime,
+    ) -> WsMessage {
         WsMessage {
             provenance: WsProvenance::Relayed,
             received_payload: None,
-            seq: self.seq,
+            seq,
             direction,
             opcode: captured.opcode,
             payload: Body {
@@ -1197,7 +1287,7 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
                 completeness: captured.completeness,
                 delivery: Delivery::Streamed { from: 0 },
             },
-            at: self.capture.clock.now_utc(),
+            at,
         }
     }
 

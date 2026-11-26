@@ -456,6 +456,70 @@ leaves the rules list empty. The reported rate counts round-trip echoes.
 The nonmatching rule cost 25.8% of median throughput. All echoes passed the
 payload and ordering check. `bn-5gxo` tracks the overhead.
 
+#### Rule-miss follow-up (bn-5gxo)
+
+On the same Threadripper 9970X with Linux 7.2.8 and rustc 1.100.0, the
+unchanged fixture reproduced a 36.4% loss at `6c742b1b1510`. The baseline
+ran at 546,349 echoes/s with no rule and 347,577 with the payload-miss rule.
+Userspace `perf` sampling attached to each proxy at 1,999 Hz over 32
+repetitions of the 4,000-echo transfer per lane. The symbolized release had
+the same `.text` bytes as the stripped binary. Recorder drain rose from
+0.21% to 0.75% of engine cycles and rule evaluation added 0.58%, with most
+samples in the atomic rule and scope snapshot reads. These shares cover the
+entire proxy, including the SQLite capture writer.
+
+The relay checks whole reads of complete data frames against the live
+direction, opcode, and payload selectors when Lua is inactive and the
+direction has no held prefix. The relay verifies the rule snapshot stayed
+current, keeps the bytes in the read buffer while capture drains the
+completed messages, and then writes those bytes unchanged. This preserves
+the captured message if a partial write is cancelled. A possible match,
+fragment, control frame, or incomplete read uses per-message handling. The
+compiled literal search requires valid UTF-8 for every payload hit.
+
+With capture ordered before writes, a confirmed-miss path that queued each
+record individually still cost 25.88% in the standalone fixture and 27.55%
+in the paired cohort. The final path prepares at most 64 capture records
+from one read, moves each inline payload into its record, and admits all
+records under one writer lock when the complete batch fits. A refusal
+preserves the normal per-record waits and deadlines. Larger reads use the
+per-message path.
+
+Both binaries were built with the native release commands above. Re-run
+the standalone three-trial fixture with its normal command.
+
+```sh
+python3 crates/teapot/benches/m6-perf/run.py websocket --native target/release/teapot
+```
+
+| Three-trial cohort | No rule echoes/s (range) | Payload-miss echoes/s (range) | Median throughput loss |
+|---|---:|---:|---:|
+| Optimized, standalone | 497,843 (493,932–543,842) | 457,621 (429,518–473,860) | 8.08% |
+| Baseline, interleaved with optimized | 546,997 (524,745–577,463) | 322,221 (308,310–366,332) | 41.09% |
+| Optimized, interleaved with baseline | 501,092 (498,895–516,904) | 471,312 (420,749–472,395) | 5.94% |
+| Baseline, interleaved with CPU affinity | 589,560 (588,719–592,302) | 412,079 (407,506–414,771) | 30.10% |
+| Optimized, interleaved with CPU affinity | 597,333 (572,838–602,917) | 519,692 (507,048–528,101) | 13.00% |
+
+The interleaved comparison used the same echo function and origin binary,
+with all four binary/rule cases in each round. Every trial verified all
+4,000 echoes, their order, and the close exchange. Linux CPU pressure
+`some avg10` was 0.00 at the start and completion of each cohort. The
+millisecond-scale trials varied. The table reports loss against each
+binary's no-rule median. Taking the median of the three within-round
+losses gives 12.87% for optimized standalone and 8.61% for optimized
+interleaved. The affinity control ran every case on logical
+CPUs 8–15, eight physical cores sharing one L3 cache, using
+`taskset -c 8-15`. That control exceeded the 10% target.
+
+Native SHA-256 values were
+`f7346813514fe7e426e9406d41aab9fb47bf2b57b6f8751747aececd66a0d4d0`
+for the baseline and
+`90a0424780a1229ed3be004c9c886f00b33ae47e03c645334b742f1abd0e57ff`
+for the optimized build. The exact-source rebuild produced the same
+binary hash. The testbed SHA-256 matched the original M6 run. The
+workspace's `target/m6-perf/bn-5gxo-admit-v2*.jsonl` files hold the raw
+trials.
+
 ### SOCKS5 and HTTP CONNECT
 
 Curl opens up to eight connections at once for 256 HTTPS requests. Each request

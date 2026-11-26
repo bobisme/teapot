@@ -65,6 +65,9 @@ use teapot_store::record::{
 };
 use time::OffsetDateTime;
 
+/// Bounds temporary capture records for a read full of small WebSocket frames.
+pub(crate) const MAX_WEBSOCKET_BATCH_RECORDS: usize = 64;
+
 /// One thing the pipeline records about its flow, in flow order. The first
 /// is always [`CaptureEvent::Start`]; the last is [`CaptureEvent::End`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,6 +236,12 @@ pub trait RecordSink: Send + Sync {
 
     /// Queues a record for a flow already started.
     fn send(&self, record: Record) -> impl Future<Output = Result<(), SinkClosed>> + Send + '_;
+
+    /// Queues all records in order or leaves the batch available for normal
+    /// per-record sends.
+    fn try_send_batch(&self, _records: &mut Vec<Record>) -> bool {
+        false
+    }
 }
 
 impl RecordSink for Sender {
@@ -249,6 +258,10 @@ impl RecordSink for Sender {
             .map_err(|e| SinkClosed {
                 reason: e.to_string(),
             })
+    }
+
+    fn try_send_batch(&self, records: &mut Vec<Record>) -> bool {
+        Self::try_send_batch(self, records)
     }
 }
 
@@ -450,6 +463,38 @@ impl<S: RecordSink> FlowRecorder<S> {
         };
         self.state = next;
         recorded
+    }
+
+    /// Records completed WebSocket messages before the relay writes their
+    /// bytes. A full batch falls back to the usual per-record wait and deadline.
+    pub(crate) async fn record_websocket_batch<G: Future<Output = ()>>(
+        &mut self,
+        messages: impl ExactSizeIterator<Item = WsMessage>,
+        give_up: impl Fn() -> G,
+    ) {
+        debug_assert!(messages.len() <= MAX_WEBSOCKET_BATCH_RECORDS);
+        let State::Capturing { sink, flow } = &self.state else {
+            messages.for_each(drop);
+            return;
+        };
+        let mut records = Vec::with_capacity(messages.len());
+        records.extend(
+            messages
+                .filter_map(|message| WsRecord::from_owned_message(*flow, message))
+                .map(|record| Record::WebSocket(Box::new(record))),
+        );
+        if sink.try_send_batch(&mut records) {
+            return;
+        }
+        for record in records {
+            let unavailable = match race(sink.send(record), give_up()).await {
+                Some(Ok(())) => continue,
+                Some(Err(_)) => &self.counters.lost,
+                None => &self.counters.gave_up,
+            };
+            self.state = lose(unavailable).0;
+            return;
+        }
     }
 }
 

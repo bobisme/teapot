@@ -823,6 +823,45 @@ impl Sender {
             .map(drop)
     }
 
+    /// Queues a batch of records in order if the whole batch fits. A failed
+    /// attempt leaves the records and writer queue untouched so the caller
+    /// can send each record normally with backpressure.
+    #[must_use]
+    pub fn try_send_batch(&self, records: &mut Vec<Record>) -> bool {
+        let count = records.len();
+        if count == 0 {
+            return true;
+        }
+        let cost = records
+            .iter()
+            .map(Record::cost)
+            .fold(0_usize, usize::saturating_add);
+        let mut state = lock(&self.shared.state);
+        let bytes = state.bytes.saturating_add(cost);
+        if !matches!(state.intake, Intake::Open)
+            || state.items.len().saturating_add(count) > self.shared.max_records
+            || (bytes > self.shared.max_bytes && !(count == 1 && state.bytes == 0))
+        {
+            return false;
+        }
+        let first = state.items.is_empty();
+        let at = Instant::now();
+        state.items.extend(records.drain(..).map(|record| Queued {
+            cost: record.cost(),
+            item: Item::Record(record),
+            at,
+        }));
+        state.bytes = bytes;
+        self.shared
+            .accepted
+            .fetch_add(count as u64, Ordering::Release);
+        drop(state);
+        if first {
+            self.shared.work.notify_one();
+        }
+        true
+    }
+
     /// Queues a new flow if it fits, without blocking, and returns its ID.
     /// IDs are allocated in queue order (see `crate::record`, "Flow IDs").
     ///
@@ -1087,6 +1126,53 @@ mod tests {
             destination: None,
             connection: Box::default(),
         }
+    }
+
+    #[test]
+    fn batch_admission_is_atomic_and_keeps_queue_order() {
+        let cost = note(1, 16).cost();
+        for tx in [sender(2, usize::MAX), sender(3, 2 * cost)] {
+            let first = note(1, 16);
+            let second = note(2, 16);
+            let third = note(3, 16);
+            tx.try_send(first.clone()).expect("one record fits");
+            let mut batch = vec![second.clone(), third.clone()];
+            assert!(!tx.try_send_batch(&mut batch), "only one would fit");
+            assert_eq!(batch, [second.clone(), third.clone()]);
+            assert_eq!(tx.mark().seq, 1);
+            {
+                let state = lock(&tx.shared.state);
+                assert_eq!(state.items.len(), 1);
+                assert_eq!(state.bytes, cost);
+            }
+
+            let mut queued = Vec::new();
+            assert_eq!(tx.shared.take(1, &mut queued), 1);
+            assert!(tx.try_send_batch(&mut batch));
+            assert_eq!(batch, []);
+            assert_eq!(tx.mark().seq, 3);
+            assert_eq!(tx.shared.take(3, &mut queued), 2);
+            for (queued, expected) in queued.iter().zip([first, second, third]) {
+                assert!(matches!(&queued.item, Item::Record(record) if *record == expected));
+                assert_eq!(queued.cost, cost);
+            }
+        }
+    }
+
+    #[test]
+    fn batch_admission_respects_full_queues_and_the_single_oversize_rule() {
+        let tx = sender(1, 1);
+        let first = note(1, 16);
+        let second = note(2, 16);
+        let mut batch = vec![first.clone(), second.clone()];
+        assert!(!tx.try_send_batch(&mut batch));
+        assert_eq!(batch, [first, second.clone()]);
+        batch.truncate(1);
+        assert!(tx.try_send_batch(&mut batch), "one oversize record fits");
+        batch.push(second.clone());
+        assert!(!tx.try_send_batch(&mut batch), "queue full");
+        assert_eq!(batch, [second]);
+        assert_eq!(tx.mark().seq, 1);
     }
 
     #[test]

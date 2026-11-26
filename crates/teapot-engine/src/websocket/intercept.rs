@@ -19,15 +19,17 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use memchr::memmem::Finder;
 use teapot_core::filter::eval::{Matcher, ScopedContext, Scratch};
 use teapot_core::flow::{
-    Annotations, BodyRef, Flow, FlowId, FlowState, Origin, Provenance, WsDirection, WsMessage,
-    WsOpcode,
+    Annotations, BodyRef, Completeness, Flow, FlowId, FlowState, Origin, Provenance, WsDirection,
+    WsMessage, WsOpcode,
 };
 use teapot_store::config::intercept::{
     OnTimeout, WebSocketDirection, WebSocketOpcode, WebSocketRule,
 };
 
+use super::frames::Observed;
 use crate::intercept::queue::{
     HoldId, WebSocketConnectionBudget, WebSocketDecision, WebSocketEditGuard, WebSocketHoldError,
     WebSocketQueueError, WebSocketQueueLimits, WebSocketWaiter,
@@ -56,7 +58,7 @@ pub(crate) struct CompiledRule {
     matcher: Matcher,
     direction: WebSocketDirection,
     opcode: WebSocketOpcode,
-    payload_contains: Option<String>,
+    payload_contains: Option<Finder<'static>>,
 }
 
 impl CompiledRule {
@@ -69,17 +71,31 @@ impl CompiledRule {
             matcher: Matcher::new(&parsed),
             direction: rule.direction,
             opcode: rule.opcode,
-            payload_contains: rule.payload_contains.clone(),
+            payload_contains: rule
+                .payload_contains
+                .as_ref()
+                .map(|needle| Finder::new(needle.as_bytes()).into_owned()),
         })
     }
 
-    fn matches(&self, flow: &Flow, message: &WsMessage, scope: &teapot_core::scope::Scope) -> bool {
-        if !direction_matches(self.direction, message.direction)
-            || !opcode_matches(self.opcode, message.opcode)
-            || !payload_matches(self.payload_contains.as_deref(), message)
-        {
-            return false;
-        }
+    fn selects_message(&self, direction: WsDirection, opcode: WsOpcode, payload: &[u8]) -> bool {
+        direction_matches(self.direction, direction)
+            && opcode_matches(self.opcode, opcode)
+            && self.payload_contains.as_ref().is_none_or(|finder| {
+                // A byte miss also rules out a UTF-8 match. A byte hit
+                // still needs valid UTF-8 for the entire text message.
+                opcode == WsOpcode::Text
+                    && finder.find(payload).is_some()
+                    && std::str::from_utf8(payload).is_ok()
+            })
+    }
+
+    fn matches_flow(
+        &self,
+        flow: &Flow,
+        message: &WsMessage,
+        scope: &teapot_core::scope::Scope,
+    ) -> bool {
         let mut view = flow.clone();
         view.websocket = Some(vec![message.clone()]);
         let noise = FlowNoise(None);
@@ -110,18 +126,6 @@ const fn opcode_matches(rule: WebSocketOpcode, message: WsOpcode) -> bool {
             | (WebSocketOpcode::Text, WsOpcode::Text)
             | (WebSocketOpcode::Binary, WsOpcode::Binary)
     )
-}
-
-fn payload_matches(contains: Option<&str>, message: &WsMessage) -> bool {
-    let Some(needle) = contains else {
-        return true;
-    };
-    if message.opcode != WsOpcode::Text {
-        return false;
-    }
-    message_bytes(message)
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        .is_some_and(|text| text.contains(needle))
 }
 
 fn message_bytes(message: &WsMessage) -> Option<&[u8]> {
@@ -207,6 +211,26 @@ impl WebSocketIntercept {
         Some(relay_cap.min(u64::try_from(payload).unwrap_or(u64::MAX)))
     }
 
+    /// Checks complete, untouched data messages from one read before its
+    /// wire bytes are released. A config change during this check leaves the
+    /// batch to the ordinary per-message path.
+    pub(crate) fn batch_misses(&self, direction: WsDirection, found: &[Observed]) -> bool {
+        let set = self.intercept.current();
+        let misses = found.iter().all(|observed| {
+            let Observed::Message(captured) = observed else {
+                return false;
+            };
+            captured.completeness == Completeness::Complete
+                && !captured.compressed
+                && matches!(captured.opcode, WsOpcode::Text | WsOpcode::Binary)
+                && !set
+                    .websocket
+                    .iter()
+                    .any(|rule| rule.selects_message(direction, captured.opcode, &captured.payload))
+        });
+        misses && Arc::ptr_eq(&set, &self.intercept.current())
+    }
+
     /// Matches and queues one post-Lua complete data message. `None` means no
     /// rule matched. A hold error means fail open with a non-secret tag.
     pub(crate) fn hold(
@@ -219,11 +243,15 @@ impl WebSocketIntercept {
         }
         let payload = message_bytes(message)?;
         let set = self.intercept.current();
-        let scope = self.intercept.scope().current();
-        let rule = set
-            .websocket
-            .iter()
-            .find(|rule| rule.matches(&self.flow, message, &scope))?;
+        let mut scope = None;
+        let rule = set.websocket.iter().find(|rule| {
+            rule.selects_message(message.direction, message.opcode, payload)
+                && rule.matches_flow(
+                    &self.flow,
+                    message,
+                    scope.get_or_insert_with(|| self.intercept.scope().current()),
+                )
+        })?;
         let limits = WebSocketQueueLimits {
             items: set.websocket_queue_capacity,
             message_bytes: set.websocket_message_retained_bytes,
@@ -483,6 +511,182 @@ mod tests {
             provenance: teapot_core::flow::WsProvenance::Relayed,
             received_payload: None,
             at: epoch(),
+        }
+    }
+
+    mod cancelled_write {
+        use super::*;
+
+        use std::future::{Future, ready};
+        use std::io;
+        use std::pin::Pin;
+        use std::sync::Mutex;
+        use std::task::{Context, Poll};
+
+        use asupersync::Cx;
+        use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
+        use asupersync::runtime::RuntimeBuilder;
+        use teapot_store::queue::CommitMark;
+        use teapot_store::record::{FlowStart, Record};
+
+        use crate::capture::bus::{BusConfig, EventBus};
+        use crate::capture::flow::{FlowCapture, Marks};
+        use crate::gate::Lease;
+        use crate::obs::counters::Counters;
+        use crate::pipeline::capture::{CaptureEvent, RecordSink, SinkClosed};
+        use crate::websocket::WsLimits;
+        use crate::websocket::handshake::Switch;
+        use crate::websocket::relay::{Early, WsCapture, WsEnd, frame_bytes, relay};
+
+        #[derive(Clone)]
+        struct Sink {
+            records: Arc<Mutex<Vec<Record>>>,
+            accept_batch: bool,
+        }
+
+        impl RecordSink for Sink {
+            fn start_flow(
+                &self,
+                _: FlowStart,
+            ) -> impl Future<Output = Result<FlowId, SinkClosed>> + Send + '_ {
+                ready(Ok(FlowId(7)))
+            }
+
+            fn send(
+                &self,
+                record: Record,
+            ) -> impl Future<Output = Result<(), SinkClosed>> + Send + '_ {
+                self.records.lock().expect("sink").push(record);
+                ready(Ok(()))
+            }
+
+            fn try_send_batch(&self, records: &mut Vec<Record>) -> bool {
+                if self.accept_batch {
+                    self.records.lock().expect("sink").append(records);
+                }
+                self.accept_batch
+            }
+        }
+
+        impl Marks for Sink {
+            fn mark(&self) -> Option<CommitMark> {
+                None
+            }
+
+            fn watch(&self, _: &EventBus) {}
+        }
+
+        struct Stream<'a> {
+            input: &'a [u8],
+            written: Vec<u8>,
+            cx: &'a Cx,
+        }
+
+        impl AsyncRead for Stream<'_> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                out: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                let (read, rest) = self.input.split_at(self.input.len().min(out.remaining()));
+                out.put_slice(read);
+                self.input = rest;
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncWrite for Stream<'_> {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                data: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if self.written.is_empty() {
+                    self.written.push(data[0]);
+                    return Poll::Ready(Ok(1));
+                }
+                self.cx.set_cancel_requested(true);
+                Poll::Ready(Err(io::ErrorKind::Interrupted.into()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        #[test]
+        fn a_rule_miss_is_captured_before_a_partial_write_is_cancelled() {
+            for accept_batch in [false, true] {
+                check_cancelled_write(accept_batch);
+            }
+        }
+
+        fn check_cancelled_write(accept_batch: bool) {
+            let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+            runtime.block_on(async {
+                let cx = Cx::current().expect("task context");
+                let (intercept, websocket, _) = setup(&section(4));
+                let payload = b"status";
+                let wire = frame_bytes(WsDirection::ClientToServer, WsOpcode::Text, payload)
+                    .expect("masked frame");
+                let mut client = Stream {
+                    input: &wire,
+                    written: Vec::new(),
+                    cx: &cx,
+                };
+                let mut server = Stream {
+                    input: &[],
+                    written: Vec::new(),
+                    cx: &cx,
+                };
+                let sink = Sink {
+                    records: Arc::default(),
+                    accept_batch,
+                };
+                let bus = EventBus::new(BusConfig::default(), Arc::new(Counters::default()));
+                let mut recorder = FlowCapture::new(Some(sink.clone()), Arc::default(), &bus);
+                recorder
+                    .record(
+                        CaptureEvent::Start(Box::new(FlowStart::from_flow(&websocket.flow))),
+                        std::future::pending(),
+                    )
+                    .await;
+                let report = Box::pin(relay(
+                    &cx,
+                    &mut client,
+                    &mut server,
+                    Early::default(),
+                    Switch::WebSocket { extensions: false },
+                    WsLimits::default(),
+                    WsCapture {
+                        recorder: &mut recorder,
+                        clock: clock(),
+                        give_up: Duration::from_secs(1),
+                        hooks: None,
+                        intercept: Some(websocket),
+                        injection: None,
+                    },
+                    &Lease::never(),
+                ))
+                .await;
+                assert_eq!(report.end, WsEnd::Cancelled);
+                assert_eq!(server.written, wire[..1]);
+                assert_eq!(report.summary.client_to_server, 1);
+                assert_eq!(intercept.queue().websocket_len(), 0);
+                let records = std::mem::take(&mut *sink.records.lock().expect("sink"));
+                let [Record::FlowUpdate(_), Record::WebSocket(record)] = records.as_slice() else {
+                    panic!("expected one complete WebSocket record, got {records:?}");
+                };
+                assert_eq!(
+                    record.payload,
+                    teapot_store::record::BodyContent::Bytes(payload.to_vec())
+                );
+                assert_eq!(record.completeness, Completeness::Complete);
+            });
         }
     }
 

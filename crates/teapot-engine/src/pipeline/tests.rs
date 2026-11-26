@@ -1124,6 +1124,7 @@ struct FakeSink {
     got: Mutex<Vec<Record>>,
     starts: AtomicUsize,
     fail_after: Option<usize>,
+    full_after: Option<usize>,
     full: bool,
 }
 
@@ -1136,17 +1137,21 @@ impl RecordSink for Arc<FakeSink> {
         Ok(FlowId(u64::try_from(n).unwrap_or(0) + 7))
     }
 
-    fn send(&self, record: Record) -> impl Future<Output = Result<(), SinkClosed>> + Send + '_ {
-        let mut got = self.got.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.fail_after.is_some_and(|n| got.len() >= n) {
+    async fn send(&self, record: Record) -> Result<(), SinkClosed> {
+        {
+            let mut got = self.got.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.fail_after.is_some_and(|n| got.len() >= n) {
+                return Err(SinkClosed {
+                    reason: "writer failed".to_owned(),
+                });
+            }
+            if self.full_after.is_none_or(|n| got.len() < n) {
+                got.push(record);
+                return Ok(());
+            }
             drop(got);
-            return std::future::ready(Err(SinkClosed {
-                reason: "writer failed".to_owned(),
-            }));
         }
-        got.push(record);
-        drop(got);
-        std::future::ready(Ok(()))
+        std::future::pending().await
     }
 }
 
@@ -1293,6 +1298,53 @@ fn a_full_queue_waits_only_until_give_up() {
     }));
     let outcome = block_on(recorder.record(event, std::future::ready(())));
     assert_eq!(outcome, Recorded::Uncaptured);
+    assert_eq!(counters.counts().gave_up, 1);
+    assert!(!recorder.is_capturing());
+}
+
+#[test]
+fn websocket_batch_fallback_keeps_order_and_gives_up_at_the_full_record() {
+    use teapot_core::flow::{Body, WsDirection, WsMessage, WsOpcode, WsProvenance};
+
+    let at = FixedClock.now_utc();
+    let counters = Arc::new(CaptureCounters::default());
+    let sink = Arc::new(FakeSink {
+        full_after: Some(1),
+        ..FakeSink::default()
+    });
+    let mut recorder = FlowRecorder::new(Some(Arc::clone(&sink)), Arc::clone(&counters));
+    let start = CaptureEvent::Start(Box::new(FlowStart {
+        http_version: None,
+        h2_stream: None,
+        origin: Origin::Proxy,
+        provenance: Provenance::Relayed,
+        parent: None,
+        started_at: at,
+        destination: None,
+        connection: Box::default(),
+    }));
+    assert_eq!(
+        block_on(recorder.record(start, std::future::pending())),
+        Recorded::Captured
+    );
+    let read = [0, 1, 2].into_iter().map(|seq| WsMessage {
+        seq,
+        direction: WsDirection::ClientToServer,
+        opcode: WsOpcode::Text,
+        payload: Body::complete_bytes(b"miss".to_vec()),
+        provenance: WsProvenance::Relayed,
+        received_payload: None,
+        at,
+    });
+    let deadlines = AtomicUsize::new(0);
+    block_on(recorder.record_websocket_batch(read, || {
+        deadlines.fetch_add(1, Ordering::Relaxed);
+        std::future::ready(())
+    }));
+    let got = sink.got.lock().expect("sink");
+    assert!(matches!(got.as_slice(), [Record::WebSocket(first)] if first.seq == 0));
+    drop(got);
+    assert_eq!(deadlines.load(Ordering::Relaxed), 2);
     assert_eq!(counters.counts().gave_up, 1);
     assert!(!recorder.is_capturing());
 }
