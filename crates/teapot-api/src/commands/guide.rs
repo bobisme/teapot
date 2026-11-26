@@ -1289,7 +1289,7 @@ pub const TOPICS: &[Topic] = &[
     Topic {
         name: "bot-protection",
         title: "Diagnose bot protection without widening the test",
-        summary: "preflight one scoped target, then choose impersonation, manual clearance, or an owner allowlist",
+        summary: "preflight one scoped target, then choose a job solver, impersonation, manual clearance, or an owner allowlist",
         steps: &[
             step(
                 "Preview the defensive preflight. It reports one native GET and sends or spends nothing",
@@ -1316,7 +1316,7 @@ pub const TOPICS: &[Topic] = &[
                 "teapot doctor --target https://127.0.0.1:8443/app/challenge/fingerprint --fingerprint-trial --json",
             ),
             step(
-                "When browser-profile transport is still challenged, obtain the authorized clearance manually; teapot does not solve it",
+                "The diagnostic never solves. Scan, fuzz, and HTTP crawl jobs permit one contained browser solve per host and one retry by default when Chromium is available; [challenge] solve = true is the default. Use --no-solve on those commands or set [challenge] solve = false to disable them. Macro replay is opt-in with teapot flows replay --macro NAME --step N --solve; --headed shows that solve browser for operator interaction and is paired with --solve. Plain flow replay does not solve. Only supported JavaScript clearance challenges are in scope: image CAPTCHAs are not solved and success is not guaranteed. Obtain authorized clearance manually when needed; the target owner must allowlist the test source if challenges still block the work",
                 "teapot browser https://app.example.test/",
             ),
             step(
