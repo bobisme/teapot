@@ -665,8 +665,59 @@ fn pty_findings_child() {
     assert_eq!(fake.calls("findings.reopen").len(), 0);
 }
 
+// The driver must match only bytes observed since the preceding key was sent.
+#[derive(Default)]
+struct PtyStepOutput {
+    bytes: Vec<u8>,
+}
+
+impl PtyStepOutput {
+    fn push(&mut self, chunk: &[u8], marker: &str) -> bool {
+        self.bytes.extend_from_slice(chunk);
+        self.bytes
+            .windows(marker.len())
+            .any(|w| w == marker.as_bytes())
+    }
+
+    fn key_sent(&mut self) {
+        self.bytes.clear();
+    }
+}
+
+#[test]
+fn pty_step_markers_are_fragment_safe_and_cannot_reuse_an_old_paint() {
+    let marker = "open      disclosure";
+    for split in 1..marker.len() {
+        let mut output = PtyStepOutput::default();
+        assert!(output.push(marker.as_bytes(), marker));
+        output.key_sent();
+        assert!(!output.push(b"unrelated output", marker), "split {split}");
+        assert!(
+            !output.push(&marker.as_bytes()[..split], marker),
+            "split {split}"
+        );
+        assert!(
+            output.push(&marker.as_bytes()[split..], marker),
+            "split {split}"
+        );
+    }
+}
+
 #[test]
 fn findings_state_and_points_paint_on_a_native_eighty_column_pty() {
+    run_findings_pty();
+}
+
+// Run explicitly when investigating scheduling or terminal-paint flakes.
+#[test]
+#[ignore = "native PTY stress repeat"]
+fn findings_native_pty_stress_repeat() {
+    for _ in 0..25 {
+        run_findings_pty();
+    }
+}
+
+fn run_findings_pty() {
     let exe = std::env::current_exe().expect("test exe path");
     let inner = "stty cols 80 rows 24 && exec timeout 12s \"$TEAPOT_FINDINGS_TEST_EXE\" \
                  --exact findings_view::pty_findings_child --nocapture --test-threads=1";
@@ -686,11 +737,14 @@ fn findings_state_and_points_paint_on_a_native_eighty_column_pty() {
         ("Flows", b"5"),
         ("HIGH · 1 finding", b"s"),
         ("showing dismissed", b"s"),
-        ("open      disclosure", b"o"),
+        // The selected open row can be painted as fragments with cursor moves.
+        // The newly visible fixed row is a distinct paint of the all-state view.
+        ("fixed     cmdi", b"o"),
         ("already open", b"q"),
     ];
     let mut next = 0;
     let mut bytes = Vec::new();
+    let mut step_output = PtyStepOutput::default();
     let mut chunk = [0; 4096];
     loop {
         let count = output.read(&mut chunk).expect("read pty output");
@@ -699,18 +753,20 @@ fn findings_state_and_points_paint_on_a_native_eighty_column_pty() {
         }
         bytes.extend_from_slice(&chunk[..count]);
         if let Some((marker, key)) = steps.get(next)
-            && bytes.windows(marker.len()).any(|w| w == marker.as_bytes())
+            && step_output.push(&chunk[..count], marker)
         {
             input.write_all(*key).expect("write pty input");
+            step_output.key_sent();
             next += 1;
         }
     }
     let status = child.wait().expect("wait for the findings pty child");
     let seen = String::from_utf8_lossy(&bytes);
     assert!(
-        status.success() && next == steps.len(),
-        "pty stopped at step {next}: {seen:?}"
+        status.success(),
+        "pty child exited {status} at step {next}: {seen:?}"
     );
+    assert_eq!(next, steps.len(), "pty ended before all steps: {seen:?}");
     assert!(
         seen.contains("GET 127.0.0.1/app/vuln/cmd/ping host"),
         "{seen:?}"
@@ -719,7 +775,13 @@ fn findings_state_and_points_paint_on_a_native_eighty_column_pty() {
         seen.contains("POST 127.0.0.1/app/vuln/cmd/ping $.host"),
         "{seen:?}"
     );
-    for state in ["open      disclosure", "fixed     cmdi", "dismissed cmdi"] {
+    // The selected row may be emitted with a cursor skip over the six
+    // unchanged blank cells between its state and title.
+    assert!(
+        seen.contains("open      disclosure") || seen.contains("open\x1b[6Cdisclosure"),
+        "missing open finding row: {seen:?}"
+    );
+    for state in ["fixed     cmdi", "dismissed cmdi"] {
         assert!(seen.contains(state), "missing {state:?}: {seen:?}");
     }
     assert!(!seen.contains("Open finding again"), "{seen:?}");
