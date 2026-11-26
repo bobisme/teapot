@@ -471,13 +471,12 @@ impl Recorder for ResponseEvidence {
 
 type Work<'a> = Pin<Box<dyn Future<Output = Ended> + Send + 'a>>;
 
-struct Flight<'a> {
+struct RequestInput {
     shared: Shared,
     length: Option<u64>,
-    work: Work<'a>,
 }
 
-impl Flight<'_> {
+impl RequestInput {
     fn data(&self, bytes: &[u8]) -> Result<(), ErrorCode> {
         if bytes.is_empty() {
             return Ok(());
@@ -526,6 +525,42 @@ impl Flight<'_> {
     }
 }
 
+struct PendingRequest {
+    input: RequestInput,
+    method: WireBytes,
+}
+
+impl From<RequestHead> for PendingRequest {
+    fn from(request: RequestHead) -> Self {
+        let method = request
+            .head
+            .start
+            .request_line()
+            .expect("validated HTTP/2 request")
+            .method
+            .clone();
+        let shared = Arc::new(Mutex::new(StreamState {
+            inbound: VecDeque::from([
+                MessageEvent::Head(Box::new(request.head)),
+                MessageEvent::Framing(request.framing),
+            ]),
+            ..StreamState::default()
+        }));
+        Self {
+            input: RequestInput {
+                shared,
+                length: request.length,
+            },
+            method,
+        }
+    }
+}
+
+struct Flight<'a> {
+    input: RequestInput,
+    work: Work<'a>,
+}
+
 enum Ready {
     Output(u32),
     Credit(u32, u32),
@@ -547,7 +582,7 @@ fn work(
             if flight.work.as_mut().poll(task).is_ready() {
                 return Poll::Ready(Ready::Done(id));
             }
-            let mut state = state(&flight.shared);
+            let mut state = state(&flight.input.shared);
             let credit = std::mem::take(&mut state.input_credit);
             if credit != 0 && state.input != InputState::Reset {
                 return Poll::Ready(Ready::Credit(id, credit));
@@ -568,26 +603,14 @@ struct Relay<'a, R, D: Dial> {
     tags: Vec<String>,
     limits: Limits,
     flights: BTreeMap<u32, Flight<'a>>,
+    pending: BTreeMap<u32, PendingRequest>,
     blocked: BTreeSet<u32>,
     previous: u32,
 }
 
 impl<R: Resolve + 'static, D: Dial> Relay<'_, R, D> {
-    fn open(&mut self, id: u32, request: RequestHead) {
-        let method = request
-            .head
-            .start
-            .request_line()
-            .expect("validated HTTP/2 request")
-            .method
-            .clone();
-        let shared = Arc::new(Mutex::new(StreamState {
-            inbound: VecDeque::from([
-                MessageEvent::Head(Box::new(request.head)),
-                MessageEvent::Framing(request.framing),
-            ]),
-            ..StreamState::default()
-        }));
+    fn open(&mut self, id: u32, PendingRequest { input, method }: PendingRequest) {
+        let shared = &input.shared;
         let work = Box::pin(super::http1::serve_h2_stream(
             self.cx,
             self.ctx,
@@ -595,25 +618,25 @@ impl<R: Resolve + 'static, D: Dial> Relay<'_, R, D> {
             self.role,
             self.tags.clone(),
             StreamClient {
-                shared: Arc::clone(&shared),
+                shared: Arc::clone(shared),
             },
             StreamExchange {
                 id,
-                shared: Arc::clone(&shared),
+                shared: Arc::clone(shared),
                 response: MessageReader::responses(method.as_bytes(), CodecLimits::default()),
                 informational: false,
                 captured_response_head: false,
                 captured_response_bytes: 0,
             },
         ));
-        self.flights.insert(
-            id,
-            Flight {
-                shared,
-                length: request.length,
-                work,
-            },
-        );
+        self.flights.insert(id, Flight { input, work });
+    }
+
+    fn request_input(&self, id: u32) -> Option<&RequestInput> {
+        self.flights
+            .get(&id)
+            .map(|flight| &flight.input)
+            .or_else(|| self.pending.get(&id).map(|request| &request.input))
     }
 
     async fn run<S: ConnStream>(
@@ -635,6 +658,13 @@ impl<R: Resolve + 'static, D: Dial> Relay<'_, R, D> {
             }
             self.receive(driver, event).await?;
         }
+        self.drive(driver).await
+    }
+
+    async fn drive<S: ConnStream>(
+        &mut self,
+        driver: &mut Driver<S, ResponseEvidence>,
+    ) -> Result<ConnectionEnd, DriverError> {
         loop {
             let deadline = self
                 .flights
@@ -670,25 +700,28 @@ impl<R: Resolve + 'static, D: Dial> Relay<'_, R, D> {
                 raw,
                 admission: GateDecision::Allow,
                 ..
-            } => {
-                if self.flights.len() >= self.limits.max_concurrent_streams as usize {
-                    Some((stream_id, ErrorCode::RefusedStream))
-                } else {
-                    match request_head(headers, &raw, &self.facts) {
-                        Ok(request) => {
-                            if !request.ended {
-                                driver.defer_receive_capacity(stream_id)?;
-                            }
-                            self.open(stream_id, request);
-                            None
-                        }
-                        Err(code) => Some((stream_id, code)),
+            } => match request_head(headers, &raw, &self.facts) {
+                Ok(request) if self.pending.len() < self.limits.max_concurrent_streams as usize => {
+                    if !request.ended {
+                        driver.defer_receive_capacity(stream_id)?;
                     }
+                    let request = request.into();
+                    if self.flights.len() < self.limits.max_concurrent_streams as usize {
+                        self.open(stream_id, request);
+                    } else {
+                        // A closed stream can still occupy an exchange slot while
+                        // its capture settles. Keep processing frames while the
+                        // replacement waits. Pending requests still count as wire
+                        // streams, and receive credit is released only by a flight.
+                        self.pending.insert(stream_id, request);
+                    }
+                    None
                 }
-            }
+                Ok(_) => Some((stream_id, ErrorCode::RefusedStream)),
+                Err(code) => Some((stream_id, code)),
+            },
             Event::BodyChunk { stream_id, bytes } => self
-                .flights
-                .get(&stream_id)
+                .request_input(stream_id)
                 .and_then(|f| f.data(&bytes).err())
                 .map(|code| (stream_id, code)),
             Event::Trailers {
@@ -696,11 +729,10 @@ impl<R: Resolve + 'static, D: Dial> Relay<'_, R, D> {
                 headers,
                 raw,
             } => self
-                .flights
-                .get(&stream_id)
-                .and_then(|flight| match trailers(headers, &raw) {
+                .request_input(stream_id)
+                .and_then(|input| match trailers(headers, &raw) {
                     Ok(trailers) => {
-                        state(&flight.shared).trailers = Some(trailers);
+                        state(&input.shared).trailers = Some(trailers);
                         None
                     }
                     Err(code) => Some((stream_id, code)),
@@ -709,8 +741,7 @@ impl<R: Resolve + 'static, D: Dial> Relay<'_, R, D> {
                 stream_id,
                 outcome: StreamEnd::Complete,
             } => self
-                .flights
-                .get(&stream_id)
+                .request_input(stream_id)
                 .and_then(|f| f.end().err())
                 .map(|code| (stream_id, code)),
             Event::End { stream_id, .. } => {
@@ -736,7 +767,9 @@ impl<R: Resolve + 'static, D: Dial> Relay<'_, R, D> {
 
     fn fail_stream(&mut self, id: u32) {
         if let Some(flight) = self.flights.get(&id) {
-            state(&flight.shared).fail();
+            state(&flight.input.shared).fail();
+        } else {
+            self.pending.remove(&id);
         }
         self.blocked.remove(&id);
     }
@@ -755,7 +788,7 @@ impl<R: Resolve + 'static, D: Dial> Relay<'_, R, D> {
                 let flight = self.flights.remove(&id).expect("stream work exists");
                 self.blocked.remove(&id);
                 let reset = {
-                    let state = state(&flight.shared);
+                    let state = state(&flight.input.shared);
                     if state.input == InputState::Reset {
                         None
                     } else if !state.output_done {
@@ -766,14 +799,18 @@ impl<R: Resolve + 'static, D: Dial> Relay<'_, R, D> {
                         None
                     }
                 };
+                drop(flight);
                 if let Some(code) = reset {
                     driver.reset_stream(id, code).await?;
+                }
+                if let Some((id, request)) = self.pending.pop_first() {
+                    self.open(id, request);
                 }
                 Ok(())
             }
             Ready::Output(id) => match self.write(driver, id).await {
                 Err(DriverError::OutputTooLarge { got, limit }) => {
-                    state(&self.flights[&id].shared).output_failure = Some(format!(
+                    state(&self.flights[&id].input.shared).output_failure = Some(format!(
                         "HTTP/2 response field section was {got} bytes, over the {limit}-byte limit"
                     ));
                     tracing::debug!(
@@ -795,7 +832,7 @@ impl<R: Resolve + 'static, D: Dial> Relay<'_, R, D> {
         driver: &mut Driver<S, ResponseEvidence>,
         id: u32,
     ) -> Result<(), DriverError> {
-        let shared = &self.flights[&id].shared;
+        let shared = &self.flights[&id].input.shared;
         let (output, capacity) = {
             let mut state = state(shared);
             let capacity = driver.available_send_capacity(id).min(DATA_PIECE);
@@ -886,12 +923,14 @@ where
         tags,
         limits,
         flights: BTreeMap::new(),
+        pending: BTreeMap::new(),
         blocked: BTreeSet::new(),
         previous: 0,
     };
     let outcome = relay.run(&mut driver).await;
+    relay.pending.clear();
     for flight in relay.flights.values() {
-        state(&flight.shared).fail();
+        state(&flight.input.shared).fail();
     }
     // Give interrupted exchanges the capture queue's usual deadline to
     // settle their flows and drop intercept holds.
@@ -922,5 +961,172 @@ where
             tracing::debug!(connection = ?relay.facts.id, ?other, "HTTP/2 connection ended");
             Ended::Failed(Failure::Unusable("http2"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::{pending, ready};
+    use std::time::Duration;
+
+    use asupersync::io::{DuplexStream, duplex};
+    use asupersync::lab::{LabConfig, run_async_under_lab_with_config};
+
+    use crate::clock::SystemClock;
+    use crate::dispatch::ConnSettings;
+    use crate::h2::driver::NoopRecorder;
+    use crate::upstream::dial::TcpDialer;
+    use crate::upstream::system_resolver::SystemResolver;
+
+    fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+        future.poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    async fn request(client: &mut Driver<DuplexStream>, end_stream: bool) -> u32 {
+        client
+            .open_stream(
+                vec![
+                    Header::new(":method", "POST"),
+                    Header::new(":scheme", "https"),
+                    Header::new(":authority", "example.test"),
+                    Header::new(":path", "/hello"),
+                ],
+                end_stream,
+            )
+            .await
+            .expect("transport has a stream slot")
+    }
+
+    async fn accept_head(
+        relay: &mut Relay<'_, SystemResolver, TcpDialer>,
+        server: &mut Driver<DuplexStream, ResponseEvidence>,
+        id: u32,
+    ) {
+        let head = loop {
+            let event = server
+                .next_event()
+                .await
+                .expect("read frame")
+                .expect("event");
+            if matches!(event, Event::Head { stream_id, .. } if stream_id == id) {
+                break event;
+            }
+            assert!(matches!(event, Event::SendCapacityChanged), "{event:?}");
+        };
+        relay.receive(server, head).await.expect("admit request");
+    }
+
+    fn assert_upload(input: &RequestInput, body: &[u8]) {
+        let state = state(&input.shared);
+        assert!(state.input == InputState::Ended);
+        assert!(
+            matches!(state.inbound.get(2), Some(MessageEvent::BodyChunk(chunk)) if chunk == body)
+        );
+        drop(state);
+    }
+
+    #[test]
+    fn pending_replacement_keeps_h2_frames_moving_while_capture_settles() {
+        let ((), report) = run_async_under_lab_with_config(LabConfig::new(77), |cx| async move {
+            let clock = SystemClock::shared();
+            let wait = Duration::from_secs(5);
+            let ctx = ConnContext::new(
+                clock.clone(),
+                Arc::new(SystemResolver),
+                Arc::new(TcpDialer),
+                ConnSettings::new(wait, wait),
+            );
+            let limits = Limits {
+                max_concurrent_streams: 2,
+                ..Limits::default()
+            };
+            let (client, server) = duplex(4096);
+            let mut client = Driver::client(client, limits, clock.clone(), NoopRecorder, AllowAll);
+            let mut server =
+                Driver::server(server, limits, clock, ResponseEvidence::default(), AllowAll);
+            server.enable_bounded_streaming();
+            server.preserve_field_bytes();
+            {
+                let mut handshake = pin!(client.handshake());
+                assert!(poll_once(handshake.as_mut()).is_pending());
+                server.handshake().await.expect("server handshake");
+                handshake.await.expect("client handshake");
+            }
+            let mut relay = Relay {
+                cx: &cx,
+                ctx: &ctx,
+                facts: ConnectionFacts::default(),
+                role: ListenerRole::Main,
+                tags: Vec::new(),
+                limits,
+                flights: BTreeMap::new(),
+                pending: BTreeMap::new(),
+                blocked: BTreeSet::new(),
+                previous: 0,
+            };
+            let first = request(&mut client, true).await;
+            accept_head(&mut relay, &mut server, first).await;
+            let end = server.next_event().await.expect("read end").expect("end");
+            relay.receive(&mut server, end).await.expect("request end");
+            let flight = relay.flights.get_mut(&first).expect("first exchange");
+            flight.work = Box::pin(pending());
+            server
+                .send_fields(first, Some(200), &Headers::default(), false)
+                .await
+                .expect("response head");
+            state(&flight.input.shared).outbound = Some(Output::End(Headers::default()));
+            relay.write(&mut server, first).await.expect("response end");
+            while !matches!(
+                client.next_event().await.expect("read response").expect("response"),
+                Event::End { stream_id, outcome: StreamEnd::Complete } if stream_id == first
+            ) {}
+
+            let sibling = request(&mut client, false).await;
+            accept_head(&mut relay, &mut server, sibling).await;
+            relay
+                .flights
+                .get_mut(&sibling)
+                .expect("sibling exchange")
+                .work = Box::pin(pending());
+
+            let replacement = request(&mut client, false).await;
+            for (id, body) in [(sibling, b"sibling".as_slice()), (replacement, b"queued")] {
+                client
+                    .send_data(id, Bytes::from_static(body), true)
+                    .await
+                    .expect("send upload");
+            }
+            let ping = client.send_readiness_ping().await.expect("send PING");
+            {
+                let mut relay = pin!(relay.drive(&mut server));
+                let progress = poll_once(relay.as_mut());
+                assert!(progress.is_pending(), "relay ended early: {progress:?}");
+                let mut ack = pin!(client.next_event());
+                let ack = poll_once(ack.as_mut());
+                assert!(
+                    matches!(ack, Poll::Ready(Ok(Some(Event::ReadinessAck(opaque)))) if opaque == ping),
+                    "expected PING ACK while the capture waits, got {ack:?}"
+                );
+            }
+            assert_eq!(relay.flights.len(), 2);
+            assert_upload(&relay.flights[&sibling].input, b"sibling");
+            assert_upload(&relay.pending[&replacement].input, b"queued");
+
+            relay.flights.get_mut(&first).expect("capture tail").work =
+                Box::pin(ready(Ended::Clean));
+            let done =
+                poll_fn(|task| work(&mut relay.flights, &relay.blocked, relay.previous, task))
+                    .await;
+            assert!(matches!(done, Ready::Done(id) if id == first));
+            relay
+                .perform(&mut server, done)
+                .await
+                .expect("settle capture");
+            assert!(relay.pending.is_empty());
+            assert_eq!(relay.flights.len(), 2);
+            assert_upload(&relay.flights[&replacement].input, b"queued");
+        });
+        assert!(report.quiescent, "{report:?}");
     }
 }
