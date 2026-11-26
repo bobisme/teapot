@@ -7,8 +7,8 @@ Add or remove tags on flows
 Usage: teapot flows tag [OPTIONS] <FLOW|FILTER> <TAG>...
 
 Arguments:
-  <FLOW|FILTER>  The flows: comma-separated IDs, `@last` or `@-n`; or a filter (one
-                 quoted argument).
+  <FLOW|FILTER>  The flows: comma-separated IDs or selectors (`@last`, `@-n`, `@sel`);
+                 or a filter (one quoted argument). In a list, repeats name a flow once.
   <TAG>...       The tags to add (to remove with `--remove`): letters, digits and
                  `_ - . : / @ + =`, up to 64 bytes each.
 

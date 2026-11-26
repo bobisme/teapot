@@ -7,7 +7,7 @@ Send copies of a request at the same moment and group the answers
 Usage: teapot flows race [OPTIONS] [FLOW]
 
 Arguments:
-  [FLOW]  The flow whose request is raced: an id, `@last` or `@-n`. Not with
+  [FLOW]  The flow whose request is raced: an ID, `@last`, `@-n` or `@sel`. Not with
           `--macro`.
 
 Options:
@@ -30,7 +30,8 @@ Options:
                                   (`status:200 res.body:"redeemed"`). Default: a 2xx answer.
       --times <N>                 Copies of the request, 1 to 100 (a race has 2 to 100 requests in
                                   all). Default 20; with `--with`, 1.
-      --with <FLOW>               Another flow raced against it, once. Repeatable. All requests must go
+      --with <FLOW>               Another flow raced against it, once: an ID, `@last`, `@-n` or `@sel`.
+                                  Repeatable. All requests must go
                                   to one host.
   -h, --help                      Print help
 

@@ -9,10 +9,10 @@
 //!   entry lives exactly as long as its `clients attach` request: the
 //!   handler holds a [`Registration`], and the socket server drops the
 //!   handler's future when the connection closes, which drops it.
-//! - [`SelectionResolver`] rewrites every whole-value `@sel` or
-//!   `@sel:<client>` argument to the flow ID it names before the command's
-//!   arguments are parsed, and adds a `selector-resolved` advice naming the
-//!   ID and the client to the reply. A bare `@sel` with several clients
+//! - [`SelectionResolver`] rewrites every flow selector argument, including
+//!   each `@sel` in documented comma-separated ID lists, to the flow ID it
+//!   names before the command's arguments are parsed. It adds one
+//!   `selector-resolved` advice per distinct selector. A bare `@sel` with several clients
 //!   attached is refused with the list; with none, refused with a hint.
 //!   The command's audit row records the flow ID, never `@sel`.
 //!
@@ -35,12 +35,13 @@ use asupersync::time::sleep;
 use serde_json::Value;
 use teapot_api::commands::clients::{
     Attached, ClientInfo, ClientsAttach, ClientsList, ClientsSelect, ClientsSelectArgs, Detached,
-    SEL, Selected, sel_target, selector_values,
+    SEL, Selected, comma_flow_id_fields, sel_target, selector_values,
 };
 use teapot_api::registry::{
     Advice, AdviceLevel, CommandError, Handler, Items, NoArgs, Prepare, Prepared, Reply, Request,
     StreamHandler, reason,
 };
+use teapot_store::selector::Selector;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -271,32 +272,98 @@ fn describe(clients: &[ClientInfo]) -> String {
 #[derive(Debug, Clone)]
 pub struct SelectionResolver(pub Arc<Clients>);
 
-fn mentions_sel(args: &Value) -> bool {
-    let is_sel = |v: &Value| v.as_str().is_some_and(|s| sel_target(s).is_some());
-    match args {
-        Value::Object(map) => map.values().any(|v| match v {
-            Value::Array(items) => items.iter().any(is_sel),
-            other => is_sel(other),
-        }),
-        _ => false,
+fn mentions_sel(args: &Value, command: &str) -> bool {
+    let mut args = args.clone();
+    selector_values(&mut args, command).any(|value| {
+        if value.contains(',') {
+            selection_list(value, command)
+        } else {
+            sel_target(value).is_some()
+        }
+    })
+}
+
+/// Whether `value` is a documented comma-separated list containing `@sel`.
+/// Validate every other item first so malformed filters are left to their
+/// normal parser instead of being mistaken for a selector list.
+fn selection_list(value: &str, command: &str) -> bool {
+    if comma_flow_id_fields(command).is_empty() {
+        return false;
     }
+    let mut has_selection = false;
+    for item in value.split(',').map(str::trim) {
+        if item.is_empty() && matches!(command, "macros.create" | "macros.check") {
+            continue;
+        }
+        if sel_target(item).is_some() {
+            has_selection = true;
+        } else if matches!(command, "flows.tag" | "flows.delete") {
+            if item.parse::<Selector>().is_err() {
+                return false;
+            }
+        } else if item.parse::<u64>().ok().is_none_or(|id| id == 0) {
+            return false;
+        }
+    }
+    has_selection
+}
+
+fn resolve_selection(
+    clients: &Clients,
+    target: Option<&str>,
+    cache: &mut BTreeMap<Option<String>, (u64, String)>,
+) -> Result<(u64, String), CommandError> {
+    let key = target.map(str::to_owned);
+    if let Some(resolved) = cache.get(&key) {
+        return Ok(resolved.clone());
+    }
+    let resolved = clients.resolve(target)?;
+    cache.insert(key, resolved.clone());
+    Ok(resolved)
 }
 
 impl Prepare for SelectionResolver {
     fn prepare(&self, request: &Request) -> Result<Option<Prepared>, CommandError> {
         // `clients select` names its client by ID and has no selector.
-        if !mentions_sel(&request.args) {
+        if !mentions_sel(&request.args, &request.command) {
             return Ok(None);
         }
         let mut args = request.args.clone();
         let mut resolved: Vec<(String, u64, String)> = Vec::new();
-        for value in selector_values(&mut args) {
-            let target = sel_target(value).flatten().map(str::to_owned);
-            let written = value.clone();
-            let (flow, client) = self.0.resolve(target.as_deref())?;
-            *value = flow.to_string();
-            if !resolved.iter().any(|(w, _, _)| *w == written) {
-                resolved.push((written, flow, client));
+        let mut selections = BTreeMap::new();
+        for value in selector_values(&mut args, &request.command) {
+            if value.contains(',') && selection_list(value, &request.command) {
+                let mut rewritten = Vec::new();
+                for part in value.split(',') {
+                    let trimmed = part.trim();
+                    if let Some(target) = sel_target(trimmed) {
+                        let written = trimmed.to_owned();
+                        let (flow, client) = resolve_selection(&self.0, target, &mut selections)?;
+                        if !resolved.iter().any(|(w, _, _)| *w == written) {
+                            resolved.push((written, flow, client));
+                        }
+                        let leading = part.len() - part.trim_start().len();
+                        let trailing = part.len() - part.trim_end().len();
+                        rewritten.push(format!(
+                            "{}{}{}",
+                            &part[..leading],
+                            flow,
+                            &part[part.len() - trailing..]
+                        ));
+                    } else {
+                        rewritten.push(part.to_owned());
+                    }
+                }
+                *value = rewritten.join(",");
+            } else if !value.contains(',') {
+                let target = sel_target(value).flatten().map(str::to_owned);
+                let written = value.clone();
+                let (flow, client) =
+                    resolve_selection(&self.0, target.as_deref(), &mut selections)?;
+                *value = flow.to_string();
+                if !resolved.iter().any(|(w, _, _)| *w == written) {
+                    resolved.push((written, flow, client));
+                }
             }
         }
         let advice = resolved
@@ -438,6 +505,10 @@ mod tests {
         Request::new("flows.show", args, Client::new(ClientKind::Cli), at())
     }
 
+    fn request_as(command: &str, args: Value) -> Request {
+        Request::new(command, args, Client::new(ClientKind::Cli), at())
+    }
+
     #[test]
     fn a_registration_lasts_as_long_as_it_is_held() {
         let clients = Arc::new(Clients::new());
@@ -526,5 +597,82 @@ mod tests {
         ] {
             assert_eq!(resolver.prepare(&request(args)).expect("ok"), None);
         }
+        assert_eq!(
+            resolver
+                .prepare(&request_as(
+                    "flows.tag",
+                    json!({"target": "host:example.com,@sel"}),
+                ))
+                .expect("filter is not an ID list"),
+            None
+        );
+    }
+
+    #[test]
+    fn mixed_id_lists_resolve_selection_once_and_keep_list_semantics() {
+        let clients = Arc::new(Clients::new());
+        let resolver = SelectionResolver(Arc::clone(&clients));
+        let one = clients.attach(at()).expect("attach");
+        clients.select(one.id(), Some(12)).expect("select");
+
+        let p = resolver
+            .prepare(&request_as(
+                "flows.tag",
+                json!({"target": "3, @sel, @sel", "tags": ["todo"]}),
+            ))
+            .expect("resolves")
+            .expect("rewritten");
+        assert_eq!(p.args["target"], "3, 12, 12");
+        assert_eq!(p.advice.len(), 1, "duplicate selectors share advice");
+        assert_eq!(
+            p.advice[0].message,
+            "@sel is flow 12, the selection of tui-1"
+        );
+
+        let two = clients.attach(at()).expect("attach second");
+        clients.select(two.id(), Some(40)).expect("select second");
+        let ambiguous = resolver
+            .prepare(&request_as("flows.delete", json!({"target": "3,@sel"})))
+            .expect_err("ambiguous list selection");
+        assert_eq!(ambiguous.reason(), SEL_AMBIGUOUS);
+        assert_eq!(ambiguous.fix(), Some("teapot clients list"));
+
+        let named = resolver
+            .prepare(&request_as(
+                "macros.check",
+                json!({"name": "checkout", "flows": ["3,@sel:tui-2"]}),
+            ))
+            .expect("named selection")
+            .expect("rewritten");
+        assert_eq!(named.args["flows"], json!(["3,40"]));
+        assert_eq!(named.advice.len(), 1);
+        assert!(named.advice[0].message.contains("selection of tui-2"));
+        let repeated_steps = resolver
+            .prepare(&request_as(
+                "macros.check",
+                json!({"name": "checkout", "flows": ["@sel:tui-2,@sel:tui-2"]}),
+            ))
+            .expect("repeated step selectors")
+            .expect("rewritten");
+        assert_eq!(repeated_steps.args["flows"], json!(["40,40"]));
+        let empty_slots = resolver
+            .prepare(&request_as(
+                "macros.create",
+                json!({"name": "checkout", "from": "3,,@sel:tui-1"}),
+            ))
+            .expect("empty macro list slots are ignored")
+            .expect("rewritten");
+        assert_eq!(empty_slots.args["from"], "3,,12");
+
+        let no_selection = Arc::new(Clients::new());
+        let resolver = SelectionResolver(Arc::clone(&no_selection));
+        let err = resolver
+            .prepare(&request_as(
+                "macros.create",
+                json!({"name": "checkout", "from": "3,@sel"}),
+            ))
+            .expect_err("missing selection");
+        assert_eq!(err.reason(), SEL_NO_CLIENT);
+        assert_eq!(err.fix(), Some("teapot flows list"));
     }
 }

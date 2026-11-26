@@ -7,7 +7,7 @@ Set or clear a flow's note
 Usage: teapot flows note [OPTIONS] <FLOW> [TEXT]
 
 Arguments:
-  <FLOW>  The flow: an ID, `@last` or `@-n`.
+  <FLOW>  The flow: an ID, `@last`, `@-n` or `@sel`.
   [TEXT]  The note text (up to 64 KiB). Replaces any note the flow has.
 
 Options:

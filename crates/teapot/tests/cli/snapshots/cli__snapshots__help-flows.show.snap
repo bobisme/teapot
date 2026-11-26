@@ -7,7 +7,7 @@ Show one flow
 Usage: teapot flows show [OPTIONS] <FLOW>
 
 Arguments:
-  <FLOW>  The flow: an ID, `@last` or `@-n`.
+  <FLOW>  The flow: an ID, `@last`, `@-n` or `@sel`.
 
 Options:
       --base64               Include every body as base64, text or binary, for a byte view (the

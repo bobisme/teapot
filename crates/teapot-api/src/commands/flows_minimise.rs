@@ -96,7 +96,7 @@ pub mod reasons {
 /// Arguments of `teapot flows minimise`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct FlowsMinimiseArgs {
-    /// The flow whose request is minimised: an id, `@last` or `@-n`.
+    /// The flow whose request is minimised: an ID, `@last`, `@-n` or `@sel`.
     pub flow: String,
     /// A filter the answer must match instead of being the same as the
     /// original's: response terms only (`status:200 res.body:"role"`), as a

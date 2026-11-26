@@ -7,7 +7,7 @@ Export flows as HAR, curl, HTTPie or raw
 Usage: teapot flows export [OPTIONS] [FLOW|FILTER]...
 
 Arguments:
-  [FLOW|FILTER]...  Flows: IDs, `@last` and `@-n`; or filter terms, which export the
+  [FLOW|FILTER]...  Flows: IDs, `@last`, `@-n` and `@sel`; or filter terms, which export the
                     matching flows, newest first, at most --limit.
 
 Options:

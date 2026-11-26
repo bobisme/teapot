@@ -57,6 +57,7 @@ use teapot_core::session::{Session, SessionName};
 use teapot_store::open::{OpenError, open_read};
 use teapot_store::query::{BodyRead, FlowReader};
 use teapot_store::record::MessageKind;
+use teapot_store::selector::{Selector, SelectorError};
 use teapot_store::sessions;
 
 use super::Offline;
@@ -101,6 +102,12 @@ fn parse_flows(items: &[String]) -> Result<Vec<FlowId>, CommandError> {
     let mut ids = Vec::new();
     for item in items {
         for word in item.split(',').map(str::trim).filter(|w| !w.is_empty()) {
+            if matches!(word.parse::<Selector>(), Ok(Selector::Selection)) {
+                return Err(super::flows::selector_error(
+                    &SelectorError::NeedsTui,
+                    "list",
+                ));
+            }
             let id = word.parse::<u64>().ok().filter(|n| *n > 0).ok_or_else(|| {
                 CommandError::usage(
                     reasons::BAD_FLOW_ID,
@@ -1240,5 +1247,18 @@ impl Handler<EngineCtx> for MacrosCheck {
         args: MacrosCheckArgs,
     ) -> impl Future<Output = Result<Reply<MacroChecked>, CommandError>> + Send {
         ready(check(ctx, &args))
+    }
+}
+
+#[cfg(test)]
+mod selector_tests {
+    use super::*;
+
+    #[test]
+    fn selection_without_an_engine_has_the_shared_structured_error() {
+        let error =
+            parse_flows(&["3,@sel:tui-2".to_owned()]).expect_err("selection needs the engine");
+        assert_eq!(error.reason(), "needs-tui");
+        assert_eq!(error.fix(), Some("teapot flows list"));
     }
 }

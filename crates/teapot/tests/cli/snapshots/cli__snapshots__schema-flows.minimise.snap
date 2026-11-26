@@ -14,7 +14,7 @@ expression: pretty(schema)
             "type": "boolean"
           },
           "flow": {
-            "description": "The flow whose request is minimised: an id, `@last` or `@-n`.",
+            "description": "The flow whose request is minimised: an ID, `@last`, `@-n` or `@sel`.",
             "type": "string"
           },
           "keep": {

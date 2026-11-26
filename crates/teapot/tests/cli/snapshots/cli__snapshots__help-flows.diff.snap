@@ -7,8 +7,8 @@ Compare two flows
 Usage: teapot flows diff [OPTIONS] <A> <B>
 
 Arguments:
-  <A>  The first flow: an ID, `@last` or `@-n`.
-  <B>  The second flow: an ID, `@last` or `@-n`.
+  <A>  The first flow: an ID, `@last`, `@-n` or `@sel`.
+  <B>  The second flow: an ID, `@last`, `@-n` or `@sel`.
 
 Options:
       --context <CONTEXT>  Unchanged lines shown around each changed run of a text body, 0 to

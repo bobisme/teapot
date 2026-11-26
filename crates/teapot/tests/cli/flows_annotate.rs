@@ -7,6 +7,7 @@
 //! lock, and then against a real engine on a control socket, so the writes go
 //! through the engine's one store writer.
 
+use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -264,6 +265,69 @@ fn a_flow_still_being_captured_is_not_deleted() {
     assert_eq!(rows(&root, "flows"), 3, "nothing was deleted");
 }
 
+fn attached_selection_resolves_in_flow_lists<F, P>(
+    root: &Path,
+    vars: &[(&str, PathBuf)],
+    cli: &F,
+    parse: &P,
+) where
+    F: Fn(&[&str]) -> Output,
+    P: Fn(&Output, i32) -> Value,
+{
+    // An attached TUI with no selection gives the structured selector error;
+    // selecting a flow then works in a mixed comma-separated ID list.
+    let mut attach = Command::new(env!("CARGO_BIN_EXE_teapot"));
+    attach
+        .args(["clients", "attach", "--json", "--project"])
+        .arg(root)
+        .env("HOME", root)
+        .env_remove("TEAPOT_FORMAT")
+        .env("NO_COLOR", "1")
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in vars {
+        attach.env(k, v);
+    }
+    let mut attach = attach.spawn().expect("attach client");
+    let mut first = String::new();
+    std::io::BufReader::new(attach.stdout.take().expect("attach stdout"))
+        .read_line(&mut first)
+        .expect("attached item");
+    assert!(first.contains("tui-1"), "{first}");
+
+    let missing = cli(&["flows", "tag", "1,@sel", "todo"]);
+    assert_eq!(
+        code(&missing),
+        1,
+        "{}{}",
+        stdout(&missing),
+        stderr(&missing)
+    );
+    let missing: Value = serde_json::from_str(stderr(&missing).trim()).expect("error JSON");
+    assert_eq!(missing["error"]["reason"], "sel-empty", "{missing}");
+    assert_eq!(missing["error"]["fix"], "teapot clients list", "{missing}");
+
+    let selected = parse(&cli(&["clients", "select", "tui-1", "--flow", "2"]), 0);
+    assert_eq!(selected["selected"]["flow"], 2, "{selected}");
+    let mixed = parse(&cli(&["flows", "tag", "1,@sel,@sel", "selected"]), 0);
+    assert_eq!(
+        mixed["tagged"]["flows"],
+        serde_json::json!([1, 2]),
+        "{mixed}"
+    );
+    assert_eq!(mixed["tagged"]["count"], 2, "duplicates name one flow");
+    assert!(
+        mixed["advice"]
+            .as_array()
+            .is_some_and(|advice| advice.iter().any(|a| a["type"] == "selector-resolved")),
+        "{mixed}"
+    );
+    attach.kill().expect("detach client");
+    attach.wait().expect("reap client");
+}
+
 #[test]
 fn through_a_running_engine_the_one_writer_does_the_work() {
     let (tmp, root) = three();
@@ -318,6 +382,9 @@ fn through_a_running_engine_the_one_writer_does_the_work() {
     assert_eq!(tagged["tagged"]["added"], 1, "{tagged}");
     let found = parse(&cli(&["flows", "list", "tag:todo", "--fields", "id"]), 0);
     assert_eq!(ids(&found), [1]);
+
+    attached_selection_resolves_in_flow_lists(&root, &vars, &cli, &parse);
+
     let noted = parse(&cli(&["flows", "note", "1", "via the engine"]), 0);
     assert_eq!(noted["noted"]["flow"], 1, "{noted}");
 

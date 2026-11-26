@@ -261,7 +261,7 @@ fn two_tuis_at_sel_is_refused_with_the_list_and_resolves_with_a_client() {
     // `--client` (what the CLI's flag does to the arguments): resolved once,
     // and the reply states the ID.
     let mut args = json!({"flow": "@sel"});
-    bind_selection(&mut args, b.client());
+    bind_selection(&mut args, "flows.show", b.client());
     let shown = engine.cli("flows.show", &args).expect("resolves");
     assert_eq!(shown_id(&shown), second);
     let stated = shown
@@ -1310,7 +1310,7 @@ fn moving_the_cursor_makes_sel_resolve_to_that_flow() {
             .any(|(c, sel)| c == attached.client() && *sel == Some(ids[0]))
     });
     let mut args = json!({"flow": "@sel"});
-    bind_selection(&mut args, attached.client());
+    bind_selection(&mut args, "flows.show", attached.client());
     let shown = engine.cli("flows.show", &args).expect("resolves");
     assert_eq!(shown_id(&shown), ids[0]);
     drop(attached);

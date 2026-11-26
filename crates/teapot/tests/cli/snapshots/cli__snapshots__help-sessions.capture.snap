@@ -12,7 +12,8 @@ Arguments:
           reserved).
 
 Options:
-      --from <FLOW>         The login flow: an ID, `@last` or `@-N`. Works with no engine.
+      --from <FLOW>         The login flow: an ID, `@last`, `@-N` or `@sel`. `@sel` needs an engine;
+                            the other selectors work with no engine.
       --hide-field <FIELD>  Also keep this login field out of the macro: store its value with
                             the session's secrets and refer to it (a name the built-in rules do
                             not see as a credential, such as a user name). Repeatable.

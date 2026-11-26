@@ -15,7 +15,7 @@ expression: pretty(schema)
           },
           "from": {
             "default": null,
-            "description": "The login flow: an ID, `@last` or `@-N`. Works with no engine.",
+            "description": "The login flow: an ID, `@last`, `@-N` or `@sel`. `@sel` needs an engine;\nthe other selectors work with no engine.",
             "type": [
               "string",
               "null"

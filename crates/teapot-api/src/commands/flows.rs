@@ -8,7 +8,8 @@
 //! needs one.
 //!
 //! Flows are named by a selector wherever one flow is meant: a flow ID,
-//! `@last` (the newest flow) or `@-n` (the n-th newest). The reply states what
+//! `@last` (the newest flow), `@-n` (the n-th newest) or `@sel` (the
+//! attached TUI's selection). The reply states what
 //! a selector resolved to. `@sel` (the TUI's selection) is refused until the
 //! TUI exists.
 //!
@@ -438,7 +439,7 @@ const fn default_max_body() -> u64 {
 /// Arguments of `teapot flows show`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct FlowsShowArgs {
-    /// The flow: an ID, `@last` or `@-n`.
+    /// The flow: an ID, `@last`, `@-n` or `@sel`.
     pub flow: String,
     /// `all` (default), `request`, `response`, `headers` or `body`.
     #[serde(default)]
@@ -1032,7 +1033,7 @@ const fn default_export_limit() -> u32 {
 /// Arguments of `teapot flows export`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct FlowsExportArgs {
-    /// Flows: IDs, `@last` and `@-n`; or filter terms, which export the
+    /// Flows: IDs, `@last`, `@-n` and `@sel`; or filter terms, which export the
     /// matching flows, newest first, at most --limit.
     #[serde(default)]
     pub flows: Vec<String>,

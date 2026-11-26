@@ -7,7 +7,7 @@ Find the smallest request that still gets the same answer
 Usage: teapot flows minimise [OPTIONS] <FLOW>
 
 Arguments:
-  <FLOW>  The flow whose request is minimised: an id, `@last` or `@-n`.
+  <FLOW>  The flow whose request is minimised: an ID, `@last`, `@-n` or `@sel`.
 
 Options:
       --keep <FILTER>             A filter the answer must match instead of being the same as the

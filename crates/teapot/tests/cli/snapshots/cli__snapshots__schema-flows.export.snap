@@ -70,7 +70,7 @@ expression: pretty(schema)
           },
           "flows": {
             "default": [],
-            "description": "Flows: IDs, `@last` and `@-n`; or filter terms, which export the\nmatching flows, newest first, at most --limit.",
+            "description": "Flows: IDs, `@last`, `@-n` and `@sel`; or filter terms, which export the\nmatching flows, newest first, at most --limit.",
             "items": {
               "type": "string"
             },

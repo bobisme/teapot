@@ -7,7 +7,7 @@ Scan the endpoints of history with the active checks, within a budget
 Usage: teapot scan start [OPTIONS] [FILTER|URL|FLOW]
 
 Arguments:
-  [FILTER|URL|FLOW]  What to scan: a flow (`412`, `@last`), a URL (the flows under that
+  [FILTER|URL|FLOW]  What to scan: a flow (`412`, `@last`, `@-n` or `@sel`), a URL (the flows under that
                      prefix), or a filter of `flows list`. Default: every in-scope flow.
 
 Options:
