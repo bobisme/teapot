@@ -96,13 +96,20 @@ upstream-proxy mode. See
   See [Browser tests](../notes/browser-tests.md) and [Plan §12](../notes/plan.md#12-risks).
 - Challenge detection and the optional switch to the browser-profile
   transport are available (`bn-1mm9`, `17a07ae7` and `bn-1mm4`, `044fd6c9`).
-  A challenge can still block the work. Automatic job clearance is pending
-  `bn-33km` and its integration qualification `bn-1rlz`. There is no image
-  CAPTCHA solver. Use manual authorized clearance or ask the target owner
-  to allowlist the test source. A diagnostic success alone gives no guarantee
-  that later traffic will pass. Manual clearance is scoped to its exact
-  host and bound to its recorded identity. See `teapot guide bot-protection`
-  and [Protocols and bot protection](protocols.md).
+  A challenge can still block the work. Scan, fuzz, and HTTP crawl jobs permit
+  one contained browser solve per host and one retry by default when Chromium
+  is available; `[challenge] solve = true` is the default. Use `--no-solve` on
+  those commands or set `[challenge] solve = false` to disable them.
+  Macro replay is separately opt-in with
+  `teapot flows replay --macro NAME --step N --solve`; `--headed` shows that
+  solve browser for operator interaction and is paired with `--solve`. Plain
+  flow replay and `doctor --target` never solve. The job solver handles
+  supported JavaScript clearance challenges only: it does not solve image
+  CAPTCHAs or guarantee success. Use manual authorized clearance or ask the
+  target owner to allowlist the test source when needed. Diagnostic or solver
+  success gives no guarantee that later traffic will pass. Manual clearance
+  is scoped to its exact host and bound to its recorded identity. See
+  `teapot guide bot-protection` and [Protocols and bot protection](protocols.md).
 - `authz compare` flags matching responses from a non-reference identity for
   review. Shared data can legitimately read `same`, including on public
   endpoints. Inspect the response diff and the application's access policy

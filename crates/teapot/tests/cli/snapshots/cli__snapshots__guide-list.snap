@@ -29,4 +29,4 @@ checks          the bundled checks, a passive or active check of your own, and l
 agents          the output contract, exit codes and how to find any command's shape
 http2           filter recorded traffic by protocol, inspect stream IDs, and export HAR
 socks           SOCKS5 CONNECT with proxy-side name resolution
-bot-protection  preflight one scoped target, then choose impersonation, manual clearance, or an owner allowlist
+bot-protection  preflight one scoped target, then choose a job solver, impersonation, manual clearance, or an owner allowlist
