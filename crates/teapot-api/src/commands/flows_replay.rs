@@ -81,6 +81,10 @@ const fn one() -> u32 {
 
 /// Arguments of `teapot flows replay`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "the replay wire schema exposes independent CLI switches, including macro-only solve controls"
+)]
 pub struct FlowsReplayArgs {
     /// The flow to replay: an ID, `@last`, `@-n` or `@sel`. Not with
     /// `--macro` (the request is step N of the macro).
@@ -132,6 +136,13 @@ pub struct FlowsReplayArgs {
     /// needed against units left; send nothing.
     #[serde(default)]
     pub dry_run: bool,
+    /// With `--macro`: opt in to one contained browser clearance solve when
+    /// the replay job encounters a supported JavaScript challenge.
+    #[serde(default)]
+    pub solve: bool,
+    /// With `--macro --solve`: show the solve browser for operator action.
+    #[serde(default)]
+    pub headed: bool,
     /// `NAME`: send as that session. `anon`: send with no credentials
     /// (Cookie, Authorization and every session's extra header names are
     /// removed). `none`: no session, the flow as recorded, overriding the

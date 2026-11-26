@@ -159,6 +159,12 @@ pub struct ScanStartArgs {
     /// Most seconds the scan runs (default `[jobs] max-time-secs`).
     #[serde(default)]
     pub max_time: Option<u64>,
+    /// Show the contained browser when a challenge needs operator action.
+    #[serde(default)]
+    pub headed: bool,
+    /// Do not open a contained browser to acquire a challenge clearance.
+    #[serde(default)]
+    pub no_solve: bool,
     /// Wait for the scan to end and print its result (Ctrl-C stops the
     /// scan). Exit 3 when it is incomplete or, with
     /// --fail-on, found something at or above it.

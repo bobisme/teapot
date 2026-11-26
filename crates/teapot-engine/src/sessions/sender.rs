@@ -63,6 +63,7 @@ use teapot_core::session::{SessionName, SessionRef};
 use super::logged_out::LoggedOut;
 use super::login::{Handled, Seen};
 use super::{SessionBatch, SessionRequest, SessionSend, SessionSent, registry};
+use crate::challenge::HostVerdict;
 use crate::jobs::{AdmitError, JobRef, RequestTarget};
 use crate::replay::{Message, Outcome, Send};
 use crate::stop::{Work, WorkKind};
@@ -161,6 +162,19 @@ fn direct_challenge(sent: &SessionSent) -> bool {
         })
 }
 
+/// A direct challenge whose transaction completed with a confirmed response.
+/// Known sent-byte counts make native unknown outcomes eligible only for the
+/// separate safe-method unknown retry; they never prove that a challenge
+/// resend is safe, especially for state-changing requests.
+fn confirmed_direct_challenge(sent: &SessionSent) -> bool {
+    direct_challenge(sent)
+        && sent
+            .replayed
+            .hops
+            .first()
+            .is_some_and(|hop| hop.outcome.is_complete())
+}
+
 fn ended_unknown(sent: &SessionSent) -> bool {
     sent.replayed
         .hops
@@ -238,6 +252,60 @@ fn first_flow(sent: &SessionSent) -> Option<FlowId> {
     sent.replayed.hops.first().and_then(|h| h.flow)
 }
 
+fn solve_url(send: &Send) -> String {
+    let scheme = match send.destination.scheme {
+        teapot_core::flow::Scheme::Http => "http",
+        _ => "https",
+    };
+    let host = if send.destination.host.contains(':') {
+        format!("[{}]", send.destination.host)
+    } else {
+        send.destination.host.clone()
+    };
+    let default_port = matches!(send.destination.scheme, teapot_core::flow::Scheme::Http)
+        && send.destination.port == 80
+        || matches!(send.destination.scheme, teapot_core::flow::Scheme::Https)
+            && send.destination.port == 443;
+    let origin = if default_port {
+        format!("{scheme}://{host}")
+    } else {
+        format!("{scheme}://{host}:{}", send.destination.port)
+    };
+    let Message::Request { request, .. } = &send.message else {
+        return format!("{origin}/");
+    };
+    if request.method() != Some(b"GET") {
+        return format!("{origin}/");
+    }
+    let Some(target) = request
+        .line
+        .as_ref()
+        .and_then(|line| std::str::from_utf8(line.target.as_bytes()).ok())
+    else {
+        return format!("{origin}/");
+    };
+    if target.starts_with('/') {
+        return format!("{origin}{target}");
+    }
+    if target == origin
+        || target.strip_prefix(&origin).is_some_and(|rest| {
+            rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#')
+        })
+    {
+        return target.to_owned();
+    }
+    let explicit = format!("{scheme}://{host}:{}", send.destination.port);
+    if let Some(rest) = target.strip_prefix(&explicit)
+        && (rest.is_empty()
+            || rest.starts_with('/')
+            || rest.starts_with('?')
+            || rest.starts_with('#'))
+    {
+        return format!("{origin}{rest}");
+    }
+    format!("{origin}/")
+}
+
 /// The wait for the session's turn, as work on the stop path.
 fn work_of(send: &Send, name: &SessionName) -> Work {
     let work = Work::new(send.kind, format!("login of session {name}"));
@@ -274,7 +342,8 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             return None;
         }
         let unknown = unknown_retry_applies(request);
-        let challenge = self.challenge_switch.is_some() && challenge_action_applies(request);
+        let challenge = (self.challenge_switch.is_some() || self.clearance_solver.get().is_some())
+            && challenge_action_applies(request);
         let challenge_retry = challenge && is_safe(&request.send.message);
         let name = match &request.session {
             Some(SessionRef::Named(name)) => Some(name.clone()),
@@ -336,6 +405,30 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         Some(notice)
     }
 
+    /// Charge one direct challenge before any automatic challenge action can
+    /// emit follow-up traffic. Returns true when the host must receive no
+    /// further request in this job.
+    fn account_direct_challenge(sent: &mut SessionSent, again: &Again) -> bool {
+        if sent.job_block_accounted || !direct_challenge(sent) {
+            return false;
+        }
+        let Some(job) = again.request.options.job.as_ref().map(|job| &job.0) else {
+            return false;
+        };
+        let Some(hop) = sent.replayed.hops.first() else {
+            return false;
+        };
+        let Some(blocked) = hop.blocked.as_ref() else {
+            return false;
+        };
+        let verdict = job.record_block(&hop.destination.host, Some(blocked));
+        sent.job_block_accounted = true;
+        matches!(
+            verdict,
+            HostVerdict::Stopped(_) | HostVerdict::AlreadyStopped
+        )
+    }
+
     /// The one job retry after a successful backend switch. It is admitted
     /// as fresh job work, linked to the challenged flow, and sent through
     /// `send_direct`, so no retry rule can recurse.
@@ -346,7 +439,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         again: &Again,
         notice: crate::challenge::SwitchNotice,
     ) -> SessionSent {
-        if !notice.switched() || !again.challenge_retry || !direct_challenge(&first) {
+        if !notice.switched() || !again.challenge_retry || !confirmed_direct_challenge(&first) {
             return first;
         }
         let parent = first_flow(&first);
@@ -369,6 +462,142 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
                 first
             }
         }
+    }
+
+    fn stop_later_clearance_challenge(
+        &self,
+        job: &JobRef,
+        host: &str,
+        blocked: &crate::challenge::Blocked,
+        sent: &SessionSent,
+    ) {
+        job.stop_after_clearance_retry(host, blocked);
+        let revoked = sent
+            .applied_clearance
+            .as_ref()
+            .map(|(applied_host, record)| {
+                self.clearances
+                    .as_ref()
+                    .map(|clearances| clearances.revoke_record(applied_host, *record))
+            });
+        let detail = match revoked {
+            Some(Some(Ok(true))) => {
+                "the later challenge was terminal; its exact clearance was dropped and the host stopped".to_owned()
+            }
+            Some(Some(Ok(false))) => {
+                "the later challenge was terminal; its exact clearance was already replaced or dropped, so the newer record was preserved and the host stopped".to_owned()
+            }
+            Some(Some(Err(error))) => format!(
+                "the later challenge was terminal; exact-clearance revocation failed ({error}); host stopped"
+            ),
+            Some(None) | None => {
+                "the later challenge was terminal; no exact applied clearance was available to revoke; host stopped".to_owned()
+            }
+        };
+        job.record_challenge_solve_error(host, &detail);
+    }
+
+    /// Pause one challenged job send for one contained browser solve, then
+    /// retry the original request exactly once. A second challenge revokes
+    /// the newly recorded clearance and stops this host for the job.
+    async fn clearance_solve(&self, cx: &Cx, first: SessionSent, again: &Again) -> SessionSent {
+        let Some(driver) = self.clearance_solver.get() else {
+            return first;
+        };
+        let Some(job) = again.request.options.job.as_ref().map(|job| &job.0) else {
+            return first;
+        };
+        if !job.challenge_solve_enabled() || !confirmed_direct_challenge(&first) {
+            return first;
+        }
+        let Some(hop) = first.replayed.hops.first() else {
+            return first;
+        };
+        let Some(crate::challenge::Blocked::Challenge { vendor, .. }) = hop.blocked.as_ref() else {
+            return first;
+        };
+        let blocked = hop.blocked.clone().expect("matched challenge");
+        let host = hop.destination.host.clone();
+        let request = crate::clearance::jobs::SolveRequest {
+            job: job.clone(),
+            url: solve_url(&again.request.send),
+            destination: hop.destination.clone(),
+            parent: hop.flow,
+            vendor: vendor.clone(),
+            headed: job.challenge_solve_headed(),
+        };
+        let clearance = match driver.solve(cx, request).await {
+            Ok(clearance) => clearance,
+            Err(
+                crate::clearance::jobs::SolveError::Unavailable
+                | crate::clearance::jobs::SolveError::IncompatibleActive
+                | crate::clearance::jobs::SolveError::SharedRetryClaimed,
+            ) => return first,
+            Err(crate::clearance::jobs::SolveError::AlreadyAttempted) => {
+                self.stop_later_clearance_challenge(job, &host, &blocked, &first);
+                return first;
+            }
+            Err(error) => {
+                job.record_challenge_solve_error(&host, &error.to_string());
+                job.stop_after_clearance_retry(&host, &blocked);
+                return first;
+            }
+        };
+
+        let mut request = again.request.clone();
+        request.options.retry_unknown_once = false;
+        request.options.clearance_record = Some(clearance.record_id);
+        request.send.parent = hop.flow;
+        request
+            .send
+            .tags
+            .push(crate::clearance::jobs::CLEARANCE_RETRY_TAG.to_owned());
+        let second = match Box::pin(self.retry(cx, request)).await {
+            Ok(second) => second,
+            Err(reason) => {
+                job.record_challenge_solve_error(
+                    &host,
+                    &format!("clearance retry was not sent: {reason}"),
+                );
+                job.stop_after_clearance_retry(&host, &blocked);
+                return first;
+            }
+        };
+        if let Some(blocked_again) = second.blocked() {
+            // Fail closed before durable mutation: even when the writer is
+            // unavailable, no later work for this host may send.
+            job.stop_after_clearance_retry(&host, blocked_again);
+            match self
+                .clearances
+                .as_ref()
+                .map(|clearances| {
+                    clearances.revoke_record(&clearance.host, clearance.record_id)
+                })
+            {
+                Some(Ok(true)) => job.record_challenge_solve_error(
+                    &host,
+                    "the one clearance retry remained challenged; clearance dropped and host stopped",
+                ),
+                Some(Ok(false)) => job.record_challenge_solve_error(
+                    &host,
+                    "the one clearance retry remained challenged; its clearance was already replaced or dropped, so the newer record was preserved and the host stopped",
+                ),
+                Some(Err(error)) => {
+                    tracing::warn!(%host, %error, "could not revoke clearance after challenged retry");
+                    job.record_challenge_solve_error(
+                        &host,
+                        &format!(
+                            "the one clearance retry remained challenged; clearance revocation failed ({error}); host stopped"
+                        ),
+                    );
+                }
+                None => job.record_challenge_solve_error(
+                    &host,
+                    "the one clearance retry remained challenged; clearance revocation failed (no clearance manager); host stopped",
+                ),
+            }
+        }
+        second
     }
 
     /// The login generation of `name` now.
@@ -427,18 +656,46 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
     }
 
     /// The rules after one send (module docs).
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the ordered follow-up safety gates must remain visible in one state machine"
+    )]
     pub(super) async fn after(&self, cx: &Cx, mut first: SessionSent, again: Again) -> SessionSent {
-        if let Some(notice) = self.challenge_action(&mut first, &again).await {
-            if notice.switched() && again.challenge_retry && direct_challenge(&first) {
-                return Box::pin(self.challenge_retry(cx, first, &again, notice)).await;
-            }
-            // A challenge that is unsafe to retry is terminal for every
-            // automatic follow-up rule, not just the backend retry. In
-            // particular, a later-hop challenge cannot fall through into an
-            // unknown-outcome or session-policy replay of the original chain.
+        // A transport whose physical dispatch is unknown is terminal before
+        // every challenge action as well as login/unknown retries. A
+        // challenge response head does not make a possibly acted request
+        // safe to resend, including for state-changing methods.
+        if !automatic_followup(&first.replayed).allowed() {
             return first;
         }
-        if !automatic_followup(&first.replayed).allowed() {
+        if Self::account_direct_challenge(&mut first, &again) {
+            return first;
+        }
+        if let Some(notice) = self.challenge_action(&mut first, &again).await
+            && notice.switched()
+            && again.challenge_retry
+            && confirmed_direct_challenge(&first)
+        {
+            first = Box::pin(self.challenge_retry(cx, first, &again, notice)).await;
+            // The backend retry replaced the original result. Re-evaluate
+            // terminal transport safety before a still-challenged alternate
+            // result can enter the browser solve/resend path.
+            if !automatic_followup(&first.replayed).allowed() {
+                return first;
+            }
+            if !direct_challenge(&first) {
+                return first;
+            }
+            if Self::account_direct_challenge(&mut first, &again) {
+                return first;
+            }
+        }
+        if confirmed_direct_challenge(&first) {
+            return Box::pin(self.clearance_solve(cx, first, &again)).await;
+        }
+        // A later-hop challenge is terminal for every automatic follow-up
+        // rule: replaying the original chain could repeat completed work.
+        if first.blocked().is_some() {
             return first;
         }
         let (mut sent, sent_generation, retried) =
@@ -667,7 +924,6 @@ async fn retry_in_job<R: Resolve + 'static, D: Dial>(
     match Box::pin(sender.send_direct(cx, request)).await {
         Ok(sent) => {
             admission.sent();
-            job.record_block(&target.host, sent.blocked());
             if ended_unknown(&sent) {
                 job.error();
             }
@@ -741,6 +997,8 @@ mod tests {
             logged_out: None,
             relogin: None,
             unknown_retry: None,
+            job_block_accounted: false,
+            applied_clearance: None,
         }
     }
 
@@ -810,6 +1068,73 @@ mod tests {
         let decision = automatic_followup(&sent.replayed);
         assert_eq!(decision, AutomaticFollowup::WireUnknown);
         assert_eq!(callback_count(decision), 0, "no automatic callback");
+    }
+
+    #[test]
+    fn wire_unknown_direct_challenge_cannot_enter_switch_or_solve() {
+        let mut sent = wire_unknown_sent();
+        sent.replayed.hops[0].blocked = Some(crate::challenge::Blocked::Challenge {
+            vendor: "cloudflare".to_owned(),
+            signature: "test".to_owned(),
+        });
+        assert!(direct_challenge(&sent));
+        assert_eq!(
+            automatic_followup(&sent.replayed),
+            AutomaticFollowup::WireUnknown
+        );
+    }
+
+    #[test]
+    fn backend_retry_wire_unknown_challenge_cannot_enter_clearance_solve() {
+        let mut replacement = wire_unknown_sent();
+        replacement.replayed.hops[0].blocked = Some(crate::challenge::Blocked::Challenge {
+            vendor: "cloudflare".to_owned(),
+            signature: "alternate transport challenge".to_owned(),
+        });
+        assert!(direct_challenge(&replacement));
+        assert_eq!(
+            automatic_followup(&replacement.replayed),
+            AutomaticFollowup::WireUnknown
+        );
+        assert_eq!(callback_count(automatic_followup(&replacement.replayed)), 0);
+    }
+
+    #[test]
+    fn non_idempotent_known_wire_unknown_challenge_cannot_solve_or_retry() {
+        let request = asking("POST");
+        assert!(!is_safe(&request.send.message));
+        let mut sent = sent_with(
+            Outcome::Unknown {
+                reason: "malformed challenged response head".to_owned(),
+            },
+            true,
+        );
+        sent.replayed.hops[0].blocked = Some(crate::challenge::Blocked::Challenge {
+            vendor: "cloudflare".to_owned(),
+            signature: "interrupted head".to_owned(),
+        });
+
+        assert!(direct_challenge(&sent), "the classifier still reports it");
+        assert_eq!(
+            automatic_followup(&sent.replayed),
+            AutomaticFollowup::Allowed,
+            "known native bytes remain eligible for the separate safe-method unknown rule"
+        );
+        assert!(
+            !confirmed_direct_challenge(&sent),
+            "Unknown is never evidence for backend or clearance resend"
+        );
+    }
+
+    #[test]
+    fn complete_direct_challenge_is_confirmed_for_the_bounded_solve_retry() {
+        let mut sent = sent_with(Outcome::Complete, true);
+        sent.replayed.hops[0].blocked = Some(crate::challenge::Blocked::Challenge {
+            vendor: "cloudflare".to_owned(),
+            signature: "complete head".to_owned(),
+        });
+
+        assert!(confirmed_direct_challenge(&sent));
     }
 
     #[test]
@@ -906,6 +1231,17 @@ mod tests {
             assert!(!is_safe(&message(method)), "{method}");
         }
         assert!(!is_safe(&Message::Raw(b"GET / HTTP/1.1\r\n\r\n".to_vec())));
+    }
+
+    #[test]
+    fn solve_url_normalizes_an_explicit_default_port() {
+        let mut send = asking("GET").send;
+        let Message::Request { request, .. } = &mut send.message else {
+            panic!("request")
+        };
+        request.line.as_mut().expect("line").target =
+            WireBytes::from("http://app.example.test:80/challenged?q=1");
+        assert_eq!(solve_url(&send), "http://app.example.test/challenged?q=1");
     }
 
     fn asking(method: &str) -> SessionRequest {

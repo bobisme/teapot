@@ -498,6 +498,21 @@ impl Persistence {
             .map_err(|_| MutationError::Unavailable)?
             .map_err(|_| MutationError::Store)
     }
+
+    fn revoke_record(
+        &self,
+        host: String,
+        record_id: ClearanceRecordId,
+    ) -> Result<bool, MutationError> {
+        self.capture
+            .run_on_writer_to_completion(move |conn, _, _, _| {
+                teapot_store::writer::WriterJobOutcome::no_flow_change(
+                    teapot_store::clearances::revoke_record(conn, &host, record_id),
+                )
+            })
+            .map_err(|_| MutationError::Unavailable)?
+            .map_err(|_| MutationError::Store)
+    }
 }
 
 /// A replacement or revocation could not be committed.
@@ -729,6 +744,59 @@ impl Clearances {
             .is_some())
     }
 
+    /// Revoke only the exact record emitted by a solve. Replacement and
+    /// revocation share the manager's mutation barrier, so a newer operator
+    /// or concurrent credential can never be deleted by an older retry.
+    ///
+    /// # Errors
+    ///
+    /// [`MutationError`] when the host is invalid or durable mutation fails.
+    pub fn revoke_record(
+        &self,
+        host: &str,
+        record_id: ClearanceRecordId,
+    ) -> Result<bool, MutationError> {
+        let host =
+            teapot_store::clearances::canonical_host(host).map_err(|_| MutationError::Store)?;
+        let _emission = self.inner.emission.write();
+        let _guard = self
+            .inner
+            .mutation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let is_current = self
+            .inner
+            .records
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&host)
+            .is_some_and(|record| record.record_id == record_id);
+        if !is_current {
+            return Ok(false);
+        }
+        if let Some(persistence) = &self.inner.persistence
+            && !persistence.revoke_record(host.clone(), record_id)?
+        {
+            return Ok(false);
+        }
+        let mut records = self
+            .inner
+            .records
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let removed = if records
+            .get(&host)
+            .is_some_and(|record| record.record_id == record_id)
+        {
+            records.remove(&host);
+            true
+        } else {
+            false
+        };
+        drop(records);
+        Ok(removed)
+    }
+
     /// Non-secret, non-expired exact hosts, for `sessions show`.
     #[must_use]
     pub fn hosts(&self) -> Vec<String> {
@@ -792,6 +860,29 @@ impl Clearances {
             return Ok(None);
         };
 
+        Self::apply_matched(headers, &record);
+        Ok(Some(applied))
+    }
+
+    /// Apply only `record_id`; replacement refuses rather than substituting
+    /// another operator or concurrent credential into a bounded retry.
+    pub(crate) fn apply_record(
+        &self,
+        destination: &Destination,
+        record_id: ClearanceRecordId,
+        headers: &mut Headers,
+    ) -> Result<Option<Applied>, ApplyError> {
+        let Some((record, applied)) = self.matching(destination)? else {
+            return Err(ApplyError::NoLongerActive);
+        };
+        if applied.record_id != record_id {
+            return Err(ApplyError::NoLongerActive);
+        }
+        Self::apply_matched(headers, &record);
+        Ok(Some(applied))
+    }
+
+    fn apply_matched(headers: &mut Headers, record: &Clearance) {
         apply_cookie_header(headers, &record.cookies);
         headers.set(
             b"user-agent",
@@ -800,7 +891,6 @@ impl Clearances {
         for (name, value) in &record.client_hints {
             headers.set(name.as_bytes(), value.expose_secret().as_bytes().to_vec());
         }
-        Ok(Some(applied))
     }
 
     /// Revalidates a clearance that was already placed on a prepared request.
@@ -1116,6 +1206,39 @@ mod tests {
             expires_at: expires
                 .map(|at| time::OffsetDateTime::from_unix_timestamp(at).expect("expires")),
         }
+    }
+
+    #[test]
+    fn conditional_revoke_preserves_a_newer_record() {
+        let clearances = Clearances::memory(clock(20));
+        clearances.bind_egress_provider(Arc::new(FixedEgress::new(identity(
+            UpstreamBackend::Native,
+        ))));
+        let older = clearances
+            .record(&https("app.test"), captured("older", None))
+            .expect("older record");
+        let newer = clearances
+            .record(&https("app.test"), captured("newer", None))
+            .expect("newer record");
+
+        let mut retry_headers = Headers::new();
+        assert_eq!(
+            clearances.apply_record(&https("app.test"), older.record_id(), &mut retry_headers,),
+            Err(ApplyError::NoLongerActive),
+            "a bounded retry never substitutes a newer credential"
+        );
+        assert!(retry_headers.is_empty());
+        assert!(
+            !clearances
+                .revoke_record(older.host(), older.record_id())
+                .expect("conditional revoke")
+        );
+        let mut headers = Headers::new();
+        let applied = clearances
+            .apply(&https("app.test"), &mut headers)
+            .expect("apply")
+            .expect("newer survives");
+        assert_eq!(applied.record_id(), newer.record_id());
     }
 
     #[test]

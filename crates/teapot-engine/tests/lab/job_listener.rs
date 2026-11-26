@@ -16,6 +16,7 @@
 //! The job id on the flows (`flows.job`) waits for bn-wef0's
 //! `CaptureEvent::Job` (seams in `jobs::listener` and `relay::http1`).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
@@ -28,10 +29,12 @@ use asupersync::time::sleep;
 use asupersync::tls::TlsConnector;
 use hallpass::StateDir;
 use serde_json::json;
-use teapot_core::flow::Origin;
 use teapot_core::flow::connection::{Destination, Scheme};
+use teapot_core::flow::{FlowId, Origin};
 use teapot_core::scope::{Scope, ScopeEntry};
 use teapot_engine::allocator::{Allocator, SpendOn, StateDirSpender};
+use teapot_engine::clearance::Clearances;
+use teapot_engine::clearance::jobs::{CLEARANCE_SOLVE_TAG, JobCapture};
 use teapot_engine::clock::SharedClock;
 use teapot_engine::connect::ESTABLISHED;
 use teapot_engine::dispatch::{ConnContext, ConnSettings, Dispatcher, MinterSlot};
@@ -289,7 +292,7 @@ impl Store {
         let conn = open_read(&self.dir).expect("reader");
         let mut stmt = conn
             .prepare(
-                "SELECT id, state, origin, provenance, host, status, error, job \
+                "SELECT id, state, origin, provenance, parent, host, status, error, job \
                  FROM flows ORDER BY id",
             )
             .expect("prepare");
@@ -302,10 +305,11 @@ impl Store {
                         state: r.get(1)?,
                         origin: r.get(2)?,
                         provenance: r.get(3)?,
-                        host: r.get(4)?,
-                        status: r.get(5)?,
-                        error: r.get(6)?,
-                        job: r.get(7)?,
+                        parent: r.get(4)?,
+                        host: r.get(5)?,
+                        status: r.get(6)?,
+                        error: r.get(7)?,
+                        job: r.get(8)?,
                         tags: Vec::new(),
                     },
                 ))
@@ -336,6 +340,7 @@ struct FlowRow {
     state: String,
     origin: String,
     provenance: String,
+    parent: Option<i64>,
     host: Option<String>,
     /// `flows.job`: the job it was sent for.
     job: Option<i64>,
@@ -418,6 +423,47 @@ impl Ctl {
             None,
         )
         .expect("job listener");
+        (job, listener)
+    }
+
+    async fn start_clearance_solve(&self, cx: &Cx) -> (JobHandle, JobListener) {
+        let job = self
+            .jobs
+            .start(
+                cx,
+                JobSpec::new("scan", json!({})).max_requests(100).solve(),
+            )
+            .await
+            .expect("job starts");
+        let capture = Arc::new(JobCapture::new(
+            Clearances::memory(self.ctx.clock.clone()),
+            Arc::new(BTreeMap::from([(
+                "cloudflare".to_owned(),
+                BTreeSet::from(["cf_clearance".to_owned()]),
+            )])),
+            Destination {
+                scheme: Scheme::Https,
+                host: APP.to_owned(),
+                port: 443,
+            },
+            Some(FlowId(1)),
+            "cloudflare".to_owned(),
+            self.ctx.clock.monotonic(),
+            teapot_engine::clearance::capture::CaptureCapability::issue()
+                .expect("solve capability"),
+        ));
+        let listener = JobListener::serve_clearance_solve_on(
+            &job,
+            &self.ctx,
+            self.net.listen(addr(JOB)),
+            ServeConfig {
+                max_connections: 64,
+                shutdown_grace: Duration::from_secs(1),
+                regions: RegionMode::Shared,
+            },
+            capture,
+        )
+        .expect("clearance solve listener");
         (job, listener)
     }
 
@@ -537,6 +583,7 @@ where
                 limits,
                 records: MemoryRecords::new() as Arc<dyn JobRecords>,
                 challenge_host_limit: 3,
+                challenge_solve: true,
             });
             let listeners = OwnListeners::new(vec![addr(PROXY)]);
             let mut ctx = ConnContext {
@@ -691,6 +738,102 @@ fn refused_code(response: &str) -> Option<String> {
 }
 
 // ---- in scope, off scope, a redirect off scope, off the pass ----------------------
+
+#[test]
+fn clearance_solve_subresource_off_scope_is_refused_and_tagged_without_a_dial() {
+    let ran = run(
+        33,
+        default_scope(),
+        JobLimits::default(),
+        |cx, ctl| async move {
+            let parent =
+                exchange(ctl.main_client(), get("http://app.example.test/challenged")).await;
+            assert!(parent.starts_with("HTTP/1.1 200"), "{parent}");
+            let (job, listener) = ctl.start_clearance_solve(&cx).await;
+            let reply = exchange(
+                ctl.job_client(),
+                get("http://third.example.net/challenge-widget.js"),
+            )
+            .await;
+            let outcome = job.finish(json!({}));
+            listener.closed(&cx).await;
+            (reply, outcome)
+        },
+    );
+    let (reply, outcome) = &ran.out;
+    assert_eq!(refused_code(reply).as_deref(), Some("out-of-scope"));
+    ran.net.assert_untouched(sock(THIRD_IP, 80));
+    assert_eq!(outcome.counters.refused, 1);
+    let solve_flows: Vec<_> = ran
+        .flows
+        .iter()
+        .filter(|flow| flow.origin == "clearance-solve")
+        .collect();
+    assert_eq!(solve_flows.len(), 1, "{:#?}", ran.flows);
+    let flow = solve_flows[0];
+    assert_eq!(flow.origin, "clearance-solve");
+    assert_eq!(flow.provenance, "originated");
+    assert_eq!(flow.parent, Some(1));
+    assert!(flow.has_tag(CLEARANCE_SOLVE_TAG), "{flow:?}");
+    assert!(flow.has_tag("clearance-solve:cloudflare"), "{flow:?}");
+    assert!(flow.refused_with("out-of-scope"), "{flow:?}");
+}
+
+#[test]
+fn clearance_solve_off_scope_connects_are_linked_and_spend_the_64_request_budget() {
+    let ran = run(
+        34,
+        default_scope(),
+        JobLimits::default(),
+        |cx, ctl| async move {
+            let parent =
+                exchange(ctl.main_client(), get("http://app.example.test/challenged")).await;
+            assert!(parent.starts_with("HTTP/1.1 200"), "{parent}");
+            let (job, listener) = ctl.start_clearance_solve(&cx).await;
+            let mut codes = Vec::new();
+            for _ in 0..65 {
+                let reply = exchange(ctl.job_client(), connect("third.example.net:443")).await;
+                assert!(!reply.contains("200 Connection Established"), "{reply}");
+                codes.push(refused_code(&reply).expect("refusal code"));
+            }
+            let outcome = job.finish(json!({}));
+            listener.closed(&cx).await;
+            (codes, outcome)
+        },
+    );
+    let (codes, outcome) = &ran.out;
+    assert!(codes[..64].iter().all(|code| code == "out-of-scope"));
+    assert_eq!(codes[64], "clearance-solve-request-budget");
+    assert_eq!(
+        ran.net.dials_to(sock(THIRD_IP, 443)).len(),
+        0,
+        "off-scope CONNECT dialled"
+    );
+    assert_eq!(outcome.counters.sent, 0);
+    let solve_flows: Vec<_> = ran
+        .flows
+        .iter()
+        .filter(|flow| flow.origin == "clearance-solve")
+        .collect();
+    assert_eq!(solve_flows.len(), 65, "{:#?}", ran.flows);
+    for flow in &solve_flows {
+        assert_eq!(flow.origin, "clearance-solve", "{flow:?}");
+        assert_eq!(flow.provenance, "originated", "{flow:?}");
+        assert_eq!(flow.parent, Some(1), "{flow:?}");
+        assert!(flow.has_tag(CLEARANCE_SOLVE_TAG), "{flow:?}");
+        assert!(flow.has_tag("clearance-solve:cloudflare"), "{flow:?}");
+    }
+    assert!(
+        solve_flows[..64]
+            .iter()
+            .all(|flow| flow.refused_with("out-of-scope"))
+    );
+    assert!(
+        solve_flows[64].refused_with("clearance-solve-request-budget"),
+        "{:?}",
+        solve_flows[64]
+    );
+}
 
 #[test]
 fn in_scope_is_sent_as_crawl_and_off_scope_off_pass_and_a_redirect_off_scope_are_refused_and_listed()

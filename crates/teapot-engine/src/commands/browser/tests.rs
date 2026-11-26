@@ -36,11 +36,17 @@ if printf '%s\n' "$@" | grep -qx -- '--headless=new' || [ "$FAKE_BROWSER_CDP" = 
     id=$(printf '%s' "$msg" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
     method=$(printf '%s' "$msg" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
     [ "$log" = /dev/null ] || echo "$method" >> "$log/cdp"
+    [ "$log" = /dev/null ] || echo "$msg" >> "$log/cdp-json"
     case "$method" in
       Browser.close) exit 0;;
       Target.getTargets) printf '{"id":%s,"result":{"targetInfos":[{"targetId":"T0","type":"page","url":"about:blank"}]}}\0' "$id" >&4;;
       Page.navigate) printf '{"id":%s,"result":{"frameId":"F"}}\0{"method":"Page.loadEventFired","sessionId":"S1","params":{}}\0' "$id" >&4;;
-      Runtime.evaluate) printf '{"id":%s,"result":{"result":{"type":"string","value":"{\\"href\\":\\"https://fake.test/\\",\\"title\\":\\"fake page\\"}"}}}\0' "$id" >&4;;
+      Runtime.evaluate)
+        printf '{"id":%s,"result":{"result":{"type":"string","value":"{\\"href\\":\\"https://fake.test/\\",\\"title\\":\\"fake page\\"}"}}}\0' "$id" >&4
+        if [ "$FAKE_BROWSER_POPUP" = 1 ]; then
+          printf '{"method":"Target.attachedToTarget","params":{"sessionId":"S2","targetInfo":{"type":"page"},"waitingForDebugger":true}}\0' >&4
+        fi
+        ;;
       *) printf '{"id":%s,"result":{"targetId":"T1","sessionId":"S1"}}\0' "$id" >&4;;
     esac
   done
@@ -51,6 +57,10 @@ exit 0
 
 /// A browser that cannot start its sandbox.
 const NO_SANDBOX_BROWSER: &str = "#!/bin/sh\necho '[1:1:FATAL:zygote_host_impl_linux.cc(127)] No usable sandbox! Update your kernel' >&2\nexit 1\n";
+
+/// A headed process that ignores graceful termination. Session stop must
+/// kill and reap it rather than detaching after a timeout.
+const STUBBORN_BROWSER: &str = "#!/bin/sh\ntrap '' TERM\nwhile :; do sleep 1; done\n";
 
 struct Fixture {
     tmp: tempfile::TempDir,
@@ -107,6 +117,7 @@ impl Fixture {
             url,
             timeout: Duration::from_secs(30),
             capture_capability: None,
+            keep_open: false,
         }
     }
 }
@@ -215,6 +226,86 @@ fn headless_loads_over_the_pipe_and_removes_the_profile() {
 }
 
 #[test]
+fn persistent_headless_session_survives_first_load_until_cancelled() {
+    let fx = Fixture::new();
+    let exe = fx.exe("chromium", FAKE_BROWSER);
+    let mut spec = with_log(&fx, fx.spec(exe, true));
+    spec.keep_open = true;
+    let profile = spec.launch.profile.root().to_owned();
+    let mut session = Session::start(spec);
+    let mut launched = false;
+    for _ in 0..200 {
+        match session.try_next() {
+            Some(SessionEvent::Launched(_)) => launched = true,
+            Some(SessionEvent::Done(result)) => {
+                panic!("persistent browser ended early: {result:?}")
+            }
+            None => {}
+        }
+        if launched && fx.log("cdp").lines().any(|line| line == "Runtime.evaluate") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(launched, "browser never launched");
+    assert!(
+        fx.log("cdp").lines().any(|line| line == "Runtime.evaluate"),
+        "first page load did not complete"
+    );
+    assert!(
+        session.try_next().is_none(),
+        "session ended after first load"
+    );
+
+    session.terminate_and_wait();
+    assert!(
+        fs::symlink_metadata(profile).is_err(),
+        "profile survived stop"
+    );
+}
+
+#[test]
+fn persistent_headless_session_arms_and_resumes_a_target_after_first_load() {
+    let fx = Fixture::new();
+    let exe = fx.exe("chromium", FAKE_BROWSER);
+    let mut spec = with_log(&fx, fx.spec(exe, true));
+    spec.keep_open = true;
+    spec.capture_capability = Some(teapot_core::session::Secret::new("private-test-capability"));
+    spec.launch
+        .extra_env
+        .push(("FAKE_BROWSER_POPUP".to_owned(), PathBuf::from("1")));
+    let mut session = Session::start(spec);
+    let mut launched = false;
+    for _ in 0..200 {
+        match session.try_next() {
+            Some(SessionEvent::Launched(_)) => launched = true,
+            Some(SessionEvent::Done(result)) => {
+                panic!("persistent browser ended before its popup was resumed: {result:?}")
+            }
+            None => {}
+        }
+        if launched {
+            let log = fx.log("cdp-json");
+            if log
+                .lines()
+                .any(|line| line.contains("Runtime.runIfWaitingForDebugger") && line.contains("S2"))
+            {
+                session.terminate_and_wait();
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let log = if launched {
+        fx.log("cdp-json")
+    } else {
+        String::new()
+    };
+    session.terminate_and_wait();
+    panic!("auto-attached target was not armed and resumed: {log}");
+}
+
+#[test]
 fn headed_waits_for_the_browser_and_removes_the_profile() {
     let fx = Fixture::new();
     let exe = fx.exe("chromium", FAKE_BROWSER);
@@ -227,6 +318,34 @@ fn headed_waits_for_the_browser_and_removes_the_profile() {
     assert!(closed.profile_removed);
     assert!(fs::symlink_metadata(&root).is_err());
     assert!(fx.log("argv").lines().any(|l| l == "about:blank"));
+}
+
+#[test]
+fn terminating_a_session_kills_and_reaps_the_browser_process() {
+    let fx = Fixture::new();
+    let exe = fx.exe("chromium", STUBBORN_BROWSER);
+    let spec = fx.spec(exe, false);
+    let profile = spec.launch.profile.root().to_owned();
+    let mut session = Session::start(spec);
+    let pid = loop {
+        match session.try_next() {
+            Some(SessionEvent::Launched(launched)) => break launched.pid,
+            Some(SessionEvent::Done(result)) => panic!("browser ended early: {result:?}"),
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    assert!(Path::new(&format!("/proc/{pid}")).exists());
+
+    session.terminate_and_wait();
+
+    assert!(
+        !Path::new(&format!("/proc/{pid}")).exists(),
+        "pid {pid} survived stop"
+    );
+    assert!(
+        fs::symlink_metadata(profile).is_err(),
+        "profile survived stop"
+    );
 }
 
 #[test]

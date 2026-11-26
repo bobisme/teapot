@@ -518,6 +518,7 @@ where
                 limits,
                 records: Arc::clone(&records) as _,
                 challenge_host_limit: 3,
+                challenge_solve: true,
             });
             let connector = RelayParts::new(Arc::new(gate.clone()), Vec::new()).connector(
                 &clock,
@@ -1681,6 +1682,7 @@ fn on_real_sockets_a_racy_coupon_is_redeemed_more_than_once_and_a_safe_one_exact
             limits: JobLimits::default(),
             records: MemoryRecords::new() as _,
             challenge_host_limit: 3,
+            challenge_solve: true,
         });
         let connector = RelayParts::new(Arc::new(gate.clone()), Vec::new()).connector(
             &clock,

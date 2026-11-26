@@ -182,6 +182,20 @@ fn executable(env: &Env, config: &BrowserConfig) -> Result<Found, CommandError> 
     })
 }
 
+/// Whether this engine can discover the configured Chromium executable.
+///
+/// Missing Chromium leaves challenge handling in its ordinary blocked-host
+/// path instead of installing a solver that would stop the host on first use.
+#[must_use]
+pub fn clearance_solver_available(ctx: &EngineCtx) -> bool {
+    let Ok(config) = Config::load(&ctx.project.config_path())
+        .and_then(|config| config.section::<BrowserConfig>())
+    else {
+        return false;
+    };
+    executable(&process_env(), &config).is_ok()
+}
+
 fn check_url(args: &BrowserArgs) -> Result<(), CommandError> {
     if args.headless && args.url.is_none() {
         return Err(CommandError::usage(
@@ -406,6 +420,7 @@ fn prepare(
         capture_capability: listener
             .capture_capability()
             .map(|capability| Secret::new(capability.header_value())),
+        keep_open: false,
     });
     Ok((session, listener, advice))
 }
@@ -678,6 +693,7 @@ fn probe_in(executable: &Path, cache: &Path, clock: SharedClock) -> Result<Sandb
         url: Some("data:text/html,<title>teapot</title>".to_owned()),
         timeout: PROBE_TIMEOUT,
         capture_capability: None,
+        keep_open: false,
     });
     for event in session.wait() {
         if let SessionEvent::Done(result) = event {

@@ -631,6 +631,8 @@ struct Flight<St> {
     dial: Option<DialRequest>,
     clearance: Option<crate::clearance::EmissionAuthorization>,
     clearance_lease: Option<crate::clearance::EmissionLease>,
+    /// Capability-authenticated request before any relay stage mutation.
+    solve_browser_request: Option<crate::clearance::jobs::AuthenticBrowserRequest>,
     target: Option<Target>,
     permit: Option<Permit>,
     method: Vec<u8>,
@@ -648,6 +650,9 @@ struct Flight<St> {
     /// representation and byte count are not observable through the
     /// synthetic stream.
     wire_unknown: bool,
+    /// An alternate transport authenticated a peer response head for this
+    /// exact transaction, proving dispatch without inventing byte counts.
+    authenticated_dispatch: bool,
     /// [`crate::replay::WIRE_UNKNOWN_TAG`] was already recorded for this flow.
     wire_unknown_tagged: bool,
     body_consumed: u64,
@@ -763,7 +768,10 @@ where
         let parts = ExchangeParts {
             clock: ctx.clock.clone(),
             facts: self.facts.clone(),
-            provenance: FlowProvenance::from_listener(self.role),
+            provenance: ctx.job.as_ref().map_or_else(
+                || FlowProvenance::from_listener(self.role),
+                |job| job.provenance(),
+            ),
             stages: ctx.streaming.stages.clone(),
             // bn-241n: on a job's listener the job refuses (and lists) at the dial.
             gate: ctx.job.as_ref().map_or_else(
@@ -794,6 +802,7 @@ where
             dial: None,
             clearance: None,
             clearance_lease: None,
+            solve_browser_request: None,
             target: None,
             permit: None,
             method: Vec::new(),
@@ -807,6 +816,7 @@ where
             written: Vec::new(),
             written_total: 0,
             wire_unknown: false,
+            authenticated_dispatch: false,
             wire_unknown_tagged: false,
             body_consumed: 0,
             retried: false,
@@ -997,6 +1007,11 @@ where
         {
             capture.authorize_event(&self.facts, &mut event, self.ctx.clock.monotonic());
         }
+        if !fl.head_seen
+            && let Some(job) = &self.ctx.job
+        {
+            let _ = job.authorize_solve_event(&self.facts, &mut event);
+        }
         Got::Input(Input::Request(event))
     }
 
@@ -1007,6 +1022,12 @@ where
             let mut event = h2.request_event()?;
             if let Some(capture) = &self.ctx.clearance_capture {
                 capture.authorize_event(&self.facts, &mut event, self.ctx.clock.monotonic());
+            }
+            if let Some(job) = &self.ctx.job {
+                retain_authenticated_request(
+                    &mut fl.solve_browser_request,
+                    job.authorize_solve_event(&self.facts, &mut event),
+                );
             }
             fl.head_seen = true;
             if let Event::BodyChunk(data) = &event {
@@ -1029,6 +1050,10 @@ where
                             &mut event,
                             self.ctx.clock.monotonic(),
                         );
+                    }
+                    if let Some(job) = &self.ctx.job {
+                        fl.solve_browser_request =
+                            job.authorize_solve_event(&self.facts, &mut event);
                     }
                     fl.head_seen = true;
                     if let Event::Head(head) = event {
@@ -1209,6 +1234,10 @@ where
         // (`flows.job`), the refused ones included.
         let id = crate::pipeline::capture::CaptureEvent::Job(job.job().id().0);
         let _ = fl.recorder.record(id, std::future::ready(())).await;
+        for tag in job.solve_tags() {
+            let tag = crate::pipeline::capture::CaptureEvent::Tag(tag);
+            let _ = fl.recorder.record(tag, std::future::ready(())).await;
+        }
         if let Some(request) = fl.ex.working_request() {
             match self.h2_plan(fl, request, dial.destination.scheme) {
                 Ok(plan) => fl.h2_plan = plan,
@@ -1719,6 +1748,7 @@ where
                             .transaction_evidence()
                             .is_some_and(teapot_impersonate::TransactionEvidence::response_head)
                         {
+                            fl.authenticated_dispatch = true;
                             // The private transport has authenticated a real
                             // response head, so the credential-bearing
                             // dispatch interval is over. Its synthesized
@@ -2250,7 +2280,14 @@ where
                 Action::Finish(finish) => fl.finish = Some(finish),
             }
         }
-        if fl.sent.head_complete() && fl.unsent.is_empty() {
+        if capture_dispatch_witness(
+            fl.sent.head_complete(),
+            fl.unsent.is_empty(),
+            fl.h2_leg
+                .as_ref()
+                .is_some_and(|leg| leg.stream.sent().head_done),
+            fl.authenticated_dispatch,
+        ) {
             self.capture_clearance_after_dispatch(fl).await;
             // The credential-bearing head has reached the socket. A streamed
             // body and the response lifetime must not retain the mutation
@@ -2272,6 +2309,21 @@ where
             return;
         }
         fl.clearance_capture_checked = true;
+        if let (Some(job), Some(destination)) = (&self.ctx.job, fl.ex.destination()) {
+            match job.observe_solve_request(
+                destination,
+                fl.solve_browser_request.as_ref(),
+                self.ctx.clock.now_utc(),
+            ) {
+                Ok(Some(solved)) => {
+                    tracing::info!(host = solved.host, "stored job browser clearance");
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(host = destination.host.as_str(), %error, "job browser clearance was not stored");
+                }
+            }
+        }
         let observed = {
             let Some(capture) = &self.ctx.clearance_capture else {
                 return;
@@ -2687,18 +2739,23 @@ where
         // the provenance check inside `note_challenge` refuses edited flows.
         if matches!(&event, CaptureEvent::Tag(tag) if tag == teapot_core::challenge::CHALLENGE_TAG)
             && fl.permit.is_some()
-            && let Some(capture) = &self.ctx.clearance_capture
             && let (Some(destination), Some(challenge)) = (fl.ex.destination(), fl.ex.challenge())
-            && let Some(session) =
-                crate::clearance::capture::CaptureSession::for_operator(&self.facts)
         {
-            capture.note_challenge(
-                destination,
-                fl.ex.provenance(),
-                challenge,
-                &session,
-                self.ctx.clock.monotonic(),
-            );
+            if let Some(job) = &self.ctx.job {
+                job.note_solve_challenge(destination, challenge, fl.solve_browser_request.as_ref());
+            }
+            if let Some(capture) = &self.ctx.clearance_capture
+                && let Some(session) =
+                    crate::clearance::capture::CaptureSession::for_operator(&self.facts)
+            {
+                capture.note_challenge(
+                    destination,
+                    fl.ex.provenance(),
+                    challenge,
+                    &session,
+                    self.ctx.clock.monotonic(),
+                );
+            }
         }
         let (cx, ctx, facts, tags) = (self.cx, self.ctx, &self.facts, self.tags.as_slice());
         let id = fl
@@ -3160,6 +3217,27 @@ where
     }
 }
 
+/// Whether this exact transaction has trustworthy evidence that its
+/// credential-bearing request reached an upstream peer.
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "the pure predicate names the three independent transport evidence forms tested below"
+)]
+const fn capture_dispatch_witness(
+    h1_head_complete: bool,
+    h1_unsent_empty: bool,
+    h2_head_done: bool,
+    authenticated_dispatch: bool,
+) -> bool {
+    h1_head_complete && h1_unsent_empty || h2_head_done || authenticated_dispatch
+}
+
+fn retain_authenticated_request<T>(slot: &mut Option<T>, candidate: Option<T>) {
+    if let Some(candidate) = candidate {
+        *slot = Some(candidate);
+    }
+}
+
 /// The name a target was resolved from; `None` for an IP literal.
 const fn host_name(host: &WireHost) -> Option<&teapot_core::names::canonical::CanonicalName> {
     match host {
@@ -3277,5 +3355,21 @@ mod tests {
             refusal.message,
             "alternate backend refused by demo containment"
         );
+    }
+
+    #[test]
+    fn clearance_capture_requires_complete_h2_head_or_authenticated_alternate_evidence() {
+        assert!(capture_dispatch_witness(false, false, true, false));
+        assert!(capture_dispatch_witness(false, false, false, true));
+        assert!(!capture_dispatch_witness(false, false, false, false));
+        assert!(!capture_dispatch_witness(true, false, false, false));
+    }
+
+    #[test]
+    fn h2_body_events_do_not_erase_the_authenticated_request_head() {
+        let mut request = None;
+        retain_authenticated_request(&mut request, Some(7_u8));
+        retain_authenticated_request(&mut request, None);
+        assert_eq!(request, Some(7));
     }
 }

@@ -46,7 +46,10 @@
 //!    `sitemap show` or `params list`).
 //! 2. **The job's end**: once the job ended, `403` with [`JOB_BUDGET`] (a
 //!    budget ended it) or [`JOB_ENDED`].
-//! 3. **Scope and pass on the final request** (`Gate::permit_checked`:
+//! 3. **The contained solve budget**, on a clearance-solve listener only:
+//!    every attempted HTTP request or HTTPS `CONNECT`, including one later
+//!    refused by scope or pass, spends one of 64 attempts and the 90 s clock.
+//! 4. **Scope and pass on the final request** (`Gate::permit_checked`:
 //!    names, spelling, scope as originated, and with a pass the destination
 //!    rule), then teapot's own listeners for an
 //!    address literal (a loop), then, with a pass attached, every address
@@ -56,10 +59,10 @@
 //!    unit, no request budget, no rate token and no in-flight slot;
 //!    counted toward `[jobs] max-refused`). A redirect off scope is the
 //!    browser's next request, refused here like any other.
-//! 4. **`admit()`**: the request budget, the time budget, the stop, the
+//! 5. **`admit()`**: the request budget, the time budget, the stop, the
 //!    window and (bn-32mb) the per-host limiter. The request after the
 //!    budget's last gets `403` [`JOB_BUDGET`].
-//! 5. **The unit**: `Draw::in_job` on the listener's allocator (the
+//! 6. **The unit**: `Draw::in_job` on the listener's allocator (the
 //!    engine's), and a stop ticket in the job, so `jobs stop` and `teapot
 //!    stop` cut the request in flight. The unit is reserved here and used
 //!    when the connector has a connection (`JobSend::connected`), as the
@@ -156,10 +159,12 @@
 //! handshake: own traffic (as above, so `accounts.google.com` and
 //! `android.clients.google.com` are refused at the `CONNECT`), the job's
 //! end, a loop, scope (as `https`, or `http` when that is covered), then the
-//! pass (`connect::admit`: names, then every address). A refused `CONNECT`
-//! gets the fixed `403` and is recorded with the job's origin; nothing is
+//! pass (`connect::admit`: names, then every address). On a solve listener
+//! the solve budget is admitted before loop/scope/pass, so refused attempts
+//! count too. A refused `CONNECT` gets the fixed `403` and is recorded with
+//! the job's origin, challenged-flow parent and solve tags; nothing is
 //! resolved past the pass check and nothing is dialled. An accepted
-//! `CONNECT` spends nothing. The destination rule has nothing to judge at a
+//! `CONNECT` spends no ordinary job request budget. The destination rule has nothing to judge at a
 //! `CONNECT` (its destination is its own authority); `connect::admit` is
 //! the main listener's check. Each request inside the tunnel is decided as
 //! above, and the `Host` and the client's server name must agree with the
@@ -199,6 +204,7 @@ use crate::sessions::{ListenerUse, Sessions};
 use asupersync::Cx;
 use asupersync::net::tcp::TcpListenerApi;
 use asupersync::runtime::TaskHandle;
+use asupersync::signal::ShutdownController;
 use teapot_core::flow::{Destination, FlowState, Origin, Provenance, Scheme};
 use teapot_core::names::canonical::{CanonicalName, WireHost, canonicalize_server_name};
 use teapot_store::record::{
@@ -212,7 +218,7 @@ use crate::dispatch::{ConnContext, Dispatcher, Ended};
 use crate::gate::{Gate, Permit};
 use crate::listener::{self, ListenError, ListenerStats, ServeConfig, StatsSnapshot};
 use crate::pipeline::gate::{GateQuery, GateVerdict, RequestGate};
-use crate::pipeline::provenance::ListenerRole;
+use crate::pipeline::provenance::{FlowProvenance, ListenerRole};
 use crate::pipeline::stage::LocalReply;
 use crate::relay::local_reply;
 use crate::relay::loop_guard::LOOP_DETECTED;
@@ -425,6 +431,8 @@ pub struct JobTraffic {
     origin: Origin,
     /// The session the listener is bound to (bn-y140), when one is.
     session: Option<String>,
+    /// Present only on a contained clearance-solve listener.
+    solve: Option<Arc<crate::clearance::jobs::JobCapture>>,
 }
 
 /// An accepted request of a job: its permit, its stop ticket and its
@@ -458,6 +466,13 @@ pub struct JobSend {
     what: String,
     /// The request's target host, for the job's blocked-host count.
     host: String,
+    /// Ordinary job traffic contributes to the blocked-host streak. A solve
+    /// browser's challenge page is the mechanism being solved, not another
+    /// caller request, so only the original and bounded retry own that
+    /// accounting.
+    count_blocks: bool,
+    /// Per-solve destination serialization; released with this exchange.
+    _solve_flight: Option<crate::clearance::jobs::SolveFlight>,
 }
 
 /// What a request on a job's listener is, for the blocked-host count
@@ -510,6 +525,9 @@ impl JobSend {
         request: &teapot_core::flow::Request,
         challenge: Option<&teapot_core::challenge::Challenge>,
     ) -> Option<crate::challenge::HostVerdict> {
+        if !self.count_blocks {
+            return None;
+        }
         let blocked = challenge.cloned().map(crate::challenge::Blocked::from);
         match (Fetched::of(request), blocked) {
             (Fetched::SubResource, _) | (Fetched::Fetch, None) => None,
@@ -574,6 +592,20 @@ impl JobTraffic {
             job,
             origin,
             session: None,
+            solve: None,
+        }
+    }
+
+    /// A contained solve listener: no session, nested parent-job admission,
+    /// exact capture and linked flows.
+    #[must_use]
+    pub fn clearance_solve(job: &JobRef, capture: Arc<crate::clearance::jobs::JobCapture>) -> Self {
+        let job = job.nested_for_host(&capture.challenged_key());
+        Self {
+            job,
+            origin: Origin::ClearanceSolve,
+            session: None,
+            solve: Some(capture),
         }
     }
 
@@ -608,6 +640,69 @@ impl JobTraffic {
     #[must_use]
     pub const fn role(&self) -> ListenerRole {
         ListenerRole::Job(self.origin)
+    }
+
+    /// Flow provenance for this listener, including the challenged flow link
+    /// for a solve.
+    #[must_use]
+    pub fn provenance(&self) -> FlowProvenance {
+        self.solve
+            .as_ref()
+            .and_then(|solve| solve.parent())
+            .map_or_else(
+                || FlowProvenance::from_listener(self.role()),
+                |parent| FlowProvenance::originated(self.origin, Some(parent)),
+            )
+    }
+
+    /// Tags put on every solve flow.
+    #[must_use]
+    pub fn solve_tags(&self) -> Vec<String> {
+        self.solve
+            .as_ref()
+            .map_or_else(Vec::new, |solve| solve.tags().into())
+    }
+
+    /// Mark a challenge response seen on the contained solve listener.
+    pub(crate) fn note_solve_challenge(
+        &self,
+        destination: &Destination,
+        challenge: &teapot_core::challenge::Challenge,
+        request: Option<&crate::clearance::jobs::AuthenticBrowserRequest>,
+    ) {
+        if let Some(solve) = &self.solve {
+            solve.note_challenge(destination, challenge, request);
+        }
+    }
+
+    /// Consume and authenticate the private solve-browser capability before
+    /// the request enters capture or the flow model.
+    pub(crate) fn authorize_solve_event(
+        &self,
+        facts: &teapot_core::flow::ConnectionFacts,
+        event: &mut teapot_core::codec::event::Event,
+    ) -> Option<crate::clearance::jobs::AuthenticBrowserRequest> {
+        self.solve
+            .as_ref()
+            .and_then(|solve| solve.authorize_event(facts, event))
+    }
+
+    /// Observe a browser request after it reached the socket.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::clearance::capture::ObserveError`] when a candidate request
+    /// has malformed or missing browser identity headers.
+    pub(crate) fn observe_solve_request(
+        &self,
+        destination: &Destination,
+        request: Option<&crate::clearance::jobs::AuthenticBrowserRequest>,
+        earned_at: time::OffsetDateTime,
+    ) -> Result<Option<crate::clearance::jobs::Solved>, crate::clearance::capture::ObserveError>
+    {
+        self.solve.as_ref().map_or(Ok(None), |solve| {
+            solve.observe_request(destination, request, earned_at)
+        })
     }
 
     /// Step 1: the browser's own traffic, counted apart.
@@ -687,6 +782,25 @@ impl JobTraffic {
         if let Some(refusal) = self.ended() {
             return Err(refusal);
         }
+        if let Some(solve) = &self.solve
+            && let Err(code) = solve.admit(ctx.clock.monotonic())
+        {
+            return Err(self.refuse(
+                code,
+                format!("refused ({code}): the contained clearance solve exhausted its budget"),
+                &format!("clearance solve for {}", destination.host),
+            ));
+        }
+        let solve_flight = match &self.solve {
+            Some(solve) => Some(solve.enter(destination).ok_or_else(|| {
+                self.refuse(
+                    "clearance-solve-concurrency",
+                    "refused (clearance-solve-concurrency): another solve-browser request to this destination is in flight".to_owned(),
+                    &format!("clearance solve for {}", destination.host),
+                )
+            })?),
+            None => None,
+        };
         let target = request_target(destination);
         let what = what_of(query);
         // The same function the pipeline's gate calls (module docs,
@@ -752,6 +866,8 @@ impl JobTraffic {
                 units: Some(units),
                 what,
                 host: target.host,
+                count_blocks: self.solve.is_none(),
+                _solve_flight: solve_flight,
             },
         })
     }
@@ -820,6 +936,15 @@ impl JobTraffic {
         }
         if let Some(refusal) = self.ended() {
             return Err(ConnectDenied::Refused(refusal));
+        }
+        if let Some(solve) = &self.solve
+            && let Err(code) = solve.admit(ctx.clock.monotonic())
+        {
+            return Err(ConnectDenied::Refused(self.refuse(
+                code,
+                format!("refused ({code}): the contained clearance solve exhausted its budget"),
+                &format!("clearance solve for {}", https.host),
+            )));
         }
         let what = format!("https://{target}");
         if let Some(line) = loops(ctx, &https.host, https.port) {
@@ -910,12 +1035,13 @@ impl JobTraffic {
             return;
         };
         let record = async {
+            let provenance = self.provenance();
             let start = FlowStart {
                 http_version: None,
                 h2_stream: None,
-                origin: self.origin,
-                provenance: Provenance::Originated,
-                parent: None,
+                origin: provenance.origin(),
+                provenance: provenance.policy(),
+                parent: provenance.parent(),
                 started_at: req.request.timing.start,
                 destination,
                 connection: Box::new(req.facts.clone()),
@@ -927,6 +1053,12 @@ impl JobTraffic {
             sink.send(Record::Annotate(Annotation { flow, change }))
                 .await
                 .ok()?;
+            for solve_tag in self.solve_tags() {
+                let change = AnnotationChange::AddTag(solve_tag);
+                sink.send(Record::Annotate(Annotation { flow, change }))
+                    .await
+                    .ok()?;
+            }
             if let Some(tag) = tag {
                 let change = AnnotationChange::AddTag(tag.to_owned());
                 sink.send(Record::Annotate(Annotation { flow, change }))
@@ -1168,6 +1300,7 @@ pub struct JobListener {
     stats: Arc<ListenerStats>,
     traffic: Arc<JobTraffic>,
     task: TaskHandle<()>,
+    stop: Arc<ShutdownController>,
 }
 
 impl JobListener {
@@ -1183,6 +1316,21 @@ impl JobListener {
         engine
             .browser
             .open_job(job, origin_of(job.kind()), Some(engine.sessions.sessions()))
+    }
+
+    /// Open a short-lived listener for one contained clearance solve. It is
+    /// nested under `job`, has no session binding and attributes its flows to
+    /// `clearance-solve`.
+    ///
+    /// # Errors
+    ///
+    /// [`JobListenerError`] when binding fails or the job has ended.
+    pub fn open_clearance_solve(
+        engine: &crate::engine::EngineCtx,
+        job: &JobRef,
+        capture: Arc<crate::clearance::jobs::JobCapture>,
+    ) -> Result<Self, JobListenerError> {
+        engine.browser.open_clearance_solve(job, capture)
     }
 
     /// Serves `job`'s listener on `listener`, with a sibling of `main`'s
@@ -1211,12 +1359,68 @@ impl JobListener {
         R: Resolve + 'static,
         D: Dial,
     {
+        Self::serve_on_with(job, origin, main, listener, config, sessions, None)
+    }
+
+    /// [`Self::serve_on`] for a contained solve. Lab tests use this to keep
+    /// the fake browser on the same scope/pass/session-free boundary.
+    ///
+    /// # Errors
+    ///
+    /// [`JobListenerError`] when the listener has no address or the job has
+    /// ended.
+    pub fn serve_clearance_solve_on<L, R, D>(
+        job: &JobRef,
+        main: &ConnContext<R, D>,
+        listener: L,
+        config: ServeConfig,
+        capture: Arc<crate::clearance::jobs::JobCapture>,
+    ) -> Result<Self, JobListenerError>
+    where
+        L: TcpListenerApi + Sync + 'static,
+        L::Stream: ConnStream,
+        R: Resolve + 'static,
+        D: Dial,
+    {
+        Self::serve_on_with(
+            job,
+            Origin::ClearanceSolve,
+            main,
+            listener,
+            config,
+            None,
+            Some(capture),
+        )
+    }
+
+    fn serve_on_with<L, R, D>(
+        job: &JobRef,
+        origin: Origin,
+        main: &ConnContext<R, D>,
+        listener: L,
+        config: ServeConfig,
+        sessions: Option<&Sessions>,
+        solve: Option<Arc<crate::clearance::jobs::JobCapture>>,
+    ) -> Result<Self, JobListenerError>
+    where
+        L: TcpListenerApi + Sync + 'static,
+        L::Stream: ConnStream,
+        R: Resolve + 'static,
+        D: Dial,
+    {
         let addr = listener.local_addr().map_err(JobListenerError::Address)?;
-        let bound = sessions.and_then(|s| SessionBound::bind(s, addr, job.session()?));
-        let traffic = Arc::new(
-            JobTraffic::new(job.clone(), origin)
-                .with_session(bound.as_ref().and_then(SessionBound::name)),
-        );
+        let bound = if solve.is_none() {
+            sessions.and_then(|s| SessionBound::bind(s, addr, job.session()?))
+        } else {
+            None
+        };
+        let traffic = Arc::new(solve.map_or_else(
+            || {
+                JobTraffic::new(job.clone(), origin)
+                    .with_session(bound.as_ref().and_then(SessionBound::name))
+            },
+            |capture| JobTraffic::clearance_solve(job, capture),
+        ));
         let ctx = Arc::new(ConnContext {
             job: Some(Arc::clone(&traffic)),
             ..main.sibling(None)
@@ -1230,6 +1434,8 @@ impl JobListener {
         let joined = ctx.listeners.join(addr);
         let listed = Listed::new(job, addr, Arc::clone(&stats));
         let id = job.id().0;
+        let stop = Arc::new(ShutdownController::new());
+        let mut stop_wait = stop.subscribe();
         let task = job.spawn(move |cx: Cx| async move {
             // In the set, in `proxy status` and bound to the job's session
             // while the loop runs; out of all three when the loop ends.
@@ -1243,7 +1449,7 @@ impl JobListener {
                 ctx,
                 config,
                 serve_stats,
-                std::future::pending::<()>(),
+                async move { stop_wait.wait().await },
             )
             .await;
             tracing::debug!(job = id, listener = %addr, ?report, "job listener closed");
@@ -1254,6 +1460,7 @@ impl JobListener {
             stats,
             traffic,
             task,
+            stop,
         })
     }
 
@@ -1280,6 +1487,19 @@ impl JobListener {
     pub async fn closed(self, cx: &Cx) {
         let mut task = self.task;
         let _ = task.join(cx).await;
+    }
+
+    /// Stop this private listener and wait for all of its connections. The
+    /// ordinary job listener remains region-owned unless this is called.
+    pub async fn close(self, cx: &Cx) {
+        self.shutdown();
+        self.closed(cx).await;
+    }
+
+    /// Stop accepting immediately. The region-owned task closes all active
+    /// connections; use [`Self::closed`] when the caller also needs to wait.
+    pub fn shutdown(&self) {
+        self.stop.shutdown();
     }
 }
 

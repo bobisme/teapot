@@ -197,6 +197,7 @@ requests = 1
             limits: JobLimits::default(),
             records,
             challenge_host_limit: 3,
+            challenge_solve: true,
         })
     }
 

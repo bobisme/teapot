@@ -1001,6 +1001,7 @@ fn item_of(
     match output {
         Ok(sent) => {
             let blocked = sent.blocked().cloned();
+            let job_block_accounted = sent.job_block_accounted();
             let Some(hop) = sent.replayed.hops.into_iter().next() else {
                 item.reason = Some("the send recorded no hop".to_owned());
                 return item;
@@ -1031,7 +1032,9 @@ fn item_of(
                     ItemState::Stopped
                 }
             };
-            job.record_block(&host.host, blocked.as_ref());
+            if !job_block_accounted {
+                job.record_block(&host.host, blocked.as_ref());
+            }
             if hop.released_at.is_some() || hop.release_ambiguous {
                 admission.sent();
             } else {

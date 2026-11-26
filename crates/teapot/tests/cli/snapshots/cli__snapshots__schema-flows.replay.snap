@@ -42,6 +42,11 @@ expression: pretty(schema)
             "minimum": 0,
             "type": "integer"
           },
+          "headed": {
+            "default": false,
+            "description": "With `--macro --solve`: show the solve browser for operator action.",
+            "type": "boolean"
+          },
           "header": {
             "default": [],
             "description": "A header, `'Name: value'`; replaces every header of that name,\n`'Name:'` removes it. Repeatable.",
@@ -89,6 +94,11 @@ expression: pretty(schema)
               "type": "string"
             },
             "type": "array"
+          },
+          "solve": {
+            "default": false,
+            "description": "With `--macro`: opt in to one contained browser clearance solve when\nthe replay job encounters a supported JavaScript challenge.",
+            "type": "boolean"
           },
           "step": {
             "default": null,

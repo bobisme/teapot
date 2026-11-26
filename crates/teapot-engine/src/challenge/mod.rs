@@ -763,6 +763,24 @@ impl HostBlocks {
         HostVerdict::Stopped(stop)
     }
 
+    /// Stop one host immediately after the single clearance retry was also
+    /// challenged. This is intentionally separate from the configurable
+    /// three-strikes counter: a solve is allowed exactly one retry.
+    pub fn stop_after_clearance_retry(&mut self, host: &str, blocked: &Blocked) -> HostVerdict {
+        if self.is_stopped(host) {
+            return HostVerdict::AlreadyStopped;
+        }
+        let key = host.to_ascii_lowercase();
+        let consecutive = self.counts.remove(&key).unwrap_or(0).saturating_add(1);
+        let stop = HostStop {
+            host: key,
+            consecutive,
+            blocked: blocked.clone(),
+        };
+        self.stopped.push(stop.clone());
+        HostVerdict::Stopped(stop)
+    }
+
     /// The hosts stopped so far, in order.
     #[must_use]
     pub fn stopped(&self) -> &[HostStop] {

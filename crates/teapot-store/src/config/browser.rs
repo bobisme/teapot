@@ -87,6 +87,9 @@ pub const RESERVED: &[&str] = &[
     "--disable-quic",
     "--headless",
     "--enable-features",
+    // Clearance identity must be the browser's actual UA, not a configured
+    // string paired with a different TLS/browser fingerprint.
+    "--user-agent",
 ];
 
 /// Section `browser` as written in `config.toml`.

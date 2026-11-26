@@ -571,7 +571,9 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
     admission.sent();
     *written += 1;
     let blocked = answered.blocked().cloned();
-    job.record_block(&target.host, blocked.as_ref());
+    if !answered.job_block_accounted() {
+        job.record_block(&target.host, blocked.as_ref());
+    }
     if answered.relogin.as_ref().is_some_and(|used| used.paused) {
         return Err(Interrupted::Paused);
     }

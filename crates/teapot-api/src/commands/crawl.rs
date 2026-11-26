@@ -155,6 +155,10 @@ impl RobotsChoice {
 
 /// Arguments of `teapot crawl start`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent command-line switches, each a flag of the CLI"
+)]
 pub struct CrawlStartArgs {
     /// A caller reference for this job. Each originated request is charged
     /// as its own Hallpass debit and can be verified with `jobs lookup`.
@@ -172,9 +176,13 @@ pub struct CrawlStartArgs {
     /// says what it guessed.
     #[serde(default)]
     pub mode: Option<CrawlMode>,
-    /// Browser mode: show the browser window.
+    /// Show browser windows, including a contained challenge solve during an
+    /// HTTP crawl.
     #[serde(default)]
     pub headed: bool,
+    /// Do not open a contained browser to acquire a challenge clearance.
+    #[serde(default)]
+    pub no_solve: bool,
     /// `NAME`: crawl as that session. `anon`: no credentials. `none`: no
     /// session. Default: the project's default session (`sessions use`),
     /// else none.

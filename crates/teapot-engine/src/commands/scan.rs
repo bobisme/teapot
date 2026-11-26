@@ -139,6 +139,12 @@ struct Flags {
 }
 
 fn flags(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Flags, CommandError> {
+    if args.headed && args.no_solve {
+        return Err(usage(
+            "headed-without-solve",
+            "--headed shows the contained solve browser, so it cannot be combined with --no-solve",
+        ));
+    }
     // bn-3w0b: what goes with --macro, before anything is read.
     macro_flags(args)?;
     let fail_on = args
@@ -1035,7 +1041,11 @@ fn finish(
         serde_json::to_value(&recorded).unwrap_or_else(|_| json!({})),
     )
     .max_requests(budget.max_requests)
-    .max_time(budget.max_time);
+    .max_time(budget.max_time)
+    .headed_solve(args.headed);
+    if !args.no_solve {
+        spec = spec.solve();
+    }
     if let Some(rate) = args.rate {
         spec = spec.rate(rate);
     }

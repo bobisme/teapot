@@ -44,8 +44,9 @@
 //! opens a blank tab over CDP, checks the sandbox, and only then navigates
 //! to the page, checks again, and closes the browser; headed, it waits for
 //! the browser to exit, reading the renderers' seccomp mode once one
-//! appears. Dropping the [`Session`] (the command was cancelled) ends the
-//! browser and waits, bounded, for the thread to remove the profile.
+//! appears. Dropping the [`Session`] (the command was cancelled) actively
+//! kills the browser process group and joins the thread after it removes the
+//! profile.
 //!
 //! Owner: bn-1a5; the public launch path, [`Killer`] and `need_one`:
 //! bn-11yf.
@@ -55,7 +56,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -95,7 +96,8 @@ const SANDBOX_LOOK: Duration = Duration::from_secs(30);
 /// How long `Browser.close` and SIGTERM each get before the next step.
 pub const CLOSE_GRACE: Duration = Duration::from_secs(5);
 
-/// How long a dropped session waits for its thread to clean up.
+/// How long cancellation waits for the launch thread to publish its process
+/// handle. Once published, the process is killed and the thread is joined.
 const DROP_WAIT: Duration = Duration::from_secs(20);
 
 /// What the browser is for: which fixed switches it gets.
@@ -695,6 +697,10 @@ pub struct SessionSpec {
     /// Private, short-lived proxy capability for a `teapot browser`
     /// listener. Crawl and doctor browsers have none.
     pub capture_capability: Option<Secret>,
+    /// Keep a successful headless navigation alive until cancellation. Job
+    /// clearance solves need the page's asynchronous challenge JavaScript;
+    /// ordinary one-shot browser commands stop after the first load.
+    pub keep_open: bool,
 }
 
 /// What the session thread reports.
@@ -710,6 +716,7 @@ pub enum SessionEvent {
 #[derive(Debug)]
 pub struct Session {
     events: Receiver<SessionEvent>,
+    killer: Receiver<Killer>,
     cancel: Arc<AtomicBool>,
     done: bool,
     thread: Option<JoinHandle<()>>,
@@ -720,15 +727,17 @@ impl Session {
     #[must_use]
     pub fn start(spec: SessionSpec) -> Self {
         let (tx, events) = mpsc::channel();
+        let (killer_tx, killer) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancel);
         let thread = std::thread::Builder::new()
             .name("teapot-browser".to_owned())
-            .spawn(move || run(spec, &tx, &flag))
+            .spawn(move || run(spec, &tx, &killer_tx, &flag))
             .map_err(|e| tracing::error!(error = %e, "cannot start the browser thread"))
             .ok();
         Self {
             events,
+            killer,
             cancel,
             done: thread.is_none(),
             thread,
@@ -772,30 +781,37 @@ impl Session {
         }
         out
     }
+
+    /// Cancel an active session, kill its browser process group, and wait
+    /// until the worker has reaped it and removed the throwaway profile.
+    /// This is the stop path for short-lived job browsers: it never leaves
+    /// Chromium detached behind a bounded `Drop` wait.
+    pub fn terminate_and_wait(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        let killer = match self.killer.try_recv() {
+            Ok(killer) => Some(killer),
+            Err(TryRecvError::Empty) if !self.done => self.killer.recv_timeout(DROP_WAIT).ok(),
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => None,
+        };
+        if let Some(killer) = &killer {
+            let _ = killer.kill();
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        while let Ok(event) = self.events.try_recv() {
+            if matches!(event, SessionEvent::Done(_)) {
+                self.done = true;
+            }
+        }
+        self.done = true;
+        debug_assert!(killer.as_ref().is_none_or(Killer::reaped));
+    }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::SeqCst);
-        if self.done {
-            return;
-        }
-        // Bounded: the thread ends the browser within its grace periods.
-        loop {
-            match self.events.recv_timeout(DROP_WAIT) {
-                Ok(SessionEvent::Done(_)) | Err(RecvTimeoutError::Disconnected) => break,
-                Ok(SessionEvent::Launched(_)) => {}
-                Err(RecvTimeoutError::Timeout) => {
-                    tracing::warn!("the browser thread did not finish in time");
-                    break;
-                }
-            }
-        }
-        if let Some(thread) = self.thread.take()
-            && thread.is_finished()
-        {
-            let _ = thread.join();
-        }
+        self.terminate_and_wait();
     }
 }
 
@@ -931,13 +947,51 @@ fn headed(
     }
 }
 
+fn keep_headless_open(
+    mut watched: Watched,
+    browser: &mut LiveBrowser,
+    cancel: &AtomicBool,
+    capture_active: bool,
+) -> Result<Watched, LaunchError> {
+    loop {
+        if let Some(status) = browser.exited() {
+            let stderr = browser.stderr_text();
+            if !status.success() && sandbox::sandbox_refused(&stderr) {
+                return Err(LaunchError::SandboxUnavailable { stderr });
+            }
+            watched.ended_by = "browser";
+            return Ok(watched);
+        }
+        if cancel.load(Ordering::SeqCst) {
+            watched.ended_by = "cancelled";
+            return Ok(watched);
+        }
+        // Auto-attached pages start paused. Keep servicing DevTools after
+        // the initial load so each new target receives the private capture
+        // header before it is resumed.
+        if capture_active
+            && let Some(cdp) = browser.cdp()
+            && let Err(error) = cdp.next_message(Duration::from_millis(1))
+        {
+            return Err(browser.failure(error));
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
 /// The session thread.
-fn run(spec: SessionSpec, tx: &Sender<SessionEvent>, cancel: &AtomicBool) {
+fn run(
+    spec: SessionSpec,
+    tx: &Sender<SessionEvent>,
+    killer_tx: &Sender<Killer>,
+    cancel: &AtomicBool,
+) {
     let SessionSpec {
         launch,
         url,
         timeout,
         capture_capability,
+        keep_open,
     } = spec;
     let headless_run = launch.headless;
     let proxy = flags::proxy_url(launch.proxy);
@@ -950,6 +1004,7 @@ fn run(spec: SessionSpec, tx: &Sender<SessionEvent>, cancel: &AtomicBool) {
             return;
         }
     };
+    let _ = killer_tx.send(browser.killer());
     let launched = BrowserLaunched {
         pid: browser.pid(),
         executable: browser.executable().display().to_string(),
@@ -975,6 +1030,13 @@ fn run(spec: SessionSpec, tx: &Sender<SessionEvent>, cancel: &AtomicBool) {
             capture_capability.as_ref(),
             &mut browser,
         )
+        .and_then(|watched| {
+            if keep_open {
+                keep_headless_open(watched, &mut browser, cancel, capture_capability.is_some())
+            } else {
+                Ok(watched)
+            }
+        })
     } else {
         headed(
             url.as_deref(),

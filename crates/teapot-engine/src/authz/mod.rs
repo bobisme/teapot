@@ -659,7 +659,9 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
     };
     admission.sent();
     let blocked = answered.blocked().cloned();
-    job.record_block(&request_target.host, blocked.as_ref());
+    if !answered.job_block_accounted() {
+        job.record_block(&request_target.host, blocked.as_ref());
+    }
     // bn-1lsm: the retry rules ran in the send. A logged-out answer was
     // logged in again once and a GET sent once more: `answered` is that
     // final answer (its hop, its flow, its logged-out verdict), and the cell

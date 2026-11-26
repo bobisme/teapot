@@ -817,7 +817,7 @@ async fn step<R: Resolve + 'static, D: Dial, S: teapot_core::crawl::InScope>(
             if let Some(blocked) = error.blocked() {
                 admission.refused(e.reason(), &clip(&shown));
                 *tally.refused.entry(e.reason().to_owned()).or_insert(0) += 1;
-                note_block(job, tally, &target.host, Some(&blocked));
+                note_block(job, tally, &target.host, Some(&blocked), false);
                 return Step::Next;
             }
             return match &error {
@@ -851,7 +851,13 @@ async fn step<R: Resolve + 'static, D: Dial, S: teapot_core::crawl::InScope>(
     admission.sent();
     // 3. The answer's verdict, for the job's blocked-host count.
     let blocked = sent.blocked().cloned();
-    note_block(job, tally, &target.host, blocked.as_ref());
+    note_block(
+        job,
+        tally,
+        &target.host,
+        blocked.as_ref(),
+        sent.job_block_accounted(),
+    );
     if let Some(w) = &sent.withheld {
         for name in &w.names {
             if !tally.withheld.contains(name) && tally.withheld.len() < LISTED {
@@ -1035,9 +1041,35 @@ fn note_block(
     tally: &mut Tally,
     host: &str,
     blocked: Option<&crate::challenge::Blocked>,
+    already_accounted: bool,
 ) {
-    if let HostVerdict::Stopped(stop) = job.record_block(host, blocked)
+    let stopped = if already_accounted {
+        blocked.and_then(|_| job.stopped_host(host))
+    } else {
+        stopped_for_report(job.record_block(host, blocked), || job.stopped_host(host))
+    };
+    remember_stopped_host(tally, stopped);
+}
+
+fn stopped_for_report(
+    verdict: HostVerdict,
+    stored: impl FnOnce() -> Option<crate::challenge::HostStop>,
+) -> Option<crate::challenge::HostStop> {
+    match verdict {
+        HostVerdict::Stopped(stop) => Some(stop),
+        // A clearance retry is force-stopped inside the sender, then returned
+        // for ordinary crawl classification. Its caller-side record is
+        // intentionally AlreadyStopped; recover the exact original evidence
+        // rather than accounting it twice or omitting the report.
+        HostVerdict::AlreadyStopped => stored(),
+        HostVerdict::Answered | HostVerdict::Blocked { .. } => None,
+    }
+}
+
+fn remember_stopped_host(tally: &mut Tally, stopped: Option<crate::challenge::HostStop>) {
+    if let Some(stop) = stopped
         && tally.blocked_hosts.len() < LISTED
+        && !tally.blocked_hosts.contains(&stop.host)
     {
         tally.blocked_hosts.push(stop.host);
     }
@@ -1078,6 +1110,7 @@ fn read_body<S: teapot_core::crawl::InScope>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::challenge::{Blocked, HostBlocks};
 
     #[test]
     fn a_login_location_is_one_whose_path_names_a_sign_in_page() {
@@ -1132,5 +1165,55 @@ mod tests {
         let c = clip(&long);
         assert!(c.len() <= SHOWN_URL);
         assert!(c.chars().all(|ch| ch == 'é'));
+    }
+
+    #[test]
+    fn a_precounted_initial_challenge_at_the_threshold_is_still_reported() {
+        let mut blocks = HostBlocks::new(1);
+        let blocked = Blocked::Challenge {
+            vendor: "cloudflare".to_owned(),
+            signature: "fixture".to_owned(),
+        };
+        let HostVerdict::Stopped(stop) = blocks.record("app.example", Some(&blocked)) else {
+            panic!("initial challenge reaches the one-response threshold")
+        };
+        let mut tally = Tally::default();
+
+        // The sender already performed `record`; the crawl reporting path
+        // consumes its stop evidence without calling `record` a second time.
+        remember_stopped_host(&mut tally, Some(stop));
+
+        assert_eq!(tally.blocked_hosts, ["app.example"]);
+        assert!(blocks.is_stopped("app.example"));
+    }
+
+    #[test]
+    fn a_sender_stopped_challenged_retry_recovers_its_exact_report() {
+        let mut blocks = HostBlocks::new(3);
+        let blocked = Blocked::Challenge {
+            vendor: "cloudflare".to_owned(),
+            signature: "retry fixture".to_owned(),
+        };
+        let HostVerdict::Stopped(expected) =
+            blocks.stop_after_clearance_retry("app.example", &blocked)
+        else {
+            panic!("challenged clearance retry force-stops the host")
+        };
+        let verdict = blocks.record("app.example", Some(&blocked));
+        assert_eq!(verdict, HostVerdict::AlreadyStopped);
+        let recovered = stopped_for_report(verdict, || {
+            blocks
+                .stopped()
+                .iter()
+                .find(|stop| stop.host == "app.example")
+                .cloned()
+        });
+        let mut tally = Tally::default();
+
+        remember_stopped_host(&mut tally, recovered.clone());
+
+        assert_eq!(recovered, Some(expected));
+        assert_eq!(tally.blocked_hosts, ["app.example"]);
+        assert_eq!(blocks.stopped().len(), 1, "reporting never re-stops");
     }
 }

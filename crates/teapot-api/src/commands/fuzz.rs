@@ -148,6 +148,10 @@ pub mod reasons {
 
 /// Arguments of `teapot fuzz start`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent command-line switches, each a flag of the CLI"
+)]
 pub struct FuzzStartArgs {
     /// A caller reference for this job. Each originated request is charged
     /// as its own Hallpass debit and can be verified with `jobs lookup`.
@@ -232,6 +236,12 @@ pub struct FuzzStartArgs {
     /// Requests a second to the host, at most `[jobs] rate`.
     #[serde(default)]
     pub rate: Option<u32>,
+    /// Show the contained browser when a challenge needs operator action.
+    #[serde(default)]
+    pub headed: bool,
+    /// Do not open a contained browser to acquire a challenge clearance.
+    #[serde(default)]
+    pub no_solve: bool,
     /// Wait for the run to end and print its result (Ctrl-C stops the
     /// run).
     #[serde(default)]

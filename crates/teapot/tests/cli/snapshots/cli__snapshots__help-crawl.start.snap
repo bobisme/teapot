@@ -15,7 +15,8 @@ Options:
                                   POST forms too, which change state. [possible values: get, all]
       --from <FILTER>             Start from the URLs of the captured flows this filter matches (the
                                   filter language of `flows list`), instead of one URL.
-      --headed                    Browser mode: show the browser window.
+      --headed                    Show browser windows, including a contained challenge solve during an
+                                  HTTP crawl.
       --max-actions <N>           Browser mode: most actions (clicks, fills, submits) across all pages
                                   (default [`DEFAULT_MAX_ACTIONS`]).
       --max-pages <N>             Most requests the crawl queues in all (default `[crawl] max-pages`).
@@ -24,6 +25,7 @@ Options:
       --mode <http|browser>       `http` or `browser`. Without it the crawl guesses from the seed page
                                   (a JavaScript shell and a Chromium found: browser; else http) and
                                   says what it guessed. [possible values: http, browser]
+      --no-solve                  Do not open a contained browser to acquire a challenge clearance.
       --rate <PER_SEC>            Requests a second to one host, at most `[jobs] rate`. The crawl is
                                   sequential (one request at a time), so this is a ceiling, not a
                                   concurrency.

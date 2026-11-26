@@ -1278,7 +1278,9 @@ async fn send_message(
     };
     admission.sent();
     let blocked = answered.blocked().cloned();
-    job.record_block(&request_target.host, blocked.as_ref());
+    if !answered.job_block_accounted() {
+        job.record_block(&request_target.host, blocked.as_ref());
+    }
     // As `t.http.send`: the flow is readable (and evidence) once this
     // returns.
     engine.replay.committed().await;

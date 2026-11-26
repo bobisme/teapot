@@ -245,6 +245,7 @@ fn world_with_dial<D: Dial>(
         limits: teapot_store::config::jobs::JobLimits::default(),
         records: MemoryRecords::new(),
         challenge_host_limit: 3,
+        challenge_solve: true,
     });
     let connector = Connector::new(ConnectorParts {
         resolver: Arc::new(ScriptedResolver::new().script(HOST, [Step::answer([IP])])),
@@ -1427,6 +1428,7 @@ fn real_loopback_cleartext_h2_refusal_opens_no_socket_and_sends_no_bytes() {
             limits: teapot_store::config::jobs::JobLimits::default(),
             records: MemoryRecords::new(),
             challenge_host_limit: 3,
+            challenge_solve: true,
         });
         let connector = Connector::new(ConnectorParts {
             resolver: Arc::new(

@@ -82,6 +82,12 @@ trait Starter: Send + Sync {
         origin: teapot_core::flow::Origin,
         sessions: Option<&crate::sessions::Sessions>,
     ) -> Result<JobListener, JobListenerError>;
+
+    fn open_clearance_solve(
+        &self,
+        job: &crate::jobs::JobRef,
+        capture: Arc<crate::clearance::jobs::JobCapture>,
+    ) -> Result<JobListener, JobListenerError>;
 }
 
 struct Opened {
@@ -172,6 +178,19 @@ impl<R: Resolve + 'static, D: Dial> Starter for Start<R, D> {
             self.config,
             sessions,
         )
+    }
+
+    fn open_clearance_solve(
+        &self,
+        job: &crate::jobs::JobRef,
+        capture: Arc<crate::clearance::jobs::JobCapture>,
+    ) -> Result<JobListener, JobListenerError> {
+        let bound = listener::bind(ListenSpec {
+            address: self.address,
+            port: PortChoice::Exact(0),
+            backlog: self.backlog,
+        })?;
+        JobListener::serve_clearance_solve_on(job, &self.ctx, bound.listener, self.config, capture)
     }
 }
 
@@ -302,6 +321,22 @@ impl BrowserListeners {
     ) -> Result<JobListener, JobListenerError> {
         let starter = self.starter.get().ok_or(JobListenerError::NotReady)?;
         starter.open_job(job, origin, sessions)
+    }
+
+    /// Opens the private, session-free listener used by a contained
+    /// clearance solve.
+    ///
+    /// # Errors
+    ///
+    /// [`JobListenerError`] when the starter is not installed, binding
+    /// fails or the job has ended.
+    pub fn open_clearance_solve(
+        &self,
+        job: &crate::jobs::JobRef,
+        capture: Arc<crate::clearance::jobs::JobCapture>,
+    ) -> Result<JobListener, JobListenerError> {
+        let starter = self.starter.get().ok_or(JobListenerError::NotReady)?;
+        starter.open_clearance_solve(job, capture)
     }
 
     /// The live listeners and the total refused.

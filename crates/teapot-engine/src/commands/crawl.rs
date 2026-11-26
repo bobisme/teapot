@@ -348,10 +348,10 @@ fn prepare(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Prepared, CommandEr
     let browser_mode = args.mode == Some(CrawlMode::Browser);
     // With no `--mode` these two apply if the guess picks the browser.
     let http_mode = args.mode == Some(CrawlMode::Http);
-    if args.headed && http_mode {
+    if args.headed && args.no_solve && http_mode {
         return Err(usage(
             "headed-without-browser",
-            "--headed shows a browser window, and an HTTP crawl has none",
+            "--headed shows a browser window, while --no-solve leaves an HTTP crawl with none",
         ));
     }
     if args.max_actions.is_some() && http_mode {
@@ -504,7 +504,11 @@ fn prepare(ctx: &EngineCtx, args: &CrawlStartArgs) -> Result<Prepared, CommandEr
         serde_json::to_value(&recorded).unwrap_or_else(|_| json!({})),
     )
     .max_requests(budget.max_requests)
-    .max_time(budget.max_time);
+    .max_time(budget.max_time)
+    .headed_solve(args.headed);
+    if !args.no_solve {
+        spec = spec.solve();
+    }
     if let Some(rate) = args.rate {
         spec = spec.rate(rate);
     }

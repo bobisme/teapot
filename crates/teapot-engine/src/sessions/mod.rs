@@ -189,7 +189,7 @@ pub mod sender;
 pub mod stage;
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use asupersync::Cx;
@@ -244,6 +244,10 @@ pub struct SendOptions {
     /// `JobRef::admit` first and settled as sent or refused. `None` outside
     /// a job (and for a job that admits only its own requests).
     pub job: Option<JobAdmit>,
+    /// Exact clearance record a contained solve emitted. Only its bounded
+    /// retry may set this; replacement makes that retry refuse instead of
+    /// silently sending another credential.
+    pub(crate) clearance_record: Option<teapot_core::session::ClearanceRecordId>,
 }
 
 impl SendOptions {
@@ -399,6 +403,12 @@ pub struct SessionSent {
     /// ([`SendOptions::retry_unknown_once`]); [`Self::replayed`] is then
     /// the second send's.
     pub unknown_retry: Option<sender::UnknownRetry>,
+    /// A direct challenge already charged to the job before an automatic
+    /// follow-up decision. Consumers still see [`Self::blocked`], but must
+    /// not charge it to the job a second time.
+    pub(crate) job_block_accounted: bool,
+    /// Exact non-secret clearance actually serialized into this direct send.
+    pub(crate) applied_clearance: Option<(String, teapot_core::session::ClearanceRecordId)>,
 }
 
 /// `--times N` through a session: each send gets the jar as it is then.
@@ -464,6 +474,17 @@ impl SessionSent {
     #[must_use]
     pub fn blocked(&self) -> Option<&crate::challenge::Blocked> {
         self.replayed.hops.iter().find_map(|h| h.blocked.as_ref())
+    }
+
+    /// Whether challenge follow-up already reported this send's terminal
+    /// blocked answer to its job.
+    ///
+    /// Callers must still use [`Self::blocked`] for outward classification.
+    /// When this is false they report that value (including `None`, which
+    /// clears a host's consecutive-challenge streak) exactly once.
+    #[must_use]
+    pub const fn job_block_accounted(&self) -> bool {
+        self.job_block_accounted
     }
 
     /// bn-2pcb: true when a hop's answer matched the session's logged-out
@@ -532,6 +553,8 @@ struct Applied {
     who: Who,
     name: Option<String>,
     clearances: Option<crate::clearance::Clearances>,
+    clearance_record: Option<teapot_core::session::ClearanceRecordId>,
+    clearance_used: Mutex<Option<crate::clearance::Applied>>,
     /// Names left off by the origin rule, over every hop.
     withheld: Mutex<BTreeSet<String>>,
     learned: Mutex<Learned>,
@@ -583,12 +606,23 @@ impl Applied {
         request: &mut Request,
         destination: &Destination,
     ) -> Result<Option<crate::clearance::Applied>, HookRefusal> {
-        self.clearances
+        let applied = self
+            .clearances
             .as_ref()
-            .map(|clearances| clearances.apply(destination, &mut request.headers))
+            .map(|clearances| match self.clearance_record {
+                Some(record) => clearances.apply_record(destination, record, &mut request.headers),
+                None => clearances.apply(destination, &mut request.headers),
+            })
             .transpose()
             .map(Option::flatten)
-            .map_err(|error| HookRefusal::new(error.code(), error.to_string()))
+            .map_err(|error| HookRefusal::new(error.code(), error.to_string()))?;
+        if let Some(applied) = &applied {
+            *self
+                .clearance_used
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(applied.clone());
+        }
+        Ok(applied)
     }
 
     fn withheld(&self) -> Option<Withheld> {
@@ -857,6 +891,7 @@ pub struct SessionSend<R, D: Dial> {
     sessions: Sessions,
     clearances: Option<crate::clearance::Clearances>,
     challenge_switch: Option<crate::challenge::ChallengeSwitcher>,
+    clearance_solver: Arc<OnceLock<Arc<dyn crate::clearance::jobs::Solver>>>,
     /// bn-k64x: the login hook and the login generations, shared by every
     /// clone (`login.rs`).
     logins: Arc<login::Logins<R, D>>,
@@ -872,6 +907,7 @@ impl<R, D: Dial> Clone for SessionSend<R, D> {
             sessions: self.sessions.clone(),
             clearances: self.clearances.clone(),
             challenge_switch: self.challenge_switch.clone(),
+            clearance_solver: Arc::clone(&self.clearance_solver),
             logins: Arc::clone(&self.logins),
             in_login: self.in_login,
         }
@@ -896,6 +932,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             sessions,
             clearances: None,
             challenge_switch: None,
+            clearance_solver: Arc::new(OnceLock::new()),
             logins: Arc::new(login::Logins::default()),
             in_login: false,
         }
@@ -906,6 +943,16 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
     /// call is ignored.
     pub fn attach_login(&self, login: Arc<dyn login::Login<R, D>>) {
         self.logins.attach(login);
+    }
+
+    /// Attach the engine-owned contained challenge solver. The first call
+    /// wins, matching the login attachment lifecycle.
+    pub fn attach_clearance_solver(&self, solver: Arc<dyn crate::clearance::jobs::Solver>) {
+        let _ = self
+            .clearance_solver
+            .set(Arc::new(crate::clearance::jobs::CoalescingSolver::new(
+                solver,
+            )));
     }
 
     /// Applies project-wide clearances to every parsed originated request,
@@ -946,6 +993,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             sessions: self.sessions.clone(),
             clearances: self.clearances.clone(),
             challenge_switch: self.challenge_switch.clone(),
+            clearance_solver: Arc::clone(&self.clearance_solver),
             logins: Arc::clone(&self.logins),
             in_login: self.in_login,
         }
@@ -1008,6 +1056,8 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             who,
             name: name.clone(),
             clearances: self.clearances.clone(),
+            clearance_record: options.clearance_record,
+            clearance_used: Mutex::new(None),
             withheld: Mutex::default(),
             learned: Mutex::default(),
             csrf: csrf::PerSend::new(&options.set_by_caller),
@@ -1176,6 +1226,14 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         let report = csrf.report(applied.as_ref().map(|a| &a.csrf));
         // bn-1143: the turn ends once every hop was read.
         drop(csrf);
+        let applied_clearance = applied.as_ref().and_then(|applied| {
+            applied
+                .clearance_used
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .map(|clearance| (clearance.host().to_owned(), clearance.record_id()))
+        });
         Ok(SessionSent {
             replayed,
             session,
@@ -1186,6 +1244,8 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             logged_out: applied.as_ref().and_then(|a| a.logged_out()),
             relogin: None,
             unknown_retry: None,
+            job_block_accounted: false,
+            applied_clearance,
         })
     }
 

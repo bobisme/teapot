@@ -220,7 +220,7 @@ fn take_u16(bytes: &mut &[u8]) -> Option<usize> {
     Some(usize::from(u16::from_be_bytes(v)))
 }
 
-const fn is_grease(v: u16) -> bool {
+pub(crate) const fn is_grease(v: u16) -> bool {
     let [hi, lo] = v.to_be_bytes();
     hi == lo && (lo & 0x0f) == 0x0a
 }

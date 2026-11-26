@@ -60,7 +60,7 @@ expression: pretty(schema)
           },
           "headed": {
             "default": false,
-            "description": "Browser mode: show the browser window.",
+            "description": "Show browser windows, including a contained challenge solve during an\nHTTP crawl.",
             "type": "boolean"
           },
           "max_actions": {
@@ -114,6 +114,11 @@ expression: pretty(schema)
             ],
             "default": null,
             "description": "`http` or `browser`. Without it the crawl guesses from the seed page\n(a JavaScript shell and a Chromium found: browser; else http) and\nsays what it guessed."
+          },
+          "no_solve": {
+            "default": false,
+            "description": "Do not open a contained browser to acquire a challenge clearance.",
+            "type": "boolean"
           },
           "rate": {
             "default": null,

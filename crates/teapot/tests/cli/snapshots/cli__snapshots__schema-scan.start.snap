@@ -34,6 +34,11 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "headed": {
+            "default": false,
+            "description": "Show the contained browser when a challenge needs operator action.",
+            "type": "boolean"
+          },
           "macro": {
             "default": null,
             "description": "Scan step N of this macro instead of flows of history: the steps\nbefore it run first in the job (binding the values step N needs), and\nevery request the scan sends carries the current values. No target is\ngiven with --macro.",
@@ -77,6 +82,11 @@ expression: pretty(schema)
               "string",
               "null"
             ]
+          },
+          "no_solve": {
+            "default": false,
+            "description": "Do not open a contained browser to acquire a challenge clearance.",
+            "type": "boolean"
           },
           "passive": {
             "default": false,
