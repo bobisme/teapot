@@ -822,6 +822,8 @@ pub(crate) struct Built {
     /// The destination (scheme, host, port) the step goes to: the file's,
     /// checked against the session's origins before the request was built.
     pub(crate) url: Url,
+    /// Whether this recorded step should offer HTTP/2.
+    pub(crate) http2: bool,
     /// The request, rendered and with the step's substitutions applied.
     pub(crate) request: Request,
     /// The body, when the step sends one.
@@ -944,8 +946,19 @@ fn build(
     } else {
         Some(body)
     };
+    if matches!(
+        step.request.http_version,
+        Some(teapot_core::flow::FlowHttpVersion::Http1_0)
+    ) && let Some(line) = request.line.as_mut()
+    {
+        line.version = teapot_core::flow::HttpVersion::Http10;
+    }
     Ok(Built {
         url,
+        http2: matches!(
+            step.request.http_version,
+            Some(teapot_core::flow::FlowHttpVersion::Http2)
+        ),
         request,
         body,
         caller_set,
@@ -1254,6 +1267,7 @@ async fn run_step<R: NameResolve + 'static, D: Dial>(
     request.kind = WorkKind::Job;
     request.label = label;
     request.follow = 0;
+    request.http2 = built.http2;
     request.keep_answer = true;
     request.tags = vec![format!("{TAG_PREFIX}{}", mac.name)];
     request.job = Some(job.id());
@@ -1593,6 +1607,58 @@ async fn compute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn protocol_step(version: Option<teapot_core::flow::FlowHttpVersion>) -> Step {
+        Step {
+            state_changing: false,
+            compute: None,
+            request: teapot_core::macros::StepRequest {
+                http_version: version,
+                method: "GET".to_owned(),
+                url: teapot_core::macros::Template::parse("https://example.test/")
+                    .expect("template"),
+                headers: Vec::new(),
+                body: None,
+            },
+            extract: Vec::new(),
+            substitute: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn macro_build_uses_each_steps_recorded_protocol() {
+        struct Empty;
+        impl Resolve for Empty {
+            fn resolve(&self, _reference: &Reference) -> Option<Vec<u8>> {
+                None
+            }
+        }
+        let now = time::macros::datetime!(2026-11-25 00:00 UTC);
+        let h2 = build(
+            0,
+            &protocol_step(Some(teapot_core::flow::FlowHttpVersion::Http2)),
+            &Empty,
+            now,
+        )
+        .expect("H2 step");
+        assert!(h2.http2);
+
+        let legacy = build(0, &protocol_step(None), &Empty, now).expect("legacy step");
+        assert!(!legacy.http2, "an older macro remains HTTP/1");
+
+        let h10 = build(
+            0,
+            &protocol_step(Some(teapot_core::flow::FlowHttpVersion::Http1_0)),
+            &Empty,
+            now,
+        )
+        .expect("HTTP/1.0 step");
+        assert!(!h10.http2);
+        assert_eq!(
+            h10.request.line.expect("line").version,
+            teapot_core::flow::HttpVersion::Http10
+        );
+    }
 
     #[test]
     fn variables_debug_prints_names_and_lengths_only() {

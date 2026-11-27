@@ -323,6 +323,7 @@ fn a_post_with_a_json_body_arrives_with_exactly_the_headers_help_lists() {
     assert_eq!(exit, 0, "{shown:#}");
     assert_eq!(shown["flow"]["origin"], "replay", "{shown:#}");
     assert_eq!(shown["flow"]["parent"], Value::Null, "{shown:#}");
+    assert_eq!(shown["flow"]["http_version"], "HTTP/1.1", "{shown:#}");
     assert_eq!(shown["flow"]["method"], "POST", "{shown:#}");
     assert_eq!(shown["flow"]["response_body"], "ok", "{shown:#}");
     assert_eq!(
@@ -475,6 +476,7 @@ fn dry_run_sends_nothing_and_shows_the_request() {
     assert_eq!(exit, 0, "{value:#}");
     let sent = &value["sent"];
     assert_eq!(sent["dry_run"], true);
+    assert_eq!(sent["version"], "HTTP/1.1");
     assert_eq!(sent["flow"], Value::Null);
     assert_eq!(sent["would_refuse"], Value::Null);
     assert_eq!(sent["hops"], Value::Array(Vec::new()));
@@ -484,6 +486,22 @@ fn dry_run_sends_nothing_and_shows_the_request() {
         "{request}"
     );
     assert!(request.ends_with(JSON_BODY), "{request}");
+
+    let (exit, h2) = w.json(&[
+        "requests",
+        "send",
+        "POST",
+        &url,
+        "--body",
+        JSON_BODY,
+        "--http2",
+        "--dry-run",
+    ]);
+    assert_eq!(exit, 0, "{h2:#}");
+    assert_eq!(
+        h2["sent"]["version"], "HTTP/2 (HTTP/1.1 fallback)",
+        "{h2:#}"
+    );
     assert!(w.nothing_connected(), "--dry-run connected");
     let left = w.flows();
     assert!(left.is_empty(), "--dry-run left a flow: {left:#?}");
@@ -547,6 +565,21 @@ fn mistakes_are_usage_errors_that_say_what_to_type() {
         (
             vec!["requests", "send", "--raw-file", "missing.http", &url],
             "raw-file-unreadable",
+        ),
+        (
+            vec!["requests", "send", "GET", &url, "--http1", "--http2"],
+            "http-version-conflict",
+        ),
+        (
+            vec![
+                "requests",
+                "send",
+                "--raw-file",
+                "missing.http",
+                &url,
+                "--http2",
+            ],
+            "raw-http2-conflict",
         ),
     ] {
         let (exit, value) = w.json(&args);

@@ -52,7 +52,9 @@ use teapot_core::diff::{Change, DiffOptions, diff_flows};
 use teapot_core::edit::parse::parse_request_text;
 use teapot_core::edit::{ApplyErrorKind, ApplyOptions, EditArgs, EditList, Source, parse_edits};
 use teapot_core::flow::connection::HostEdit;
-use teapot_core::flow::{BodyRef, Completeness, ConnectionFacts, Destination, Flow, FlowId};
+use teapot_core::flow::{
+    BodyRef, Completeness, ConnectionFacts, Destination, Flow, FlowHttpVersion, FlowId, HttpVersion,
+};
 use teapot_store::query::{BodyRead, FlowReader, MAX_BODY_READ};
 use teapot_store::record::MessageKind;
 use teapot_store::selector::{Selector, SelectorError};
@@ -105,6 +107,18 @@ fn check_args(args: &FlowsReplayArgs) -> Result<(), CommandError> {
         || args.body.is_some()
         || args.request.is_some();
     let raw = args.as_sent || args.raw_file.is_some();
+    if args.http1 && args.http2 {
+        return Err(usage_fix(CommandError::usage(
+            "http-version-conflict",
+            "--http1 and --http2 are alternatives: give at most one",
+        )));
+    }
+    if raw && args.http2 {
+        return Err(usage_fix(CommandError::usage(
+            "raw-http2-conflict",
+            "--http2 requires a structured request; raw bytes are HTTP/1",
+        )));
+    }
     if args.as_sent && args.raw_file.is_some() {
         return Err(usage_fix(CommandError::usage(
             reason::INVALID_ARGUMENTS,
@@ -124,6 +138,41 @@ fn check_args(args: &FlowsReplayArgs) -> Result<(), CommandError> {
         )));
     }
     Ok(())
+}
+
+/// Apply one protocol choice to both the request and its preview. Explicit
+/// selectors come first, followed by a whole-request edit, then the recording.
+fn apply_protocol(
+    message: &mut Message,
+    recorded: Option<FlowHttpVersion>,
+    args: &FlowsReplayArgs,
+) -> (bool, &'static str) {
+    let Message::Request { request, .. } = message else {
+        return (false, "HTTP/1 (raw bytes)");
+    };
+    let request_line = request.line.as_mut();
+    let line_version = request_line
+        .as_ref()
+        .and_then(|line| FlowHttpVersion::from_start_line(&line.version));
+    let selected = if args.http1 {
+        Some(FlowHttpVersion::Http1_1)
+    } else if args.http2 {
+        Some(FlowHttpVersion::Http2)
+    } else if args.request.is_some() {
+        line_version
+    } else {
+        recorded.or(line_version)
+    };
+    let (http2, label, fallback) = match selected {
+        Some(FlowHttpVersion::Http1_0) => (false, "HTTP/1.0", HttpVersion::Http10),
+        Some(FlowHttpVersion::Http1_1) => (false, "HTTP/1.1", HttpVersion::Http11),
+        Some(FlowHttpVersion::Http2) => (true, "HTTP/2 (HTTP/1.1 fallback)", HttpVersion::Http11),
+        _ => return (false, "HTTP/1"),
+    };
+    if let Some(line) = request_line {
+        line.version = fallback;
+    }
+    (http2, label)
 }
 
 /// The flow `given` names, read whole. bn-ouj1: `flows minimise` too.
@@ -662,6 +711,7 @@ fn plan(
     ctx: &EngineCtx,
     built: &Built,
     args: &FlowsReplayArgs,
+    version: &str,
 ) -> Result<ReplayPlan, CommandError> {
     let bytes = wire_bytes(&built.message)?;
     let scope = ctx.scope.current();
@@ -696,6 +746,7 @@ fn plan(
         request: String::from_utf8_lossy(&shown).into_owned(),
         request_bytes: bytes.len() as u64,
         raw: matches!(built.message, Message::Raw(_)),
+        version: version.to_owned(),
         would_refuse,
         not_checked: NOT_CHECKED.to_owned(),
         units_needed: u64::from(args.times),
@@ -706,6 +757,7 @@ fn plan(
 fn plan_text(destination: &str, plan: &ReplayPlan) -> String {
     let mut out = String::from("dry run: nothing was sent\n");
     let _ = writeln!(out, "destination  {destination}");
+    let _ = writeln!(out, "version      {}", plan.version);
     match &plan.would_refuse {
         None => out.push_str("scope        allows it\n"),
         Some(r) => {
@@ -754,9 +806,10 @@ fn dry_run(
     (id, sel): (FlowId, Selector),
     args: &FlowsReplayArgs,
     chosen: &Chosen,
+    version: &str,
 ) -> Result<Reply<FlowReplayed>, CommandError> {
     let destination = origin_text(&built.destination);
-    let plan = plan(ctx, &built, args)?;
+    let plan = plan(ctx, &built, args, version)?;
     let mut text = plan_text(&destination, &plan);
     let _ = writeln!(text, "{}", chosen.used.line());
     let fix = plan.would_refuse.as_ref().and_then(|r| r.fix.clone());
@@ -794,7 +847,11 @@ fn dry_run(
             )
             .next(fix));
     }
-    // The same command without `--dry-run`.
+    // Whole-request input has already been localized into request text. A
+    // Next command cannot carry the source file or standard input forward.
+    if args.request.is_some() {
+        return Ok(reply);
+    }
     let mut again = format!(
         "teapot flows replay {}",
         shell_word(args.flow.as_deref().unwrap_or_default())
@@ -807,6 +864,15 @@ fn dry_run(
     }
     if args.as_sent {
         again.push_str(" --as-sent");
+    }
+    if let Some(path) = &args.raw_file {
+        let _ = write!(again, " --raw-file {}", shell_word(path));
+    }
+    if args.http1 {
+        again.push_str(" --http1");
+    }
+    if args.http2 {
+        again.push_str(" --http2");
     }
     if args.times > 1 {
         let _ = write!(again, " --times {}", args.times);
@@ -914,7 +980,8 @@ async fn replay(
     let written = written(ctx).await?;
     let reader = open_reader(ctx)?;
     let (id, flow, sel) = resolve(&reader, &written, args.flow.as_deref().unwrap_or_default())?;
-    let built = build(&reader, id, &flow, &args)?;
+    let mut built = build(&reader, id, &flow, &args)?;
+    let (http2, version) = apply_protocol(&mut built.message, flow.request_http_version(), &args);
     drop(reader);
     // bn-2ife: `--session`, else the project default, else none; raw bytes
     // take no default.
@@ -924,7 +991,7 @@ async fn replay(
         matches!(built.message, Message::Raw(_)),
     )?;
     if args.dry_run {
-        return dry_run(ctx, built, (id, sel), &args, &chosen);
+        return dry_run(ctx, built, (id, sel), &args, &chosen, version);
     }
     let destination = origin_text(&built.destination);
     let cx = Cx::current().ok_or_else(|| {
@@ -941,6 +1008,7 @@ async fn replay(
         } else {
             Vec::new()
         },
+        http2,
         ..ReplaySend::replay(built.message, built.destination, Some(id))
     };
     // bn-wef0: through `SessionSend`; a raw replay goes as written.
@@ -1198,5 +1266,72 @@ mod wire_evidence_tests {
         args.headed = true;
         let error = check_args(&args).expect_err("plain replay has no headed solve");
         assert!(error.message().contains("apply only to --macro"));
+    }
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+
+    fn args() -> FlowsReplayArgs {
+        FlowsReplayArgs {
+            flow: Some("1".to_owned()),
+            times: 1,
+            ..FlowsReplayArgs::default()
+        }
+    }
+
+    #[test]
+    fn recorded_version_is_the_default_and_explicit_flags_override_it() {
+        let mut given = args();
+        let mut message = Message::Request {
+            request: Box::new(teapot_core::flow::Request {
+                line: Some(teapot_core::flow::RequestLine {
+                    method: teapot_core::flow::WireBytes::from("GET"),
+                    target: teapot_core::flow::WireBytes::from("/"),
+                    version: teapot_core::flow::HttpVersion::from_bytes(b"HTTP/2"),
+                }),
+                headers: teapot_core::flow::Headers::default(),
+                body: None,
+                trailers: None,
+                raw_head: teapot_core::flow::WireBytes::default(),
+                anomalies: Vec::new(),
+                timing: teapot_core::flow::Timing::starting(time::macros::datetime!(
+                    2026-11-25 00:00 UTC
+                )),
+            }),
+            body: None,
+        };
+        assert_eq!(
+            apply_protocol(&mut message, Some(FlowHttpVersion::Http2), &given),
+            (true, "HTTP/2 (HTTP/1.1 fallback)")
+        );
+        given.http1 = true;
+        assert_eq!(
+            apply_protocol(&mut message, Some(FlowHttpVersion::Http2), &given),
+            (false, "HTTP/1.1")
+        );
+        let Message::Request { request, .. } = message else {
+            unreachable!()
+        };
+        assert_eq!(request.line.expect("line").version, HttpVersion::Http11);
+    }
+
+    #[test]
+    fn conflicting_and_raw_http2_flags_are_typed_refusals() {
+        let mut given = args();
+        given.http1 = true;
+        given.http2 = true;
+        assert_eq!(
+            check_args(&given).expect_err("alternatives").reason(),
+            "http-version-conflict"
+        );
+
+        given.http1 = false;
+        given.as_sent = true;
+        assert_eq!(
+            check_args(&given).expect_err("raw HTTP/2").reason(),
+            "raw-http2-conflict"
+        );
     }
 }

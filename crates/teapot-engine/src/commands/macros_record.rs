@@ -482,6 +482,7 @@ fn step_flows(
             out.push(StepFlow {
                 id: c.id,
                 destination,
+                http_version: flow.request_http_version(),
                 request: flow.request,
                 request_body: request_bytes,
                 request_body_whole: whole,
@@ -494,6 +495,7 @@ fn step_flows(
             out.push(StepFlow {
                 id: c.id,
                 destination,
+                http_version: flow.request_http_version(),
                 request: flow.request,
                 request_body: Vec::new(),
                 request_body_whole: true,

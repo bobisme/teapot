@@ -55,6 +55,16 @@ expression: pretty(schema)
             },
             "type": "array"
           },
+          "http1": {
+            "default": false,
+            "description": "Force HTTP/1.1 instead of using the recorded flow protocol.",
+            "type": "boolean"
+          },
+          "http2": {
+            "default": false,
+            "description": "Offer HTTP/2 over TLS instead of using the recorded flow protocol.",
+            "type": "boolean"
+          },
           "macro": {
             "default": null,
             "description": "Replay a step of this macro (its file name without `.toml`): the\nsteps before `--step` run fresh in the same job, their variables go\ninto the step, then the edits apply and it is sent. Needs `--step`.",
@@ -730,7 +740,7 @@ expression: pretty(schema)
             "type": "boolean"
           },
           "request": {
-            "description": "The request that would be written (head and body), lossy UTF-8.\nCaptured bytes.",
+            "description": "The request preview (head and body), as lossy text. For an HTTP/2\noffer this shows the HTTP/1.1 fallback representation.",
             "type": "string"
           },
           "request_bytes": {
@@ -753,6 +763,11 @@ expression: pretty(schema)
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "version": {
+            "default": "",
+            "description": "The requested protocol, including any fallback. Empty when an older\nmixed-version response omits it.",
+            "type": "string"
           },
           "would_refuse": {
             "anyOf": [

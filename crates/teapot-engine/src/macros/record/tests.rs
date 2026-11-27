@@ -207,6 +207,7 @@ impl<'a> Spec<'a> {
         StepFlow {
             id,
             destination: destination(),
+            http_version: None,
             request: request(self.method, self.target, &self.headers, &self.body),
             request_body: self.body,
             request_body_whole: true,
@@ -297,6 +298,19 @@ fn explained_values_become_variables_and_leave_the_file() {
     // The same flows give the same file.
     let again = build("checkout", &checkout(), opts(&rules)).expect("builds");
     assert_eq!(file_text(&again), text);
+}
+
+#[test]
+fn recorded_protocol_is_preserved_in_the_macro_step() {
+    let rules = Redactor::standard();
+    let mut flows = checkout();
+    flows[0].http_version = Some(FlowHttpVersion::Http2);
+    let built = build("checkout", &flows, opts(&rules)).expect("builds");
+    assert_eq!(
+        built.mac.steps[0].request.http_version,
+        Some(FlowHttpVersion::Http2)
+    );
+    assert!(file_text(&built).contains("http_version = \"HTTP/2\""));
 }
 
 #[test]

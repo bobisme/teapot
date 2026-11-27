@@ -994,6 +994,7 @@ fn write_request(
         ));
     };
     Ok(StepRequest {
+        http_version: flow.flow.request_http_version(),
         method: String::from_utf8_lossy(input.method).into_owned(),
         url,
         headers,

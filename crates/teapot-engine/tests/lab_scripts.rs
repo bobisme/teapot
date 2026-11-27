@@ -73,6 +73,8 @@ mod h2_client;
 mod h2_driver;
 #[path = "lab/h2_race.rs"]
 mod h2_race;
+#[path = "lab/h2_relay_open.rs"]
+mod h2_relay_open;
 #[path = "lab/h2_replay.rs"]
 mod h2_replay;
 #[path = "lab/h2_translation.rs"]

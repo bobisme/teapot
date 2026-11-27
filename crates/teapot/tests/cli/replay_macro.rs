@@ -555,6 +555,10 @@ fn the_arguments_of_a_macro_step_are_checked() {
             &["--macro", "checkout", "--step", "2", "--as-sent"],
             "invalid-arguments",
         ),
+        (
+            &["--macro", "checkout", "--step", "2", "--http1", "--http2"],
+            "http-version-conflict",
+        ),
         (&["--macro", "nope", "--step", "1"], "no-such-macro"),
         (&[], "invalid-arguments"),
     ];

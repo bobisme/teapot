@@ -24,8 +24,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use teapot_core::flow::{
-    Annotations, Body, ConnectionFacts, Destination, Flow, FlowId, FlowState, Headers, HttpVersion,
-    Origin, Provenance, Request, RequestLine, Response, Scheme, StatusLine, Timing, WireBytes,
+    Annotations, Body, ConnectionFacts, Destination, Flow, FlowHttpVersion, FlowId, FlowState,
+    Headers, HttpVersion, Origin, Provenance, Request, RequestLine, Response, Scheme, StatusLine,
+    Timing, WireBytes,
 };
 use teapot_store::blob::BlobConfig;
 use teapot_store::export::redact::Redactor;
@@ -1407,6 +1408,7 @@ const T0: OffsetDateTime = time::macros::datetime!(2026-11-19 10:00:00 UTC);
 struct Stored {
     method: &'static str,
     target: String,
+    version: HttpVersion,
     headers: Vec<(&'static str, String)>,
     body: Vec<u8>,
     content_type: &'static str,
@@ -1417,6 +1419,7 @@ fn stored(method: &'static str, target: &str) -> Stored {
     Stored {
         method,
         target: target.to_owned(),
+        version: HttpVersion::Http11,
         headers: vec![("host", "shop.example.test".to_owned())],
         body: Vec::new(),
         content_type: "text/html",
@@ -1453,7 +1456,7 @@ fn flow_of(s: &Stored) -> Flow {
             line: Some(RequestLine {
                 method: WireBytes(s.method.as_bytes().to_vec()),
                 target: WireBytes(s.target.as_bytes().to_vec()),
-                version: HttpVersion::Http11,
+                version: s.version.clone(),
             }),
             headers: headers(&s.headers),
             body: (!s.body.is_empty()).then(|| Body::complete_bytes(s.body.clone())),
@@ -1650,6 +1653,28 @@ fn create_from_stored_flows_prints_steps_rules_and_what_was_left_out() {
     let steady: Value =
         serde_json::from_str(&redact(&root, &v.to_string())).expect("redacted json");
     insta::assert_json_snapshot!("create-dry-run-json", steady);
+}
+
+#[test]
+fn create_from_legacy_null_protocol_preserves_the_effective_http10_request_line() {
+    let mut request = stored("GET", "/legacy");
+    request.version = HttpVersion::Http10;
+    let (_tmp, root) = offline(&[request]);
+
+    let out = run_offline(&root, &["macros", "create", "legacy", "--from", "1"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let text = fs::read_to_string(root.join(".teapot/macros/legacy.toml")).expect("macro file");
+    let mac = teapot_store::macros::parse(
+        "legacy",
+        Path::new("legacy.toml"),
+        &text,
+        &Redactor::standard(),
+    )
+    .expect("macro parses");
+    assert_eq!(
+        mac.mac.steps[0].request.http_version,
+        Some(FlowHttpVersion::Http1_0)
+    );
 }
 
 #[test]

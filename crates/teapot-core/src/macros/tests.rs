@@ -17,6 +17,7 @@ fn get(url: &str) -> Step {
         state_changing: false,
         compute: None,
         request: StepRequest {
+            http_version: None,
             method: "GET".into(),
             url: t(url),
             headers: vec![],
@@ -317,6 +318,7 @@ fn arb_step() -> impl Strategy<Value = Step> {
                 state_changing: state,
                 compute: None,
                 request: StepRequest {
+                    http_version: None,
                     method,
                     url: tpl(&format!("https://h.test/{path}")),
                     headers: headers

@@ -39,10 +39,8 @@ use crate::upstream::egress::EGRESS_BLOCKED;
 /// whose answer is not known (module docs).
 pub const OUTCOME_UNKNOWN_TAG: &str = "outcome-unknown";
 
-/// The physical request was rebuilt by an alternate upstream whose
-/// serializer does not expose the emitted representation or byte count.
-///
-/// `request_sent` retains the logical request fields but no raw wire head.
+/// A request may have been emitted without a complete physical byte count.
+/// `request_sent` may contain a recorded prefix or only the checked fields.
 pub const WIRE_UNKNOWN_TAG: &str = "request-sent-wire-unknown";
 
 /// Describes physical request-byte evidence without turning an unknown count
@@ -56,9 +54,7 @@ pub fn physical_sent_description(sent_bytes: u64, sent_bytes_known: bool) -> Str
     }
 }
 
-/// Truthful sentence fragment for a request whose serializer may not expose
-/// its physical representation. The logical rebuilt request is not itself a
-/// byte witness.
+/// Describes a possible emission when its full physical byte count is unknown.
 #[must_use]
 pub fn physical_emission_description(
     subject: &str,
@@ -68,9 +64,7 @@ pub fn physical_emission_description(
     if sent_bytes_known {
         format!("{subject} was written ({sent_bytes} bytes written)")
     } else {
-        format!(
-            "{subject} may have been emitted by the alternate transport (physical byte count unknown)"
-        )
+        format!("{subject} may have been emitted (physical byte count unknown)")
     }
 }
 
@@ -140,14 +134,10 @@ pub struct Hop {
     /// Response body bytes read (decoded of chunk framing), when a response
     /// head arrived.
     pub length: Option<u64>,
-    /// Physical request bytes known to have been written. This is zero when
-    /// [`WIRE_UNKNOWN_TAG`] says the alternate upstream emitted a rebuilt
-    /// request whose physical byte count is not observable; zero is not then
-    /// a claim that nothing was sent.
+    /// Physical request bytes that were counted. With [`WIRE_UNKNOWN_TAG`]
+    /// this may describe only a prefix, and zero can mean no count was available.
     pub sent_bytes: u64,
-    /// Whether [`Self::sent_bytes`] is an exact known physical count. False
-    /// for an alternate upstream that rebuilt the request without exposing
-    /// its emitted representation.
+    /// Whether [`Self::sent_bytes`] is an exact known physical count.
     pub sent_bytes_known: bool,
     /// From the connection's start to the end of the exchange.
     #[serde(serialize_with = "millis")]

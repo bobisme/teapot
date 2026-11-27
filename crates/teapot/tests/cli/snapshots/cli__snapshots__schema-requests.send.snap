@@ -37,6 +37,11 @@ expression: pretty(schema)
             },
             "type": "array"
           },
+          "http1": {
+            "default": false,
+            "description": "Force HTTP/1.1. This is the default for a new request and is mutually\nexclusive with `--http2`.",
+            "type": "boolean"
+          },
           "http2": {
             "default": false,
             "description": "Offer HTTP/2 when connecting over TLS, with HTTP/1.1 fallback.",
@@ -543,6 +548,11 @@ expression: pretty(schema)
               "integer",
               "null"
             ]
+          },
+          "version": {
+            "default": "",
+            "description": "The requested wire protocol (`HTTP/1.1` or `HTTP/2 (HTTP/1.1 fallback)`).\nEmpty when an older mixed-version response omits it.",
+            "type": "string"
           },
           "withheld": {
             "anyOf": [

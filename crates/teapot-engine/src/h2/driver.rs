@@ -956,6 +956,7 @@ where
         let result = self.flush_with(None, None).await;
         self.literal_output = None;
         result?;
+        self.ensure_open()?;
         Ok(stream_id)
     }
 

@@ -5,8 +5,9 @@ use std::net::SocketAddr;
 
 use teapot_core::cookie::Jar;
 use teapot_core::flow::{
-    Annotations, ConnectionFacts, Destination, Flow, FlowId, FlowState, Headers, HttpVersion,
-    Origin, Provenance, Request, RequestLine, Response, Scheme, StatusLine, Timing, WireBytes,
+    Annotations, ConnectionFacts, Destination, Flow, FlowHttpVersion, FlowId, FlowState, Headers,
+    HttpVersion, Origin, Provenance, Request, RequestLine, Response, Scheme, StatusLine, Timing,
+    WireBytes,
 };
 use teapot_store::macros::canonical_toml;
 use time::macros::datetime;
@@ -194,6 +195,30 @@ fn the_testbed_login_becomes_two_steps_with_the_token_read_and_the_password_refe
         1
     );
     assert_eq!(jar.iter().next().map(|c| c.name.as_str()), Some("sid"));
+}
+
+#[test]
+fn capture_preserves_effective_http10_when_the_protocol_column_is_legacy_null() {
+    let (mut earlier, mut login) = testbed();
+    for loaded in earlier.iter_mut().chain(std::iter::once(&mut login)) {
+        assert_eq!(loaded.flow.http_version, None);
+        loaded
+            .flow
+            .request
+            .line
+            .as_mut()
+            .expect("request line")
+            .version = HttpVersion::Http10;
+    }
+
+    let captured = build(&login, &earlier, options(&[])).expect("built");
+    assert!(
+        captured
+            .mac
+            .steps
+            .iter()
+            .all(|step| step.request.http_version == Some(FlowHttpVersion::Http1_0))
+    );
 }
 
 #[test]

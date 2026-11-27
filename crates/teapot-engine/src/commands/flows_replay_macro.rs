@@ -104,6 +104,13 @@ fn check_args(args: &FlowsReplayArgs) -> Result<(String, u32), CommandError> {
     if args.headed && !args.solve {
         return Err(usage("--headed needs --solve for a macro replay"));
     }
+    if args.http1 && args.http2 {
+        return Err(CommandError::usage(
+            "http-version-conflict",
+            "--http1 and --http2 are alternatives: give at most one",
+        )
+        .with_fix("teapot flows replay --help"));
+    }
     for (given, flag) in [
         (args.as_sent, "--as-sent"),
         (args.raw_file.is_some(), "--raw-file"),
@@ -607,7 +614,22 @@ pub(super) async fn replay_macro(
     // 2. Step N, edited.
     let credentials = carries_credentials(step - 1, &mac.steps[step - 1]);
     let mut applied = Applied::default();
-    let mut hook = |built: Built| apply_edits(&list, credentials, built, &mut applied);
+    let force_http1 = args.http1;
+    let force_http2 = args.http2;
+    let mut hook = |mut built: Built| {
+        if force_http1 {
+            built.http2 = false;
+            if let Some(line) = built.request.line.as_mut() {
+                line.version = teapot_core::flow::HttpVersion::Http11;
+            }
+        } else if force_http2 {
+            built.http2 = true;
+            if let Some(line) = built.request.line.as_mut() {
+                line.version = teapot_core::flow::HttpVersion::Http11;
+            }
+        }
+        apply_edits(&list, credentials, built, &mut applied)
+    };
     let edited = Box::pin(run_edited_step(
         &cx,
         &env,

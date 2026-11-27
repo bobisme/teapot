@@ -607,8 +607,7 @@ struct Outbound {
     sent_body_len: usize,
     written: u64,
     sent_complete: bool,
-    /// The alternate upstream may have emitted a rebuilt request, but did
-    /// not expose its physical representation or byte count.
+    /// The transport may have emitted more than the recorded wire prefix.
     wire_unknown: bool,
     recorded_at: OffsetDateTime,
 }
@@ -821,7 +820,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         rec.put(
             cx,
             CaptureEvent::Start(Box::new(FlowStart {
-                http_version: stream_id.map(|_| FlowHttpVersion::Http2),
+                http_version: recorded_version(&prepared.sent, &facts, stream_id),
                 h2_stream: stream_id,
                 origin: provenance.origin(),
                 provenance: if clearance.is_some() {
@@ -1051,7 +1050,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             Read::Stopped(interruption) if !sent_bytes_known => {
                 let outcome = Outcome::Unknown {
                     reason: format!(
-                        "{} after the alternate transport may have emitted the request; the physical byte count is unknown",
+                        "{} after the transport may have emitted the request; the physical byte count is unknown",
                         interruption.message
                     ),
                 };
@@ -1251,30 +1250,11 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                     clearance: leg.emission.cloned(),
                 };
                 Self::validate_clearance(leg)?;
-                let opened = self.connector.open_h2(cx, &conn, request, admission);
-                let stream = match ticket
-                    .cut(cx, timeout(cx.now(), self.settings.time.head, opened))
+                let stream = self
+                    .connector
+                    .open_h2(cx, &conn, request, admission, self.settings.time.head, None)
                     .await
-                {
-                    Err(stop) => return Err(SendError::Stopped(Box::new(stop))),
-                    Ok(Err(_)) => {
-                        return Err(SendError::Connect(
-                            "HTTP/2 stream open timed out".to_owned(),
-                        ));
-                    }
-                    Ok(Ok(Err(h2::Failure::Budget(error)))) => return Err(error.into()),
-                    Ok(Ok(Err(h2::Failure::Stopped(stop)))) => {
-                        return Err(SendError::Stopped(stop));
-                    }
-                    Ok(Ok(Err(h2::Failure::Refused { code, message }))) => {
-                        return Err(SendError::AddressRefused {
-                            code: super::outcome::static_code(&code),
-                            message: format!("{code}: {message}"),
-                        });
-                    }
-                    Ok(Ok(Err(error))) => return Err(SendError::Connect(error.to_string())),
-                    Ok(Ok(Ok(stream))) => stream,
-                };
+                    .map_err(h2_failure)?;
                 Ok(Transport::Http2(stream, Box::new(conn.record), None))
             }
         }
@@ -1720,7 +1700,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 sent_body_len: wire.body_bytes,
                 written: wire.wire_bytes,
                 sent_complete: wire.body_done,
-                wire_unknown: false,
+                wire_unknown: wire.open_evidence == h2::OpenEvidence::PossibleEmission,
                 recorded_at: self.clock.now_utc(),
             },
             answer,
@@ -2264,6 +2244,27 @@ fn split_authority(authority: &str) -> Option<(&str, Option<&str>)> {
     }
 }
 
+fn recorded_version(
+    request: &Request,
+    facts: &ConnectionFacts,
+    h2_stream: Option<u32>,
+) -> Option<FlowHttpVersion> {
+    use teapot_core::flow::connection::UpstreamBackend;
+
+    if h2_stream.is_some() {
+        return Some(FlowHttpVersion::Http2);
+    }
+    if facts.upstream_backend == Some(UpstreamBackend::Impersonate) {
+        // The backend rebuilds requests with its HTTP/1.1-only client.
+        return Some(FlowHttpVersion::Http1_1);
+    }
+    request
+        .line
+        .as_ref()
+        .and_then(|line| FlowHttpVersion::from_start_line(&line.version))
+        .filter(|version| *version != FlowHttpVersion::Http2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2391,6 +2392,34 @@ mod tests {
             timing: Timing::starting(TEST_TIME),
         };
         prepare_request(&request, None, TEST_TIME).expect("prepare")
+    }
+
+    #[test]
+    fn originated_flow_records_the_transport_version_actually_used() {
+        let mut request = redirect_source().sent;
+        let native = ConnectionFacts::default();
+        assert_eq!(
+            recorded_version(&request, &native, None),
+            Some(FlowHttpVersion::Http1_1)
+        );
+        assert_eq!(
+            recorded_version(&request, &native, Some(7)),
+            Some(FlowHttpVersion::Http2)
+        );
+        request.line.as_mut().expect("request line").version =
+            teapot_core::flow::HttpVersion::Http10;
+        assert_eq!(
+            recorded_version(&request, &native, None),
+            Some(FlowHttpVersion::Http1_0)
+        );
+        let impersonate = ConnectionFacts {
+            upstream_backend: Some(teapot_core::flow::connection::UpstreamBackend::Impersonate),
+            ..native
+        };
+        assert_eq!(
+            recorded_version(&request, &impersonate, None),
+            Some(FlowHttpVersion::Http1_1)
+        );
     }
 
     #[test]

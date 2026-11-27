@@ -1,13 +1,18 @@
 //! Adapts an upstream HTTP/2 stream to the exchange's semantic events.
 
 use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::pin;
+use std::sync::Arc;
 
 use asupersync::Cx;
+use asupersync::io::AsyncRead;
 use teapot_core::codec::event::Event;
 use teapot_core::codec::serialize::{Forwarding, OutFraming};
-use teapot_core::flow::{Headers, Request, Scheme};
+use teapot_core::flow::{Headers, Request, Scheme, WireBytes};
 use teapot_core::http2_translate;
 
+use super::client_watch::{Watch, Watched, watched};
 use crate::gate::lease::Lease;
 use crate::h2::upstream::{self as wire, ResponseEvent, ResponseStream};
 use crate::obs::counters::OpenGuard;
@@ -53,13 +58,38 @@ impl Plan {
 
 pub(super) struct Leg {
     pub stream: ResponseStream,
-    pub lease: Lease,
+    pub lease: Arc<Lease>,
     pub buffered_end: Option<Headers>,
     pub sent_headers: Headers,
+    pub sent_target: WireBytes,
     pub captured_body: usize,
     pub upload_ended: bool,
     pub events: VecDeque<Event>,
     pub _open: OpenGuard,
+}
+
+/// Watch the downstream client and the pass without dropping the opener.
+/// Once the owner has begun a write, it reports the wire disposition before
+/// the relay chooses its final response or records the flow end.
+pub(super) async fn open_watched<S, F>(
+    cx: &Cx,
+    watch: Watch<'_, S>,
+    lease: &Lease,
+    control: &wire::RelayOpen,
+    open: F,
+) -> Result<ResponseStream, wire::Failure>
+where
+    S: AsyncRead + Unpin,
+    F: Future<Output = Result<ResponseStream, wire::Failure>>,
+{
+    let mut open = pin!(open);
+    match Box::pin(watched(cx, watch, None, lease.cut(cx, open.as_mut()))).await {
+        Watched::Done(Ok(result)) => return result,
+        Watched::Done(Err(_)) => control.revoked(),
+        Watched::Gone(gone) => control.client_gone(gone),
+        Watched::ClientData | Watched::TimedOut => {}
+    }
+    open.await
 }
 
 pub(super) enum UploadResult {

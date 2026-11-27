@@ -646,9 +646,7 @@ struct Flight<St> {
     bodies: BodyCapture,
     written: Vec<u8>,
     written_total: u64,
-    /// An alternate upstream may have emitted the request, but its physical
-    /// representation and byte count are not observable through the
-    /// synthetic stream.
+    /// The upstream transport may have emitted more than the recorded wire prefix.
     wire_unknown: bool,
     /// An alternate transport authenticated a peer response head for this
     /// exact transaction, proving dispatch without inventing byte counts.
@@ -1624,6 +1622,7 @@ where
             clearance: fl.clearance.clone(),
         };
         let sent_headers = plan.fields.capture_headers();
+        let sent_target = WireBytes::from(plan.fields.path().as_bytes());
         let request = h2_wire::Request {
             headers: plan.fields,
             body: asupersync::bytes::Bytes::new(),
@@ -1637,44 +1636,60 @@ where
             wake_on_data: false,
             ended: self.client_ended,
         };
-        let lease = ctx
-            .gate
-            .lease(address, Some(permit), host_name(&target.host));
-        let connect = lease.cut(
-            self.cx,
-            ctx.connector.open_h2(self.cx, &conn, request, admission),
+        let lease = Arc::new(
+            ctx.gate
+                .lease(address, Some(permit), host_name(&target.host)),
         );
-        let stream = match watched(self.cx, watch, Some(ctx.relay.upstream_response), connect).await
-        {
-            Watched::Done(Ok(Ok(stream))) => stream,
-            Watched::Done(Ok(Err(h2_wire::Failure::Stopped(stop)))) => {
+        let control = h2_wire::RelayOpen::new(lease.clone());
+        let opening = upstream_h2::open_watched(
+            self.cx,
+            watch,
+            &lease,
+            &control,
+            ctx.connector.open_h2(
+                self.cx,
+                &conn,
+                request,
+                admission,
+                ctx.relay.upstream_response,
+                Some(control.clone()),
+            ),
+        );
+        let mut stream = match Box::pin(opening).await {
+            Ok(stream) => stream,
+            Err(h2_wire::Failure::OpenTimeout) => {
+                return Got::Input(self.upstream_timeout(fl));
+            }
+            Err(h2_wire::Failure::Stopped(stop)) => {
                 return self.stopped(fl, &stop).await;
             }
-            Watched::Done(Ok(Err(h2_wire::Failure::Refused { code, message }))) => {
+            Err(h2_wire::Failure::Revoked(revoked)) => return self.revoked(fl, &revoked).await,
+            Err(h2_wire::Failure::ClientGone(ClientGone::Cancelled)) => return Got::Cancelled,
+            Err(h2_wire::Failure::ClientGone(_)) => {
+                fl.cause = Cause::ClientGone;
+                return Got::Input(Input::ClientGone);
+            }
+            Err(h2_wire::Failure::Refused { code, message }) => {
                 fl.cause = Cause::Refused;
                 return Got::Input(Input::ConnectFailed(ConnectFailure::Refused(
                     PipelineRefusal::new(&code, message),
                 )));
             }
-            Watched::Done(Ok(Err(error))) => {
+            Err(error) => {
                 fl.cause = Cause::Upstream(error.to_string());
                 return Got::Input(Input::ConnectFailed(ConnectFailure::Failed(
                     error.to_string(),
                 )));
             }
-            Watched::Done(Err(revoked)) => return self.revoked(fl, &revoked).await,
-            Watched::Gone(ClientGone::Cancelled) => return Got::Cancelled,
-            Watched::Gone(_) => return Got::Input(Input::ClientGone),
-            Watched::TimedOut | Watched::ClientData => {
-                return Got::Input(self.upstream_timeout(fl));
-            }
         };
         fl.ex.use_h2_upstream();
         fl.ex
             .set_upstream_backend(teapot_core::flow::connection::UpstreamBackend::Native);
-        fl.written_total = stream.sent().wire_bytes;
+        let wire = stream.sent();
+        fl.written_total = wire.wire_bytes;
+        fl.wire_unknown = wire.open_evidence == h2_wire::OpenEvidence::PossibleEmission;
+        let interrupted = stream.take_open_failure();
         let tag = CaptureEvent::Tag(format!("upstream-h2-stream:{}", stream.id()));
-        Self::capture(self.cx, ctx.relay.capture_give_up, fl, tag).await;
         let upstream = Upstream {
             server_addr: address,
             server_tls: conn.record.tls.as_ref().and_then(TlsRecord::server_tls),
@@ -1688,11 +1703,44 @@ where
             lease,
             buffered_end: plan.buffered_end,
             sent_headers,
+            sent_target,
             captured_body: 0,
             upload_ended: !plan.upload,
             events: std::collections::VecDeque::new(),
             _open: ctx.counters.upstream_opened(),
         });
+        Self::capture(self.cx, ctx.relay.capture_give_up, fl, tag).await;
+        if let Some(failure) = interrupted {
+            let tag = match &failure {
+                h2_wire::Failure::Revoked(revoked) => Some(revoked.reason.tag()),
+                h2_wire::Failure::Stopped(stopped) => Some(stopped.reason.tag()),
+                _ => None,
+            };
+            if let Some(tag) = tag {
+                Self::capture(
+                    self.cx,
+                    ctx.relay.capture_give_up,
+                    fl,
+                    CaptureEvent::Tag(tag.to_owned()),
+                )
+                .await;
+            }
+            Self::capture(
+                self.cx,
+                ctx.relay.capture_give_up,
+                fl,
+                CaptureEvent::Tag(crate::replay::OUTCOME_UNKNOWN_TAG.to_owned()),
+            )
+            .await;
+            let reason = format!(
+                "{failure}. The HTTP/2 request may have been emitted (physical byte count unknown)"
+            );
+            fl.cause = Cause::Upstream(reason.clone());
+            return Got::Input(Input::H2OpenInterrupted {
+                upstream: Box::new(upstream),
+                reason,
+            });
+        }
         fl.resp_since = self.cx.now();
         Got::Input(Input::Connected(upstream))
     }
@@ -2677,7 +2725,7 @@ where
     /// bn-2iq: the gate revoked the upstream connection's lease. The flow is
     /// tagged with the reason and the exchange aborted. Before physical
     /// dispatch this is a refusal (`403` when no client response began).
-    /// After alternate dispatch won, it is an unknown outcome and the client
+    /// After HTTP/2 or alternate dispatch, it is an unknown outcome and the client
     /// connection closes without a false refusal response.
     #[allow(
         clippy::needless_pass_by_ref_mut,
@@ -2691,12 +2739,13 @@ where
         }
         // bn-2avz: a job listener's request that went upstream was sent: its
         // flow ends `interrupted`, told from a request refused after.
-        if fl.job.is_some() && (fl.written_total > 0 || fl.wire_unknown) {
+        let emitted_h2 = fl.h2_leg.is_some();
+        if emitted_h2 || (fl.job.is_some() && (fl.written_total > 0 || fl.wire_unknown)) {
             fl.ex.note_originated_written();
         }
         let tag = CaptureEvent::Tag(revoked.reason.tag().to_owned());
         Self::capture(self.cx, self.ctx.relay.capture_give_up, fl, tag).await;
-        if fl.wire_unknown {
+        if fl.wire_unknown || emitted_h2 {
             Self::capture(
                 self.cx,
                 self.ctx.relay.capture_give_up,
@@ -2704,10 +2753,12 @@ where
                 CaptureEvent::Tag(crate::replay::OUTCOME_UNKNOWN_TAG.to_owned()),
             )
             .await;
-            let reason = format!(
-                "{} after the alternate transport may have emitted the request; the physical byte count is unknown",
-                revoked.message()
+            let evidence = crate::replay::physical_emission_description(
+                "the request",
+                fl.written_total,
+                !fl.wire_unknown,
             );
+            let reason = format!("{} after {evidence}", revoked.message());
             fl.cause = Cause::Upstream(reason.clone());
             Got::Input(Input::Abort {
                 reason,
@@ -2782,10 +2833,6 @@ where
         {
             fl.cause = Cause::Refused;
         }
-        if fl.h2_leg.is_some() {
-            Self::record_settled(cx, give_up, fl, event).await;
-            return;
-        }
         if fl.wire_unknown && !fl.wire_unknown_tagged {
             fl.wire_unknown_tagged = true;
             Self::record_settled(
@@ -2795,6 +2842,10 @@ where
                 CaptureEvent::Tag(crate::replay::WIRE_UNKNOWN_TAG.to_owned()),
             )
             .await;
+        }
+        if fl.h2_leg.is_some() {
+            Self::record_settled(cx, give_up, fl, event).await;
+            return;
         }
         // bn-1mko: the request as sent holds what was written. While the
         // write in progress waits on the answer, its events wait too, and
@@ -2833,8 +2884,12 @@ where
             match &mut event {
                 CaptureEvent::RequestHead(MessageKind::RequestSent, request) => {
                     request.raw_head = WireBytes(wire.raw_head);
+                    if !wire.head_done {
+                        request.timing.headers_done = None;
+                    }
                     if let Some(line) = &mut request.line {
                         line.version = HttpVersion::from_bytes(b"HTTP/2");
+                        line.target.clone_from(&leg.sent_target);
                     }
                     request.headers.clone_from(&leg.sent_headers);
                 }

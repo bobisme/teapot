@@ -123,6 +123,12 @@ pub struct FlowsReplayArgs {
     /// destination. Not with edits, `--request` or `--as-sent`.
     #[serde(default)]
     pub raw_file: Option<String>,
+    /// Force HTTP/1.1 instead of using the recorded flow protocol.
+    #[serde(default)]
+    pub http1: bool,
+    /// Offer HTTP/2 over TLS instead of using the recorded flow protocol.
+    #[serde(default)]
+    pub http2: bool,
     /// Send it this many times, one after another (1 to 100). Every unit is
     /// reserved before the first is sent; each copy is a flow with the same
     /// parent.
@@ -225,13 +231,17 @@ pub struct WouldRefuse {
 /// nothing counted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ReplayPlan {
-    /// The request that would be written (head and body), lossy UTF-8.
-    /// Captured bytes.
+    /// The request preview (head and body), as lossy text. For an HTTP/2
+    /// offer this shows the HTTP/1.1 fallback representation.
     pub request: String,
     /// Bytes in that request.
     pub request_bytes: u64,
     /// True for `--as-sent` and `--raw-file`: the bytes go uncorrected.
     pub raw: bool,
+    /// The requested protocol, including any fallback. Empty when an older
+    /// mixed-version response omits it.
+    #[serde(default)]
+    pub version: String,
     /// Scope's refusal (every name the request carries, the destination and
     /// the path); null when scope allows it.
     pub would_refuse: Option<WouldRefuse>,
@@ -360,7 +370,10 @@ impl Command for FlowsReplay {
              serializes the head and trims spaces and tabs from the edges of field values. \
              --as-sent sends the stored upstream bytes (or the received bytes if unavailable) \
              when they can be reconstructed exactly. It refuses clearance-bound flows. \
-             --raw-file FILE sends a file's bytes directly. --times \
+             --raw-file FILE sends a file's bytes directly. Parsed replay uses \
+             the recorded flow protocol. A whole-request edit uses its request line's version. \
+             `--http1` and `--http2` override either choice. \
+             Raw bytes are HTTP/1 and cannot be combined with `--http2`. --times \
              N sends N copies one after another, with every unit reserved first. \
              --follow N follows redirects, each hop checked. Every request goes \
              through the stop, the window, scope, the pass and the requests ceiling \
@@ -441,6 +454,8 @@ impl Command for FlowsReplay {
                 .value_name("FILE")
                 .hint(ValueHint::FilePath)
                 .path(PathForm::File),
+            ArgHint::flag("http1"),
+            ArgHint::flag("http2"),
             ArgHint::flag("times").value_name("N"),
             ArgHint::flag("follow").value_name("N"),
         ])

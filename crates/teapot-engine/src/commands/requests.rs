@@ -226,16 +226,27 @@ struct Built {
     destination: Destination,
 }
 
+fn check_http_version(args: &RequestsSendArgs) -> Result<(), CommandError> {
+    if args.http1 && args.http2 {
+        return Err(usage(
+            "http-version-conflict",
+            "--http1 and --http2 are alternatives: give at most one",
+        ));
+    }
+    if args.raw_file.is_some() && args.http2 {
+        return Err(usage(
+            "raw-http2-conflict",
+            "--http2 requires a structured request",
+        ));
+    }
+    Ok(())
+}
+
 fn build(ctx: &EngineCtx, args: &RequestsSendArgs) -> Result<Built, CommandError> {
+    check_http_version(args)?;
     let (method, url) = words(args)?;
     let target = parse_url(url)?;
     if let Some(file) = &args.raw_file {
-        if args.http2 {
-            return Err(usage(
-                "raw-http2-conflict",
-                "--http2 requires a structured request",
-            ));
-        }
         if args.body.is_some() || !args.header.is_empty() || !args.set.is_empty() {
             return Err(usage(
                 "raw-takes-no-edits",
@@ -279,6 +290,14 @@ fn build(ctx: &EngineCtx, args: &RequestsSendArgs) -> Result<Built, CommandError
         },
         destination: target.destination,
     })
+}
+
+const fn version_offer(http2: bool) -> &'static str {
+    if http2 {
+        "HTTP/2 (HTTP/1.1 fallback)"
+    } else {
+        "HTTP/1.1"
+    }
 }
 
 /// The bytes a dry run shows.
@@ -410,6 +429,7 @@ fn reply(
     replayed: &Replayed,
     used: &SessionUsed,
     withheld: Option<&WithheldHeaders>,
+    http2: bool,
 ) -> Reply<RequestSent> {
     let hops: Vec<SentHop> = replayed.hops.iter().map(hop_of).collect();
     let first = hops.first().and_then(|h| h.flow);
@@ -427,6 +447,7 @@ fn reply(
         request: String::from_utf8_lossy(request).into_owned(),
         request_bytes: request.len() as u64,
         request_representation: RequestRepresentation::CommandInput,
+        version: version_offer(http2).to_owned(),
         flow: first,
         status: last.and_then(|h| h.status),
         hops,
@@ -477,6 +498,7 @@ fn dry_run(
     built: &Built,
     chosen: &Chosen,
     reference: Option<&str>,
+    http2: bool,
 ) -> Result<Reply<RequestSent>, CommandError> {
     let bytes = dry_bytes(&built.message)?;
     let would_refuse = scope_verdict(ctx, built);
@@ -486,6 +508,7 @@ fn dry_run(
         request: String::from_utf8_lossy(&bytes).into_owned(),
         request_bytes: bytes.len() as u64,
         request_representation: RequestRepresentation::CommandInput,
+        version: version_offer(http2).to_owned(),
         flow: None,
         status: None,
         hops: Vec::new(),
@@ -594,7 +617,7 @@ impl Handler<EngineCtx> for RequestsSend {
                 matches!(built.message, Message::Raw(_)),
             )?;
             if args.dry_run {
-                return dry_run(ctx, &built, &chosen, reference.as_deref());
+                return dry_run(ctx, &built, &chosen, reference.as_deref(), args.http2);
             }
             let cx = Cx::current().ok_or_else(|| {
                 CommandError::system(
@@ -668,6 +691,7 @@ impl Handler<EngineCtx> for RequestsSend {
                 &replayed,
                 &chosen.used,
                 withheld.as_ref(),
+                args.http2,
             );
             out.value.csrf = csrf;
             if let Some(r) = &relogin {
@@ -901,5 +925,32 @@ mod tests {
         );
         let mut empty = Map::new();
         localize(&mut empty, Path::new("/work"), &mut || Ok(Vec::new())).expect("no args");
+    }
+
+    #[test]
+    fn protocol_flags_fail_closed_before_a_send() {
+        let both = RequestsSendArgs {
+            http1: true,
+            http2: true,
+            ..RequestsSendArgs::default()
+        };
+        assert_eq!(
+            check_http_version(&both)
+                .expect_err("alternatives")
+                .reason(),
+            "http-version-conflict"
+        );
+
+        let raw_h2 = RequestsSendArgs {
+            raw_file: Some("request.http".to_owned()),
+            http2: true,
+            ..RequestsSendArgs::default()
+        };
+        assert_eq!(
+            check_http_version(&raw_h2)
+                .expect_err("raw HTTP/2")
+                .reason(),
+            "raw-http2-conflict"
+        );
     }
 }

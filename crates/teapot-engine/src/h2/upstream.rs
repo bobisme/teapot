@@ -2,7 +2,7 @@
 //! Stream consumers exchange bounded messages with that owner.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::future::poll_fn;
+use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -15,6 +15,7 @@ use asupersync::channel::{mpsc, oneshot};
 use asupersync::http::h2::{ErrorCode, Header};
 use asupersync::io::{AsyncRead, AsyncWrite};
 use asupersync::runtime::yield_now;
+use asupersync::sync::Notify;
 use asupersync::types::Time;
 use teapot_core::codec::{body::End, event::Event as CodecEvent, framing::Framing, head::Head};
 use teapot_core::flow::Headers;
@@ -28,7 +29,9 @@ use super::upstream_response::Validator;
 use crate::allocator::{AllocError, Units};
 use crate::clock::SharedClock;
 use crate::gate::decide::Permit;
+use crate::gate::lease::{Lease, Revoked};
 use crate::stop::{Interruption, Ticket};
+use crate::stream::ClientGone;
 use crate::upstream::gate_hook::{Admission, Admit, Candidate, CandidateSource};
 use crate::upstream::pool::PoolKey;
 
@@ -44,6 +47,14 @@ const RACE_READY_TIMEOUT: Duration = Duration::from_secs(1);
 pub(crate) enum Failure {
     #[error("HTTP/2 connection closed before the stream opened")]
     Unopened,
+    #[error("HTTP/2 stream open timed out")]
+    OpenTimeout,
+    #[error("HTTP/2 stream open was cancelled")]
+    OpenCancelled,
+    #[error("{}", .0.message())]
+    Revoked(Box<Revoked>),
+    #[error("the client disconnected during HTTP/2 stream open ({0:?})")]
+    ClientGone(ClientGone),
     #[error("HTTP/2 stream admission refused ({code}): {message}")]
     Refused { code: String, message: String },
     #[error(transparent)]
@@ -90,6 +101,10 @@ pub(crate) struct RequestFields {
 impl RequestFields {
     pub fn authority(&self) -> &str {
         &self.pseudo[2].value
+    }
+
+    pub(crate) fn path(&self) -> &str {
+        &self.pseudo[3].value
     }
 
     pub fn new(
@@ -364,6 +379,13 @@ impl Inbox {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum OpenEvidence {
+    #[default]
+    Counted,
+    PossibleEmission,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Sent {
     pub id: u32,
@@ -372,8 +394,18 @@ pub(crate) struct Sent {
     pub body_bytes: usize,
     pub body_done: bool,
     pub head_done: bool,
+    pub open_evidence: OpenEvidence,
     pub trailers: Option<Headers>,
     closing_headers: bool,
+}
+
+impl Sent {
+    const fn uncertain_open(&mut self) -> u32 {
+        if self.id != 0 {
+            self.open_evidence = OpenEvidence::PossibleEmission;
+        }
+        self.id
+    }
 }
 
 type SentState = Arc<Mutex<Sent>>;
@@ -451,9 +483,105 @@ struct Opening {
     request: Request,
     auth: Authorization,
     inbox: Arc<Inbox>,
-    ready: oneshot::Sender<Result<u32, Failure>>,
+    ready: oneshot::Sender<Result<OpenReady, Failure>>,
     sent: SentState,
     signal: mpsc::Sender<()>,
+    deadline: Time,
+    relay: Option<RelayOpen>,
+    /// One winner between caller cancellation and the owner's first write.
+    claimed: Arc<AtomicBool>,
+}
+
+struct OpenReady {
+    id: u32,
+    interrupted: Option<Failure>,
+}
+
+/// The relay watches its lease and client while retaining the opener. The
+/// owner checks the same live lease before each write poll and is woken when
+/// the relay sees either interruption. The lease has only one watcher.
+#[derive(Clone)]
+pub(crate) struct RelayOpen {
+    lease: Arc<Lease>,
+    signal: Arc<RelayOpenSignal>,
+}
+
+#[derive(Default)]
+struct RelayOpenSignal {
+    client_gone: Mutex<Option<ClientGone>>,
+    notify: Notify,
+}
+
+impl RelayOpen {
+    pub(crate) fn new(lease: Arc<Lease>) -> Self {
+        Self {
+            lease,
+            signal: Arc::new(RelayOpenSignal::default()),
+        }
+    }
+
+    pub(crate) fn revoked(&self) {
+        self.signal.notify.notify_waiters();
+    }
+
+    pub(crate) fn client_gone(&self, gone: ClientGone) {
+        *locked(&self.signal.client_gone) = Some(gone);
+        self.signal.notify.notify_waiters();
+    }
+
+    fn cancellation(&self) -> Option<Failure> {
+        if let Some(revoked) = self.lease.revocation() {
+            return Some(Failure::Revoked(Box::new(revoked)));
+        }
+        locked(&self.signal.client_gone).map(Failure::ClientGone)
+    }
+
+    async fn interrupted(&self) -> Failure {
+        loop {
+            let mut notified = pin!(self.signal.notify.notified());
+            notified.as_mut().enable();
+            if let Some(failure) = self.cancellation() {
+                return failure;
+            }
+            notified.await;
+        }
+    }
+}
+
+async fn within_open<F: Future>(
+    cx: &Cx,
+    ticket: Option<&Ticket>,
+    relay: Option<&RelayOpen>,
+    deadline: Time,
+    operation: F,
+) -> Result<F::Output, Failure> {
+    let guarded = async {
+        let Some(relay) = relay else {
+            return Ok(operation.await);
+        };
+        let mut operation = pin!(operation);
+        let mut interrupted = pin!(relay.interrupted());
+        poll_fn(|task| {
+            if let Some(reason) = relay.cancellation() {
+                return Poll::Ready(Err(reason));
+            }
+            if let Poll::Ready(reason) = interrupted.as_mut().poll(task) {
+                return Poll::Ready(Err(reason));
+            }
+            operation.as_mut().poll(task).map(Ok)
+        })
+        .await
+    };
+    let bounded = asupersync::time::timeout_at(deadline, guarded);
+    let result = if let Some(ticket) = ticket {
+        ticket
+            .cut(cx, bounded)
+            .await
+            .map_err(|stop| Failure::Stopped(Box::new(stop)))?
+    } else {
+        bounded.await
+    };
+    result.map_err(|_| Failure::OpenTimeout)?
 }
 
 struct RaceStream {
@@ -658,6 +786,8 @@ impl Connection {
         cx: &Cx,
         request: Request,
         auth: Authorization,
+        timeout: Duration,
+        relay: Option<RelayOpen>,
     ) -> Result<ResponseStream, Failure> {
         if !self.accepts_streams() {
             return Err(Failure::Unopened);
@@ -666,31 +796,82 @@ impl Connection {
         let sent = SentState::default();
         let (ready, mut stream_id) = oneshot::channel();
         let (signal, events) = mpsc::channel(1);
+        let ticket = auth.stream.ticket.clone();
+        let deadline = cx.now() + timeout;
+        let claimed = Arc::new(AtomicBool::new(false));
         let mut stream = ResponseStream {
             id: 0,
             conn: self.clone(),
             inbox: inbox.clone(),
             events,
             sent: sent.clone(),
+            open_failure: None,
         };
-        self.commands
-            .send(
-                cx,
-                Command::Open(Box::new(Opening {
-                    request,
-                    auth,
-                    inbox,
-                    ready,
-                    sent,
-                    signal,
-                })),
-            )
-            .await
-            .map_err(|_| Failure::Unopened)?;
-        stream.id = stream_id
-            .recv(cx)
-            .await
-            .map_err(|_| Failure::Unknown("stream open interrupted".to_owned()))??;
+        let open = Command::Open(Box::new(Opening {
+            request,
+            auth,
+            inbox,
+            ready,
+            sent,
+            signal,
+            deadline,
+            relay: relay.clone(),
+            claimed: claimed.clone(),
+        }));
+        within_open(
+            cx,
+            ticket.as_deref(),
+            relay.as_ref(),
+            deadline,
+            self.commands.send(cx, open),
+        )
+        .await?
+        .map_err(|_| Failure::Unopened)?;
+        let cancelled = match within_open(
+            cx,
+            ticket.as_deref(),
+            relay.as_ref(),
+            deadline,
+            stream_id.recv(cx),
+        )
+        .await
+        {
+            Ok(Ok(result)) => {
+                let ready = result?;
+                stream.id = ready.id;
+                stream.open_failure = ready.interrupted;
+                return Ok(stream);
+            }
+            Ok(Err(oneshot::RecvError::Cancelled)) => Failure::OpenCancelled,
+            Ok(Err(_)) => Failure::Unopened,
+            Err(cancelled) => cancelled,
+        };
+        if !claimed.swap(true, Ordering::AcqRel) {
+            return Err(cancelled);
+        }
+        // The owner won. Stop queued uploads and keep the receiver alive
+        // until the owner settles its bounded HEADERS write.
+        stream.inbox.closed.store(true, Ordering::Release);
+        let _ = self.commands.try_send(Command::Wake);
+        let mut settle = pin!(stream_id.recv(cx));
+        let ready =
+            if let Ok(result) = poll_fn(|task| cx.masked(|| settle.as_mut().poll(task))).await {
+                result?
+            } else {
+                // The owner ended without acknowledging. Its frame-attempt
+                // evidence still distinguishes this from an unopened stream.
+                let sent = locked(&stream.sent);
+                if sent.id == 0 {
+                    return Err(cancelled);
+                }
+                OpenReady {
+                    id: sent.id,
+                    interrupted: None,
+                }
+            };
+        locked(&stream.sent).open_evidence = OpenEvidence::PossibleEmission;
+        stream.id = ready.id;
+        stream.open_failure = ready.interrupted.or(Some(cancelled));
         Ok(stream)
     }
 
@@ -718,6 +899,7 @@ impl Connection {
                 inbox: inbox.clone(),
                 events,
                 sent: sent.clone(),
+                open_failure: None,
             });
             pending.push(RaceStream {
                 request,
@@ -811,6 +993,7 @@ pub(crate) struct ResponseStream {
     inbox: Arc<Inbox>,
     events: mpsc::Receiver<()>,
     sent: SentState,
+    open_failure: Option<Failure>,
 }
 
 impl ResponseStream {
@@ -829,7 +1012,14 @@ impl ResponseStream {
         locked(&self.sent).clone()
     }
 
+    pub(crate) const fn take_open_failure(&mut self) -> Option<Failure> {
+        self.open_failure.take()
+    }
+
     pub async fn next(&mut self, cx: &Cx) -> ResponseEvent {
+        if let Some(failure) = self.take_open_failure() {
+            return ResponseEvent::End(Err(failure));
+        }
         loop {
             let event = self.inbox.lock().pop_front();
             if let Some(event) = event {
@@ -1035,7 +1225,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
                 return Ok(true);
             }
         };
-        authorization.commit();
         let ticket = authorization.ticket.take();
         let clearance_lease = authorization.clearance.take();
         let Request {
@@ -1067,14 +1256,56 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
             ticket: ticket.clone(),
         });
         let method = headers.pseudo[0].value.as_bytes().to_vec();
-        let result = self
-            .driver
-            .open_fields(headers.pseudo, &headers.regular, end)
-            .await;
+        let write = async {
+            if open.ready.is_closed()
+                || open.inbox.closed.load(Ordering::Acquire)
+                || open.claimed.swap(true, Ordering::AcqRel)
+            {
+                return Ok(None);
+            }
+            authorization.commit();
+            self.driver
+                .open_fields(headers.pseudo, &headers.regular, end)
+                .await
+                .map(Some)
+        };
+        let result = within_open(
+            cx,
+            ticket.as_deref(),
+            open.relay.as_ref(),
+            open.deadline,
+            write,
+        )
+        .await;
         // Credential-bearing HEADERS have either crossed or failed. DATA and
         // the response lifetime do not retain a clearance mutation lease.
         drop(clearance_lease);
         self.driver.recorder_mut().opening = None;
+        let result = match result {
+            Ok(Ok(None)) => return Ok(true),
+            Ok(Ok(Some(id))) => Ok(id),
+            Ok(Err(error)) => Err(error),
+            Err(cancelled) => {
+                let id = locked(&open.sent).uncertain_open();
+                if id == 0 {
+                    let _ = open.ready.send(cx, Err(cancelled));
+                    return Ok(true);
+                }
+                let reason = cancelled.to_string();
+                let _ = open.ready.send(
+                    cx,
+                    Ok(OpenReady {
+                        id,
+                        interrupted: Some(cancelled),
+                    }),
+                );
+                // A dropped frame write can leave the connection mid-frame.
+                // Retire it rather than risk appending another stream.
+                return Err(DriverError::Terminated {
+                    outcome: ConnectionEnd::Interrupted { reason },
+                });
+            }
+        };
         match result {
             Ok(id) => {
                 self.streams.insert(
@@ -1096,24 +1327,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
                 {
                     self.uploads.push_back(id);
                 }
-                let _ = open.ready.send(cx, Ok(id));
-                Ok(true)
-            }
-            Err(error @ DriverError::LocalProtocol { .. }) => {
-                let _ = open.ready.send(cx, Err(invalid_output(&error)));
+                let _ = open.ready.send(
+                    cx,
+                    Ok(OpenReady {
+                        id,
+                        interrupted: None,
+                    }),
+                );
                 Ok(true)
             }
             Err(error) => {
-                let id = locked(&open.sent).id;
+                let id = locked(&open.sent).uncertain_open();
                 if id == 0 {
+                    if matches!(error, DriverError::LocalProtocol { .. }) {
+                        let _ = open.ready.send(cx, Err(invalid_output(&error)));
+                        return Ok(true);
+                    }
                     let _ = open
                         .ready
                         .send(cx, Err(Failure::Unknown(error.to_string())));
                 } else {
-                    open.inbox
-                        .push(ResponseEvent::End(Err(Failure::Unknown(error.to_string()))));
-                    let _ = open.signal.try_send(());
-                    let _ = open.ready.send(cx, Ok(id));
+                    let _ = open.ready.send(
+                        cx,
+                        Ok(OpenReady {
+                            id,
+                            interrupted: Some(Failure::Unknown(error.to_string())),
+                        }),
+                    );
                 }
                 Err(error)
             }
@@ -1580,6 +1820,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
             let Some(piece) = &mut stream.upload else {
                 continue;
             };
+            if stream.inbox.closed.load(Ordering::Acquire) {
+                continue;
+            }
             if piece.done.as_ref().is_some_and(oneshot::Sender::is_closed) {
                 stream.upload = None;
                 continue;

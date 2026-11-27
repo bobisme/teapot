@@ -361,6 +361,7 @@ fn valid(rule: &Extract) -> bool {
             state_changing: false,
             compute: None,
             request: StepRequest {
+                http_version: None,
                 method: "GET".to_owned(),
                 url: Template::literal("http://correlate.invalid/"),
                 headers: Vec::new(),

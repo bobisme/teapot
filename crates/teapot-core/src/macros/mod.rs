@@ -106,6 +106,7 @@ use time::OffsetDateTime;
 use crate::edit::json_path::{self, JsonPath};
 use crate::edit::parse::{check_cookie, check_header_value, check_path, parse_set};
 use crate::edit::{Edit, Location, NoSources};
+use crate::flow::FlowHttpVersion;
 pub use template::{
     Piece, Reference, RenderError, Resolve, Template, TemplateError, TemplateErrorKind, escape,
 };
@@ -214,6 +215,10 @@ pub struct Step {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StepRequest {
+    /// The recorded request protocol. Absent in older macro files, which
+    /// keeps their established HTTP/1 behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_version: Option<FlowHttpVersion>,
     /// The method.
     pub method: String,
     /// The absolute URL; its scheme and authority are literal.

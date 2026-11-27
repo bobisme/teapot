@@ -56,6 +56,10 @@ pub struct RequestsSendArgs {
     /// `--header` or `--set`.
     #[serde(default)]
     pub raw_file: Option<String>,
+    /// Force HTTP/1.1. This is the default for a new request and is mutually
+    /// exclusive with `--http2`.
+    #[serde(default)]
+    pub http1: bool,
     /// Offer HTTP/2 when connecting over TLS, with HTTP/1.1 fallback.
     #[serde(default)]
     pub http2: bool,
@@ -252,6 +256,10 @@ pub struct RequestSent {
     /// an older mixed-version response decodes conservatively as `unknown`.
     #[serde(default)]
     pub request_representation: super::flows::RequestRepresentation,
+    /// The requested wire protocol (`HTTP/1.1` or `HTTP/2 (HTTP/1.1 fallback)`).
+    /// Empty when an older mixed-version response omits it.
+    #[serde(default)]
+    pub version: String,
     /// The flow of the first request; null for `--dry-run`.
     pub flow: Option<u64>,
     /// The final response's status; null for `--dry-run` or no response.
@@ -302,7 +310,10 @@ impl Command for RequestsSend {
              correction, to the scheme, host and port of the URL; a Host \
              header inside the bytes is checked against scope like any other \
              name, and the global `--raw` (unescaped output) is a different \
-             flag. `--http2` offers HTTP/2 over TLS with HTTP/1.1 fallback. `--follow N` follows up to N redirects, each checked. \
+             flag. `--http1` forces HTTP/1.1; `--http2` offers HTTP/2 over TLS \
+             with HTTP/1.1 fallback, and the two flags are mutually exclusive. \
+             Raw bytes are HTTP/1 and cannot be combined with `--http2`. \
+             `--follow N` follows up to N redirects, each checked. \
              `--timeout SECS` bounds the wait for the response. `--dry-run` \
              shows the command input and what scope would say (`would_refuse`), and sends \
              nothing and spends nothing; the pass is not consulted. If the connection is lost \
@@ -376,6 +387,7 @@ impl Command for RequestsSend {
             ArgHint::flag("set")
                 .redact(Redaction::Set).value_name("LOCATION:PATH=VALUE")
                 .path(PathForm::SetAtFile),
+            ArgHint::flag("http1"),
             ArgHint::flag("http2"),
             ArgHint::flag("raw_file")
                 .value_name("FILE")
@@ -395,6 +407,7 @@ impl Command for RequestsSend {
             "destination",
             "request_bytes",
             "request_representation",
+            "version",
             "session_text",
         ])
         .examples(&[

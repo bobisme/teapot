@@ -6,8 +6,8 @@ name     status      steps  state_changing  last_run  error
 good     unverified  1      0               -         -
 nosteps  broken      -      -               -         steps: a macro needs at least one step ([[steps]])
 syntax   broken      -      -               -         line 3, column 9: unclosed array table, expected `]`
-unknown  broken      -      -               -         line 10, column 1: unknown field `surprise`, expected one of `method`, `url`, `headers`, `body`
+unknown  broken      -      -               -         line 10, column 1: unknown field `surprise`, expected one of `http_version`, `method`, `url`, `headers`, `body`
 Warn: nosteps: invalid: steps: a macro needs at least one step ([[steps]])
 Warn: syntax: syntax: line 3, column 9: unclosed array table, expected `]`
-Warn: unknown: syntax: line 10, column 1: unknown field `surprise`, expected one of `method`, `url`, `headers`, `body`
+Warn: unknown: syntax: line 10, column 1: unknown field `surprise`, expected one of `http_version`, `method`, `url`, `headers`, `body`
 Next: teapot macros show good --project <project>

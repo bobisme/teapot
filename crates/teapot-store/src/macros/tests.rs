@@ -3,6 +3,7 @@
 use std::os::unix::fs::PermissionsExt as _;
 
 use proptest::prelude::*;
+use teapot_core::flow::FlowHttpVersion;
 use teapot_core::macros::{Body, HeaderLine, Reference, Step, StepRequest, Sub, SubAt, Template};
 use time::macros::datetime;
 
@@ -149,6 +150,37 @@ fn a_four_step_macro_round_trips() {
 }
 
 #[test]
+fn protocol_round_trips_and_older_files_remain_http1_by_default() {
+    let legacy = load_text(CHECKOUT).expect("legacy file");
+    assert!(
+        legacy
+            .mac
+            .steps
+            .iter()
+            .all(|step| step.request.http_version.is_none())
+    );
+
+    let text = CHECKOUT.replacen(
+        "[steps.request]\nmethod = \"POST\"",
+        "[steps.request]\nhttp_version = \"HTTP/2\"\nmethod = \"POST\"",
+        1,
+    );
+    let loaded = load_text(&text).expect("versioned file");
+    assert_eq!(
+        loaded.mac.steps[0].request.http_version,
+        Some(FlowHttpVersion::Http2)
+    );
+    let (_tmp, dir) = temp();
+    dir.write(&loaded.mac, WriteMode::Create, &rules(), &[])
+        .expect("write");
+    let back = dir.load("checkout", &rules()).expect("read");
+    assert_eq!(
+        back.mac.steps[0].request.http_version,
+        Some(FlowHttpVersion::Http2)
+    );
+}
+
+#[test]
 fn files_are_owner_only() {
     let (_tmp, dir) = temp();
     let mac = load_text(CHECKOUT).expect("loads").mac;
@@ -244,6 +276,7 @@ fn recorded() -> Macro {
                 state_changing: true,
                 compute: None,
                 request: StepRequest {
+                    http_version: None,
                     method: "POST".into(),
                     url: t(&format!("https://a.test/login?next=%2F&token={MARKER}1")),
                     headers: vec![
@@ -264,6 +297,7 @@ fn recorded() -> Macro {
                 state_changing: false,
                 compute: None,
                 request: StepRequest {
+                    http_version: None,
                     method: "GET".into(),
                     url: t("https://a.test/me"),
                     headers: vec![HeaderLine("X-Note".into(), t(&format!("re {MARKER}5")))],

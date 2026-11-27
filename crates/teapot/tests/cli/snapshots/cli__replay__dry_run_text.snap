@@ -1,9 +1,10 @@
 ---
 source: crates/teapot/tests/cli/replay.rs
-expression: "stdout(&text).replace(&port.to_string(), \"PORT\")"
+expression: "crate::port_text::unport(&stdout(&text), port, \"PORT\")"
 ---
 dry run: nothing was sent
 destination  http://127.0.0.1:PORT
+version      HTTP/1.1
 scope        allows it
 not checked  the pass (names and addresses), the window and the stop are checked when it is sent, not here: see teapot pass check
 units        3 needed, unmetered

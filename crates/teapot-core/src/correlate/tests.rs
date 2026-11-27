@@ -116,6 +116,7 @@ fn check_invariants(ex: &[Exchange<'_>], c: &Correlation) {
             state_changing: false,
             compute: None,
             request: StepRequest {
+                http_version: None,
                 method: "GET".to_owned(),
                 url: Template::literal("http://testbed.test/"),
                 headers: vec![HeaderLine("X-Probe".to_owned(), Template::literal("1"))],

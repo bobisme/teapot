@@ -25,8 +25,9 @@ use hallpass::StateDir;
 use teapot_api::registry::{CommandError, Exit};
 use teapot_core::codec::raw::exact_request;
 use teapot_core::flow::{
-    Body, BodyRef, Completeness, Delivery, Destination, Flow, FlowId, FlowState, Headers,
-    HttpVersion, Origin, Provenance, Request, RequestLine, Response, Scheme, Timing, WireBytes,
+    Body, BodyRef, Completeness, Delivery, Destination, Flow, FlowHttpVersion, FlowId, FlowState,
+    Headers, HttpVersion, Origin, Provenance, Request, RequestLine, Response, Scheme, Timing,
+    WireBytes,
 };
 use teapot_core::scope::{Scope, ScopeEntry};
 use teapot_engine::allocator::{Allocator, COUNTER, SpendOn, Spender, StateDirSpender};
@@ -1145,6 +1146,11 @@ fn parsed_replay_serializes_original_and_edited_headers() {
     assert_eq!(seen[1].body, b"longer");
     for (index, wire) in seen.iter().enumerate() {
         let flow = ran.stored.flow(index);
+        assert_eq!(
+            flow.http_version,
+            Some(FlowHttpVersion::Http1_1),
+            "originated flows record the protocol actually used"
+        );
         assert_eq!(flow.request.raw_head.0, captured);
         let sent = flow.request_sent.as_ref().expect("sent head");
         assert_eq!(sent.raw_head.0, wire.head);

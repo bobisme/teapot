@@ -21,8 +21,9 @@ use std::time::Duration;
 
 use serde_json::Value;
 use teapot_core::flow::{
-    Annotations, Body, ConnectionFacts, Destination, Flow, FlowId, FlowState, Headers, HttpVersion,
-    Origin, Provenance, Request, RequestLine, Response, Scheme, StatusLine, Timing, WireBytes,
+    Annotations, Body, ConnectionFacts, Destination, Flow, FlowHttpVersion, FlowId, FlowState,
+    Headers, HttpVersion, Origin, Provenance, Request, RequestLine, Response, Scheme, StatusLine,
+    Timing, WireBytes,
 };
 use teapot_store::blob::BlobConfig;
 use teapot_store::project::ProjectDir;
@@ -244,6 +245,25 @@ fn project(port: u16, body: &[u8]) -> (tempfile::TempDir, PathBuf) {
 }
 
 fn project_with_request(port: u16, request: &Request) -> (tempfile::TempDir, PathBuf) {
+    project_with_protocol(port, request, None)
+}
+
+fn project_with_versions(
+    port: u16,
+    body: &[u8],
+    recorded: Option<FlowHttpVersion>,
+    line_version: HttpVersion,
+) -> (tempfile::TempDir, PathBuf) {
+    let mut request = order_request(port, body);
+    request.line.as_mut().expect("request line").version = line_version;
+    project_with_protocol(port, &request, recorded)
+}
+
+fn project_with_protocol(
+    port: u16,
+    request: &Request,
+    recorded: Option<FlowHttpVersion>,
+) -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path().join("p");
     let dir = ProjectDir::new(&root);
@@ -260,6 +280,7 @@ fn project_with_request(port: u16, request: &Request) -> (tempfile::TempDir, Pat
     .expect("writer");
     let tx = writer.sender();
     let mut flow = order_flow(port, b"");
+    flow.http_version = recorded;
     flow.request = request.clone();
     flow.request_sent = Some(request.clone());
     let id = tx
@@ -316,6 +337,156 @@ fn project_with_request(port: u16, request: &Request) -> (tempfile::TempDir, Pat
     drop(acquired);
     std::fs::write(root.join(".teapot/config.toml"), "[proxy]\nport = 0\n").expect("config");
     (tmp, root)
+}
+
+#[test]
+fn protocol_dry_run_uses_the_recording_and_overrides_fail_closed() {
+    let server = Server::start();
+    let (tmp, root) = project_with_versions(
+        server.addr.port(),
+        ORDER,
+        Some(FlowHttpVersion::Http2),
+        HttpVersion::from_bytes(b"HTTP/2"),
+    );
+    let engine = Engine::start(tmp.path(), &root);
+    engine.json(&["scope", "add", "127.0.0.1"], 0);
+
+    let dry = engine.json(&["flows", "replay", "1", "--dry-run"], 0);
+    assert_eq!(
+        dry["flow"]["plan"]["version"], "HTTP/2 (HTTP/1.1 fallback)",
+        "{dry}"
+    );
+    assert!(
+        dry["flow"]["plan"]["request"]
+            .as_str()
+            .is_some_and(|request| request.starts_with("POST /v1/orders HTTP/1.1\r\n")),
+        "the fallback representation must be valid HTTP/1.1: {dry}"
+    );
+    let h1 = engine.json(&["flows", "replay", "1", "--http1", "--dry-run"], 0);
+    assert_eq!(h1["flow"]["plan"]["version"], "HTTP/1.1", "{h1}");
+    assert_replay_next(&h1, "teapot flows replay 1 --http1");
+
+    for (flags, reason) in [
+        (&["--http1", "--http2"][..], "http-version-conflict"),
+        (&["--as-sent", "--http2"][..], "raw-http2-conflict"),
+    ] {
+        let mut args = vec!["flows", "replay", "1"];
+        args.extend_from_slice(flags);
+        let refused = engine.json(&args, 1);
+        assert_eq!(refused["error"]["reason"], reason, "{refused}");
+    }
+    assert!(
+        server.requests().is_empty(),
+        "a dry run or refusal sent bytes"
+    );
+}
+
+#[test]
+fn legacy_null_http10_dry_run_reports_the_effective_request_version() {
+    let server = Server::start();
+    let (tmp, root) = project_with_versions(server.addr.port(), ORDER, None, HttpVersion::Http10);
+    let engine = Engine::start(tmp.path(), &root);
+    engine.json(&["scope", "add", "127.0.0.1"], 0);
+
+    let dry = engine.json(&["flows", "replay", "1", "--dry-run"], 0);
+    assert_eq!(dry["flow"]["plan"]["version"], "HTTP/1.0", "{dry}");
+    assert!(
+        dry["flow"]["plan"]["request"]
+            .as_str()
+            .is_some_and(|request| request.starts_with("POST /v1/orders HTTP/1.0\r\n")),
+        "{dry}"
+    );
+
+    let forced = engine.json(&["flows", "replay", "1", "--http1", "--dry-run"], 0);
+    assert_eq!(forced["flow"]["plan"]["version"], "HTTP/1.1", "{forced}");
+    let forced_h2 = engine.json(&["flows", "replay", "1", "--http2", "--dry-run"], 0);
+    assert_replay_next(&forced_h2, "teapot flows replay 1 --http2");
+
+    let edited = order_text("/replaced", &server.addr.to_string());
+    let dry = replay_text(&engine, &edited, &["--dry-run"], 0);
+    assert_eq!(dry["flow"]["plan"]["version"], "HTTP/1.1", "{dry}");
+    assert!(
+        dry["flow"]["plan"]["request"]
+            .as_str()
+            .is_some_and(|request| request.starts_with("POST /replaced HTTP/1.1\r\n"))
+    );
+    assert!(
+        dry["advice"]
+            .as_array()
+            .is_none_or(|advice| { advice.iter().all(|item| item["type"] != "next") })
+    );
+    assert!(
+        server.requests().is_empty(),
+        "preview connected to the peer"
+    );
+    replay_text(&engine, &edited, &[], 0);
+    assert!(server.requests()[0].starts_with(b"POST /replaced HTTP/1.1\r\n"));
+
+    let exact = b"POST /raw HTTP/1.0\r\n\r\n";
+    std::fs::write(engine.root.join("preview.http"), exact).expect("raw fixture");
+    let raw = engine.json(
+        &[
+            "flows",
+            "replay",
+            "1",
+            "--raw-file",
+            "preview.http",
+            "--dry-run",
+        ],
+        0,
+    );
+    assert_eq!(
+        raw["flow"]["plan"]["version"], "HTTP/1 (raw bytes)",
+        "{raw}"
+    );
+    assert_eq!(
+        raw["flow"]["plan"]["request"],
+        String::from_utf8_lossy(exact).as_ref()
+    );
+}
+
+fn assert_replay_next(value: &Value, command: &str) {
+    assert!(
+        value["advice"]
+            .as_array()
+            .expect("advice")
+            .iter()
+            .any(|item| { item["type"] == "next" && item["message"] == command }),
+        "{value}"
+    );
+}
+
+#[test]
+fn replay_http11_metadata_takes_precedence_over_the_original_http10_line() {
+    let server = Server::start();
+    let (tmp, root) = project_with_versions(
+        server.addr.port(),
+        ORDER,
+        Some(FlowHttpVersion::Http1_1),
+        HttpVersion::Http10,
+    );
+    let engine = Engine::start(tmp.path(), &root);
+    engine.json(&["scope", "add", "127.0.0.1"], 0);
+
+    let preview = engine.json(&["flows", "replay", "1", "--dry-run"], 0);
+    assert_eq!(preview["flow"]["plan"]["version"], "HTTP/1.1");
+    let line = preview["flow"]["plan"]["request"]
+        .as_str()
+        .expect("preview");
+    assert!(line.starts_with("POST /v1/orders HTTP/1.1\r\n"), "{line}");
+    assert!(server.requests().is_empty(), "preview must not connect");
+
+    engine.json(&["flows", "replay", "1"], 0);
+    assert!(server.requests()[0].starts_with(b"POST /v1/orders HTTP/1.1\r\n"));
+    let stored = engine
+        .reader()
+        .get(FlowId(2))
+        .expect("read flow")
+        .expect("replayed flow");
+    assert_eq!(
+        stored.request_http_version(),
+        Some(FlowHttpVersion::Http1_1)
+    );
 }
 
 // ---- the engine ---------------------------------------------------------------------

@@ -11,6 +11,7 @@ format = 1
 state_changing = false
 
 [steps.request]
+http_version = "HTTP/1.1"
 method = "GET"
 url = "https://shop.example.test/checkout"
 headers = [[
@@ -27,6 +28,7 @@ expr = 'input[name="nonce"]'
 state_changing = true
 
 [steps.request]
+http_version = "HTTP/1.1"
 method = "POST"
 url = "https://shop.example.test/cart"
 headers = [[
@@ -50,6 +52,7 @@ value = "{{nonce}}"
 state_changing = true
 
 [steps.request]
+http_version = "HTTP/1.1"
 method = "POST"
 url = "https://shop.example.test/confirm"
 headers = [[

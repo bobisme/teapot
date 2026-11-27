@@ -85,7 +85,7 @@ use teapot_core::cookie::{CookieRequest, Ignored, Jar};
 use teapot_core::correlate::value::{Strength, strength};
 use teapot_core::correlate::{self, Encoding, Exchange, Why};
 use teapot_core::edit::json_path;
-use teapot_core::flow::{Destination, Request, Response, Scheme};
+use teapot_core::flow::{Destination, FlowHttpVersion, Request, Response, Scheme};
 use teapot_core::macros::{
     Body, Extract, HeaderLine, MAX_BODY_BYTES, MAX_STEPS, MAX_SUBSTITUTES, Macro, Piece, Problem,
     Reference, Site, Step, StepRequest, Sub, SubAt, Template,
@@ -502,6 +502,8 @@ pub struct StepFlow {
     pub id: u64,
     /// Where it went.
     pub destination: Destination,
+    /// The protocol used on the recorded request leg.
+    pub http_version: Option<FlowHttpVersion>,
     /// The request as the browser sent it.
     pub request: Request,
     /// Its body.
@@ -822,6 +824,7 @@ struct CookieDraft {
 #[derive(Debug, Clone)]
 struct Draft {
     flow: u64,
+    http_version: Option<FlowHttpVersion>,
     method: String,
     scheme: Scheme,
     host: String,
@@ -911,6 +914,7 @@ impl Draft {
         }
         Ok(Self {
             flow: flow.id,
+            http_version: flow.http_version,
             method,
             scheme: flow.destination.scheme,
             host: flow.destination.host.clone(),
@@ -1110,6 +1114,7 @@ impl Draft {
             state_changing: changes_state(&self.method),
             compute: None,
             request: StepRequest {
+                http_version: self.http_version,
                 method: self.method,
                 url: Template::from_pieces(url),
                 headers,

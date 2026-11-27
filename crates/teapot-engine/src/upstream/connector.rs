@@ -1255,6 +1255,8 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         connected: &H2Connected,
         request: h2::Request,
         admission: h2::StreamAdmission,
+        timeout: Duration,
+        relay: Option<h2::RelayOpen>,
     ) -> Result<h2::ResponseStream, h2::Failure> {
         let key = &connected.key;
         let Some(candidate) = connected
@@ -1292,6 +1294,8 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
                     },
                     stream: admission,
                 },
+                timeout,
+                relay,
             )
             .await
     }

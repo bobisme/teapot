@@ -161,6 +161,13 @@ pub enum Input {
     Request(Event),
     /// The upstream connection asked for is open.
     Connected(Upstream),
+    /// An upstream HTTP/2 open ended after the request may have been emitted.
+    H2OpenInterrupted {
+        /// The checked upstream connection.
+        upstream: Box<Upstream>,
+        /// The flow's error text.
+        reason: String,
+    },
     /// The upstream connection could not be opened.
     ConnectFailed(ConnectFailure),
     /// The next event of the server's response reader.
@@ -745,6 +752,9 @@ impl Exchange {
             (Phase::ReqBuffer(buffer), Input::Request(event)) => self.request_buffer(buffer, event),
             (Phase::AwaitConnect(next), Input::Connected(upstream)) => {
                 self.connected(next, upstream);
+            }
+            (Phase::AwaitConnect(_), Input::H2OpenInterrupted { upstream, reason }) => {
+                self.h2_open_interrupted(*upstream, reason);
             }
             (Phase::AwaitConnect(_), Input::ConnectFailed(failure)) => {
                 self.connect_failed(failure);
@@ -1684,8 +1694,7 @@ impl Exchange {
 
     // ----- send ----------------------------------------------------------------
 
-    #[allow(clippy::too_many_lines)] // The two framing modes intentionally remain side by side.
-    fn connected(&mut self, next: OnConnect, upstream: Upstream) {
+    fn record_upstream(&mut self, upstream: Upstream) {
         self.connected = true;
         self.parts.facts.server_addr = Some(upstream.server_addr);
         self.parts.facts.server_tls = upstream.server_tls;
@@ -1697,6 +1706,27 @@ impl Exchange {
             self.tag(OFF_PASS_TAG);
             self.flush_tags();
         }
+    }
+
+    fn h2_open_interrupted(&mut self, upstream: Upstream, reason: String) {
+        self.record_upstream(upstream);
+        if let Some(mut request) = self.working.clone() {
+            request.body = None;
+            request.trailers = None;
+            request.timing = Timing::starting(self.now());
+            // The relay substitutes the owner's counted frame prefix and the
+            // translated request headers before persisting this record.
+            self.capture(CaptureEvent::RequestHead(
+                MessageKind::RequestSent,
+                Box::new(request),
+            ));
+        }
+        self.interrupt(reason);
+    }
+
+    #[allow(clippy::too_many_lines)] // The two framing modes intentionally remain side by side.
+    fn connected(&mut self, next: OnConnect, upstream: Upstream) {
+        self.record_upstream(upstream);
         let Some(mut working) = self.working.clone() else {
             return self.fail_closed("connected without a request");
         };
@@ -3209,6 +3239,7 @@ const fn input_name(input: &Input) -> &'static str {
     match input {
         Input::Request(_) => "a request event",
         Input::Connected(_) => "a connection",
+        Input::H2OpenInterrupted { .. } => "an interrupted HTTP/2 open",
         Input::ConnectFailed(_) => "a connection failure",
         Input::Response(_) => "a response event",
         Input::UpstreamClosed => "an upstream close",
