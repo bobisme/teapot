@@ -3,7 +3,7 @@ name: Linux draft release
 on:
   push:
     tags: ["v[0-9]*"]
-  # gh workflow run release.yml --ref vX.Y.Z
+  # gh workflow run release.yml --ref vX.Y.Z-rc.1
   workflow_dispatch:
 
 concurrency:
@@ -34,7 +34,13 @@ jobs:
     steps:
       - name: Require a release tag
         run: |
-          if [[ $GITHUB_REF_TYPE != tag || ! $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*)?$ ]]; then
+          export LC_ALL=C
+          # SemVer numeric identifiers have no leading zeroes. An identifier
+          # with a letter or hyphen may contain digits in any position.
+          number='(0|[1-9][0-9]*)'
+          identifier="($number|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)"
+          release_tag="^v${number}[.]${number}[.]${number}(-${identifier}([.]${identifier})*)?$"
+          if [[ $GITHUB_REF_TYPE != tag || ! $GITHUB_REF_NAME =~ $release_tag ]]; then
             echo '::error::Select a vX.Y.Z or vX.Y.Z-prerelease tag when dispatching this workflow.'
             exit 1
           fi
@@ -49,8 +55,9 @@ jobs:
         id: source
         run: |
           version=$(cargo pkgid --locked --manifest-path crates/teapot/Cargo.toml | sed -E 's/.*[#@]//')
-          if [[ $GITHUB_REF_NAME != "v$version" ]]; then
-            echo "::error::Tag $GITHUB_REF_NAME must match the Teapot version v$version."
+          base_tag=${GITHUB_REF_NAME%%-*}
+          if [[ $GITHUB_REF_NAME != "v$version" && $base_tag != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME or its base version must match the Teapot version v$version."
             exit 1
           fi
           commit=$(git rev-parse HEAD)
@@ -131,16 +138,18 @@ jobs:
             exit 1
           fi
           flags=(--draft --verify-tag --generate-notes --repo "$GITHUB_REPOSITORY")
+          prerelease=false
           if [[ $GITHUB_REF_NAME == *-* ]]; then
             flags+=(--prerelease)
+            prerelease=true
           fi
           verify_release_tag
           gh release create "$GITHUB_REF_NAME" "$STEM.tar.gz" "$STEM.tar.gz.sha256" "${flags[@]}"
           verify_release_tag
           gh api --paginate "$releases_url" |
-            jq -es --arg tag "$GITHUB_REF_NAME" --arg stem "$STEM" '
+            jq -es --arg tag "$GITHUB_REF_NAME" --arg stem "$STEM" --argjson prerelease "$prerelease" '
               [.[][] | select(.tag_name == $tag)] |
-              length == 1 and .[0].draft and
+              length == 1 and .[0].draft and .[0].prerelease == $prerelease and
               ([.[0].assets[] | select(.state == "uploaded") | .name] |
                 index($stem + ".tar.gz") != null and index($stem + ".tar.gz.sha256") != null)
             ' >/dev/null
