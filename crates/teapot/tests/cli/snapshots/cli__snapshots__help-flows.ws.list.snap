@@ -1,0 +1,40 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+List the messages captured on a WebSocket flow
+
+Usage: teapot flows ws list [OPTIONS] <FLOW>
+
+Arguments:
+  <FLOW>  Flow id, or a selector such as `@last`.
+
+Options:
+      --after <SEQ>  Continue after this message sequence, from the `next-page` advice of
+                     the preceding call for the same flow.
+      --limit <N>    Most message rows, 1 to 1000. [default: 100]
+  -h, --help         Print help
+
+Global options: --project, --format/--json, --fields, --no-header, --raw, --quiet and --no-color apply; the engine flags (--pass, --enforce, --lock-policy), --yes and --dry-run do not (see `teapot --help`).
+
+Lists one bounded page of complete WebSocket messages in relay order, including direction, opcode, capture length and provenance. The `next-page` advice gives the stable sequence cursor and command for the next page. Concurrent appends have higher sequences and never shift or repeat earlier pages. Payload bytes are deliberately absent; use `flows ws show`. Works with no engine running and never exposes connection credentials.
+
+Examples:
+  # Messages on the latest flow
+  teapot flows ws list @last
+
+  # Machine-readable history
+  teapot flows ws list 42 --limit 100 --json
+
+Agent workflow:
+  # Find WebSocket flows
+  teapot flows list is:websocket
+
+  # List one flow's messages
+  teapot flows ws list @last --json
+
+  # Read one payload
+  teapot flows ws show @last 0 --json
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

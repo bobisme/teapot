@@ -3167,6 +3167,9 @@ where
                             gate: Arc::clone(&self.ctx.gate),
                             lease: leg.lease.guard(),
                             allocator: self.ctx.allocator.clone(),
+                            capture: self.ctx.capture.clone(),
+                            clock: self.ctx.clock.clone(),
+                            simulated_evidence_scheduler: self.ctx.simulated_evidence_scheduler,
                             stop: self.ctx.stop.clone(),
                             job: self.ctx.job.as_ref().map(|job| job.job().clone()),
                         })

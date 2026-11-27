@@ -1249,6 +1249,59 @@ pub const TOPICS: &[Topic] = &[
         ],
     },
     // bn-2je8: `websocket`.
+    Topic {
+        name: "websocket",
+        title: "Inspect, intercept and inject WebSocket messages",
+        summary: "read captured messages, pause and decide live messages, and safely inject into an existing connection",
+        steps: &[
+            step(
+                "Find captured WebSocket flows",
+                "teapot flows list is:websocket",
+            ),
+            step(
+                "List one flow's message history without payloads",
+                "teapot flows ws list @last",
+            ),
+            step(
+                "Read one explicitly selected payload safely",
+                "teapot flows ws show @last 0 --json",
+            ),
+            step(
+                "Add a text-message pause rule",
+                "teapot intercept ws rules add - --direction client-to-server --opcode text --name commands",
+            ),
+            step(
+                "Review the WebSocket rules",
+                "teapot intercept ws rules list",
+            ),
+            step(
+                "See paused messages without exposing payloads",
+                "teapot intercept ws queue list",
+            ),
+            step(
+                "Inspect one paused payload",
+                "teapot intercept ws queue show 1 --json",
+            ),
+            step("Forward it unchanged", "teapot intercept ws forward 1"),
+            step("Or drop a paused message", "teapot intercept ws drop 1"),
+            step(
+                "Or replace its payload and forward it",
+                "teapot intercept ws edit 1 --text replacement",
+            ),
+            step(
+                "Remove the rule when finished",
+                "teapot intercept ws rules remove commands",
+            ),
+            step(
+                "Validate a server-bound injection without sending",
+                "teapot flows ws send @last --text ping --to server --dry-run",
+            ),
+            step(
+                "Send after review; server-bound injection is level 2",
+                "teapot flows ws send @last --text ping --to server --yes",
+            ),
+        ],
+    },
     // bn-lc16: `socks`.
     Topic {
         name: "socks",

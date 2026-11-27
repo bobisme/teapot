@@ -6,6 +6,7 @@
 //! production capture path.
 
 use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,8 +38,10 @@ use teapot_engine::websocket::intercept::{
 };
 use teapot_lab::clock::LabClock;
 use teapot_lab::driver::{Lab, Run as LabRun, name_task};
+use teapot_lab::fault::{DirPlan, FaultPlan};
 use teapot_lab::peer::Peer;
-use teapot_lab::vnet::{NetStream, VirtualNet};
+use teapot_lab::split::Split;
+use teapot_lab::vnet::{End, NetStream, VirtualNet};
 use teapot_lua::handoff::HookOutcome;
 use teapot_store::backup::GcGate;
 use teapot_store::blob::BlobConfig;
@@ -266,12 +269,20 @@ fn intercept(section: &Section) -> Intercept {
         scope.add(ScopeEntry::parse("192.0.2.10").expect("scope entry")),
         Ok(true)
     );
-    Intercept::load(
+    let intercept = Intercept::load(
         section,
         ScopeSnapshot::new(scope),
         LabClock::default().shared(),
         None,
-    )
+    );
+    assert!(intercept.bind_stop(test_stop()));
+    intercept
+}
+
+fn test_stop() -> teapot_engine::stop::StopController {
+    let clock = LabClock::default().shared();
+    let gate = Gate::unbound(GateSettings::default(), clock.clone());
+    teapot_engine::stop::StopController::new(gate, clock)
 }
 
 fn scope(entries: &[&str]) -> ScopeSnapshot {
@@ -330,6 +341,15 @@ where
     F: FnOnce(Cx, VirtualNet) -> Fut + Send + 'static,
     Fut: Future<Output = T> + Send + 'static,
 {
+    run_lab_controlled(seed, net, opts, move |cx, net, _shutdown| client(cx, net))
+}
+
+fn run_lab_controlled<T, F, Fut>(seed: u64, net: &VirtualNet, opts: Opts, client: F) -> LabRun<T>
+where
+    T: Send + 'static,
+    F: FnOnce(Cx, VirtualNet, Arc<ShutdownController>) -> Fut + Send + 'static,
+    Fut: Future<Output = T> + Send + 'static,
+{
     let net = net.clone();
     Lab::new("m6-ws-intercept")
         .workers(2)
@@ -385,7 +405,7 @@ where
                     .await
                 })
                 .expect("spawn listener");
-            let output = client(cx.clone(), net.clone()).await;
+            let output = client(cx.clone(), net.clone(), Arc::clone(&shutdown)).await;
             sleep(cx.now(), Duration::from_millis(50)).await;
             shutdown.shutdown();
             let report = serve
@@ -483,6 +503,39 @@ fn frames_after_head(bytes: &[u8]) -> Vec<(bool, u8, Vec<u8>)> {
     frames
 }
 
+fn pace_origin_writes(net: &VirtualNet) {
+    net.fault_dialer(
+        addr(ORIGIN),
+        FaultPlan::new().write(
+            DirPlan::new()
+                .split(Split::one_byte())
+                .pace(Duration::from_millis(1)),
+        ),
+    );
+}
+
+async fn wait_origin_frame_prefix(cx: &Cx, net: &VirtualNet, minimum: usize) -> (usize, usize) {
+    loop {
+        let received = net.handle(addr(ORIGIN)).connections()[0]
+            .far
+            .received
+            .clone();
+        let Some(head_end) = received
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|at| at + 4)
+        else {
+            sleep(cx.now(), Duration::from_millis(1)).await;
+            continue;
+        };
+        let crossed = received.len().saturating_sub(head_end);
+        if crossed >= minimum {
+            return (head_end, crossed);
+        }
+        sleep(cx.now(), Duration::from_millis(1)).await;
+    }
+}
+
 struct Store {
     _tmp: tempfile::TempDir,
     dir: ProjectDir,
@@ -495,6 +548,7 @@ struct StoredWs {
     direction: String,
     opcode: String,
     sent: Vec<u8>,
+    completeness: String,
     provenance: String,
     received: Option<Vec<u8>>,
 }
@@ -548,7 +602,8 @@ impl Store {
         let connection = open_read(&self.dir).expect("reader");
         let mut query = connection
             .prepare(
-                "SELECT w.direction, w.opcode, sent.inline, w.provenance, received.inline \
+                "SELECT w.direction, w.opcode, sent.inline, w.payload_completeness, \
+                 w.provenance, received.inline \
                  FROM ws_messages AS w JOIN blobs AS sent ON sent.hash = w.payload_hash \
                  LEFT JOIN blobs AS received ON received.hash = w.received_hash \
                  ORDER BY w.seq",
@@ -560,8 +615,9 @@ impl Store {
                     direction: row.get(0)?,
                     opcode: row.get(1)?,
                     sent: row.get::<_, Option<Vec<u8>>>(2)?.unwrap_or_default(),
-                    provenance: row.get(3)?,
-                    received: row.get(4)?,
+                    completeness: row.get(3)?,
+                    provenance: row.get(4)?,
+                    received: row.get(5)?,
                 })
             })
             .expect("rows")
@@ -753,6 +809,7 @@ fn fragmented_edit_releases_control_first_and_store_keeps_both_payloads() {
             direction: "client_to_server".to_owned(),
             opcode: "text".to_owned(),
             sent: b"edited".to_vec(),
+            completeness: "complete".to_owned(),
             provenance: "edited".to_owned(),
             received: Some(b"pause me".to_vec()),
         }),
@@ -763,6 +820,7 @@ fn fragmented_edit_releases_control_first_and_store_keeps_both_payloads() {
             direction: "client_to_server".to_owned(),
             opcode: "text".to_owned(),
             sent: b"after".to_vec(),
+            completeness: "complete".to_owned(),
             provenance: "relayed".to_owned(),
             received: None,
         }),
@@ -773,6 +831,7 @@ fn fragmented_edit_releases_control_first_and_store_keeps_both_payloads() {
             direction: "client_to_server".to_owned(),
             opcode: "text".to_owned(),
             sent: b"pause forward".to_vec(),
+            completeness: "complete".to_owned(),
             provenance: "relayed".to_owned(),
             received: None,
         }),
@@ -783,6 +842,7 @@ fn fragmented_edit_releases_control_first_and_store_keeps_both_payloads() {
             direction: "client_to_server".to_owned(),
             opcode: "text".to_owned(),
             sent: b"pause drop".to_vec(),
+            completeness: "complete".to_owned(),
             provenance: "dropped".to_owned(),
             received: None,
         }),
@@ -793,6 +853,7 @@ fn fragmented_edit_releases_control_first_and_store_keeps_both_payloads() {
             direction: "client_to_server".to_owned(),
             opcode: "binary".to_owned(),
             sent: vec![0x00, 0xff, 0x01],
+            completeness: "complete".to_owned(),
             provenance: "edited".to_owned(),
             received: Some(vec![0xff, 0x00, 0x80]),
         }),
@@ -1107,6 +1168,326 @@ fn a_client_pause_does_not_block_a_server_push() {
                 .expect("release client direction");
             let echoed = encode_frame(true, 1, b"client edited");
             assert_eq!(read_exact(&mut stream, echoed.len()).await, echoed);
+            close(&mut stream).await;
+        },
+    );
+}
+
+#[test]
+fn stop_after_edit_admission_prevents_the_queued_replacement() {
+    let net = VirtualNet::new();
+    echo_origin(&net, false, None);
+    let mut store = Store::start();
+    let stop = test_stop();
+    let section = section(WebSocketDirection::ClientToServer, 4, 10);
+    let intercept = Intercept::load(
+        &section,
+        scope(&["192.0.2.10"]),
+        LabClock::default().shared(),
+        None,
+    );
+    assert!(intercept.bind_stop(stop.clone()));
+    run(
+        210,
+        &net,
+        Opts {
+            capture: Some(store.handle()),
+            intercept: intercept.clone(),
+            gate: None,
+            lua: LuaEvents::off(),
+        },
+        move |cx, net| async move {
+            let mut stream = client(&net);
+            handshake(&mut stream, false).await;
+            stream
+                .write_all(&masked(true, 1, b"pause original"))
+                .await
+                .expect("pause");
+            let held = wait_paused(&cx, &intercept).await;
+            intercept
+                .websocket_edit(held.id, b"replacement must not arrive".to_vec())
+                .expect("edit admitted");
+            stop.stop(
+                teapot_engine::stop::StopReason::Operator,
+                "race after admission",
+            );
+            sleep(cx.now(), Duration::from_millis(10)).await;
+            let received = &net.handle(addr(ORIGIN)).connections()[0].far.received;
+            let end = received
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("upgrade head")
+                + 4;
+            assert_eq!(
+                &received[end..],
+                b"",
+                "no replacement frame bytes may reach the origin"
+            );
+            let _ = stream.shutdown().await;
+        },
+    );
+    let rows = store.websocket();
+    let edited = rows
+        .iter()
+        .find(|row| row.provenance == "edited")
+        .expect("the stopped edit has truthful interrupted evidence");
+    assert_eq!(edited.sent, b"", "zero peer bytes means zero sent payload");
+    assert_eq!(edited.completeness, "interrupted");
+    assert_eq!(edited.received.as_deref(), Some(&b"pause original"[..]));
+}
+
+#[test]
+fn partial_operator_edit_write_failure_records_only_the_interrupted_sent_prefix() {
+    let net = VirtualNet::new();
+    pace_origin_writes(&net);
+    echo_origin(&net, false, None);
+    let mut store = Store::start();
+    let section = section(WebSocketDirection::ClientToServer, 4, 10);
+    let intercept = intercept(&section);
+    let replacement = b"replacement payload must remain incomplete".to_vec();
+    let expected = replacement.clone();
+    let expected_in_run = expected.clone();
+    run(
+        211,
+        &net,
+        Opts {
+            capture: Some(store.handle()),
+            intercept: intercept.clone(),
+            gate: None,
+            lua: LuaEvents::off(),
+        },
+        move |cx, net| async move {
+            let mut stream = client(&net);
+            handshake(&mut stream, false).await;
+            stream
+                .write_all(&masked(true, 1, b"pause partial"))
+                .await
+                .expect("pause");
+            let held = wait_paused(&cx, &intercept).await;
+            intercept
+                .websocket_edit(held.id, replacement)
+                .expect("edit admitted");
+
+            let (head_end, crossed) = wait_origin_frame_prefix(&cx, &net, 16).await;
+            assert!(crossed < encode_frame(true, 1, &expected_in_run).len());
+            let connection = net.handle(addr(ORIGIN)).connections()[0].clone();
+            net.fault_handle(connection.id, End::Near)
+                .expect("engine dial fault handle")
+                .ordered_reset_now(io::ErrorKind::BrokenPipe);
+            sleep(cx.now(), Duration::from_millis(20)).await;
+            let received = &net.handle(addr(ORIGIN)).connections()[0].far.received;
+            assert!(
+                received.len() - head_end < encode_frame(true, 1, &expected_in_run).len(),
+                "the write failure must cut the replacement frame"
+            );
+            let _ = stream.shutdown().await;
+        },
+    );
+
+    let rows = store.websocket();
+    let edited = rows
+        .iter()
+        .find(|row| row.provenance == "edited")
+        .expect("the partial edit has interrupted evidence");
+    assert_eq!(edited.completeness, "interrupted");
+    assert!(!edited.sent.is_empty(), "some payload bytes crossed");
+    assert!(edited.sent.len() < expected.len(), "not the complete edit");
+    assert!(expected.starts_with(&edited.sent), "exact sent prefix");
+    assert_eq!(edited.received.as_deref(), Some(&b"pause partial"[..]));
+}
+
+#[test]
+fn listener_cancellation_settles_a_partial_edit_as_interrupted() {
+    let net = VirtualNet::new();
+    pace_origin_writes(&net);
+    echo_origin(&net, false, None);
+    let mut store = Store::start();
+    let intercept = intercept(&section(WebSocketDirection::ClientToServer, 4, 10));
+    let replacement = (0_u8..26)
+        .cycle()
+        .take(4096)
+        .map(|n| b'a' + n)
+        .collect::<Vec<_>>();
+    let expected = replacement.clone();
+    let expected_in_run = expected.clone();
+    run_lab_controlled(
+        212,
+        &net,
+        Opts {
+            capture: Some(store.handle()),
+            intercept: intercept.clone(),
+            gate: None,
+            lua: LuaEvents::off(),
+        },
+        move |cx, net, shutdown| async move {
+            let mut stream = client(&net);
+            handshake(&mut stream, false).await;
+            stream
+                .write_all(&masked(true, 1, b"pause cancellation"))
+                .await
+                .expect("pause");
+            let held = wait_paused(&cx, &intercept).await;
+            intercept
+                .websocket_edit(held.id, replacement)
+                .expect("edit admitted");
+            let (head_end, crossed) = wait_origin_frame_prefix(&cx, &net, 16).await;
+            assert!(crossed < encode_frame(true, 1, &expected_in_run).len());
+
+            shutdown.shutdown();
+            sleep(cx.now(), Duration::from_millis(1_500)).await;
+            let received = &net.handle(addr(ORIGIN)).connections()[0].far.received;
+            assert!(
+                received.len() - head_end < encode_frame(true, 1, &expected_in_run).len(),
+                "listener cancellation must cut the replacement frame"
+            );
+            let _ = stream.shutdown().await;
+        },
+    );
+
+    let rows = store.websocket();
+    let edited = rows
+        .iter()
+        .find(|row| row.provenance == "edited")
+        .expect("cancelled edit has interrupted evidence");
+    assert_eq!(edited.completeness, "interrupted");
+    assert!(!edited.sent.is_empty(), "a payload prefix crossed");
+    assert!(edited.sent.len() < expected.len(), "not the complete edit");
+    assert!(expected.starts_with(&edited.sent), "exact sent prefix");
+    assert_eq!(edited.received.as_deref(), Some(&b"pause cancellation"[..]));
+}
+
+#[test]
+fn lease_revocation_settles_a_partial_edit_as_interrupted() {
+    let dir = tempfile::tempdir().expect("pass dir");
+    let path = dir.path().join("engagement.pass.toml");
+    let pass = "format = 1\nid = \"ws-edit-revoke\"\nname = \"ws edit revoke\"\n\n[approval]\nowner = \"Owner\"\nreference = \"lab\"\noperator = \"tester\"\nvalid_from = \"2029-12-31T00:00:00Z\"\nvalid_until = \"2030-01-01T01:00:00Z\"\nrevoked = false\n\n[[destination]]\nlabel = \"origin\"\naddress = \"192.0.2.10\"\nprotocol = \"tcp\"\nports = \"80\"\n".to_owned();
+    std::fs::write(&path, &pass).expect("write pass");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("pass mode");
+    let gate = Arc::new(Gate::bound(
+        hallpass::load(&path).expect("load pass"),
+        GateSettings::default(),
+        LabClock::default().shared(),
+    ));
+
+    let net = VirtualNet::new();
+    pace_origin_writes(&net);
+    echo_origin(&net, false, None);
+    let mut store = Store::start();
+    let intercept = intercept(&section(WebSocketDirection::ClientToServer, 4, 10));
+    let replacement = (0_u8..26)
+        .cycle()
+        .take(4096)
+        .map(|n| b'A' + n)
+        .collect::<Vec<_>>();
+    let expected = replacement.clone();
+    let expected_in_run = expected.clone();
+    let gate_for_client = Arc::clone(&gate);
+    run(
+        213,
+        &net,
+        Opts {
+            capture: Some(store.handle()),
+            intercept: intercept.clone(),
+            gate: Some(gate),
+            lua: LuaEvents::off(),
+        },
+        move |cx, net| async move {
+            let mut stream = client(&net);
+            handshake(&mut stream, false).await;
+            stream
+                .write_all(&masked(true, 1, b"pause revocation"))
+                .await
+                .expect("pause");
+            let held = wait_paused(&cx, &intercept).await;
+            intercept
+                .websocket_edit(held.id, replacement)
+                .expect("edit admitted");
+            let (head_end, crossed) = wait_origin_frame_prefix(&cx, &net, 16).await;
+            assert!(crossed < encode_frame(true, 1, &expected_in_run).len());
+
+            std::fs::write(&path, pass.replace("revoked = false", "revoked = true"))
+                .expect("revoke pass");
+            assert!(matches!(
+                gate_for_client.recheck(),
+                teapot_engine::gate::watch::Recheck::Stopped(_)
+            ));
+            sleep(cx.now(), Duration::from_millis(20)).await;
+            let received = &net.handle(addr(ORIGIN)).connections()[0].far.received;
+            assert!(
+                received.len() - head_end < encode_frame(true, 1, &expected_in_run).len(),
+                "revocation must cut the replacement frame"
+            );
+            let _ = stream.shutdown().await;
+        },
+    );
+
+    let rows = store.websocket();
+    let edited = rows
+        .iter()
+        .find(|row| row.provenance == "edited")
+        .expect("revoked edit has interrupted evidence");
+    assert_eq!(edited.completeness, "interrupted");
+    assert!(!edited.sent.is_empty(), "a payload prefix crossed");
+    assert!(edited.sent.len() < expected.len(), "not the complete edit");
+    assert!(expected.starts_with(&edited.sent), "exact sent prefix");
+    assert_eq!(edited.received.as_deref(), Some(&b"pause revocation"[..]));
+}
+
+#[test]
+fn latched_stop_refuses_edit_and_keeps_the_message_held() {
+    let net = VirtualNet::new();
+    echo_origin(&net, false, None);
+    let clock = LabClock::default().shared();
+    let gate = Gate::failed(
+        "missing-pass".into(),
+        teapot_engine::gate::Refusal::new(
+            teapot_engine::gate::RefusalCode::PassUnreadable,
+            "pass unreadable",
+        ),
+        GateSettings::default(),
+        clock.clone(),
+    );
+    let stop = teapot_engine::stop::StopController::new(gate, clock);
+    let section = section(WebSocketDirection::ClientToServer, 4, 10);
+    let scope = scope(&["192.0.2.10"]);
+    let intercept = Intercept::load(&section, scope, LabClock::default().shared(), None);
+    assert!(intercept.bind_stop(stop));
+    run(
+        211,
+        &net,
+        Opts {
+            capture: None,
+            intercept: intercept.clone(),
+            gate: None,
+            lua: LuaEvents::off(),
+        },
+        move |cx, net| async move {
+            let mut stream = client(&net);
+            handshake(&mut stream, false).await;
+            stream
+                .write_all(&masked(true, 1, b"pause original"))
+                .await
+                .expect("pause");
+            let held = wait_paused(&cx, &intercept).await;
+            assert!(matches!(
+                intercept.websocket_edit(held.id, b"replacement".to_vec()),
+                Err(WebSocketEditError::Stopped(_))
+            ));
+            assert_eq!(intercept.queue().websocket_len(), 1);
+            let received = &net.handle(addr(ORIGIN)).connections()[0].far.received;
+            let end = received
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("upgrade head")
+                + 4;
+            assert_eq!(&received[end..], b"");
+            intercept
+                .websocket_forward(held.id)
+                .expect("explicit unchanged forward");
+            assert_eq!(
+                read_exact(&mut stream, encode_frame(true, 1, b"pause original").len()).await,
+                encode_frame(true, 1, b"pause original")
+            );
             close(&mut stream).await;
         },
     );

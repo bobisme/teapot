@@ -1650,6 +1650,101 @@ fn reading_a_flow_back_gives_what_was_stored() {
 }
 
 #[test]
+fn websocket_history_is_paged_and_high_sequences_are_looked_up_directly() {
+    const INITIAL: u64 = 2_049;
+    const APPENDED: u64 = 17;
+    const PAGE: usize = 64;
+
+    fn message(seq: u64) -> WsMessage {
+        WsMessage {
+            seq,
+            direction: if seq.is_multiple_of(2) {
+                WsDirection::ClientToServer
+            } else {
+                WsDirection::ServerToClient
+            },
+            opcode: WsOpcode::Text,
+            payload: Body::complete_bytes(b"bounded-history".to_vec()),
+            provenance: WsProvenance::Relayed,
+            received_payload: None,
+            at: T0 + time::Duration::nanoseconds(i64::try_from(seq).expect("test seq")),
+        }
+    }
+
+    let (_tmp, dir, acquired) = project();
+    let writer = start_writer(&dir, &acquired);
+    let mut flow = random_flow(&mut Rng(0x05ee_d2e8));
+    flow.state = FlowState::Live;
+    flow.websocket = Some((0..INITIAL).map(message).collect());
+    let tx = writer.sender();
+    let id = store(&tx, &flow);
+    committed(&writer);
+
+    let reader = FlowReader::open(&dir).expect("reader");
+    assert!(matches!(
+        reader.websocket_messages(id, None, 0),
+        Err(QueryError::BadOption(_))
+    ));
+    assert!(matches!(
+        reader.websocket_messages(id, None, MAX_WEBSOCKET_LIMIT + 1),
+        Err(QueryError::BadOption(_))
+    ));
+
+    let high = reader
+        .websocket_message(id, INITIAL - 1)
+        .expect("direct lookup")
+        .expect("high sequence exists");
+    assert_eq!(high.seq, INITIAL - 1);
+    assert_eq!(high.payload.captured_len, b"bounded-history".len() as u64);
+    assert!(
+        reader
+            .websocket_message(id, INITIAL + APPENDED + 100)
+            .expect("missing direct lookup")
+            .is_none()
+    );
+
+    // Start the walk before more messages arrive. Keyset paging by sequence
+    // must neither repeat the first page nor lose the concurrent appends.
+    let first = reader
+        .websocket_messages(id, None, PAGE)
+        .expect("first page")
+        .expect("flow");
+    assert!(first.websocket);
+    assert_eq!(first.messages.len(), PAGE);
+    assert_eq!(first.next, Some((PAGE - 1) as u64));
+    for seq in INITIAL..INITIAL + APPENDED {
+        send(
+            &tx,
+            Record::WebSocket(Box::new(
+                WsRecord::from_message(id, &message(seq)).expect("ws append"),
+            )),
+        );
+    }
+    committed(&writer);
+
+    let mut seen: Vec<u64> = first.messages.iter().map(|message| message.seq).collect();
+    let mut after = first.next;
+    loop {
+        let page = reader
+            .websocket_messages(id, after, PAGE)
+            .expect("page")
+            .expect("flow");
+        assert!(page.websocket);
+        assert!(
+            page.messages.len() <= PAGE,
+            "page allocation escaped its bound"
+        );
+        seen.extend(page.messages.iter().map(|message| message.seq));
+        let Some(next) = page.next else { break };
+        assert_eq!(page.messages.last().map(|message| message.seq), Some(next));
+        after = Some(next);
+    }
+    assert_eq!(seen, (0..INITIAL + APPENDED).collect::<Vec<_>>());
+
+    writer.shutdown().expect("writer shutdown");
+}
+
+#[test]
 fn clearance_provenance_is_monotonic_across_protocol_updates() {
     let (_tmp, dir, acquired) = project();
     let writer = start_writer(&dir, &acquired);

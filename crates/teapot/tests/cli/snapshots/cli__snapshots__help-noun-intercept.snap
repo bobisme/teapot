@@ -2,7 +2,7 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-off, on, queue, rules, status
+off, on, queue, rules, status, ws
 
 Usage: teapot intercept [OPTIONS] <COMMAND>
 
@@ -12,6 +12,7 @@ Commands:
   queue   drop, list, resume, show
   rules   add, list, remove
   status  Is intercepting on
+  ws      drop, edit, forward, queue, rules
   help    Print this message or the help of the given subcommand(s)
 
 Options:

@@ -341,6 +341,31 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "intercept.queue.drop",
         "drops a paused flow; it only narrows what is sent",
     ),
+    // bn-2je8: WebSocket rules, decisions and injection.
+    (
+        "intercept.ws.rules.add",
+        "pauses matching WebSocket messages; changes no pass, scope or reachable destination",
+    ),
+    (
+        "intercept.ws.rules.remove",
+        "stops pausing matching WebSocket messages; changes no pass, scope or reachable destination",
+    ),
+    (
+        "intercept.ws.forward",
+        "releases an already admitted paused message unchanged; changes no policy",
+    ),
+    (
+        "intercept.ws.drop",
+        "drops a paused WebSocket message; it only narrows what is sent",
+    ),
+    (
+        "intercept.ws.edit",
+        "a client-to-server content edit rechecks current scope and spends no request unit; a client-bound edit widens nothing",
+    ),
+    (
+        "flows.ws.send",
+        "server-bound injection is originated and rechecks scope, pass, exact address, stop and request units; client-bound injection widens no destination",
+    ),
     // bn-2us: rules add|list|remove|toggle|revoke (approve is in LOCKED).
     (
         "rules.add",

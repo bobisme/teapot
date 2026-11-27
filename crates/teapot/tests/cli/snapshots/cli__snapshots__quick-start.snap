@@ -16,143 +16,154 @@ with the command that fixes them. Text ends with a `Next:` line.
 Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.
 
 Commands:
-  teapot authz compare           Replay captured requests as other sessions and classify each answer
-  teapot authz matrix            Show the stored authorization results as a grid of endpoints by session, surprising cells marked
-  teapot browser                 Launch a browser that uses the proxy and trusts the CA
-  teapot ca export               Export the CA certificate (and, level 3, its key)
-  teapot ca install              Print the steps that make browsers and the system trust the CA
-  teapot ca regenerate           Replace the CA with a new one (distrusts the old root)
-  teapot ca show                 Show the CA: subject, fingerprints, validity and files
-  teapot checks list             List the passive and active checks, where each comes from, and which one runs
-  teapot checks show             Show one check: what it reports, where it is registered, and what it replaced
-  teapot clearances drop         Drop a browser clearance for one exact host
-  teapot clients attach          Register as an attached TUI for as long as this request runs
-  teapot clients list            List the attached TUIs and what each has selected
-  teapot clients select          Publish an attached client's selection, for @sel
-  teapot commands list           List the commands the running engine's scripts define (t.command)
-  teapot config get              Show one setting
-  teapot config keys             List every config key with its type, default, range and when it takes effect
-  teapot config list             List the settings in config.toml
-  teapot config path             Show where config.toml is
-  teapot config reload           Check config.toml after an edit
-  teapot config set              Set one setting in config.toml
-  teapot config unset            Remove one setting from config.toml
-  teapot crawl start             Crawl a site in scope as a session, within a budget
-  teapot crawl status            Show a crawl's progress or result
-  teapot crawl stop              Stop a running crawl and show how it ended
-  teapot decode                  Decode text, detecting the encoding unless told
-  teapot demo                    Start a local practice app
-  teapot doctor                  Check the installation and say what is wrong
-  teapot encode                  Encode text as base64, URL, hex or HTML
-  teapot findings dismiss        Dismiss a finding with a reason; it stays dismissed when found again
-  teapot findings export         Export findings as JSON, SARIF or Markdown, with the approval header
-  teapot findings fix            Mark a finding fixed, with a reason: it was a problem and is not any more
-  teapot findings list           List findings, duplicates grouped, with counts by severity
-  teapot findings reopen         Open a fixed or dismissed finding again, with a reason
-  teapot findings repro          Print a finding's reproduction as teapot and curl commands; --verify resends it once
-  teapot findings show           Show one finding: where, how sure, its evidence flows and what to do next
-  teapot flows delete            Delete flows and the bodies only they hold
-  teapot flows diff              Compare two flows
-  teapot flows export            Export flows as HAR, curl, HTTPie or raw
-  teapot flows import            Import a HAR file as flows
-  teapot flows list              List captured flows
-  teapot flows minimise          Find the smallest request that still gets the same answer
-  teapot flows note              Set or clear a flow's note
-  teapot flows race              Send copies of a request at the same moment and group the answers
-  teapot flows replay            Send a captured request again
-  teapot flows show              Show one flow
-  teapot flows tag               Add or remove tags on flows
-  teapot flows tail              Stream flows as they finish
-  teapot flows values            List the distinct tags, sessions or hosts
-  teapot fuzz results            Show the rows of a fuzz run, sorted by any column
-  teapot fuzz start              Send variations of one recorded request and tabulate the answers
-  teapot fuzz status             Show a fuzz run's progress or result
-  teapot fuzz stop               Stop a running fuzz run and show how it ended
-  teapot guide                   Walk through a task, command by command
-  teapot hosts add               Pin a name to addresses
-  teapot hosts list              List pinned names
-  teapot hosts remove            Remove a pinned name
-  teapot hosts suggest           Suggest pins from the attached pass
-  teapot intercept off           Turn intercepting off
-  teapot intercept on            Turn intercepting on
-  teapot intercept queue drop    Drop a paused flow
-  teapot intercept queue list    List the paused flows
-  teapot intercept queue resume  Let a paused flow go on, edited or not
-  teapot intercept queue show    Read one paused flow
-  teapot intercept rules add     Pause flows that match a filter
-  teapot intercept rules list    List the intercept rules
-  teapot intercept rules remove  Delete an intercept rule
-  teapot intercept status        Is intercepting on
-  teapot jobs list               List jobs: what is running, what ended and how
-  teapot jobs lookup             Look up a referenced job and verify what Hallpass charged it
-  teapot jobs stop               Stop one job, or every job, and wait for it to end
-  teapot leads dismiss           Dismiss a lead, or a rule on one endpoint, or a rule everywhere
-  teapot leads list              List leads, ranked: what to look at next, with the command that follows it up
-  teapot leads promote           Promote a lead to a finding, with your note
-  teapot leads show              Show one lead: where, why it ranks, its flows and the command that follows it up
-  teapot leads status            Show cross-flow endpoint capacity and admission counters
-  teapot lua eval                Run a Lua chunk once in the running engine and print what it returns
-  teapot macros check            Check a macro against its recorded responses, sending nothing
-  teapot macros create           Write a macro from captured flows
-  teapot macros list             List the project's macros and whether each is verified
-  teapot macros record           Start recording a macro from the browser's requests
-  teapot macros remove           Delete a macro file
-  teapot macros run              Run a macro's steps in order as a session
-  teapot macros show             Show a macro: its steps, what each reads and substitutes, and its references
-  teapot macros stop             Stop recording and write the macro
-  teapot macros verify           Run a macro twice and confirm it still works the second time
-  teapot params list             List every parameter seen, with where it appears and sample values
-  teapot pass attach             Attach a hallpass pass to this project
-  teapot pass check              Ask whether the pass would allow a destination
-  teapot pass detach             Detach the pass from this project
-  teapot pass show               Show the attached pass and how teapot applies it
-  teapot projects backup         Copy the project, consistently, to a new directory
-  teapot projects init           Create a project in a directory
-  teapot projects list           List the projects on this machine
-  teapot projects remove         Delete the project's .teapot/ directory
-  teapot projects show           Show the project in use and its size
-  teapot projects verify         Check every reference and hash in the project
-  teapot proxy capture resume    Capture to the store again after capture failed
-  teapot proxy start             Run the engine headless; returns the running one if there is one
-  teapot proxy status            Show the running engine and its health counters
-  teapot proxy stop              Stop the running engine gracefully and wait until it is gone
-  teapot requests lookup         Look up a send by its reference
-  teapot requests send           Send a new request
-  teapot resume                  Lift a pass stop once the pass file is valid again
-  teapot rules add               Add a match-and-replace rule
-  teapot rules approve           Approve a map-local rule's file
-  teapot rules list              List the rules
-  teapot rules remove            Delete a rule
-  teapot rules revoke            Withdraw a map-local rule's approval
-  teapot rules toggle            Switch a rule off or on
-  teapot run                     Run a command with the proxy and CA variables set
-  teapot runs show               Show a run's current members and verified accounting
-  teapot scan start              Scan the endpoints of history with the active checks, within a budget
-  teapot scan status             Show a scan's progress or result
-  teapot scan stop               Stop a running scan and show what ran and what did not
-  teapot schema                  Print the JSON schema of a command's arguments and result
-  teapot scope add               Put a host, origin or pattern in scope
-  teapot scope clear             Empty the scope
-  teapot scope list              List the scope
-  teapot scope remove            Take an entry out of scope
-  teapot scope suggest           Offer what to put in scope, from recorded traffic and the pass
-  teapot scripts approvals       List the trusted digests of this project's scripts
-  teapot scripts check           Find syntax and API mistakes in scripts without running them
-  teapot scripts list            List the scripts, where they are from, and whether they run
-  teapot scripts new             Write a commented script template: a hook, a command, a check or a lead rule
-  teapot scripts reload          Find the scripts again and load the new revisions
-  teapot scripts run             Run a Lua file once in the running engine and print what it returns
-  teapot scripts trust           Trust project scripts at their current digest
-  teapot scripts untrust         Withdraw the trust of project scripts
-  teapot sessions capture        Capture a login as a session and its login macro
-  teapot sessions check          Check whether a session is still logged in, and propose its logged-out rule
-  teapot sessions create         Create a session: a named identity to send requests as
-  teapot sessions list           List the sessions
-  teapot sessions remove         Remove a session and its secrets
-  teapot sessions resume         Make a paused session active again
-  teapot sessions set            Change a session's origins, login or rule
-  teapot sessions show           Show one session
-  teapot sessions use            Set the project's default session
-  teapot sitemap show            Show the site map as a tree: hosts, paths, methods and what was seen at each
-  teapot stop                    Halt every job and all traffic teapot originates, now
-  teapot version                 Show the version and build details for bug reports
+  teapot authz compare              Replay captured requests as other sessions and classify each answer
+  teapot authz matrix               Show the stored authorization results as a grid of endpoints by session, surprising cells marked
+  teapot browser                    Launch a browser that uses the proxy and trusts the CA
+  teapot ca export                  Export the CA certificate (and, level 3, its key)
+  teapot ca install                 Print the steps that make browsers and the system trust the CA
+  teapot ca regenerate              Replace the CA with a new one (distrusts the old root)
+  teapot ca show                    Show the CA: subject, fingerprints, validity and files
+  teapot checks list                List the passive and active checks, where each comes from, and which one runs
+  teapot checks show                Show one check: what it reports, where it is registered, and what it replaced
+  teapot clearances drop            Drop a browser clearance for one exact host
+  teapot clients attach             Register as an attached TUI for as long as this request runs
+  teapot clients list               List the attached TUIs and what each has selected
+  teapot clients select             Publish an attached client's selection, for @sel
+  teapot commands list              List the commands the running engine's scripts define (t.command)
+  teapot config get                 Show one setting
+  teapot config keys                List every config key with its type, default, range and when it takes effect
+  teapot config list                List the settings in config.toml
+  teapot config path                Show where config.toml is
+  teapot config reload              Check config.toml after an edit
+  teapot config set                 Set one setting in config.toml
+  teapot config unset               Remove one setting from config.toml
+  teapot crawl start                Crawl a site in scope as a session, within a budget
+  teapot crawl status               Show a crawl's progress or result
+  teapot crawl stop                 Stop a running crawl and show how it ended
+  teapot decode                     Decode text, detecting the encoding unless told
+  teapot demo                       Start a local practice app
+  teapot doctor                     Check the installation and say what is wrong
+  teapot encode                     Encode text as base64, URL, hex or HTML
+  teapot findings dismiss           Dismiss a finding with a reason; it stays dismissed when found again
+  teapot findings export            Export findings as JSON, SARIF or Markdown, with the approval header
+  teapot findings fix               Mark a finding fixed, with a reason: it was a problem and is not any more
+  teapot findings list              List findings, duplicates grouped, with counts by severity
+  teapot findings reopen            Open a fixed or dismissed finding again, with a reason
+  teapot findings repro             Print a finding's reproduction as teapot and curl commands; --verify resends it once
+  teapot findings show              Show one finding: where, how sure, its evidence flows and what to do next
+  teapot flows delete               Delete flows and the bodies only they hold
+  teapot flows diff                 Compare two flows
+  teapot flows export               Export flows as HAR, curl, HTTPie or raw
+  teapot flows import               Import a HAR file as flows
+  teapot flows list                 List captured flows
+  teapot flows minimise             Find the smallest request that still gets the same answer
+  teapot flows note                 Set or clear a flow's note
+  teapot flows race                 Send copies of a request at the same moment and group the answers
+  teapot flows replay               Send a captured request again
+  teapot flows show                 Show one flow
+  teapot flows tag                  Add or remove tags on flows
+  teapot flows tail                 Stream flows as they finish
+  teapot flows values               List the distinct tags, sessions or hosts
+  teapot flows ws list              List the messages captured on a WebSocket flow
+  teapot flows ws send              Inject a message into a live WebSocket flow
+  teapot flows ws show              Show one captured WebSocket message
+  teapot fuzz results               Show the rows of a fuzz run, sorted by any column
+  teapot fuzz start                 Send variations of one recorded request and tabulate the answers
+  teapot fuzz status                Show a fuzz run's progress or result
+  teapot fuzz stop                  Stop a running fuzz run and show how it ended
+  teapot guide                      Walk through a task, command by command
+  teapot hosts add                  Pin a name to addresses
+  teapot hosts list                 List pinned names
+  teapot hosts remove               Remove a pinned name
+  teapot hosts suggest              Suggest pins from the attached pass
+  teapot intercept off              Turn intercepting off
+  teapot intercept on               Turn intercepting on
+  teapot intercept queue drop       Drop a paused flow
+  teapot intercept queue list       List the paused flows
+  teapot intercept queue resume     Let a paused flow go on, edited or not
+  teapot intercept queue show       Read one paused flow
+  teapot intercept rules add        Pause flows that match a filter
+  teapot intercept rules list       List the intercept rules
+  teapot intercept rules remove     Delete an intercept rule
+  teapot intercept status           Is intercepting on
+  teapot intercept ws drop          Drop a paused WebSocket message
+  teapot intercept ws edit          Edit and forward a paused WebSocket message
+  teapot intercept ws forward       Forward a paused WebSocket message
+  teapot intercept ws queue list    List paused WebSocket messages
+  teapot intercept ws queue show    Show one paused WebSocket message
+  teapot intercept ws rules add     Pause matching WebSocket messages
+  teapot intercept ws rules list    List WebSocket intercept rules
+  teapot intercept ws rules remove  Delete a WebSocket intercept rule
+  teapot jobs list                  List jobs: what is running, what ended and how
+  teapot jobs lookup                Look up a referenced job and verify what Hallpass charged it
+  teapot jobs stop                  Stop one job, or every job, and wait for it to end
+  teapot leads dismiss              Dismiss a lead, or a rule on one endpoint, or a rule everywhere
+  teapot leads list                 List leads, ranked: what to look at next, with the command that follows it up
+  teapot leads promote              Promote a lead to a finding, with your note
+  teapot leads show                 Show one lead: where, why it ranks, its flows and the command that follows it up
+  teapot leads status               Show cross-flow endpoint capacity and admission counters
+  teapot lua eval                   Run a Lua chunk once in the running engine and print what it returns
+  teapot macros check               Check a macro against its recorded responses, sending nothing
+  teapot macros create              Write a macro from captured flows
+  teapot macros list                List the project's macros and whether each is verified
+  teapot macros record              Start recording a macro from the browser's requests
+  teapot macros remove              Delete a macro file
+  teapot macros run                 Run a macro's steps in order as a session
+  teapot macros show                Show a macro: its steps, what each reads and substitutes, and its references
+  teapot macros stop                Stop recording and write the macro
+  teapot macros verify              Run a macro twice and confirm it still works the second time
+  teapot params list                List every parameter seen, with where it appears and sample values
+  teapot pass attach                Attach a hallpass pass to this project
+  teapot pass check                 Ask whether the pass would allow a destination
+  teapot pass detach                Detach the pass from this project
+  teapot pass show                  Show the attached pass and how teapot applies it
+  teapot projects backup            Copy the project, consistently, to a new directory
+  teapot projects init              Create a project in a directory
+  teapot projects list              List the projects on this machine
+  teapot projects remove            Delete the project's .teapot/ directory
+  teapot projects show              Show the project in use and its size
+  teapot projects verify            Check every reference and hash in the project
+  teapot proxy capture resume       Capture to the store again after capture failed
+  teapot proxy start                Run the engine headless; returns the running one if there is one
+  teapot proxy status               Show the running engine and its health counters
+  teapot proxy stop                 Stop the running engine gracefully and wait until it is gone
+  teapot requests lookup            Look up a send by its reference
+  teapot requests send              Send a new request
+  teapot resume                     Lift a pass stop once the pass file is valid again
+  teapot rules add                  Add a match-and-replace rule
+  teapot rules approve              Approve a map-local rule's file
+  teapot rules list                 List the rules
+  teapot rules remove               Delete a rule
+  teapot rules revoke               Withdraw a map-local rule's approval
+  teapot rules toggle               Switch a rule off or on
+  teapot run                        Run a command with the proxy and CA variables set
+  teapot runs show                  Show a run's current members and verified accounting
+  teapot scan start                 Scan the endpoints of history with the active checks, within a budget
+  teapot scan status                Show a scan's progress or result
+  teapot scan stop                  Stop a running scan and show what ran and what did not
+  teapot schema                     Print the JSON schema of a command's arguments and result
+  teapot scope add                  Put a host, origin or pattern in scope
+  teapot scope clear                Empty the scope
+  teapot scope list                 List the scope
+  teapot scope remove               Take an entry out of scope
+  teapot scope suggest              Offer what to put in scope, from recorded traffic and the pass
+  teapot scripts approvals          List the trusted digests of this project's scripts
+  teapot scripts check              Find syntax and API mistakes in scripts without running them
+  teapot scripts list               List the scripts, where they are from, and whether they run
+  teapot scripts new                Write a commented script template: a hook, a command, a check or a lead rule
+  teapot scripts reload             Find the scripts again and load the new revisions
+  teapot scripts run                Run a Lua file once in the running engine and print what it returns
+  teapot scripts trust              Trust project scripts at their current digest
+  teapot scripts untrust            Withdraw the trust of project scripts
+  teapot sessions capture           Capture a login as a session and its login macro
+  teapot sessions check             Check whether a session is still logged in, and propose its logged-out rule
+  teapot sessions create            Create a session: a named identity to send requests as
+  teapot sessions list              List the sessions
+  teapot sessions remove            Remove a session and its secrets
+  teapot sessions resume            Make a paused session active again
+  teapot sessions set               Change a session's origins, login or rule
+  teapot sessions show              Show one session
+  teapot sessions use               Set the project's default session
+  teapot sitemap show               Show the site map as a tree: hosts, paths, methods and what was seen at each
+  teapot stop                       Halt every job and all traffic teapot originates, now
+  teapot version                    Show the version and build details for bug reports

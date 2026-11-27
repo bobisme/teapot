@@ -122,6 +122,17 @@ pub trait Handler<C>: Command {
         args: Self::Args,
     ) -> impl Future<Output = Result<Reply<Self::Output>, CommandError>> + Send;
 
+    /// Runs with the transport's invocation metadata. The
+    /// registry calls this only after its confirmation gate has succeeded.
+    /// Most handlers do not need caller identity and use the default.
+    fn run_with_request<'a>(
+        ctx: &'a C,
+        args: Self::Args,
+        _request: &'a super::Request,
+    ) -> impl Future<Output = Result<Reply<Self::Output>, CommandError>> + Send + 'a {
+        Self::run(ctx, args)
+    }
+
     /// What the confirmation of these arguments should tell the person
     /// besides the command's name (bn-1ocx: `macros verify` names the
     /// state-changing steps and says the macro "will run 2 times"). Asked

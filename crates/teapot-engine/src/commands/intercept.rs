@@ -75,7 +75,7 @@ const WAIT_TICK: Duration = Duration::from_millis(25);
 
 /// What `intercept` handlers need beyond [`ProjectCtx`]: the engine's
 /// intercept handle, when one runs.
-trait InterceptCtx: ProjectCtx {
+pub(super) trait InterceptCtx: ProjectCtx {
     /// The running engine's intercept handle; `None` offline.
     fn live(&self) -> Option<&Intercept> {
         None
@@ -130,7 +130,7 @@ fn safe(text: &str) -> String {
     display_safe(text).into_owned()
 }
 
-fn changing() -> MutexGuard<'static, ()> {
+pub(super) fn changing() -> MutexGuard<'static, ()> {
     CHANGING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -161,7 +161,7 @@ fn engine_not_running(what: &str) -> CommandError {
 // ---- Rules and the switch --------------------------------------------------------
 
 /// The section for editing: the project must exist.
-fn load(ctx: &impl ProjectCtx) -> Result<(Config, Section), CommandError> {
+pub(super) fn load(ctx: &impl ProjectCtx) -> Result<(Config, Section), CommandError> {
     let path = existing(ctx)?.config_path();
     let config = Config::load_with(&path, SECTIONS).map_err(|e| config_error(&e))?;
     let section = config.section::<Section>().map_err(|e| config_error(&e))?;
@@ -169,14 +169,14 @@ fn load(ctx: &impl ProjectCtx) -> Result<(Config, Section), CommandError> {
 }
 
 /// The section for a read: a project with no file has the default.
-fn read(ctx: &impl ProjectCtx) -> Result<Section, CommandError> {
+pub(super) fn read(ctx: &impl ProjectCtx) -> Result<Section, CommandError> {
     let path = located(ctx)?.dir.config_path();
     let config = Config::load_with(&path, SECTIONS).map_err(|e| config_error(&e))?;
     config.section::<Section>().map_err(|e| config_error(&e))
 }
 
 /// Saves `section` and puts it in force in a running engine.
-fn commit(
+pub(super) fn commit(
     ctx: &impl InterceptCtx,
     config: &mut Config,
     section: &Section,
@@ -232,7 +232,7 @@ fn change(what: &str, rule: InterceptRuleRow) -> InterceptRuleChange {
 }
 
 /// A filter as stored: `None` for none (`-`, empty, `in:scope`).
-fn stored_filter(given: &str) -> Option<String> {
+pub(super) fn stored_filter(given: &str) -> Option<String> {
     let given = given.trim();
     (!(given.is_empty() || given == "-" || given == IMPLICIT_FILTER)).then(|| given.to_owned())
 }

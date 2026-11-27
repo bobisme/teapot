@@ -1118,6 +1118,94 @@ expression: pretty(&listing)
       "summary": "Drop a browser clearance for one exact host"
     },
     {
+      "command": "flows ws list",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "flows.ws.list",
+      "streaming": false,
+      "summary": "List the messages captured on a WebSocket flow"
+    },
+    {
+      "command": "flows ws show",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "flows.ws.show",
+      "streaming": false,
+      "summary": "Show one captured WebSocket message"
+    },
+    {
+      "command": "flows ws send",
+      "destructive": 2,
+      "effect": "mutating",
+      "name": "flows.ws.send",
+      "streaming": false,
+      "summary": "Inject a message into a live WebSocket flow"
+    },
+    {
+      "command": "intercept ws rules add",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "intercept.ws.rules.add",
+      "streaming": false,
+      "summary": "Pause matching WebSocket messages"
+    },
+    {
+      "command": "intercept ws rules list",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "intercept.ws.rules.list",
+      "streaming": false,
+      "summary": "List WebSocket intercept rules"
+    },
+    {
+      "command": "intercept ws rules remove",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "intercept.ws.rules.remove",
+      "streaming": false,
+      "summary": "Delete a WebSocket intercept rule"
+    },
+    {
+      "command": "intercept ws queue list",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "intercept.ws.queue.list",
+      "streaming": false,
+      "summary": "List paused WebSocket messages"
+    },
+    {
+      "command": "intercept ws queue show",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "intercept.ws.queue.show",
+      "streaming": false,
+      "summary": "Show one paused WebSocket message"
+    },
+    {
+      "command": "intercept ws forward",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "intercept.ws.forward",
+      "streaming": false,
+      "summary": "Forward a paused WebSocket message"
+    },
+    {
+      "command": "intercept ws drop",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "intercept.ws.drop",
+      "streaming": false,
+      "summary": "Drop a paused WebSocket message"
+    },
+    {
+      "command": "intercept ws edit",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "intercept.ws.edit",
+      "streaming": false,
+      "summary": "Edit and forward a paused WebSocket message"
+    },
+    {
       "command": "demo",
       "destructive": 1,
       "effect": "mutating",

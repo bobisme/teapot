@@ -331,6 +331,60 @@ fn invoke(r: &Registry<Ctx>, req: &Request) -> Result<Envelope, CommandError> {
     block_on(r.invoke(&Ctx::default(), req, &mut NoItems))
 }
 
+struct CallerMetadata;
+
+impl Command for CallerMetadata {
+    type Args = NoArgs;
+    type Output = String;
+    const SPEC: CommandSpec =
+        CommandSpec::new("caller.metadata", "Inspect caller metadata", "caller")
+            .destructive(Destructive::Confirm)
+            .examples(&[Example::new("Inspect", "teapot caller metadata --yes")])
+            .workflow(&[Example::new(
+                "Inspect",
+                "teapot caller metadata --yes --json",
+            )]);
+}
+
+impl Handler<Ctx> for CallerMetadata {
+    async fn run(_: &Ctx, _: NoArgs) -> Result<Reply<String>, CommandError> {
+        Err(CommandError::system(
+            "missing-context",
+            "request metadata required",
+        ))
+    }
+
+    async fn run_with_request<'a>(
+        _: &'a Ctx,
+        _: NoArgs,
+        request: &'a Request,
+    ) -> Result<Reply<String>, CommandError> {
+        Ok(Reply::new(format!(
+            "{:?}:{:?}:{}",
+            request.client.kind,
+            request.confirmation,
+            request.client.id.as_deref().unwrap_or("")
+        )))
+    }
+}
+
+#[test]
+fn handler_receives_the_specific_confirmed_request() {
+    let mut r = Registry::new();
+    r.register::<CallerMetadata>().expect("register");
+    let mut req = request("caller.metadata", json!({}));
+    req.client = Client {
+        kind: ClientKind::Socket,
+        id: Some("connection-1".to_owned()),
+    };
+    assert_eq!(exit_of(&r, &req), 1, "confirmation must run first");
+    req.confirmation = Confirmation::Yes;
+    assert_eq!(
+        invoke(&r, &req).expect("runs").value,
+        json!("Socket:Yes:connection-1")
+    );
+}
+
 fn exit_of(r: &Registry<Ctx>, req: &Request) -> u8 {
     match invoke(r, req) {
         Ok(envelope) => envelope.exit.code(),

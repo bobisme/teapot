@@ -384,12 +384,12 @@ pub struct PausedWebSocket {
 }
 
 /// Final operator decision for one paused WebSocket message.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum WebSocketDecision {
     /// Send the post-Lua message unchanged.
     Forward,
     /// Send this payload with the same opcode.
-    Edit(Vec<u8>),
+    Edit(Vec<u8>, Option<crate::stop::Ticket>),
     /// Send no data frame for the message.
     Drop,
 }
@@ -420,6 +420,9 @@ pub enum WebSocketQueueError {
     /// No WebSocket message has this queue number.
     #[error("no paused WebSocket message {0} in the intercept queue")]
     NotHeld(HoldId),
+    /// Stop won before the edit was released; the message remains held.
+    #[error("{}", .0.error())]
+    Interrupted(crate::stop::Interruption),
 }
 
 /// An edited request to send instead of the paused one.
@@ -971,6 +974,9 @@ impl InterceptQueue {
         decision: WebSocketDecision,
     ) -> Result<(), WebSocketQueueError> {
         let mut state = lock(&self.inner.state);
+        if let WebSocketDecision::Edit(_, Some(ticket)) = &decision {
+            ticket.check().map_err(WebSocketQueueError::Interrupted)?;
+        }
         let entry = state
             .remove_websocket(id)
             .ok_or(WebSocketQueueError::NotHeld(id))?;
@@ -1004,13 +1010,13 @@ impl InterceptQueue {
                 released += 1;
             }
         }
-        let ws = if forward {
-            WebSocketDecision::Forward
-        } else {
-            WebSocketDecision::Drop
-        };
         while let Some(id) = self.first_websocket() {
-            if self.resume_websocket(id, ws.clone()).is_ok() {
+            let ws = if forward {
+                WebSocketDecision::Forward
+            } else {
+                WebSocketDecision::Drop
+            };
+            if self.resume_websocket(id, ws).is_ok() {
                 released += 1;
             }
         }

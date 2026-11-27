@@ -156,7 +156,8 @@ impl Request {
 type Parsed = Box<dyn Any + Send>;
 type RunFuture<'a> = Pin<Box<dyn Future<Output = Result<Envelope, CommandError>> + Send + 'a>>;
 type ParseFn = fn(Value) -> Result<(Parsed, Destructive, Effect), serde_json::Error>;
-type RunFn<C> = for<'a> fn(&'a C, Parsed, &'a mut (dyn ItemSink + Send)) -> RunFuture<'a>;
+type RunFn<C> =
+    for<'a> fn(&'a C, Parsed, &'a Request, &'a mut (dyn ItemSink + Send)) -> RunFuture<'a>;
 
 /// The advice type of a command's own confirmation text (bn-1ocx).
 pub const WILL_DO: &str = "will-do";
@@ -390,7 +391,7 @@ impl<C: Sync + 'static> Registry<C> {
             .try_for_each(|m| m.before(&invocation));
         let mut unfinished = Unfinished::new(&self.middleware, invocation);
         let result = match before.and_then(|()| confirm(&entry.info, destructive, request)) {
-            Ok(()) => (entry.run)(ctx, parsed, items).await,
+            Ok(()) => (entry.run)(ctx, parsed, request, items).await,
             Err(e) if e.reason() == reason::CONFIRMATION_REQUIRED => {
                 Err(explain(e, (entry.detail)(ctx, &parsed)))
             }
@@ -749,17 +750,19 @@ fn finish<K: Command>(reply: Reply<K::Output>) -> Result<Envelope, CommandError>
 fn run<'a, C: Sync + 'static, K: Handler<C>>(
     ctx: &'a C,
     parsed: Parsed,
+    request: &'a Request,
     _items: &'a mut (dyn ItemSink + Send),
 ) -> RunFuture<'a> {
     Box::pin(async move {
         let args = downcast::<K>(parsed)?;
-        finish::<K>(K::run(ctx, args).await?)
+        finish::<K>(K::run_with_request(ctx, args, request).await?)
     })
 }
 
 fn run_streaming<'a, C: Sync + 'static, K: StreamHandler<C>>(
     ctx: &'a C,
     parsed: Parsed,
+    _request: &'a Request,
     items: &'a mut (dyn ItemSink + Send),
 ) -> RunFuture<'a> {
     Box::pin(async move {

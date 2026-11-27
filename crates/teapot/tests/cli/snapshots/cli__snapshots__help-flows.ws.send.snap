@@ -1,0 +1,59 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Inject a message into a live WebSocket flow
+
+Usage: teapot flows ws send [OPTIONS] --to <server|client> <FLOW>
+
+Arguments:
+  <FLOW>  Live WebSocket flow id, or a selector such as `@last`.
+
+Options:
+      --file <FILE>         Read one binary message from this file.
+      --text <TEXT>         Send one UTF-8 text message.
+      --to <server|client>  Peer that receives the injected message. [possible values: server, client]
+  -h, --help                Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Injects one complete text or binary message into an existing live WebSocket connection; it never opens a connection. Server-bound injection is originated traffic: current scope, pass, exact connected address, stop state and one request unit are checked before enqueue. It is level 2 and needs `--yes` off a terminal. Client-bound injection spends no request unit. `--dry-run` validates arguments and live-flow identity but sends nothing.
+
+Examples:
+  # Preview a server-bound message
+  teapot flows ws send @last --text ping --to server --dry-run
+
+  # Send confirmed text
+  teapot flows ws send 42 --text ping --to server --yes
+
+  # Send a binary file to the client
+  teapot flows ws send 42 --file reply.bin --to client
+
+Agent workflow:
+  # Find the live connection
+  teapot flows ws list @last --json
+
+  # Check without sending
+  teapot flows ws send @last --text ping --to server --dry-run --json
+
+  # Send after checking
+  teapot flows ws send @last --text ping --to server --yes --json
+
+Changes state; needs a running engine.
+Destructive (level 2): confirm with --yes when not at a terminal.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

@@ -311,6 +311,12 @@ pub enum WebSocketEditError {
     /// toward the server.
     #[error("the WebSocket destination is unknown; the message stays paused")]
     NoDestination,
+    /// Originated edits are refused while stop admission is closed.
+    #[error(transparent)]
+    Stopped(#[from] crate::stop::StopRefused),
+    /// The handle was not bound to its engine's stop controller.
+    #[error("the WebSocket edit stop controller is unavailable")]
+    StopUnavailable,
 }
 
 impl Intercept {
@@ -352,7 +358,7 @@ impl Intercept {
         if held.snapshot.opcode == WsOpcode::Text && std::str::from_utf8(&payload).is_err() {
             return Err(WebSocketEditError::InvalidUtf8);
         }
-        if held.snapshot.direction == WsDirection::ClientToServer {
+        let ticket = if held.snapshot.direction == WsDirection::ClientToServer {
             let guard = held
                 .snapshot
                 .edit_guard
@@ -365,9 +371,16 @@ impl Intercept {
                 &guard.destination,
             )
             .map_err(|refusal| WebSocketEditError::Refused(Box::new(refusal)))?;
-        }
+            let stop = self.stop.get().ok_or(WebSocketEditError::StopUnavailable)?;
+            Some(stop.admit(crate::stop::Work::new(
+                crate::stop::WorkKind::InterceptResume,
+                "an intercepted WebSocket message resumed with edits",
+            ))?)
+        } else {
+            None
+        };
         self.queue()
-            .resume_websocket(id, WebSocketDecision::Edit(payload))?;
+            .resume_websocket(id, WebSocketDecision::Edit(payload, ticket))?;
         Ok(())
     }
 }

@@ -3,9 +3,8 @@
 //! Each command owner registers its own surface under its slot. The shared
 //! CLI snapshot checks consume these rows alongside the M5 surfaces.
 //!
-//! The SOCKS, bot-protection and demo walks remain for bn-28pg. WebSocket
-//! and HTTP/2 replay surfaces are approval-held (bn-2je8, bn-hty8), and
-//! bn-33km is unfinished; none are covered by this partial slice.
+//! The SOCKS, bot-protection and demo walks remain for bn-28pg. HTTP/2 replay
+//! remains approval-held (bn-hty8), and bn-33km is unfinished.
 
 pub use crate::m5_surface::Surface;
 
@@ -15,6 +14,7 @@ pub const SURFACES: &[&Surface] = &[
     // bn-2m4t: clearance revocation.
     CLEARANCES,
     // bn-2je8: WebSocket commands (`m6_websocket.rs`).
+    &crate::m6_websocket::SURFACE,
     // bn-3pxi: Demo (`m6_demo.rs`).
     &crate::m6_demo::SURFACE,
     // bn-lc16: SOCKS tool options (`m6_socks.rs`).
@@ -37,6 +37,17 @@ const CLEARANCES: &Surface = &Surface {
 // A new declaration in the M6 slot must be mapped and given a surface.
 const M6_DECLARATIONS: &[(&str, &str)] = &[
     ("clearances::ClearancesDrop", "clearances.drop"),
+    ("flows_ws::FlowsWsList", "flows.ws.list"),
+    ("flows_ws::FlowsWsShow", "flows.ws.show"),
+    ("flows_ws::FlowsWsSend", "flows.ws.send"),
+    ("intercept_ws::WsRulesAdd", "intercept.ws.rules.add"),
+    ("intercept_ws::WsRulesList", "intercept.ws.rules.list"),
+    ("intercept_ws::WsRulesRemove", "intercept.ws.rules.remove"),
+    ("intercept_ws::WsQueueList", "intercept.ws.queue.list"),
+    ("intercept_ws::WsQueueShow", "intercept.ws.queue.show"),
+    ("intercept_ws::WsForward", "intercept.ws.forward"),
+    ("intercept_ws::WsDrop", "intercept.ws.drop"),
+    ("intercept_ws::WsEdit", "intercept.ws.edit"),
     ("demo::Demo", "demo"),
 ];
 

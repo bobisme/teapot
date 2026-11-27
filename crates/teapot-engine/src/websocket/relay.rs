@@ -218,6 +218,50 @@ struct FailedInjection {
     interruption: crate::stop::Interruption,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ReplacementRange {
+    payload_start: usize,
+    payload_end: usize,
+}
+
+#[derive(Debug)]
+struct ActiveEdit {
+    message: WsMessage,
+    payload_start: usize,
+    payload_end: usize,
+    payload_written: usize,
+}
+
+impl ActiveEdit {
+    const fn new(message: WsMessage, range: ReplacementRange) -> Self {
+        Self {
+            message,
+            payload_start: range.payload_start,
+            payload_end: range.payload_end,
+            payload_written: 0,
+        }
+    }
+
+    fn wrote(&mut self, from: usize, to: usize) {
+        let start = from.max(self.payload_start);
+        let end = to.min(self.payload_end);
+        self.payload_written += end.saturating_sub(start);
+    }
+
+    fn interrupted(mut self) -> WsMessage {
+        let payload = message_payload(&self.message).unwrap_or_default();
+        let sent = self.payload_written.min(payload.len());
+        self.message.payload = Body {
+            captured_len: sent as u64,
+            content: BodyRef::Bytes(WireBytes(payload[..sent].to_vec())),
+            observed_len: Some(sent as u64),
+            completeness: Completeness::Interrupted,
+            delivery: Delivery::Streamed { from: 0 },
+        };
+        self.message
+    }
+}
+
 #[derive(Clone, Copy)]
 struct HoldPolicy<'a> {
     limit: Option<u64>,
@@ -292,6 +336,14 @@ struct Pump {
     pending: Option<PendingMessage>,
     decided: Option<DecidedMessage>,
     deliveries: Vec<crate::intercept::queue::FlowGuard>,
+    /// Retained through the edited output and its flush so a stop can cut it.
+    edit_ticket: Option<crate::stop::Ticket>,
+    /// An operator edit is evidence only after its replacement write and
+    /// flush settle. Until then this tracks the payload prefix that actually
+    /// crossed the writer.
+    active_edit: Option<ActiveEdit>,
+    completed_edits: Vec<WsMessage>,
+    failed_edits: Vec<WsMessage>,
     /// bn-cad7: one whole operator-created message, written only at a
     /// direction-local message boundary.
     injection: Option<ActiveInjection>,
@@ -336,6 +388,10 @@ impl Pump {
             pending: None,
             decided: None,
             deliveries: Vec::new(),
+            edit_ticket: None,
+            active_edit: None,
+            completed_edits: Vec::new(),
+            failed_edits: Vec::new(),
             injection: None,
             injected: Vec::new(),
             failed_injections: Vec::new(),
@@ -359,7 +415,12 @@ impl Pump {
     /// bn-2nel: true when the recorder must look at this direction before it
     /// reads more: messages found, frames to place, or held bytes to let go.
     fn needs_drain(&self) -> bool {
-        if !self.injected.is_empty() || !self.failed_injections.is_empty() {
+        if self.injection_end.is_some()
+            || !self.injected.is_empty()
+            || !self.failed_injections.is_empty()
+            || !self.completed_edits.is_empty()
+            || !self.failed_edits.is_empty()
+        {
             return true;
         }
         if self.decided.is_some() {
@@ -405,6 +466,13 @@ impl Pump {
         debug_assert_eq!(queued.direction, self.direction);
         debug_assert!(self.injection_boundary());
         self.injection = Some(ActiveInjection { queued, written: 0 });
+    }
+
+    fn fail_active_edit(&mut self) {
+        self.edit_ticket = None;
+        if let Some(edit) = self.active_edit.take() {
+            self.failed_edits.push(edit.interrupted());
+        }
     }
 
     /// The stream ended or failed: an open message is captured as
@@ -510,23 +578,41 @@ impl Pump {
             if self.done {
                 return Poll::Ready(Ok(()));
             }
+            if let Some(ticket) = &self.edit_ticket {
+                let mut interrupted = ticket.interrupted(cx);
+                if let Poll::Ready(interruption) = Pin::new(&mut interrupted).poll(task) {
+                    self.fail_active_edit();
+                    self.injection_end = Some(interruption.reason);
+                    return Poll::Pending;
+                }
+            }
             // bn-cad7: injected bytes are a distinct write so their ticket
             // is checked and counted on every partial write. Nothing else on
             // this direction can interleave with the frame.
             if let Some(active) = &mut self.injection {
                 if let Some(interruption) = active.queued.poll_interruption(cx, task) {
-                    let mut active = self.injection.take().expect("active injection");
-                    active.queued.answer_refused(cx, interruption.clone());
-                    if active.written == 0 {
-                        continue;
+                    let active = self.injection.take().expect("active injection");
+                    if active.written != 0 {
+                        self.injection_end = Some(interruption.reason);
                     }
-                    self.injection_end = Some(interruption.reason);
                     self.failed_injections.push(FailedInjection {
                         queued: active.queued,
                         written: active.written,
                         interruption,
                     });
                     return Poll::Pending;
+                }
+                if active.written == active.queued.wire.len() {
+                    match Pin::new(&mut *to).poll_flush(task) {
+                        Poll::Ready(Ok(())) => {
+                            self.flush = false;
+                            let active = self.injection.take().expect("active injection");
+                            self.injected.push(active.queued);
+                            return Poll::Pending;
+                        }
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err((Side::To, e))),
+                        Poll::Pending => return Poll::Pending,
+                    }
                 }
                 match Pin::new(&mut *to).poll_write(task, &active.queued.wire[active.written..]) {
                     Poll::Ready(Ok(0)) => {
@@ -541,11 +627,6 @@ impl Pump {
                         self.moved += n as u64;
                         self.flush = true;
                         *progressed = true;
-                        if active.written == active.queued.wire.len() {
-                            let active = self.injection.take().expect("active injection");
-                            self.injected.push(active.queued);
-                            return Poll::Pending;
-                        }
                         continue;
                     }
                     Poll::Ready(Err(e)) => return Poll::Ready(Err((Side::To, e))),
@@ -556,9 +637,16 @@ impl Pump {
             if self.out_at < self.out.len() {
                 match Pin::new(&mut *to).poll_write(task, &self.out[self.out_at..]) {
                     Poll::Ready(Ok(0)) => {
+                        self.fail_active_edit();
                         return Poll::Ready(Err((Side::To, io::ErrorKind::WriteZero.into())));
                     }
                     Poll::Ready(Ok(n)) => {
+                        if let Some(ticket) = &self.edit_ticket {
+                            ticket.sent(n as u64);
+                        }
+                        if let Some(edit) = &mut self.active_edit {
+                            edit.wrote(self.out_at, self.out_at + n);
+                        }
                         self.out_at += n;
                         self.moved += n as u64;
                         self.flush = true;
@@ -569,13 +657,17 @@ impl Pump {
                         }
                         continue;
                     }
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err((Side::To, e))),
+                    Poll::Ready(Err(e)) => {
+                        self.fail_active_edit();
+                        return Poll::Ready(Err((Side::To, e)));
+                    }
                     Poll::Pending => return Poll::Pending,
                 }
             }
             if self.written < self.filled {
                 match Pin::new(&mut *to).poll_write(task, &self.buf[self.written..self.filled]) {
                     Poll::Ready(Ok(0)) => {
+                        self.fail_active_edit();
                         return Poll::Ready(Err((Side::To, io::ErrorKind::WriteZero.into())));
                     }
                     Poll::Ready(Ok(n)) => {
@@ -584,7 +676,10 @@ impl Pump {
                         *progressed = true;
                         continue;
                     }
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err((Side::To, e))),
+                    Poll::Ready(Err(e)) => {
+                        self.fail_active_edit();
+                        return Poll::Ready(Err((Side::To, e)));
+                    }
                     Poll::Pending => return Poll::Pending,
                 }
             }
@@ -593,8 +688,15 @@ impl Pump {
                     Poll::Ready(Ok(())) => {
                         self.flush = false;
                         self.deliveries.clear();
+                        self.edit_ticket = None;
+                        if let Some(edit) = self.active_edit.take() {
+                            self.completed_edits.push(edit.message);
+                        }
                     }
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err((Side::To, e))),
+                    Poll::Ready(Err(e)) => {
+                        self.fail_active_edit();
+                        return Poll::Ready(Err((Side::To, e)));
+                    }
                     Poll::Pending => return Poll::Pending,
                 }
             }
@@ -835,6 +937,15 @@ where
             break end;
         }
     };
+    // Every relay exit settles operator-edit evidence. A terminal event can
+    // arrive before either pump is polled again (revocation/cancellation), or
+    // from the opposite pump, after this direction already moved a prefix.
+    // Preserve that exact prefix even on cancellation; otherwise a visible
+    // replacement could disappear from durable history altogether.
+    up.fail_active_edit();
+    down.fail_active_edit();
+    rec.record_edits(&mut up).await;
+    rec.record_edits(&mut down).await;
     // Whatever was open when the relay ended is captured as interrupted.
     up.finish_observer();
     down.finish_observer();
@@ -946,10 +1057,22 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
             .await;
     }
 
+    async fn record_edits(&mut self, pump: &mut Pump) {
+        for message in std::mem::take(&mut pump.failed_edits) {
+            self.record(CaptureEvent::WebSocket(Box::new(message)))
+                .await;
+        }
+        for message in std::mem::take(&mut pump.completed_edits) {
+            self.record(CaptureEvent::WebSocket(Box::new(message)))
+                .await;
+        }
+    }
+
     /// Records everything `pump` found, in order; with a hold, runs the
     /// hooks of each whole data message and releases what goes on (module
     /// docs).
     async fn drain(&mut self, pump: &mut Pump) {
+        self.record_edits(pump).await;
         for failed in std::mem::take(&mut pump.failed_injections) {
             self.record_failed_injection(failed).await;
         }
@@ -967,8 +1090,10 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
             {
                 pump.deliveries.push(delivery);
             }
-            self.record(CaptureEvent::WebSocket(Box::new(message)))
-                .await;
+            if let Some(message) = message {
+                self.record(CaptureEvent::WebSocket(Box::new(message)))
+                    .await;
+            }
         }
         if pump.pending.is_some() {
             return;
@@ -1117,11 +1242,11 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
                     controls_released: false,
                     intercepted: false,
                 };
-                return Some(Self::apply_decision(
+                return Self::apply_decision(
                     pump,
                     held,
                     crate::intercept::queue::WebSocketDecision::Drop,
-                ));
+                );
             }
         };
         let candidate = sent_message(&message, &post_hook.payload, post_hook.edited);
@@ -1156,11 +1281,11 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
             Some(Err(crate::intercept::queue::WebSocketHoldError::Full)) => {
                 self.tag_once(super::intercept::QUEUE_FULL_TAG.to_owned())
                     .await;
-                Some(Self::apply_decision(
+                Self::apply_decision(
                     pump,
                     held,
                     crate::intercept::queue::WebSocketDecision::Forward,
-                ))
+                )
             }
             Some(Err(
                 crate::intercept::queue::WebSocketHoldError::MessageBytes
@@ -1169,26 +1294,26 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
             )) => {
                 self.tag_once(super::intercept::BYTE_BUDGET_TAG.to_owned())
                     .await;
-                Some(Self::apply_decision(
+                Self::apply_decision(
                     pump,
                     held,
                     crate::intercept::queue::WebSocketDecision::Forward,
-                ))
+                )
             }
             Some(Err(crate::intercept::queue::WebSocketHoldError::Stopping)) => {
                 self.tag_once(super::intercept::STOPPING_TAG.to_owned())
                     .await;
-                Some(Self::apply_decision(
+                Self::apply_decision(
                     pump,
                     held,
                     crate::intercept::queue::WebSocketDecision::Forward,
-                ))
+                )
             }
-            None => Some(Self::apply_decision(
+            None => Self::apply_decision(
                 pump,
                 held,
                 crate::intercept::queue::WebSocketDecision::Forward,
-            )),
+            ),
         }
     }
 
@@ -1198,7 +1323,7 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
         pump: &mut Pump,
         held_message: HeldMessage,
         decision: crate::intercept::queue::WebSocketDecision,
-    ) -> WsMessage {
+    ) -> Option<WsMessage> {
         let HeldMessage {
             original,
             post_hook,
@@ -1208,14 +1333,14 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
             intercepted,
         } = held_message;
         let Some(hold) = pump.hold.as_mut() else {
-            return original;
+            return Some(original);
         };
         match decision {
             crate::intercept::queue::WebSocketDecision::Forward
                 if !post_hook.edited && !controls_released =>
             {
                 hold.release_to(span.end, &mut pump.out);
-                original
+                Some(original)
             }
             crate::intercept::queue::WebSocketDecision::Forward => {
                 let retained = if controls_released {
@@ -1230,26 +1355,36 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
                     span,
                     &original,
                     &post_hook.payload,
-                ) {
+                )
+                .is_some()
+                {
                     if intercepted && post_hook.edited {
-                        sent_message(&original, &post_hook.payload, true)
+                        Some(sent_message(&original, &post_hook.payload, true))
                     } else {
-                        original
+                        Some(original)
                     }
                 } else {
-                    original
+                    Some(original)
                 }
             }
-            crate::intercept::queue::WebSocketDecision::Edit(payload) => {
+            crate::intercept::queue::WebSocketDecision::Edit(payload, ticket) => {
                 let retained = if controls_released {
                     &[][..]
                 } else {
                     &controls
                 };
-                if replace_held(hold, &mut pump.out, retained, span, &original, &payload) {
-                    sent_message(&original, &payload, true)
+                if let Some(range) =
+                    replace_held(hold, &mut pump.out, retained, span, &original, &payload)
+                {
+                    debug_assert!(pump.active_edit.is_none());
+                    pump.edit_ticket = ticket;
+                    pump.active_edit = Some(ActiveEdit::new(
+                        sent_message(&original, &payload, true),
+                        range,
+                    ));
+                    None
                 } else {
-                    original
+                    Some(original)
                 }
             }
             crate::intercept::queue::WebSocketDecision::Drop => {
@@ -1260,9 +1395,9 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
                 }
                 hold.discard_to(span.end);
                 if intercepted {
-                    dropped_message(original)
+                    Some(dropped_message(original))
                 } else {
-                    original
+                    Some(original)
                 }
             }
         }
@@ -1304,9 +1439,53 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
             payload_bytes,
             self.capture.clock.now_utc(),
         );
-        self.record(CaptureEvent::WebSocket(Box::new(message)))
-            .await;
+        let give_up = asupersync::time::sleep(self.cx.now(), self.capture.give_up);
+        let recorded = asupersync::time::timeout(
+            self.cx.now(),
+            self.capture.give_up,
+            self.capture.recorder.record_committed(
+                CaptureEvent::WebSocket(Box::new(message)),
+                give_up,
+                queued.intent.simulated_scheduler,
+            ),
+        )
+        .await
+        .unwrap_or(false);
         queued.settle_job();
+        let readable = recorded
+            && queued
+                .intent
+                .message_exists(
+                    self.cx,
+                    queued.flow,
+                    seq,
+                    queued.direction,
+                    queued.opcode,
+                    payload_bytes,
+                )
+                .await;
+        if !readable {
+            let _ = queued
+                .intent
+                .settle(self.cx, "sent-evidence-unavailable".to_owned(), 2)
+                .await;
+            queued.answer(
+                self.cx,
+                Err(super::inject::InjectError::EvidenceUnavailable),
+            );
+            return;
+        }
+        if !queued
+            .intent
+            .settle(self.cx, format!("sent:{seq}"), 0)
+            .await
+        {
+            queued.answer(
+                self.cx,
+                Err(super::inject::InjectError::EvidenceUnavailable),
+            );
+            return;
+        }
         queued.answer(
             self.cx,
             Ok(super::inject::Receipt {
@@ -1319,6 +1498,19 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
     }
 
     async fn record_failed_injection(&mut self, mut failed: FailedInjection) {
+        if failed.written == 0 {
+            let _ = failed
+                .queued
+                .intent
+                .settle(
+                    self.cx,
+                    format!("interrupted:{}", failed.interruption.reason.as_str()),
+                    4,
+                )
+                .await;
+            failed.queued.answer_refused(self.cx, failed.interruption);
+            return;
+        }
         let header = failed
             .queued
             .wire
@@ -1341,6 +1533,15 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
             self.capture.clock.now_utc(),
         );
         self.record(CaptureEvent::WebSocket(Box::new(message)))
+            .await;
+        let _ = failed
+            .queued
+            .intent
+            .settle(
+                self.cx,
+                format!("interrupted:{}", failed.interruption.reason.as_str()),
+                4,
+            )
             .await;
         failed.queued.answer_refused(self.cx, failed.interruption);
     }
@@ -1412,17 +1613,22 @@ fn replace_held(
     span: FrameSpan,
     message: &WsMessage,
     payload: &[u8],
-) -> bool {
+) -> Option<ReplacementRange> {
     let Some(bytes) = frame(message, payload) else {
         hold.release_to(span.end, out);
-        return false;
+        return None;
     };
     for control in controls {
         out.extend_from_slice(hold.bytes(control));
     }
+    let frame_start = out.len();
+    let payload_start = frame_start + bytes.len().saturating_sub(payload.len());
     out.extend_from_slice(&bytes);
     hold.discard_to(span.end);
-    true
+    Some(ReplacementRange {
+        payload_start,
+        payload_end: payload_start + payload.len(),
+    })
 }
 
 /// The end for an error in the client-to-server direction (`upward`) or the

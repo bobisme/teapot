@@ -1,0 +1,38 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Show one captured WebSocket message
+
+Usage: teapot flows ws show [OPTIONS] <FLOW> <SEQ>
+
+Arguments:
+  <FLOW>  Flow id, or a selector such as `@last`.
+  <SEQ>   Message sequence number from `flows ws list`.
+
+Options:
+  -h, --help  Print help
+
+Global options: --project, --format/--json, --fields, --no-header, --raw, --quiet and --no-color apply; the engine flags (--pass, --enforce, --lock-policy), --yes and --dry-run do not (see `teapot --help`).
+
+Shows one message and its bounded payload. Text payloads are terminal-escaped by default; global `--raw` disables only that display escaping. Binary payloads are base64. An edited message also shows the separately captured original. Works with no engine running.
+
+Examples:
+  # Show message zero
+  teapot flows ws show @last 0
+
+  # JSON preserves exact text
+  teapot flows ws show 42 3 --json
+
+  # Unescaped terminal text
+  teapot flows ws show 42 3 --raw
+
+Agent workflow:
+  # List messages
+  teapot flows ws list @last
+
+  # Inspect one safely
+  teapot flows ws show @last 0 --json
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

@@ -109,6 +109,7 @@ use teapot_core::filter::eval::{
 use teapot_core::flow::{
     Annotations, Body, BodyHash, BodyRef, Completeness, ConnectionFacts, Flow, FlowId,
     FlowProtocol, FlowState, Headers, Origin, Provenance, Request, Response, Timing, WireBytes,
+    WsMessage,
 };
 use teapot_core::noise::NoiseClass;
 use teapot_core::scope::Scope;
@@ -135,6 +136,11 @@ pub const DEFAULT_BODY_BUDGET: u64 = 256 * 1024 * 1024;
 pub const MIN_BODY_BUDGET: u64 = 2 * MAX_BODY_TEXT as u64;
 /// Most bytes [`FlowReader::read_body`] returns.
 pub const MAX_BODY_READ: usize = MAX_BODY_TEXT;
+/// Rows returned by a WebSocket history page when the caller does not choose.
+pub const DEFAULT_WEBSOCKET_LIMIT: usize = 100;
+/// Largest WebSocket history page. The store reads at most one extra row to
+/// decide whether another page exists.
+pub const MAX_WEBSOCKET_LIMIT: usize = 1_000;
 
 /// Why a query failed.
 #[derive(Debug, thiserror::Error)]
@@ -574,6 +580,19 @@ pub struct BodyBytes {
     pub decoding: Decoding,
 }
 
+/// One bounded page of WebSocket message metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebSocketPage {
+    /// Whether the flow is a WebSocket flow. A WebSocket flow may have no
+    /// messages yet, so this cannot be inferred from `messages`.
+    pub websocket: bool,
+    /// At most the requested number of rows, in ascending sequence order.
+    pub messages: Vec<WsMessage>,
+    /// Sequence to pass as `after` for the next page, when more rows existed
+    /// in this transaction's snapshot.
+    pub next: Option<u64>,
+}
+
 /// Reads flows from a project: an `open_read` connection and the blob store.
 #[derive(Debug)]
 pub struct FlowReader {
@@ -943,6 +962,174 @@ impl FlowReader {
         Ok(flow)
     }
 
+    /// Reads one bounded page of WebSocket message metadata in relay order.
+    /// `after` is the sequence returned by the preceding page. `None` means
+    /// the flow does not exist; a non-WebSocket flow is represented by a page
+    /// whose `websocket` field is false.
+    ///
+    /// Concurrent appends are stable: sequence numbers only increase, so a
+    /// page resumed after its last sequence neither shifts nor repeats rows.
+    ///
+    /// # Errors
+    ///
+    /// [`QueryError::BadOption`] unless `limit` is from 1 through
+    /// [`MAX_WEBSOCKET_LIMIT`], or the same row errors as [`Self::get`].
+    pub fn websocket_messages(
+        &self,
+        id: FlowId,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<Option<WebSocketPage>, QueryError> {
+        if limit == 0 || limit > MAX_WEBSOCKET_LIMIT {
+            return Err(QueryError::BadOption(
+                "WebSocket limit must be 1 to MAX_WEBSOCKET_LIMIT",
+            ));
+        }
+        let Some(rowid) = id.to_rowid() else {
+            return Ok(None);
+        };
+        let tx = self.conn.unchecked_transaction()?;
+        let websocket: Option<i64> = tx
+            .prepare_cached("SELECT websocket FROM flows WHERE id = ?1")?
+            .query_row([rowid], |r| r.get(0))
+            .optional()?;
+        let Some(websocket) = websocket else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        if websocket == 0 {
+            tx.commit()?;
+            return Ok(Some(WebSocketPage {
+                websocket: false,
+                messages: Vec::new(),
+                next: None,
+            }));
+        }
+        let after = after.map_or(-1, |seq| i64::try_from(seq).unwrap_or(i64::MAX));
+        let sql = format!(
+            "SELECT {} FROM ws_messages \
+             WHERE flow_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+            load::WS_MESSAGE_COLUMNS
+        );
+        let mut messages = Vec::with_capacity(limit);
+        {
+            let mut stmt = tx.prepare_cached(&sql)?;
+            let mut rows = stmt.query(rusqlite::params![
+                rowid,
+                after,
+                i64::try_from(limit + 1).unwrap_or(i64::MAX),
+            ])?;
+            while let Some(row) = rows.next()? {
+                messages.push(load::ws_message(row, id)?);
+            }
+        }
+        let next = if messages.len() > limit {
+            messages.truncate(limit);
+            messages.last().map(|message| message.seq)
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok(Some(WebSocketPage {
+            websocket: true,
+            messages,
+            next,
+        }))
+    }
+
+    /// Reads one WebSocket message's metadata directly by `(flow, seq)`.
+    /// This never materializes the rest of the flow's message history.
+    ///
+    /// # Errors
+    ///
+    /// The same row and SQLite errors as [`Self::get`].
+    pub fn websocket_message(&self, id: FlowId, seq: u64) -> Result<Option<WsMessage>, QueryError> {
+        let Some(rowid) = id.to_rowid() else {
+            return Ok(None);
+        };
+        let seq = i64::try_from(seq).unwrap_or(i64::MAX);
+        let sql = format!(
+            "SELECT {} FROM ws_messages WHERE flow_id = ?1 AND seq = ?2",
+            load::WS_MESSAGE_COLUMNS
+        );
+        let tx = self.conn.unchecked_transaction()?;
+        let message = {
+            let mut stmt = tx.prepare_cached(&sql)?;
+            let mut rows = stmt.query((rowid, seq))?;
+            rows.next()?
+                .map(|row| load::ws_message(row, id))
+                .transpose()?
+        };
+        tx.commit()?;
+        Ok(message)
+    }
+
+    /// Reads one captured WebSocket payload, bounded like an HTTP body.
+    /// `received` selects the separately retained pre-edit payload.
+    ///
+    /// # Errors
+    ///
+    /// [`QueryError::BadOption`] when `max_bytes` exceeds [`MAX_BODY_READ`],
+    /// or the same blob and row errors as [`Self::get`].
+    pub fn read_websocket_payload(
+        &self,
+        id: FlowId,
+        seq: u64,
+        received: bool,
+        max_bytes: usize,
+    ) -> Result<Option<BodyBytes>, QueryError> {
+        if max_bytes > MAX_BODY_READ {
+            return Err(QueryError::BadOption(
+                "max_bytes must be at most MAX_BODY_READ",
+            ));
+        }
+        let Some(rowid) = id.to_rowid() else {
+            return Ok(None);
+        };
+        let seq = i64::try_from(seq).unwrap_or(i64::MAX);
+        let sql = if received {
+            "SELECT received_hash, received_captured, received_completeness \
+             FROM ws_messages WHERE flow_id = ?1 AND seq = ?2"
+        } else {
+            "SELECT payload_hash, payload_captured, payload_completeness \
+             FROM ws_messages WHERE flow_id = ?1 AND seq = ?2"
+        };
+        let tx = self.conn.unchecked_transaction()?;
+        let row: Option<WsPayloadRow> = tx
+            .prepare_cached(sql)?
+            .query_row((rowid, seq), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        let Some((Some(hash), captured, completeness)) = row else {
+            return Ok(None);
+        };
+        let unreadable = |what: &str| QueryError::Unreadable {
+            id,
+            what: what.to_owned(),
+        };
+        let hash = <[u8; 32]>::try_from(hash)
+            .map(BodyHash)
+            .map_err(|_| unreadable("a WebSocket payload hash is not 32 bytes"))?;
+        let completeness: Completeness = completeness
+            .as_deref()
+            .unwrap_or("")
+            .parse()
+            .map_err(|_| unreadable("unknown WebSocket payload completeness"))?;
+        let stored_len = u64::try_from(captured.unwrap_or(0)).unwrap_or(0);
+        let blob = self.blobs.open_blob(&tx, &hash, Verify::Length)?;
+        let (bytes, skipped) = read_blob(blob, 0, max_bytes).map_err(|source| BlobError::Io {
+            path: self.blobs.path_of(&hash),
+            source,
+        })?;
+        tx.commit()?;
+        Ok(Some(BodyBytes {
+            cut: skipped.saturating_add(bytes.len() as u64) < stored_len,
+            bytes,
+            stored_len,
+            completeness,
+            decoding: Decoding::AsStored,
+        }))
+    }
+
     /// Evaluate a filter for one current flow with the same scope, finding,
     /// and stored-body context used by list queries.
     ///
@@ -1234,6 +1421,9 @@ fn read_blob(
 
 /// A message's headers, body hash, captured length, completeness and row id.
 type BodyRow = (Vec<u8>, Option<Vec<u8>>, Option<i64>, Option<String>, i64);
+
+/// A WebSocket payload hash, captured length and completeness.
+type WsPayloadRow = (Option<Vec<u8>>, Option<i64>, Option<String>);
 
 /// Binds the parameters `stmt` uses (`?1` to its highest placeholder; a
 /// condition may leave some of a compiled filter's parameters unused) and

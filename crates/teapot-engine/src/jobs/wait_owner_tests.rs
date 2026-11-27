@@ -88,6 +88,76 @@ fn jobs() -> (Jobs, Arc<MemoryRecords>) {
 }
 
 #[test]
+fn websocket_job_unit_takes_exactly_one_reserved_unit() {
+    Lab::new("websocket reserved accounting").run(0, move |cx| async move {
+        let (jobs, _) = jobs();
+        let job = jobs
+            .start(&cx, JobSpec::new("crawl", json!({})))
+            .await
+            .expect("job");
+        let job_ref = job.job_ref();
+        let held = jobs
+            .allocator()
+            .reserve(&cx, crate::allocator::Draw::units(2))
+            .await
+            .expect("reserve");
+        let reserved = crate::allocator::ReservedUnits::new(held);
+        *super::locked(&job_ref.shared.units) =
+            crate::allocator::UnitSource::Reserved(reserved.clone());
+        let destination = teapot_core::flow::Destination {
+            scheme: teapot_core::flow::Scheme::Http,
+            host: "example.test".to_owned(),
+            port: 80,
+        };
+        let mut unit = crate::websocket::inject::job_injection_unit(&cx, &job_ref, &destination)
+            .await
+            .expect("unit");
+        assert_eq!(
+            reserved.left(),
+            1,
+            "the reservation must lose exactly one unit"
+        );
+        unit.use_one().expect("one use");
+        assert!(
+            unit.use_one().is_err(),
+            "the injection cannot consume a second unit"
+        );
+        assert_eq!(reserved.left(), 1);
+        let _ = job.finish(json!({}));
+    });
+}
+
+#[test]
+fn websocket_job_unit_draws_one_shared_unit() {
+    Lab::new("websocket shared accounting").run(0, move |cx| async move {
+        let (jobs, _) = jobs();
+        let job = jobs
+            .start(&cx, JobSpec::new("crawl", json!({})))
+            .await
+            .expect("job");
+        let job_ref = job.job_ref();
+        assert!(matches!(
+            job_ref.units(),
+            crate::allocator::UnitSource::Shared
+        ));
+        let destination = teapot_core::flow::Destination {
+            scheme: teapot_core::flow::Scheme::Http,
+            host: "example.test".to_owned(),
+            port: 80,
+        };
+        let mut unit = crate::websocket::inject::job_injection_unit(&cx, &job_ref, &destination)
+            .await
+            .expect("unit");
+        unit.use_one().expect("one use");
+        assert!(
+            unit.use_one().is_err(),
+            "a shared injection reservation has one unit"
+        );
+        let _ = job.finish(json!({}));
+    });
+}
+
+#[test]
 fn waiter_lost_before_send_or_before_receive_stops_the_started_job() {
     for before_send in [true, false] {
         Lab::new("wait owner handoff").run(0, move |cx| async move {

@@ -2,7 +2,9 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt as _;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use asupersync::Cx;
@@ -41,6 +43,97 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
 const ACCEPT: &str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
 const MASK: [u8; 4] = [0x11, 0x22, 0x33, 0x44];
+
+struct JobWorld {
+    gate: Gate,
+    stop: StopController,
+    allocator: teapot_engine::allocator::Allocator,
+}
+
+/// A real writer runs on another OS thread; prevent the virtual scheduler
+/// from jumping past its acknowledgement deadline before it can respond.
+#[derive(Debug)]
+struct FrozenRecords(teapot_engine::jobs::record::WriterRecords);
+
+impl teapot_engine::jobs::JobRecords for FrozenRecords {
+    fn ready(&self) -> Result<(), String> {
+        self.0.ready()
+    }
+    fn write(&self, op: teapot_engine::jobs::RecordOp) {
+        self.0.write(op);
+    }
+    fn write_acked(&self, op: teapot_engine::jobs::RecordOp) -> teapot_engine::jobs::RowAck {
+        let ack = self.0.write_acked(op);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while ack.result().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        ack
+    }
+    fn flush(&self, within: Duration) -> bool {
+        self.0.flush(within)
+    }
+    fn failures(&self) -> u64 {
+        self.0.failures()
+    }
+}
+
+fn job_world(dir: &std::path::Path) -> JobWorld {
+    use teapot_engine::allocator::{Allocator, SpendOn, StateDirSpender};
+    use teapot_engine::gate::RelayPolicy;
+    use teapot_engine::gate::load::{self, PassLocation, PassSource};
+    let path = dir.join("engagement.pass.toml");
+    std::fs::write(
+        &path,
+        r#"format = 1
+id = "jobs-lab"
+name = "jobs lab"
+[approval]
+owner = "Owner"
+reference = "lab"
+operator = "tester"
+valid_from = "2029-12-31T00:00:00Z"
+valid_until = "2030-01-02T00:00:00Z"
+revoked = false
+[[destination]]
+label = "app"
+address = "192.0.2.10"
+protocol = "tcp"
+ports = [80, 81]
+[ceilings]
+requests = 20
+"#,
+    )
+    .expect("pass");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    let clock = LabClock::default().shared();
+    let gate = load::open(
+        Some(&PassLocation {
+            path,
+            source: PassSource::Flag,
+        }),
+        GateSettings {
+            relay: RelayPolicy::Block,
+            required: false,
+        },
+        clock.clone(),
+    );
+    let stop = StopController::new(gate.clone(), clock.clone());
+    let allocator = Allocator::with(
+        &gate,
+        &stop,
+        &clock,
+        Arc::new(StateDirSpender(hallpass::StateDir::new(
+            dir.join("state").join("hallpass"),
+        ))),
+        SpendOn::Caller,
+    );
+    JobWorld {
+        gate,
+        stop,
+        allocator,
+    }
+}
 
 fn addr(text: &str) -> SocketAddr {
     text.parse().expect("socket address")
@@ -229,6 +322,11 @@ struct Opts {
     registry: Registry,
     gate: Arc<Gate>,
     stop: StopController,
+    job: Option<(
+        teapot_engine::jobs::Jobs,
+        teapot_engine::jobs::JobSpec,
+        Arc<std::sync::atomic::AtomicU64>,
+    )>,
 }
 
 fn run_lab<T, F, Fut>(seed: u64, net: &VirtualNet, opts: Opts, client: F) -> LabRun<T>
@@ -244,10 +342,24 @@ where
             let peers = net.start(&cx).expect("peers");
             let listener = net.listen(addr(PROXY));
             let clock = LabClock::default().shared();
+            let job = if let Some((jobs, spec, id)) = opts.job {
+                let job = jobs.start(&cx, spec).await.expect("job start");
+                id.store(job.id().0, Ordering::Release);
+                Some(job)
+            } else {
+                None
+            };
             let ctx = ConnContext {
                 capture: Some(opts.capture),
+                simulated_evidence_scheduler: true,
                 websocket_inject: opts.registry,
                 stop: Some(opts.stop),
+                job: job.as_ref().map(|job| {
+                    Arc::new(teapot_engine::jobs::listener::JobTraffic::new(
+                        job.job_ref(),
+                        teapot_core::flow::Origin::Crawl,
+                    ))
+                }),
                 relay: RelayTimeouts {
                     upstream_response: TIMEOUT,
                     upstream_idle: TIMEOUT,
@@ -300,6 +412,9 @@ where
             assert!(report.quiescent, "{report:?}");
             assert_eq!(report.stragglers, 0);
             peers.stop(&cx).await;
+            if let Some(job) = job {
+                let _ = job.finish(serde_json::json!({}));
+            }
             output
         })
 }
@@ -332,6 +447,7 @@ fn setup(store: &Store, in_scope: bool) -> (Opts, Registry, StopController) {
             registry: registry.clone(),
             gate,
             stop: stop.clone(),
+            job: None,
         },
         registry,
         stop,
@@ -418,10 +534,19 @@ fn injections_wait_for_a_message_boundary_are_masked_and_audited_in_order() {
     echo_origin(&net);
     let mut store = Store::start();
     let (opts, registry, _stop) = setup(&store, true);
+    assert!(
+        opts.registry.shares_instance(&registry),
+        "the listener and command handles must be the same Registry instance"
+    );
     run(301, &net, opts, move |cx, net| async move {
         let mut stream = client(&net);
         handshake(&mut stream).await;
         let flow = wait_flow(&cx, &registry).await;
+        assert_eq!(
+            registry.list(),
+            vec![flow],
+            "commands see the listener lane"
+        );
 
         stream
             .write_all(&masked(false, 1, b"frag "))
@@ -487,6 +612,7 @@ fn injections_wait_for_a_message_boundary_are_masked_and_audited_in_order() {
 
         close(&mut stream).await;
         wait_closed(&cx, &registry).await;
+        assert!(registry.list().is_empty(), "relay cleanup reaches commands");
         assert!(matches!(
             registry
                 .inject(
@@ -534,6 +660,278 @@ fn injections_wait_for_a_message_boundary_are_masked_and_audited_in_order() {
     assert_eq!(injected[1].direction, "server_to_client");
     assert_eq!(injected[1].payload, b"client injection");
     assert!(injected[0].seq < injected[1].seq);
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one live scenario proves charge commit before relay visibility"
+)]
+fn referenced_job_charge_is_durable_before_injection_is_relay_visible() {
+    use teapot_engine::gate::window::{RequestTime, Window};
+    use teapot_engine::jobs::record::WriterRecords;
+    use teapot_engine::jobs::{JobRecords, JobSpec, Jobs, JobsParts};
+    use teapot_store::config::jobs::JobLimits;
+    let net = VirtualNet::new();
+    echo_origin(&net);
+    let store = Store::start();
+    let pass_dir = tempfile::tempdir().expect("pass dir");
+    let world = job_world(pass_dir.path());
+    let mut scope = Scope::default();
+    assert_eq!(
+        scope.add(ScopeEntry::parse("192.0.2.10").expect("scope")),
+        Ok(true)
+    );
+    world.gate.scope().replace(scope);
+    let clock = LabClock::default().shared();
+    let records = Arc::new(FrozenRecords(
+        WriterRecords::start(store.handle()).expect("writer records"),
+    ));
+    let jobs = Jobs::new(JobsParts {
+        stop: world.stop.clone(),
+        window: Window::new(
+            world.gate.clone(),
+            world.stop.clone(),
+            clock.clone(),
+            RequestTime::default(),
+        ),
+        allocator: world.allocator.clone(),
+        clock,
+        gate: world.gate.clone(),
+        scope: world.gate.scope().clone(),
+        instance: "ws-job-test".to_owned(),
+        limits: JobLimits::default(),
+        records: records as Arc<dyn JobRecords>,
+        challenge_host_limit: 3,
+        challenge_solve: false,
+    });
+    let (mut opts, registry, _) = setup(&store, true);
+    opts.gate = Arc::new(world.gate.clone());
+    opts.stop = world.stop;
+    let job_id = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    opts.job = Some((
+        jobs,
+        JobSpec::new("crawl", serde_json::json!({}))
+            .reference("0123456789abcdef0123456789abcdef", "ws-job"),
+        job_id.clone(),
+    ));
+    #[allow(
+        clippy::redundant_clone,
+        reason = "retain the store owner and its writer for the full scenario"
+    )]
+    let project = store.dir.clone();
+    run(303, &net, opts, move |cx, net| async move {
+        let mut stream = client(&net);
+        handshake(&mut stream).await;
+        let flow = wait_flow(&cx, &registry).await;
+        stream
+            .write_all(&masked(false, 1, b"fragment"))
+            .await
+            .expect("fragment");
+        assert_eq!(
+            read_exact(&mut stream, encode_frame(false, 1, b"fragment").len()).await,
+            encode_frame(false, 1, b"fragment")
+        );
+        let inject = registry.clone();
+        let mut pending = cx
+            .spawn(move |icx| async move {
+                inject
+                    .inject(
+                        &icx,
+                        flow,
+                        WsDirection::ClientToServer,
+                        WsOpcode::Text,
+                        b"job-injection".to_vec(),
+                    )
+                    .await
+            })
+            .expect("spawn");
+        let mut charged = false;
+        for _ in 0..500 {
+            let conn = open_read(&project).expect("read store");
+            let row =
+                teapot_store::jobs::get(&conn, job_id.load(Ordering::Acquire)).expect("job query");
+            if let Some(row) = row
+                && row.charges.len() >= 2
+            {
+                assert_eq!(row.charge_next, 2);
+                assert_eq!(row.charges.len(), 2, "one upgrade and one injection debit");
+                assert!(row.charges[1].reference.contains("/job/ws-job/"));
+                charged = true;
+                break;
+            }
+            sleep(cx.now(), Duration::from_millis(1)).await;
+        }
+        assert!(
+            charged,
+            "the injection's dedicated charge must commit before relay visibility"
+        );
+        assert!(
+            received_frames(&net.handle(addr(ORIGIN)).connections()[0].far.received)
+                .iter()
+                .all(|(_, _, _, payload)| payload != b"job-injection")
+        );
+        stream
+            .write_all(&masked(true, 0, b"end"))
+            .await
+            .expect("finish fragment");
+        let expected = [
+            encode_frame(true, 0, b"end"),
+            encode_frame(true, 1, b"job-injection"),
+        ]
+        .concat();
+        assert_eq!(read_exact(&mut stream, expected.len()).await, expected);
+        pending.join(&cx).await.expect("join").expect("injection");
+        close(&mut stream).await;
+    });
+    let frames = received_frames(&net.handle(addr(ORIGIN)).connections()[0].far.received);
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|(_, _, _, payload)| payload == b"job-injection")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn failed_referenced_job_charge_prevents_websocket_enqueue() {
+    use teapot_engine::gate::window::{RequestTime, Window};
+    use teapot_engine::jobs::record::WriterRecords;
+    use teapot_engine::jobs::{JobRecords, JobSpec, Jobs, JobsParts, RecordOp, RowAck};
+    use teapot_store::config::jobs::JobLimits;
+
+    #[derive(Debug)]
+    struct FailCharge {
+        armed: Arc<std::sync::atomic::AtomicBool>,
+        inner: FrozenRecords,
+    }
+    impl JobRecords for FailCharge {
+        fn ready(&self) -> Result<(), String> {
+            self.inner.ready()
+        }
+        fn write(&self, op: RecordOp) {
+            self.inner.write(op);
+        }
+        fn write_acked(&self, op: RecordOp) -> RowAck {
+            if self.armed.load(Ordering::Acquire) && matches!(&op, RecordOp::Charge { .. }) {
+                return RowAck::settled(Err("forced durable charge failure".to_owned()));
+            }
+            self.inner.write_acked(op)
+        }
+        fn flush(&self, within: Duration) -> bool {
+            self.inner.flush(within)
+        }
+        fn failures(&self) -> u64 {
+            self.inner.failures()
+        }
+    }
+
+    let net = VirtualNet::new();
+    echo_origin(&net);
+    let store = Store::start();
+    let pass_dir = tempfile::tempdir().expect("pass dir");
+    let world = job_world(pass_dir.path());
+    let mut scope = Scope::default();
+    assert_eq!(
+        scope.add(ScopeEntry::parse("192.0.2.10").expect("scope")),
+        Ok(true)
+    );
+    world.gate.scope().replace(scope);
+    let clock = LabClock::default().shared();
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let records = Arc::new(FailCharge {
+        armed: armed.clone(),
+        inner: FrozenRecords(WriterRecords::start(store.handle()).expect("writer records")),
+    });
+    let jobs = Jobs::new(JobsParts {
+        stop: world.stop.clone(),
+        window: Window::new(
+            world.gate.clone(),
+            world.stop.clone(),
+            clock.clone(),
+            RequestTime::default(),
+        ),
+        allocator: world.allocator.clone(),
+        clock,
+        gate: world.gate.clone(),
+        scope: world.gate.scope().clone(),
+        instance: "ws-fail-test".to_owned(),
+        limits: JobLimits::default(),
+        records: records as Arc<dyn JobRecords>,
+        challenge_host_limit: 3,
+        challenge_solve: false,
+    });
+    let (mut opts, registry, _) = setup(&store, true);
+    opts.gate = Arc::new(world.gate.clone());
+    opts.stop = world.stop;
+    opts.job = Some((
+        jobs,
+        JobSpec::new("crawl", serde_json::json!({}))
+            .reference("0123456789abcdef0123456789abcdef", "ws-fail"),
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    ));
+    run(304, &net, opts, move |cx, net| async move {
+        let mut stream = client(&net);
+        handshake(&mut stream).await;
+        let flow = wait_flow(&cx, &registry).await;
+        armed.store(true, Ordering::Release);
+        assert!(
+            registry
+                .inject(
+                    &cx,
+                    flow,
+                    WsDirection::ClientToServer,
+                    WsOpcode::Text,
+                    b"must-not-send".to_vec()
+                )
+                .await
+                .is_err()
+        );
+        sleep(cx.now(), Duration::from_millis(10)).await;
+        let received = &net.handle(addr(ORIGIN)).connections()[0].far.received;
+        assert!(
+            received_frames(received).is_empty(),
+            "no frame may reach the peer after a charge failure"
+        );
+        close(&mut stream).await;
+    });
+}
+
+#[test]
+fn capture_shutdown_before_intent_prevents_any_injection_bytes() {
+    let net = VirtualNet::new();
+    echo_origin(&net);
+    let mut store = Store::start();
+    let (opts, registry, _) = setup(&store, true);
+    let supervisor = store.supervisor.take().expect("capture");
+    run(305, &net, opts, move |cx, net| async move {
+        let mut stream = client(&net);
+        handshake(&mut stream).await;
+        let flow = wait_flow(&cx, &registry).await;
+        supervisor.shutdown().expect("capture shutdown");
+        assert!(matches!(
+            registry
+                .inject(
+                    &cx,
+                    flow,
+                    WsDirection::ClientToServer,
+                    WsOpcode::Text,
+                    b"never-write".to_vec()
+                )
+                .await,
+            Err(InjectError::IntentUnavailable(_))
+        ));
+        sleep(cx.now(), Duration::from_millis(10)).await;
+        let received = &net.handle(addr(ORIGIN)).connections()[0].far.received;
+        let end = received
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("upgrade")
+            + 4;
+        assert_eq!(&received[end..], b"", "no frame bytes after intent failure");
+        let _ = stream.shutdown().await;
+    });
 }
 
 #[test]

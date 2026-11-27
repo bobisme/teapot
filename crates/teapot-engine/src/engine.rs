@@ -534,6 +534,10 @@ pub struct EngineCtx {
     /// [`crate::intercept::Intercept::queue`] and saves rules, then calls
     /// [`crate::intercept::Intercept::replace`].
     pub intercept: crate::intercept::Intercept,
+    // bn-2je8: the command side of the same registry cloned into every
+    // listener's ConnContext below.
+    /// Live WebSocket injection lanes addressable by `flows ws send`.
+    pub websocket_inject: crate::websocket::inject::Registry,
     // bn-g4f: the rules and the installed stages (`crate::rules`, `pipeline::installed`).
     /// The rule set in force (bn-g4f), shared with the rules stage of every
     /// listener. `teapot rules` (bn-2us) saves `config.toml`, compiles the
@@ -794,6 +798,9 @@ fn pass_line(gate: &Gate) -> String {
 /// The engine could not start, or failed while running.
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
+    /// The intercept stop controller could not be bound.
+    #[error("cannot bind the intercept stop controller")]
+    StopBinding,
     /// `config.toml` could not be read or is invalid.
     #[error(transparent)]
     Config(#[from] ConfigError),
@@ -1280,6 +1287,9 @@ pub fn run(
         clock.clone(),
         Some(bus.clone()),
     );
+    if !intercept.bind_stop(stop.clone()) {
+        return Err(EngineError::StopBinding);
+    }
     shutdown.set_admission(intercept.queue().clone());
     // bn-g4f: the rules and the installed stages (`crate::rules`, `pipeline::installed`).
     // `[[rules]]` was checked when the file was read; map-local approvals
@@ -1471,6 +1481,9 @@ pub fn run(
 
     let (command_worker, mutations) =
         crate::commands::writer::Worker::start().map_err(EngineError::CommandWriter)?;
+    // bn-2je8: exactly one registry for the engine. Commands hold it through
+    // EngineCtx and listeners clone the same Arc-backed instance below.
+    let websocket_inject = crate::websocket::inject::Registry::default();
     let engine_ctx = Arc::new_cyclic(|weak| EngineCtx {
         self_ref: weak.clone(),
         mutations,
@@ -1516,6 +1529,7 @@ pub fn run(
         replay: replay.clone(),
         // bn-1he: the intercept queue (`crate::intercept`).
         intercept,
+        websocket_inject: websocket_inject.clone(),
         // bn-g4f: the rules and the installed stages (`crate::rules`, `pipeline::installed`).
         rules,
         // bn-1f9: the approval store (`crate::approval`).
@@ -1689,6 +1703,8 @@ pub fn run(
             // bn-2f58: the same live handle commands/config reload mutate;
             // the WebSocket relay must not capture a start-up snapshot.
             intercept: engine_ctx.intercept.clone(),
+            // bn-2je8: commands and relays must see the same live lanes.
+            websocket_inject: engine_ctx.websocket_inject.clone(),
             // M2 (notes/m2-layout.md): the installed stages (`pipeline::installed`).
             // bn-g4f: stages, also carrying bn-1he's intercept stage.
             streaming: StreamSettings {

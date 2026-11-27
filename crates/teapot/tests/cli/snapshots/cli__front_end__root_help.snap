@@ -21,11 +21,11 @@ Commands:
   doctor      Check the installation and say what is wrong
   encode      Encode text as base64, URL, hex or HTML
   findings    dismiss, export, fix, list, reopen, repro, show
-  flows       delete, diff, export, import, list, minimise, note, race, replay, show, tag, tail, values
+  flows       delete, diff, export, import, list, minimise, note, race, replay, show, tag, tail, values, ws
   fuzz        results, start, status, stop
   guide       Walk through a task, command by command
   hosts       add, list, remove, suggest
-  intercept   off, on, queue, rules, status
+  intercept   off, on, queue, rules, status, ws
   jobs        list, lookup, stop
   leads       dismiss, list, promote, show, status
   lua         eval

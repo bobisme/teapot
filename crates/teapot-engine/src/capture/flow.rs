@@ -29,7 +29,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use teapot_store::queue::{CommitMark, Sender};
+use teapot_store::queue::{CommitMark, CommitWatch, MarkState, Sender};
 
 use super::bus::{Changed, EventBus, FlowRef, FlowTransition, MAX_TAG_BYTES};
 use crate::pipeline::capture::{
@@ -45,6 +45,9 @@ pub trait Marks {
 
     /// Asks the sink's writer to tell `bus` about commits.
     fn watch(&self, bus: &EventBus);
+
+    /// Subscribe to changes in commit state, when supported by the sink.
+    fn watch_commit(&self, _watch: &Arc<dyn CommitWatch>) {}
 }
 
 impl Marks for Sender {
@@ -54,6 +57,10 @@ impl Marks for Sender {
 
     fn watch(&self, bus: &EventBus) {
         bus.watch(self);
+    }
+
+    fn watch_commit(&self, watch: &Arc<dyn CommitWatch>) {
+        self.watch_commits(watch);
     }
 }
 
@@ -142,6 +149,77 @@ impl<S: RecordSink + Marks + Clone> FlowCapture<S> {
         }
         recorded
     }
+
+    /// Record and wait for a store commit before advertising a readable row.
+    /// Returns false if capture was unavailable or the writer lost the row.
+    pub async fn record_committed<G: Future<Output = ()>>(
+        &mut self,
+        event: CaptureEvent,
+        give_up: G,
+        simulated_scheduler: bool,
+    ) -> bool {
+        if !matches!(self.record(event, give_up).await, Recorded::Captured) {
+            return false;
+        }
+        let Some(sink) = &self.marks else {
+            return false;
+        };
+        let Some(mark) = sink.mark() else {
+            return false;
+        };
+        if simulated_scheduler {
+            mark.hurry();
+            for _ in 0..30_000 {
+                if mark.state() != MarkState::Pending {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            return mark.state() == MarkState::Committed;
+        }
+        let watch = Arc::new(DurableWatch {
+            mark,
+            waker: std::sync::Mutex::new(None),
+        });
+        let subscriber: Arc<dyn CommitWatch> = watch.clone();
+        sink.watch_commit(&subscriber);
+        watch.mark.hurry();
+        std::future::poll_fn(|cx| {
+            let state = watch.mark.state();
+            if state != MarkState::Pending {
+                return std::task::Poll::Ready(state == MarkState::Committed);
+            }
+            *watch
+                .waker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cx.waker().clone());
+            let state = watch.mark.state();
+            if state == MarkState::Pending {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(state == MarkState::Committed)
+            }
+        })
+        .await
+    }
+}
+
+struct DurableWatch {
+    mark: CommitMark,
+    waker: std::sync::Mutex<Option<std::task::Waker>>,
+}
+
+impl CommitWatch for DurableWatch {
+    fn commits_changed(&self) {
+        let waker = self
+            .waker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
 }
 
 impl<S: RecordSink> FlowCapture<S> {
@@ -220,6 +298,31 @@ fn cut(text: &str, max: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::cut;
+
+    #[test]
+    fn durable_record_refuses_when_capture_is_off() {
+        use super::{FlowCapture, NoSink};
+        use crate::capture::bus::{BusConfig, EventBus};
+        use crate::obs::counters::Counters;
+        use crate::pipeline::capture::{CaptureCounters, CaptureEvent};
+        use std::future::Future as _;
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Waker};
+        let bus = EventBus::new(BusConfig::default(), Counters::shared());
+        let mut capture =
+            FlowCapture::<NoSink>::new(None, Arc::new(CaptureCounters::default()), &bus);
+        let mut attempt = std::pin::pin!(capture.record_committed(
+            CaptureEvent::Tag("test".to_owned()),
+            std::future::pending(),
+            false
+        ));
+        assert!(matches!(
+            attempt
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(false)
+        ));
+    }
 
     #[test]
     fn tags_are_cut_at_a_character_boundary() {

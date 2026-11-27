@@ -1,0 +1,49 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+List paused WebSocket messages
+
+Usage: teapot intercept ws queue list [OPTIONS]
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Lists paused WebSocket data messages without payloads or upgrade credentials. With no engine running the queue is empty. Read one explicit message with `queue show`.
+
+Examples:
+  # List paused messages
+  teapot intercept ws queue list
+
+  # List as JSON
+  teapot intercept ws queue list --json
+
+Agent workflow:
+  # See what is paused
+  teapot intercept ws queue list --json
+
+  # Inspect one
+  teapot intercept ws queue show 1 --json
+
+  # Forward it
+  teapot intercept ws forward 1
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

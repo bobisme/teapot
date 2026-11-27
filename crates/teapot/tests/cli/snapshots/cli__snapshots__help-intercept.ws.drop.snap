@@ -1,0 +1,46 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Drop a paused WebSocket message
+
+Usage: teapot intercept ws drop [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Paused-message id from `intercept ws queue list`.
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Drops the paused data message without writing it to its peer. Needs a running engine and is recorded in the audit log.
+
+Examples:
+  # Drop a paused WebSocket message
+  teapot intercept ws drop 1
+
+Agent workflow:
+  # List paused messages
+  teapot intercept ws queue list --json
+
+  # Drop a paused WebSocket message
+  teapot intercept ws drop 1
+
+Changes state; needs a running engine.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

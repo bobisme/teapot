@@ -51,7 +51,7 @@
 pub mod queue;
 pub mod stage;
 
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
 use teapot_core::filter::eval::Matcher;
@@ -227,6 +227,7 @@ pub struct Intercept {
     set: Arc<RwLock<Arc<InterceptSet>>>,
     queue: InterceptQueue,
     scope: ScopeSnapshot,
+    pub(crate) stop: Arc<OnceLock<crate::stop::StopController>>,
 }
 
 impl std::fmt::Debug for Intercept {
@@ -252,7 +253,15 @@ impl Intercept {
             set: Arc::new(RwLock::new(Arc::new(set))),
             queue: InterceptQueue::new(clock, bus),
             scope,
+            stop: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Bind the engine's stop controller once before exposing this handle.
+    /// Client-to-server edits fail closed until this binding exists.
+    #[must_use]
+    pub fn bind_stop(&self, stop: crate::stop::StopController) -> bool {
+        self.stop.set(stop).is_ok()
     }
 
     /// Compiles `section` and builds the handle; a rule that does not

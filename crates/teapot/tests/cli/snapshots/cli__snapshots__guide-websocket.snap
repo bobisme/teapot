@@ -1,0 +1,44 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: text
+---
+Inspect, intercept and inject WebSocket messages
+
+1. Find captured WebSocket flows
+   teapot flows list is:websocket
+
+2. List one flow's message history without payloads
+   teapot flows ws list @last
+
+3. Read one explicitly selected payload safely
+   teapot flows ws show @last 0 --json
+
+4. Add a text-message pause rule
+   teapot intercept ws rules add - --direction client-to-server --opcode text --name commands
+
+5. Review the WebSocket rules
+   teapot intercept ws rules list
+
+6. See paused messages without exposing payloads
+   teapot intercept ws queue list
+
+7. Inspect one paused payload
+   teapot intercept ws queue show 1 --json
+
+8. Forward it unchanged
+   teapot intercept ws forward 1
+
+9. Or drop a paused message
+   teapot intercept ws drop 1
+
+10. Or replace its payload and forward it
+   teapot intercept ws edit 1 --text replacement
+
+11. Remove the rule when finished
+   teapot intercept ws rules remove commands
+
+12. Validate a server-bound injection without sending
+   teapot flows ws send @last --text ping --to server --dry-run
+
+13. Send after review; server-bound injection is level 2
+   teapot flows ws send @last --text ping --to server --yes

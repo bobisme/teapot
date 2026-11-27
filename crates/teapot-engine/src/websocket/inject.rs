@@ -18,11 +18,13 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 
 use asupersync::Cx;
 use asupersync::channel::oneshot;
+use sha2::{Digest as _, Sha256};
 use teapot_core::flow::{
     ConnectionFacts, Destination, FlowId, Origin, Request, WsDirection, WsOpcode,
 };
@@ -121,6 +123,15 @@ pub enum InjectError {
     /// Internal acknowledgement channel ended with the connection.
     #[error("the WebSocket connection ended without an injection result")]
     AcknowledgementEnded,
+    /// Bytes were written, but the captured message could not be committed.
+    #[error("WebSocket injection may have been sent but its message record was not committed")]
+    EvidenceUnavailable,
+    /// The pass in force changed since the durable intent was recorded.
+    #[error("the pass changed after the WebSocket injection intent was recorded")]
+    IntentPassChanged,
+    /// A durable intent could not be committed before queueing.
+    #[error("could not commit WebSocket injection intent: {0}")]
+    IntentUnavailable(String),
 }
 
 impl InjectError {
@@ -142,6 +153,9 @@ impl InjectError {
             Self::Stopped(e) => e.reason.as_str(),
             Self::Job(_) => "job-ended",
             Self::Interrupted(e) => e.reason.as_str(),
+            Self::EvidenceUnavailable => "evidence-unavailable",
+            Self::IntentPassChanged => "intent-pass-changed",
+            Self::IntentUnavailable(_) => "intent-unavailable",
         }
     }
 }
@@ -215,6 +229,37 @@ impl Registry {
         live.keys().copied().collect()
     }
 
+    /// Whether two handles address the same registry instance.
+    ///
+    /// This is intentionally identity-only: command wiring tests use it to
+    /// prove the engine and listener did not accidentally receive two empty
+    /// registries.
+    #[must_use]
+    pub fn shares_instance(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Validates one injection without reserving a pass unit or making a
+    /// relay-visible queue row. Used by command `--dry-run`.
+    ///
+    /// # Errors
+    ///
+    /// The same validation, live-connection, queue-bound and current
+    /// scope/pass errors that can be known before asynchronous admission.
+    pub fn preflight(
+        &self,
+        flow: FlowId,
+        direction: WsDirection,
+        opcode: WsOpcode,
+        payload: &[u8],
+    ) -> Result<(), InjectError> {
+        let connection = locked(&self.inner.live)
+            .get(&flow)
+            .and_then(|(_, connection)| connection.upgrade())
+            .ok_or(InjectError::NotLive(flow))?;
+        connection.preflight(direction, opcode, payload)
+    }
+
     /// Injects and waits until the relay wrote and recorded the whole
     /// message. Every refusal before the commit point leaves no queue row.
     ///
@@ -234,7 +279,157 @@ impl Registry {
             .get(&flow)
             .and_then(|(_, connection)| connection.upgrade())
             .ok_or(InjectError::NotLive(flow))?;
-        connection.inject(cx, direction, opcode, payload).await
+        connection.preflight(direction, opcode, &payload)?;
+        let capture = connection
+            .spec
+            .capture
+            .clone()
+            .ok_or_else(|| InjectError::IntentUnavailable("capture is off".to_owned()))?;
+        let pass =
+            crate::policy_lock::pass_in_force(&connection.spec.gate).map(|p| (p.id, p.digest));
+        let event = teapot_store::audit::Event {
+            at_ns: i64::try_from(connection.spec.clock.now_utc().unix_timestamp_nanos()).unwrap_or(i64::MAX),
+            command: "flows.ws.send.intent".to_owned(), client: "engine".to_owned(), client_id: None,
+            args: serde_json::json!({"flow": flow.0, "direction": direction.to_string(), "opcode": opcode.to_string(), "payload_sha256": payload_sha256(&payload), "payload_bytes": payload.len()}).to_string(),
+            destructive: if direction == WsDirection::ClientToServer { 2 } else { 1 }, confirmation: "none".to_owned(), pass: pass.clone(), exit_code: 0, reason: Some("pending".to_owned()),
+        };
+        let intent = Intent::begin(
+            cx,
+            capture,
+            event,
+            connection.spec.simulated_evidence_scheduler,
+        )
+        .await
+        .map_err(InjectError::IntentUnavailable)?;
+        let result = connection
+            .inject(cx, direction, opcode, payload, pass, intent.clone())
+            .await;
+        if let Err(error) = &result {
+            let _ = intent
+                .settle(cx, format!("refused-or-unknown:{}", error.reason()), 2)
+                .await;
+        }
+        result
+    }
+
+    /// Inject using the pass identity recorded in an already durable intent.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the durable intent binds each injection property"
+    )]
+    pub(crate) async fn inject_for_intent(
+        &self,
+        cx: &Cx,
+        flow: FlowId,
+        direction: WsDirection,
+        opcode: WsOpcode,
+        payload: Vec<u8>,
+        pass: Option<(String, String)>,
+        intent: Intent,
+    ) -> Result<Receipt, InjectError> {
+        let connection = locked(&self.inner.live)
+            .get(&flow)
+            .and_then(|(_, connection)| connection.upgrade())
+            .ok_or(InjectError::NotLive(flow))?;
+        let result = connection
+            .inject(cx, direction, opcode, payload, pass, intent.clone())
+            .await;
+        if let Err(error) = &result {
+            let _ = intent
+                .settle(cx, format!("refused-or-unknown:{}", error.reason()), 2)
+                .await;
+        }
+        result
+    }
+}
+
+/// Durable intent follows the queued work even if its caller disconnects.
+#[derive(Clone)]
+pub(crate) struct Intent {
+    capture: teapot_store::budget::CaptureHandle,
+    id: i64,
+    settling: Arc<AtomicBool>,
+    pub(crate) simulated_scheduler: bool,
+}
+
+impl Intent {
+    pub(crate) async fn begin(
+        cx: &Cx,
+        capture: teapot_store::budget::CaptureHandle,
+        event: teapot_store::audit::Event,
+        simulated_scheduler: bool,
+    ) -> Result<Self, String> {
+        let mut writer = crate::capture::EvidenceWriter::new(capture.clone());
+        if simulated_scheduler {
+            writer.use_simulated_scheduler();
+        }
+        let id = writer
+            .write(cx, move |conn| {
+                teapot_store::writer::WriterJobOutcome::no_flow_change(
+                    teapot_store::audit::insert(conn, &event).map_err(|error| error.to_string()),
+                )
+            })
+            .await
+            .map_err(|error| error.to_string())??;
+        Ok(Self::new(capture, id, simulated_scheduler))
+    }
+
+    fn new(
+        capture: teapot_store::budget::CaptureHandle,
+        id: i64,
+        simulated_scheduler: bool,
+    ) -> Self {
+        Self {
+            capture,
+            id,
+            settling: Arc::new(AtomicBool::new(false)),
+            simulated_scheduler,
+        }
+    }
+
+    pub(crate) async fn settle(&self, cx: &Cx, reason: String, exit: u8) -> bool {
+        if self.settling.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let id = self.id;
+        let mut writer = crate::capture::EvidenceWriter::new(self.capture.clone());
+        if self.simulated_scheduler {
+            writer.use_simulated_scheduler();
+        }
+        matches!(writer.write(cx, move |conn| {
+            teapot_store::writer::WriterJobOutcome::no_flow_change(
+                conn.execute("UPDATE events SET reason = ?1, exit_code = ?2 WHERE id = ?3 AND command = 'flows.ws.send.intent' AND reason = 'pending'", (reason, exit, id))
+                    .map_err(|e| e.to_string())
+            )
+        }).await, Ok(Ok(1)))
+    }
+
+    pub(crate) async fn message_exists(
+        &self,
+        cx: &Cx,
+        flow: FlowId,
+        seq: u64,
+        direction: WsDirection,
+        opcode: WsOpcode,
+        bytes: u64,
+    ) -> bool {
+        let (Some(flow), Ok(seq), Ok(bytes)) =
+            (flow.to_rowid(), i64::try_from(seq), i64::try_from(bytes))
+        else {
+            return false;
+        };
+        let direction = direction.as_str().to_owned();
+        let opcode = opcode.as_str().to_owned();
+        let mut writer = crate::capture::EvidenceWriter::new(self.capture.clone());
+        if self.simulated_scheduler {
+            writer.use_simulated_scheduler();
+        }
+        matches!(writer.write(cx, move |conn| {
+            teapot_store::writer::WriterJobOutcome::no_flow_change(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM ws_messages WHERE flow_id = ?1 AND seq = ?2 AND direction = ?3 AND opcode = ?4 AND payload_captured = ?5 AND provenance = 'injected')",
+                (flow, seq, direction, opcode, bytes), |row| row.get::<_, bool>(0),
+            ).map_err(|error| error.to_string()))
+        }).await, Ok(Ok(true)))
     }
 }
 
@@ -255,6 +450,12 @@ pub struct ConnectionSpec {
     pub lease: crate::gate::lease::LeaseGuard,
     /// Shared pass request allocator.
     pub allocator: Allocator,
+    /// The writer and clock used for durable injection evidence.
+    pub capture: Option<teapot_store::budget::CaptureHandle>,
+    /// The engine clock for the intent timestamp.
+    pub clock: crate::clock::SharedClock,
+    /// Hold virtual time while the real evidence writer runs in the lab.
+    pub simulated_evidence_scheduler: bool,
     /// Engine-wide originated-work stop path. `None` only in focused tests.
     pub stop: Option<StopController>,
     /// A job browser connection keeps the job's budgets, rate and stop rules.
@@ -278,6 +479,27 @@ struct Connection {
 }
 
 impl Connection {
+    fn preflight(
+        &self,
+        direction: WsDirection,
+        opcode: WsOpcode,
+        payload: &[u8],
+    ) -> Result<(), InjectError> {
+        validate(opcode, payload)?;
+        if payload.len() > self.queue.limits.message_bytes {
+            return Err(InjectError::MessageBytes);
+        }
+        let wire = super::relay::frame_bytes(direction, opcode, payload)
+            .ok_or(InjectError::ControlOpcode)?;
+        let charge = payload.len().saturating_add(wire.len());
+        let reservation = self.queue.reserve(payload.len(), charge)?;
+        drop(reservation);
+        if direction == WsDirection::ClientToServer {
+            let _ = self.check_gate()?;
+        }
+        Ok(())
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "the ordered fail-before-enqueue admission sequence is kept together"
@@ -288,6 +510,8 @@ impl Connection {
         direction: WsDirection,
         opcode: WsOpcode,
         payload: Vec<u8>,
+        intent_pass: Option<(String, String)>,
+        intent: Intent,
     ) -> Result<Receipt, InjectError> {
         validate(opcode, &payload)?;
         if payload.len() > self.queue.limits.message_bytes {
@@ -322,7 +546,7 @@ impl Connection {
                     self.spec.destination.port,
                 );
                 admission = Some(job.admit(cx, label, &target).await?);
-                units = Some(self.spec.allocator.reserve(cx, job.draw()).await?);
+                units = Some(job_injection_unit(cx, job, &self.spec.destination).await?);
             } else {
                 if let Some(stop) = &self.spec.stop {
                     ticket = Some(stop.admit(Work::new(WorkKind::WebSocketInject, label))?);
@@ -346,8 +570,14 @@ impl Connection {
             admission,
             reply: Some(reply),
             charge: None,
+            intent,
         };
         reservation.commit(item, |item| {
+            let current =
+                crate::policy_lock::pass_in_force(&self.spec.gate).map(|p| (p.id, p.digest));
+            if current != intent_pass {
+                return Err(InjectError::IntentPassChanged);
+            }
             if direction == WsDirection::ClientToServer {
                 // Scope/pass/address and stops are current at the atomic
                 // commit. Nothing after this closure can fail before enqueue.
@@ -393,6 +623,18 @@ impl Connection {
             }
         })
     }
+}
+
+pub(crate) async fn job_injection_unit(
+    cx: &Cx,
+    job: &JobRef,
+    destination: &Destination,
+) -> Result<crate::allocator::Units, AllocError> {
+    job.unit(cx, destination).await
+}
+
+pub(crate) fn payload_sha256(payload: &[u8]) -> String {
+    teapot_lua::Digest(Sha256::digest(payload).into()).to_hex()
 }
 
 fn validate(opcode: WsOpcode, payload: &[u8]) -> Result<(), InjectError> {
@@ -462,6 +704,7 @@ pub(crate) struct Queued {
     pub(crate) admission: Option<Admission>,
     pub(crate) reply: Option<oneshot::Sender<Result<Receipt, InjectError>>>,
     charge: Option<Charge>,
+    pub(crate) intent: Intent,
 }
 
 impl std::fmt::Debug for Queued {
@@ -767,6 +1010,74 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn intent_event() -> teapot_store::audit::Event {
+        teapot_store::audit::Event {
+            at_ns: 1,
+            command: "flows.ws.send.intent".to_owned(),
+            client: "cli".to_owned(),
+            client_id: Some("test".to_owned()),
+            args: "{\"flow\":1,\"payload_sha256\":\"test\"}".to_owned(),
+            destructive: 2,
+            confirmation: "yes".to_owned(),
+            pass: None,
+            exit_code: 0,
+            reason: Some("pending".to_owned()),
+        }
+    }
+
+    #[test]
+    fn failed_writer_leaves_a_committed_pending_intent_and_refuses_new_intents() {
+        use std::time::Duration;
+        use teapot_store::backup::GcGate;
+        use teapot_store::blob::BlobConfig;
+        use teapot_store::budget::{CaptureSupervisor, SupervisorParts, SystemProbes};
+        use teapot_store::config::budget::BudgetConfig;
+        use teapot_store::project::ProjectDir;
+        use teapot_store::writer::WriterConfig;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path());
+        let acquired = dir.acquire("intent-test").expect("project");
+        let supervisor = CaptureSupervisor::start(
+            SupervisorParts {
+                dir: dir.clone(),
+                writer: WriterConfig::default(),
+                blobs: BlobConfig::default(),
+                budget: BudgetConfig {
+                    max_store: 64 * 1024 * 1024,
+                    min_free: 16 * 1024 * 1024,
+                    check_interval: Duration::from_secs(600),
+                    ..BudgetConfig::default()
+                },
+                probes: Arc::new(SystemProbes),
+                clock: Arc::new(|| time::OffsetDateTime::from_unix_timestamp(0).expect("epoch")),
+                gate: GcGate::new(),
+            },
+            &acquired.lock,
+        )
+        .expect("capture");
+        let capture = supervisor.handle();
+        let runtime =
+            crate::runtime::build(crate::runtime::RuntimeSettings::new(2)).expect("runtime");
+        runtime.runtime.block_on(async move {
+            let cx = Cx::current().expect("context");
+            let intent = Intent::begin(&cx, capture.clone(), intent_event(), false)
+                .await
+                .expect("durable intent");
+            supervisor.shutdown().expect("stop writer");
+            assert!(!intent.settle(&cx, "sent:1".to_owned(), 0).await);
+            assert!(
+                Intent::begin(&cx, capture, intent_event(), false)
+                    .await
+                    .is_err(),
+                "no send may follow a failed intent write"
+            );
+        });
+        let conn = teapot_store::open::open_read(&dir).expect("reader");
+        let rows = teapot_store::audit::recent(&conn, 10).expect("audit");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].reason.as_deref(), Some("pending"));
+    }
 
     #[test]
     fn the_owner_accounting_decision_is_explicit() {

@@ -550,42 +550,47 @@ pub(super) fn live_pieces(
     Ok(Some((bytes, total)))
 }
 
+pub(super) const WS_MESSAGE_COLUMNS: &str = "seq, direction, opcode, at, payload_hash, payload_captured, payload_observed, \
+     payload_completeness, payload_delivery, payload_stream_from, provenance, \
+     received_hash, received_captured, received_observed, received_completeness, \
+     received_delivery, received_stream_from";
+
 fn ws_messages(conn: &Connection, id: FlowId, rowid: i64) -> Result<Vec<WsMessage>, QueryError> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT seq, direction, opcode, at, payload_hash, payload_captured, payload_observed, \
-         payload_completeness, payload_delivery, payload_stream_from, provenance, \
-         received_hash, received_captured, received_observed, received_completeness, \
-         received_delivery, received_stream_from FROM ws_messages \
-         WHERE flow_id = ?1 ORDER BY seq",
-    )?;
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {WS_MESSAGE_COLUMNS} FROM ws_messages WHERE flow_id = ?1 ORDER BY seq"
+    ))?;
     let mut rows = stmt.query([rowid])?;
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {
-        let direction: String = r.get(1)?;
-        let opcode: String = r.get(2)?;
-        let hash: Vec<u8> = r.get(4)?;
-        let provenance: String = r.get(10)?;
-        let received: Option<Vec<u8>> = r.get(11)?;
-        out.push(WsMessage {
-            seq: unsigned(r.get(0)?),
-            direction: direction
-                .parse::<WsDirection>()
-                .map_err(|_| bad(id, format!("unknown direction {direction:?}")))?,
-            opcode: opcode
-                .parse::<WsOpcode>()
-                .map_err(|_| bad(id, format!("unknown opcode {opcode:?}")))?,
-            at: time_of(r.get(3)?),
-            payload: ws_payload(r, id, 4, &hash)?,
-            provenance: provenance
-                .parse::<WsProvenance>()
-                .map_err(|_| bad(id, format!("unknown WebSocket provenance {provenance:?}")))?,
-            received_payload: received
-                .as_deref()
-                .map(|hash| ws_payload(r, id, 11, hash))
-                .transpose()?,
-        });
+        out.push(ws_message(r, id)?);
     }
     Ok(out)
+}
+
+pub(super) fn ws_message(r: &Row<'_>, id: FlowId) -> Result<WsMessage, QueryError> {
+    let direction: String = r.get(1)?;
+    let opcode: String = r.get(2)?;
+    let hash: Vec<u8> = r.get(4)?;
+    let provenance: String = r.get(10)?;
+    let received: Option<Vec<u8>> = r.get(11)?;
+    Ok(WsMessage {
+        seq: unsigned(r.get(0)?),
+        direction: direction
+            .parse::<WsDirection>()
+            .map_err(|_| bad(id, format!("unknown direction {direction:?}")))?,
+        opcode: opcode
+            .parse::<WsOpcode>()
+            .map_err(|_| bad(id, format!("unknown opcode {opcode:?}")))?,
+        at: time_of(r.get(3)?),
+        payload: ws_payload(r, id, 4, &hash)?,
+        provenance: provenance
+            .parse::<WsProvenance>()
+            .map_err(|_| bad(id, format!("unknown WebSocket provenance {provenance:?}")))?,
+        received_payload: received
+            .as_deref()
+            .map(|hash| ws_payload(r, id, 11, hash))
+            .transpose()?,
+    })
 }
 
 fn ws_payload(r: &Row<'_>, id: FlowId, start: usize, hash: &[u8]) -> Result<Body, QueryError> {

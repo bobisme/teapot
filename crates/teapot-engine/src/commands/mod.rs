@@ -297,6 +297,17 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // bn-2m4t: exact-host clearance revocation.
     Registry::register::<teapot_api::commands::clearances::ClearancesDrop>,
     // bn-2je8: WebSocket command declarations and handlers.
+    Registry::register::<teapot_api::commands::flows_ws::FlowsWsList>,
+    Registry::register::<teapot_api::commands::flows_ws::FlowsWsShow>,
+    Registry::register::<teapot_api::commands::flows_ws::FlowsWsSend>,
+    Registry::register::<teapot_api::commands::intercept_ws::WsRulesAdd>,
+    Registry::register::<teapot_api::commands::intercept_ws::WsRulesList>,
+    Registry::register::<teapot_api::commands::intercept_ws::WsRulesRemove>,
+    Registry::register::<teapot_api::commands::intercept_ws::WsQueueList>,
+    Registry::register::<teapot_api::commands::intercept_ws::WsQueueShow>,
+    Registry::register::<teapot_api::commands::intercept_ws::WsForward>,
+    Registry::register::<teapot_api::commands::intercept_ws::WsDrop>,
+    Registry::register::<teapot_api::commands::intercept_ws::WsEdit>,
     // bn-3pxi: Loopback demo.
     Registry::register::<teapot_api::commands::demo::Demo>,
 ];
@@ -506,6 +517,17 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-2m4t: exact-host clearance revocation.
     Registry::register::<teapot_api::commands::clearances::ClearancesDrop>,
     // bn-2je8: WebSocket command declarations and handlers.
+    Registry::register::<teapot_api::commands::flows_ws::FlowsWsList>,
+    Registry::register::<teapot_api::commands::flows_ws::FlowsWsShow>,
+    Registry::register::<teapot_api::commands::flows_ws::FlowsWsSend>,
+    Registry::register::<teapot_api::commands::intercept_ws::WsRulesAdd>,
+    Registry::register::<teapot_api::commands::intercept_ws::WsRulesList>,
+    Registry::register::<teapot_api::commands::intercept_ws::WsRulesRemove>,
+    Registry::register::<teapot_api::commands::intercept_ws::WsQueueList>,
+    Registry::register::<teapot_api::commands::intercept_ws::WsQueueShow>,
+    Registry::register::<teapot_api::commands::intercept_ws::WsForward>,
+    Registry::register::<teapot_api::commands::intercept_ws::WsDrop>,
+    Registry::register::<teapot_api::commands::intercept_ws::WsEdit>,
     // bn-3pxi: Loopback demo.
     Registry::register::<teapot_api::commands::demo::Demo>,
 ];

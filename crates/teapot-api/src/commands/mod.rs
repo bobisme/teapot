@@ -285,6 +285,17 @@ pub const ALL: &[Describe] = &[
     // bn-2m4t: exact-host clearance revocation.
     CommandInfo::of::<clearances::ClearancesDrop>,
     // bn-2je8: WebSocket command declarations and handlers.
+    CommandInfo::of::<flows_ws::FlowsWsList>,
+    CommandInfo::of::<flows_ws::FlowsWsShow>,
+    CommandInfo::of::<flows_ws::FlowsWsSend>,
+    CommandInfo::of::<intercept_ws::WsRulesAdd>,
+    CommandInfo::of::<intercept_ws::WsRulesList>,
+    CommandInfo::of::<intercept_ws::WsRulesRemove>,
+    CommandInfo::of::<intercept_ws::WsQueueList>,
+    CommandInfo::of::<intercept_ws::WsQueueShow>,
+    CommandInfo::of::<intercept_ws::WsForward>,
+    CommandInfo::of::<intercept_ws::WsDrop>,
+    CommandInfo::of::<intercept_ws::WsEdit>,
     // bn-3pxi: Loopback demo.
     CommandInfo::of::<demo::Demo>,
 ];

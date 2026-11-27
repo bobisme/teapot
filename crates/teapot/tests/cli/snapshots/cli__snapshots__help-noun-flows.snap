@@ -2,7 +2,7 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-delete, diff, export, import, list, minimise, note, race, replay, show, tag, tail, values
+delete, diff, export, import, list, minimise, note, race, replay, show, tag, tail, values, ws
 
 Usage: teapot flows [OPTIONS] <COMMAND>
 
@@ -20,6 +20,7 @@ Commands:
   tag       Add or remove tags on flows
   tail      Stream flows as they finish
   values    List the distinct tags, sessions or hosts
+  ws        list, send, show
   help      Print this message or the help of the given subcommand(s)
 
 Options:

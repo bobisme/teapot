@@ -143,6 +143,8 @@ pub struct ConnContext<R, D: Dial> {
     /// Capture to the store: take a sender per flow with
     /// [`ConnContext::capture_sender`]. `None` in tests without a store.
     pub capture: Option<CaptureHandle>,
+    /// Hold virtual time while the real writer runs in deterministic lab tests.
+    pub simulated_evidence_scheduler: bool,
     /// Browser-clearance observer. The production main listener holds the
     /// unarmed shared instance; an explicitly opened built-in browser
     /// listener replaces it with a private, short-lived armed wrapper. Job
@@ -251,6 +253,7 @@ impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
             dialer,
             minter: Arc::default(),
             capture: None,
+            simulated_evidence_scheduler: false,
             clearance_capture: None,
             bus,
             counters,
@@ -292,6 +295,7 @@ impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
             dialer: Arc::clone(&self.dialer),
             minter: Arc::clone(&self.minter),
             capture: self.capture.clone(),
+            simulated_evidence_scheduler: self.simulated_evidence_scheduler,
             // bn-2m4t: a generic sibling cannot inherit manual capture. The
             // built-in browser listener explicitly installs an armed wrapper
             // after constructing this sibling.
