@@ -46,3 +46,32 @@ The two witnesses cover the plaintext write boundary and HTTPS HTTP/2
 stream behavior. Syscall counts, TLS record boundaries, TCP segmentation,
 NIC packet boundaries and peer arrival timing are outside the guarantee.
 The engine's `release_spread_ns = 0` describes a shared release timestamp.
+
+## Storage qualification
+
+The final exact 100,000-flow storage qualification on
+`fb975af2a870129e7d33ba3a2ddb6365fcbb0acd` passed capture, integrity, disk
+and memory gates. The unpaused arm sustained 7,180 flows/s, 43.6% above the
+5,000 flows/s target, committed all flows in 13.93 s, and drained the search
+backlog in 17.77 s. The segmented control reached 8,206 flows/s excluding
+22.32 s of deliberate pauses and drained in 0.20 s. Project, warm-project and
+backup verification were clean in both arms; peak project-plus-backup use was
+984.5 MB or less and peak RSS was 159 MB or less.
+
+Common body-text counts remain outside T4 and the broadest full result set
+remains outside T5. The worst qualified unpaused case,
+`body:"invalid credentials"`, took 1,742.98/342.88 ms for a cold/warm count
+and 1,731.9/358.0 ms for all matches. The `detail=column` trigram index leaves
+14,467 candidate flows for exact residual evaluation. Every answer matched
+the generated truth; this is a bounded first-release latency limit, not a
+correctness exception. M6.5 will compare body-only `detail=full`, distinct-body
+candidate confirmation and a Tantivy exact-substring side index before any
+storage-engine migration.
+
+The qualification retained the load, CPU-pressure, sampling and external-work
+gates. Global I/O PSI was informational because a freshly restarted Ghostty
+reproduced high I/O PSI with idle NVMe; ten quiet project-device samples and a
+transient benchmark cgroup supplied the storage-specific gate. Four excluded
+attempts are preserved and do not contribute results. Exact method, hashes,
+query timings and evidence paths are in
+[the M6 performance record](m6-perf.md#final-quiet-device-storage-run-bn-26wq).

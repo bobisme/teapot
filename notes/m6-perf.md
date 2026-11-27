@@ -991,6 +991,91 @@ its JSONL, historical log and host-sample hashes are respectively
 `e326c430a21f1effc90fb3487716ac371cbdcfd4ef2253ccb35ca6932404cce5`
 and `196566b61eb65afd10767d326de334e48859c1dd0ac475d730be1b71f92ff682`.
 
+##### Final quiet-device storage run (`bn-26wq`)
+
+The final run repeated the exact 100,000-flow workload on
+`fb975af2a870129e7d33ba3a2ddb6365fcbb0acd` (schema 11): eight capture
+threads, unlimited offered rate, 25% body scale (165 MB), readers and the
+indexer enabled, and a 12 GB disk guard. The benchmark source SHA-256 was
+`6832743b853d133751ea294d1a64485773a6b5e65c32f913acd25bd9d66c3861`,
+`Cargo.lock` was
+`214cf0f6a8c5fd9aa482c21fae033632d9a5a191a9add8d6df22da22fa0f3fed`,
+and the frozen executable was
+`bb4b0ae7b74c1afbbd59cd78c17934772550cbceb3ee2cf7ecc98319684fbf84`.
+The benchmark source is byte-identical to the earlier `2990529d` run; the
+store query and index code did not change between those revisions.
+
+Fresh Ghostty processes reproduced 38% to 65% global I/O PSI while the
+project NVMe was idle. Global I/O PSI was therefore recorded but not used as
+a storage-idleness proxy. The predeclared replacement retained the original
+load1 (at most 12), CPU PSI `some avg10` (at most 0.20), sampling-gap (at most
+1.75 s), and external compiler/test/browser gates. It additionally required
+ten consecutive project-device samples at no more than 50 active ms/s and
+5 MiB/s before launch, and ran each arm in its own transient systemd scope so
+that scope-local I/O PSI was recorded. Four attempts were excluded before a
+result was counted: two overlapped Scourge Cargo/rustfmt work and two failed
+the device preflight. Scourge then held builds for the two qualified arms.
+
+| Store measure | Earlier current segmented | Final segmented | Earlier current unpaused | Final unpaused |
+|---|---:|---:|---:|---:|
+| Capture and final commit excluding deliberate pauses | 15.96 s | 12.19 s | 26.55 s | 13.93 s |
+| Capture throughput | 6,267 flows/s | 8,206 flows/s | 3,766 flows/s | 7,180 flows/s |
+| Deliberate pauses | 26.59 s | 22.32 s | 0 s | 0 s |
+| Indexed at final commit | 99,000 | 99,050 | 7,751 | 6,594 |
+| Drain after final commit | 0.20 s | 0.20 s | 21.79 s | 17.77 s |
+| Capture to fully searchable | not recorded | 34.71 s | 48.34 s | 31.70 s |
+| Peak project / project plus backup | 515.3 / 984.2 MB | 505.3 / 984.5 MB | not recorded / not recorded | 528.4 / 982.8 MB |
+
+The unpaused rate improved 90.65% and now clears the 5,000 flows/s sustained
+capture target by 43.6%. Its drain improved 18.45%. The segmented rate
+improved 30.94%, but remains a pause-assisted control rather than the
+sustained result. Unpaused send-to-commit p50/p95/p99/max was
+277.27/314.70/354.64/365.21 ms. The segmented control was
+50.91/123.02/134.28/144.56 ms and recorded no full-queue events.
+
+Every generated answer matched, and the project, warm project, and backup
+verification passes were clean. The unpaused process peaked at 159 MB RSS;
+cold/warm project verification took 5.28/2.70 s and backup verification took
+2.74 s. Its decoded-gzip body p95 was 0.75/0.59 ms cold/warm. The segmented
+arm peaked at 155 MB RSS and measured 5.35/3.00 s project verification,
+3.17 s backup verification, and 0.92/0.57 ms decoded-gzip p95.
+
+The remaining misses are common-text counts and full result sets, not capture
+or correctness failures:
+
+| Unpaused query | T4 count cold/warm | T5 all cold/warm | Decision |
+|---|---:|---:|---|
+| `header:authorization` | 152.67/7.18 ms | 319.0/14.3 ms | pass |
+| `login` | 1,037.32/143.85 ms | 967.5/156.7 ms | T4 miss; T5 pass |
+| `body:"invalid credentials"` | 1,742.98/342.88 ms | 1,731.9/358.0 ms | T4 and T5 miss |
+| `body:"add to basket"` | 1,077.03/107.80 ms | 1,039.7/110.9 ms | T4 miss; cold T5 misses by 39.7 ms |
+| `res.header:content-type` | 428.72/79.70 ms | 955.4/207.5 ms | warm T4 miss; T5 pass |
+
+`detail=column` stores trigram presence without positions. Longer needles are
+therefore supersets that the evaluator must confirm: `login` left 16,651
+candidate flows and `body:"invalid credentials"` left 14,467. M6 accepts
+these measured common-text limits because answers remain exact, rare terms
+and pages remain interactive, and changing the index after release
+qualification would reopen capture, migration, durability, backup and disk
+qualification. M6.5 should compare three bounded designs on this same corpus:
+`detail=full` for body text only, confirming each distinct candidate body once
+before following its flow links, and a Tantivy side index. Tantivy needs an
+exact-substring prototype rather than its built-in n-gram tokenizer alone;
+that tokenizer assigns every n-gram position zero, while phrase queries need
+positions. A side index must also prove SQLite/index commit-watermark recovery,
+delete/reinsert behavior, backup/restore and verification before adoption.
+
+Qualified evidence is under
+`target/bn-26wq/fb975af2-20261127/{unpaused-r5,segmented-r1}/`. The unpaused
+raw log, host samples and qualification record hashes are respectively
+`73774129f5ce13395ffd966e0b15d943f18516a37343ab5d6066880b261d0fca`,
+`f58123a8face60ab6ff53e5c52e4f9b38d1611fc570d37bda36e118c95d933bf`
+and `8fba184b1cc5a532ac52d63d58bf4820e41ebe04bdafc04ee49e910c3bca3443`.
+The segmented hashes are
+`d39fe4bbf9d0ed8dbbc8f2fa7f1b3387bfeb1bad79805b96680aef262622803d`,
+`1b905a948795fe4b97c33d99cf51581f8fa066c4de1c68708d4cb4aad26a8c28`
+and `6bd8de8afd452c5be6f9e6991da33a77558872fc2950219b1bbfc6cca655859e`.
+
 #### TUI filter at 100,000 rows
 
 The release simulator test in the commands above passed on `909d2ab5580b`.
