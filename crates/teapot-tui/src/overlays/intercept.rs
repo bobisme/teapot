@@ -85,6 +85,7 @@ use teapot_api::commands::intercept::{
     InterceptDirection, InterceptRuleRow, InterceptStatus, PausedDetail, PausedRow,
     QueueResumeReceipt,
 };
+use teapot_api::commands::intercept_ws::PausedWsRow;
 use teapot_api::registry::CommandError;
 use teapot_core::scope::OutOfScope;
 
@@ -275,6 +276,7 @@ enum Arrival {
         queue: Result<Vec<PausedRow>, CommandError>,
         /// Read only while the queue overlay is open.
         rules: Option<Result<Vec<InterceptRuleRow>, CommandError>>,
+        websocket: Option<Vec<PausedWsRow>>,
     },
     /// A decision or a change from the queue overlay.
     Did {
@@ -328,6 +330,7 @@ enum Pane {
     #[default]
     Queue,
     Rules,
+    WebSocket,
 }
 
 /// The open editor.
@@ -390,6 +393,8 @@ struct State {
     since_poll: Option<Duration>,
     cursor: usize,
     rule_cursor: usize,
+    websocket_queue: Vec<PausedWsRow>,
+    websocket_cursor: usize,
     pane: Pane,
     /// The last decision's outcome, under the status line.
     banner: Option<(Role, String)>,
@@ -462,14 +467,19 @@ fn start_poll(app: &App) -> Cmd<Msg> {
     s.polling = true;
     let inbox = Arc::clone(&s.inbox);
     let showing = s.showing;
+    let websocket = showing && s.pane == Pane::WebSocket;
     Cmd::task(move || {
         let status = call!(&client, "intercept.status", json!({}));
         let queue = call!(&client, "intercept.queue.list", json!({}));
         let rules = showing.then(|| call!(&client, "intercept.rules.list", json!({})));
+        let websocket = websocket
+            .then(|| call!(&client, "intercept.ws.queue.list", json!({})))
+            .and_then(Result::ok);
         lock(&inbox).push(Arrival::Polled {
             status,
             queue,
             rules,
+            websocket,
         });
         Msg::Action(REFRESH)
     })
@@ -560,6 +570,7 @@ fn polled(
     status: Result<InterceptStatus, CommandError>,
     queue: Result<Vec<PausedRow>, CommandError>,
     rules: Option<Result<Vec<InterceptRuleRow>, CommandError>>,
+    websocket: Option<Vec<PausedWsRow>>,
 ) {
     let mut toasts = Vec::new();
     let mut paused_flows: Option<BTreeSet<u64>> = None;
@@ -573,6 +584,13 @@ fn polled(
         if let Some(Ok(rules)) = rules {
             s.rules = rules;
             s.rule_cursor = s.rule_cursor.min(s.rules.len().saturating_sub(1));
+        }
+        if let Some(rows) = websocket {
+            let selected = s.websocket_queue.get(s.websocket_cursor).map(|row| row.id);
+            s.websocket_cursor = selected
+                .and_then(|id| rows.iter().position(|row| row.id == id))
+                .unwrap_or_else(|| s.websocket_cursor.min(rows.len().saturating_sub(1)));
+            s.websocket_queue = rows;
         }
         match queue {
             Ok(queue) => {
@@ -632,7 +650,10 @@ fn polled(
 // ---- the queue overlay ---------------------------------------------------------
 
 /// The keys bound in `context`, and their footer entries.
-fn context_keys(app: &App, context: &str) -> (Keys<ActionId>, Vec<(String, &'static str)>) {
+pub(super) fn context_keys(
+    app: &App,
+    context: &str,
+) -> (Keys<ActionId>, Vec<(String, &'static str)>) {
     let mut keys = Keys::new();
     let mut footer = Vec::new();
     for binding in app.keymap().keys().bindings() {
@@ -682,6 +703,7 @@ impl Modal<Msg> for QueueOverlay {
         let (len, at) = match s.pane {
             Pane::Queue => (s.queue.len(), s.cursor),
             Pane::Rules => (s.rules.len(), s.rule_cursor),
+            Pane::WebSocket => (s.websocket_queue.len(), s.websocket_cursor),
         };
         let to = match key.code {
             KeyCode::Up | KeyCode::Char('k') => at.saturating_sub(1),
@@ -693,6 +715,7 @@ impl Modal<Msg> for QueueOverlay {
         match s.pane {
             Pane::Queue => s.cursor = to,
             Pane::Rules => s.rule_cursor = to,
+            Pane::WebSocket => s.websocket_cursor = to,
         }
         Handled::Consumed
     }
@@ -718,12 +741,16 @@ impl Modal<Msg> for QueueOverlay {
             lines.push(Line::from_spans(escaped(text, *role)));
         }
         lines.push(Line::from_spans([]));
-        let rules = rule_lines(&s);
-        // The paused flows get what the rules leave, scrolled to the cursor.
-        let room = usable.saturating_sub(lines.len() + 2 + rules.len()).max(1);
-        lines.extend(queue_lines(&s, room));
-        lines.push(Line::from_spans([]));
-        lines.extend(rules);
+        if s.pane == Pane::WebSocket {
+            lines.extend(websocket_lines(&s, usable.saturating_sub(lines.len())));
+        } else {
+            let rules = rule_lines(&s);
+            // The paused flows get what the rules leave, scrolled to the cursor.
+            let room = usable.saturating_sub(lines.len() + 2 + rules.len()).max(1);
+            lines.extend(queue_lines(&s, room));
+            lines.push(Line::from_spans([]));
+            lines.extend(rules);
+        }
         for (i, line) in lines.iter().take(usable).enumerate() {
             let Ok(y) = u16::try_from(i) else { break };
             surface.line(body.row(y), line);
@@ -736,6 +763,42 @@ impl Modal<Msg> for QueueOverlay {
             None,
         );
     }
+}
+
+fn websocket_lines(s: &State, room: usize) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::from_spans([Span::role(
+        format!("Paused WebSocket messages ({})", s.websocket_queue.len()),
+        Role::Accent,
+    )])];
+    if s.websocket_queue.is_empty() {
+        lines.push(Line::from_spans([Span::role(
+            "  No paused WebSocket messages",
+            Role::Muted,
+        )]));
+        return lines;
+    }
+    let rows = room.saturating_sub(1);
+    let first = (s.websocket_cursor + 1).saturating_sub(rows);
+    for (index, row) in s.websocket_queue.iter().enumerate().skip(first).take(rows) {
+        let selected = index == s.websocket_cursor;
+        let flow = row
+            .flow
+            .map_or_else(|| "not captured".to_owned(), |id| format!("flow #{id}"));
+        let text = format!(
+            "{}#{} {} {} B {} · {flow} · rule {}",
+            if selected { "> " } else { "  " },
+            row.id,
+            row.opcode,
+            row.bytes,
+            row.direction,
+            row.rule
+        );
+        lines.push(Line::from_spans(escaped(
+            &text,
+            if selected { Role::Accent } else { Role::Text },
+        )));
+    }
+    lines
 }
 
 fn pane_role(s: &State, pane: Pane) -> Role {
@@ -1060,6 +1123,43 @@ fn decide(
     })
 }
 
+fn selected_websocket(app: &App) -> Option<PausedWsRow> {
+    let s = app.intercept.borrow();
+    s.websocket_queue.get(s.websocket_cursor).cloned()
+}
+
+fn decide_websocket(app: &App, command: &'static str, decision: &str) -> Cmd<Msg> {
+    if app.overlays().top() != Some(actions::INTERCEPT) {
+        return Cmd::None;
+    }
+    let Some(row) = selected_websocket(app) else {
+        return Cmd::None;
+    };
+    let id = row.id;
+    decide(
+        app,
+        format!("{decision} WebSocket message #{id}"),
+        false,
+        move |client| call_value(client, command, json!({"id": id})),
+    )
+}
+
+/// Toggle between HTTP and WebSocket paused messages in the intercept queue.
+pub fn switch_websocket(app: &mut App) -> Cmd<Msg> {
+    if app.overlays().top() != Some(actions::INTERCEPT) {
+        return Cmd::None;
+    }
+    {
+        let mut state = app.intercept.borrow_mut();
+        state.pane = if state.pane == Pane::WebSocket {
+            Pane::Queue
+        } else {
+            Pane::WebSocket
+        };
+    }
+    start_poll(app)
+}
+
 /// The paused row under the queue cursor.
 fn selected(app: &App) -> Option<PausedRow> {
     let s = app.intercept.borrow();
@@ -1068,6 +1168,9 @@ fn selected(app: &App) -> Option<PausedRow> {
 
 /// `f`: forwards the paused flow under the cursor unchanged.
 pub fn forward(app: &mut App) -> Cmd<Msg> {
+    if app.intercept.borrow().pane == Pane::WebSocket {
+        return decide_websocket(app, "intercept.ws.forward", "Forwarded");
+    }
     let Some(row) = selected(app) else {
         return Cmd::None;
     };
@@ -1081,6 +1184,9 @@ pub fn forward(app: &mut App) -> Cmd<Msg> {
 /// remove the rule under the cursor.
 pub fn drop_held(app: &mut App) -> Cmd<Msg> {
     let pane = app.intercept.borrow().pane;
+    if pane == Pane::WebSocket {
+        return decide_websocket(app, "intercept.ws.drop", "Dropped");
+    }
     if pane == Pane::Rules {
         let rule = {
             let s = app.intercept.borrow();
@@ -1110,6 +1216,9 @@ pub fn drop_held(app: &mut App) -> Cmd<Msg> {
 
 /// `F`: asks, then forwards every paused flow unchanged.
 pub fn forward_all(app: &mut App) -> Cmd<Msg> {
+    if app.intercept.borrow().pane == Pane::WebSocket {
+        return Cmd::None;
+    }
     let ids: Vec<u64> = app.intercept.borrow().queue.iter().map(|r| r.id).collect();
     if ids.is_empty() {
         return Cmd::None;
@@ -1244,7 +1353,7 @@ pub fn switch_pane(app: &mut App) -> Cmd<Msg> {
     let mut s = app.intercept.borrow_mut();
     s.pane = match s.pane {
         Pane::Queue => Pane::Rules,
-        Pane::Rules => Pane::Queue,
+        Pane::Rules | Pane::WebSocket => Pane::Queue,
     };
     Cmd::None
 }
@@ -1262,6 +1371,14 @@ pub fn open_edit_help(app: &mut App) -> Cmd<Msg> {
 /// `Enter`: opens the editor on the paused message under the cursor and
 /// reads it (`intercept.queue.show`, on a worker).
 pub fn edit(app: &mut App) -> Cmd<Msg> {
+    if app.intercept.borrow().pane == Pane::WebSocket
+        && app.overlays().top() == Some(actions::INTERCEPT)
+    {
+        let row = selected_websocket(app);
+        return row.map_or(Cmd::None, |row| {
+            super::websocket_intercept::open_paused(app, row)
+        });
+    }
     let Some(row) = selected(app) else {
         return Cmd::None;
     };
@@ -1564,9 +1681,10 @@ pub fn refresh(app: &mut App) -> Cmd<Msg> {
             status,
             queue,
             rules,
+            websocket,
         } = arrival
         {
-            polled(app, status, queue, rules);
+            polled(app, status, queue, rules, websocket);
             let mut s = app.intercept.borrow_mut();
             again |= std::mem::take(&mut s.again);
         } else {

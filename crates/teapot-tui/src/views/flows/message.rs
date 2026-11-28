@@ -89,11 +89,19 @@ pub enum Tab {
     Timing,
     /// Tags.
     Notes,
+    /// Captured and paused WebSocket messages.
+    Messages,
 }
 
 impl Tab {
     /// Every tab, in order.
-    pub const ALL: [Self; 4] = [Self::Request, Self::Response, Self::Timing, Self::Notes];
+    pub const ALL: [Self; 5] = [
+        Self::Request,
+        Self::Response,
+        Self::Timing,
+        Self::Notes,
+        Self::Messages,
+    ];
 
     /// The tab's title.
     #[must_use]
@@ -103,6 +111,7 @@ impl Tab {
             Self::Response => "Response",
             Self::Timing => "Timing",
             Self::Notes => "Notes",
+            Self::Messages => "Messages",
         }
     }
 
@@ -112,11 +121,12 @@ impl Tab {
             Self::Response => 1,
             Self::Timing => 2,
             Self::Notes => 3,
+            Self::Messages => 4,
         }
     }
 
-    const fn by(self, step: isize) -> Self {
-        let n = Self::ALL.len().cast_signed();
+    const fn by(self, step: isize, websocket: bool) -> Self {
+        let n = if websocket { 5 } else { 4 };
         let i = (self.index().cast_signed() + step).rem_euclid(n);
         Self::ALL[i.cast_unsigned()]
     }
@@ -229,7 +239,7 @@ impl Prepared {
         match tab {
             Tab::Request => self.request_sent.is_some(),
             Tab::Response => self.response_sent.is_some(),
-            Tab::Timing | Tab::Notes => false,
+            Tab::Timing | Tab::Notes | Tab::Messages => false,
         }
     }
 
@@ -427,11 +437,18 @@ impl MessagePane {
     }
 
     /// Draws the pane in `area` for the selected flow `selected` (its row).
-    pub fn draw(&self, surface: &mut Surface<'_, '_>, area: Rect, selected: Option<&Row>) {
+    pub fn draw(
+        &self,
+        surface: &mut Surface<'_, '_>,
+        area: Rect,
+        selected: Option<&Row>,
+        websocket: &super::websocket::History,
+    ) {
         if area.is_empty() {
             return;
         }
-        self.draw_tabs(surface, area.row(0));
+        let is_websocket = selected.is_some_and(|row| row.websocket);
+        self.draw_tabs(surface, area.row(0), is_websocket);
         let Some(row) = selected else {
             surface.line(
                 area.row(1),
@@ -451,6 +468,10 @@ impl MessagePane {
             area.width,
             area.height.saturating_sub(2),
         );
+        if self.tab == Tab::Messages {
+            websocket.draw(surface, content, row.id);
+            return;
+        }
         let Some(prepared) = shown else {
             let text = match &self.fetch.failure {
                 Some((id, why)) if *id == row.id => format!("Not loaded: {why}"),
@@ -479,10 +500,24 @@ impl MessagePane {
         self.draw_content(surface, top, prepared);
     }
 
-    fn draw_tabs(&self, surface: &mut Surface<'_, '_>, area: Rect) {
+    fn draw_tabs(&self, surface: &mut Surface<'_, '_>, area: Rect, websocket: bool) {
         let mut x = area.x;
         for (i, tab) in Tab::ALL.into_iter().enumerate() {
-            let title = format!(" {} ", tab.title());
+            if tab == Tab::Messages && !websocket {
+                break;
+            }
+            let title = if websocket && area.width < 49 {
+                match tab {
+                    Tab::Request => "Req",
+                    Tab::Response => "Res",
+                    Tab::Timing => "Time",
+                    Tab::Notes => "Notes",
+                    Tab::Messages => "Messages",
+                }
+                .to_owned()
+            } else {
+                format!(" {} ", tab.title())
+            };
             let role = if tab == self.tab {
                 Role::Selected
             } else {
@@ -522,7 +557,7 @@ impl MessagePane {
                 },
                 "as sent to the client",
             ),
-            Tab::Timing | Tab::Notes => return None,
+            Tab::Timing | Tab::Notes | Tab::Messages => return None,
         };
         if !prepared.has_sent(self.tab) {
             return None;
@@ -707,7 +742,7 @@ fn facts(d: &FlowDetail, tab: Tab) -> Vec<(Pieces, Option<FoldPoint>)> {
                 out.push(field("websocket", format!("{n} messages")));
             }
         }
-        Tab::Request | Tab::Response => {}
+        Tab::Request | Tab::Response | Tab::Messages => {}
     }
     out
 }
@@ -765,6 +800,9 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub(crate) fn follow(app: &mut App) -> Cmd<Msg> {
     let Some(row) = app.selected_row() else {
         let pane = &mut app.flows.message;
+        if pane.tab == Tab::Messages {
+            pane.set_tab(Tab::Request);
+        }
         if pane.shown.take().is_some() {
             pane.changed();
         }
@@ -772,6 +810,9 @@ pub(crate) fn follow(app: &mut App) -> Cmd<Msg> {
     };
     let pane = &mut app.flows.message;
     let id = row.id;
+    if !row.websocket && pane.tab == Tab::Messages {
+        pane.set_tab(Tab::Request);
+    }
     if pane.shown.as_ref().is_some_and(|(shown, _)| *shown != id) {
         pane.scroll = 0;
     }
@@ -867,20 +908,26 @@ impl MessagePane {
 
 /// `Tab`: the next tab.
 pub fn next_tab(app: &mut App) -> Cmd<Msg> {
-    let pane = &mut app.flows.message;
-    pane.set_tab(pane.tab.by(1));
-    Cmd::None
+    change_tab(app, 1)
 }
 
 /// `BackTab` (Shift+Tab): the previous tab.
 pub fn prev_tab(app: &mut App) -> Cmd<Msg> {
+    change_tab(app, -1)
+}
+
+fn change_tab(app: &mut App, step: isize) -> Cmd<Msg> {
+    let websocket = app.selected_row().is_some_and(|row| row.websocket);
     let pane = &mut app.flows.message;
-    pane.set_tab(pane.tab.by(-1));
-    Cmd::None
+    pane.set_tab(pane.tab.by(step, websocket));
+    super::websocket::follow(app)
 }
 
 /// `J`: scroll the message a line down.
 pub fn scroll_down(app: &mut App) -> Cmd<Msg> {
+    if super::websocket::active(app) {
+        return super::websocket::move_by(app, 1);
+    }
     // bn-1ti: the whole body or hex view scrolls instead, when it shows.
     if let Some(cmd) = super::large_body::scroll(app, 1) {
         return cmd;
@@ -891,6 +938,9 @@ pub fn scroll_down(app: &mut App) -> Cmd<Msg> {
 
 /// `K`: scroll the message a line up.
 pub fn scroll_up(app: &mut App) -> Cmd<Msg> {
+    if super::websocket::active(app) {
+        return super::websocket::move_by(app, -1);
+    }
     if let Some(cmd) = super::large_body::scroll(app, -1) {
         return cmd;
     }
@@ -900,6 +950,9 @@ pub fn scroll_up(app: &mut App) -> Cmd<Msg> {
 
 /// `Ctrl+d`: scroll the message half a page down.
 pub fn half_page_down(app: &mut App) -> Cmd<Msg> {
+    if super::websocket::active(app) {
+        return super::websocket::half_page(app, 1);
+    }
     if let Some(cmd) = super::large_body::scroll(app, super::large_body::half_page(app)) {
         return cmd;
     }
@@ -910,6 +963,9 @@ pub fn half_page_down(app: &mut App) -> Cmd<Msg> {
 
 /// `Ctrl+u`: scroll the message half a page up.
 pub fn half_page_up(app: &mut App) -> Cmd<Msg> {
+    if super::websocket::active(app) {
+        return super::websocket::half_page(app, -1);
+    }
     if let Some(cmd) = super::large_body::scroll(app, -super::large_body::half_page(app)) {
         return cmd;
     }
@@ -984,9 +1040,9 @@ mod tests {
 
     #[test]
     fn tabs_cycle_both_ways() {
-        assert_eq!(Tab::Request.by(1), Tab::Response);
-        assert_eq!(Tab::Notes.by(1), Tab::Request);
-        assert_eq!(Tab::Request.by(-1), Tab::Notes);
+        assert_eq!(Tab::Request.by(1, false), Tab::Response);
+        assert_eq!(Tab::Notes.by(1, false), Tab::Request);
+        assert_eq!(Tab::Request.by(-1, false), Tab::Notes);
     }
 
     #[test]

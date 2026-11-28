@@ -42,6 +42,9 @@ pub struct FlowsWsListArgs {
     /// the preceding call for the same flow.
     #[serde(default)]
     pub after: Option<u64>,
+    /// Include a short captured payload prefix for each row in JSON.
+    #[serde(default)]
+    pub preview: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -54,6 +57,9 @@ pub struct WsMessageRow {
     pub completeness: String,
     pub provenance: String,
     pub at: String,
+    /// At most 64 captured bytes, decoded as text or base64.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }
 
 #[derive(Debug)]
@@ -62,8 +68,8 @@ impl Command for FlowsWsList {
     type Args = FlowsWsListArgs;
     type Output = Vec<WsMessageRow>;
     const SPEC: CommandSpec = CommandSpec::new("flows.ws.list", "List the messages captured on a WebSocket flow", "messages")
-        .about("Lists one bounded page of complete WebSocket messages in relay order, including direction, opcode, capture length and provenance. The `next-page` advice gives the stable sequence cursor and command for the next page. Concurrent appends have higher sequences and never shift or repeat earlier pages. Payload bytes are deliberately absent; use `flows ws show`. Works with no engine running and never exposes connection credentials.")
-        .args(&[ArgHint::positional("flow").value_name("FLOW"), ArgHint::flag("limit").value_name("N"), ArgHint::flag("after").value_name("SEQ")]).columns(LIST_COLUMNS)
+        .about("Lists one bounded page of complete WebSocket messages in relay order, including direction, opcode, capture length and provenance. The `next-page` advice gives the stable sequence cursor and command for the next page. Concurrent appends have higher sequences and never shift or repeat earlier pages. Payload bytes are omitted by default; opt into short previews or use `flows ws show`. Works with no engine running and never exposes connection credentials.")
+        .args(&[ArgHint::positional("flow").value_name("FLOW"), ArgHint::flag("limit").value_name("N"), ArgHint::flag("after").value_name("SEQ"), ArgHint::flag("preview")]).columns(LIST_COLUMNS)
         .examples(&[Example::new("Messages on the latest flow", "teapot flows ws list @last"), Example::new("Machine-readable history", "teapot flows ws list 42 --limit 100 --json")])
         .workflow(&[Example::new("Find WebSocket flows", "teapot flows list is:websocket"), Example::new("List one flow's messages", "teapot flows ws list @last --json"), Example::new("Read one payload", "teapot flows ws show @last 0 --json")]);
 }

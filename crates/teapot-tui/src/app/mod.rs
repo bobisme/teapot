@@ -134,6 +134,7 @@ pub struct App {
     // bn-2tug: Tour overlay and progress.
     pub(crate) tour: crate::overlays::tour::progress::TourHandle,
     // bn-q1xx: WebSocket message pane and editor.
+    pub(crate) websocket_editor: crate::overlays::websocket_intercept::Handle,
     // bn-f6h6: the commands that wait, each on its own thread.
     pub(crate) waits: crate::overlays::result::waiting::Waits,
 }
@@ -214,6 +215,7 @@ impl App {
             // bn-2tug: Tour overlay and progress.
             tour: crate::overlays::tour::progress::TourHandle::default(),
             // bn-q1xx: WebSocket message pane and editor.
+            websocket_editor: crate::overlays::websocket_intercept::Handle::default(),
             waits: crate::overlays::result::waiting::Waits::default(),
         }
     }
@@ -437,6 +439,10 @@ impl App {
         clippy::match_same_arms,
         reason = "one arm per bone's slot; each bone fills its own"
     )]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the event dispatch keeps the views' integration slots together"
+    )]
     fn on_event(&mut self, event: Event) -> Cmd<Msg> {
         self.count_paint_key(&event);
         // bn-1vd: the stop key works in every state, over any overlay.
@@ -577,6 +583,7 @@ impl App {
                 // bn-2tug: Tour overlay and progress.
                 batch.push(crate::overlays::tour::progress::on_tick(self, dt));
                 // bn-q1xx: WebSocket message pane and editor.
+                batch.push(crate::views::flows::websocket::on_tick(self, dt));
                 // bn-f6h6: the answers of commands that waited.
                 batch.push(crate::overlays::result::waiting::on_tick(self));
 
@@ -659,6 +666,20 @@ impl Model for App {
             Msg::QuitChoice(choice) => quit::on_choice(self, choice),
             // bn-1vd: actions and their replies.
             msg @ (Msg::Action(_) | Msg::ActionConfirmed(_) | Msg::CommandDone(_)) => {
+                if let Msg::CommandDone(done) = &msg {
+                    if crate::views::flows::websocket::on_done(self, done) {
+                        return Cmd::None;
+                    }
+                    if crate::overlays::websocket_intercept::on_done(self, done) {
+                        return if done.result.is_ok()
+                            && done.action == crate::overlays::websocket_intercept::DECIDE
+                        {
+                            crate::overlays::intercept::poll(self)
+                        } else {
+                            Cmd::None
+                        };
+                    }
+                }
                 // bn-2kd: refusals and the stop report become toasts; the
                 // shell's own status poll goes no further.
                 if let Msg::CommandDone(done) = &msg

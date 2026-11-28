@@ -1,0 +1,24 @@
+ teapot  proxy ?  intercept -
+ ┌Paused WebSocket #7 · server_to_client · text───────────────────────────────┐
+ │                                                                            │
+ │ welcome                                                                    │→
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │b
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │ Ctrl+s forward/send · Ctrl+r original · Ctrl+d drop · F1 help · Esc close  │
+ │                                                                            │
+ └────────────────────────────────────────────────────────────────────────────┘
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

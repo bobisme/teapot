@@ -13,11 +13,12 @@ Options:
       --after <SEQ>  Continue after this message sequence, from the `next-page` advice of
                      the preceding call for the same flow.
       --limit <N>    Most message rows, 1 to 1000. [default: 100]
+      --preview      Include a short captured payload prefix for each row in JSON.
   -h, --help         Print help
 
 Global options: --project, --format/--json, --fields, --no-header, --raw, --quiet and --no-color apply; the engine flags (--pass, --enforce, --lock-policy), --yes and --dry-run do not (see `teapot --help`).
 
-Lists one bounded page of complete WebSocket messages in relay order, including direction, opcode, capture length and provenance. The `next-page` advice gives the stable sequence cursor and command for the next page. Concurrent appends have higher sequences and never shift or repeat earlier pages. Payload bytes are deliberately absent; use `flows ws show`. Works with no engine running and never exposes connection credentials.
+Lists one bounded page of complete WebSocket messages in relay order, including direction, opcode, capture length and provenance. The `next-page` advice gives the stable sequence cursor and command for the next page. Concurrent appends have higher sequences and never shift or repeat earlier pages. Payload bytes are omitted by default; opt into short previews or use `flows ws show`. Works with no engine running and never exposes connection credentials.
 
 Examples:
   # Messages on the latest flow

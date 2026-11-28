@@ -493,7 +493,7 @@ pub const ACTIONS: &[ActionDef] = &[
     ActionDef::ui("message.next-tab", crate::views::flows::message::next_tab)
         .keys(&[(FLOWS, "Tab")])
         .hint("tab")
-        .help("Show the next message tab (Request, Response, Timing, Notes)"),
+        .help("Show the next detail tab, including Messages on WebSocket flows"),
     ActionDef::ui("message.prev-tab", crate::views::flows::message::prev_tab)
         .keys(&[(FLOWS, "BackTab")])
         .hint("tab")
@@ -504,11 +504,11 @@ pub const ACTIONS: &[ActionDef] = &[
     )
     .keys(&[(FLOWS, "J")])
     .hint("scroll")
-    .help("Scroll the message a line down"),
+    .help("Scroll the detail down or select the next WebSocket message"),
     ActionDef::ui("message.scroll-up", crate::views::flows::message::scroll_up)
         .keys(&[(FLOWS, "K")])
         .hint("scroll")
-        .help("Scroll the message a line up"),
+        .help("Scroll the detail up or select the previous WebSocket message"),
     ActionDef::ui(
         "message.half-page-down",
         crate::views::flows::message::half_page_down,
@@ -1367,16 +1367,37 @@ pub const ACTIONS: &[ActionDef] = &[
     .hint("tour")
     .help("Take in the tour evidence a worker read"),
     // bn-q1xx: WebSocket message pane and editor.
+    ActionDef::ui("intercept.websocket", crate::overlays::intercept::switch_websocket)
+        .keys(&[(INTERCEPT, "w")]).hint("websocket").help("Show the paused WebSocket messages"),
+    ActionDef::ui("websocket.inject", crate::views::flows::websocket::inject)
+        .keys(&[(FLOWS, "I")]).hint("inject").help("Open the WebSocket text injection editor"),
+    ActionDef::ui("websocket.send", crate::overlays::websocket_intercept::send)
+        .keys(&[(crate::overlays::websocket_intercept::CONTEXT, "Ctrl+s")])
+        .hint("forward/send").help("Forward the paused WebSocket message or send the injected text"),
+    ActionDef::ui("websocket.original", crate::overlays::websocket_intercept::reset)
+        .keys(&[(crate::overlays::websocket_intercept::CONTEXT, "Ctrl+r")])
+        .hint("original").help("Restore the original paused WebSocket payload"),
+    ActionDef::ui("websocket.drop", crate::overlays::websocket_intercept::drop_message)
+        .keys(&[(crate::overlays::websocket_intercept::CONTEXT, "Ctrl+d")])
+        .hint("drop").help("Drop the paused WebSocket message"),
+    ActionDef::ui("websocket.peer", crate::overlays::websocket_intercept::toggle_peer)
+        .keys(&[(crate::overlays::websocket_intercept::CONTEXT, "Tab")])
+        .hint("peer").help("Choose the client or server as the injection peer"),
+    ActionDef::ui("websocket.help", crate::overlays::websocket_intercept::help)
+        .keys(&[(crate::overlays::websocket_intercept::CONTEXT, "F1")])
+        .hint("help").help("Show the WebSocket editor's keys"),
+    ActionDef::ui("websocket.send-confirmed", crate::overlays::websocket_intercept::send_confirmed)
+        .hint("send").help("Send the server-bound WebSocket message after confirmation"),
     // bn-3al9: Original/as-sent diff.
     // bn-3gnn: Confirm keys and status actions.
 
     // bn-1cq: quit behaviour.
     // bn-s1oc: a paused flow is a row of the table; Enter edits it. Last, so
     // a narrow footer drops it first.
-    ActionDef::ui("intercept.edit-row", crate::overlays::intercept::edit_row)
+    ActionDef::ui("intercept.edit-row", crate::views::flows::websocket::open_message)
         .keys(&[(FLOWS, "Enter")])
         .hint("edit paused")
-        .help("Edit the selected flow in the intercept editor, when it is paused"),
+        .help("Open the selected WebSocket message or edit the paused HTTP flow"),
 ];
 
 /// Registry commands the table names before their bone has merged.

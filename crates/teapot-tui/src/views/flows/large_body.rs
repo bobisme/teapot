@@ -180,7 +180,7 @@ impl Side {
         match tab {
             Tab::Request => Some(Self::Request),
             Tab::Response => Some(Self::Response),
-            Tab::Timing | Tab::Notes => None,
+            Tab::Timing | Tab::Notes | Tab::Messages => None,
         }
     }
 

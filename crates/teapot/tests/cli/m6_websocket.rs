@@ -140,7 +140,7 @@ pub const SURFACE: Surface = Surface {
     no_captured: &[
         (
             "flows.ws.list",
-            "only sequence, direction, opcode, lengths and provenance",
+            "default output is only sequence, direction, opcode, lengths and provenance; --preview opts into a capped payload prefix",
         ),
         (
             "flows.ws.send",
@@ -611,6 +611,24 @@ fn hostile_payloads_are_escaped_unless_raw() {
     let first_page = world.json(&["flows", "ws", "list", &flow, "--limit", "2"], 0);
     let first_rows = first_page["messages"].as_array().expect("first page rows");
     assert_eq!(first_rows.len(), 2);
+    assert!(first_rows.iter().all(|row| row.get("preview").is_none()));
+    let preview = world.json(
+        &["flows", "ws", "list", &flow, "--limit", "2", "--preview"],
+        0,
+    );
+    assert_eq!(preview["messages"][0]["preview"], "edited");
+    assert!(
+        preview["advice"]
+            .as_array()
+            .expect("advice")
+            .iter()
+            .any(|advice| {
+                advice["type"] == "next-page"
+                    && advice["command"].as_str().is_some_and(|command| {
+                        command.split_whitespace().any(|word| word == "--preview")
+                    })
+            })
+    );
     let after = first_rows
         .last()
         .and_then(|row| row["seq"].as_u64())

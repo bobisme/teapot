@@ -27,6 +27,11 @@ expression: pretty(schema)
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "preview": {
+            "default": false,
+            "description": "Include a short captured payload prefix for each row in JSON.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -223,6 +228,13 @@ expression: pretty(schema)
           },
           "opcode": {
             "type": "string"
+          },
+          "preview": {
+            "description": "At most 64 captured bytes, decoded as text or base64.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "provenance": {
             "type": "string"

@@ -53,6 +53,7 @@ pub struct FlowsView {
     table: FlowTable,
     /// The message pane on the right (bn-2un).
     pub(crate) message: MessagePane,
+    pub(crate) websocket: websocket::History,
     // bn-1ti: the whole-body and hex view over the message pane, and copy.
     pub(crate) body: large_body::BodyPane,
     pub(crate) copy: copy::Copier,
@@ -82,6 +83,7 @@ impl FlowsView {
         Self {
             table: FlowTable::new(),
             message: MessagePane::default(),
+            websocket: websocket::History::default(),
             body: large_body::BodyPane::default(),
             copy: copy::Copier::default(),
             split: Split::new(Direction::Horizontal, 60),
@@ -112,7 +114,8 @@ impl FlowsView {
         surface.record_hit(areas.divider, DIVIDER, 0);
         // bn-2un: the message pane.
         let selected = self.table.selected_row(store);
-        self.message.draw(surface, areas.second, selected.as_ref());
+        self.message
+            .draw(surface, areas.second, selected.as_ref(), &self.websocket);
         // bn-1ti: the whole body or hex view, over the message content.
         let target = selected.as_ref().and_then(|row| {
             let side = large_body::Side::of(self.message.tab())?;
@@ -155,11 +158,20 @@ fn with_table<R>(app: &mut App, f: impl FnOnce(&mut FlowTable, &ViewStore) -> R)
     out
 }
 
+fn follow_details(app: &mut App) -> Cmd<Msg> {
+    let detail = message::follow(app);
+    if app.flows.message.tab() == message::Tab::Messages {
+        Cmd::Batch(vec![detail, websocket::follow(app)])
+    } else {
+        detail
+    }
+}
+
 /// The Dirty slot: take in the rows the bridge reported; the message pane
 /// follows a selection that moved.
 pub(crate) fn on_dirty(app: &mut App) -> Cmd<Msg> {
     with_table(app, FlowTable::sync);
-    message::follow(app)
+    follow_details(app)
 }
 
 /// The mouse slot: the divider drag, the message pane, then the table; the
@@ -174,11 +186,14 @@ pub(crate) fn on_mouse(app: &mut App, mouse: &Mouse) -> Cmd<Msg> {
     if let Some(cmd) = large_body::on_mouse(app, mouse) {
         return cmd;
     }
+    if let Some(cmd) = websocket::on_mouse(app, mouse) {
+        return cmd;
+    }
     if message::on_mouse(app, mouse) {
-        return Cmd::None;
+        return websocket::follow(app);
     }
     if with_table(app, |table, store| table.on_mouse(store, mouse)) {
-        return message::follow(app);
+        return follow_details(app);
     }
     Cmd::None
 }
@@ -187,7 +202,7 @@ pub(crate) fn on_mouse(app: &mut App, mouse: &Mouse) -> Cmd<Msg> {
 /// follows. `None` when the table does not hold it (bn-1ygk: Enter on a flow
 /// in the Sitemap view).
 pub(crate) fn select_flow(app: &mut App, id: u64) -> Option<Cmd<Msg>> {
-    with_table(app, |t, s| t.select_id(s, id)).then(|| message::follow(app))
+    with_table(app, |t, s| t.select_id(s, id)).then(|| follow_details(app))
 }
 
 // The actions of `app/actions.rs` (context `flows`).
@@ -195,37 +210,37 @@ pub(crate) fn select_flow(app: &mut App, id: u64) -> Option<Cmd<Msg>> {
 /// `j`, Down: the next flow.
 pub fn down(app: &mut App) -> Cmd<Msg> {
     with_table(app, |t, s| t.move_by(s, 1));
-    message::follow(app)
+    follow_details(app)
 }
 
 /// `k`, Up: the previous flow.
 pub fn up(app: &mut App) -> Cmd<Msg> {
     with_table(app, |t, s| t.move_by(s, -1));
-    message::follow(app)
+    follow_details(app)
 }
 
 /// `PageDown`: a page down.
 pub fn page_down(app: &mut App) -> Cmd<Msg> {
     with_table(app, |t, s| t.page(s, 1));
-    message::follow(app)
+    follow_details(app)
 }
 
 /// `PageUp`: a page up.
 pub fn page_up(app: &mut App) -> Cmd<Msg> {
     with_table(app, |t, s| t.page(s, -1));
-    message::follow(app)
+    follow_details(app)
 }
 
 /// Home, `g g`: the first flow.
 pub fn first(app: &mut App) -> Cmd<Msg> {
     with_table(app, FlowTable::first);
-    message::follow(app)
+    follow_details(app)
 }
 
 /// End, `G`: the newest flow, and follow new ones.
 pub fn last(app: &mut App) -> Cmd<Msg> {
     with_table(app, FlowTable::last);
-    message::follow(app)
+    follow_details(app)
 }
 
 /// Space: mark or unmark the selected flow.
@@ -237,13 +252,13 @@ pub fn mark(app: &mut App) -> Cmd<Msg> {
 /// `o`: sort by the next key.
 pub fn sort_next(app: &mut App) -> Cmd<Msg> {
     with_table(app, |t, s| t.set_sort(s, t.sort().next()));
-    message::follow(app)
+    follow_details(app)
 }
 
 /// `O`: reverse the sort.
 pub fn sort_reverse(app: &mut App) -> Cmd<Msg> {
     with_table(app, |t, s| t.set_sort(s, t.sort().reversed()));
-    message::follow(app)
+    follow_details(app)
 }
 
 impl App {

@@ -9,6 +9,7 @@
  │ a       Add a rule from the filter or the selected flow (asks first)       │
  │ Tab     Move between the paused flows and the rules                        │
  │ ?       Show the intercept queue's keys                                    │
+ │ w       Show the paused WebSocket messages                                 │
  │                                                                            │
  │ Also works here                                                            │
  │ Ctrl+x  Stop every job and send teapot started                             │
@@ -18,7 +19,6 @@
  │ teapot intercept queue resume <id>   forward a paused flow unchanged       │
  │ teapot intercept queue drop <id>   drop a paused flow                      │
  │ teapot intercept on           turn intercepting on (off turns it off)      │
- │ teapot intercept rules add <filter>   pause what the filter matches        │
  │ ▼ more below  j/k PgUp/PgDn scroll  Esc closes                             │
  └────────────────────────────────────────────────────────────────────────────┘
  q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

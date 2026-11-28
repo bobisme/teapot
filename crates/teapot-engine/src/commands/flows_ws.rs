@@ -46,6 +46,7 @@ fn row(message: &teapot_core::flow::WsMessage) -> WsMessageRow {
         completeness: message.payload.completeness.to_string(),
         provenance: message.provenance.to_string(),
         at: message.at.to_string(),
+        preview: None,
     }
 }
 
@@ -75,13 +76,22 @@ fn list(
         )
         .with_fix("teapot flows list is:websocket"));
     }
-    let mut reply = Reply::new(page.messages.iter().map(row).collect());
+    let mut rows: Vec<_> = page.messages.iter().map(row).collect();
+    if args.preview {
+        for row in &mut rows {
+            row.preview = preview(&reader, id, row).map_err(query_error)?;
+        }
+    }
+    let mut reply = Reply::new(rows);
     if let Some(after) = page.next {
         let mut command = format!("teapot flows ws list {id}");
         if args.limit != DEFAULT_LIST_LIMIT {
             let _ = write!(command, " --limit {}", args.limit);
         }
         let _ = write!(command, " --after {after}");
+        if args.preview {
+            command.push_str(" --preview");
+        }
         reply = reply.advise(
             Advice::new(AdviceLevel::Info, "next-page", format!("after {after}"))
                 .with_command(command),
@@ -91,6 +101,26 @@ fn list(
         reply = reply.next(format!("teapot flows ws show {id} {}", first.seq));
     }
     Ok(reply)
+}
+
+fn preview(
+    reader: &teapot_store::query::FlowReader,
+    id: FlowId,
+    row: &WsMessageRow,
+) -> Result<Option<String>, teapot_store::query::QueryError> {
+    const PREVIEW_BYTES: usize = 64;
+    let Some(payload) = reader.read_websocket_payload(id, row.seq, false, PREVIEW_BYTES)? else {
+        return Ok(None);
+    };
+    let mut text = if row.opcode == "text" {
+        String::from_utf8_lossy(&payload.bytes).into_owned()
+    } else {
+        STANDARD.encode(&payload.bytes)
+    };
+    if payload.cut || row.captured < row.bytes {
+        text.push('…');
+    }
+    Ok(Some(text))
 }
 
 fn payload_parts(opcode: WsOpcode, bytes: Vec<u8>) -> (Option<String>, Option<String>) {
