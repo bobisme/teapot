@@ -171,16 +171,19 @@ fn the_sleepers_reading_is_the_one_the_simulation_uses() {
 /// accepted. Overlap is read from those ([`assert_alone`]), never from a
 /// stamp a peer thread takes when it gets round to it.
 #[derive(Debug, Clone)]
-struct Visit {
+pub struct Visit {
     /// Its place in the peer's log.
-    n: usize,
-    q: String,
+    pub n: usize,
+    pub q: String,
     /// Its connection, in accept order.
-    conn: usize,
+    pub conn: usize,
     /// The connections in flight when it was accepted ([`Conn::in_flight`]).
-    during: Vec<usize>,
-    start: Instant,
-    answered: Option<Instant>,
+    pub during: Vec<usize>,
+    /// The peer answered with the bot-protection challenge (bn-1b46's
+    /// switch, as the testbed's WAF switch answers).
+    pub challenged: bool,
+    pub start: Instant,
+    pub answered: Option<Instant>,
 }
 
 /// One connection the peer accepted (bn-3h1n).
@@ -229,7 +232,7 @@ struct Log {
 /// head and one body byte every 100 ms for ever, `!cut...` sends a head
 /// promising 100 bytes, three of them, and closes; anything else answers
 /// after the `SLEEP(n)` it holds (at most 10 s).
-struct Peer {
+pub struct Peer {
     addr: SocketAddr,
     log: Arc<Mutex<Log>>,
     done: Arc<AtomicBool>,
@@ -238,6 +241,23 @@ struct Peer {
 
 impl Peer {
     fn start() -> Self {
+        Self::start_with(Duration::ZERO, false)
+    }
+
+    /// A peer that answers every request after `delay` (bn-1b46: the scan's
+    /// endpoints take long enough to overlap, read in accept order).
+    pub fn start_with_delay(delay: Duration) -> Self {
+        Self::start_with(delay, false)
+    }
+
+    /// A peer that answers every request after `delay` with the
+    /// bot-protection challenge (bn-1b46: a host that challenges from the
+    /// first request, so the scan's three blocked answers in a row stop it).
+    pub fn start_challenging(delay: Duration) -> Self {
+        Self::start_with(delay, true)
+    }
+
+    fn start_with(delay: Duration, challenge: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
         let log = Arc::new(Mutex::new(Log::default()));
@@ -263,7 +283,7 @@ impl Peer {
                     (log.conns.len() - 1, during)
                 };
                 let l = Arc::clone(&l);
-                std::thread::spawn(move || serve(stream, &l, conn));
+                std::thread::spawn(move || serve(stream, &l, conn, delay, challenge));
             }
         });
         Self {
@@ -274,7 +294,12 @@ impl Peer {
         }
     }
 
-    fn visits(&self) -> Vec<Visit> {
+    /// The address a request goes to (the scan's endpoint host).
+    pub const fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn visits(&self) -> Vec<Visit> {
         self.log
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -347,7 +372,13 @@ impl Drop for Finished<'_> {
     }
 }
 
-fn serve(mut stream: TcpStream, log: &Mutex<Log>, (conn, during): (usize, Vec<usize>)) {
+fn serve(
+    mut stream: TcpStream,
+    log: &Mutex<Log>,
+    (conn, during): (usize, Vec<usize>),
+    delay: Duration,
+    challenge: bool,
+) {
     let _finished = Finished(log, conn);
     let _ = stream.set_read_timeout(Some(GUARD));
     let mut head = Vec::new();
@@ -374,6 +405,7 @@ fn serve(mut stream: TcpStream, log: &Mutex<Log>, (conn, during): (usize, Vec<us
             during,
             start: Instant::now(),
             answered: None,
+            challenged: challenge,
         });
         n
     };
@@ -413,9 +445,24 @@ fn serve(mut stream: TcpStream, log: &Mutex<Log>, (conn, during): (usize, Vec<us
         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc");
         return;
     }
-    std::thread::sleep(sleep_of(&q));
+    std::thread::sleep(delay.max(sleep_of(&q)));
     answered();
     over();
+    if challenge {
+        // The bot-protection shape the scan's matcher classes as blocked
+        // (the testbed's own challenge page, bn-nrr8).
+        let body = b"<!doctype html><html><head><title>Just a moment...</title></head>\
+<body><p>Checking your browser.</p></body></html>";
+        let _ = write!(
+            stream,
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html; charset=utf-8\r\n\
+cf-mitigated: challenge\r\nCache-Control: no-store\r\nContent-Length: {}\r\n\
+Connection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(body);
+        return;
+    }
     let body = b"{\"results\":0}";
     let _ = write!(
         stream,
@@ -428,7 +475,7 @@ fn serve(mut stream: TcpStream, log: &Mutex<Log>, (conn, during): (usize, Vec<us
 /// Whether `a` and `b` were in flight at the peer at once: one of them was
 /// accepted while the other was (bn-3h1n: read in accept order from the
 /// kernel's view of each connection, not from a peer thread's stamps).
-fn overlapped(a: &Visit, b: &Visit) -> bool {
+pub fn overlapped(a: &Visit, b: &Visit) -> bool {
     if a.conn == b.conn {
         return false;
     }
@@ -691,6 +738,7 @@ impl Lab {
                             point: Some(point),
                             baseline: None,
                             probe: None,
+                            on_finding: None,
                         });
                     }
                     let futures = runs.into_iter().map(|run| {

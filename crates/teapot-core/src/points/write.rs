@@ -130,7 +130,7 @@ mod tests;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-pub use marker::{MarkerRecord, MarkerTable, Markers, Reflection, TOKEN_LEN, Weave};
+pub use marker::{MarkerRecord, MarkerTable, Markers, Ordinals, Reflection, TOKEN_LEN, Weave};
 
 use super::nested::{self, WriteError};
 use super::{Address, Location, MAX_POINT_VALUE, Point, PointClass, PointId};

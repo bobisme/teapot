@@ -16,8 +16,10 @@
 //! 2^32 of them) and the sequence looks random. The caller gives the seed
 //! (the engine takes it from its clock and random source; core reads
 //! neither), so a test or a replay gets the same tokens. Two [`Markers`]
-//! with different seeds can collide: one job or one scan keeps one
-//! [`Markers`]. A token that occurs in the payload being marked (any case)
+//! with different seeds can collide, so one job or one scan uses one seed
+//! and one sequence of numbers: [`Ordinals`], shared by every set of that
+//! job or scan (bn-1b46: a scan keeps one set per endpoint, for the table,
+//! and one sequence for the scan, so no token is issued twice in it). A token that occurs in the payload being marked (any case)
 //! or in the value it replaces is skipped, so the token found in a response
 //! is the one teapot added; a token that occurs in the original request
 //! elsewhere by chance (about 2^-32 per candidate) is what the baseline
@@ -37,6 +39,8 @@
 //! payload's BLAKE3 digest and length, which still attribute the hit).
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -275,6 +279,36 @@ impl MarkerTable {
     }
 }
 
+/// The token numbers of one job or scan, shared by its [`Markers`]
+/// (bn-1b46).
+///
+/// A token is a bijection of its number, so numbers drawn from one
+/// [`Ordinals`] under one seed give distinct tokens: a scan that keeps one
+/// [`Markers`] per endpoint (its own table, for lookup) shares one
+/// `Ordinals` with the others and never issues the same token twice in the
+/// scan. Cloning shares the sequence.
+#[derive(Debug, Clone, Default)]
+pub struct Ordinals(Arc<AtomicU64>);
+
+impl Ordinals {
+    /// A fresh sequence, from 0.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Numbers drawn so far (the bound is 2^32 per seed; a scan draws far
+    /// fewer, `COMMANDS::MAX_FLOWS` endpoints times `MAX_POINTS` points).
+    #[must_use]
+    pub fn issued(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn take(&self) -> u64 {
+        self.0.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
 /// Tokens of one run and the table that maps them back.
 ///
 /// [`super::write`] takes one: it allocates a token per write, weaves it
@@ -286,6 +320,9 @@ pub struct Markers {
     seed: u64,
     next: u64,
     table: MarkerTable,
+    /// bn-1b46: the numbers come from here instead of `next`, shared with
+    /// the other sets of one job or scan (module docs).
+    ordinals: Option<Ordinals>,
 }
 
 impl Markers {
@@ -297,7 +334,28 @@ impl Markers {
             seed,
             next: 0,
             table: MarkerTable::new(),
+            ordinals: None,
         }
+    }
+
+    /// A set with its own table that draws its token numbers from
+    /// `ordinals`, the sequence of one job or scan (bn-1b46): sets that
+    /// share it and the seed never issue the same token.
+    #[must_use]
+    pub fn sharing(seed: u64, weave: Weave, ordinals: Ordinals) -> Self {
+        Self {
+            weave,
+            seed,
+            next: 0,
+            table: MarkerTable::new(),
+            ordinals: Some(ordinals),
+        }
+    }
+
+    /// The sequence this set draws from, when it shares one.
+    #[must_use]
+    pub const fn ordinals(&self) -> Option<&Ordinals> {
+        self.ordinals.as_ref()
     }
 
     /// A set that carries on after `table` (a job resumed): its next token
@@ -311,6 +369,7 @@ impl Markers {
             seed,
             next,
             table,
+            ordinals: None,
         }
     }
 
@@ -350,11 +409,8 @@ impl Markers {
     /// `avoid` (a payload stuffed with tokens).
     pub(super) fn allocate(&mut self, avoid: &[&[u8]]) -> Option<String> {
         for _ in 0..64 {
-            if self.next >= 1 << 32 {
-                return None;
-            }
-            let token = self.token_of(self.next);
-            self.next += 1;
+            let n = self.number()?;
+            let token = self.token_of(n);
             let clash = self.table.get(&token).is_some()
                 || avoid
                     .iter()
@@ -364,6 +420,19 @@ impl Markers {
             }
         }
         None
+    }
+
+    /// The next number from the shared sequence, or from `next` (module
+    /// docs); `None` past 2^32, where the bijection would repeat.
+    fn number(&mut self) -> Option<u64> {
+        let n = if let Some(ordinals) = &self.ordinals {
+            ordinals.take()
+        } else {
+            let n = self.next;
+            self.next += 1;
+            n
+        };
+        (n < 1 << 32).then_some(n)
     }
 
     /// Records a token that was written.
@@ -406,6 +475,44 @@ mod tests {
             payload_digest: digest(payload),
             token,
         }
+    }
+
+    #[test]
+    fn sets_of_one_scan_sharing_ordinals_never_repeat_a_token() {
+        // bn-1b46: a scan keeps one table per endpoint and one sequence for
+        // the scan, so a token issued at one endpoint is never issued again
+        // at another (two seeds, or two counters, could collide).
+        let ordinals = Ordinals::new();
+        let mut a = Markers::sharing(7, Weave::Alone, ordinals.clone());
+        let mut b = Markers::sharing(7, Weave::Alone, ordinals.clone());
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..500 {
+            for markers in [&mut a, &mut b] {
+                let token = markers.allocate(&[]).expect("a token");
+                assert!(seen.insert(token), "a token was issued twice");
+            }
+        }
+        assert_eq!(ordinals.issued(), 1_000);
+    }
+
+    #[test]
+    fn per_endpoint_seeds_collide_which_is_why_one_sequence_is_shared() {
+        // bn-1b46's review counterexample: mixing the endpoint's place into
+        // a seed (the first shape of the overlapped scan's per-endpoint
+        // sets) repeats a token at two endpoints. `Ordinals` is the fix.
+        let mix = |i: u64| 0x0165 ^ i.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let one = Markers::new(mix(214), Weave::Alone);
+        let other = Markers::new(mix(1399), Weave::Alone);
+        assert_eq!(one.token_of(0), "tp51ecc1e2");
+        assert_eq!(other.token_of(0), one.token_of(0), "the seeds collided");
+        let ordinals = Ordinals::new();
+        let one = Markers::sharing(mix(214), Weave::Alone, ordinals.clone());
+        let other = Markers::sharing(mix(1399), Weave::Alone, ordinals.clone());
+        // One seed for the scan and one sequence: distinct numbers.
+        let mut seen = std::collections::BTreeSet::new();
+        assert!(seen.insert(one.token_of(ordinals.issued())));
+        let _ = ordinals.take();
+        assert!(seen.insert(other.token_of(ordinals.issued())));
     }
 
     #[test]

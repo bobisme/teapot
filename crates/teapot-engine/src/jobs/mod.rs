@@ -1840,6 +1840,14 @@ impl JobRef {
         &self.shared.kind
     }
 
+    /// What it may use of one host: `[jobs] concurrency` (or less, with
+    /// `--concurrency`). bn-1b46: a scan runs this many endpoint pipelines
+    /// at once.
+    #[must_use]
+    pub fn lane(&self) -> JobLane {
+        self.shared.lane
+    }
+
     /// The session it sends as, if it names one.
     #[must_use]
     pub fn session(&self) -> Option<&str> {

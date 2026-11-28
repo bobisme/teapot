@@ -150,6 +150,9 @@ mod race;
 mod scan;
 #[path = "lab/scan_probe.rs"]
 mod scan_probe;
+// bn-1b46: scan's overlap regressions share the timing peer and visit log.
+#[path = "lab/scan_timing.rs"]
+mod scan_timing;
 #[path = "lab/session_retry.rs"]
 mod session_retry;
 #[path = "lab/store_fixture.rs"]

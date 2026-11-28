@@ -63,7 +63,7 @@
 //!
 //! Owner: bn-89xq (M5, notes/m5-layout.md).
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use asupersync::Cx;
@@ -289,6 +289,8 @@ pub struct Recorder {
     bus: EventBus,
     cleaner: clean::Cleaner,
     counts: Arc<Mutex<FindingCounts>>,
+    /// One deterministic claimed-writer gate for integration tests.
+    record_pause: Mutex<Option<WriterPause>>,
 }
 
 impl std::fmt::Debug for Recorder {
@@ -342,6 +344,156 @@ type WriteFn<R> = Arc<
         + Sync,
 >;
 
+/// bn-1b46: one finding write's lifecycle, observed by an overlapped scan's
+/// retained slot.
+///
+/// `started` runs before queueing, `committed` on the writer thread after the
+/// transaction commits, and `settled` when the writer closure is dropped. A
+/// cancelled queued call is withdrawn and settles as an abort; an already
+/// dequeued call owns the closure until it commits or aborts.
+#[derive(Clone)]
+pub struct FindingLifecycle {
+    started: Arc<dyn Fn() + Send + Sync>,
+    committed: Arc<dyn Fn(i64) + Send + Sync>,
+    settled: Arc<dyn Fn() + Send + Sync>,
+    /// The deterministic integration-test gate this write belongs to.
+    wait_probe: Arc<Mutex<Option<PauseGate>>>,
+}
+
+impl std::fmt::Debug for FindingLifecycle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FindingLifecycle").finish_non_exhaustive()
+    }
+}
+
+impl FindingLifecycle {
+    /// One observer for the three write transitions.
+    #[must_use]
+    pub fn new(
+        started: Arc<dyn Fn() + Send + Sync>,
+        committed: Arc<dyn Fn(i64) + Send + Sync>,
+        settled: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self {
+            started,
+            committed,
+            settled,
+            wait_probe: Arc::default(),
+        }
+    }
+
+    fn observe_pause(&self, pause: PauseGate) {
+        *self
+            .wait_probe
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(pause);
+    }
+
+    /// Signals that the scheduler reached this claimed write's barrier.
+    pub(crate) fn barrier_waiting(&self) {
+        let pause = self
+            .wait_probe
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(pause) = pause {
+            let (lock, ready) = &*pause;
+            lock.lock().unwrap_or_else(PoisonError::into_inner).waiting = true;
+            ready.notify_all();
+        }
+    }
+
+    fn begin(self) -> FindingWrite {
+        (self.started)();
+        FindingWrite(self)
+    }
+}
+
+/// Held until every clone of the writer closure is gone.
+struct FindingWrite(FindingLifecycle);
+
+impl Drop for FindingWrite {
+    fn drop(&mut self) {
+        (self.0.settled)();
+    }
+}
+
+#[derive(Debug, Default)]
+struct PauseState {
+    entered: bool,
+    waiting: bool,
+    released: bool,
+}
+
+type PauseGate = Arc<(Mutex<PauseState>, Condvar)>;
+
+/// A deterministic integration-test gate inside a finding writer call,
+/// after dequeue and before the store transaction. Drop always releases it.
+#[doc(hidden)]
+pub struct RecordPause(PauseGate);
+
+impl RecordPause {
+    /// Wait until the writer has dequeued the call and entered the gate.
+    #[must_use]
+    pub fn wait_entered(&self, timeout: Duration) -> bool {
+        let (lock, ready) = &*self.0;
+        let (state, _) = ready
+            .wait_timeout_while(
+                lock.lock().unwrap_or_else(PoisonError::into_inner),
+                timeout,
+                |state| !state.entered,
+            )
+            .unwrap_or_else(PoisonError::into_inner);
+        let entered = state.entered;
+        drop(state);
+        entered
+    }
+
+    /// Wait until the scan scheduler is blocked on this claimed write.
+    #[must_use]
+    pub fn wait_barrier(&self, timeout: Duration) -> bool {
+        let (lock, ready) = &*self.0;
+        let (state, _) = ready
+            .wait_timeout_while(
+                lock.lock().unwrap_or_else(PoisonError::into_inner),
+                timeout,
+                |state| !state.waiting,
+            )
+            .unwrap_or_else(PoisonError::into_inner);
+        let waiting = state.waiting;
+        drop(state);
+        waiting
+    }
+
+    /// Let the writer proceed to its transaction.
+    pub fn release(&self) {
+        let (lock, ready) = &*self.0;
+        lock.lock().unwrap_or_else(PoisonError::into_inner).released = true;
+        ready.notify_all();
+    }
+}
+
+impl Drop for RecordPause {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+struct WriterPause(PauseGate);
+
+impl WriterPause {
+    fn enter(&self) {
+        let (lock, ready) = &*self.0;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        state.entered = true;
+        ready.notify_all();
+        while !state.released {
+            state = ready.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        drop(state);
+    }
+}
+
 /// Refuses what cannot be kept: ids that are empty, malformed or too long.
 fn validate(check: &CheckInfo, report: &CheckReport) -> Result<(), RecordError> {
     if !valid_check_id(&check.id) {
@@ -389,7 +541,25 @@ impl Recorder {
             bus,
             cleaner: clean::Cleaner::standard(),
             counts: Arc::default(),
+            record_pause: Mutex::default(),
         }
+    }
+
+    /// Pause the next finding writer call after dequeue and before commit.
+    ///
+    /// This is an integration-test synchronization point, not a timing hook.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn pause_next_record(&self) -> RecordPause {
+        let shared = Arc::new((Mutex::new(PauseState::default()), Condvar::new()));
+        let mut pause = self
+            .record_pause
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(pause.is_none(), "only one finding write pause at a time");
+        *pause = Some(WriterPause(Arc::clone(&shared)));
+        drop(pause);
+        RecordPause(shared)
     }
 
     /// Completes real store I/O at the virtual lab's calling thread, preserving
@@ -451,6 +621,23 @@ impl Recorder {
         check: &CheckInfo,
         report: CheckReport,
     ) -> Result<Outcome, RecordError> {
+        self.record_with(cx, check, report, None).await
+    }
+
+    /// [`Recorder::record`], notifying `lifecycle` through the whole writer
+    /// call (bn-1b46: a cancelled caller cannot outlive report application).
+    ///
+    /// # Errors
+    ///
+    /// [`RecordError`]; nothing is written on an error (`committed` is not
+    /// called, but every `started` is paired with `settled`).
+    pub async fn record_with(
+        &self,
+        cx: &Cx,
+        check: &CheckInfo,
+        report: CheckReport,
+        lifecycle: Option<FindingLifecycle>,
+    ) -> Result<Outcome, RecordError> {
         let at = self.clock.now_utc();
         let job = report.job;
         let built = self.build(check, report, at)?;
@@ -460,7 +647,19 @@ impl Recorder {
         let tests = built.tests;
         let live_counts = self.counts.clone();
         let bus = self.bus.clone();
+        let pause = self
+            .record_pause
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let (Some(pause), Some(lifecycle)) = (&pause, &lifecycle) {
+            lifecycle.observe_pause(Arc::clone(&pause.0));
+        }
+        let lifecycle = lifecycle.map(FindingLifecycle::begin);
         let write = Arc::new(move |conn: &mut Connection| {
+            if let Some(pause) = &pause {
+                pause.enter();
+            }
             let report = store::Report {
                 finding: &f,
                 job,
@@ -472,6 +671,11 @@ impl Recorder {
                     return teapot_store::writer::WriterJobOutcome::no_flow_change(Err(error));
                 }
             };
+            // bn-1b46: the row is committed: say so before anything else can
+            // cancel the caller.
+            if let Some(lifecycle) = &lifecycle {
+                (lifecycle.0.committed)(recorded.id);
+            }
             let changed = f
                 .evidence
                 .iter()

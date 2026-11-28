@@ -184,7 +184,14 @@ impl Lab {
             // the per-host job rate at its maximum (`[jobs] rate`, default 10
             // a second), and a commit at most 1 ms after a record (`[writer]
             // batch-ms`, default 50; every scan send waits for its flow).
-            "[proxy]\nport = 0\nworkers = 2\n\n[jobs]\nrate = 1000\n\n[writer]\nbatch-ms = 1\n",
+            // bn-1b46: one endpoint pipeline at a time, so the suite reads
+            // what the scan did in plan order: the challenge switched part
+            // way through stops the host after exactly three blocked
+            // answers, and no endpoint after it is touched. The overlapped
+            // run's own bound (`[jobs] concurrency` pipelines at once, at
+            // most `concurrency - 1` requests completing after the third
+            // blocked answer) is `scan.rs`'s test.
+            "[proxy]\nport = 0\nworkers = 2\n\n[jobs]\nrate = 1000\nconcurrency = 1\n\n[writer]\nbatch-ms = 1\n",
         )
         .expect("config");
         let env = Env::new()

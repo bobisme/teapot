@@ -267,6 +267,7 @@ impl Lab {
                             point,
                             baseline: None,
                             probe: None,
+                            on_finding: None,
                         });
                     }
                     let futures = runs.into_iter().map(|run| {

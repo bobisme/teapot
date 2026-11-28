@@ -451,7 +451,12 @@ pub async fn run(
     }
     let mut findings = Vec::new();
     for report in reports(&owner, &flow, &active.endpoint, run.job.id().0) {
-        match engine.findings.record(cx, &info(&run.check), report).await {
+        // bn-1b46: the run's sink hears the id from the writer at commit.
+        match engine
+            .findings
+            .record_with(cx, &info(&run.check), report, run.on_finding.clone())
+            .await
+        {
             Ok(outcome) => findings.push(outcome.recorded.id),
             Err(error) => {
                 tracing::warn!(job = run.job.id().0, reason = error.reason(), %error, "authz.idor: a finding was not recorded");

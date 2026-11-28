@@ -8,24 +8,79 @@
 //! 1. with `--passive`, the passive checks over the selected flows
 //!    (`crate::checks::passive::replay`, findings under the scan's job id;
 //!    sends nothing);
-//! 2. per planned endpoint, in plan order: the probe stage
-//!    (`super::probe::run`: the endpoint's baseline, then the harmless probes
-//!    of each planned point, one job-wide marker set seeded from the
-//!    engine's random source), then each work item (a check at a point, or
-//!    at the endpoint) as one [`run_active`] under the scan job: its
-//!    payloads go only where [`payloads_go`] says, never to an endpoint whose
-//!    baseline was challenged, never with a method the check does not take;
+//! 2. per planned endpoint, up to `[jobs] concurrency` of them at once, with
+//!    their results applied in plan order (module docs, "Overlapped
+//!    endpoints"): the probe stage (`super::probe::run`: the endpoint's
+//!    baseline, then the harmless probes of each planned point, one marker
+//!    table per endpoint, all using one scan seed and one shared ordinal
+//!    sequence), then each work item (a check at a point, or at the endpoint)
+//!    as one [`run_active`] under the scan job: its payloads go
+//!    only where [`payloads_go`] says, never to an endpoint whose baseline
+//!    was challenged, never with a method the check does not take;
 //! 3. one `endpoint_tests` row (`scanned`) per work item run, per endpoint;
 //! 4. the result: the [`ScanReport`] the job row stores, so a finished scan
 //!    reads the same with or without an engine.
+//!
+//! # Overlapped endpoints (bn-1b46)
+//!
+//! A serial scan is one request per round trip, so a remote host answers a
+//! scan at `1 / RTT` whatever `[jobs] rate` allows. The endpoints are run as
+//! pipelines instead: [`pipeline_width`] of them at once, that is `[jobs]
+//! concurrency` (`[jobs] max-concurrency` and the per-host limiter still
+//! apply to every request, `jobs::lanes`), clamped to the Lua check state's
+//! queue so a run is never refused for a full queue. Each pipeline is one
+//! planned endpoint's probe stage and then its work items, in the plan's
+//! order: **one pipeline per endpoint**, so a point's probes and its
+//! payloads keep their order, and no two pipelines share an endpoint.
+//!
+//! Each pipeline is a task of the scan job ([`JobRef::spawn`]) and writes its
+//! progress into its endpoint's slot ([`Slot`]) as it goes. The driver applies
+//! the slots **in plan order** to the report, `endpoint_tests` and the live
+//! report, so the report's rows, the skip counts, the probe counts and the
+//! finding set are those of the serial run. The live report (`scan status`)
+//! moves when a pipeline starts and when an endpoint's slot is applied, not
+//! per work item as the serial runner did; the job's own counters (`sent`,
+//! `units`) are live as always. At most `width` pipelines run and
+//! at most `width` slots wait to be applied, so a scan of a thousand
+//! endpoints has a bounded task count and a bounded buffer.
+//!
+//! What a stop makes different, stated:
+//!
+//! - A stop ends the job's region, and with it the pipelines running then (a
+//!   `teapot stop` or a time budget; a request budget or the refusal cap
+//!   ends the job at the next admission and cuts nothing). What a cancelled
+//!   pipeline already put in its slot is applied: its runs, their
+//!   `endpoint_tests` rows, its skips. The items it had not settled are
+//!   counted `ended`, and its endpoint's state is `partial`.
+//! - So up to `width` endpoints may be `partial` where the serial run had
+//!   one `partial` and the rest `not-run`; the endpoints before them and the
+//!   findings they reported are the same. A probe stage cancelled before it
+//!   returned contributes no `probe` counts (`sent` and `units` are the job's
+//!   counters, not the report's).
+//! - The challenge bound scales with the width: `challenge::HostBlocks` stops
+//!   a host after its third blocked answer in a row. At that moment at most
+//!   `width - 1` requests are already admitted (each pipeline has one request
+//!   in flight at most, and one host slot each), and they complete; every
+//!   later `admit()` to the host is skipped (`host-blocked`), so the rest of
+//!   the plan is not sent. A host that challenges from its first answer
+//!   therefore sees at most `2 + width` blocked answers (`scan.rs` holds it),
+//!   and the endpoints after it are `blocked`, not `not-run`. A challenge
+//!   that starts part way through is looser: the pipelines in flight each
+//!   finish the step they were on, and an unchallenged answer before the
+//!   switch resets the count in a row. What stays bound is everything after
+//!   the stop: no request reaches the host, and the plan's rest is `ended`.
+//! - The timing lane is unchanged and still exclusive (`jobs::lanes`): a
+//!   `ctx:timing` check takes its host's exclusive hold, which stops new turns
+//!   on the host from every pipeline and drains the ones in flight before its
+//!   probes go, so no other request of the scan overlaps them.
 //!
 //! Every request goes through `JobRef::admit` and the session sender (the
 //! probe stage's `send_one`, the check context's `ctx:send`): there is no
 //! other path to the network here. The job stops at the first sign that it
 //! is over (`JobRef::ending`, an outcome that names the end, a probe stage
-//! interrupted for good): nothing more is admitted, the rest of the plan is
-//! counted as not run (`ended`), and the result says how far it got, never
-//! `completed`.
+//! interrupted for good), and nothing more is admitted: the pipelines running
+//! then are cut or see it, the rest of the plan is counted as not run
+//! (`ended`), and the result says how far it got, never `completed`.
 //!
 //! The reproductions of bn-zjj3 (`super::repro`) run last, in this job and
 //! inside its budget: their requests are in the estimate's upper bound, and
@@ -34,13 +89,16 @@
 //! [`Live`] holds the report of each running scan for `scan status` (no
 //! flow is read for it).
 //!
-//! Owner: bn-8gw9 (M5, notes/m5-layout.md).
+//! Owner: bn-8gw9 (M5, notes/m5-layout.md); the overlapped endpoint
+//! scheduler (the `Slot`s, the pipelines and the driver) is bn-1b46's.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Poll, Waker};
 
 use asupersync::Cx;
+use asupersync::runtime::TaskHandle;
 use hallpass::stamp;
 use serde_json::json;
 use teapot_api::commands::crawl::ReasonCount;
@@ -50,7 +108,7 @@ use teapot_api::commands::scan::{
 use teapot_core::filter::Filter;
 use teapot_core::findings::{FindingState, Severity, TestKind};
 use teapot_core::flow::FlowId;
-use teapot_core::points::write::{Markers, Weave};
+use teapot_core::points::write::{Markers, Ordinals, Weave};
 use teapot_core::points::{Point, PointId};
 use teapot_core::scan::{BASELINE_REQUESTS, PlannedEndpoint, Profile, ScanPlan};
 use teapot_core::session::SessionRef;
@@ -65,7 +123,7 @@ use crate::checks::passive::{MAX_REPLAY_FLOWS, ReplayReport, ReplayRequest, repl
 use crate::clock::Clock as _;
 use crate::engine::EngineCtx;
 use crate::jobs::{JobHandle, JobRef};
-use crate::lua::ops::check::{ActiveRun, ActiveTarget, run_active};
+use crate::lua::ops::check::{ActiveRun, ActiveTarget, OnFinding, run_active};
 
 /// The kind of a scan's job (`jobs.kind`).
 pub const JOB_KIND: &str = teapot_api::commands::scan::JOB_KIND;
@@ -445,6 +503,785 @@ fn takes_method(reg: &CheckReg, method: &str) -> bool {
     reg.methods.is_empty() || reg.methods.iter().any(|m| m.eq_ignore_ascii_case(method))
 }
 
+// ---- Overlapped endpoints (bn-1b46) -------------------------------------------------
+
+/// bn-1b46: how many endpoints a scan runs at once.
+///
+/// The job's per-host concurrency (`[jobs] concurrency`, the job's lane),
+/// clamped to the Lua check state's queue
+/// ([`teapot_lua::limits::Limits::check_queue`]: a run in flight holds one
+/// queue slot, so the queue never refuses one of ours with
+/// [`JobError::Unavailable`]) and to the endpoints there are. One at least.
+fn pipeline_width(job: &JobRef, engine: &EngineCtx, endpoints: usize) -> usize {
+    width_of(
+        job.lane().concurrency,
+        engine.lua.limits().check_queue,
+        endpoints,
+    )
+}
+
+/// [`pipeline_width`] from the numbers, so a test holds the clamp: the
+/// job's concurrency, the Lua check queue, the endpoints.
+const fn width_of(concurrency: u32, check_queue: usize, endpoints: usize) -> usize {
+    let lane = if concurrency < 1 {
+        1
+    } else {
+        concurrency as usize
+    };
+    let queue = if check_queue == 0 { 1 } else { check_queue };
+    let most = if lane < queue { lane } else { queue };
+    let most = if most < endpoints { most } else { endpoints };
+    if most < 1 { 1 } else { most }
+}
+
+/// How far one endpoint's pipeline got (bn-1b46).
+///
+/// The pipeline writes here as it goes; the driver reads it when the
+/// endpoint's turn comes in plan order. A pipeline cancelled with the job's
+/// region (a stop) is dropped mid-future, so anything kept only in its local
+/// variables would be lost: what it did is already here and is applied.
+#[derive(Debug, Default)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each is one verdict the report has a field for"
+)]
+struct Slot {
+    /// The probe stage's counts, once the stage returned.
+    counts: StageCounts,
+    /// Rows for `endpoint_tests`, in the order the runs ended.
+    tests: Vec<RunTest>,
+    /// Work items settled: run, or skipped with a reason.
+    settled: u64,
+    /// Items run.
+    ran: u64,
+    /// Every finding id a run reported here, in the order `ctx:report`
+    /// persisted it (bn-1b46: `ActiveRun::on_finding`), so the ids the
+    /// report lists are in plan order and a finding a cut run persisted is
+    /// still counted.
+    reported: Vec<i64>,
+    /// Finding writer calls that are queued or claimed. A slot is never
+    /// applied while this is non-zero.
+    pending_writes: usize,
+    /// The scheduler waiting for `pending_writes == 0`.
+    writes_waker: Option<Waker>,
+    /// The current run's lifecycle, used only to expose the deterministic
+    /// claimed-writer barrier to integration tests.
+    write_lifecycle: Option<OnFinding>,
+    /// The run in flight, once it starts; `Some` at apply time means the job
+    /// stopped and cut it before it returned (bn-1b46), so it gets its
+    /// `endpoint_tests` row all the same.
+    inflight: Option<Inflight>,
+    /// The runs' parent flow (bn-3w0b: a macro step's base flow).
+    parent: Option<u64>,
+    /// Each run that ended on an uncaught error or a refusal (bn-2evr):
+    /// its check id and the reason word, in the order the runs ended. The
+    /// driver names them in plan order with bn-14rc's
+    /// `record_check_error`, which takes exactly this pair.
+    errors: Vec<(String, String)>,
+    /// What was skipped and why, in the order the skips happened.
+    skipped: Vec<(String, u64)>,
+    /// The job ended inside this pipeline.
+    over: bool,
+    /// The endpoint is blocked: a challenged baseline or point.
+    blocked: bool,
+    /// The job stopped work on the endpoint's host.
+    host_blocked: bool,
+    /// bn-3w0b: the row's flow, when the runs' parent is a macro step's.
+    flow: Option<u64>,
+    /// No target stands for the endpoint's flow: it is not run.
+    not_run: bool,
+    /// The pipeline reached its end (not cancelled).
+    finished: bool,
+}
+
+/// The active check run in flight in a pipeline (bn-1b46): enough to write
+/// its `endpoint_tests` row if a stop cuts it.
+#[derive(Debug)]
+struct Inflight {
+    /// The registered check id.
+    check: String,
+    /// The point under test (`None`: the endpoint as a whole).
+    point: Option<String>,
+    /// Findings `ctx:report` persisted for this run so far.
+    findings: Arc<AtomicU64>,
+}
+
+/// One completed run's row, with its writer-thread finding count read only
+/// after the slot's lifecycle barrier.
+#[derive(Debug)]
+struct RunTest {
+    row: EndpointTest,
+    findings: Arc<AtomicU64>,
+}
+
+impl Slot {
+    /// Counts `by` skips for `reason`, in the order the skips happened (the
+    /// serial runner's `bump`).
+    fn skip(&mut self, reason: &str, by: u64) {
+        if by == 0 {
+            return;
+        }
+        if let Some(row) = self.skipped.iter_mut().find(|(r, _)| r == reason) {
+            row.1 += by;
+        } else {
+            self.skipped.push((reason.to_owned(), by));
+        }
+    }
+}
+
+/// bn-1b46: how long a scan waits for room in the Lua check state's queue
+/// before running a check again, and how many times.
+///
+/// The pipeline width is clamped to `Limits::check_queue`, but the queue is
+/// the engine's: a passive runner or another job can hold its slots, and a
+/// run submitted then is refused (`JobError::Unavailable`). The scan waits
+/// for room rather than losing the check; after these tries the refusal is
+/// reported as a check error (`unavailable`), never silently dropped.
+const QUEUE_ROOM_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+/// See [`QUEUE_ROOM_WAIT`].
+const QUEUE_ROOM_TRIES: u32 = 20;
+
+/// One item settled as skipped in a pipeline's slot.
+fn skip(slot: &Mutex<Slot>, reason: &str, by: u64) {
+    let mut s = locked(slot);
+    s.skip(reason, by);
+    s.settled += by;
+}
+
+/// A built-in run refused before it sent anything: discard the run marker
+/// and count only its documented skip. Keeping `inflight` would make
+/// [`Scheduler::apply`] invent a cancelled run and a `cut` test row.
+fn skip_unstarted(slot: &Mutex<Slot>, reason: &str) {
+    let mut s = locked(slot);
+    debug_assert_eq!(s.pending_writes, 0, "an unstarted run queued no finding");
+    s.inflight = None;
+    s.write_lifecycle = None;
+    s.skip(reason, 1);
+    s.settled += 1;
+}
+
+/// One endpoint's work as a task of the scan job (bn-1b46): its probe stage,
+/// then each of its work items in the plan's order, exactly as the serial
+/// runner did one endpoint at a time.
+struct Pipeline {
+    engine: Arc<EngineCtx>,
+    job: JobRef,
+    endpoint: PlannedEndpoint,
+    items: Vec<Item>,
+    target: Option<Arc<ActiveTarget>>,
+    checks: Arc<BTreeMap<String, ScanCheck>>,
+    session: Option<SessionRef>,
+    /// `--sessions` names, for the built-in authorization check.
+    named: Vec<String>,
+    profile: Profile,
+    /// The scan's one token seed and one token-number sequence (bn-1b46):
+    /// this endpoint's set has its own table and draws from the scan's
+    /// numbers, so no token is issued twice in the scan.
+    seed: u64,
+    ordinals: Ordinals,
+    slot: Arc<Mutex<Slot>>,
+}
+
+impl Pipeline {
+    /// Whether the job is over for this pipeline: a stop, a budget, the
+    /// pass's end, or (bn-3w0b) a failed earlier macro step.
+    fn over(job: &JobRef, target: &ActiveTarget) -> bool {
+        job.ending().is_some()
+            || target
+                .macro_link
+                .as_ref()
+                .is_some_and(|l| l.failure().is_some())
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the serial runner's endpoint body, one pipeline at a time, with the slot writes"
+    )]
+    async fn run(self, cx: Cx) {
+        let Self {
+            engine,
+            job,
+            endpoint,
+            items,
+            target,
+            checks,
+            session,
+            named,
+            profile,
+            seed,
+            ordinals,
+            slot,
+        } = self;
+        let Some(target) = target else {
+            // The plan names a flow no target stands for: nothing to send.
+            let all = u64::try_from(items.len()).unwrap_or(u64::MAX);
+            {
+                let mut s = locked(&slot);
+                s.not_run = true;
+                s.finished = true;
+                s.skip(SKIP_ENDED, all);
+                s.settled = all;
+            }
+            return;
+        };
+        if items.is_empty() {
+            locked(&slot).finished = true;
+            return;
+        }
+        let env = Env {
+            sender: &engine.sessions,
+            matcher: engine.challenges.matcher(),
+            session: session.clone(),
+        };
+        let listed = format!("{} {}", endpoint.method, endpoint.template);
+        let wanted: Vec<&Point> = endpoint
+            .points
+            .iter()
+            .filter_map(|pp| target.points.iter().find(|tp| tp.id == pp.id))
+            .collect();
+        // bn-1b46: this endpoint's tokens: the scan's seed and the scan's
+        // token numbers, its own table (module docs; `Ordinals`).
+        let mut markers = Markers::sharing(seed, Weave::Alone, ordinals);
+        let mut probe_target = probe_endpoint(&target, &listed);
+        probe_target.fresh = target.macro_link.as_deref().map(|link| probe::Fresh {
+            link,
+            engine: &engine,
+        });
+        let probes = probe::run(
+            &cx,
+            &env,
+            &job,
+            &probe_target,
+            &wanted,
+            BASELINE_REQUESTS,
+            &mut markers,
+        )
+        .await;
+        let gated_points: BTreeSet<PointId> = items
+            .iter()
+            .filter(|w| w.gated)
+            .filter_map(|w| w.point.clone())
+            .collect();
+        let mut counts = StageCounts::default();
+        counts.add_endpoint(&probes, |id| gated_points.contains(id));
+        let stage_over = probes
+            .interrupted
+            .as_ref()
+            .is_some_and(probe::Interrupted::ends_stage);
+        let base_blocked = probes.base.as_ref().is_none_or(|b| b.blocked);
+        let all_blocked = !probes.probes.is_empty() && probes.probes.iter().all(|pr| pr.blocked);
+        {
+            let mut s = locked(&slot);
+            s.counts = counts;
+            s.over = stage_over;
+            s.blocked = !stage_over && (base_blocked || all_blocked);
+        }
+        // bn-3w0b: the checks start from the step as last built, its base
+        // flow the first baseline sample (`ctx.flow`, each send's parent).
+        let target = &macro_target(&target);
+        {
+            let mut s = locked(&slot);
+            s.parent = target.parent.map(|f| f.0);
+            if target.macro_link.is_some()
+                && let Some(base) = target.parent
+            {
+                s.flow = Some(base.0);
+            }
+        }
+        let blocked = locked(&slot).blocked;
+        let baseline = given_baseline(&probes);
+        for item in &items {
+            if Self::over(&job, target) {
+                locked(&slot).over = true;
+                break;
+            }
+            let Some(check) = checks.get(&item.check) else {
+                skip(&slot, SKIP_ENDED, 1);
+                continue;
+            };
+            if job.host_stopped(&endpoint.host) {
+                locked(&slot).host_blocked = true;
+                skip(&slot, SKIP_BLOCKED, 1);
+                continue;
+            }
+            let point_probe = item.point.as_ref().and_then(|id| probes.probe(id));
+            if blocked || point_probe.is_some_and(|pr| pr.blocked) {
+                skip(&slot, SKIP_BLOCKED, 1);
+                continue;
+            }
+            if !takes_method(&check.reg, &endpoint.method) {
+                skip(&slot, SKIP_CHECK_METHOD, 1);
+                continue;
+            }
+            if !payloads_go(item.gated, point_probe) {
+                let reason = if point_probe.is_some_and(probe::Probe::silent) {
+                    SKIP_SILENT
+                } else {
+                    SKIP_ENDED
+                };
+                skip(&slot, reason, 1);
+                continue;
+            }
+            let point = item
+                .point
+                .as_ref()
+                .and_then(|id| target.points.iter().find(|tp| &tp.id == id))
+                .cloned();
+            let run_findings = Arc::new(AtomicU64::new(0));
+            {
+                let mut s = locked(&slot);
+                s.inflight = Some(Inflight {
+                    check: item.check.clone(),
+                    point: item.point.as_ref().map(|id| id.as_str().to_owned()),
+                    findings: Arc::clone(&run_findings),
+                });
+            }
+            let sink: OnFinding = {
+                let started_slot = Arc::clone(&slot);
+                let committed_slot = Arc::clone(&slot);
+                let settled_slot = Arc::clone(&slot);
+                let committed_findings = Arc::clone(&run_findings);
+                crate::findings::FindingLifecycle::new(
+                    Arc::new(move || {
+                        locked(&started_slot).pending_writes += 1;
+                    }),
+                    Arc::new(move |id: i64| {
+                        committed_findings.fetch_add(1, Ordering::Relaxed);
+                        locked(&committed_slot).reported.push(id);
+                    }),
+                    Arc::new(move || {
+                        let wake = {
+                            let mut s = locked(&settled_slot);
+                            s.pending_writes = s
+                                .pending_writes
+                                .checked_sub(1)
+                                .expect("a started finding write settles once");
+                            (s.pending_writes == 0)
+                                .then(|| s.writes_waker.take())
+                                .flatten()
+                        };
+                        if let Some(waker) = wake {
+                            waker.wake();
+                        }
+                    }),
+                )
+            };
+            locked(&slot).write_lifecycle = Some(sink.clone());
+            let run = ActiveRun {
+                job: job.clone(),
+                session: session.clone(),
+                script: check.script.clone(),
+                check: check.reg.clone(),
+                profile,
+                target: Arc::clone(target),
+                point,
+                baseline: baseline.clone(),
+                probe: point_probe.and_then(|pr| serde_json::to_value(pr).ok()),
+                on_finding: Some(sink),
+            };
+            // bn-3twn: a built-in check runs in Rust (`checks::authz`), not
+            // as a script.
+            let builtin = crate::checks::authz::is_builtin(check);
+            let outcome = if builtin {
+                match Box::pin(crate::checks::authz::run(&cx, &engine, &run, &named)).await {
+                    Ok(outcome) => outcome,
+                    Err(reason) => {
+                        // `authz::run` documents these as pre-send skips,
+                        // not runs. Remove the marker installed for the
+                        // cancellation-safe path before moving on.
+                        skip_unstarted(&slot, reason);
+                        continue;
+                    }
+                }
+            } else {
+                // bn-1b46: the check queue is the engine's, so another job's
+                // runs can fill it; wait for room instead of losing the
+                // check (`QUEUE_ROOM_WAIT`).
+                let mut tries = 0;
+                loop {
+                    let outcome = Box::pin(run_active(&cx, &engine, run.clone())).await;
+                    tries += 1;
+                    let busy = matches!(outcome.result, Err(JobError::Unavailable(_)));
+                    if !busy || tries >= QUEUE_ROOM_TRIES || Self::over(&job, target) {
+                        break outcome;
+                    }
+                    asupersync::time::sleep(cx.now(), QUEUE_ROOM_WAIT).await;
+                }
+            };
+            let ended = outcome.ended.is_some();
+            // bn-2evr: a run that ends on an uncaught error, a refusal
+            // (`not-in-check`) included, is a check error. The job's own end
+            // (`ended`, a stop of the engine's) is not.
+            let error = if ended {
+                None
+            } else {
+                check_error_word(&outcome.result)
+            };
+            if let Some(word) = &error {
+                // bn-1b46: the pair is applied in plan order by the driver
+                // (`record_check_error`, bn-14rc); this pipeline cannot
+                // touch the report.
+                tracing::warn!(check = %item.check, reason = %word, "an active check's run ended on an error");
+            }
+            if ended || Self::over(&job, target) {
+                // The job cut this run. Keep `inflight` for Scheduler::apply
+                // to make the cut row after every finding write settles;
+                // a cooperatively returned cancellation is the same cut as
+                // a future the region dropped before it returned.
+                locked(&slot).over = true;
+                break;
+            }
+            let test = EndpointTest {
+                shape_key: endpoint.shape.as_str().to_owned(),
+                point_id: item.point.as_ref().map(|id| id.as_str().to_owned()),
+                kind: TestKind::Scanned,
+                job: Some(job.id().0),
+                flow: target.parent,
+                detail: json!({
+                    "check": item.check,
+                    "sent": outcome.sent,
+                    "refused": outcome.refused,
+                    // Filled from the retained writer count after every
+                    // queued or claimed finding call settles.
+                    "findings": 0,
+                    "error": error,
+                }),
+                at: engine.clock.now_utc(),
+            };
+            let mut s = locked(&slot);
+            s.inflight = None;
+            s.settled += 1;
+            s.ran += 1;
+            // bn-1b46: the run's findings were counted by its sink when the
+            // writer committed them (script or built-in, `record_with`);
+            // `outcome.findings` is the same ids, not a second count.
+            if let Some(word) = error {
+                s.errors.push((item.check.clone(), word));
+            }
+            s.tests.push(RunTest {
+                row: test,
+                findings: run_findings,
+            });
+        }
+        if job.host_stopped(&endpoint.host) {
+            locked(&slot).host_blocked = true;
+        }
+        if Self::over(&job, target) {
+            locked(&slot).over = true;
+        }
+        locked(&slot).finished = true;
+    }
+}
+
+/// The bounded endpoint scheduler (bn-1b46).
+struct Scheduler<'a> {
+    cx: &'a Cx,
+    engine: &'a Arc<EngineCtx>,
+    job: &'a JobRef,
+    plan: &'a ScanPlan,
+    /// Each endpoint's work items, in plan order.
+    work: Vec<Vec<Item>>,
+    checks: Arc<BTreeMap<String, ScanCheck>>,
+    targets: &'a BTreeMap<u64, Arc<ActiveTarget>>,
+    session: Option<SessionRef>,
+    /// `--sessions` names, for the built-in authorization check.
+    named: Vec<String>,
+    /// The job's one marker seed and one token-number sequence
+    /// ([`Ordinals`]): each endpoint's set draws from it, so no token is
+    /// issued twice in the scan.
+    seed: u64,
+    ordinals: Ordinals,
+    /// Pipelines at once: [`pipeline_width`].
+    width: usize,
+    /// One slot per planned endpoint, in plan order.
+    slots: Vec<Arc<Mutex<Slot>>>,
+    /// The pipelines running now, by endpoint index.
+    running: BTreeMap<usize, TaskHandle<()>>,
+}
+
+impl Scheduler<'_> {
+    /// Runs every endpoint `width` at a time, in plan order, and applies each
+    /// endpoint's slot when its turn comes: report order, the endpoint rows,
+    /// `endpoint_tests` and the findings equal the serial run (module docs,
+    /// "Overlapped endpoints").
+    async fn run(&mut self, p: &mut Progress, reported: &mut u64, ids: &mut Vec<i64>, live: &Live) {
+        let endpoints = self.plan.endpoints.len();
+        let mut next_start = 0;
+        let mut next_apply = 0;
+        while next_apply < endpoints {
+            // Start in plan order: at most `width` running and at most
+            // `width` ahead of the slot to apply, so the buffer is bounded
+            // and the accounting stays in plan order.
+            while self.running.len() < self.width
+                && next_start < endpoints
+                && next_start < next_apply + self.width
+                && !p.stopped(self.job)
+            {
+                let i = next_start;
+                next_start += 1;
+                self.starting(p, live, i);
+                if let Some(pipeline) = self.spawn(i) {
+                    // The job's region is closed (it is ending): run it here.
+                    // Every send is refused at once anyway.
+                    pipeline.run(self.cx.clone()).await;
+                }
+            }
+            if next_apply >= next_start {
+                // Never started: the job ended first. Its work is not run.
+                self.never_started(p, next_apply);
+                next_apply += 1;
+                continue;
+            }
+            if let Some(mut handle) = self.running.remove(&next_apply) {
+                // A stop cancels the job's region, and the pipeline with it:
+                // what it put in its slot is applied below all the same.
+                let _ = handle.join(self.cx).await;
+            }
+            // `writer_wait` may return on cancellation while an already
+            // dequeued writer call still owns its commit callback. Queue
+            // withdrawal or that claimed call's commit/abort must settle
+            // before this slot is snapshotted.
+            self.writes_settled(next_apply).await;
+            self.apply(p, reported, ids, live, next_apply).await;
+            next_apply += 1;
+        }
+    }
+
+    /// Wait without observing the cancelled scan Cx. The store bounds queue
+    /// admission and writer stalls; once claimed, an atomic finding write
+    /// must reach commit or abort before the scan can publish its result.
+    async fn writes_settled(&self, i: usize) {
+        let slot = Arc::clone(&self.slots[i]);
+        std::future::poll_fn(move |cx| {
+            let mut s = locked(&slot);
+            if s.pending_writes == 0 {
+                drop(s);
+                Poll::Ready(())
+            } else {
+                s.writes_waker = Some(cx.waker().clone());
+                let lifecycle = s.write_lifecycle.clone();
+                drop(s);
+                if let Some(lifecycle) = lifecycle {
+                    lifecycle.barrier_waiting();
+                }
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+
+    /// The endpoint's row is running, and the live report says so.
+    fn starting(&self, p: &mut Progress, live: &Live, i: usize) {
+        if p.report.stage != "checking" {
+            "probing".clone_into(&mut p.report.stage);
+        }
+        p.set_endpoint(i, "running", 0);
+        p.counters(self.job);
+        live.set(&p.report);
+    }
+
+    /// Spawns endpoint `i`'s pipeline in the job's region; `Some` when the
+    /// region is closed and the caller must run it instead.
+    fn spawn(&mut self, i: usize) -> Option<Pipeline> {
+        let pipeline = self.pipeline(i);
+        match self.job.spawn(move |cx| pipeline.run(cx)) {
+            Ok(handle) => {
+                self.running.insert(i, handle);
+                None
+            }
+            Err(e) => {
+                tracing::debug!(
+                    error = %e,
+                    "a scan pipeline runs on the scan's task, not in the job's region"
+                );
+                Some(self.pipeline(i))
+            }
+        }
+    }
+
+    /// Endpoint `i`'s pipeline, with what it needs cloned out of the plan.
+    fn pipeline(&self, i: usize) -> Pipeline {
+        let endpoint = &self.plan.endpoints[i];
+        Pipeline {
+            engine: Arc::clone(self.engine),
+            job: self.job.clone(),
+            endpoint: endpoint.clone(),
+            items: self.work[i].clone(),
+            target: self.targets.get(&endpoint.flow).cloned(),
+            checks: Arc::clone(&self.checks),
+            session: self.session.clone(),
+            named: self.named.clone(),
+            profile: self.plan.profile,
+            seed: self.seed,
+            ordinals: self.ordinals.clone(),
+            slot: Arc::clone(&self.slots[i]),
+        }
+    }
+
+    /// Endpoint `i` was never started (the job ended first): its work is not
+    /// run, as the serial runner counted it.
+    fn never_started(&self, p: &mut Progress, i: usize) {
+        p.skip(
+            SKIP_ENDED,
+            u64::try_from(self.work[i].len()).unwrap_or(u64::MAX),
+        );
+        p.set_endpoint(i, "not-run", 0);
+    }
+
+    /// Applies endpoint `i`'s slot to the report, in plan order: the probe
+    /// counts, the skips, the runs, `endpoint_tests`, the row and the live
+    /// report.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one endpoint's slot applied to every place it goes, top to bottom"
+    )]
+    async fn apply(
+        &self,
+        p: &mut Progress,
+        reported: &mut u64,
+        ids: &mut Vec<i64>,
+        live: &Live,
+        i: usize,
+    ) {
+        let endpoint = &self.plan.endpoints[i];
+        let slot = Arc::clone(&self.slots[i]);
+        let (
+            counts,
+            tests,
+            mut settled,
+            mut ran,
+            reported_ids,
+            errors,
+            slot_over,
+            slot_blocked,
+            host_blocked,
+            flow,
+            parent,
+            not_run,
+            finished,
+            skipped,
+            inflight,
+        ) = {
+            let mut s = locked(&slot);
+            (
+                s.counts,
+                std::mem::take(&mut s.tests),
+                s.settled,
+                s.ran,
+                std::mem::take(&mut s.reported),
+                std::mem::take(&mut s.errors),
+                s.over,
+                s.blocked,
+                s.host_blocked,
+                s.flow,
+                s.parent,
+                s.not_run,
+                s.finished,
+                std::mem::take(&mut s.skipped),
+                s.inflight.take(),
+            )
+        };
+        let mut tests: Vec<EndpointTest> = tests
+            .into_iter()
+            .map(|mut test| {
+                test.row.detail["findings"] = json!(test.findings.load(Ordering::Relaxed));
+                test.row
+            })
+            .collect();
+        // bn-1b46: a run the stop cut ran all the same. Its findings were
+        // counted as `ctx:report` persisted them, and it gets its
+        // `endpoint_tests` row, so a finding is never without its run.
+        if let Some(run) = inflight {
+            tests.push(EndpointTest {
+                shape_key: endpoint.shape.as_str().to_owned(),
+                point_id: run.point,
+                kind: TestKind::Scanned,
+                job: Some(self.job.id().0),
+                flow: parent.map(FlowId),
+                detail: json!({
+                    "check": run.check,
+                    "cut": true,
+                    "findings": run.findings.load(Ordering::Relaxed),
+                }),
+                at: self.engine.clock.now_utc(),
+            });
+            ran += 1;
+            settled += 1;
+        }
+        // A pipeline the job's end cancelled is as much an end as a stop it
+        // saw itself: its remaining items are counted as not run.
+        let over = slot_over || !finished;
+        let blocked = slot_blocked && !over;
+        if over {
+            p.over = true;
+        }
+        p.counts.add_counts(&counts);
+        if blocked {
+            p.report.progress.endpoints_blocked += 1;
+        }
+        for (reason, by) in &skipped {
+            p.skip(reason, *by);
+        }
+        let items = u64::try_from(self.work[i].len()).unwrap_or(u64::MAX);
+        p.skip(SKIP_ENDED, items.saturating_sub(settled));
+        p.report.progress.work_ran += ran;
+        // bn-14rc: each failed run is named (check id and reason), in plan
+        // order, so its "first pairs in scan order" is the serial runner's.
+        for (check, reason) in &errors {
+            record_check_error(&mut p.report, check, reason);
+        }
+        *reported = reported.saturating_add(u64::try_from(reported_ids.len()).unwrap_or(u64::MAX));
+        p.report.findings.reported = *reported;
+        // bn-1b46: the report's finding ids in plan order (the store lists
+        // them by row id, which is the order the writer committed them).
+        for id in reported_ids {
+            if ids.len() < LISTED && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        if let Some(row) = p.report.endpoints.get_mut(i)
+            && let Some(flow) = flow
+        {
+            row.flow = flow;
+        }
+        if host_blocked {
+            p.blocked_hosts.insert(endpoint.host.clone());
+        }
+        for chunk in tests.chunks(store_findings::MAX_TESTS_PER_WRITE) {
+            if let Err(e) = self
+                .engine
+                .findings
+                .record_tests(self.cx, chunk.to_vec())
+                .await
+            {
+                tracing::warn!(error = %e, job = self.job.id().0, "the scan's endpoint tests were not written");
+            }
+        }
+        if not_run {
+            p.set_endpoint(i, "not-run", 0);
+        } else {
+            let state = if blocked {
+                "blocked"
+            } else if over {
+                "partial"
+            } else {
+                "done"
+            };
+            if !over || blocked {
+                p.report.progress.endpoints_done += 1;
+            }
+            p.set_endpoint(i, state, ran);
+        }
+        if ran > 0 {
+            "checking".clone_into(&mut p.report.stage);
+        }
+        findings_of(self.engine, self.job.id().0, &mut p.report);
+        p.report.findings.ids.clone_from(ids);
+        p.counters(self.job);
+        live.set(&p.report);
+    }
+}
+
 /// The scan in its job (module docs). Returns the final report; the caller
 /// writes it as the job's result.
 #[allow(
@@ -490,210 +1327,36 @@ pub async fn run_in_job(
     } else {
         Vec::new()
     };
-    let env = Env {
-        sender: &engine.sessions,
-        matcher: engine.challenges.matcher(),
-        session: session.clone(),
-    };
-    let mut markers = Markers::new(seed(), Weave::Alone);
-    let profile: Profile = plan.profile;
     let mut reported = 0u64;
-    for (i, (endpoint, items)) in plan.endpoints.iter().zip(&work).enumerate() {
-        if p.stopped(job) {
-            p.skip(SKIP_ENDED, items.len() as u64);
-            p.set_endpoint(i, "not-run", 0);
-            continue;
-        }
-        let Some(target) = targets.get(&endpoint.flow) else {
-            p.skip(SKIP_ENDED, items.len() as u64);
-            p.set_endpoint(i, "not-run", 0);
-            continue;
-        };
-        if items.is_empty() {
-            p.report.progress.endpoints_done += 1;
-            p.set_endpoint(i, "done", 0);
-            continue;
-        }
-        "probing".clone_into(&mut p.report.stage);
-        p.set_endpoint(i, "running", 0);
-        live.set(&p.report);
-        let listed = format!("{} {}", endpoint.method, endpoint.template);
-        let wanted: Vec<&Point> = endpoint
-            .points
-            .iter()
-            .filter_map(|pp| target.points.iter().find(|tp| tp.id == pp.id))
-            .collect();
-        let mut probe_target = probe_endpoint(target, &listed);
-        probe_target.fresh = target
-            .macro_link
-            .as_deref()
-            .map(|link| probe::Fresh { link, engine });
-        let probes = probe::run(
+    // bn-1b46: the reported finding ids in plan order.
+    let mut finding_ids: Vec<i64> = Vec::new();
+    if active {
+        // bn-1b46: the endpoints' pipelines, at most `width` at once, their
+        // slots applied in plan order (module docs, "Overlapped endpoints").
+        let mut sched = Scheduler {
             cx,
-            &env,
+            engine,
             job,
-            &probe_target,
-            &wanted,
-            BASELINE_REQUESTS,
-            &mut markers,
-        )
-        .await;
-        let gated_points: BTreeSet<&PointId> = items
-            .iter()
-            .filter(|w| w.gated)
-            .filter_map(|w| w.point.as_ref())
-            .collect();
-        p.counts
-            .add_endpoint(&probes, |id| gated_points.contains(id));
-        if probes
-            .interrupted
-            .as_ref()
-            .is_some_and(probe::Interrupted::ends_stage)
-        {
-            p.over = true;
-        }
-        // bn-3w0b: the checks start from the step as last built, its base
-        // flow the first baseline sample (`ctx.flow`, each send's parent).
-        let target = &macro_target(target);
-        if let Some(row) = p.report.endpoints.get_mut(i)
-            && let Some(base) = target.parent
-            && target.macro_link.is_some()
-        {
-            row.flow = base.0;
-        }
-        let base_blocked = probes.base.as_ref().is_none_or(|b| b.blocked);
-        let all_blocked = !probes.probes.is_empty() && probes.probes.iter().all(|pr| pr.blocked);
-        let blocked = !p.over && (base_blocked || all_blocked);
-        if blocked {
-            p.report.progress.endpoints_blocked += 1;
-        }
-        let baseline = given_baseline(&probes);
-        "checking".clone_into(&mut p.report.stage);
-        p.counters(job);
-        live.set(&p.report);
-        let mut ran = 0u64;
-        let mut tests = Vec::new();
-        for item in items {
-            if p.stopped(job) {
-                p.skip(SKIP_ENDED, 1);
-                continue;
-            }
-            let Some(check) = checks.get(&item.check) else {
-                p.skip(SKIP_ENDED, 1);
-                continue;
-            };
-            if job.host_stopped(&endpoint.host) {
-                p.blocked_hosts.insert(endpoint.host.clone());
-                p.skip(SKIP_BLOCKED, 1);
-                continue;
-            }
-            let point_probe = item.point.as_ref().and_then(|id| probes.probe(id));
-            if blocked || point_probe.is_some_and(|pr| pr.blocked) {
-                p.skip(SKIP_BLOCKED, 1);
-                continue;
-            }
-            if !takes_method(&check.reg, &endpoint.method) {
-                p.skip(SKIP_CHECK_METHOD, 1);
-                continue;
-            }
-            if !payloads_go(item.gated, point_probe) {
-                let reason = if point_probe.is_some_and(probe::Probe::silent) {
-                    SKIP_SILENT
-                } else {
-                    SKIP_ENDED
-                };
-                p.skip(reason, 1);
-                continue;
-            }
-            let point = item
-                .point
-                .as_ref()
-                .and_then(|id| target.points.iter().find(|tp| &tp.id == id))
-                .cloned();
-            let run = ActiveRun {
-                job: job.clone(),
-                session: session.clone(),
-                script: check.script.clone(),
-                check: check.reg.clone(),
-                profile,
-                target: Arc::clone(target),
-                point,
-                baseline: baseline.clone(),
-                probe: point_probe.and_then(|pr| serde_json::to_value(pr).ok()),
-            };
-            // bn-3twn: a built-in check runs in Rust (`checks::authz`), not as a script.
-            let outcome = if crate::checks::authz::is_builtin(check) {
-                let named = &p.report.settings.sessions;
-                match Box::pin(crate::checks::authz::run(cx, engine, &run, named)).await {
-                    Ok(outcome) => outcome,
-                    Err(reason) => {
-                        p.skip(reason, 1);
-                        continue;
-                    }
-                }
-            } else {
-                Box::pin(run_active(cx, engine, run)).await
-            };
-            ran += 1;
-            p.report.progress.work_ran += 1;
-            reported += outcome.findings.len() as u64;
-            p.report.findings.reported = reported;
-            if outcome.ended.is_some() {
-                p.over = true;
-            }
-            // bn-2evr: a run that ends on an uncaught error, a refusal
-            // (`not-in-check`) included, is a check error. The job's own end
-            // (`ended`, a stop of the engine's) is not.
-            let error = if outcome.ended.is_some() {
-                None
-            } else {
-                check_error_word(&outcome.result)
-            };
-            if let Some(word) = &error {
-                record_check_error(&mut p.report, &item.check, word);
-                tracing::warn!(check = %item.check, reason = %word, "an active check's run ended on an error");
-            }
-            tests.push(EndpointTest {
-                shape_key: endpoint.shape.as_str().to_owned(),
-                point_id: item.point.as_ref().map(|id| id.as_str().to_owned()),
-                kind: TestKind::Scanned,
-                job: Some(job.id().0),
-                flow: target.parent,
-                detail: json!({
-                    "check": item.check,
-                    "sent": outcome.sent,
-                    "refused": outcome.refused,
-                    "findings": outcome.findings.len(),
-                    "error": error,
-                }),
-                at: engine.clock.now_utc(),
-            });
-            p.set_endpoint(i, "running", ran);
-            p.counters(job);
-            live.set(&p.report);
-        }
-        if job.host_stopped(&endpoint.host) {
-            p.blocked_hosts.insert(endpoint.host.clone());
-        }
-        for chunk in tests.chunks(store_findings::MAX_TESTS_PER_WRITE) {
-            if let Err(e) = engine.findings.record_tests(cx, chunk.to_vec()).await {
-                tracing::warn!(error = %e, job = job.id().0, "the scan's endpoint tests were not written");
-            }
-        }
-        let state = if blocked {
-            "blocked"
-        } else if p.over {
-            "partial"
-        } else {
-            "done"
+            plan: &plan,
+            work,
+            checks: Arc::new(checks),
+            targets: &targets,
+            session: session.clone(),
+            named: p.report.settings.sessions.clone(),
+            seed: seed(),
+            ordinals: Ordinals::new(),
+            width: pipeline_width(job, engine, plan.endpoints.len()),
+            slots: plan
+                .endpoints
+                .iter()
+                .map(|_| Arc::new(Mutex::new(Slot::default())))
+                .collect(),
+            running: BTreeMap::new(),
         };
-        if !p.over || blocked {
-            p.report.progress.endpoints_done += 1;
-        }
-        p.set_endpoint(i, state, ran);
-        findings_of(engine, job.id().0, &mut p.report);
-        p.counters(job);
-        live.set(&p.report);
+        sched
+            .run(&mut p, &mut reported, &mut finding_ids, live)
+            .await;
+        p.report.findings.reported = reported;
     }
     // bn-zjj3: reproductions at scan end, inside this job's budget.
     // bn-3w0b: not after an earlier macro step failed (the scan stopped).
@@ -712,6 +1375,20 @@ pub async fn run_in_job(
     }
     "done".clone_into(&mut p.report.stage);
     findings_of(engine, job.id().0, &mut p.report);
+    if active {
+        // bn-1b46: the scan's findings in plan order, then (past the list)
+        // the reproductions' and anything else the store has for this job.
+        let mut listed = finding_ids;
+        for id in std::mem::take(&mut p.report.findings.ids) {
+            if listed.len() >= LISTED {
+                break;
+            }
+            if !listed.contains(&id) {
+                listed.push(id);
+            }
+        }
+        p.report.findings.ids = listed;
+    }
     p.counters(job);
     p.report
 }
@@ -737,14 +1414,20 @@ fn record_check_error(report: &mut ScanReport, check: &str, reason: &str) {
 
 /// bn-2evr: the reason word of a check run's uncaught error, `None` when the
 /// run did not end on one. A Lua error gives its kind (`error`, `timeout`,
-/// `instruction-limit`, ...), a refusal its reason (`not-in-check`). A
-/// cancel, a full queue and a stop are the job's or the engine's end.
+/// `instruction-limit`, ...), a refusal its reason (`not-in-check`).
+///
+/// bn-1b46: a check state that would not take the run (`unavailable`: its
+/// queue full of other jobs' runs, or stopping) is a check error too: the
+/// scan waited (`QUEUE_ROOM_WAIT`) and the check did not run, so the report
+/// says so rather than counting the item as done. A cancel and a stop are
+/// the job's or the engine's end, not a check error.
 fn check_error_word(result: &teapot_lua::ops::JobResult) -> Option<String> {
     match result {
         Err(JobError::Script(e)) if e.kind != ErrorKind::Stopped => {
             Some(e.kind.as_str().to_owned())
         }
         Err(JobError::Refused(e)) => Some(e.reason.clone()),
+        Err(JobError::Unavailable(_)) => Some("unavailable".to_owned()),
         _ => None,
     }
 }
@@ -821,4 +1504,53 @@ pub fn end(
         None => job.finish(stored),
     };
     Live::unregister(id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{check_error_word, width_of};
+
+    /// bn-1b46: a check state that will not take the run is a check error,
+    /// so the item is never counted as done without its check running; a
+    /// cancel and a stop stay the job's own end.
+    #[test]
+    fn a_refused_check_queue_is_named_and_a_cancel_is_not_a_check_error() {
+        let unavailable = Err(teapot_lua::ops::JobError::Unavailable(
+            "the check queue is full".to_owned(),
+        ));
+        assert_eq!(
+            check_error_word(&unavailable).as_deref(),
+            Some("unavailable")
+        );
+        let cancelled = Err(teapot_lua::ops::JobError::Cancelled);
+        assert_eq!(check_error_word(&cancelled), None);
+        let ok: teapot_lua::ops::JobResult = Ok(serde_json::Value::Null);
+        assert_eq!(check_error_word(&ok), None);
+    }
+
+    /// bn-1b46: one scan cannot use up the token numbers (the bijection
+    /// holds 2^32 per seed): `MAX_FLOWS` endpoints, `MAX_POINTS` points each,
+    /// three marker writes a point, and at most 64 numbers a write tries
+    /// (`Markers::allocate`) — well under the bound even then.
+    #[test]
+    fn one_scan_draws_far_fewer_token_numbers_than_the_bijection_holds() {
+        // A fresh macro can build each of the three probes twice: the first
+        // send and one expiry retry (`probe::send_fresh`).
+        let drawn = crate::commands::scan::MAX_FLOWS * teapot_core::points::MAX_POINTS * 6 * 64;
+        assert!(u64::try_from(drawn).expect("fits") < 1 << 32, "{drawn}");
+    }
+
+    /// bn-1b46: the width is the job's concurrency, never past the Lua check
+    /// state's queue (a run in flight holds one of its slots, so the queue
+    /// never refuses one of ours) and never past the endpoints.
+    #[test]
+    fn the_pipeline_width_is_the_least_of_the_concurrency_the_queue_and_the_endpoints() {
+        assert_eq!(width_of(4, 1_024, 10), 4);
+        assert_eq!(width_of(4, 2, 10), 2, "the Lua queue binds");
+        assert_eq!(width_of(4, 1_024, 2), 2, "the endpoints bind");
+        assert_eq!(width_of(1, 1_024, 10), 1, "concurrency 1 is one pipeline");
+        assert_eq!(width_of(32, 1_024, 1_000), 32);
+        // Degenerate values still give one pipeline, never zero.
+        assert_eq!(width_of(0, 0, 0), 1);
+    }
 }

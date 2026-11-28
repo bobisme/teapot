@@ -65,8 +65,6 @@ mod relay;
 mod replay;
 #[path = "lab/rules.rs"]
 mod rules;
-#[path = "lab/scan_timing.rs"]
-mod scan_timing;
 #[path = "lab/scope_gate.rs"]
 mod scope_gate;
 #[path = "lab/scope_suggest.rs"]

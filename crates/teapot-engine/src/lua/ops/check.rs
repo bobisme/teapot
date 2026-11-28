@@ -333,7 +333,13 @@ pub struct ActiveRun {
     pub baseline: Option<GivenBaseline>,
     /// What the probe stage saw at the point (`ctx.point.probe`).
     pub probe: Option<Value>,
+    /// bn-1b46: every finding writer lifecycle belongs to this run's
+    /// retained scan slot, so cancellation cannot race report application.
+    pub on_finding: Option<OnFinding>,
 }
+
+/// bn-1b46: the finding-writer lifecycle an [`ActiveRun`] reports to.
+pub type OnFinding = crate::findings::FindingLifecycle;
 
 impl std::fmt::Debug for ActiveRun {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1534,7 +1540,14 @@ async fn report_one(
     out.session = run.job.session().map(str::to_owned);
     out.job = Some(run.job.id().0);
     out.tested = Some(TestKind::Scanned);
-    match engine.findings.record(cx, &info_of(&run.check), out).await {
+    // bn-1b46: the run's sink hears the id from the store writer the moment
+    // the row is committed, so a cancel between the commit and this return
+    // cannot lose it (the sink is not called from here).
+    let recorded = engine
+        .findings
+        .record_with(cx, &info_of(&run.check), out, run.on_finding.clone())
+        .await;
+    match recorded {
         Ok(outcome) => {
             state(call).findings.push(outcome.recorded.id);
             Ok(OpValue::Check(CheckValue::Reported {

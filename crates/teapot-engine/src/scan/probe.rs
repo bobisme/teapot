@@ -68,8 +68,10 @@
 //!
 //! - bn-8gw9 (the scan job): per planned endpoint call [`run`] with the
 //!   planned points (matched by id to the representative's extracted
-//!   points) and one job-wide `Markers::new(seed, Weave::Alone)` (the seed
-//!   from the engine's random source; keep the set for the whole job).
+//!   points). bn-1b46 runs endpoints as pipelines at once, so each endpoint
+//!   gets its own marker lookup table, while every set uses one scan seed and
+//!   draws from one shared ordinal sequence: no token is issued twice in the
+//!   scan.
 //!   For each work item `payloads_go(work.gated, probes.probe(&id))`; add
 //!   each endpoint to a [`StageCounts`] with [`StageCounts::add_endpoint`]
 //!   and put it in the job result as `probe` (its `skipped_silent` is the
@@ -384,6 +386,18 @@ pub struct StageCounts {
 }
 
 impl StageCounts {
+    /// Adds another stage's counts (bn-1b46: the scan applies its endpoint
+    /// pipelines' slots in plan order, and every field is a sum).
+    pub const fn add_counts(&mut self, other: &Self) {
+        self.points += other.points;
+        self.reacted += other.reacted;
+        self.silent += other.silent;
+        self.blocked += other.blocked;
+        self.incomplete += other.incomplete;
+        self.skipped_silent += other.skipped_silent;
+        self.requests += other.requests;
+    }
+
     /// Counts one point's result; `gated` is true when any check planned at
     /// the point is gated (`Work::gated`).
     pub const fn record(&mut self, probe: &Probe, gated: bool) {

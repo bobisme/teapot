@@ -95,6 +95,42 @@ t.check.active{
     return {}
   end,
 }
+t.check.active{
+  id = "lab.boom", title = "Sends once and errors", severity = "info", payloads = 1,
+  points = { "query" },
+  run = function(ctx)
+    ctx:send(ctx.point:with("e1"))
+    error("boom")
+  end,
+}
+t.check.active{
+  id = "lab.report", title = "Reports once", severity = "low", payloads = 1,
+  points = { "query" },
+  run = function(ctx)
+    local r = ctx:send(ctx.point:with("p1"))
+    ctx:report{ confidence = "firm", evidence = { r }, detail = { tag = "report" } }
+    return {}
+  end,
+}
+t.check.active{
+  id = "lab.report-cut", title = "Reports, then waits", severity = "medium",
+  payloads = 2, points = { "query" },
+  run = function(ctx)
+    local r = ctx:send(ctx.point:with("c1"))
+    ctx:report{ confidence = "firm", evidence = { r }, detail = { tag = "cut" } }
+    ctx:send(ctx.point:with("SLEEP(10)"))
+    return {}
+  end,
+}
+t.check.active{
+  id = "lab.timing4", title = "Times beside other pipelines", severity = "high",
+  timing = true, payloads = 0, points = { "query" },
+  run = function(ctx)
+    ctx:timing{ control = "timing-c",
+                delays = { { ctx.point:with("timing-a"), 0.05 }, { "timing-b", 0.1 } } }
+    return {}
+  end,
+}
 "#;
 
 struct Lab {
@@ -196,7 +232,19 @@ impl Lab {
         body: &str,
         headers: &[(String, String)],
     ) -> FlowId {
-        let origin = self.testbed.http_addr();
+        self.capture_at(self.testbed.http_addr(), method, path, body, headers)
+    }
+
+    /// One request through the proxy to `origin` (bn-1b46: a peer of the
+    /// test's own); the stored flow's id once it can be read.
+    fn capture_at(
+        &self,
+        origin: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        body: &str,
+        headers: &[(String, String)],
+    ) -> FlowId {
         let mut extra = String::new();
         for (name, value) in headers {
             extra.push_str(name);
@@ -247,6 +295,12 @@ impl Lab {
 
     fn base(&self, path: &str) -> FlowId {
         self.capture("GET", path, "")
+    }
+
+    /// `GET path` through the proxy to `origin` (bn-1b46: a peer of the
+    /// test's own).
+    fn base_at(&self, origin: std::net::SocketAddr, path: &str) -> FlowId {
+        self.capture_at(origin, "GET", path, "", &[])
     }
 
     fn query(&self, sql: &str) -> i64 {
@@ -878,6 +932,81 @@ fn authz_a_public_page_is_the_same_for_anonymous_and_no_finding() {
     lab.stop();
 }
 
+fn assert_mixed_authz_skip(lab: &Lab, reason: &str) {
+    let report = lab.ok(
+        "scan.start",
+        &json!({"target": "host:127.0.0.1", "checks": "authz.idor",
+                "sessions": "alice,bob", "wait": true}),
+    );
+    assert_eq!(report["plan"]["endpoints"], 2, "{report}");
+    assert_eq!(report["progress"]["work_ran"], 1, "{report}");
+    let skipped = report["progress"]["work_skipped"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["reason"] == reason))
+        .unwrap_or_else(|| panic!("missing {reason} skip: {report}"));
+    assert_eq!(skipped["count"], 1, "{report}");
+    assert_eq!(report["findings"]["reported"], 0, "{report}");
+    assert_eq!(lab.query("SELECT count(*) FROM findings"), 0, "{report}");
+
+    let job = report["job"].as_u64().expect("job");
+    assert_eq!(
+        lab.query(&format!(
+            "SELECT count(*) FROM endpoint_tests WHERE job = {job} AND kind = 'scanned'"
+        )),
+        1,
+        "only the endpoint that ran has a scanned row: {report}"
+    );
+    assert_eq!(
+        lab.query(&format!(
+            "SELECT count(*) FROM endpoint_tests WHERE job = {job} AND kind = 'scanned' \
+             AND json_extract(detail, '$.cut') = 1"
+        )),
+        0,
+        "an expected skip is not a cut run: {report}"
+    );
+    let rows = report["endpoints"].as_array().expect("endpoint rows");
+    assert_eq!(
+        rows.iter().filter(|row| row["ran"] == 1).count(),
+        1,
+        "one endpoint ran: {rows:?}"
+    );
+    assert_eq!(
+        rows.iter().filter(|row| row["ran"] == 0).count(),
+        1,
+        "the skipped endpoint did not run: {rows:?}"
+    );
+}
+
+#[test]
+fn authz_a_mixed_endpoint_without_an_owner_is_only_a_skip() {
+    let _turn = crate::testbed_spa::turn();
+    let lab = Lab::start(&[("lab", CHECKS)]);
+    lab.authz_sessions();
+    lab.send_as("alice", "/app/api/catalog");
+    // Captured without a session annotation: authz has no recorded owner.
+    lab.base("/app/api/me");
+    assert_mixed_authz_skip(&lab, "authz-no-owner");
+    lab.stop();
+}
+
+#[test]
+fn authz_a_mixed_endpoint_whose_owner_is_not_named_is_only_a_skip() {
+    let _turn = crate::testbed_spa::turn();
+    let lab = Lab::start(&[("lab", CHECKS)]);
+    let sids = lab.authz_sessions();
+    lab.ok(
+        "sessions.create",
+        &json!({"name": "outside", "domain": ["127.0.0.1"],
+                "cookie": [format!("sid={}", sids[0])]}),
+    );
+    lab.send_as("alice", "/app/api/catalog");
+    // The endpoint has an owner, but it is deliberately outside
+    // `--sessions alice,bob`.
+    lab.send_as("outside", "/app/api/me");
+    assert_mixed_authz_skip(&lab, "authz-owner-not-named");
+    lab.stop();
+}
+
 #[test]
 fn authz_per_user_content_differs_and_no_finding() {
     let _turn = crate::testbed_spa::turn();
@@ -1491,5 +1620,523 @@ fn a_reproduction_under_a_session_keeps_its_credential_as_every_flow_of_it_does(
          OR repro_note LIKE '%{TOKEN}%' OR title LIKE '%{TOKEN}%'"
     ));
     assert_eq!(leaks, 0);
+    lab.stop();
+}
+
+// ---- Overlapped endpoints (bn-1b46) ---------------------------------------------------
+//
+// The peer is `scan_timing::Peer`: a loopback HTTP/1.1 peer that records, in
+// accept order, every connection and which connections were still in flight
+// when it accepted one. Overlap is read there, at the peer, never from a
+// thread's stamp; and the scan's own rows are read from its report.
+
+use crate::scan_timing::{Peer, overlapped};
+
+/// The peer's address as a scan target: every flow under `/peer/`.
+fn peer_target(peer: &Peer) -> String {
+    format!("http://{}/peer/", peer.addr())
+}
+
+/// One GET flow per name on `peer`, one shape each, in the order given; the
+/// peer's log position after them (the captures are not the scan's).
+fn peer_flows(lab: &Lab, peer: &Peer, names: &[&str]) -> usize {
+    for name in names {
+        lab.base_at(peer.addr(), &format!("/peer/{name}?q=1"));
+    }
+    peer.visits().len()
+}
+
+/// The peer's visits from `mark` on: the scan's own requests.
+fn since(peer: &Peer, mark: usize) -> Vec<crate::scan_timing::Visit> {
+    peer.visits()[mark..].to_vec()
+}
+
+/// The scan of every peer flow with `checks` and `extra` (a `scan.start`
+/// argument object with `target` and `checks` filled in), waited for.
+fn scan_peer(lab: &Lab, peer: &Peer, checks: &str, extra: &Value) -> Value {
+    let mut args = json!({"target": peer_target(peer), "checks": checks, "wait": true});
+    if let (Some(args), Some(extra)) = (args.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra {
+            args.insert(key.clone(), value.clone());
+        }
+    }
+    lab.ok("scan.start", &args)
+}
+
+#[test]
+fn endpoints_overlap_up_to_the_job_concurrency_and_the_report_is_the_serial_run() {
+    let lab = Lab::start_with(&[("lab", CHECKS)], "\n[jobs]\nrate = 1000\n");
+    let peer = Peer::start_with_delay(Duration::from_millis(150));
+    let mark = peer_flows(&lab, &peer, &["a", "b", "c", "d"]);
+    // `lab.once` is ungated: per endpoint 3 baseline samples, 3 probes and
+    // its one payload, 7 requests; 4 endpoints, 28.
+    let report = scan_peer(&lab, &peer, "lab.once", &json!({}));
+    assert_eq!(report["plan"]["endpoints"], 4, "{report}");
+    assert_eq!(report["state"], "completed", "{report}");
+    assert_eq!(report["complete"], true, "{report}");
+    assert_eq!(report["sent"], 28, "{report}");
+    assert_eq!(report["probe"]["requests"], 24, "{report}");
+    assert_eq!(report["probe"]["silent"], 4, "{report}");
+    assert_eq!(report["progress"]["work_ran"], 4, "{report}");
+    assert_eq!(
+        report["progress"]["check_errors"], 0,
+        "the Lua check queue never refused a run: {report}"
+    );
+    let visits = since(&peer, mark);
+    assert_eq!(visits.len(), 28, "the peer got the serial run's requests");
+    // The pipelines overlapped: a connection was accepted while another was
+    // still in flight there.
+    assert!(
+        visits
+            .iter()
+            .any(|v| visits.iter().any(|o| overlapped(v, o))),
+        "no two requests were in flight at once: {visits:?}"
+    );
+    // And never more than `[jobs] concurrency` (4) of them.
+    for v in &visits {
+        assert!(
+            v.during.len() < 4,
+            "{} requests at once on the peer: {v:?}",
+            v.during.len() + 1
+        );
+    }
+    // The rows are the plan's order and every endpoint finished its one item.
+    let rows = report["endpoints"].as_array().expect("rows");
+    assert_eq!(rows.len(), 4, "{report}");
+    for row in rows {
+        assert_eq!(row["ran"], 1, "{row}");
+        assert_eq!(row["state"], "done", "{row}");
+    }
+    // The same scan again: the rows, the counters and the probe counts are
+    // the same, in the same order (no timing in them).
+    let again = scan_peer(&lab, &peer, "lab.once", &json!({}));
+    assert_eq!(again["endpoints"], report["endpoints"], "{again}");
+    assert_eq!(again["progress"], report["progress"], "{again}");
+    assert_eq!(again["probe"], report["probe"], "{again}");
+    assert_eq!(again["sent"], report["sent"], "{again}");
+    lab.stop();
+}
+
+#[test]
+fn with_concurrency_1_no_two_requests_overlap_and_the_scan_is_the_serial_run() {
+    let lab = Lab::start_with(
+        &[("lab", CHECKS)],
+        "\n[jobs]\nrate = 1000\nconcurrency = 1\n",
+    );
+    let peer = Peer::start_with_delay(Duration::from_millis(5));
+    let mark = peer_flows(&lab, &peer, &["a", "b", "c", "d"]);
+    let report = scan_peer(&lab, &peer, "lab.once", &json!({}));
+    assert_eq!(report["state"], "completed", "{report}");
+    assert_eq!(report["complete"], true, "{report}");
+    assert_eq!(report["sent"], 28, "the serial run's requests: {report}");
+    assert_eq!(report["progress"]["work_ran"], 4, "{report}");
+    let visits = since(&peer, mark);
+    assert_eq!(visits.len(), 28, "{visits:?}");
+    for v in &visits {
+        assert!(v.during.is_empty(), "one pipeline overlapped: {v:?}");
+    }
+    lab.stop();
+}
+
+#[test]
+fn a_request_budget_below_the_in_flight_width_stops_exactly_at_the_budget() {
+    let lab = Lab::start_with(&[("lab", CHECKS)], "\n[jobs]\nrate = 1000\n");
+    let peer = Peer::start_with_delay(Duration::from_millis(50));
+    let mark = peer_flows(&lab, &peer, &["a", "b", "c", "d"]);
+    // Four pipelines in flight and a budget of five requests: the units are
+    // reserved in `admit` before the dial, so five is what the peer sees.
+    let envelope = lab
+        .call(
+            "scan.start",
+            &json!({"target": peer_target(&peer), "checks": "lab.many",
+                    "max_requests": 5, "wait": true}),
+        )
+        .expect("the scan ran");
+    let report = envelope.value;
+    assert_eq!(since(&peer, mark).len(), 5, "exactly the budget: {report}");
+    assert_eq!(report["sent"], 5, "{report}");
+    assert_eq!(report["state"], "budget", "{report}");
+    assert_eq!(report["reason"], "budget-requests", "{report}");
+    assert_eq!(report["complete"], false, "{report}");
+    assert_eq!(report["incomplete"], "budget", "{report}");
+    assert_eq!(envelope.exit, Exit::GateFailed, "{report}");
+    lab.stop();
+}
+
+#[test]
+fn a_host_that_challenges_every_answer_is_stopped_after_three_and_at_most_width_minus_one_more() {
+    let lab = Lab::start_with(&[("lab", CHECKS)], "\n[jobs]\nrate = 1000\n");
+    let peer = Peer::start_challenging(Duration::from_millis(100));
+    // Eight endpoints, twice the width: after the third blocked answer the
+    // host is stopped, and the endpoints after the ones in flight send
+    // nothing at all.
+    let mark = peer_flows(&lab, &peer, &["a", "b", "c", "d", "e", "f", "g", "h"]);
+    let report = scan_peer(&lab, &peer, "lab.once", &json!({}));
+    let visits = since(&peer, mark);
+    assert!(
+        visits.iter().all(|v| v.challenged),
+        "every answer is the challenge: {visits:?}"
+    );
+    assert!(visits.len() >= 3, "the third blocked answer stops it");
+    assert!(
+        visits.len() <= 3 + 3,
+        "at most `[jobs] concurrency - 1` requests complete after the third \
+         blocked answer: {} at the peer: {visits:?}",
+        visits.len()
+    );
+    // The bound itself, from the peer's own clocks: a request sent after the
+    // third blocked answer was read is one already admitted.
+    let mut answered: Vec<&crate::scan_timing::Visit> =
+        visits.iter().filter(|v| v.answered.is_some()).collect();
+    answered.sort_by_key(|v| v.answered);
+    assert!(answered.len() >= 3, "{visits:?}");
+    let third = answered[2].answered.expect("answered");
+    let after = visits.iter().filter(|v| v.start > third).count();
+    assert!(
+        after <= 3,
+        "{after} requests after the third blocked answer: {visits:?}"
+    );
+    // The host is stopped for the job and the endpoint rows say so.
+    assert_eq!(
+        report["blocked_hosts"].as_array().map(Vec::len),
+        Some(1),
+        "{report}"
+    );
+    assert!(
+        report["probe"]["blocked"].as_u64().unwrap_or(0) >= 1,
+        "{report}"
+    );
+    assert_eq!(report["sent"], visits.len() as u64, "{report}");
+    let rows = report["endpoints"].as_array().expect("rows");
+    for row in rows {
+        assert_eq!(row["state"], "blocked", "{row}");
+    }
+    assert_eq!(report["complete"], false, "{report}");
+    assert_eq!(report["incomplete"], "blocked-endpoints", "{report}");
+    lab.stop();
+}
+
+#[test]
+fn a_stop_mid_scan_keeps_what_each_cancelled_pipeline_did() {
+    let lab = Lab::start_with(&[("lab", CHECKS)], "\n[jobs]\nrate = 1000\n");
+    let peer = Peer::start_with_delay(Duration::from_millis(200));
+    let mark = peer_flows(&lab, &peer, &["a", "b", "c", "d", "e", "f", "g", "h"]);
+    let started = lab.ok(
+        "scan.start",
+        &json!({"target": peer_target(&peer), "checks": "lab.many"}),
+    );
+    let job = started["job"].as_u64().expect("a job id");
+    // The baselines and probes are 6 requests an endpoint; past 8, the
+    // first endpoint's check is sending and the others are under way.
+    let deadline = Instant::now() + GUARD;
+    while since(&peer, mark).len() < 8 {
+        assert!(Instant::now() < deadline, "the scan never sent");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    lab.ok("stop", &json!({}));
+    let status = lab.ended(job);
+    assert_eq!(status["state"], "stopped", "{status}");
+    assert_eq!(status["incomplete"], "stopped", "{status}");
+    let rows = status["endpoints"].as_array().expect("rows");
+    assert_eq!(rows.len(), 8, "{status}");
+    // A pipeline cut by the stop is `partial`: what it did before the cut is
+    // in the report, and what it had not run is counted `ended`.
+    assert!(
+        rows.iter().any(|r| r["state"] == "partial"),
+        "no partial endpoint: {rows:?}"
+    );
+    for row in rows {
+        assert!(
+            matches!(
+                row["state"].as_str(),
+                Some("partial" | "blocked" | "not-run" | "done")
+            ),
+            "{row}"
+        );
+    }
+    let ended = status["progress"]["work_skipped"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["reason"] == "ended"))
+        .and_then(|r| r["count"].as_u64())
+        .unwrap_or(0);
+    assert!(ended > 0, "the work after the cut is `ended`: {status}");
+    // Nothing more reaches the peer after the stop.
+    let at_stop = since(&peer, mark).len();
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        since(&peer, mark).len(),
+        at_stop,
+        "a request after the stop"
+    );
+    lab.stop();
+}
+
+#[test]
+fn a_check_that_errors_on_one_endpoint_does_not_stop_the_others() {
+    let lab = Lab::start_with(&[("lab", CHECKS)], "\n[jobs]\nrate = 1000\n");
+    let peer = Peer::start_with_delay(Duration::from_millis(10));
+    let mark = peer_flows(&lab, &peer, &["a", "b", "c", "d"]);
+    let report = scan_peer(&lab, &peer, "lab.boom", &json!({}));
+    assert_eq!(since(&peer, mark).len(), 28, "{report}");
+    assert_eq!(report["state"], "completed", "{report}");
+    assert_eq!(report["sent"], 28, "{report}");
+    assert_eq!(report["progress"]["work_ran"], 4, "{report}");
+    assert_eq!(report["progress"]["check_errors"], 4, "{report}");
+    for row in report["endpoints"].as_array().expect("rows") {
+        assert_eq!(row["state"], "done", "{row}");
+    }
+    // Each run's error is on its own `endpoint_tests` row.
+    assert_eq!(
+        lab.query(
+            "SELECT count(*) FROM endpoint_tests WHERE kind = 'scanned' \
+             AND json_extract(detail, '$.error') = 'error'"
+        ),
+        4
+    );
+    lab.stop();
+}
+
+#[test]
+fn a_timing_check_beside_three_other_pipelines_is_alone_at_the_peer() {
+    // bn-1b46: the timing lane is what keeps a measurement exact. Four
+    // endpoints on one host run as four pipelines at once; each endpoint's
+    // `lab.timing4` takes the host's exclusive lane, and no other request of
+    // the scan may overlap its probes (read at the peer, in accept order).
+    let lab = Lab::start_with(&[("lab", CHECKS)], "\n[jobs]\nrate = 1000\n");
+    let peer = Peer::start_with_delay(Duration::from_millis(30));
+    let mark = peer_flows(&lab, &peer, &["a", "b", "c", "d"]);
+    let report = scan_peer(&lab, &peer, "lab.timing4", &json!({}));
+    assert_eq!(report["state"], "completed", "{report}");
+    assert_eq!(report["progress"]["work_ran"], 4, "{report}");
+    assert_eq!(report["progress"]["check_errors"], 0, "{report}");
+    let visits = since(&peer, mark);
+    let timed = |v: &crate::scan_timing::Visit| v.q.starts_with("timing-");
+    let probes: Vec<_> = visits.iter().filter(|v| timed(v)).collect();
+    assert_eq!(
+        probes.len(),
+        12,
+        "three probes a measurement, four endpoints: {visits:?}"
+    );
+    for probe in &probes {
+        for other in &visits {
+            assert!(
+                !overlapped(probe, other),
+                "visit {} ({}) overlapped a timing probe ({})",
+                other.n,
+                other.q,
+                probe.q
+            );
+        }
+    }
+    // The pipelines were concurrent all the same: their probe stages
+    // overlapped at the peer.
+    let nothing_timed: Vec<_> = visits.iter().filter(|v| !timed(v)).collect();
+    assert!(
+        nothing_timed
+            .iter()
+            .any(|v| nothing_timed.iter().any(|o| overlapped(v, o))),
+        "no two pipelines were in flight at once: {visits:?}"
+    );
+    lab.stop();
+}
+
+#[test]
+fn a_stop_after_a_report_keeps_the_finding_its_run_and_its_test_row() {
+    // bn-1b46's review: `ctx:report` persists a finding before the run
+    // returns, so a stop that cuts the run must not lose the finding, its
+    // run or its `endpoint_tests` row.
+    let lab = Lab::start_with(&[("lab", CHECKS)], "\n[jobs]\nrate = 1000\n");
+    let peer = Peer::start_with_delay(Duration::from_millis(5));
+    let mark = peer_flows(&lab, &peer, &["a"]);
+    let started = lab.ok(
+        "scan.start",
+        &json!({"target": peer_target(&peer), "checks": "lab.report-cut"}),
+    );
+    let job = started["job"].as_u64().expect("a job id");
+    // The finding is committed before the run's second send, which waits.
+    let deadline = Instant::now() + GUARD;
+    while lab.query("SELECT count(*) FROM findings") == 0 {
+        assert!(Instant::now() < deadline, "no finding was reported");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let finding = lab.query("SELECT id FROM findings");
+    lab.ok("stop", &json!({}));
+    let status = lab.ended(job);
+    assert_eq!(status["state"], "stopped", "{status}");
+    assert_eq!(status["findings"]["reported"], 1, "{status}");
+    assert!(
+        status["findings"]["ids"]
+            .as_array()
+            .is_some_and(|ids| ids.contains(&json!(finding))),
+        "the persisted finding is listed: {status}"
+    );
+    // The run that reported is counted, and its row is there: the finding,
+    // its run and its row never come apart (the finding's own row is the
+    // recorder's; the run's is the scan's).
+    assert_eq!(status["progress"]["work_ran"], 1, "{status}");
+    assert_eq!(
+        lab.text(
+            "SELECT coalesce(json_extract(detail, '$.findings'), -1) || ' ' || \
+             coalesce(json_extract(detail, '$.error'), 'none') FROM endpoint_tests \
+             WHERE kind = 'scanned' AND json_type(detail, '$.findings') IS NOT NULL"
+        ),
+        "1 none",
+        "{status}"
+    );
+    // The first payload, then the one the stop cut; baselines and probes
+    // before them.
+    let served = since(&peer, mark).len();
+    assert!((7..=8).contains(&served), "{served} requests");
+    lab.stop();
+}
+
+/// Stops `job` while its next finding write is claimed by the store writer
+/// but paused before commit, then proves the scan waits for and accounts for
+/// the durable outcome before it publishes its final report.
+fn stop_at_claimed_finding(
+    lab: &Lab,
+    job: u64,
+    pause: &teapot_engine::findings::RecordPause,
+) -> Value {
+    assert!(
+        pause.wait_entered(GUARD),
+        "the finding call was not dequeued"
+    );
+    assert_eq!(
+        lab.query(&format!(
+            "SELECT count(*) FROM findings WHERE first_job = {job}"
+        )),
+        0,
+        "the pause is before commit"
+    );
+    lab.ok("stop", &json!({}));
+    assert!(
+        pause.wait_barrier(GUARD),
+        "the scheduler never reached the claimed-write barrier"
+    );
+
+    // The pipeline is cancelled and Scheduler::apply is now trying to take
+    // its slot, but cannot snapshot it while the claimed call can commit.
+    let held = lab.ok("scan.status", &json!({"job": job}));
+    assert!(
+        matches!(held["state"].as_str(), Some("running" | "ending")),
+        "the scan finalized while its finding could still commit: {held}"
+    );
+    pause.release();
+    lab.ended(job)
+}
+
+fn assert_claimed_finding_accounted(lab: &Lab, job: u64, status: &Value, check: &str) {
+    assert_eq!(status["state"], "stopped", "{status}");
+    assert_eq!(status["findings"]["reported"], 1, "{status}");
+    assert_eq!(status["progress"]["work_ran"], 1, "{status}");
+    assert_eq!(
+        lab.query(&format!(
+            "SELECT count(*) FROM findings WHERE first_job = {job} AND check_id = '{check}'"
+        )),
+        1,
+        "the claimed write committed"
+    );
+    assert_eq!(
+        lab.text(&format!(
+            "SELECT coalesce(json_extract(detail, '$.findings'), -1) || ' ' || \
+             coalesce(json_extract(detail, '$.check'), '') || ' ' || \
+             coalesce(json_extract(detail, '$.cut'), 0) FROM endpoint_tests \
+             WHERE job = {job} AND kind = 'scanned' \
+             AND json_type(detail, '$.findings') IS NOT NULL"
+        )),
+        format!("1 {check} 1"),
+        "the cut row agrees with the durable finding: {status}"
+    );
+}
+
+#[test]
+fn a_cancelled_lua_run_waits_for_its_claimed_finding_before_applying_the_slot() {
+    // th-1gnv14.3: pause inside the real writer closure after dequeue, stop
+    // the scan before commit/callback, then release it. This is the precise
+    // interleaving the SQL-visible-row test could not force.
+    let lab = Lab::start_with(&[("lab", CHECKS)], "\n[jobs]\nrate = 1000\n");
+    let peer = Peer::start_with_delay(Duration::from_millis(5));
+    peer_flows(&lab, &peer, &["a"]);
+    let pause = lab.started.engine.findings.pause_next_record();
+    let started = lab.ok(
+        "scan.start",
+        &json!({"target": peer_target(&peer), "checks": "lab.report-cut"}),
+    );
+    let job = started["job"].as_u64().expect("a job id");
+    let status = stop_at_claimed_finding(&lab, job, &pause);
+    assert_claimed_finding_accounted(&lab, job, &status, "lab.report-cut");
+    lab.stop();
+}
+
+#[test]
+fn a_cancelled_authz_run_waits_for_its_claimed_finding_before_applying_the_slot() {
+    // The built-in recorder uses the same lifecycle barrier as ctx:report.
+    let _turn = crate::testbed_spa::turn();
+    let lab = Lab::start(&[("lab", CHECKS)]);
+    lab.authz_sessions();
+    let flow = lab.send_as("alice", "/app/api/orders/1001");
+    let pause = lab.started.engine.findings.pause_next_record();
+    let started = lab.ok(
+        "scan.start",
+        &json!({"target": flow.0.to_string(), "checks": "authz.idor",
+                "sessions": "alice,bob"}),
+    );
+    let job = started["job"].as_u64().expect("a job id");
+    let status = stop_at_claimed_finding(&lab, job, &pause);
+    assert_claimed_finding_accounted(&lab, job, &status, "authz.idor");
+    lab.stop();
+}
+
+#[test]
+fn the_report_lists_finding_ids_in_plan_order_when_the_later_endpoint_finishes_first() {
+    // bn-1b46's review: the store lists a scan's findings by row id (the
+    // order the writer committed them), which with overlapped endpoints is
+    // not the plan's order. The report lists them in plan order.
+    let lab = Lab::start_with(&[("lab", CHECKS)], "\n[jobs]\nrate = 1000\n");
+    let peer = Peer::start_with_delay(Duration::from_millis(5));
+    // The plan orders shapes by key, so `/peer/aa` is first; it waits 400 ms
+    // on every request of its baseline and probes, while `/peer/zz` answers
+    // at once and commits its finding first.
+    lab.base_at(peer.addr(), "/peer/aa?q=SLEEP(0.4)");
+    lab.base_at(peer.addr(), "/peer/zz?q=1");
+    let dry = lab.ok(
+        "scan.start",
+        &json!({"target": peer_target(&peer), "checks": "lab.report", "dry_run": true}),
+    );
+    let order: Vec<String> = dry["endpoints"]
+        .as_array()
+        .expect("endpoints")
+        .iter()
+        .map(|e| e["template"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(order.len(), 2, "{dry}");
+    assert!(
+        order[0].contains("aa") && order[1].contains("zz"),
+        "the slow endpoint is planned first: {order:?}"
+    );
+    let report = scan_peer(&lab, &peer, "lab.report", &json!({}));
+    assert_eq!(report["findings"]["reported"], 2, "{report}");
+    let id_of = |path: &str| {
+        lab.query(&format!(
+            "SELECT f.id FROM findings f JOIN finding_evidence e ON e.finding = f.id \
+             JOIN flows fl ON fl.id = e.flow WHERE fl.path = '{path}' LIMIT 1"
+        ))
+    };
+    let (slow, fast) = (id_of("/peer/aa"), id_of("/peer/zz"));
+    assert!(
+        slow > 0 && fast > 0,
+        "both findings have evidence: {report}"
+    );
+    assert_eq!(
+        lab.query("SELECT id FROM findings ORDER BY id LIMIT 1"),
+        fast,
+        "the later endpoint's finding was committed first: {report}"
+    );
+    assert_eq!(
+        report["findings"]["ids"],
+        json!([slow, fast]),
+        "the report's ids are the plan's, not the commit's: {report}"
+    );
     lab.stop();
 }
