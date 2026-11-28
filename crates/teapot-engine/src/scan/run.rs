@@ -93,6 +93,7 @@
 //! scheduler (the `Slot`s, the pipelines and the driver) is bn-1b46's.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Poll, Waker};
@@ -641,27 +642,21 @@ const QUEUE_ROOM_WAIT: std::time::Duration = std::time::Duration::from_millis(50
 /// See [`QUEUE_ROOM_WAIT`].
 const QUEUE_ROOM_TRIES: u32 = 20;
 
-async fn run_with_queue_room<R, W>(
-    mut run: impl FnMut() -> R,
-    mut wait_for_room: impl FnMut() -> W,
-) -> ActiveOutcome
-where
-    R: std::future::Future<Output = ActiveOutcome>,
-    W: std::future::Future<Output = bool>,
-{
-    let mut tries = 0;
-    loop {
-        let outcome = run().await;
-        tries += 1;
-        // The watchdog can return Unavailable after accepting a run.
-        // Only a submission refusal proves the run had no side effects.
-        if !outcome.submission_refused
-            || !matches!(outcome.result, Err(JobError::Unavailable(_)))
-            || tries >= QUEUE_ROOM_TRIES
-            || !wait_for_room().await
-        {
-            return outcome;
-        }
+fn queue_retry_decision(
+    outcome: ActiveOutcome,
+    tries: u32,
+    over: impl FnOnce() -> bool,
+) -> ControlFlow<ActiveOutcome> {
+    // The watchdog can return Unavailable after accepting a run.
+    // Only a submission refusal proves that the run had no side effects.
+    if outcome.submission_refused
+        && matches!(outcome.result, Err(JobError::Unavailable(_)))
+        && tries < QUEUE_ROOM_TRIES
+        && !over()
+    {
+        ControlFlow::Continue(())
+    } else {
+        ControlFlow::Break(outcome)
     }
 }
 
@@ -921,19 +916,17 @@ impl Pipeline {
                 // bn-1b46: the check queue is the engine's, so another job's
                 // runs can fill it; wait for room instead of losing the
                 // check (`QUEUE_ROOM_WAIT`).
-                let cx = &cx;
-                let job = &job;
-                run_with_queue_room(
-                    || Box::pin(run_active(cx, &engine, run.clone())),
-                    || async move {
-                        if Self::over(job, target) {
-                            return false;
-                        }
-                        asupersync::time::sleep(cx.now(), QUEUE_ROOM_WAIT).await;
-                        true
-                    },
-                )
-                .await
+                let mut tries = 0;
+                loop {
+                    let outcome = Box::pin(run_active(&cx, &engine, run.clone())).await;
+                    tries += 1;
+                    if let ControlFlow::Break(outcome) =
+                        queue_retry_decision(outcome, tries, || Self::over(&job, target))
+                    {
+                        break outcome;
+                    }
+                    asupersync::time::sleep(cx.now(), QUEUE_ROOM_WAIT).await;
+                }
             };
             let ended = outcome.ended.is_some();
             // bn-2evr: a run that ends on an uncaught error, a refusal
@@ -1050,7 +1043,11 @@ impl Scheduler<'_> {
                 if let Some(pipeline) = self.spawn(i) {
                     // The job's region is closed (it is ending): run it here.
                     // Every send is refused at once anyway.
-                    pipeline.run(self.cx.clone()).await;
+                    // Check Send here so the outer scan task doesn't have to
+                    // prove it through the scheduler and the full probe stack.
+                    let fallback: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+                        Box::pin(pipeline.run(self.cx.clone()));
+                    fallback.await;
                 }
             }
             if next_apply >= next_start {
@@ -1533,14 +1530,14 @@ pub fn end(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
-    use std::future::Future;
-    use std::task::{Context, Poll, Waker};
+    use std::ops::ControlFlow;
 
-    use super::{ActiveOutcome, JobError, check_error_word, run_with_queue_room, width_of};
+    use super::{
+        ActiveOutcome, JobError, QUEUE_ROOM_TRIES, check_error_word, queue_retry_decision, width_of,
+    };
 
     #[test]
-    fn queue_room_retry_ends_at_the_first_accepted_run() {
+    fn queue_room_retry_stops_at_the_first_accepted_run() {
         let refused = ActiveOutcome {
             lua_job: teapot_lua::ops::JobId(1),
             result: Err(JobError::Unavailable("the check queue is full".to_owned())),
@@ -1561,26 +1558,25 @@ mod tests {
             findings: vec![42],
             ended: None,
         };
-        let mut completions = [refused, accepted.clone()].into_iter();
-        let waits = Cell::new(0);
-        let mut running = std::pin::pin!(run_with_queue_room(
-            || std::future::ready(
-                completions
-                    .next()
-                    .expect("an accepted run is never retried")
-            ),
-            || {
-                waits.set(waits.get() + 1);
-                std::future::ready(true)
-            },
-        ));
-
-        // Both fakes complete immediately. The only wait represents queue
-        // pressure before admission. The accepted run's outcome, including
-        // the counts written into its row, must survive intact.
-        let mut cx = Context::from_waker(Waker::noop());
-        assert_eq!(running.as_mut().poll(&mut cx), Poll::Ready(accepted));
-        assert_eq!(waits.get(), 1);
+        let mut completions = [refused.clone(), accepted.clone()].into_iter();
+        let mut tries = 0;
+        let settled = loop {
+            let outcome = completions.next().expect("the accepted run ends the loop");
+            tries += 1;
+            if let ControlFlow::Break(outcome) = queue_retry_decision(outcome, tries, || false) {
+                break outcome;
+            }
+        };
+        assert_eq!(tries, 2, "queue pressure caused exactly one retry");
+        assert_eq!(settled, accepted, "return the full accepted outcome");
+        assert_eq!(
+            queue_retry_decision(refused.clone(), QUEUE_ROOM_TRIES, || false),
+            ControlFlow::Break(refused.clone())
+        );
+        assert_eq!(
+            queue_retry_decision(refused.clone(), 1, || true),
+            ControlFlow::Break(refused)
+        );
     }
 
     /// bn-1b46: a check state that will not take the run is a check error,
