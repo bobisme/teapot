@@ -44,6 +44,8 @@ use time::OffsetDateTime;
 /// Set by the launcher in the sandbox's environment: the socket directory it
 /// exposed. Its presence means "this process runs under playpen".
 pub const ENFORCED_ENV: &str = "TEAPOT_ENFORCED";
+/// The digest validated by the outer launcher before it starts Playpen.
+pub(crate) const PASS_DIGEST_ENV: &str = "TEAPOT_ENFORCED_PASS_DIGEST";
 
 /// The reason code of an engine that stopped because its pass's window
 /// ended (exit 4).
@@ -80,6 +82,8 @@ pub struct Enforced {
     /// The end of the pass's window, for the self-stop. `None` only in
     /// tests that run an enforced engine without a pass.
     pub valid_until: Option<OffsetDateTime>,
+    broker: Option<super::broker::Broker>,
+    start_digest: Option<hallpass::Digest>,
 }
 
 /// An engine that was started under playpen cannot run as asked.
@@ -101,6 +105,11 @@ pub enum InsideError {
         /// hallpass's error.
         source: hallpass::Error,
     },
+    /// The launcher did not bind startup to the pass it validated.
+    #[error(
+        "the Playpen pass changed during startup or the launcher did not supply its checked digest"
+    )]
+    PassChanged,
     /// The engine's own socket directory is not the exposed one.
     #[error(
         "the control socket would be in {}, but the launcher exposed {}; a socket elsewhere cannot be reached from outside the sandbox",
@@ -137,14 +146,56 @@ impl Enforced {
             return Err(InsideError::EmptyMarker);
         }
         let path = pass.ok_or(InsideError::NoPass)?;
-        let loaded = hallpass::load(path).map_err(|source| InsideError::Pass {
+        let load_error = |source| InsideError::Pass {
             path: path.to_owned(),
             source,
+        };
+        let path = std::path::absolute(path).map_err(|error| {
+            load_error(hallpass::Error::Io {
+                path: path.to_owned(),
+                message: error.to_string(),
+            })
         })?;
+        let broker = super::broker::Broker::connect(env, &path).map_err(load_error)?;
+        let loaded = broker.load(&path).map_err(load_error)?;
+        let expected = env
+            .get(PASS_DIGEST_ENV)
+            .and_then(std::ffi::OsStr::to_str)
+            .and_then(|text| text.parse::<hallpass::Digest>().ok());
+        if expected != Some(loaded.digest) {
+            return Err(InsideError::PassChanged);
+        }
         Ok(Some(Self {
             socket_dir,
             valid_until: Some(loaded.pass.approval.valid_until),
+            broker: Some(broker),
+            start_digest: expected,
         }))
+    }
+
+    /// Loads the broker's pass and binds its rechecks to the same broker.
+    ///
+    /// # Errors
+    ///
+    /// The broker can no longer provide the pass.
+    pub fn pass_gate(
+        &self,
+        settings: crate::gate::GateSettings,
+        clock: crate::clock::SharedClock,
+    ) -> Result<crate::gate::Gate, hallpass::Error> {
+        let broker = self.broker.as_ref().ok_or_else(|| {
+            hallpass::Error::Usage("an enforced engine requires a Playpen broker".to_owned())
+        })?;
+        let loaded = broker.load_bound()?;
+        if self.start_digest != Some(loaded.digest) {
+            return Err(broker.error("the Playpen pass changed before the engine bound to it"));
+        }
+        Ok(crate::gate::Gate::bound_snapshot(
+            loaded,
+            settings,
+            clock,
+            Some(broker.clone()),
+        ))
     }
 
     /// The shutdown grace for connections: the configured one, at most
@@ -230,6 +281,8 @@ mod tests {
         let e = Enforced {
             socket_dir: PathBuf::from("/run/user/1000/teapot/x"),
             valid_until: None,
+            broker: None,
+            start_digest: None,
         };
         assert_eq!(e.shutdown_grace(Duration::from_secs(5)), ENFORCED_GRACE_MAX);
         assert_eq!(
@@ -261,6 +314,8 @@ mod tests {
         let e = Enforced {
             socket_dir: PathBuf::from("/run/user/1000/teapot/abc"),
             valid_until: None,
+            broker: None,
+            start_digest: None,
         };
         e.check_socket_dir(Path::new("/run/user/1000/teapot/abc"))
             .expect("same");

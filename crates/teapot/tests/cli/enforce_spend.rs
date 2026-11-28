@@ -49,11 +49,12 @@ use serde_json::{Value, json};
 use teapot_api::registry::Failure as _;
 use teapot_core::dirs::Env;
 use teapot_engine::allocator::spender::{SpendRequest, StateDir};
-use teapot_engine::allocator::{Allocator, COUNTER, Draw, Spender as _, StateDirSpender};
+use teapot_engine::allocator::{
+    Allocator, COUNTER, ChargeLog, Dedicated, DedicatedCharge, Draw, Spender as _, StateDirSpender,
+};
 use teapot_engine::clock::{SharedClock, SystemClock};
 use teapot_engine::enforce::launcher::{self, Choice, Decision, Launch, LaunchSpec, SystemProbe};
-use teapot_engine::enforce::shutdown::ENFORCED_ENV;
-use teapot_engine::gate::load::{self, PassLocation, PassSource};
+use teapot_engine::enforce::shutdown::{ENFORCED_ENV, Enforced};
 use teapot_engine::gate::{GateSettings, RelayPolicy};
 use teapot_engine::runtime::{self, RuntimeSettings};
 use teapot_engine::stop::StopController;
@@ -346,7 +347,7 @@ fn role_spend_launcher() {
     let result = match launcher::decide(enforce, true, &env, &probe) {
         Ok(Decision::Enforce(playpen)) => {
             let project = ProjectDir::new(dir.join("project"));
-            let pass = dir.join("lab.pass.toml");
+            let pass = dir.join("pass/lab.pass.toml");
             let exe = std::env::current_exe().expect("exe");
             let command = role_command(&exe, "role_spend", &dir);
             let spec = LaunchSpec {
@@ -369,25 +370,37 @@ fn role_spend_launcher() {
     publish(&dir, "launch.json", &result.to_string());
 }
 
-/// Inside playpen: the engine's production allocator (`Allocator::start`:
-/// `hallpass::spend`, the witness from `XDG_STATE_HOME`, the spend thread)
-/// reserves one unit.
+struct RecordCharges(std::sync::Arc<std::sync::Mutex<Vec<DedicatedCharge>>>);
+
+impl ChargeLog for RecordCharges {
+    fn charged<'a>(
+        &'a self,
+        _cx: &'a asupersync::Cx,
+        charge: DedicatedCharge,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        self.0.lock().expect("charges").push(charge);
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
+
+/// Inside Playpen, draw one shared block and commit a two-unit batch
+/// through the engine's production allocator.
 #[test]
 #[ignore = "a role of the enforce spend lab test, run by it"]
 fn role_spend() {
     let Some(dir) = role() else { return };
     let clock: SharedClock = SystemClock::shared();
-    let gate = load::open(
-        Some(&PassLocation {
-            path: dir.join("lab.pass.toml"),
-            source: PassSource::Flag,
-        }),
-        GateSettings {
-            relay: RelayPolicy::Block,
-            required: false,
-        },
-        clock.clone(),
-    );
+    let gate = Enforced::inside(&process_env(), Some(&dir.join("pass/lab.pass.toml")))
+        .expect("broker")
+        .expect("enforced")
+        .pass_gate(
+            GateSettings {
+                relay: RelayPolicy::Block,
+                required: false,
+            },
+            clock.clone(),
+        )
+        .expect("broker pass");
     let stop = StopController::new(gate.clone(), clock.clone());
     let allocator = Allocator::start(&gate, &stop, &clock);
     let rt = runtime::build(RuntimeSettings::new(1)).expect("runtime");
@@ -401,9 +414,30 @@ fn role_spend() {
                 .map(|mut units| units.use_one().is_ok())
         })
     };
-    let result = match reserved {
-        Ok(used) => json!({"ok": used, "status": allocator.status()}),
-        Err(e) => json!({"error": e.to_string(), "reason": e.reason()}),
+    let charges = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let batch = rt.runtime.block_on({
+        let allocator = allocator.clone();
+        let dedicated = Dedicated::new(
+            "test-project",
+            "real-broker-batch",
+            Box::new(RecordCharges(charges.clone())),
+        );
+        async move {
+            let cx = asupersync::Cx::current().expect("cx");
+            allocator
+                .dedicated_batch(&cx, &dedicated, &[None, None])
+                .await
+                .map(|mut units| units.use_one().is_ok() && units.use_one().is_ok())
+        }
+    });
+    let result = match (reserved, batch) {
+        (Ok(used), Ok(batch)) => json!({
+            "ok": used && batch, "status": allocator.status(),
+            "batch_sequences": charges.lock().expect("charges").iter().map(|charge| charge.seq).collect::<Vec<_>>(),
+        }),
+        (Err(error), _) | (_, Err(error)) => {
+            json!({"error": error.to_string(), "reason": error.reason()})
+        }
     };
     publish(&dir, "spend.json", &result.to_string());
 }
@@ -442,17 +476,19 @@ fn logs(dir: &Path) -> String {
 #[test]
 #[ignore = "starts a real playpen; run by hand with scripts/enforce-spend.sh"]
 fn a_real_spend_inside_playpen_writes_the_ledger_and_the_witness() {
-    let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("enforce-spend");
-    fs::create_dir_all(&base).expect("mkdir");
     let tmp = tempfile::Builder::new()
-        .prefix("spend-")
-        .tempdir_in(&base)
+        .prefix("teapot-spend-")
+        .tempdir()
         .expect("tempdir");
     let dir = tmp.path().to_owned();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod");
-    let pass = dir.join("lab.pass.toml");
+    let pass = dir.join("pass/lab.pass.toml");
+    fs::create_dir_all(pass.parent().expect("pass directory")).expect("pass directory");
     write_pass(&pass, 50);
     let state = dir.join("state");
+    let runtime = dir.join("run");
+    fs::create_dir(&runtime).expect("runtime directory");
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).expect("chmod runtime");
     let exe = std::env::current_exe().expect("exe");
     let launcher = role_command(&exe, "role_spend_launcher", &dir)
         .iter()
@@ -477,6 +513,7 @@ fn a_real_spend_inside_playpen_writes_the_ledger_and_the_witness() {
         .env(ROLE_ENV, "lab")
         .env(DIR_ENV, &dir)
         .env_remove(ENFORCED_ENV)
+        .env("XDG_RUNTIME_DIR", &runtime)
         .env("XDG_DATA_HOME", dir.join("data"))
         .env("XDG_STATE_HOME", &state)
         .env("XDG_CONFIG_HOME", dir.join("config"))
@@ -499,7 +536,25 @@ fn a_real_spend_inside_playpen_writes_the_ledger_and_the_witness() {
     assert_eq!(spend["ok"], true, "{spend:#}\n{}", logs(&dir));
     // One unit asked for; the block is a tenth of 50.
     assert_eq!(spend["status"]["drawn"], 5, "{spend:#}");
-    assert_eq!(ledger(&pass), Some(5), "the ledger beside the pass");
+    assert_eq!(spend["batch_sequences"], json!([2, 3]), "{spend:#}");
+    assert_eq!(spend["status"]["ledger"], 7, "{spend:#}");
+    assert_eq!(
+        ledger(&pass),
+        Some(5),
+        "the scalar block in the host ledger"
+    );
+    let batch = fs::read_to_string(pass.with_file_name("lab.pass.toml.ledger"))
+        .expect("host ledger")
+        .lines()
+        .last()
+        .and_then(|line| serde_json::from_str::<Value>(line).ok())
+        .expect("last accounting record");
+    assert_eq!(batch["event"], "debit-batch", "{batch:#}");
+    assert_eq!(
+        batch["units"].as_array().expect("batch units").len(),
+        2,
+        "{batch:#}"
+    );
     let witness = state.join("hallpass").join(format!("{PASS_ID}.witness"));
     assert!(witness.is_file(), "no witness at {}", witness.display());
     let began = Instant::now();

@@ -78,7 +78,8 @@ use time::format_description::well_known::Rfc3339;
 use super::Offline;
 use super::findings::reader;
 use super::projects::existing;
-use crate::allocator::{ChargeLog, Dedicated, DedicatedCharge, Spender, UnitSource, dedicated};
+use crate::allocator::evidence::{Evidence, EvidencePass};
+use crate::allocator::{ChargeLog, Dedicated, DedicatedCharge, UnitSource, dedicated};
 use crate::capture::writer_wait;
 use crate::clock::SharedClock;
 use crate::engine::EngineCtx;
@@ -426,7 +427,7 @@ struct Holder<'a> {
     in_flight: &'a dyn Fn(&str) -> bool,
     /// bn-6e58: reads hallpass's receipts (the engine's spender, or
     /// hallpass with the environment's state directory offline).
-    receipts: &'a dyn Spender,
+    receipts: Evidence<'a>,
 }
 
 fn time_text(at: i64) -> String {
@@ -599,7 +600,7 @@ fn lookup(
     let next = flows
         .first()
         .map(|f| format!("teapot flows show {}", f.flow));
-    let accounting = accounting(conn, &row, holder.receipts);
+    let accounting = accounting(conn, &row, &holder.receipts);
     let mut reply = Reply::new(SendLookup {
         reference: reference.to_owned(),
         state: state.to_owned(),
@@ -657,7 +658,7 @@ struct Receipt {
     error: Option<String>,
 }
 
-fn receipt_of(receipts: &dyn Spender, loaded: &hallpass::LoadedPass, reference: &str) -> Receipt {
+fn receipt_of(receipts: &Evidence<'_>, loaded: &EvidencePass, reference: &str) -> Receipt {
     match receipts.receipt(loaded, reference) {
         Ok(lookup) => {
             let matches = lookup.matches.iter().map(|m| m.seq).collect();
@@ -728,8 +729,8 @@ impl Findings {
 /// Each debit the send recorded, checked against its receipt.
 fn check_recorded(
     row: &store::SendRef,
-    receipts: &dyn Spender,
-    loaded: &hallpass::LoadedPass,
+    receipts: &Evidence<'_>,
+    loaded: &EvidencePass,
     found: &mut Findings,
 ) -> Vec<LookupCharge> {
     row.charges
@@ -788,8 +789,8 @@ fn charge_as_recorded(recorded: &RefCharge) -> LookupCharge {
 fn probe_unrecorded(
     conn: &Connection,
     row: &store::SendRef,
-    receipts: &dyn Spender,
-    loaded: &hallpass::LoadedPass,
+    receipts: &Evidence<'_>,
+    loaded: &EvidencePass,
     found: &mut Findings,
 ) -> Vec<LookupCharge> {
     let refused_reference = matches!(
@@ -941,7 +942,11 @@ fn undedicated(
 /// The `accounting` of `row` (module docs): every recorded debit, and every
 /// ordinal the record lacks up to one past the last, checked against
 /// hallpass's receipts; never inferred from anything else.
-fn accounting(conn: &Connection, row: &store::SendRef, receipts: &dyn Spender) -> LookupAccounting {
+fn accounting(
+    conn: &Connection,
+    row: &store::SendRef,
+    receipts: &Evidence<'_>,
+) -> LookupAccounting {
     let used = used_of(row);
     let (pass_id, pass_path) = match undedicated(row, used) {
         Ok(pass) => pass,
@@ -964,12 +969,12 @@ fn accounting(conn: &Connection, row: &store::SendRef, receipts: &dyn Spender) -
             unused: None,
         },
     };
-    let loaded = match hallpass::load(std::path::Path::new(pass_path)) {
-        Ok(loaded) if loaded.pass.id == pass_id => loaded,
+    let loaded = match receipts.load(std::path::Path::new(pass_path)) {
+        Ok(loaded) if loaded.id() == pass_id => loaded,
         Ok(loaded) => {
             return unreadable(format!(
                 "{pass_path} is now pass `{}`, not `{pass_id}` that the send was charged under, so its receipts cannot be checked",
-                loaded.pass.id
+                loaded.id()
             ));
         }
         Err(e) => {
@@ -1027,7 +1032,7 @@ impl Handler<EngineCtx> for RequestsLookup {
         let holder = Holder {
             running: Some(instance),
             in_flight: &flying,
-            receipts: receipts.as_ref(),
+            receipts: Evidence::new(receipts.as_ref(), ctx.gate.broker()),
         };
         ready(reader(ctx).and_then(|conn| lookup(&conn, &reference, &holder)))
     }
@@ -1051,7 +1056,7 @@ impl Handler<Offline> for RequestsLookup {
         let holder = Holder {
             running,
             in_flight: &|_| false,
-            receipts: &crate::allocator::HallpassSpender,
+            receipts: Evidence::Local(&crate::allocator::HallpassSpender),
         };
         ready(reader(ctx).and_then(|conn| lookup(&conn, &args.reference, &holder)))
     }

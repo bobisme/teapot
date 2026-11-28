@@ -26,6 +26,45 @@ use super::decide::{Gate, GateSettings};
 use super::refusal::{Refusal, RefusalCode};
 use crate::clock::SharedClock;
 
+/// The pass and digest the engine uses for one scope decision.
+#[derive(Clone, Debug)]
+pub struct PassSnapshot {
+    /// The validated pass.
+    pub pass: hallpass::Pass,
+    /// The digest of the bytes parsed into the pass.
+    pub digest: hallpass::Digest,
+    /// The path of the authoritative pass on the host.
+    pub path: PathBuf,
+}
+
+impl From<hallpass::LoadedPass> for PassSnapshot {
+    fn from(loaded: hallpass::LoadedPass) -> Self {
+        Self {
+            pass: loaded.pass,
+            digest: loaded.digest,
+            path: loaded.path,
+        }
+    }
+}
+
+pub(crate) fn read(
+    path: &Path,
+    broker: Option<&crate::enforce::broker::Broker>,
+) -> Result<PassSnapshot, hallpass::Error> {
+    broker.map_or_else(
+        || hallpass::load(path).map(Into::into),
+        |broker| broker.load(path),
+    )
+}
+
+pub(crate) fn local_tally(snapshot: &PassSnapshot) -> Option<hallpass::Tally> {
+    let loaded = hallpass::load(&snapshot.path).ok()?;
+    if loaded.digest != snapshot.digest {
+        return None;
+    }
+    hallpass::tally(&loaded).ok()
+}
+
 /// The environment variable that names a pass for one run.
 pub const PASS_ENV: &str = "TEAPOT_PASS";
 

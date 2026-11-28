@@ -57,8 +57,10 @@ use time::OffsetDateTime;
 use super::Offline;
 use super::flows::shell_word;
 use super::projects::{ProjectCtx, existing};
-use crate::allocator::{HallpassSpender, Spender, dedicated};
+use crate::allocator::evidence::Evidence;
+use crate::allocator::{HallpassSpender, dedicated};
 use crate::clock::{Clock as _, SharedClock};
+use crate::enforce::broker::{LedgerDebit, LedgerEvidence};
 use crate::engine::EngineCtx;
 use crate::jobs::{ActiveJob, ChallengeNotices, JobCounters, Jobs};
 use crate::stop::{JobId, ScriptStop, StopController};
@@ -300,13 +302,13 @@ fn store_error(error: &store::JobsError) -> CommandError {
 
 #[derive(Default)]
 struct Receipt {
-    found: Option<hallpass::LedgerDebit>,
+    found: Option<LedgerDebit>,
     matches: Vec<u64>,
     inconclusive: bool,
 }
 
 impl Receipt {
-    fn record(&mut self, debit: hallpass::LedgerDebit) {
+    fn record(&mut self, debit: LedgerDebit) {
         if self.matches.len() < hallpass::evidence::DETAIL_LIMIT {
             self.matches.push(debit.seq);
         }
@@ -335,7 +337,7 @@ impl Receipt {
 /// One verified ledger snapshot supplies every receipt in this namespace.
 /// Its real entries, rather than the stored high-water, bound the work.
 fn job_receipts(
-    ledger: hallpass::LedgerView,
+    ledger: LedgerEvidence,
     project: &str,
     reference: &str,
 ) -> Result<BTreeMap<u64, Receipt>, u64> {
@@ -360,7 +362,7 @@ fn job_receipts(
         }
     }
     for reconciliation in ledger.reconciliations {
-        for reference in reconciliation.references {
+        for reference in reconciliation {
             let Some(ordinal) = reference.strip_prefix(&prefix) else {
                 continue;
             };
@@ -418,7 +420,7 @@ fn recorded_charge(
         _ => {}
     }
     if let Some(debit) = &receipt.found {
-        if debit.digest.to_string() != charge.digest {
+        if debit.digest != charge.digest {
             findings.problems.insert(AccountingProblem::DigestDiffers);
         }
         if debit.seq != charge.seq
@@ -602,7 +604,7 @@ fn job_accounting(
     conn: &rusqlite_alias::Connection,
     row: &JobRow,
     used: Option<u64>,
-    receipts: &dyn Spender,
+    receipts: &Evidence<'_>,
 ) -> LookupAccounting {
     let Some(accounting) = &row.accounting else {
         return LookupAccounting {
@@ -685,12 +687,12 @@ fn job_accounting(
             unused: None,
         },
     };
-    let loaded = match hallpass::load(std::path::Path::new(pass_path)) {
-        Ok(loaded) if loaded.pass.id == *pass_id => loaded,
+    let loaded = match receipts.load(std::path::Path::new(pass_path)) {
+        Ok(loaded) if loaded.id() == pass_id => loaded,
         Ok(loaded) => {
             return unreadable(format!(
                 "{pass_path} is now pass `{}`, not `{pass_id}` that the job was charged under",
-                loaded.pass.id
+                loaded.id()
             ));
         }
         Err(error) => {
@@ -747,7 +749,7 @@ fn job_accounting(
             hop: n,
             reference: dedicated::derived_job_reference(&project, reference, n),
             sequence: receipt.found.as_ref().map(|debit| debit.seq),
-            digest: receipt.found.as_ref().map(|debit| debit.digest.to_string()),
+            digest: receipt.found.as_ref().map(|debit| debit.digest.clone()),
             amount,
             receipt_amount: amount,
             target: None,
@@ -1291,7 +1293,7 @@ fn stop_reply(
 fn lookup_job(
     ctx: &impl JobsCtx,
     args: &JobsLookupArgs,
-    receipts: &dyn Spender,
+    receipts: &Evidence<'_>,
 ) -> Result<Reply<JobLookup>, CommandError> {
     teapot_api::commands::requests::check_ref(&args.reference)?;
     let conn = open_store(ctx)?;
@@ -1511,7 +1513,11 @@ impl Handler<EngineCtx> for JobsLookup {
         args: JobsLookupArgs,
     ) -> impl Future<Output = Result<Reply<JobLookup>, CommandError>> + Send {
         let receipts = ctx.allocator.spender();
-        std::future::ready(lookup_job(ctx, &args, receipts.as_ref()))
+        std::future::ready(lookup_job(
+            ctx,
+            &args,
+            &Evidence::new(receipts.as_ref(), ctx.gate.broker()),
+        ))
     }
 }
 
@@ -1520,7 +1526,7 @@ impl Handler<Offline> for JobsLookup {
         ctx: &Offline,
         args: JobsLookupArgs,
     ) -> impl Future<Output = Result<Reply<JobLookup>, CommandError>> + Send {
-        std::future::ready(lookup_job(ctx, &args, &HallpassSpender))
+        std::future::ready(lookup_job(ctx, &args, &Evidence::Local(&HallpassSpender)))
     }
 }
 
@@ -1659,7 +1665,12 @@ requests = 10
         let row = store::get_reference(&conn, "nightly")
             .expect("lookup")
             .expect("row");
-        job_accounting(&conn, &row, Some(row.counters.units), &spender)
+        job_accounting(
+            &conn,
+            &row,
+            Some(row.counters.units),
+            &Evidence::Local(&spender),
+        )
     }
 
     #[test]
@@ -1797,7 +1808,7 @@ requests = 10
         let row = store::get_reference(&conn, reference)
             .expect("lookup")
             .expect("row");
-        job_accounting(&conn, &row, Some(0), &spender)
+        job_accounting(&conn, &row, Some(0), &Evidence::Local(&spender))
     }
 
     #[test]
@@ -1921,7 +1932,7 @@ requests = 10
         let row = store::get_reference(&conn, "nightly")
             .expect("lookup")
             .expect("row");
-        let incomplete = job_accounting(&conn, &row, Some(1), &spender);
+        let incomplete = job_accounting(&conn, &row, Some(1), &Evidence::Local(&spender));
         assert!(!incomplete.established);
         assert_eq!(incomplete.why.as_deref(), Some("record-incomplete"));
         assert_eq!(
@@ -1948,7 +1959,7 @@ requests = 10
         let row = store::get_reference(&conn, "nightly")
             .expect("lookup")
             .expect("row");
-        let established = job_accounting(&conn, &row, Some(1), &spender);
+        let established = job_accounting(&conn, &row, Some(1), &Evidence::Local(&spender));
         assert!(established.established, "{established:?}");
         assert_eq!(established.why, None);
         assert!(established.charges.iter().all(|charge| charge.recorded));

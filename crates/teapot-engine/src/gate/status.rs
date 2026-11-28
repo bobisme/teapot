@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
-use hallpass::{LoadedPass, stamp};
+use super::load::PassSnapshot;
+use hallpass::stamp;
 use serde::Serialize;
 
 use super::decide::{Gate, GateSettings, State, Stop, Waiting};
@@ -119,7 +120,7 @@ impl Gate {
     /// check` asks the live gate). `None` when no pass is
     /// attached or the named pass could not be loaded.
     #[must_use]
-    pub fn start_pass(&self) -> Option<Arc<LoadedPass>> {
+    pub fn start_pass(&self) -> Option<Arc<PassSnapshot>> {
         match &*self.lock() {
             State::Bound(bound) => Some(Arc::clone(&bound.start)),
             _ => None,
@@ -129,7 +130,7 @@ impl Gate {
     /// The latest valid pass the watch applied (the start pass until a
     /// narrowing edit is applied). `None` as for [`Gate::start_pass`].
     #[must_use]
-    pub fn current_pass(&self) -> Option<Arc<LoadedPass>> {
+    pub fn current_pass(&self) -> Option<Arc<PassSnapshot>> {
         match &*self.lock() {
             State::Bound(bound) => Some(Arc::clone(&bound.current)),
             _ => None,

@@ -109,12 +109,27 @@ pub fn open_write(dir: &ProjectDir, lock: &EngineLock) -> Result<Connection, Ope
 /// [`OpenError::Schema`] when it is from another teapot version or not
 /// teapot's, and SQLite errors.
 pub fn open_read(dir: &ProjectDir) -> Result<Connection, OpenError> {
+    open_read_with_busy_timeout(dir, BUSY_TIMEOUT)
+}
+
+/// A read-only connection for discovery, which owns its own retry deadline.
+///
+/// # Errors
+/// As [`open_read`]. An SQLite lock returns immediately.
+pub fn open_read_now(dir: &ProjectDir) -> Result<Connection, OpenError> {
+    open_read_with_busy_timeout(dir, Duration::ZERO)
+}
+
+fn open_read_with_busy_timeout(
+    dir: &ProjectDir,
+    busy_timeout: Duration,
+) -> Result<Connection, OpenError> {
     let db = checked_db(dir)?;
     let conn = Connection::open_with_flags(
         &db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    harden(&conn)?;
+    harden(&conn, busy_timeout)?;
     conn.pragma_update(None, "query_only", true)?;
     schema::check(&conn)?;
     Ok(conn)
@@ -152,7 +167,7 @@ pub(crate) fn open_write_unchecked(dir: &ProjectDir) -> Result<Connection, OpenE
         &db,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    harden(&conn)?;
+    harden(&conn, BUSY_TIMEOUT)?;
     let mode: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
     if !mode.eq_ignore_ascii_case("wal") {
         return Err(OpenError::NotWal(mode));
@@ -186,8 +201,8 @@ fn checked_db(dir: &ProjectDir) -> Result<PathBuf, OpenError> {
 }
 
 /// Settings every connection gets.
-fn harden(conn: &Connection) -> Result<(), rusqlite::Error> {
-    conn.busy_timeout(BUSY_TIMEOUT)?;
+fn harden(conn: &Connection, busy_timeout: Duration) -> Result<(), rusqlite::Error> {
+    conn.busy_timeout(busy_timeout)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
     conn.pragma_update(None, "trusted_schema", false)?;
@@ -267,6 +282,9 @@ mod tests {
             .expect("count");
         assert_eq!(flows, 1);
         assert_eq!(project_id(&conn).expect("id"), id);
+        let discovery = open_read_now(&dir).expect("open for discovery");
+        assert_eq!(pragma(&discovery, "busy_timeout"), "Integer(0)");
+        assert_eq!(project_id(&discovery).expect("discovery id"), id);
         assert!(
             conn.execute("DELETE FROM flows", []).is_err(),
             "read-only connection wrote"

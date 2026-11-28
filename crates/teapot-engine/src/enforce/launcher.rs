@@ -5,7 +5,7 @@
 //! pinned address the pass's destinations in use contain, the project's
 //! control socket directory as `DIR` (created 0700 on the host first: inside
 //! the sandbox the runtime directory is a fresh private tmpfs where it cannot
-//! be made) and `.teapot/playpen-run.json` as `R` (see [`super::report`]).
+//! be made) and a private per-launch report file as `R` (see [`super::report`]).
 //!
 //! # When it runs (plan 1.5 point 4, decided 2026-11-19)
 //!
@@ -23,6 +23,10 @@
 //!    ok: with `--enforce` an error with the fix; otherwise off, and the
 //!    reason is printed ([`Unenforced::message`]).
 //! 5. Otherwise: on.
+//!
+//! Playpen builds that protect the original pass directory by hiding the pass
+//! and ledger cannot run an engine that loads and charges that same pass. An
+//! engine start refuses those builds before launch, including automatic starts.
 //!
 //! Fail closed: when `--enforce` was asked for and enforcement cannot be
 //! established, nothing starts.
@@ -78,10 +82,11 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
+use std::fs::File;
 use std::future::poll_fn;
-use std::io;
+use std::io::{self, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::{Child, Command, ExitStatus};
@@ -98,11 +103,12 @@ use teapot_core::dirs::{self, DirsError, Env};
 use teapot_store::config::hosts::Hosts;
 use teapot_store::lock::{EngineLock, LockError};
 use teapot_store::project::{ProjectDir, ProjectError};
+use tempfile::TempDir;
 use thiserror::Error;
 use time::OffsetDateTime;
 
 use super::report::{self, Outcome, Report, ReportError};
-use super::shutdown::{self, ENFORCED_ENV};
+use super::shutdown::{self, ENFORCED_ENV, PASS_DIGEST_ENV};
 use crate::clock::{SharedClock, SystemClock};
 use crate::runtime::{self, RuntimeError, RuntimeSettings};
 
@@ -118,16 +124,8 @@ pub const MIN_VERSION: Version = Version {
     patch: 0,
 };
 
-/// Flags of `playpen run` the launcher uses; a playpen whose `run --help`
-/// lacks one is too old.
-pub const REQUIRED_RUN_FLAGS: &[&str] = &[
-    "--pass",
-    "--only",
-    "--host",
-    "--expose",
-    "--report",
-    "--display",
-];
+/// Flags `teapot proxy start` and the browser launcher need from `playpen run`.
+pub const REQUIRED_RUN_FLAGS: &[&str] = &["--pass", "--host", "--expose", "--report", "--display"];
 
 /// The reason code of a run the pass's window ended, by teapot's own stop
 /// or playpen's SIGTERM (exit 4).
@@ -140,6 +138,9 @@ pub const PASS_STOPPED_RUN: &str = "pass-stopped-run";
 /// The reason code of a start refused because playpen cannot enforce the
 /// pass: a destination in use includes loopback (exit 4, bn-2803).
 pub const PASS_NOT_ENFORCEABLE: &str = "pass-not-enforceable";
+
+/// The selected playpen masks the original pass and ledger from the engine.
+pub const PASS_ACCOUNTING_UNSUPPORTED: &str = "playpen-pass-accounting-unsupported";
 
 /// Slack for reading the engine's self-stop: the launcher reads the clock
 /// after the engine did, so this only covers clock steps between the two.
@@ -190,17 +191,18 @@ pub fn parse_version(text: &str) -> Option<Version> {
 #[must_use]
 pub fn missing_flags(help: &str) -> Vec<&'static str> {
     // Colour escapes around a flag must not hide it (bn-3huj); a flag still
-    // has to be a whole word (`--only-this` is not `--only`).
+    // has to be a whole word (`--expose-this` does not match `--expose`).
     let plain = crate::plain_text::strip_escapes(help);
     REQUIRED_RUN_FLAGS
         .iter()
         .copied()
-        .filter(|flag| {
-            !plain
-                .split(|c: char| c.is_whitespace() || c == ',')
-                .any(|word| word == *flag)
-        })
+        .filter(|flag| !has_flag(&plain, flag))
         .collect()
+}
+
+fn has_flag(help: &str, flag: &str) -> bool {
+    help.split(|c: char| c.is_whitespace() || c == ',')
+        .any(|word| word == flag)
 }
 
 /// One check of `playpen doctor --format json`.
@@ -250,6 +252,12 @@ pub trait Probe {
     ///
     /// Why it could not be run.
     fn version(&self, program: &Path) -> Result<String, String>;
+    /// The output of `playpen version --format json`.
+    ///
+    /// # Errors
+    ///
+    /// Why version discovery failed.
+    fn version_json(&self, program: &Path) -> Result<String, String>;
     /// The output of `playpen run --help`.
     ///
     /// # Errors
@@ -335,6 +343,10 @@ impl Probe for SystemProbe {
 
     fn version(&self, program: &Path) -> Result<String, String> {
         output_of(program, &["--version"])
+    }
+
+    fn version_json(&self, program: &Path) -> Result<String, String> {
+        output_of(program, &["version", "--format", "json"])
     }
 
     fn run_help(&self, program: &Path) -> Result<String, String> {
@@ -459,6 +471,11 @@ pub enum EnforceError {
     /// playpen is too old or does not answer as playpen.
     #[error("{0}")]
     PlaypenTooOld(String),
+    /// Playpen does not advertise the matching pass broker.
+    #[error(
+        "playpen {0} must advertise pass-broker-v1 with the Hallpass revision bundled in teapot"
+    )]
+    PassAccountingUnsupported(Version),
     /// `playpen doctor` failed.
     #[error("playpen cannot run on this machine: {}", .0.join("; "))]
     DoctorFailed(Vec<String>),
@@ -535,6 +552,7 @@ impl Failure for EnforceError {
             Self::Refused(_)
             | Self::RunOutside
             | Self::NotEnforceable { .. }
+            | Self::PassAccountingUnsupported(_)
             | Self::NoReport { code: Some(2), .. } => ErrorClass::Refused,
             Self::SocketDir(e) => e.class(),
             _ => ErrorClass::System,
@@ -547,6 +565,7 @@ impl Failure for EnforceError {
             Self::NotLinux => "enforce-not-linux",
             Self::PlaypenMissing => "playpen-missing",
             Self::PlaypenTooOld(_) => "playpen-too-old",
+            Self::PassAccountingUnsupported(_) => PASS_ACCOUNTING_UNSUPPORTED,
             Self::DoctorFailed(_) => "playpen-doctor-failed",
             Self::Project(_) => "project-unavailable",
             Self::Dirs(_) => "runtime-dir-unknown",
@@ -571,6 +590,10 @@ impl Failure for EnforceError {
             Self::PlaypenTooOld(_) => Some(format!(
                 "install playpen {MIN_VERSION} or later, or --no-enforce"
             )),
+            Self::PassAccountingUnsupported(_) => Some(
+                "install a playpen with the matching pass broker, or explicitly use --no-enforce"
+                    .to_owned(),
+            ),
             Self::DoctorFailed(_) | Self::NotStarted(_) => Some("playpen doctor".to_owned()),
             Self::Refused(_) => Some("teapot pass show".to_owned()),
             Self::Project(ProjectError::Lock(LockError::Held { .. })) => {
@@ -625,7 +648,7 @@ pub fn decide(
         return off(Unenforced::PlaypenMissing, EnforceError::PlaypenMissing);
     };
     let version = match check_version(probe, &program) {
-        Ok(v) => v,
+        Ok(info) => info,
         Err(why) => {
             return off(
                 Unenforced::PlaypenTooOld(why.clone()),
@@ -633,6 +656,12 @@ pub fn decide(
             );
         }
     };
+    if !probe
+        .version_json(&program)
+        .is_ok_and(|text| super::broker::supports_version(&text))
+    {
+        return Err(EnforceError::PassAccountingUnsupported(version));
+    }
     match probe.doctor(&program) {
         Ok(doctor) if doctor.ok => Ok(Decision::Enforce(Playpen { program, version })),
         Ok(doctor) => {
@@ -863,7 +892,12 @@ pub fn playpen_args(
     display: bool,
     command: &[OsString],
 ) -> Vec<OsString> {
-    let mut args: Vec<OsString> = vec!["run".into(), "--pass".into(), pass.into()];
+    let mut args: Vec<OsString> = vec![
+        "run".into(),
+        "--pass".into(),
+        pass.into(),
+        "--pass-broker".into(),
+    ];
     for label in only {
         args.push("--only".into());
         args.push(label.into());
@@ -912,8 +946,11 @@ pub struct Launch {
     args: Vec<OsString>,
     paths: SocketPaths,
     project: ProjectDir,
+    files: TempDir,
+    report_file: File,
     notes: Vec<String>,
     valid_until: OffsetDateTime,
+    pass_digest: hallpass::Digest,
     clock: SharedClock,
 }
 
@@ -946,12 +983,15 @@ impl Launch {
         let paths = SocketPaths::new(&dirs::runtime_dir(spec.env)?, &key)?;
         paths.prepare()?;
         let (pins, notes) = usable_pins(&loaded.pass, spec.only, spec.hosts);
+        let (files, report_file) = launch_files(spec.project.store()).map_err(|error| {
+            EnforceError::Setup(format!("cannot reserve private launch files: {error}"))
+        })?;
         let args = playpen_args(
             spec.pass,
             spec.only,
             &pins,
             paths.dir(),
-            &report::run_report_path(spec.project),
+            &files.path().join("report.json"),
             spec.display,
             spec.command,
         );
@@ -960,8 +1000,11 @@ impl Launch {
             args,
             paths,
             project: spec.project.clone(),
+            files,
+            report_file,
             notes,
             valid_until: loaded.pass.approval.valid_until,
+            pass_digest: loaded.digest,
             clock: SystemClock::shared(),
         })
     }
@@ -990,6 +1033,12 @@ impl Launch {
         &self.notes
     }
 
+    /// The result side channel for this specific inner engine.
+    #[must_use]
+    fn result_path(&self) -> PathBuf {
+        self.files.path().join("result.json")
+    }
+
     /// Runs playpen and waits for it, passing SIGTERM on (see the module
     /// docs); then reads the report, keeps it, and removes what a dead
     /// engine left.
@@ -1000,13 +1049,21 @@ impl Launch {
     /// sandbox, fails, or leaves no report. A run that ended (cleanly, by
     /// the owner's stop, or by a crash of the engine) is a [`Finished`].
     pub fn run(self) -> Result<Finished, EnforceError> {
+        self.run_and_read(|_| ()).map(|(finished, ())| finished)
+    }
+
+    pub(crate) fn run_and_read<T>(
+        self,
+        read_inner: impl FnOnce(&Path) -> T,
+    ) -> Result<(Finished, T), EnforceError> {
         let status = self.spawn_and_wait()?;
-        let run_report = report::run_report_path(&self.project);
-        let read = Report::read(&run_report);
-        if read.is_ok() {
-            // Keep the finished report for `pass show` and the next start.
-            let _ = std::fs::rename(&run_report, report::last_report_path(&self.project));
-        }
+        let read = Report::read_from(&self.report_file, &self.files.path().join("report.json"))
+            .map(|(report, bytes)| {
+                if let Err(error) = publish_report(&self.project, &bytes) {
+                    tracing::warn!(%error, "cannot publish the finished playpen report");
+                }
+                report
+            });
         let cleaned = cleanup(&self.project, &self.paths);
         // The engine's own stop before the window ends (exit 4 once its
         // self-stop moment has passed) is a window end like playpen's.
@@ -1017,7 +1074,8 @@ impl Launch {
         if let Some(line) = cleaned {
             finished.lines.push(line);
         }
-        Ok(finished)
+        let inner = read_inner(&self.result_path());
+        Ok((finished, inner))
     }
 
     fn spawn_and_wait(&self) -> Result<ExitStatus, EnforceError> {
@@ -1036,7 +1094,9 @@ impl Launch {
         let mut child = crate::spawn_retry::spawn(
             Command::new(&self.program)
                 .args(&self.args)
-                .env(ENFORCED_ENV, self.paths.dir()),
+                .env(ENFORCED_ENV, self.paths.dir())
+                .env(PASS_DIGEST_ENV, self.pass_digest.to_string())
+                .env(ENGINE_RESULT_ENV, self.result_path()),
         )
         .map_err(|source| EnforceError::Spawn {
             program: self.program.clone(),
@@ -1050,6 +1110,31 @@ impl Launch {
         });
         waited.map_err(|e| EnforceError::Failed(format!("waiting for playpen: {e}")))
     }
+}
+
+/// The private result path passed to the inner engine by the launcher.
+pub(crate) const ENGINE_RESULT_ENV: &str = "TEAPOT_ENGINE_RESULT";
+
+fn launch_files(store: &Path) -> io::Result<(TempDir, File)> {
+    let files = tempfile::Builder::new()
+        .prefix("playpen-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(store)?;
+    let report = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(files.path().join("report.json"))?;
+    Ok((files, report))
+}
+
+fn publish_report(project: &ProjectDir, bytes: &[u8]) -> io::Result<()> {
+    let mut staged = tempfile::NamedTempFile::new_in(project.store())?;
+    staged.write_all(bytes)?;
+    staged.as_file().sync_all()?;
+    staged.persist(report::last_report_path(project))?;
+    Ok(())
 }
 
 struct Signals {
@@ -1272,12 +1357,13 @@ mod tests {
         linux: bool,
         found: Option<PathBuf>,
         version: Result<String, String>,
+        version_json: String,
         help: String,
         doctor: Result<Doctor, String>,
         doctor_calls: Cell<u32>,
     }
 
-    const HELP: &str = "Usage: playpen run [OPTIONS] -- <COMMAND>...\n      --pass <FILE>  x\n      --only <LABEL>  x\n      --host <NAME=ADDR>  x\n      --expose <PATH>  x\n      --display  x\n      --report <FILE>  x\n";
+    const HELP: &str = "Usage: playpen run [OPTIONS] -- <COMMAND>...\n      --pass <FILE>  x\n      --host <NAME=ADDR>  x\n      --expose <PATH>  x\n      --display  x\n      --report <FILE>  x\n";
 
     impl Fake {
         fn good() -> Self {
@@ -1285,6 +1371,11 @@ mod tests {
                 linux: true,
                 found: Some(PathBuf::from("/opt/playpen")),
                 version: Ok("playpen 0.1.0\n".into()),
+                version_json: serde_json::json!({
+                    "capabilities": [super::super::broker::PROTOCOL],
+                    "hallpass_revision": super::super::broker::HALLPASS_REVISION,
+                })
+                .to_string(),
                 help: HELP.into(),
                 doctor: Ok(Doctor {
                     ok: true,
@@ -1304,6 +1395,9 @@ mod tests {
         }
         fn version(&self, _: &Path) -> Result<String, String> {
             self.version.clone()
+        }
+        fn version_json(&self, _: &Path) -> Result<String, String> {
+            Ok(self.version_json.clone())
         }
         fn run_help(&self, _: &Path) -> Result<String, String> {
             Ok(self.help.clone())
@@ -1328,6 +1422,21 @@ mod tests {
             program: PathBuf::from("/opt/playpen"),
             version: MIN_VERSION,
         })
+    }
+
+    #[test]
+    fn protected_pass_playpen_is_refused_before_doctor_without_downgrading() {
+        let env = Env::new();
+        let mut fake = Fake::good();
+        fake.version_json =
+            "{\"capabilities\":[\"pass-broker-v1\"],\"hallpass_revision\":\"different\"}"
+                .to_owned();
+        for choice in [DEFAULT, ENFORCE] {
+            let refused = decide(choice, true, &env, &fake).expect_err("fail closed");
+            assert_eq!(refused.reason(), PASS_ACCOUNTING_UNSUPPORTED);
+            assert_eq!(refused.class().exit(), Exit::Refused);
+        }
+        assert_eq!(fake.doctor_calls.get(), 0);
     }
 
     #[test]
@@ -1524,7 +1633,7 @@ mod tests {
         assert_eq!(missing_flags(HELP), Vec::<&str>::new());
         assert_eq!(
             missing_flags("--pass --host"),
-            ["--only", "--expose", "--report", "--display"]
+            ["--expose", "--report", "--display"]
         );
     }
 
@@ -1764,6 +1873,7 @@ mod tests {
                 "run",
                 "--pass",
                 "/p/lab.pass.toml",
+                "--pass-broker",
                 "--only",
                 "origin",
                 "--host",
@@ -1917,11 +2027,14 @@ mod tests {
 
     /// `playpen run --help` with colour forced on, as clap prints it under
     /// `CLICOLOR_FORCE=1` (bn-3huj).
-    const COLOURED_HELP: &str = "Usage: playpen run [OPTIONS] -- <COMMAND>...\n      \u{1b}[1m--pass\u{1b}[0m <FILE>  x\n      \u{1b}[1m--only\u{1b}[0m <LABEL>  x\n      \u{1b}[1m--host\u{1b}[0m <NAME=ADDR>  x\n      \u{1b}[1m--expose\u{1b}[0m <PATH>  x\n      \u{1b}[1m--display\u{1b}[0m  x\n      \u{1b}[1m--report\u{1b}[0m <FILE>  x\n";
+    const COLOURED_HELP: &str = "Usage: playpen run [OPTIONS] -- <COMMAND>...\n      \u{1b}[1m--pass\u{1b}[0m <FILE>  x\n      \u{1b}[1m--host\u{1b}[0m <NAME=ADDR>  x\n      \u{1b}[1m--expose\u{1b}[0m <PATH>  x\n      \u{1b}[1m--display\u{1b}[0m  x\n      \u{1b}[1m--report\u{1b}[0m <FILE>  x\n";
 
     #[test]
     fn coloured_help_still_has_its_flags_and_a_longer_flag_is_not_a_match() {
-        assert!(!COLOURED_HELP.contains(" --only "), "the input is coloured");
+        assert!(
+            !COLOURED_HELP.contains(" --expose "),
+            "the input is coloured"
+        );
         assert_eq!(missing_flags(COLOURED_HELP), Vec::<&str>::new());
         assert_eq!(missing_flags(HELP), Vec::<&str>::new());
         assert_eq!(
@@ -1929,10 +2042,10 @@ mod tests {
             Some(MIN_VERSION)
         );
         // Whole words only, plain or coloured.
-        let near = "--pass --only-this --host --expose --report --display";
-        assert_eq!(missing_flags(near), ["--only"]);
-        let near = "--pass \u{1b}[1m--only-this\u{1b}[0m --host --expose --report --display";
-        assert_eq!(missing_flags(near), ["--only"]);
+        let near = "--pass --host --expose-this --report --display";
+        assert_eq!(missing_flags(near), ["--expose"]);
+        let near = "--pass --host \u{1b}[1m--expose-this\u{1b}[0m --report --display";
+        assert_eq!(missing_flags(near), ["--expose"]);
     }
 
     /// A playpen that colours its help when forced, and says what colour
@@ -1946,7 +2059,7 @@ if [ -n "$CLICOLOR_FORCE" ] || [ -n "$CLICOLOR" ] || [ -n "$FORCE_COLOR" ] || [ 
 fi
 case "$1" in
   --version) echo "playpen 0.1.0" ;;
-  run) printf '      %s--pass%s <F>\n      %s--only%s <L>\n      %s--host%s <H>\n      %s--expose%s <P>\n      %s--display%s\n      %s--report%s <F>\n' "$b" "$e" "$b" "$e" "$b" "$e" "$b" "$e" "$b" "$e" "$b" "$e"
+  run) printf '      %s--pass%s <F>\n      %s--host%s <H>\n      %s--expose%s <P>\n      %s--display%s\n      %s--report%s <F>\n' "$b" "$e" "$b" "$e" "$b" "$e" "$b" "$e" "$b" "$e"
        echo "NO_COLOR=$NO_COLOR" ;;
   doctor) echo '{"ok":true,"checks":[]}' ;;
 esac
@@ -2089,6 +2202,7 @@ esac
         let sock = launch.socket_dir().join("control.sock");
         let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
         drop(listener);
+        let launch_dir = launch.files.path().to_owned();
         let finished = launch.run().expect("ran");
         assert_eq!(finished.exit, Exit::Success);
         assert!(
@@ -2106,12 +2220,73 @@ esac
         );
         assert!(!sock.exists());
         assert_eq!(report::last_drops(&s.project), Some(2));
-        assert!(!report::run_report_path(&s.project).exists());
+        assert!(!launch_dir.exists());
         // The lock is free again.
         assert_eq!(
             EngineLock::holder(&s.project.lock_path()).expect("holder"),
             None
         );
+    }
+
+    #[test]
+    fn overlapping_launches_keep_distinct_artifacts_and_replace_only_the_report_link() {
+        let s = scratch();
+        let first_json =
+            r#"{"outcome":"ran","exit_code":0,"playpen_exit_status":0,"unknown":"first"}"#;
+        let second_json =
+            r#"{"outcome":"ran","exit_code":0,"playpen_exit_status":0,"unknown":"second"}"#;
+        let first = launch(&s, stub(&s.dir, first_json, 0));
+        let second_binary = s.dir.join("second");
+        std::fs::create_dir(&second_binary).expect("dir");
+        let second = launch(&s, stub(&second_binary, second_json, 0));
+        assert_ne!(first.files.path(), second.files.path());
+        assert_ne!(first.result_path(), second.result_path());
+        assert_eq!(
+            first
+                .report_file
+                .metadata()
+                .expect("report")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(first.files.path())
+                .expect("directory")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        let target = s.dir.join("keep");
+        std::fs::write(&target, "keep").expect("target");
+        let old_run = s.project.store().join("playpen-run.json");
+        let last = report::last_report_path(&s.project);
+        std::os::unix::fs::symlink(&target, &old_run).expect("legacy run link");
+        std::os::unix::fs::symlink(&target, &last).expect("last report link");
+        std::fs::write(first.result_path(), "first result").expect("first result");
+        std::fs::write(second.result_path(), "second result").expect("second result");
+        let (_, first_result) = first
+            .run_and_read(|path| std::fs::read_to_string(path))
+            .expect("first");
+        assert_eq!(first_result.expect("result"), "first result");
+        assert_eq!(
+            std::fs::read_to_string(&last).expect("first report"),
+            first_json
+        );
+        let (_, second_result) = second
+            .run_and_read(|path| std::fs::read_to_string(path))
+            .expect("second");
+        assert_eq!(second_result.expect("result"), "second result");
+        assert_eq!(
+            std::fs::read_to_string(&last).expect("second report"),
+            second_json
+        );
+        assert_eq!(std::fs::read_to_string(&target).expect("target"), "keep");
+        assert!(old_run.is_symlink());
+        assert!(!last.is_symlink());
     }
 
     #[test]

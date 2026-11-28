@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
-use super::client::{ClientConfig, ClientError, Connection};
+use super::client::{ClientConfig, ClientError, Connection, deadline_after, remaining_until};
 use super::dir::{ProjectKey, SocketDirError, SocketFile, SocketPaths, socket_file};
 use super::handshake::check_welcome;
 use super::protocol::{Hello, reason};
@@ -149,14 +149,49 @@ pub fn discover<F, E>(
     paths: &SocketPaths,
     project: &ProjectKey,
     kind: ClientKind,
-    mut holder: F,
+    holder: F,
     config: &DiscoveryConfig,
 ) -> Result<Discovered, DiscoveryError>
 where
     F: FnMut() -> Result<Option<LockHolder>, E>,
     E: std::error::Error + Send + Sync + 'static,
 {
-    let started = Instant::now();
+    discover_inner(paths, project, kind, holder, config, None)
+}
+
+/// Like [`discover`], with an absolute limit for connecting and handshaking.
+///
+/// # Errors
+/// As [`discover`], including when the deadline elapsed.
+pub fn discover_until<F, E>(
+    paths: &SocketPaths,
+    project: &ProjectKey,
+    kind: ClientKind,
+    holder: F,
+    config: &DiscoveryConfig,
+    deadline: Instant,
+) -> Result<Discovered, DiscoveryError>
+where
+    F: FnMut() -> Result<Option<LockHolder>, E>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    discover_inner(paths, project, kind, holder, config, Some(deadline))
+}
+
+fn discover_inner<F, E>(
+    paths: &SocketPaths,
+    project: &ProjectKey,
+    kind: ClientKind,
+    mut holder: F,
+    config: &DiscoveryConfig,
+    deadline: Option<Instant>,
+) -> Result<Discovered, DiscoveryError>
+where
+    F: FnMut() -> Result<Option<LockHolder>, E>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let retry_until = deadline_after(config.start_grace);
+    let retry_until = deadline.map_or(retry_until, |bound| bound.min(retry_until));
     let hello = Hello::new(kind, Some(project.to_string()));
     loop {
         let Some(lock) = holder().map_err(|e| DiscoveryError::Lock(Box::new(e)))? else {
@@ -171,7 +206,11 @@ where
             Err(e) => return Err(e.into()),
         }
         if let SocketFile::Socket { .. } = socket_file(paths.socket())? {
-            match Connection::connect(paths.socket(), &hello, &config.client) {
+            let connected = deadline.map_or_else(
+                || Connection::connect(paths.socket(), &hello, &config.client),
+                |until| Connection::connect_until(paths.socket(), &hello, &config.client, until),
+            );
+            match connected {
                 Ok(conn) => {
                     return match check_welcome(conn.welcome(), project, Some(&lock.instance)) {
                         Ok(()) => Ok(Discovered::Running(Box::new(conn))),
@@ -211,13 +250,14 @@ where
                 }
             }
         }
-        if started.elapsed() >= config.start_grace {
+        let remaining = remaining_until(retry_until);
+        if remaining.is_zero() {
             return Err(DiscoveryError::Unreachable {
                 holder: lock,
                 path: paths.socket().to_owned(),
                 source: last,
             });
         }
-        std::thread::sleep(config.retry);
+        std::thread::sleep(config.retry.min(remaining));
     }
 }

@@ -278,25 +278,38 @@ impl World {
             r#"#!/bin/sh
 case "$1" in
 --version) echo "playpen 0.1.0"; exit 0 ;;
+version) echo '{{"capabilities":["pass-broker-v1"],"hallpass_revision":"7c06ea837ab6aa98858dc18e4be1fbaf6f3e85ff"}}'; exit 0 ;;
 doctor) echo '{doctor}'; [ "{ok}" = yes ]; exit $? ;;
 run)
   if [ "$2" = "--help" ]; then
     # Like clap under CLICOLOR_FORCE: every flag in escapes, even into a pipe (bn-3huj).
     b=""; e=""
     if [ -n "$CLICOLOR_FORCE" ]; then b="$(printf '\033[1m')"; e="$(printf '\033[0m')"; fi
-    printf 'Usage: playpen run %s--pass%s P %s--only%s L %s--host%s H %s--expose%s D %s--report%s R %s--display%s -- CMD\n' "$b" "$e" "$b" "$e" "$b" "$e" "$b" "$e" "$b" "$e" "$b" "$e"
+    printf 'Usage: playpen run %s--pass%s P %s--host%s H %s--expose%s D %s--report%s R %s--display%s -- CMD\n' "$b" "$e" "$b" "$e" "$b" "$e" "$b" "$e" "$b" "$e"
     exit 0
   fi
   shift
   report=""
   while [ $# -gt 0 ]; do
     case "$1" in
+      --pass) pass="$2"; shift 2 ;;
       --report) report="$2"; shift 2 ;;
-      --display) shift ;;
+      --display|--pass-broker) shift ;;
       --) shift; break ;;
       *) shift 2 ;;
     esac
   done
+  broker_script="${{0%/*}}/fake_pass_broker.py"
+  export PLAYPEN_PASS_BROKER="${{pass%/*}}/fake-pass-$$.sock"
+  /usr/bin/python3 "$broker_script" "$PLAYPEN_PASS_BROKER" "$pass" &
+  broker_pid=$!
+  trap 'kill "$broker_pid" 2>/dev/null; wait "$broker_pid" 2>/dev/null' EXIT
+  probe=0
+  while [ ! -S "$PLAYPEN_PASS_BROKER" ] && [ "$probe" -lt 50 ]; do
+    /bin/sleep 0.02
+    probe=$((probe+1))
+  done
+  [ -S "$PLAYPEN_PASS_BROKER" ] || exit 1
   "$@" &
   pid=$!
   trap 'kill -TERM $pid 2>/dev/null' TERM
@@ -315,6 +328,11 @@ exit 1
         let path = self.root().join("bin/playpen");
         fs::write(&path, script).expect("fake playpen");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+        fs::write(
+            self.root().join("bin/fake_pass_broker.py"),
+            include_str!("fake_pass_broker.py"),
+        )
+        .expect("fake broker");
     }
 
     /// A fake playpen whose doctor passes and whose `run` refuses as the
@@ -325,16 +343,17 @@ exit 1
             r#"#!/bin/sh
 case "$1" in
 --version) echo "playpen 0.1.0"; exit 0 ;;
+version) echo '{{"capabilities":["pass-broker-v1"],"hallpass_revision":"7c06ea837ab6aa98858dc18e4be1fbaf6f3e85ff"}}'; exit 0 ;;
 doctor) echo '{{"ok":true,"checks":[{{"name":"namespaces","ok":true,"detail":"fine"}}]}}'; exit 0 ;;
 run)
-  if [ "$2" = "--help" ]; then echo "Usage: playpen run --pass P --only L --host H --expose D --report R --display -- CMD"; exit 0; fi
+  if [ "$2" = "--help" ]; then echo "Usage: playpen run --pass P --host H --expose D --report R --display -- CMD"; exit 0; fi
   echo run >> "{mark}"
   shift
   report=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --report) report="$2"; shift 2 ;;
-      --display) shift ;;
+      --display|--pass-broker) shift ;;
       --) shift; break ;;
       *) shift 2 ;;
     esac
@@ -1292,13 +1311,9 @@ fn a_stop_the_engine_accepts_but_never_finishes_is_exit_2_with_the_fix() {
         refused["error"]["reason"], "engine-stop-timeout",
         "{refused:#}"
     );
-    let pid = std::process::id();
     assert_eq!(
         refused["error"]["fix"],
-        format!(
-            "teapot proxy stop --timeout 2{}, or kill -TERM {pid}",
-            world.flag()
-        ),
+        format!("teapot proxy stop --timeout 2{}", world.flag()),
         "{refused:#}"
     );
     // The stub still holds the project: nothing was taken from it.

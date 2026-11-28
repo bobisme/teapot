@@ -55,7 +55,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc;
 
-use hallpass::{LoadedPass, display_safe};
+use crate::gate::load::PassSnapshot;
+use hallpass::display_safe;
 use teapot_api::commands::pass::{
     AddressVerdict, CeilingInfo, DestinationInfo, DropList, DroppedDestination, EnforcementInfo,
     LockReport, NewerPass, PassAttach, PassAttachArgs, PassChange, PassCheck, PassCheckArgs,
@@ -261,7 +262,7 @@ fn refusal_error(refusal: &Refusal) -> CommandError {
 ///
 /// The refusal (exit 4) when the pass named could not be loaded or a stop is
 /// latched: nothing is permitted then, so there is no pass to work from.
-pub(crate) fn pass_in_use<C: PassCtx>(ctx: &C) -> Result<Option<Arc<LoadedPass>>, CommandError> {
+pub(crate) fn pass_in_use<C: PassCtx>(ctx: &C) -> Result<Option<Arc<PassSnapshot>>, CommandError> {
     let (gate, _) = ctx.current_gate()?;
     let status = gate.status();
     match status.state {
@@ -718,15 +719,29 @@ fn names_statement(destinations: &[DestinationInfo]) -> String {
 /// The ceilings of `loaded`: the running engine's account for `requests`,
 /// else the ledger less what this project's engines noted as never used
 /// (bn-3akz), which the next engine uses first (bn-isq4).
-fn ceilings_of<C: PassCtx>(ctx: &C, dir: &ProjectDir, loaded: &LoadedPass) -> Vec<CeilingInfo> {
-    let tally = hallpass::tally(loaded).ok();
+fn ceilings_of<C: PassCtx>(
+    ctx: &C,
+    dir: &ProjectDir,
+    gate: &Gate,
+    loaded: &PassSnapshot,
+) -> Vec<CeilingInfo> {
+    let broker = gate.broker();
+    let tally = if broker.is_none() {
+        crate::gate::load::local_tally(loaded)
+    } else {
+        None
+    };
+    let broker_totals = broker.and_then(|broker| broker.totals(loaded).ok());
     let engine = ctx.requests_status();
     loaded
         .pass
         .ceilings
         .iter()
         .map(|(counter, total)| {
-            let ledger = tally.as_ref().map(|t| t.spent(counter));
+            let ledger = broker_totals
+                .as_ref()
+                .and_then(|totals| totals.get(counter).copied())
+                .or_else(|| tally.as_ref().map(|t| t.spent(counter)));
             let requests = counter == crate::allocator::COUNTER;
             match engine.as_ref().filter(|_| requests) {
                 // The engine's own accounts: units in hand are left,
@@ -875,7 +890,7 @@ fn show<C: PassCtx>(
     let (destinations, ceilings, newer) = start.as_deref().map_or_else(
         || (Vec::new(), Vec::new(), None),
         |loaded| {
-            let ceilings = ceilings_of(ctx, &dir, loaded);
+            let ceilings = ceilings_of(ctx, &dir, &gate, loaded);
             (
                 destination_infos(&loaded.pass),
                 ceilings,

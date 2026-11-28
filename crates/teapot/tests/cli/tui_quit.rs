@@ -81,6 +81,7 @@ impl World {
             .env_remove("TEAPOT_PLAYPEN")
             .env_remove("TEAPOT_ENFORCED")
             .env_remove("TEAPOT_DETACHED")
+            .env_remove("TEAPOT_STARTED_BY_TUI")
             .env("SHELL", "/bin/sh")
             .env("TERM", "xterm")
             .env("NO_COLOR", "1")
@@ -112,15 +113,25 @@ impl World {
 
     /// Opens the TUI under a pty (the engine starts as a separate process).
     fn open_tui(&self) -> Tui {
-        let exe = env!("CARGO_BIN_EXE_teapot");
-        let inner = format!(
-            "stty cols 100 rows 30; echo $$ > {}/tui-pid; exec {exe} --project {}",
-            self.root().display(),
-            self.project().display()
-        );
+        self.open_tui_with(None, None)
+    }
+
+    fn open_tui_with(&self, flag: Option<&str>, playpen: Option<&Path>) -> Tui {
+        let inner = r#"stty cols 100 rows 30
+echo $$ > "$TEAPOT_TEST_TUI_PID_FILE"
+if [ -n "$TEAPOT_TEST_TUI_FLAG" ]; then set -- "$TEAPOT_TEST_TUI_FLAG"; fi
+exec "$TEAPOT_TEST_TUI_BIN" --project "$TEAPOT_TEST_TUI_PROJECT" "$@"
+"#;
         let mut cmd = Command::new("script");
-        cmd.args(["-qec", &inner, "/dev/null"]);
+        cmd.args(["-qec", inner, "/dev/null"])
+            .env("TEAPOT_TEST_TUI_PID_FILE", self.root().join("tui-pid"))
+            .env("TEAPOT_TEST_TUI_FLAG", flag.unwrap_or_default())
+            .env("TEAPOT_TEST_TUI_BIN", env!("CARGO_BIN_EXE_teapot"))
+            .env("TEAPOT_TEST_TUI_PROJECT", self.project());
         self.environment(&mut cmd);
+        if let Some(playpen) = playpen {
+            cmd.env("TEAPOT_PLAYPEN", playpen);
+        }
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -200,6 +211,293 @@ impl World {
         }
         out
     }
+}
+
+#[cfg(target_os = "linux")]
+fn attach_launch_pass(world: &World, address: &str) {
+    use time::format_description::well_known::Rfc3339;
+    use time::{Duration, OffsetDateTime};
+
+    let now = OffsetDateTime::now_utc()
+        .replace_nanosecond(0)
+        .expect("second");
+    let from = (now - Duration::hours(1)).format(&Rfc3339).expect("time");
+    let until = (now + Duration::days(1)).format(&Rfc3339).expect("time");
+    let pass = world.root().join("passes/tui.pass.toml");
+    fs::create_dir_all(pass.parent().expect("pass directory")).expect("pass directory");
+    fs::write(
+        &pass,
+        format!(
+            "format = 1\nid = \"tui-launch\"\nname = \"TUI launch test\"\n\
+             [approval]\nowner = \"test\"\nreference = \"bn-qfk4\"\noperator = \"test\"\n\
+             valid_from = {from}\nvalid_until = {until}\nrevoked = false\n\
+             [[destination]]\nlabel = \"fixture\"\naddress = \"{address}\"\nprotocol = \"tcp\"\nports = 8080\n"
+        ),
+    )
+    .expect("pass file");
+    fs::set_permissions(&pass, fs::Permissions::from_mode(0o600)).expect("private pass");
+    let output = world.run(&["pass", "attach", pass.to_str().expect("pass path")]);
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+}
+
+#[cfg(target_os = "linux")]
+fn stand_in_playpen(world: &World) -> (PathBuf, PathBuf) {
+    let playpen = world.root().join("playpen");
+    fs::write(
+        &playpen,
+        r#"#!/bin/sh
+case "$1" in
+--version)
+  if [ -e "${0%/*}/stall-probe" ]; then
+    printf '%s\n' "$$" > "${0%/*}/probe.pid"
+    exec /bin/sleep 30
+  fi
+  echo 'playpen 0.1.0'; exit 0 ;;
+version)
+  if [ -e "${0%/*}/incompatible-broker" ]; then
+    echo '{"capabilities":[],"hallpass_revision":"unknown"}'; exit 0
+  fi
+  echo '{"capabilities":["pass-broker-v1"],"hallpass_revision":"7c06ea837ab6aa98858dc18e4be1fbaf6f3e85ff"}'; exit 0 ;;
+doctor) echo '{"ok":true,"checks":[]}'; exit 0 ;;
+run)
+  if [ "$2" = "--help" ]; then
+    echo 'Usage: playpen run --pass P --host H --expose D --report R --display -- CMD'
+    exit 0
+  fi
+  printf '%s\n' "$@" > "${0%/*}/playpen.argv"
+  printf '%s\n' "$PPID" "$$" > "${0%/*}/playpen.pids"
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --pass) pass="$2"; shift 2 ;;
+      --report) report="$2"; shift 2 ;;
+      --display|--pass-broker) shift ;;
+      --) shift; break ;;
+      *) shift 2 ;;
+    esac
+  done
+  if [ -e "${0%/*}/edit-pass-during-launch" ]; then
+    printf '\n# edit while playpen launches\n' >> "$pass"
+  fi
+  broker_script="${0%/*}/fake_pass_broker.py"
+  export PLAYPEN_PASS_BROKER="${pass%/*}/fake-pass-$$.sock"
+  /usr/bin/python3 "$broker_script" "$PLAYPEN_PASS_BROKER" "$pass" &
+  broker_pid=$!
+  trap 'kill "$broker_pid" 2>/dev/null; wait "$broker_pid" 2>/dev/null' EXIT
+  probe=0
+  while [ ! -S "$PLAYPEN_PASS_BROKER" ] && [ "$probe" -lt 50 ]; do
+    /bin/sleep 0.02
+    probe=$((probe+1))
+  done
+  [ -S "$PLAYPEN_PASS_BROKER" ] || exit 1
+  "$@" &
+  pid=$!
+  trap 'kill -TERM "$pid" 2>/dev/null' TERM
+  while :; do
+    wait "$pid"
+    code=$?
+    kill -0 "$pid" 2>/dev/null || break
+  done
+  if [ -e "${0%/*}/fail-wrapper-report" ]; then
+    printf '%s\n' '{"outcome":"error","message":"fixture wrapper diagnostics","playpen_exit_status":1}' > "$report"
+    exit 1
+  fi
+  printf '{"outcome":"ran","exit_code":%d,"playpen_exit_status":%d,"dropped":{"packets":0,"destinations":[]}}' "$code" "$code" > "$report"
+  exit "$code" ;;
+esac
+exit 1
+"#,
+    )
+    .expect("stand-in playpen");
+    fs::set_permissions(&playpen, fs::Permissions::from_mode(0o755)).expect("make executable");
+    fs::write(
+        world.root().join("fake_pass_broker.py"),
+        include_str!("fake_pass_broker.py"),
+    )
+    .expect("fake broker");
+    (playpen, world.root().join("playpen.argv"))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn attached_pass_starts_an_owned_engine_through_playpen() {
+    let world = World::new();
+    let (playpen, trace_file) = stand_in_playpen(&world);
+    attach_launch_pass(&world, "192.0.2.20");
+    let mut tui = world.open_tui_with(None, Some(&playpen));
+    let (pid, _) = world.engine_up();
+    tui.wait_for("(enforced)");
+    let trace = fs::read_to_string(trace_file).expect("playpen ran");
+    let args = trace.lines().collect::<Vec<_>>();
+    assert!(args.windows(2).any(|pair| pair == ["proxy", "start"]));
+    assert!(args.contains(&"--detach"));
+    assert!(args.contains(&"--pass-broker"));
+    let (_, status) = world.json(&["proxy", "status"]);
+    assert_eq!(status["proxy"]["engine"]["enforced"], true);
+    assert_eq!(status["proxy"]["engine"]["started_by"], "tui");
+    let processes = fs::read_to_string(world.root().join("playpen.pids")).expect("launcher pids");
+    let [wrapper, playpen]: [&str; 2] = processes
+        .lines()
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("wrapper and playpen pids");
+    let process_paths = [
+        ("wrapper", format!("/proc/{wrapper}")),
+        ("playpen", format!("/proc/{playpen}")),
+        ("engine", format!("/proc/{pid}")),
+    ];
+    for (name, path) in &process_paths {
+        assert!(Path::new(path).exists(), "{name} running as {path}");
+    }
+
+    tui.send(b"q");
+    assert_eq!(tui.exit_code(), Some(0));
+    assert!(!alive(&world), "quitting the owner stopped its engine");
+    no_leftovers(&world);
+    for (name, path) in &process_paths {
+        assert!(!Path::new(path).exists(), "{name} reaped at {path}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn no_enforce_keeps_the_tui_engine_outside_playpen() {
+    let world = World::new();
+    let (playpen, trace_file) = stand_in_playpen(&world);
+    attach_launch_pass(&world, "192.0.2.20");
+    let mut tui = world.open_tui_with(Some("--no-enforce"), Some(&playpen));
+    tui.wait_for("(not enforced)");
+    let (_, status) = world.json(&["proxy", "status"]);
+    assert_eq!(status["proxy"]["engine"]["enforced"], false);
+    assert!(!trace_file.exists(), "opt-out must not launch playpen");
+    tui.send(b"q");
+    assert_eq!(tui.exit_code(), Some(0));
+    no_leftovers(&world);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn enforced_tui_refuses_a_loopback_pass_before_playpen_runs() {
+    let world = World::new();
+    let (playpen, trace_file) = stand_in_playpen(&world);
+    attach_launch_pass(&world, "127.0.0.1");
+    let mut tui = world.open_tui_with(None, Some(&playpen));
+    tui.wait_for("Engine startup failed");
+    tui.wait_for("Press q, Enter or Escape to exit");
+    assert!(compact_terminal_text(&tui.seen()).contains(&format!(
+        "Fix:teapot--project{}--no-enforce",
+        world.project().display()
+    )));
+    assert!(
+        !trace_file.exists(),
+        "no sandbox launch for a loopback pass"
+    );
+    assert!(!alive(&world));
+    tui.send(b"q");
+    assert_eq!(tui.exit_code(), Some(4));
+    no_leftovers(&world);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_tui_refuses_playpen_without_a_compatible_broker() {
+    let world = World::new();
+    let (playpen, trace_file) = stand_in_playpen(&world);
+    fs::write(world.root().join("incompatible-broker"), []).expect("fixture");
+    attach_launch_pass(&world, "192.0.2.20");
+    let mut tui = world.open_tui_with(None, Some(&playpen));
+    tui.wait_for("Engine startup failed");
+    tui.wait_for("Press q, Enter or Escape to exit");
+    assert!(compact_terminal_text(&tui.seen()).contains("mustadvertisepass-broker-v1"));
+    assert!(
+        !trace_file.exists(),
+        "the launch was refused before playpen ran"
+    );
+    assert!(!alive(&world), "no unsandboxed fallback");
+    tui.send(b"q");
+    assert_eq!(tui.exit_code(), Some(4));
+    no_leftovers(&world);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_tui_refuses_a_pass_edited_between_launcher_and_engine() {
+    let world = World::new();
+    let (playpen, trace_file) = stand_in_playpen(&world);
+    fs::write(world.root().join("edit-pass-during-launch"), []).expect("fixture");
+    attach_launch_pass(&world, "192.0.2.20");
+    let mut tui = world.open_tui_with(None, Some(&playpen));
+    tui.wait_for("Engine startup failed");
+    tui.wait_for("Press q, Enter or Escape to exit");
+    assert!(compact_terminal_text(&tui.seen()).contains("passchangedduringstartup"));
+    assert!(trace_file.exists(), "the outer launcher ran Playpen");
+    assert!(!alive(&world), "the changed pass never reached readiness");
+    tui.send(b"q");
+    assert_eq!(tui.exit_code(), Some(2));
+    no_leftovers(&world);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn termination_cancels_a_playpen_probe_before_startup_finishes() {
+    let world = World::new();
+    let (playpen, trace_file) = stand_in_playpen(&world);
+    fs::write(world.root().join("stall-probe"), []).expect("fixture");
+    attach_launch_pass(&world, "192.0.2.20");
+    let mut tui = world.open_tui_with(None, Some(&playpen));
+    let began = Instant::now();
+    let probe_path = world.root().join("probe.pid");
+    let probe_pid = loop {
+        if let Ok(pid) = fs::read_to_string(&probe_path)
+            && let Ok(pid) = pid.trim().parse::<u32>()
+        {
+            break pid;
+        }
+        assert!(began.elapsed() < GUARD, "playpen probe did not start");
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let tui_pid = fs::read_to_string(world.root().join("tui-pid"))
+        .expect("tui pid")
+        .trim()
+        .parse()
+        .expect("pid");
+    let began = Instant::now();
+    signal("TERM", tui_pid);
+    assert_eq!(tui.exit_code(), Some(143));
+    assert!(began.elapsed() < Duration::from_secs(8));
+    assert!(!trace_file.exists(), "no playpen launch followed the probe");
+    assert!(!alive(&world));
+    // An adopted probe may briefly be a zombie. It cannot keep running.
+    let proc = format!("/proc/{probe_pid}/stat");
+    while fs::read_to_string(&proc)
+        .ok()
+        .and_then(|stat| {
+            stat.rsplit_once(") ")
+                .map(|(_, rest)| rest.starts_with("Z "))
+        })
+        .is_some_and(|is_zombie| !is_zombie)
+    {
+        assert!(began.elapsed() < GUARD, "probe is still running");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    no_leftovers(&world);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn owner_quit_reports_a_failed_wrapper_and_its_diagnostics() {
+    let world = World::new();
+    let (playpen, _) = stand_in_playpen(&world);
+    fs::write(world.root().join("fail-wrapper-report"), []).expect("fixture");
+    attach_launch_pass(&world, "192.0.2.20");
+    let mut tui = world.open_tui_with(None, Some(&playpen));
+    tui.wait_for("(enforced)");
+    tui.send(b"q");
+    assert_eq!(tui.exit_code(), Some(2));
+    tui.wait_for("background engine launcher exited");
+    tui.wait_for("fixture wrapper diagnostics");
+    assert!(!alive(&world));
+    no_leftovers(&world);
 }
 
 impl Drop for World {
@@ -1109,4 +1407,192 @@ fn forwarding_shutdown_reports_a_drain_timeout() {
     drop(origin_stream);
     client.join().expect("client");
     no_leftovers(&world);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires real Playpen and Linux user/network namespaces"]
+fn real_playpen_tui_accounting_and_host_withdrawal() {
+    const LAB: &str = r#"
+set -eu
+ip link set lo up
+ip link add d0 type dummy
+ip addr add 10.99.0.1/24 dev d0
+ip link set d0 up
+ip link add d1 type dummy
+ip addr add 10.99.1.1/32 dev d1
+ip link set d1 up
+ip route add default via 10.99.0.254 dev d0 onlink
+exec unshare -U --map-user="$1" --map-group="$2" "$3" --exact tui_quit::real_playpen_tui_role --ignored --nocapture
+"#;
+    let id = |flag| {
+        let out = Command::new("id").arg(flag).output().expect("id");
+        assert!(out.status.success());
+        String::from_utf8(out.stdout)
+            .expect("id text")
+            .trim()
+            .to_owned()
+    };
+    let output = Command::new("unshare")
+        .args(["-Urn", "--kill-child", "sh", "-c", LAB, "enforced-tui"])
+        .args([id("-u"), id("-g")])
+        .arg(std::env::current_exe().expect("test executable"))
+        .env("TEAPOT_ENFORCED_TUI_ROLE", "1")
+        .output()
+        .expect("fork isolated Playpen test");
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "role of real_playpen_tui_accounting_and_host_withdrawal"]
+fn real_playpen_tui_role() {
+    if std::env::var_os("TEAPOT_ENFORCED_TUI_ROLE").is_none() {
+        return;
+    }
+
+    let playpen =
+        std::env::var_os("TEAPOT_PLAYPEN").map_or_else(|| PathBuf::from("playpen"), PathBuf::from);
+    let listener = TcpListener::bind("10.99.1.1:8080").expect("private origin");
+    let origin = std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("read timeout");
+            read_head(&mut stream);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        }
+    });
+
+    for action in ["quit", "revoke", "narrow"] {
+        let world = World::new();
+        attach_launch_pass(&world, "10.99.1.1");
+        let pass = world.root().join("passes/tui.pass.toml");
+        let mut text = fs::read_to_string(&pass).expect("pass");
+        text.push_str("\n[ceilings]\nrequests = 4\n");
+        fs::write(&pass, &text).expect("add ceiling");
+        let out = world.run(&["scope", "add", "10.99.1.1"]);
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+
+        let mut tui = world.open_tui_with(None, Some(&playpen));
+        tui.wait_for("(enforced)");
+        let (_, status) = world.json(&["proxy", "status"]);
+        assert_eq!(status["proxy"]["engine"]["enforced"], true, "{status:#}");
+        assert_eq!(status["proxy"]["engine"]["started_by"], "tui", "{status:#}");
+
+        let accepted = broker_tui_spends(&world);
+        check_broker_tui_receipts(&world, &accepted);
+
+        let ledger =
+            fs::read_to_string(pass.with_file_name("tui.pass.toml.ledger")).expect("host ledger");
+        assert_eq!(ledger.lines().count(), 5, "{ledger}");
+        let witness = world.root().join("state/hallpass/tui-launch.witness");
+        assert!(
+            witness.is_file(),
+            "missing host witness {}",
+            witness.display()
+        );
+
+        finish_broker_tui(&world, &mut tui, &pass, &text, action);
+        assert!(!alive(&world));
+        no_leftovers(&world);
+        let report: Value = serde_json::from_str(
+            &fs::read_to_string(world.project().join(".teapot/playpen-report.json"))
+                .expect("host report"),
+        )
+        .expect("Playpen report");
+        assert_eq!(
+            report["pass"]["broker"]["activity"]["recorded"], 4,
+            "{report:#}"
+        );
+        assert_eq!(report["stopped_by_pass"], action != "quit", "{report:#}");
+        check_broker_tui_receipts(&world, &accepted);
+    }
+    drop(origin);
+}
+
+#[cfg(target_os = "linux")]
+fn broker_tui_spends(world: &World) -> Vec<String> {
+    const URL: &str = "http://10.99.1.1:8080/";
+    let (exit, shared) = world.json(&["requests", "send", "GET", URL]);
+    assert_eq!(exit, 0, "shared debit {shared:#}");
+    let ready = std::sync::Barrier::new(7);
+    let results = std::thread::scope(|scope| {
+        let handles: [_; 6] = std::array::from_fn(|n| {
+            let ready = &ready;
+            scope.spawn(move || {
+                ready.wait();
+                let reference = format!("broker-{n}");
+                let (exit, send) =
+                    world.json(&["requests", "send", "GET", URL, "--ref", &reference]);
+                (reference, exit, send)
+            })
+        });
+        ready.wait();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("send"))
+            .collect::<Vec<_>>()
+    });
+    let accepted: Vec<_> = results
+        .iter()
+        .filter(|(_, exit, _)| *exit == 0)
+        .map(|(reference, _, _)| reference.clone())
+        .collect();
+    assert_eq!(accepted.len(), 3, "{results:#?}");
+    assert!(
+        results.iter().all(|(_, exit, _)| matches!(exit, 0 | 4)),
+        "{results:#?}"
+    );
+    accepted
+}
+
+#[cfg(target_os = "linux")]
+fn check_broker_tui_receipts(world: &World, references: &[String]) {
+    for reference in references {
+        let (exit, lookup) = world.json(&["requests", "lookup", reference]);
+        assert_eq!(exit, 0, "{lookup:#}");
+        assert_eq!(
+            lookup["lookup"]["accounting"]["established"], true,
+            "{lookup:#}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn finish_broker_tui(world: &World, tui: &mut Tui, pass: &Path, text: &str, action: &str) {
+    if action == "quit" {
+        tui.send(b"q");
+        assert_eq!(tui.exit_code(), Some(0), "{}", tui.seen());
+        return;
+    }
+
+    let replacement = if action == "revoke" {
+        text.replace("revoked = false", "revoked = true")
+    } else {
+        text.replace("ports = 8080", "ports = 8081")
+    };
+    let mut updated =
+        tempfile::NamedTempFile::new_in(pass.parent().expect("pass directory")).expect("pass edit");
+    updated
+        .write_all(replacement.as_bytes())
+        .expect("write pass edit");
+    updated.persist(pass).expect("replace pass");
+    let began = Instant::now();
+    while alive(world) {
+        assert!(
+            began.elapsed() < GUARD,
+            "Playpen kept running after {action}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    tui.send(b"q");
+    let _ = tui.exit_code();
 }

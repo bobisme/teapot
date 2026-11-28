@@ -45,12 +45,12 @@ use std::time::Duration;
 
 use asupersync::Cx;
 use asupersync::time::sleep;
+use hallpass::stamp;
 use hallpass::time::{Duration as PassDuration, OffsetDateTime};
-use hallpass::{LoadedPass, stamp};
 
 use super::decide::{Bound, Gate, State, Waiting, window_stop};
 use super::diff::{PassDiff, compare};
-use super::load::load_refusal;
+use super::load::{PassSnapshot, load_refusal};
 use super::refusal::{Refusal, RefusalCode};
 use crate::upstream::pool::Pool;
 
@@ -144,7 +144,7 @@ impl Gate {
         let Some(path) = self.pass_path() else {
             return Recheck::Unchanged;
         };
-        let loaded = hallpass::load(&path);
+        let loaded = super::load::read(&path, self.inner.broker.as_ref());
         let now = self.now();
         let recheck = match &mut *self.lock() {
             State::Bound(bound) => bound.judge(loaded, now),
@@ -167,7 +167,9 @@ impl Gate {
     /// The refusal that still holds: the stop itself when it cannot be
     /// resumed (the window ended), or what is wrong with the pass now.
     pub fn resume(&self) -> Result<(), Refusal> {
-        let loaded = self.pass_path().map(|path| hallpass::load(&path));
+        let loaded = self
+            .pass_path()
+            .map(|path| super::load::read(&path, self.inner.broker.as_ref()));
         let now = self.now();
         match (&mut *self.lock(), loaded) {
             (State::Unbound, _) | (State::Bound(_), None) => Ok(()),
@@ -193,7 +195,7 @@ impl Gate {
 impl Bound {
     fn judge(
         &mut self,
-        loaded: Result<LoadedPass, hallpass::Error>,
+        loaded: Result<PassSnapshot, hallpass::Error>,
         now: OffsetDateTime,
     ) -> Recheck {
         let mut outcome = Recheck::Unchanged;
@@ -270,7 +272,7 @@ impl Bound {
     }
 
     /// Makes `newer` the current pass; a widening diff is reported as waiting.
-    fn apply(&mut self, newer: LoadedPass, diff: &PassDiff) {
+    fn apply(&mut self, newer: PassSnapshot, diff: &PassDiff) {
         self.waiting = (!diff.widens.is_empty()).then(|| Waiting {
             digest: newer.digest.to_string(),
             changes: diff.widens.clone(),
@@ -285,7 +287,7 @@ impl Bound {
 
     fn resume(
         &mut self,
-        loaded: Result<LoadedPass, hallpass::Error>,
+        loaded: Result<PassSnapshot, hallpass::Error>,
         now: OffsetDateTime,
     ) -> Result<(), Refusal> {
         let Some(stop) = &self.stop else {

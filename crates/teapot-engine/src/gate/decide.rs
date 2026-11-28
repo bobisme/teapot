@@ -280,8 +280,8 @@ pub(super) enum State {
 }
 
 pub(super) struct Bound {
-    pub(super) start: Arc<LoadedPass>,
-    pub(super) current: Arc<LoadedPass>,
+    pub(super) start: Arc<super::load::PassSnapshot>,
+    pub(super) current: Arc<super::load::PassSnapshot>,
     /// The digest of the file as last read (valid or not).
     pub(super) seen: Digest,
     pub(super) waiting: Option<Waiting>,
@@ -409,6 +409,7 @@ fn decide_both(
 
 pub(super) struct Inner {
     pub(super) clock: SharedClock,
+    pub(super) broker: Option<crate::enforce::broker::Broker>,
     pub(super) settings: GateSettings,
     pub(super) state: Mutex<State>,
     pub(super) refusals: Mutex<BTreeMap<&'static str, u64>>,
@@ -437,10 +438,16 @@ impl std::fmt::Debug for Gate {
 }
 
 impl Gate {
-    fn with_state(state: State, settings: GateSettings, clock: SharedClock) -> Self {
+    fn with_state(
+        state: State,
+        settings: GateSettings,
+        clock: SharedClock,
+        broker: Option<crate::enforce::broker::Broker>,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 clock,
+                broker,
                 settings,
                 state: Mutex::new(state),
                 refusals: Mutex::new(BTreeMap::new()),
@@ -456,12 +463,21 @@ impl Gate {
     /// A gate with no pass: `unbound`.
     #[must_use]
     pub fn unbound(settings: GateSettings, clock: SharedClock) -> Self {
-        Self::with_state(State::Unbound, settings, clock)
+        Self::with_state(State::Unbound, settings, clock, None)
     }
 
     /// A gate bound to `loaded`, the pass read at start.
     #[must_use]
     pub fn bound(loaded: LoadedPass, settings: GateSettings, clock: SharedClock) -> Self {
+        Self::bound_snapshot(loaded.into(), settings, clock, None)
+    }
+
+    pub(crate) fn bound_snapshot(
+        loaded: super::load::PassSnapshot,
+        settings: GateSettings,
+        clock: SharedClock,
+        broker: Option<crate::enforce::broker::Broker>,
+    ) -> Self {
         let seen = loaded.digest;
         let start = Arc::new(loaded);
         Self::with_state(
@@ -475,6 +491,7 @@ impl Gate {
             }),
             settings,
             clock,
+            broker,
         )
     }
 
@@ -487,13 +504,17 @@ impl Gate {
         settings: GateSettings,
         clock: SharedClock,
     ) -> Self {
-        Self::with_state(State::Failed { path, refusal }, settings, clock)
+        Self::with_state(State::Failed { path, refusal }, settings, clock, None)
     }
 
     /// Counts every refusal in the engine's health counters too. The first
     /// call wins.
     pub fn attach_counters(&self, counters: Arc<Counters>) {
         let _ = self.inner.counters.set(counters);
+    }
+
+    pub(crate) fn broker(&self) -> Option<&crate::enforce::broker::Broker> {
+        self.inner.broker.as_ref()
     }
 
     /// The settings.

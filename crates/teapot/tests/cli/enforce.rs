@@ -156,7 +156,7 @@ fn role_launcher() {
 
 fn launch(dir: &Path, env: &Env, playpen: &Playpen) -> Value {
     let project = ProjectDir::new(dir.join("project"));
-    let pass = dir.join("lab.pass.toml");
+    let pass = dir.join("pass/lab.pass.toml");
     let hosts = Hosts::try_from_pins([("origin.lab.test", vec!["10.99.1.1".parse().expect("ip")])])
         .expect("hosts");
     let exe = std::env::current_exe().expect("exe");
@@ -205,7 +205,7 @@ fn role_engine() {
     let Some(dir) = role() else { return };
     let scenario = std::env::var(SCENARIO_ENV).unwrap_or_default();
     let env = process_env();
-    let pass = dir.join("lab.pass.toml");
+    let pass = dir.join("pass/lab.pass.toml");
     let enforced = Enforced::inside(&env, Some(&pass))
         .expect("enforced")
         .expect("marker set");
@@ -386,8 +386,9 @@ fn write_pass(dir: &Path, valid_until: OffsetDateTime, revoked: bool) {
         "\n[[destination]]\nlabel = \"origin\"\naddress = \"10.99.1.1\"\nprotocol = \"tcp\"\nports = 8080\n\
          \n[[destination]]\nlabel = \"stray\"\naddress = \"10.99.1.2\"\nprotocol = \"tcp\"\nports = 8080\n",
     );
-    let path = dir.join("lab.pass.toml");
+    let path = dir.join("pass/lab.pass.toml");
     // Edited in place, as an owner would: same inode, mode kept.
+    std::fs::create_dir_all(path.parent().expect("pass directory")).expect("pass directory");
     std::fs::write(&path, text).expect("write pass");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
 }
@@ -401,14 +402,16 @@ impl Lab {
     /// Starts one lab run of `scenario` with a pass valid until
     /// `valid_until`.
     fn start(name: &str, scenario: &str, valid_until: OffsetDateTime) -> Self {
-        let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("enforce-lab");
-        std::fs::create_dir_all(&base).expect("mkdir");
         let dir = tempfile::Builder::new()
-            .prefix(&format!("{name}-"))
-            .tempdir_in(&base)
+            .prefix(&format!("teapot-{name}-"))
+            .tempdir()
             .expect("tempdir")
             .keep();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let runtime = dir.join("run");
+        std::fs::create_dir(&runtime).expect("runtime directory");
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod runtime");
         write_pass(&dir, valid_until, false);
         let exe = std::env::current_exe().expect("exe");
         let quote = |args: Vec<OsString>| {
@@ -442,6 +445,7 @@ impl Lab {
             .env(DIR_ENV, &dir)
             .env(SCENARIO_ENV, scenario)
             .env_remove(ENFORCED_ENV)
+            .env("XDG_RUNTIME_DIR", &runtime)
             .env("XDG_DATA_HOME", dir.join("data"))
             .env("XDG_STATE_HOME", dir.join("state"))
             .env("XDG_CONFIG_HOME", dir.join("config"))

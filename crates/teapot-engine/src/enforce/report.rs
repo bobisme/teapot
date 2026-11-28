@@ -12,9 +12,9 @@
 //! # Where the report lives
 //!
 //! playpen creates (and so truncates) its report file when it starts and
-//! fills it when it ends. The launcher therefore points `--report` at
-//! [`RUN_REPORT`] and, once playpen has exited and the file parses, renames
-//! it to [`LAST_REPORT`] (`.teapot/playpen-report.json`). The kept file is
+//! fills it when it ends. The launcher reserves a private report file for
+//! each launch. Once playpen exits and the file parses, the launcher
+//! publishes those bytes atomically to [`LAST_REPORT`]. The kept file is
 //! always a finished run's: the next engine reads its drop count at start
 //! ([`last_drops`], the `pending.playpen_last_drops` health slot) and `teapot
 //! pass show` (bn-2sh) prints its drop list with [`Report::drop_lines`].
@@ -33,9 +33,6 @@ use serde::Deserialize;
 use teapot_store::project::ProjectDir;
 use thiserror::Error;
 
-/// The file playpen writes during a run, inside `.teapot/`.
-pub const RUN_REPORT: &str = "playpen-run.json";
-
 /// The last finished run's report, inside `.teapot/`: what `pass show` and
 /// the health snapshot read.
 pub const LAST_REPORT: &str = "playpen-report.json";
@@ -47,10 +44,21 @@ pub const MAX_REPORT_BYTES: u64 = 1024 * 1024;
 /// At most this many destinations are printed; the rest are counted.
 pub const MAX_DROP_LINES: usize = 64;
 
-/// `.teapot/playpen-run.json` of `project`.
-#[must_use]
-pub fn run_report_path(project: &ProjectDir) -> PathBuf {
-    project.store().join(RUN_REPORT)
+/// Open a regular exchange file without following a link or blocking on a FIFO.
+pub(crate) fn open_regular(path: &Path) -> io::Result<Option<File>> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    let fd = match open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::LOOP) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let file = File::from(fd);
+    Ok(file.metadata()?.is_file().then_some(file))
 }
 
 /// `.teapot/playpen-report.json` of `project`.
@@ -188,26 +196,36 @@ impl Report {
             path: path.to_owned(),
             source,
         };
-        let meta = path.symlink_metadata().map_err(io_err)?;
-        if !meta.file_type().is_file() {
+        let file = open_regular(path).map_err(io_err)?;
+        let Some(file) = file else {
             return Err(ReportError::NotAFile {
                 path: path.to_owned(),
             });
-        }
-        let file = File::open(path).map_err(io_err)?;
+        };
+        Self::read_from(file, path).map(|(report, _)| report)
+    }
+
+    pub(super) fn read_from(
+        file: impl io::Read,
+        path: &Path,
+    ) -> Result<(Self, Vec<u8>), ReportError> {
         let mut text = Vec::new();
         file.take(MAX_REPORT_BYTES + 1)
             .read_to_end(&mut text)
-            .map_err(io_err)?;
+            .map_err(|source| ReportError::Io {
+                path: path.to_owned(),
+                source,
+            })?;
         if text.len() as u64 > MAX_REPORT_BYTES {
             return Err(ReportError::TooLarge {
                 path: path.to_owned(),
             });
         }
-        Self::parse(&text).map_err(|source| ReportError::Parse {
+        let report = Self::parse(&text).map_err(|source| ReportError::Parse {
             path: path.to_owned(),
             source,
-        })
+        })?;
+        Ok((report, text))
     }
 
     /// Packets dropped, when playpen could count them.

@@ -498,19 +498,33 @@ impl CheckTestbed for Testbed {
 const FAKE_PLAYPEN: &str = r#"#!/bin/sh
 case "$1" in
 --version) echo "playpen 0.1.0"; exit 0 ;;
+version) echo '{"capabilities":["pass-broker-v1"],"hallpass_revision":"7c06ea837ab6aa98858dc18e4be1fbaf6f3e85ff"}'; exit 0 ;;
 doctor) echo '{"ok":true,"checks":[{"name":"namespaces","ok":true,"detail":"fine"}]}'; exit 0 ;;
 run)
-  if [ "$2" = "--help" ]; then echo "Usage: playpen run --pass P --only L --host H --expose D --report R --display -- CMD"; exit 0; fi
+  if [ "$2" = "--help" ]; then echo "Usage: playpen run --pass P --host H --expose D --report R --display -- CMD"; exit 0; fi
   shift
   report=""
   while [ $# -gt 0 ]; do
     case "$1" in
+      --pass) pass="$2"; shift 2 ;;
       --report) report="$2"; shift 2 ;;
+      --pass-broker) shift ;;
       --display) echo "--display" >> "$FAKE_BROWSER_LOG/playpen-display"; shift ;;
       --) shift; break ;;
       *) shift 2 ;;
     esac
   done
+  broker_script="${0%/*}/fake_pass_broker.py"
+  export PLAYPEN_PASS_BROKER="${pass%/*}/fake-pass-$$.sock"
+  /usr/bin/python3 "$broker_script" "$PLAYPEN_PASS_BROKER" "$pass" &
+  broker_pid=$!
+  trap 'kill "$broker_pid" 2>/dev/null; wait "$broker_pid" 2>/dev/null' EXIT
+  probe=0
+  while [ ! -S "$PLAYPEN_PASS_BROKER" ] && [ "$probe" -lt 50 ]; do
+    /bin/sleep 0.02
+    probe=$((probe+1))
+  done
+  [ -S "$PLAYPEN_PASS_BROKER" ] || exit 1
   "$@" &
   pid=$!
   trap 'kill -TERM $pid 2>/dev/null' TERM
@@ -564,6 +578,13 @@ exit 0
 "#;
 
 fn install(world: &World, name: &str, text: &str) -> PathBuf {
+    if name == "playpen" {
+        fs::write(
+            world.root().join("bin/fake_pass_broker.py"),
+            include_str!("fake_pass_broker.py"),
+        )
+        .expect("fake broker");
+    }
     let path = world.root().join("bin").join(name);
     fs::write(&path, text).expect("write");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");

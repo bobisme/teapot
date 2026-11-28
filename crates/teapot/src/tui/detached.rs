@@ -1,12 +1,15 @@
 use std::ffi::OsString;
 use std::path::Path;
+use std::time::Instant;
 
-use teapot_api::commands::proxy::{ProxyStartArgs, ProxyStarted, StartState};
 use teapot_api::registry::{CommandError, Confirmation, NoItems};
+use teapot_api::socket::client::deadline_after;
 use teapot_api::socket::discovery::DiscoveryConfig;
 use teapot_core::dirs::Env;
-use teapot_engine::commands::proxy::{self, find_engine};
-use teapot_store::config::{Config, pass::Pass as PassConfig};
+use teapot_engine::commands::proxy::{self, DetachedEngine, find_engine, find_engine_until};
+use teapot_engine::enforce::launcher::{
+    PASS_ACCOUNTING_UNSUPPORTED, PASS_NOT_ENFORCEABLE, no_enforce_command,
+};
 use teapot_store::project::ProjectDir;
 use teapot_tui::app::attach::Endpoint;
 
@@ -14,6 +17,7 @@ use teapot_tui::app::attach::Endpoint;
 pub(super) struct Reached {
     dir: ProjectDir,
     env: Env,
+    reaper: Option<DetachedEngine>,
     pub endpoint: Endpoint,
     pub owned: bool,
     pub cleanup: bool,
@@ -26,37 +30,44 @@ pub(super) enum StopPolicy {
 }
 
 impl Reached {
+    pub fn log_path(&self) -> Option<&str> {
+        self.reaper.as_ref().and_then(DetachedEngine::log_path)
+    }
+
+    pub fn wait_for_launcher(&mut self, deadline: Instant) -> Result<(), CommandError> {
+        self.reaper
+            .take()
+            .map_or(Ok(()), |reaper| reaper.wait(deadline))
+    }
+
     pub fn stop(&mut self, policy: StopPolicy) -> Result<(), CommandError> {
         // One attempt only: a failed or timed-out stop is reported to the caller.
         // Drop must not issue a second stop against a potentially replaced engine.
         self.cleanup = false;
-        let Some(found) = find_engine(&self.dir, &self.env, &DiscoveryConfig::default())? else {
-            self.cleanup = false;
-            return Ok(());
-        };
-        if found.holder.instance != self.endpoint.instance {
-            self.cleanup = false;
-            return Err(CommandError::system(
-                "wrong-engine",
-                "the engine was replaced; the replacement was not stopped",
-            ));
-        }
-        let args = serde_json::json!({
-            "forward_paused": matches!(policy, StopPolicy::ForwardPaused),
-        });
+        let found = find_engine(&self.dir, &self.env, &DiscoveryConfig::default())?;
         let timeout = teapot_api::commands::proxy::DEFAULT_STOP_TIMEOUT_SECS;
         let deadline = proxy::stop_deadline(timeout);
-        let (mut connection, _handle) = self.endpoint.dial()?;
-        let result = connection.call_until(
-            teapot_api::commands::proxy::STOP,
-            &args,
-            Confirmation::None,
-            &mut NoItems,
-            deadline,
-        )?;
-        self.cleanup = false;
-        proxy::finish_stop_until(&self.dir, &found, deadline, timeout, result)?;
-        Ok(())
+        if let Some(found) = found {
+            if found.holder.instance != self.endpoint.instance {
+                return Err(CommandError::system(
+                    "wrong-engine",
+                    "the engine was replaced; the replacement was not stopped",
+                ));
+            }
+            let args = serde_json::json!({
+                "forward_paused": matches!(policy, StopPolicy::ForwardPaused),
+            });
+            let (mut connection, _handle) = self.endpoint.dial()?;
+            let result = connection.call_until(
+                teapot_api::commands::proxy::STOP,
+                &args,
+                Confirmation::None,
+                &mut NoItems,
+                deadline,
+            )?;
+            proxy::finish_stop_until(&self.dir, &found, deadline, timeout, result)?;
+        }
+        self.wait_for_launcher(deadline)
     }
 }
 
@@ -76,54 +87,49 @@ pub(super) fn reach(
     env: &Env,
     enforce: Option<bool>,
     pass: Option<&Path>,
+    cancelled: impl Fn() -> bool,
 ) -> Result<Reached, CommandError> {
-    let mut owned = false;
-    let Some(found) = find_engine(dir, env, &DiscoveryConfig::default())? else {
-        let config = Config::load(&dir.config_path())
-            .map_err(|e| CommandError::usage("config-invalid", e.to_string()))?;
-        let wants_enforce = enforce.unwrap_or_else(|| {
-            config
-                .section::<PassConfig>()
-                .is_ok_and(|p| p.enforce == Some(true))
-        });
-        if wants_enforce || teapot_engine::enforce::shutdown::Enforced::marker(env).is_some() {
+    let deadline = deadline_after(proxy::DETACH_TIMEOUT);
+    let config = DiscoveryConfig::default();
+    let Some(found) = find_engine_until(dir, env, &config, deadline)? else {
+        if teapot_engine::enforce::shutdown::Enforced::marker(env).is_some() {
             return Err(super::not_built());
         }
-        let mut argv: Vec<OsString> = vec![
-            "teapot".into(),
-            "proxy".into(),
-            "start".into(),
-            "--detach".into(),
-            "--no-enforce".into(),
-            "--project".into(),
-            dir.root().into(),
-        ];
+        let mut tui_argv: Vec<OsString> =
+            vec!["teapot".into(), "--project".into(), dir.root().into()];
         if let Some(pass) = pass {
-            argv.push("--pass".into());
-            argv.push(pass.into());
+            tui_argv.push("--pass".into());
+            tui_argv.push(pass.into());
         }
-        let request = proxy::StartRequest {
-            args: ProxyStartArgs {
-                detach: true,
-                pass: pass.map(|p| p.display().to_string()),
-                enforce: Some(false),
-                ..ProxyStartArgs::default()
-            },
-            project: Some(dir.root().to_owned()),
-            argv,
-            env: env.clone().with(proxy::TUI_STARTED_ENV, "1"),
-        };
-        let reply = proxy::start(&request, &mut |_| {})?;
-        let started: ProxyStarted = serde_json::from_value(reply.value).map_err(|e| {
-            CommandError::system(
-                "engine-start-failed",
-                format!("invalid startup response: {e}"),
-            )
+        let mut argv = tui_argv.clone();
+        argv.splice(
+            1..1,
+            ["proxy", "start", "--detach", "--json"].map(OsString::from),
+        );
+        if let Some(enforce) = enforce {
+            argv.push(if enforce { "--enforce" } else { "--no-enforce" }.into());
+        }
+        let (started, reaper) = proxy::start_for_tui(
+            dir,
+            &argv,
+            &env.clone().with(proxy::TUI_STARTED_ENV, "1"),
+            deadline,
+            cancelled,
+        )
+        .map_err(|error| {
+            if matches!(
+                error.reason(),
+                PASS_NOT_ENFORCEABLE | PASS_ACCOUNTING_UNSUPPORTED
+            ) {
+                error.with_fix(no_enforce_command(&tui_argv, dir.root()))
+            } else {
+                error
+            }
         })?;
         let info = started.engine.ok_or_else(|| {
             CommandError::system("engine-start-failed", "startup did not identify the engine")
         })?;
-        owned = started.state == StartState::Running;
+        let owned = reaper.is_some();
         let endpoint = Endpoint {
             socket: info.control_socket.into(),
             project: super::key_of(&info.project_id)?,
@@ -132,11 +138,12 @@ pub(super) fn reach(
         let reached = Reached {
             dir: dir.clone(),
             env: env.clone(),
+            reaper,
             endpoint,
             owned,
             cleanup: owned,
         };
-        let found = find_engine(dir, env, &DiscoveryConfig::default())?.ok_or_else(|| {
+        let found = find_engine_until(dir, env, &config, deadline)?.ok_or_else(|| {
             CommandError::system("engine-unreachable", "the engine stopped during startup")
         })?;
         if found.holder.instance != info.instance || found.holder.pid != info.pid {
@@ -155,9 +162,10 @@ pub(super) fn reach(
     Ok(Reached {
         dir: dir.clone(),
         env: env.clone(),
+        reaper: None,
         endpoint,
-        owned,
-        cleanup: owned,
+        owned: false,
+        cleanup: false,
     })
 }
 
@@ -191,6 +199,7 @@ mod tests {
         let mut attempted = Reached {
             dir,
             env,
+            reaper: None,
             endpoint: Endpoint {
                 instance: "different-instance".to_owned(),
                 ..engine.endpoint.clone()

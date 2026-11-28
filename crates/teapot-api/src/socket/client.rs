@@ -171,6 +171,45 @@ impl Connection {
         Self::handshake(stream, path, hello, config)
     }
 
+    /// Connects and handshakes within the remaining startup time.
+    ///
+    /// # Errors
+    /// As [`Self::connect`], including a full listen backlog.
+    pub fn connect_until(
+        path: &Path,
+        hello: &Hello,
+        config: &ClientConfig,
+        deadline: Instant,
+    ) -> Result<Self, ClientError> {
+        use rustix::net::{
+            AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with,
+        };
+
+        let make_socket = || -> io::Result<UnixStream> {
+            let address = SocketAddrUnix::new(path)?;
+            #[cfg(target_vendor = "apple")]
+            let flags = SocketFlags::empty();
+            #[cfg(not(target_vendor = "apple"))]
+            let flags = SocketFlags::NONBLOCK | SocketFlags::CLOEXEC;
+            let socket = socket_with(AddressFamily::UNIX, SocketType::STREAM, flags, None)?;
+            let stream = UnixStream::from(socket);
+            #[cfg(target_vendor = "apple")]
+            {
+                rustix::io::fcntl_setfd(&stream, rustix::io::FdFlags::CLOEXEC)?;
+                stream.set_nonblocking(true)?;
+            }
+            connect(&stream, &address)?;
+            stream.set_nonblocking(false)?;
+            Ok(stream)
+        };
+        let stream = make_socket().map_err(|source| ClientError::Connect {
+            path: path.to_owned(),
+            source,
+        })?;
+        let deadline = deadline.min(deadline_after(config.handshake_timeout));
+        Self::handshake_impl(stream, path, hello, config, Some(deadline))
+    }
+
     /// Does the handshake on a connected stream.
     ///
     /// # Errors
@@ -182,6 +221,17 @@ impl Connection {
         hello: &Hello,
         config: &ClientConfig,
     ) -> Result<Self, ClientError> {
+        Self::handshake_impl(stream, path, hello, config, None)
+    }
+
+    fn handshake_impl(
+        stream: UnixStream,
+        path: &Path,
+        hello: &Hello,
+        config: &ClientConfig,
+        deadline: Option<Instant>,
+    ) -> Result<Self, ClientError> {
+        let handshake_timeout = deadline.map_or(config.handshake_timeout, remaining_until);
         stream.set_write_timeout(Some(nonzero(config.write_timeout)))?;
         stream.set_read_timeout(Some(nonzero(config.handshake_timeout)))?;
         let mut conn = Self {
@@ -196,18 +246,18 @@ impl Connection {
             },
             next_id: 1,
             broken: false,
-            deadline: None,
+            deadline,
             max_frame_bytes: 0,
         };
         let busy = |e: ClientError| match e {
             ClientError::Io(e) if is_timeout(&e) => ClientError::Busy {
                 path: path.to_owned(),
-                waited: config.handshake_timeout,
+                waited: handshake_timeout,
             },
             other => other,
         };
         let frame = encode(&ClientFrame::Hello(hello.clone()), MAX_CLIENT_FRAME)?;
-        conn.stream.write_all(&frame).map_err(|e| busy(e.into()))?;
+        conn.write_frame(&frame).map_err(|e| busy(e.into()))?;
         match conn.read().map_err(busy)? {
             ServerFrame::Welcome(welcome) => conn.welcome = welcome,
             ServerFrame::Error { exit, body, .. } => {
@@ -220,6 +270,9 @@ impl Connection {
                 )));
             }
         }
+        conn.deadline = None;
+        conn.stream
+            .set_write_timeout(Some(nonzero(config.write_timeout)))?;
         conn.stream
             .set_read_timeout(config.request_timeout.map(nonzero))?;
         Ok(conn)
@@ -309,6 +362,31 @@ impl Connection {
         items: &mut dyn ItemSink,
         deadline: Instant,
     ) -> Result<Envelope, CommandError> {
+        self.call_bounded(command, args, confirmation, items, deadline)
+            .map_err(|error| {
+                if Instant::now() >= deadline {
+                    CommandError::system(
+                        "engine-stop-timeout",
+                        "the stop deadline elapsed while waiting for the engine",
+                    )
+                } else {
+                    error
+                }
+            })
+    }
+
+    /// Runs a call within an absolute deadline and returns the command or transport error.
+    ///
+    /// # Errors
+    /// Returns a command or transport failure, including a deadline expiry.
+    pub fn call_bounded(
+        &mut self,
+        command: &str,
+        args: &Value,
+        confirmation: Confirmation,
+        items: &mut dyn ItemSink,
+        deadline: Instant,
+    ) -> Result<Envelope, CommandError> {
         let old_read = self.stream.read_timeout().map_err(ClientError::from)?;
         let old_write = self.stream.write_timeout().map_err(ClientError::from)?;
         self.deadline = Some(deadline);
@@ -320,12 +398,6 @@ impl Connection {
         self.stream
             .set_write_timeout(old_write)
             .map_err(ClientError::from)?;
-        if result.is_err() && Instant::now() >= deadline {
-            return Err(CommandError::system(
-                "engine-stop-timeout",
-                "the stop deadline elapsed while waiting for the engine",
-            ));
-        }
         result
     }
 
@@ -360,16 +432,8 @@ impl Connection {
             confirmation,
         });
         let frame = encode(&request, MAX_CLIENT_FRAME)?;
-        let mut written = 0;
-        while written < frame.len() {
-            self.apply_deadline()?;
-            match self.stream.write(&frame[written..]) {
-                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
-                Ok(n) => written += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(self.closed_by_engine(e)),
-            }
-        }
+        self.write_frame(&frame)
+            .map_err(|e| self.closed_by_engine(e))?;
         let mut dropped = 0u64;
         loop {
             match self.read()? {
@@ -407,6 +471,19 @@ impl Connection {
                 }
             }
         }
+    }
+
+    fn write_frame(&mut self, mut frame: &[u8]) -> io::Result<()> {
+        while !frame.is_empty() {
+            self.apply_deadline()?;
+            match self.stream.write(frame) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => frame = &frame[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     /// A write failed because the engine closed the connection. If the engine
@@ -482,4 +559,64 @@ fn is_timeout(e: &io::Error) -> bool {
 /// std refuses a zero timeout.
 fn nonzero(d: Duration) -> Duration {
     d.max(Duration::from_millis(1))
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+    use crate::registry::{ClientKind, NoItems};
+    use std::os::unix::net::UnixListener;
+    use std::sync::mpsc;
+
+    #[test]
+    fn startup_handshake_cannot_spend_the_rest_of_its_default_timeout() {
+        let dir = tempfile::tempdir().expect("socket directory");
+        let path = dir.path().join("socket");
+        let _listener = UnixListener::bind(&path).expect("listen without answering");
+        let started = Instant::now();
+        let deadline = deadline_after(Duration::from_millis(75));
+        let hello = Hello::new(ClientKind::Tui, None);
+        let error = Connection::connect_until(&path, &hello, &ClientConfig::default(), deadline)
+            .expect_err("welcome stalled");
+        assert!(matches!(error, ClientError::Busy { .. }), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_stalled_status_call_uses_the_existing_startup_deadline() {
+        let dir = tempfile::tempdir().expect("socket directory");
+        let path = dir.path().join("socket");
+        let listener = UnixListener::bind(&path).expect("listen");
+        let (done, finished) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().expect("accept");
+            let welcome = ServerFrame::Welcome(Welcome {
+                protocol: super::super::protocol::PROTOCOL_VERSION,
+                build: String::new(),
+                project: "test".to_owned(),
+                instance: "fixture".to_owned(),
+                pid: std::process::id(),
+            });
+            let frame = encode(&welcome, MAX_SERVER_FRAME).expect("welcome");
+            peer.write_all(&frame).expect("send welcome");
+            let _ = finished.recv_timeout(Duration::from_secs(3));
+        });
+        let hello = Hello::new(ClientKind::Tui, None);
+        let deadline = deadline_after(Duration::from_millis(500));
+        let mut conn = Connection::connect_until(&path, &hello, &ClientConfig::default(), deadline)
+            .expect("handshake");
+        let started = Instant::now();
+        let err = conn
+            .call_bounded(
+                "proxy.status",
+                &serde_json::json!({}),
+                Confirmation::None,
+                &mut NoItems,
+                deadline,
+            )
+            .expect_err("status stalled");
+        assert!(started.elapsed() < Duration::from_secs(2), "{err}");
+        done.send(()).expect("release peer");
+        server.join().expect("peer");
+    }
 }

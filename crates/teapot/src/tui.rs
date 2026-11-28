@@ -19,12 +19,11 @@
 //!    engine continues in its own process. A lost terminal (SIGHUP) leaves
 //!    it running without a question.
 //!
-//! Under enforcement (plan 9.5) the supported way is the second one the
-//! plan names: `teapot proxy start --enforce --detach`, then `teapot`
-//! attaches from outside through the exposed socket. `teapot --enforce`
-//! (engine and TUI together inside the sandbox) is not built: with no engine
-//! running it is refused with that fix, and so is an automatic start of a
-//! project whose config asks for enforcement.
+//! An automatic start uses the same enforcement rules as
+//! `teapot proxy start --detach` (plan 9.5). With playpen available and a pass
+//! attached, the engine runs in playpen and the TUI attaches from outside
+//! through the exposed socket. `--enforce` requires playpen, and
+//! `--no-enforce` starts the engine without playpen.
 
 mod bootstrap;
 mod detached;
@@ -432,13 +431,18 @@ fn run_inner(
     let printed_project = crate::printed::project_flag(args.project.as_deref(), &cwd, env);
     let buffer = LogBuffer::new(log_sink::DEFAULT_CAPACITY);
     watch_signals(answer)?;
-    let mut reached = bootstrap::run(
+    let mut reached = match bootstrap::run(
         dir.clone(),
         env.clone(),
         args.enforce,
         args.pass.clone(),
         answer.clone(),
-    )?;
+    ) {
+        Err(error) if answer.terminated() && error.reason() == "engine-start-cancelled" => {
+            return Ok(());
+        }
+        result => result?,
+    };
     if answer.terminated() {
         return stop_owned(&mut reached);
     }
@@ -447,18 +451,7 @@ fn run_inner(
         return Ok(());
     }
     let _ = log_sink::install_buffer_only(&buffer, render_backend::Level::Info);
-    if reached.owned
-        && let Ok(status) = reached.endpoint.call(
-            "proxy.status",
-            &serde_json::json!({}),
-            Confirmation::None,
-            &mut NoItems,
-        )
-        && let Some(path) = status
-            .value
-            .pointer("/health/log/file/path")
-            .and_then(serde_json::Value::as_str)
-    {
+    if let Some(path) = reached.log_path() {
         buffer.push(
             render_backend::Level::Info,
             "teapot::tui",
@@ -553,6 +546,11 @@ fn run_inner(
             say_paused_stay(&reached.endpoint, stderr);
         } else if !signalled && answer.choice() == Some(Choice::Gone) {
             let _ = writeln!(stderr, "teapot: {ENGINE_HAD_STOPPED}");
+            let timeout = teapot_api::commands::proxy::DEFAULT_STOP_TIMEOUT_SECS;
+            return finish(
+                shown,
+                reached.wait_for_launcher(teapot_engine::commands::proxy::stop_deadline(timeout)),
+            );
         }
         return finish(shown, Ok(()));
     }

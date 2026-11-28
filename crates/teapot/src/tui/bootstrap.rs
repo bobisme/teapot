@@ -48,7 +48,10 @@ impl Model for Bootstrap {
                     let result = Arc::clone(&self.result);
                     let signals = self.signals.clone();
                     return Cmd::task(move || {
-                        let mut reached = detached::reach(&dir, &env, enforce, pass.as_deref());
+                        let mut reached =
+                            detached::reach(&dir, &env, enforce, pass.as_deref(), || {
+                                signals.terminated()
+                            });
                         if signals.lost()
                             && !signals.terminated()
                             && let Ok(engine) = &mut reached

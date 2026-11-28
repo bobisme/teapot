@@ -79,10 +79,14 @@ clearance-bound flows are ineligible for exact stored replay.
   [hallpass](https://github.com/bobisme/hallpass) pass: the addresses, the time
   window and the request ceilings the owner approved. Everything teapot
   originates is checked against it. Without a pass teapot says it is unbound.
-- **Enforcement.** On Linux, an enforceable attached pass runs the engine under
-  [playpen](https://github.com/bobisme/playpen), which restricts network access
-  for the engine, browser and child commands. Loopback passes cannot be enforced;
-  `--no-enforce` opts out. Check the reported enforcement state.
+- **Enforcement.** On Linux, starting the TUI with an enforceable attached pass
+  starts a detached engine under Playpen when an engine is absent. Playpen
+  restricts network access and runs pass accounting on the host. Teapot checks
+  for `pass-broker-v1` and the Hallpass revision it bundles before starting.
+  Keep the pass in a separate directory that does not contain the project or
+  the working directory. Loopback passes require `--no-enforce`. Check the
+  reported enforcement state.
+  [Playpen](https://github.com/bobisme/playpen)
 - **Stop.** `teapot stop` halts every job and all traffic teapot originates.
 - **Credentials.** Session credentials stay in the project database. Macro
   files, command output, logs and the audit log carry names and sizes, not

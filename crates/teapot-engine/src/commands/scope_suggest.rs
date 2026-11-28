@@ -82,7 +82,7 @@ fn suggest<C: SuggestCtx>(
     }
     let reader = open_reader(ctx)?;
     let traffic = reader.origin_traffic().map_err(query_error)?;
-    let loaded: Option<Arc<hallpass::LoadedPass>> = pass_in_use(ctx)?;
+    let loaded: Option<Arc<crate::gate::load::PassSnapshot>> = pass_in_use(ctx)?;
     let pass = loaded.as_deref().map(|l| &l.pass);
     let names = pass.map_or_default(pass_names);
     let ranking = rank(&seen(&traffic, names), &scope_in_force(ctx));

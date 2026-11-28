@@ -798,6 +798,9 @@ fn pass_line(gate: &Gate) -> String {
 /// The engine could not start, or failed while running.
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
+    /// The Playpen broker could not provide the authoritative pass.
+    #[error("cannot load the Playpen broker pass: {0}")]
+    PassBroker(hallpass::Error),
     /// The intercept stop controller could not be bound.
     #[error("cannot bind the intercept stop controller")]
     StopBinding,
@@ -999,11 +1002,14 @@ pub fn run(
     let policy_enforce = policy.enforce;
     let pass_location =
         gate::load::locate(policy.pass.as_deref(), &env, &pass_config, project.root());
-    let gate = gate::load::open(
-        pass_location.as_ref(),
-        GateSettings::from_config(&pass_config, policy_enforce),
-        clock.clone(),
-    );
+    let settings = GateSettings::from_config(&pass_config, policy_enforce);
+    let gate = if let Some(enforced) = &enforced {
+        enforced
+            .pass_gate(settings, clock.clone())
+            .map_err(EngineError::PassBroker)?
+    } else {
+        gate::load::open(pass_location.as_ref(), settings, clock.clone())
+    };
     let policy_lock = PolicyLock::at_start(&policy, pass_location.as_ref(), &pass_config);
 
     // 2. Runtime, refusing the fallback reactor.

@@ -28,8 +28,8 @@ tracing.workspace = true
 # bn-hnd4: the audit row of `lua eval` holds the SHA-256 of the code.
 sha2.workspace = true
 # bn-2rt: the engine's own uid for the socket's ownership and peer checks
-# (safe `getuid`).
-rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] }
+# (safe `getuid`), and nonblocking Unix connect for startup deadlines.
+rustix = { version = "1.1.6", default-features = false, features = ["std", "process", "net"] }
 
 [dev-dependencies]
 insta.workspace = true

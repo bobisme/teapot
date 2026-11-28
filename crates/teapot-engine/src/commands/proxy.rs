@@ -39,14 +39,15 @@ use std::fs::File;
 use std::future::{Future, poll_fn, ready};
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
-use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, FileExt as _, OpenOptionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
-use std::process::{Child, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use asupersync::Cx;
 use asupersync::signal::ShutdownReceiver;
@@ -63,9 +64,11 @@ use teapot_api::registry::{
     CommandInfo, Confirmation, Destructive, Envelope, ErrorClass, Exit, Handler, Items, NoArgs,
     NoItems, Reply, StreamHandler,
 };
-use teapot_api::socket::client::Connection;
+use teapot_api::socket::client::{Connection, deadline_after, remaining_until};
 use teapot_api::socket::dir::{ProjectKey, SocketPaths};
-use teapot_api::socket::discovery::{Discovered, DiscoveryConfig, LockHolder, discover};
+use teapot_api::socket::discovery::{
+    Discovered, DiscoveryConfig, LockHolder, discover, discover_until,
+};
 use teapot_api::socket::protocol::BUILD_VERSION;
 use teapot_core::dirs::{self, Env};
 use teapot_core::mode::Mode;
@@ -87,7 +90,7 @@ use time::format_description::well_known::Rfc3339;
 use super::Offline;
 use super::projects::{EngineAudit, located};
 use crate::capture::bus::{EngineEvent, EventBus};
-use crate::clock::{SharedClock, SystemClock};
+use crate::clock::SystemClock;
 use crate::enforce::launcher::{
     self, Choice, Decision, Launch, LaunchSpec, SystemProbe, Unenforced,
 };
@@ -102,6 +105,9 @@ pub const DETACHED_ENV: &str = "TEAPOT_DETACHED";
 
 /// Internal marker propagated by a TUI-started detached engine.
 pub const TUI_STARTED_ENV: &str = "TEAPOT_STARTED_BY_TUI";
+
+/// The innermost child reports its instance through this launch's stderr.
+const TUI_START_RECEIPT: &str = "teapot: TUI engine instance ";
 
 /// How long `--detach` waits for the background engine to answer. A hang
 /// guard: start-up takes well under a second.
@@ -691,8 +697,13 @@ fn lock_unreadable(e: &LockError) -> CommandError {
 /// The project ID of a project whose engine runs, read from its database.
 /// While the engine is still creating or migrating it, the read fails;
 /// `None` then.
-fn project_key(dir: &ProjectDir) -> Option<ProjectKey> {
-    let conn = open::open_read(dir).ok()?;
+fn project_key(dir: &ProjectDir, bounded: bool) -> Option<ProjectKey> {
+    let conn = if bounded {
+        open::open_read_now(dir)
+    } else {
+        open::open_read(dir)
+    }
+    .ok()?;
     let id = open::project_id(&conn).ok()?;
     ProjectKey::parse(&id.to_string()).ok()
 }
@@ -717,17 +728,40 @@ pub fn find_engine(
     env: &Env,
     config: &DiscoveryConfig,
 ) -> Result<Option<FoundEngine>, CommandError> {
+    find_engine_inner(dir, env, config, None)
+}
+
+/// Discover the engine without spending more than the remaining startup time.
+///
+/// # Errors
+/// As [`find_engine`], including when the deadline elapsed.
+pub fn find_engine_until(
+    dir: &ProjectDir,
+    env: &Env,
+    config: &DiscoveryConfig,
+    deadline: Instant,
+) -> Result<Option<FoundEngine>, CommandError> {
+    find_engine_inner(dir, env, config, Some(deadline))
+}
+
+fn find_engine_inner(
+    dir: &ProjectDir,
+    env: &Env,
+    config: &DiscoveryConfig,
+    deadline: Option<Instant>,
+) -> Result<Option<FoundEngine>, CommandError> {
     let lock_path = dir.lock_path();
-    let clock = SystemClock::shared();
-    let began = clock.monotonic();
+    let retry_until = deadline_after(config.start_grace);
+    let retry_until = deadline.map_or(retry_until, |bound| bound.min(retry_until));
     let key = loop {
         let Some(holder) = EngineLock::holder(&lock_path).map_err(|e| lock_unreadable(&e))? else {
             return Ok(None);
         };
-        if let Some(key) = project_key(dir) {
+        if let Some(key) = project_key(dir, deadline.is_some()) {
             break key;
         }
-        if clock.monotonic().saturating_sub(began) >= config.start_grace {
+        let remaining = remaining_until(retry_until);
+        if remaining.is_zero() {
             return Err(CommandError::system(
                 "engine-unreachable",
                 format!(
@@ -737,7 +771,7 @@ pub fn find_engine(
             )
             .with_fix("teapot proxy status"));
         }
-        std::thread::sleep(config.retry);
+        std::thread::sleep(config.retry.min(remaining));
     };
     let runtime = dirs::runtime_dir(env).map_err(|e| {
         CommandError::system("runtime-dir-unknown", e.to_string())
@@ -752,7 +786,11 @@ pub fn find_engine(
             })
         })
     };
-    match discover(&paths, &key, ClientKind::Cli, probe, config)? {
+    let discovered = deadline.map_or_else(
+        || discover(&paths, &key, ClientKind::Cli, probe, config),
+        |until| discover_until(&paths, &key, ClientKind::Cli, probe, config, until),
+    )?;
+    match discovered {
         Discovered::NotRunning { .. } => Ok(None),
         Discovered::Running(connection) => {
             let welcome = connection.welcome();
@@ -843,9 +881,8 @@ pub fn finish_stop_until(
             ),
         )
         .with_fix(format!(
-            "teapot proxy stop --timeout {}, or kill -TERM {}",
-            timeout.saturating_mul(2).max(1),
-            found.holder.pid
+            "teapot proxy stop --timeout {}",
+            timeout.saturating_mul(2).max(1)
         )));
     }
     if let Value::Object(map) = &mut envelope.value {
@@ -894,6 +931,21 @@ fn envelope(reply: Reply<ProxyStarted>) -> Result<Envelope, CommandError> {
     })
 }
 
+/// Starts a background engine for the TUI and returns its reaper if owned.
+///
+/// # Errors
+/// As [`start`].
+pub fn start_for_tui(
+    dir: &ProjectDir,
+    argv: &[OsString],
+    env: &Env,
+    deadline: Instant,
+    cancelled: impl Fn() -> bool,
+) -> Result<(ProxyStarted, Option<DetachedEngine>), CommandError> {
+    let (reply, reaper) = detach(dir, argv, env, deadline, &cancelled)?;
+    Ok((reply.value, reaper))
+}
+
 /// Runs `proxy start` when no engine runs for the project (see the module
 /// docs). `emit` receives the engine once it accepts (foreground only).
 ///
@@ -938,12 +990,16 @@ pub fn start(
     let detached_child = env.get(DETACHED_ENV).is_some();
     if args.detach && !detached_child {
         refuse_unenforceable(&dir, &here, request)?;
-        return detach(&dir, argv, env).and_then(envelope);
+        let deadline = deadline_after(DETACH_TIMEOUT);
+        let (reply, _) = detach(&dir, argv, env, deadline, &|| false)?;
+        return envelope(reply);
     }
     let result = start_in(&dir, &here, listen, request, emit);
-    if Enforced::marker(env).is_some() {
+    if Enforced::marker(env).is_some()
+        && let Some(path) = env.get(launcher::ENGINE_RESULT_ENV).map(Path::new)
+    {
         // Under playpen: the launcher prints the one final envelope.
-        write_inner_result(&dir, &result);
+        write_inner_result(&dir, path, &result);
     }
     result
 }
@@ -1175,6 +1231,7 @@ fn run_here(
     });
     let mut info = None;
     let stopped = engine::run(options, |started| {
+        let from_tui = env.get(TUI_STARTED_ENV).is_some();
         let shown = engine_info(&started.engine);
         for line in started.summary() {
             stderr_line(&line);
@@ -1182,12 +1239,16 @@ fn run_here(
         audit_start(
             started,
             args,
-            if env.get(TUI_STARTED_ENV).is_some() {
+            if from_tui {
                 ClientKind::Tui
             } else {
                 ClientKind::Cli
             },
         );
+        if from_tui {
+            let receipt = format!("{TUI_START_RECEIPT}{}\n", started.instance);
+            let _ = std::io::stderr().write_all(receipt.as_bytes());
+        }
         emit(&shown);
         info = Some(shown);
     })
@@ -1240,27 +1301,31 @@ fn own_command(argv: &[OsString]) -> Result<Vec<OsString>, CommandError> {
         .collect())
 }
 
-/// Where the engine under playpen leaves its result for the launcher, next
-/// to playpen's report: the launcher alone prints the final envelope.
-pub const INNER_RESULT: &str = "engine-result.json";
-
 /// The largest inner result the launcher reads.
 const MAX_INNER_RESULT: u64 = 1024 * 1024;
 
-/// [`INNER_RESULT`] in the project's store.
-#[must_use]
-pub fn inner_result_path(dir: &ProjectDir) -> PathBuf {
-    dir.store().join(INNER_RESULT)
-}
-
 /// The inner engine's result, as its envelope body, for the launcher.
-fn write_inner_result(dir: &ProjectDir, result: &Result<Envelope, CommandError>) {
+fn write_inner_result(dir: &ProjectDir, path: &Path, result: &Result<Envelope, CommandError>) {
+    let Some(parent) = path.parent() else { return };
+    if parent.parent() != Some(dir.store())
+        || !parent
+            .file_name()
+            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"playpen-"))
+        || path.file_name().is_none_or(|name| name != "result.json")
+    {
+        return;
+    }
     let body = match result {
         Ok(envelope) => envelope.to_value(),
         Err(e) => e.to_envelope().to_value(),
     };
-    let path = inner_result_path(dir);
-    if let Err(e) = std::fs::write(&path, body.to_string()) {
+    let write = || -> std::io::Result<()> {
+        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer(staged.as_file_mut(), &body)?;
+        staged.persist_noclobber(path)?;
+        Ok(())
+    };
+    if let Err(e) = write() {
         stderr_line(&format!(
             "teapot: cannot leave the engine's result in {}: {e}",
             path.display()
@@ -1268,14 +1333,17 @@ fn write_inner_result(dir: &ProjectDir, result: &Result<Envelope, CommandError>)
     }
 }
 
-/// The inner engine's result, once read (and removed); `None` when it left
-/// none or it does not parse.
-fn take_inner_result(dir: &ProjectDir) -> Option<Result<Envelope, CommandError>> {
-    let path = inner_result_path(dir);
+/// The inner engine's result, or `None` if it left no usable result.
+fn read_inner_result(path: &Path) -> Option<Result<Envelope, CommandError>> {
     let mut text = String::new();
-    let read = File::open(&path).and_then(|f| f.take(MAX_INNER_RESULT).read_to_string(&mut text));
-    let _ = std::fs::remove_file(&path);
-    read.ok()?;
+    crate::enforce::report::open_regular(path)
+        .ok()??
+        .take(MAX_INNER_RESULT + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.len() as u64 > MAX_INNER_RESULT {
+        return None;
+    }
     let envelope = Envelope::from_value(serde_json::from_str(&text).ok()?).ok()?;
     Some(CommandError::from_envelope(&envelope).map_or(Ok(envelope), Err))
 }
@@ -1311,7 +1379,7 @@ fn with_launcher_lines(
 /// Runs the engine under playpen: this binary's same command line inside
 /// the sandbox, where it finds the marker and runs the engine itself. This
 /// process does not open the store. The engine inside prints its stream
-/// item and leaves its result in [`INNER_RESULT`]; this process prints the
+/// item and leaves its result in a private launch file; this process prints the
 /// one final envelope, the engine's result with the launcher's lines.
 fn run_enforced(
     dir: &ProjectDir,
@@ -1340,13 +1408,10 @@ fn run_enforced(
     for note in launch.notes() {
         stderr_line(&format!("teapot: {note}"));
     }
-    // A result left by an earlier run that died is not this run's.
-    let _ = std::fs::remove_file(inner_result_path(dir));
-    let finished = launch.run()?;
+    let (finished, inner) = launch.run_and_read(read_inner_result)?;
     for line in &finished.lines {
         stderr_line(&format!("teapot: {line}"));
     }
-    let inner = take_inner_result(dir);
     if finished.exit != Exit::Success {
         // The owner's stop (from playpen's report) names the reason best;
         // otherwise the engine's own error does.
@@ -1398,29 +1463,91 @@ fn detach_stderr(env: &Env) -> Result<(PathBuf, File), CommandError> {
         .mode(0o700)
         .create(&logs)
         .map_err(|e| fail(&e))?;
-    let path = logs.join(format!("detach-{}.stderr", std::process::id()));
-    let file = File::create(&path).map_err(|e| fail(&e))?;
+    let nonce = getrandom::u64().map_err(|e| fail(&e))?;
+    let path = logs.join(format!("detach-{}-{nonce:016x}.stderr", std::process::id()));
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| fail(&e))?;
     Ok((path, file))
 }
 
-/// bn-24i0: the upstream-proxy start refusal a detached engine printed as
-/// its last JSON line, if that is what stopped it.
-fn upstream_refusal(tail: &str) -> Option<CommandError> {
+/// The startup error the detached engine printed in JSON mode. TUI starts
+/// request JSON; ordinary detached starts forward upstream-proxy errors.
+fn startup_error(tail: &str, tui: bool) -> Option<CommandError> {
     let line = tail.lines().rev().find(|l| l.starts_with('{'))?;
     let envelope = Envelope::from_value(serde_json::from_str(line).ok()?).ok()?;
-    CommandError::from_envelope(&envelope).filter(|e| e.reason().starts_with("upstream-proxy-"))
+    CommandError::from_envelope(&envelope)
+        .filter(|e| tui || e.reason().starts_with("upstream-proxy-"))
 }
 
-fn tail_of(path: &Path) -> String {
-    let mut text = String::new();
-    if let Ok(file) = File::open(path) {
-        let len = file.metadata().map_or(0, |m| m.len());
-        let mut file = file;
-        let skip = len.saturating_sub(STDERR_TAIL);
-        let _ = std::io::copy(&mut (&mut file).take(skip), &mut std::io::sink());
-        let _ = file.take(STDERR_TAIL).read_to_string(&mut text);
+fn tail_of(file: &File) -> String {
+    let len = file.metadata().map_or(0, |m| m.len());
+    let count = len.min(STDERR_TAIL);
+    let mut bytes = vec![0; usize::try_from(count).unwrap_or_default()];
+    if file.read_exact_at(&mut bytes, len - count).is_err() {
+        return String::new();
     }
-    text.trim().to_owned()
+    String::from_utf8_lossy(&bytes).trim().to_owned()
+}
+
+/// The reaper for a TUI-owned background engine.
+pub struct DetachedEngine {
+    exited: Receiver<std::io::Result<ExitStatus>>,
+    stderr: File,
+    log_path: Option<String>,
+}
+
+impl DetachedEngine {
+    /// Where the engine reported that it writes its own log.
+    #[must_use]
+    pub fn log_path(&self) -> Option<&str> {
+        self.log_path.as_deref()
+    }
+
+    /// Wait for the launcher process to exit after the engine stops.
+    ///
+    /// # Errors
+    /// The launcher exited unsuccessfully or was not reaped by the deadline.
+    pub fn wait(&self, deadline: Instant) -> Result<(), CommandError> {
+        let timeout = teapot_api::socket::client::remaining_until(deadline);
+        match self.exited.recv_timeout(timeout) {
+            Ok(Ok(status)) if status.success() => Ok(()),
+            Ok(Ok(status)) => {
+                let tail = tail_of(&self.stderr);
+                let detail = startup_error(&tail, true)
+                    .map(|error| error.message().to_owned())
+                    .or_else(|| tail.lines().next_back().map(str::to_owned));
+                let mut message = format!("the background engine launcher exited with {status}");
+                if let Some(detail) = detail {
+                    message.push_str(": ");
+                    message.push_str(&detail);
+                }
+                let class = status
+                    .code()
+                    .and_then(|code| u8::try_from(code).ok())
+                    .and_then(Exit::from_code)
+                    .map_or(ErrorClass::System, class_of);
+                let error = CommandError::new(class, "engine-launcher-failed", message);
+                if tail.is_empty() {
+                    Err(error)
+                } else {
+                    Err(error.with_advice(Advice::new(AdviceLevel::Info, "launcher-stderr", tail)))
+                }
+            }
+            Ok(Err(error)) => Err(CommandError::system(
+                "engine-reap-failed",
+                error.to_string(),
+            )),
+            Err(_) => Err(CommandError::system(
+                "engine-reap-failed",
+                "the background engine launcher did not finish before the stop deadline",
+            )),
+        }
+    }
 }
 
 /// `--detach`: starts this binary's same command line in the background and
@@ -1429,11 +1556,20 @@ fn detach(
     dir: &ProjectDir,
     argv: &[OsString],
     env: &Env,
-) -> Result<Reply<ProxyStarted>, CommandError> {
+    deadline: Instant,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(Reply<ProxyStarted>, Option<DetachedEngine>), CommandError> {
     let command = own_command(argv)?;
     let (stderr_path, stderr) = detach_stderr(env)?;
+    let diagnostics = stderr.try_clone().map_err(|error| {
+        CommandError::system(
+            "detach-failed",
+            format!("cannot read the startup log: {error}"),
+        )
+    })?;
     let mut process = std::process::Command::new(&command[0]);
-    if env.get(TUI_STARTED_ENV).is_some() {
+    let tui = env.get(TUI_STARTED_ENV).is_some();
+    if tui {
         process.env(TUI_STARTED_ENV, "1");
     } else {
         process.env_remove(TUI_STARTED_ENV);
@@ -1453,25 +1589,37 @@ fn detach(
                 format!("cannot start the background engine: {e}"),
             )
         })?;
-    let result = wait_up(dir, env, &mut child, &stderr_path);
-    if env.get(TUI_STARTED_ENV).is_some()
+    let result = wait_up(
+        &mut child,
+        LaunchWatch {
+            dir,
+            env,
+            stderr_path: &stderr_path,
+            stderr: &diagnostics,
+            tui,
+            deadline,
+            cancelled,
+        },
+    );
+    if tui
         && result
             .as_ref()
-            .is_ok_and(|reply| reply.value.state == StartState::Running)
+            .is_ok_and(|ready| ready.reply.value.state == StartState::Running)
     {
         // The TUI can stay open after an external stop. Reap its child while
         // it is alive; process exit naturally reparents the engine on detach.
         let child = std::sync::Arc::new(Mutex::new(child));
         let reaper = std::sync::Arc::clone(&child);
+        let (done, exited) = mpsc::channel();
         if let Err(error) = std::thread::Builder::new()
             .name("teapot-engine-reaper".into())
             .spawn(move || {
-                let _ = reaper.lock().unwrap_or_else(PoisonError::into_inner).wait();
+                let waited = reaper.lock().unwrap_or_else(PoisonError::into_inner).wait();
+                let _ = done.send(waited);
             })
         {
             let mut child = child.lock().unwrap_or_else(PoisonError::into_inner);
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_tui_child(&mut child);
             drop(child);
             return Err(CommandError::system(
                 "detach-failed",
@@ -1482,10 +1630,24 @@ fn detach(
             ));
         }
         let _ = std::fs::remove_file(&stderr_path);
-        return result;
+        return result.map(|ready| {
+            (
+                ready.reply,
+                Some(DetachedEngine {
+                    exited,
+                    stderr: diagnostics,
+                    log_path: ready.log_path,
+                }),
+            )
+        });
     }
-    if result.is_err() && env.get(TUI_STARTED_ENV).is_some() {
+    if result.is_err() && tui {
         // A failed handshake must not leave the child running without an owner.
+        terminate_tui_child(&mut child);
+    } else if result
+        .as_ref()
+        .is_err_and(|error| error.reason() == "engine-start-timeout")
+    {
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -1494,130 +1656,203 @@ fn detach(
     if result.is_ok() {
         let _ = std::fs::remove_file(&stderr_path);
     }
-    result
+    result.map(|ready| (ready.reply, None))
 }
 
-fn wait_up(
-    dir: &ProjectDir,
-    env: &Env,
-    child: &mut Child,
-    stderr_path: &Path,
-) -> Result<Reply<ProxyStarted>, CommandError> {
-    let clock: SharedClock = SystemClock::shared();
-    let began = clock.monotonic();
+/// Give the wrapper time to forward SIGTERM to playpen and reap its child.
+fn terminate_tui_child(child: &mut Child) {
+    use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+
+    if child.try_wait().ok().flatten().is_some() {
+        return;
+    }
+    if let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
+        // Signal the wrapper once. A group TERM would reach playpen again
+        // when the wrapper forwards it.
+        let _ = kill_process(pid, Signal::TERM);
+        let reap_deadline = deadline_after(Duration::from_secs(3));
+        while !remaining_until(reap_deadline).is_zero() {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                use rustix::process::{WaitId, WaitIdOptions, waitid};
+                let options = WaitIdOptions::NOHANG | WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
+                match waitid(WaitId::Pid(pid), options) {
+                    Ok(None) | Err(rustix::io::Errno::INTR) => {}
+                    Err(rustix::io::Errno::CHILD) => return,
+                    Ok(Some(_)) | Err(_) => break,
+                }
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            if child.try_wait().ok().flatten().is_some() {
+                return;
+            }
+            std::thread::sleep(POLL);
+        }
+        // Keep the wrapper PID reserved until the group signal is sent.
+        // This also kills probes if the wrapper exited before forwarding.
+        let _ = kill_process_group(pid, Signal::KILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[derive(Clone, Copy)]
+struct LaunchWatch<'a> {
+    dir: &'a ProjectDir,
+    env: &'a Env,
+    stderr_path: &'a Path,
+    stderr: &'a File,
+    tui: bool,
+    deadline: Instant,
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+struct Ready {
+    reply: Reply<ProxyStarted>,
+    log_path: Option<String>,
+}
+
+fn wait_up(child: &mut Child, watch: LaunchWatch<'_>) -> Result<Ready, CommandError> {
+    let LaunchWatch {
+        dir,
+        env,
+        stderr_path,
+        stderr,
+        tui,
+        deadline,
+        cancelled,
+    } = watch;
     let config = DiscoveryConfig {
         start_grace: Duration::from_millis(500),
         ..DiscoveryConfig::default()
     };
     loop {
-        let exited = child.try_wait().ok().flatten();
+        if cancelled() {
+            return Err(CommandError::system(
+                "engine-start-cancelled",
+                "engine startup was interrupted",
+            ));
+        }
+        if remaining_until(deadline).is_zero() {
+            return Err(CommandError::system(
+                "engine-start-timeout",
+                format!("the background engine did not answer before its startup deadline; startup log: {}", stderr_path.display()),
+            ).with_fix("teapot proxy start (in the foreground, to see why)"));
+        }
+        let exited = child
+            .try_wait()
+            .map_err(|error| CommandError::system("detach-failed", error.to_string()))?;
+        // Short attempts also let a terminating TUI cancel an unresponsive launch.
+        let attempt = deadline.min(deadline_after(Duration::from_secs(1)));
         // An answer counts even if the process just exited: a racing start
         // may have found another engine.
-        match find_engine(dir, env, &config) {
-            Ok(Some(mut found)) => {
-                let envelope = found.connection.call(
-                    "proxy.status",
-                    &serde_json::json!({}),
-                    Confirmation::None,
-                    &mut NoItems,
-                )?;
-                let engine = envelope
-                    .value
-                    .get("engine")
-                    .cloned()
-                    .and_then(|e| serde_json::from_value::<EngineInfo>(e).ok());
-                if env.get(TUI_STARTED_ENV).is_some() {
-                    let engine = engine.as_ref().ok_or_else(|| {
-                        CommandError::system(
-                            "engine-start-failed",
-                            "the engine did not identify itself",
-                        )
-                    })?;
-                    if engine.pid != found.holder.pid
-                        || engine.instance != found.holder.instance
-                        || engine.project_id != found.connection.welcome().project
-                        || Path::new(&engine.control_socket) != found.socket
-                    {
-                        return Err(CommandError::system(
-                            "wrong-engine",
-                            "the engine status does not match the project lock",
-                        ));
-                    }
-                }
-                // Under playpen the engine is a grandchild, so its pid says
-                // nothing; a child that already exited found another engine.
-                let state = if env.get(TUI_STARTED_ENV).is_some() {
-                    classify_tui_child(child, found.holder.pid, exited.is_some())
-                } else if exited.is_some() {
+        if let Ok(Some(mut found)) = find_engine_until(dir, env, &config, attempt) {
+            let state = if tui {
+                tui_start_state(&tail_of(stderr), &found.holder.instance, exited.is_some())
+            } else {
+                Some(if exited.is_some() {
                     StartState::AlreadyRunning
                 } else {
                     StartState::Running
-                };
-                return Ok(Reply::new(ProxyStarted {
-                    state,
-                    engine,
-                    stopped: None,
                 })
-                .next("teapot proxy status"));
-            }
-            Ok(None) | Err(_) if exited.is_none() => {}
-            Ok(None) | Err(_) => {
-                let status = exited.map_or_else(String::new, |s| s.to_string());
-                let tail = tail_of(stderr_path);
-                // bn-24i0: an upstream proxy the start refused is the
-                // engine's own answer (exit 4 for a pass refusal), with its
-                // fix: passed through, so `--detach` and the foreground agree.
-                if let Some(refusal) = upstream_refusal(&tail) {
-                    return Err(refusal.with_advice(Advice::new(
-                        AdviceLevel::Info,
-                        "startup-log",
-                        format!("startup log: {}", stderr_path.display()),
-                    )));
+            };
+            if let Some(state) = state {
+                match detached_reply(&mut found, state, tui, attempt) {
+                    Err(_) if remaining_until(attempt).is_zero() => {}
+                    result => return result,
                 }
-                return Err(CommandError::system(
-                    "engine-start-failed",
-                    format!(
-                        "the background engine exited ({status}) before it answered{}; startup log: {}",
-                        if tail.is_empty() {
-                            String::new()
-                        } else {
-                            format!(": {tail}")
-                        },
-                        stderr_path.display()
-                    ),
-                )
-                .with_fix("teapot proxy start (in the foreground, to see why)"));
             }
         }
-        if clock.monotonic().saturating_sub(began) >= DETACH_TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(status) = exited {
+            let tail = tail_of(stderr);
+            if let Some(refusal) = startup_error(&tail, tui) {
+                return Err(refusal.with_advice(Advice::new(
+                    AdviceLevel::Info,
+                    "startup-log",
+                    format!("startup log: {}", stderr_path.display()),
+                )));
+            }
             return Err(CommandError::system(
-                "engine-start-timeout",
+                "engine-start-failed",
                 format!(
-                    "the background engine did not answer within {} s; it was killed; startup log: {}",
-                    DETACH_TIMEOUT.as_secs(), stderr_path.display()
+                    "the background engine exited ({status}) before it answered{}; startup log: {}",
+                    if tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {tail}")
+                    },
+                    stderr_path.display()
                 ),
             )
             .with_fix("teapot proxy start (in the foreground, to see why)"));
         }
-        std::thread::sleep(POLL);
+        std::thread::sleep(POLL.min(remaining_until(deadline)));
     }
 }
 
-/// Only our exact child can be owned; a concurrent winner is left untouched.
-fn classify_tui_child(child: &mut Child, holder_pid: u32, exited: bool) -> StartState {
-    if holder_pid != child.id() {
-        if !exited {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        StartState::AlreadyRunning
+/// An engine may answer before the startup callback reports its instance.
+/// Wait for that receipt or the child exit before classifying the engine.
+/// The sandbox's PID namespace makes the wrapper's PID unsuitable for this.
+fn tui_start_state(tail: &str, instance: &str, exited: bool) -> Option<StartState> {
+    let receipt = tail
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix(TUI_START_RECEIPT));
+    if receipt == Some(instance) {
+        Some(StartState::Running)
     } else if exited {
-        StartState::AlreadyRunning
+        Some(StartState::AlreadyRunning)
     } else {
-        StartState::Running
+        None
     }
+}
+
+fn detached_reply(
+    found: &mut FoundEngine,
+    state: StartState,
+    tui: bool,
+    deadline: Instant,
+) -> Result<Ready, CommandError> {
+    let envelope = found.connection.call_bounded(
+        "proxy.status",
+        &serde_json::json!({}),
+        Confirmation::None,
+        &mut NoItems,
+        deadline,
+    )?;
+    let engine = envelope
+        .value
+        .get("engine")
+        .cloned()
+        .and_then(|e| serde_json::from_value::<EngineInfo>(e).ok());
+    if tui {
+        let engine = engine.as_ref().ok_or_else(|| {
+            CommandError::system("engine-start-failed", "the engine did not identify itself")
+        })?;
+        if engine.pid != found.holder.pid
+            || engine.instance != found.holder.instance
+            || engine.project_id != found.connection.welcome().project
+            || Path::new(&engine.control_socket) != found.socket
+        {
+            return Err(CommandError::system(
+                "wrong-engine",
+                "the engine status does not match the project lock",
+            ));
+        }
+    }
+    Ok(Ready {
+        reply: Reply::new(ProxyStarted {
+            state,
+            engine,
+            stopped: None,
+        })
+        .next("teapot proxy status"),
+        log_path: envelope
+            .value
+            .pointer("/health/log/file/path")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    })
 }
 
 #[cfg(test)]
@@ -1626,33 +1861,51 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
     #[test]
-    fn concurrent_start_loser_is_reaped_without_claiming_the_winner() {
-        let mut child = std::process::Command::new("/bin/sleep")
-            .arg("60")
-            .spawn()
-            .expect("child");
-        let other_pid = child.id().checked_add(1).expect("pid");
+    fn a_tui_owns_only_the_instance_reported_by_its_child() {
+        let log = format!("starting\n{TUI_START_RECEIPT}mine\n");
+        assert_eq!(tui_start_state("starting", "mine", false), None);
         assert_eq!(
-            classify_tui_child(&mut child, other_pid, false),
-            StartState::AlreadyRunning
+            tui_start_state(&log, "mine", false),
+            Some(StartState::Running)
         );
-        assert!(
-            child.try_wait().expect("wait").is_some(),
-            "loser was reaped"
+        assert_eq!(tui_start_state(&log, "other", false), None);
+        assert_eq!(
+            tui_start_state(&log, "other", true),
+            Some(StartState::AlreadyRunning)
+        );
+    }
+
+    #[test]
+    fn the_inner_result_is_published_once_and_never_follows_a_symlink() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let project = ProjectDir::new(dir.path());
+        let launch = project.store().join("playpen-fixture");
+        std::fs::create_dir_all(&launch).expect("launch");
+        let result = launch.join("result.json");
+        let first = Err(CommandError::system("fixture-first", "first result"));
+        write_inner_result(&project, &result, &first);
+        let second = Err(CommandError::system("fixture-second", "second result"));
+        write_inner_result(&project, &result, &second);
+        assert_eq!(
+            read_inner_result(&result)
+                .expect("result")
+                .expect_err("first error")
+                .reason(),
+            "fixture-first"
         );
 
-        let mut owner = std::process::Command::new("/bin/sleep")
-            .arg("60")
-            .spawn()
-            .expect("child");
-        let pid = owner.id();
+        let target = dir.path().join("target");
+        std::fs::rename(&result, &target).expect("save result");
+        std::os::unix::fs::symlink(&target, &result).expect("result link");
+        write_inner_result(&project, &result, &second);
+        assert!(read_inner_result(&result).is_none());
         assert_eq!(
-            classify_tui_child(&mut owner, pid, false),
-            StartState::Running
+            read_inner_result(&target)
+                .expect("target")
+                .expect_err("unchanged error")
+                .reason(),
+            "fixture-first"
         );
-        assert!(owner.try_wait().expect("wait").is_none());
-        owner.kill().expect("kill test child");
-        owner.wait().expect("reap test child");
     }
 
     #[test]

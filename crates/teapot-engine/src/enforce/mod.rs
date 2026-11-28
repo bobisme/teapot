@@ -9,6 +9,7 @@
 //!
 //! Owner: bn-wzw.
 
+pub(crate) mod broker;
 pub mod launcher;
 pub mod report;
 pub mod shutdown;

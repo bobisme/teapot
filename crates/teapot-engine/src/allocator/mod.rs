@@ -125,7 +125,9 @@
 //! Owner: bn-ppz.
 
 pub mod book;
+mod broker;
 pub mod dedicated;
+pub(crate) mod evidence;
 pub mod spender;
 pub mod stranded;
 pub mod thread;
@@ -543,10 +545,14 @@ impl Meter {
             request.note = Some(NOTE);
             request.expect_digest = self.gate.current_pass().map(|p| p.digest);
             request.needed = PassDuration::ZERO;
-            let outcome = match self
-                .spender
-                .spend(&self.pass, &request, self.clock.now_utc())
-            {
+            let outcome = match self.gate.broker().map_or_else(
+                || {
+                    self.spender
+                        .spend(&self.pass, &request, self.clock.now_utc())
+                        .map(Into::into)
+                },
+                |broker| broker::block(broker, &request),
+            ) {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     tracing::warn!(error = %error, "request block spend failed");
@@ -559,8 +565,11 @@ impl Meter {
             }
             let Some(refusal) = outcome.refusal else {
                 let mut book = self.book();
-                book.credit(block, outcome.spent, outcome.total);
-                tracing::debug!(block, spent = outcome.spent, "request block drawn");
+                let balance = outcome.balance.ok_or_else(|| {
+                    AllocError::Spend("block recorded without a balance".to_owned())
+                })?;
+                book.credit(block, balance.spent, balance.total);
+                tracing::debug!(block, spent = balance.spent, "request block drawn");
                 // Claimed under the same lock, so no fast path takes the
                 // block from under this fill.
                 *claimed += book.claim(n - *claimed);
@@ -580,10 +589,14 @@ impl Meter {
                 RefusalCode::CeilingReached if !ceiling_retried => {
                     // Lowered, or spent elsewhere: retry once with the truth.
                     ceiling_retried = true;
-                    self.book().observe(outcome.spent, outcome.total);
+                    if let Some(balance) = outcome.balance {
+                        self.book().observe(balance.spent, balance.total);
+                    }
                 }
                 RefusalCode::CeilingReached => {
-                    self.book().observe(outcome.spent, outcome.total);
+                    if let Some(balance) = outcome.balance {
+                        self.book().observe(balance.spent, balance.total);
+                    }
                     return Err(AllocError::CeilingReached {
                         message: refusal.message,
                     });
@@ -649,22 +662,25 @@ impl Meter {
             request.caller_ref = Some(caller_ref);
             request.require_new_ref = true;
             request.record_targets = target.is_some();
-            let outcome =
-                match self
-                    .spender
-                    .spend_charges(&self.pass, &request, self.clock.now_utc())
-                {
-                    Ok(outcome) => outcome,
-                    Err(error) => {
-                        tracing::warn!(error = %error, "a referenced send's debit failed");
-                        self.judge_pass()?;
-                        return Err(AllocError::Spend(error.to_string()));
-                    }
-                };
+            let outcome = match self.gate.broker().map_or_else(
+                || {
+                    self.spender
+                        .spend_charges(&self.pass, &request, self.clock.now_utc())
+                        .map(Into::into)
+                },
+                |broker| broker::referenced(broker, &request),
+            ) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    tracing::warn!(error = %error, "a referenced send's debit failed");
+                    self.judge_pass()?;
+                    return Err(AllocError::Spend(error.to_string()));
+                }
+            };
             for warning in &outcome.warnings {
                 tracing::warn!("hallpass: {warning}");
             }
-            if let Some(charge) = outcome.charges.first() {
+            if let Some(charge) = outcome.balance {
                 self.book().observe(charge.spent, charge.total);
             }
             let Some(refusal) = outcome.refusal else {
@@ -676,7 +692,7 @@ impl Meter {
                 tracing::debug!(seq, "referenced send's unit debited");
                 return Ok(Debited {
                     seq,
-                    digest: outcome.digest.to_string(),
+                    digest: outcome.digest,
                     pass_id: outcome.pass_id,
                     target: target.map(|t| t.to_string()),
                 });
@@ -752,10 +768,11 @@ impl Meter {
         let mut digest_retried = false;
         for _ in 0..ATTEMPTS {
             let mut units = Vec::with_capacity(caller_refs.len());
+            let expected_digest = self.gate.current_pass().map(|p| p.digest);
             for (caller_ref, target) in caller_refs.iter().zip(targets) {
                 let mut request = SpendChargesRequest::new(&charges);
                 request.policy.note = Some(note);
-                request.policy.expect_digest = self.gate.current_pass().map(|p| p.digest);
+                request.policy.expect_digest = expected_digest;
                 request.policy.needed = PassDuration::ZERO;
                 request.policy.target = *target;
                 request.caller_ref = Some(caller_ref);
@@ -764,10 +781,13 @@ impl Meter {
                 units.push(request);
             }
             let request = SpendChargesBatchRequest::new(&units);
-            let outcome = match self.spender.spend_charges_batch(
-                &self.pass,
-                &request,
-                self.clock.now_utc(),
+            let outcome = match self.gate.broker().map_or_else(
+                || {
+                    self.spender
+                        .spend_charges_batch(&self.pass, &request, self.clock.now_utc())
+                        .map(Into::into)
+                },
+                |broker| broker::batch(broker, &request),
             ) {
                 Ok(outcome) => outcome,
                 Err(error) => {
@@ -779,7 +799,9 @@ impl Meter {
             for warning in &outcome.warnings {
                 tracing::warn!("hallpass: {warning}");
             }
-            self.book().observe(outcome.spent, outcome.total);
+            if let Some(balance) = outcome.balance {
+                self.book().observe(balance.spent, balance.total);
+            }
             let Some(refusal) = outcome.refusal else {
                 if outcome.units.len() != caller_refs.len() {
                     return Err(AllocError::Spend(
@@ -787,13 +809,15 @@ impl Meter {
                             .to_owned(),
                     ));
                 }
-                let digest = outcome.digest.to_string();
+                let digest = outcome.digest;
                 let pass_id = outcome.pass_id;
                 let mut debited = Vec::with_capacity(outcome.units.len());
                 for ((unit, caller_ref), target) in
                     outcome.units.into_iter().zip(caller_refs).zip(targets)
                 {
-                    if unit.caller_ref != *caller_ref {
+                    if unit.caller_ref != *caller_ref
+                        || unit.receipt.caller_ref.as_deref() != Some(caller_ref)
+                    {
                         return Err(AllocError::Spend(
                             "hallpass committed an atomic batch in an unexpected reference order"
                                 .to_owned(),
@@ -959,13 +983,10 @@ impl Allocator {
             tracing::info!("the pass sets no `requests` ceiling: no request units are spent");
             return Self::off_with(spender);
         };
-        let spent = match hallpass::tally(&start) {
-            Ok(tally) => Some(tally.spent(COUNTER)),
-            Err(error) => {
-                tracing::warn!(error = %error, "the ledger could not be read at start; the first block spend will say why");
-                None
-            }
-        };
+        let spent = gate.broker().map_or_else(
+            || crate::gate::load::local_tally(&start).map(|tally| tally.spent(COUNTER)),
+            |broker| broker.counter_spent(&start, COUNTER).ok().flatten(),
+        );
         let meter = Arc::new(Meter {
             pass: start.path.clone(),
             book: Mutex::new(Book::new(total, spent)),
