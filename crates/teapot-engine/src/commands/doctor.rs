@@ -305,6 +305,8 @@ pub struct EngineSelf {
     pub lua: Option<String>,
     /// The running main listener and its SOCKS dispatch settings.
     pub(crate) socks: (SocketAddr, SocksDispatch),
+    /// The pass file bound to this running engine, when it has one.
+    pub(crate) pass: Option<PathBuf>,
 }
 
 /// Everything a check may look at.
@@ -1079,6 +1081,17 @@ impl Check for PassFile {
     }
 
     fn run(&self, cx: &DoctorCx) -> Outcome {
+        if let Some(path) = cx.engine.as_ref().and_then(|engine| engine.pass.as_ref()) {
+            return match hallpass::load(path) {
+                Ok(_) => Outcome::ok(format!(
+                    "pass {} loads (bound to the running engine)",
+                    shown(path)
+                )),
+                Err(e) => {
+                    Outcome::fail(e.to_string(), format!("teapot pass check {}", shown(path)))
+                }
+            };
+        }
         let settings = cx.settings();
         let root = cx
             .existing_project()
@@ -1315,6 +1328,7 @@ impl DoctorHost for EngineCtx {
                 // bn-240q.
                 lua: self.lua.host_problem(),
                 socks: (self.listener, self.socks),
+                pass: self.gate.start_pass().map(|pass| pass.path.clone()),
             }),
             ca_store: Some(self.ca_store.clone()),
             system: Box::new(RealSystem),

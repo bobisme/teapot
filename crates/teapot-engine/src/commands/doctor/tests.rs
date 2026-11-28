@@ -521,6 +521,7 @@ fn engine_check_with_no_project_no_engine_and_inside_an_engine() {
             "127.0.0.1:8080".parse().expect("listener"),
             SocksDispatch::Auto,
         ),
+        pass: None,
     });
     let inside = run(&EngineState, &cx);
     assert_status(&inside, CheckStatus::Ok);
@@ -540,6 +541,7 @@ fn socks_check_reports_live_modes_and_non_loopback_exposure() {
         instance: "abc".to_owned(),
         lua: None,
         socks: ("[::1]:8080".parse().expect("listener"), SocksDispatch::Only),
+        pass: None,
     });
     let ipv6 = run(&Socks, &cx);
     assert_status(&ipv6, CheckStatus::Ok);
@@ -619,6 +621,24 @@ fn a_loadable_pass_is_ok_from_the_flag_the_environment_and_the_config() {
     let configured = run(&PassFile, &cx);
     assert_status(&configured, CheckStatus::Ok);
     assert!(configured.detail.contains("config"), "{configured:?}");
+
+    let mut cx = world.cx();
+    cx.engine = Some(EngineSelf {
+        pid: 4242,
+        instance: "abc".to_owned(),
+        lua: None,
+        socks: (
+            "127.0.0.1:8080".parse().expect("listener"),
+            SocksDispatch::Auto,
+        ),
+        pass: Some(pass),
+    });
+    let running = run(&PassFile, &cx);
+    assert_status(&running, CheckStatus::Ok);
+    assert!(
+        running.detail.contains("bound to the running engine"),
+        "{running:?}"
+    );
 }
 
 #[test]
