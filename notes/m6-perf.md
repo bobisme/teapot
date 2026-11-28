@@ -1154,6 +1154,134 @@ The test executable hashes use SHA-256.
 - Instruction limiter `17c768ce56107b5532cbe86f755a6bcc513498fed51bc2ec48868355afeb9908`
 - Hook and proxy lab `e6faba1708824e53c81e8e6b1cbbb389300cf87e4873ed3eef1ab0873cc00ba2`
 
+#### Quiet Lua repeat (bn-1jc7)
+
+The same Threadripper 9970X ran the historical M3 binary from
+`5146e9089930` and the M6 binary from `80a9f0c4b55c`. The only benchmark
+source changes were the lab target name and an inactive scenario-selection
+branch. Each proxy arm ran all eight scenarios in three rotating rounds.
+The six-second throughput windows used 50 connections, and the six-second
+latency windows used one. Both binaries used the same ext4 device for
+capture scratch. The M3-first proxy pair qualified in the first window.
+A competing build invalidated that window's M6-first pair, which was
+repeated in a separate quiet window with the same binary hashes.
+
+| Proxy order | No-script throughput, M3 / M6 | No-script CPU/request, M3 / M6 | CPU change | No-script p95, M3 / M6 |
+|---|---:|---:|---:|---:|
+| M3 then M6 | 9,492 / 8,545 req/s | 178.5 / 250.7 µs | +40.4% | 76 / 107 µs |
+| M6 then M3 | 9,564 / 8,589 req/s | 181.5 / 249.3 µs | +37.4% | 75 / 108 µs |
+
+No listed build or browser contender appeared in the qualified samples.
+Peak sampled load1 was 6.40 and CPU pressure `some avg10` was 0.00%
+throughout. Ambient Thorium and Steam helper processes remained running.
+The launch and per-arm evidence records their presence and counters.
+The lowest current throughput across all qualified rounds was above
+7,000 req/s, clearing the 1,000 req/s floor for this plain loopback workload.
+
+The CPU counter includes the engine, capture writer, testbed origin and
+Lua worker threads. The load generator runs in a separate process. CPU
+increased in all eight scenarios in both orderings. Every median
+throughput and CPU change stayed within eight percentage points of M3
+after each scenario was normalized to its same-round no-script control.
+The repeated CPU increase is present on the shared workload. One and five
+header edits still cost 26.9%–30.2% and 38.8%–41.2% CPU/request relative to
+the current no-script controls. The normalized CPU deltas versus M3 were
++0.3 to +2.0 points for one edit and −5.9 to −5.3 points for five edits.
+
+| Current proxy arm | Five-unmatched throughput change by round | Five-unmatched CPU/request change by round | One empty hook added p95 by round |
+|---|---|---|---|
+| M3 first | +1.21%, +9.94%, −3.42% | −0.84%, −8.11%, +2.07% | +13, −7, +31 µs |
+| M6 first | +0.89%, +1.11%, +0.15% | +1.24%, −6.30%, −0.36% | +22, −7, +47 µs |
+
+Five unmatched hooks showed a small median throughput gain in both
+orderings. The forward rounds crossed the 2% cost threshold on throughput
+and CPU/request. The reverse rounds stayed within the threshold on both
+metrics. Raw current throughput spread was 7.28% and 11.61% in the
+forward no-script and unmatched scenarios, and 2.58% and 3.30% in the
+reverse scenarios. Those pairs left the narrow 2% target unresolved.
+
+A focused repeat on the same M6 binary ran only
+`no-script,five-unmatched` in eight alternating rounds with 12-second
+windows. The median paired throughput cost was 0.27%. Accounting for
+integer display rounding, the second-smallest throughput ratio was
+0.98454. This gives a 96.5% one-sided lower confidence bound for the
+median under the assumption of independent pairs. Both scenario
+orders had median throughput costs below 0.3%. Median CPU/request
+increased 0.74% overall, with order medians of −0.06% and +1.66%. One
+round had 3.40% lower throughput and 3.94% higher CPU/request.
+The focused result clears the 2% median throughput target on this
+host and workload. All 395 host samples were free of listed contenders.
+Peak load1 was 5.62 and CPU pressure `some avg10` was 0.00%.
+
+The one-empty-hook added p95 stayed below 200 µs in all six rounds. Across
+the two quiet hook round-trip pairs, M6 p95 was 4.006–5.428 µs back to back
+and 15.444–16.374 µs at 1 ms spacing. M3 p95 was 4.016–7.972 µs and
+12.008–16.986 µs, respectively. Hook, scope, edit and capture limits
+were left in place.
+
+To localize the shared CPU increase, a separate no-script AB/BA run
+used the same binaries and the same proxy traffic. A wrapper around
+`oha` read each benchmark thread's Linux `schedstat` CPU counter at the
+start and end of the 50-connection, six-second windows. It divided the
+CPU delta by the exact HTTP 200 count. The three measured windows in
+each arm excluded the one-second warmups and the one-connection latency
+windows. The sum of thread counters agreed with process CPU to within
+0.1% in every window.
+
+| Thread group | M3-first medians, M3 / M6 | M6-first medians, M3 / M6 | M6 increase, M3-first / M6-first |
+|---|---:|---:|---:|
+| Capture writer, checkpoint and indexer | 109.01 / 131.95 µs | 111.39 / 128.26 µs | +22.94 / +16.88 µs |
+| Testbed origin | 10.43 / 11.67 µs | 10.45 / 11.12 µs | +1.24 / +0.67 µs |
+| Remaining engine and runtime threads | 56.22 / 89.89 µs | 56.99 / 89.64 µs | +33.67 / +32.64 µs |
+
+Capture workers used the most CPU per request in both builds. Disaggregating
+the thread groups identifies the following increases in median CPU per
+HTTP 200:
+
+| Thread or component | M3-first increase | M6-first increase |
+|---|---:|---:|
+| `lua-check` | +14.41 µs | +14.03 µs |
+| Site-map follower | +9.57 µs | +9.79 µs |
+| Proxy engine workers | +8.73 µs | +8.44 µs |
+| Full-text indexer | +13.25 µs | +12.79 µs |
+| Capture writer | +10.41 µs | +4.71 µs |
+
+The `lua-check` thread used effectively zero CPU in M3. M6's default
+passive follower reads committed in-scope flows and runs the bundled
+checks and lead rules on that thread, even when the benchmark installs
+no request or response hooks. The site-map follower added after M3
+independently folds committed captures into the site map and parameter
+inventory. Those two feature paths add about 24 µs per request in each
+ordering, over 13% of M3 no-script CPU. The full-text indexer and capture
+writer add another 17.5–23.7 µs. Group medians need not sum to the
+median of total CPU. The source path and thread measurements establish
+these background costs. The proxy worker and individual writer or
+indexer function increases remain unattributed.
+
+An exact-source symbol-bearing M6 lab reproduced the no-script increase
+under user-space `perf` sampling. Benchmark CPU/request rose from 176.5
+to 232.1 µs in the M3-first order and from 185.1 to 230.1 µs in the
+M6-first order. The symbol-bearing build agrees with the frozen lab's
+code address range and unwind hashes, and its executable bytes differ.
+Its profiles corroborate the thread split. Unresolved library frames,
+short userspace stacks and unsampled kernel time limit function-level
+attribution. An earlier diagnostic matched the warmup as well as the
+measurement and failed the expected window count. That diagnostic
+remains excluded.
+
+Exact executable SHA-256 values:
+
+- M3 lab `3b6fd796406fbdc8b659fc58a54a58acb66af5a43b54ab3f32c49d538edd5efd`
+- M6 lab scripts `75dad40aec2de91dddedca493077306a227388f32f0ac567692baff0657627cf`
+
+Primary evidence, the excluded overlap and the thread CPU diagnostic are
+under `.maw/recovery-evidence/bn-1jc7-quiet-80a9f0c4b55c/`. All 131
+entries in its manifest verified. The manifest SHA-256 is
+`51e3f59b52d6ad5bb9c10033aa6368b3918deb9eb7cc050335d4a4e5d19a313f`.
+The focused repeat, symbol build and user-space profiles are in the
+separate 51-entry follow-up manifest, SHA-256
+`2064c8fa1d33b21aa0cdfdbbca8e53a9a68935927f93193a6cc347d5b16c1fbe`.
+
 #### Final-tree handoff
 
 The two store workloads can be repeated on the exact release revision with
