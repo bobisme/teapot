@@ -123,7 +123,7 @@ use crate::checks::passive::{MAX_REPLAY_FLOWS, ReplayReport, ReplayRequest, repl
 use crate::clock::Clock as _;
 use crate::engine::EngineCtx;
 use crate::jobs::{JobHandle, JobRef};
-use crate::lua::ops::check::{ActiveRun, ActiveTarget, OnFinding, run_active};
+use crate::lua::ops::check::{ActiveOutcome, ActiveRun, ActiveTarget, OnFinding, run_active};
 
 /// The kind of a scan's job (`jobs.kind`).
 pub const JOB_KIND: &str = teapot_api::commands::scan::JOB_KIND;
@@ -641,6 +641,30 @@ const QUEUE_ROOM_WAIT: std::time::Duration = std::time::Duration::from_millis(50
 /// See [`QUEUE_ROOM_WAIT`].
 const QUEUE_ROOM_TRIES: u32 = 20;
 
+async fn run_with_queue_room<R, W>(
+    mut run: impl FnMut() -> R,
+    mut wait_for_room: impl FnMut() -> W,
+) -> ActiveOutcome
+where
+    R: std::future::Future<Output = ActiveOutcome>,
+    W: std::future::Future<Output = bool>,
+{
+    let mut tries = 0;
+    loop {
+        let outcome = run().await;
+        tries += 1;
+        // The watchdog can return Unavailable after accepting a run.
+        // Only a submission refusal proves the run had no side effects.
+        if !outcome.submission_refused
+            || !matches!(outcome.result, Err(JobError::Unavailable(_)))
+            || tries >= QUEUE_ROOM_TRIES
+            || !wait_for_room().await
+        {
+            return outcome;
+        }
+    }
+}
+
 /// One item settled as skipped in a pipeline's slot.
 fn skip(slot: &Mutex<Slot>, reason: &str, by: u64) {
     let mut s = locked(slot);
@@ -897,16 +921,19 @@ impl Pipeline {
                 // bn-1b46: the check queue is the engine's, so another job's
                 // runs can fill it; wait for room instead of losing the
                 // check (`QUEUE_ROOM_WAIT`).
-                let mut tries = 0;
-                loop {
-                    let outcome = Box::pin(run_active(&cx, &engine, run.clone())).await;
-                    tries += 1;
-                    let busy = matches!(outcome.result, Err(JobError::Unavailable(_)));
-                    if !busy || tries >= QUEUE_ROOM_TRIES || Self::over(&job, target) {
-                        break outcome;
-                    }
-                    asupersync::time::sleep(cx.now(), QUEUE_ROOM_WAIT).await;
-                }
+                let cx = &cx;
+                let job = &job;
+                run_with_queue_room(
+                    || Box::pin(run_active(cx, &engine, run.clone())),
+                    || async move {
+                        if Self::over(job, target) {
+                            return false;
+                        }
+                        asupersync::time::sleep(cx.now(), QUEUE_ROOM_WAIT).await;
+                        true
+                    },
+                )
+                .await
             };
             let ended = outcome.ended.is_some();
             // bn-2evr: a run that ends on an uncaught error, a refusal
@@ -1416,11 +1443,9 @@ fn record_check_error(report: &mut ScanReport, check: &str, reason: &str) {
 /// run did not end on one. A Lua error gives its kind (`error`, `timeout`,
 /// `instruction-limit`, ...), a refusal its reason (`not-in-check`).
 ///
-/// bn-1b46: a check state that would not take the run (`unavailable`: its
-/// queue full of other jobs' runs, or stopping) is a check error too: the
-/// scan waited (`QUEUE_ROOM_WAIT`) and the check did not run, so the report
-/// says so rather than counting the item as done. A cancel and a stop are
-/// the job's or the engine's end, not a check error.
+/// Unavailability is a check error whether the state refused submission
+/// or the watchdog ended an accepted run. A cancel and a stop are the
+/// job's or the engine's end, not a check error.
 fn check_error_word(result: &teapot_lua::ops::JobResult) -> Option<String> {
     match result {
         Err(JobError::Script(e)) if e.kind != ErrorKind::Stopped => {
@@ -1508,7 +1533,55 @@ pub fn end(
 
 #[cfg(test)]
 mod tests {
-    use super::{check_error_word, width_of};
+    use std::cell::Cell;
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    use super::{ActiveOutcome, JobError, check_error_word, run_with_queue_room, width_of};
+
+    #[test]
+    fn queue_room_retry_ends_at_the_first_accepted_run() {
+        let refused = ActiveOutcome {
+            lua_job: teapot_lua::ops::JobId(1),
+            result: Err(JobError::Unavailable("the check queue is full".to_owned())),
+            submission_refused: true,
+            sent: 0,
+            baselines: 0,
+            refused: 0,
+            findings: Vec::new(),
+            ended: None,
+        };
+        let accepted = ActiveOutcome {
+            lua_job: teapot_lua::ops::JobId(2),
+            result: Err(JobError::Unavailable("the check state ended".to_owned())),
+            submission_refused: false,
+            sent: 2,
+            baselines: 1,
+            refused: 1,
+            findings: vec![42],
+            ended: None,
+        };
+        let mut completions = [refused, accepted.clone()].into_iter();
+        let waits = Cell::new(0);
+        let mut running = std::pin::pin!(run_with_queue_room(
+            || std::future::ready(
+                completions
+                    .next()
+                    .expect("an accepted run is never retried")
+            ),
+            || {
+                waits.set(waits.get() + 1);
+                std::future::ready(true)
+            },
+        ));
+
+        // Both fakes complete immediately. The only wait represents queue
+        // pressure before admission. The accepted run's outcome, including
+        // the counts written into its row, must survive intact.
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(running.as_mut().poll(&mut cx), Poll::Ready(accepted));
+        assert_eq!(waits.get(), 1);
+    }
 
     /// bn-1b46: a check state that will not take the run is a check error,
     /// so the item is never counted as done without its check running; a

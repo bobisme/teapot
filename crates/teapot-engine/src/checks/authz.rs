@@ -474,6 +474,7 @@ pub async fn run(
         // No Lua job: the check runs in Rust.
         lua_job: JobId(0),
         result: Ok(Value::Null),
+        submission_refused: false,
         sent: sent.saturating_sub(references),
         baselines: references,
         refused: u32::try_from(refused).unwrap_or(u32::MAX),

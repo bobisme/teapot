@@ -362,6 +362,8 @@ pub struct ActiveOutcome {
     /// `run`'s plain return value (ignored by a scan), or why the run
     /// ended without one (a script error, a stop, `teapot stop`).
     pub result: JobResult,
+    /// The Lua host refused the submission before accepting the job.
+    pub submission_refused: bool,
     /// Payload sends admitted (sent or refused after admission).
     pub sent: u32,
     /// Baseline requests sent.
@@ -545,6 +547,7 @@ pub async fn run_active(cx: &Cx, engine: &EngineCtx, run: ActiveRun) -> ActiveOu
             rx.recv(cx).await.unwrap_or(Err(JobError::Cancelled))
         }
     };
+    let submission_refused = guard.child.is_none();
     drop(guard);
     let mut st = state(&registered);
     // bn-2evr: Lua hands the host a raised table as its text only. A run that
@@ -561,6 +564,7 @@ pub async fn run_active(cx: &Cx, engine: &EngineCtx, run: ActiveRun) -> ActiveOu
     ActiveOutcome {
         lua_job: id,
         result,
+        submission_refused,
         sent: st.sent,
         baselines: st.baselines,
         refused: st.refused,
