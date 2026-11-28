@@ -1,0 +1,14 @@
+[package]
+name = "bn-1u2z-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+teapot-core = { path = "../../crates/teapot-core" }
+teapot-store = { path = "../../crates/teapot-store", features = ["bench-extract"] }
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
+tantivy = { version = "=0.26.1", default-features = false, features = ["mmap"] }
+blake3 = "1.8.2"

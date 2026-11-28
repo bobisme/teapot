@@ -1,0 +1,232 @@
+diff --git a/crates/teapot-store/Cargo.toml b/crates/teapot-store/Cargo.toml
+index 2b1645d0..7931224f 100644
+--- a/crates/teapot-store/Cargo.toml
++++ b/crates/teapot-store/Cargo.toml
+@@ -6,6 +6,11 @@ rust-version.workspace = true
+ license.workspace = true
+ publish.workspace = true
+ 
++[features]
++# Isolated bn-1u2z experiment; production builds keep the existing index.
++bench-body-full = []
++bench-extract = []
++
+ [lints]
+ workspace = true
+ 
+diff --git a/crates/teapot-store/benches/store_100k.rs b/crates/teapot-store/benches/store_100k.rs
+index c8f3e452..68f8cfce 100644
+--- a/crates/teapot-store/benches/store_100k.rs
++++ b/crates/teapot-store/benches/store_100k.rs
+@@ -1076,6 +1076,9 @@ fn run(root: &Path, flows: u64, threads: u64, pace: u64, scale: u64) -> u32 {
+     let acquired: Acquired = dir.acquire("bench").expect("acquire");
+     let lock: &EngineLock = &acquired.lock;
+ 
++    #[cfg(feature = "bench-body-full")]
++    println!("experimental body FTS: detail=full");
++
+     // The generator on its own, so its cost can be told from the store's.
+     {
+         let t = Instant::now();
+diff --git a/crates/teapot-store/src/filter_sql.rs b/crates/teapot-store/src/filter_sql.rs
+index ef424b39..36eb4b4c 100644
+--- a/crates/teapot-store/src/filter_sql.rs
++++ b/crates/teapot-store/src/filter_sql.rs
+@@ -116,7 +116,9 @@ use teapot_core::noise::NoiseClass;
+ use teapot_core::scope::Scope;
+ use teapot_core::shape::canonical_host;
+ 
+-use crate::index::{BACKLOG_SQL, NOT_COVERED_SQL, fts_is_exact, fts_match};
++use crate::index::{
++    BACKLOG_SQL, NOT_COVERED_SQL, fts_body_is_exact, fts_body_match, fts_is_exact, fts_match,
++};
+ 
+ /// The recorded request version, with the same fallback as
+ /// `Flow::request_http_version`. Compare the lossless start-line BLOB directly
+@@ -907,13 +909,15 @@ impl Builder<'_> {
+                  AND (instr(h.name, {value}) > 0 OR instr(h.value, {value}) > 0)"
+             )
+         });
+-        let bodies = self.body_hits("", &phrase);
++        let bodies = self.body_hits("", needle);
+         let backlog = self.backlog();
+         let nc = self.not_covered();
+         let maybe = self.union(&[&headers, &urls, &bodies, &nc]);
+         let mut sure = vec![in_set(&headers)];
+         if reliable(needle) && fts_is_exact(needle) {
+             sure.push(Sql::and([in_set(&urls), in_set(&backlog).not()]));
++        }
++        if reliable(needle) && fts_body_is_exact(needle) {
+             sure.push(Sql::and([in_set(&bodies), in_set(&nc).not()]));
+         }
+         Cond {
+@@ -923,10 +927,11 @@ impl Builder<'_> {
+     }
+ 
+     /// Flows with a body (of the side `kind` names) whose indexed text has
+-    /// `phrase`.
+-    fn body_hits(&mut self, kind: &str, phrase: &str) -> String {
++    /// `needle`.
++    fn body_hits(&mut self, kind: &str, needle: &str) -> String {
++        let phrase = fts_body_match(needle).expect("caller checked FTS eligibility");
+         self.set(&format!("body\0{kind}\0{phrase}"), |b| {
+-            let p = b.param(phrase.to_owned());
++            let p = b.param(phrase.clone());
+             format!(
+                 "SELECT l.flow_id FROM body_text AS t JOIN body_links AS l \
+                  ON l.body_id = (t.rowid >> 20) WHERE body_text MATCH {p}{kind}"
+@@ -954,7 +959,7 @@ impl Builder<'_> {
+     fn body(&mut self, side: Side, test: &BodyTest) -> Cond {
+         match test {
+             BodyTest::Contains(needle) => {
+-                let Some(phrase) = fts_match(needle) else {
++                let Some(_) = fts_match(needle) else {
+                     return Cond::unknown();
+                 };
+                 let kind = match side {
+@@ -962,12 +967,12 @@ impl Builder<'_> {
+                     Side::Response => " AND l.kind = 'response'",
+                     Side::Either => "",
+                 };
+-                let hits = self.body_hits(kind, &phrase);
++                let hits = self.body_hits(kind, needle);
+                 let nc = self.not_covered();
+                 let maybe = self.union(&[&hits, &nc]);
+                 Cond {
+                     maybe: in_set(&maybe),
+-                    sure: if reliable(needle) && fts_is_exact(needle) {
++                    sure: if reliable(needle) && fts_body_is_exact(needle) {
+                         Sql::and([in_set(&hits), in_set(&nc).not()])
+                     } else {
+                         Sql::False
+diff --git a/crates/teapot-store/src/index.rs b/crates/teapot-store/src/index.rs
+index 39ff391f..12202336 100644
+--- a/crates/teapot-store/src/index.rs
++++ b/crates/teapot-store/src/index.rs
+@@ -213,6 +213,14 @@ pub const MAX_NEEDLE_BYTES: usize = extract::MAX_NEEDLE_BYTES;
+ /// no body is `cut` and the index covers what the evaluator searches.
+ pub const DEFAULT_MAX_BODY_TEXT: usize = MAX_BODY_TEXT;
+ 
++/// Benchmark-only access to the production body's exact decoded search text.
++#[cfg(feature = "bench-extract")]
++#[must_use]
++pub fn bench_body_text(coding: &str, bytes: &[u8]) -> (BodyState, String) {
++    let body = extract::body_text(coding, bytes, DEFAULT_MAX_BODY_TEXT);
++    (body.state, body.text)
++}
++
+ /// `body_text` rowids are `body id << CHUNK_SHIFT | chunk number`.
+ const CHUNK_SHIFT: u32 = 20;
+ 
+@@ -399,6 +407,30 @@ pub fn fts_match(needle: &str) -> Option<String> {
+     Some(out)
+ }
+ 
++/// Benchmark-only phrase query for the positioned body-text arm.
++#[cfg(feature = "bench-body-full")]
++#[must_use]
++pub fn fts_body_match(needle: &str) -> Option<String> {
++    fts_match(needle)?;
++    Some(format!(
++        "\"{}\"",
++        needle.to_ascii_lowercase().replace('"', "\"\"")
++    ))
++}
++
++/// The positioned trigram phrase is an exact body substring on covered text.
++#[cfg(feature = "bench-body-full")]
++#[must_use]
++pub const fn fts_body_is_exact(_needle: &str) -> bool {
++    true
++}
++
++#[cfg(not(feature = "bench-body-full"))]
++pub use fts_match as fts_body_match;
++
++#[cfg(not(feature = "bench-body-full"))]
++pub use fts_is_exact as fts_body_is_exact;
++
+ /// [`fts_match`] limited to FTS5 columns, e.g. `{url}`: `{url} : ("a" AND
+ /// "b")`.
+ #[must_use]
+diff --git a/crates/teapot-store/src/schema.rs b/crates/teapot-store/src/schema.rs
+index 2b2ff5f2..59c8ca40 100644
+--- a/crates/teapot-store/src/schema.rs
++++ b/crates/teapot-store/src/schema.rs
+@@ -62,7 +62,16 @@ pub const MIGRATIONS: &[Migration] = &[
+     },
+     Migration {
+         version: 2,
+-        sql: &[include_str!("../sql/v2_fts_detail.sql")],
++        sql: &[{
++            #[cfg(feature = "bench-body-full")]
++            {
++                include_str!("../sql/v2_fts_detail_full.sql")
++            }
++            #[cfg(not(feature = "bench-body-full"))]
++            {
++                include_str!("../sql/v2_fts_detail.sql")
++            }
++        }],
+     },
+     Migration {
+         version: 3,
+diff --git a/crates/teapot-store/sql/v2_fts_detail_full.sql b/crates/teapot-store/sql/v2_fts_detail_full.sql
+new file mode 100644
+index 00000000..65fabcac
+--- /dev/null
++++ b/crates/teapot-store/sql/v2_fts_detail_full.sql
+@@ -0,0 +1,53 @@
++-- Schema version 2: cheaper text index (bn-3m0n).
++--
++-- Both FTS5 tables are rebuilt with detail = column: the index keeps which
++-- column a trigram occurs in, not where. Positions were most of the index
++-- (every trigram occurrence cost a position) and most of the writer's time
++-- for an index batch. The price: FTS5 refuses a phrase query on such a table,
++-- so a needle is looked up as the AND of its trigrams (src/index.rs
++-- `fts_match`), which finds a superset; only a needle of exactly 3 characters
++-- is still exact. The query compiler (src/filter_sql.rs) treats the longer
++-- ones as "maybe" and the evaluator decides them.
++--
++-- A contentless FTS5 table cannot change its detail level in place and its
++-- text is not stored, so the text is indexed again from `messages` and the
++-- blobs: the watermark goes back to 0 and the body rows go. Until the indexer
++-- has caught up, queries evaluate the flows above the watermark in memory
++-- (src/index.rs "What a query can rely on"), so answers stay correct.
++
++DROP TRIGGER flow_text_forget;
++DROP TRIGGER body_text_forget;
++DROP TABLE flow_text;
++DROP TABLE body_text;
++
++DELETE FROM index_waiting;
++DELETE FROM body_index;
++UPDATE index_state SET watermark = 0 WHERE singleton = 1;
++
++CREATE VIRTUAL TABLE flow_text USING fts5 (
++    url, req_headers, res_headers,
++    content = '', contentless_delete = 1, detail = column,
++    tokenize = 'trigram case_sensitive 1'
++);
++
++CREATE VIRTUAL TABLE body_text USING fts5 (
++    text,
++    content = '', contentless_delete = 1, detail = full,
++    tokenize = 'trigram case_sensitive 1'
++);
++
++-- Merge settings (persistent, kept in each table's _config): merge a level
++-- when 8 segments are on it instead of 4. Measured (notes/m1-storage-benchmark.md,
++-- "bn-3m0n"): the writer spends about 20 % less per indexed flow at 40,000
++-- flows; a query reads at most 7 segments a level instead of 3. crisismerge
++-- stays at its default of 16.
++INSERT INTO flow_text (flow_text, rank) VALUES ('automerge', 8);
++INSERT INTO body_text (body_text, rank) VALUES ('automerge', 8);
++
++CREATE TRIGGER flow_text_forget AFTER DELETE ON flows BEGIN
++    DELETE FROM flow_text WHERE rowid = old.id;
++END;
++
++CREATE TRIGGER body_text_forget AFTER DELETE ON body_index BEGIN
++    DELETE FROM body_text WHERE rowid >= old.id * 1048576 AND rowid < (old.id + 1) * 1048576;
++END;
