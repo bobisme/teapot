@@ -2051,6 +2051,53 @@ fn assert_claimed_finding_accounted(lab: &Lab, job: u64, status: &Value, check: 
 }
 
 #[test]
+fn a_stopped_lua_run_refuses_a_report_paused_before_admission() {
+    let lab = Lab::start_with(&[("lab", CHECKS)], "\n[jobs]\nrate = 1000\n");
+    let peer = Peer::start_with_delay(Duration::from_millis(5));
+    peer_flows(&lab, &peer, &["a"]);
+    let pause = lab.started.engine.findings.pause_next_report_admission();
+    let started = lab.ok(
+        "scan.start",
+        &json!({"target": peer_target(&peer), "checks": "lab.report-cut"}),
+    );
+    let job = started["job"].as_u64().expect("a job id");
+    assert!(
+        pause.wait_entered(GUARD),
+        "ctx:report did not reach the admission gate"
+    );
+
+    // ctx:report still holds its lookup result, but no writer lifecycle
+    // has started. Let the scheduler take the slot before resuming it.
+    lab.ok("stop", &json!({}));
+    let status = lab.ended(job);
+    assert_eq!(status["state"], "stopped", "{status}");
+    pause.release();
+    assert_eq!(
+        pause.wait_report_admitted(GUARD),
+        Some(false),
+        "the stale run must refuse the report before recording, even if the operation's Cx has not been cancelled"
+    );
+    assert_eq!(status["findings"]["reported"], 0, "{status}");
+    assert_eq!(status["progress"]["work_ran"], 1, "{status}");
+    assert_eq!(
+        lab.query(&format!(
+            "SELECT count(*) FROM findings WHERE first_job = {job}"
+        )),
+        0
+    );
+    assert_eq!(
+        lab.text(&format!(
+            "SELECT json_extract(detail, '$.findings') || ' ' || json_extract(detail, '$.cut') \
+             FROM endpoint_tests WHERE job = {job} AND kind = 'scanned' \
+             AND json_type(detail, '$.findings') IS NOT NULL"
+        )),
+        "0 1",
+        "{status}"
+    );
+    lab.stop();
+}
+
+#[test]
 fn a_cancelled_lua_run_waits_for_its_claimed_finding_before_applying_the_slot() {
     // th-1gnv14.3: pause inside the real writer closure after dequeue, stop
     // the scan before commit/callback, then release it. This is the precise

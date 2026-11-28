@@ -290,7 +290,10 @@ pub struct Recorder {
     cleaner: clean::Cleaner,
     counts: Arc<Mutex<FindingCounts>>,
     /// One deterministic claimed-writer gate for integration tests.
-    record_pause: Mutex<Option<WriterPause>>,
+    record_pause: Mutex<Option<OperationPause>>,
+    /// One deterministic gate before Lua report admission, for integration tests.
+    #[cfg(feature = "test-hooks")]
+    report_pause: Mutex<Option<OperationPause>>,
 }
 
 impl std::fmt::Debug for Recorder {
@@ -403,14 +406,15 @@ impl FindingLifecycle {
         }
     }
 
-    fn begin(self) -> FindingWrite {
+    pub(crate) fn begin(self) -> FindingWrite {
         (self.started)();
         FindingWrite(self)
     }
 }
 
-/// Held until every clone of the writer closure is gone.
-struct FindingWrite(FindingLifecycle);
+/// Settles the started lifecycle if preparation aborts or the writer
+/// releases its last reference to the closure.
+pub(crate) struct FindingWrite(FindingLifecycle);
 
 impl Drop for FindingWrite {
     fn drop(&mut self) {
@@ -423,17 +427,19 @@ struct PauseState {
     entered: bool,
     waiting: bool,
     released: bool,
+    #[cfg(feature = "test-hooks")]
+    report_admitted: Option<bool>,
 }
 
 type PauseGate = Arc<(Mutex<PauseState>, Condvar)>;
 
-/// A deterministic integration-test gate inside a finding writer call,
-/// after dequeue and before the store transaction. Drop always releases it.
+/// A deterministic integration-test gate for finding writes and reports.
+/// Drop always releases it.
 #[doc(hidden)]
 pub struct RecordPause(PauseGate);
 
 impl RecordPause {
-    /// Wait until the writer has dequeued the call and entered the gate.
+    /// Wait until the operation has entered the gate.
     #[must_use]
     pub fn wait_entered(&self, timeout: Duration) -> bool {
         let (lock, ready) = &*self.0;
@@ -465,7 +471,22 @@ impl RecordPause {
         waiting
     }
 
-    /// Let the writer proceed to its transaction.
+    /// Wait for a paused Lua report's admission decision after release.
+    #[cfg(feature = "test-hooks")]
+    #[must_use]
+    pub fn wait_report_admitted(&self, timeout: Duration) -> Option<bool> {
+        let (lock, ready) = &*self.0;
+        let (state, _) = ready
+            .wait_timeout_while(
+                lock.lock().unwrap_or_else(PoisonError::into_inner),
+                timeout,
+                |state| state.report_admitted.is_none(),
+            )
+            .unwrap_or_else(PoisonError::into_inner);
+        state.report_admitted
+    }
+
+    /// Let the operation proceed.
     pub fn release(&self) {
         let (lock, ready) = &*self.0;
         lock.lock().unwrap_or_else(PoisonError::into_inner).released = true;
@@ -479,9 +500,9 @@ impl Drop for RecordPause {
     }
 }
 
-struct WriterPause(PauseGate);
+pub(crate) struct OperationPause(PauseGate);
 
-impl WriterPause {
+impl OperationPause {
     fn enter(&self) {
         let (lock, ready) = &*self.0;
         let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -491,6 +512,15 @@ impl WriterPause {
             state = ready.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
         drop(state);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn report_admission(&self, admitted: bool) {
+        let (lock, ready) = &*self.0;
+        lock.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .report_admitted = Some(admitted);
+        ready.notify_all();
     }
 }
 
@@ -542,6 +572,8 @@ impl Recorder {
             cleaner: clean::Cleaner::standard(),
             counts: Arc::default(),
             record_pause: Mutex::default(),
+            #[cfg(feature = "test-hooks")]
+            report_pause: Mutex::default(),
         }
     }
 
@@ -551,15 +583,35 @@ impl Recorder {
     #[doc(hidden)]
     #[must_use]
     pub fn pause_next_record(&self) -> RecordPause {
+        Self::pause(&self.record_pause)
+    }
+
+    /// Pause the next Lua report after lookup and before admission.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn pause_next_report_admission(&self) -> RecordPause {
+        Self::pause(&self.report_pause)
+    }
+
+    fn pause(slot: &Mutex<Option<OperationPause>>) -> RecordPause {
         let shared = Arc::new((Mutex::new(PauseState::default()), Condvar::new()));
-        let mut pause = self
-            .record_pause
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        assert!(pause.is_none(), "only one finding write pause at a time");
-        *pause = Some(WriterPause(Arc::clone(&shared)));
+        let mut pause = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(pause.is_none(), "only one pause per synchronization point");
+        *pause = Some(OperationPause(Arc::clone(&shared)));
         drop(pause);
         RecordPause(shared)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn pause_before_report_admission(&self) -> Option<OperationPause> {
+        let pause = self
+            .report_pause
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()?;
+        pause.enter();
+        Some(pause)
     }
 
     /// Completes real store I/O at the virtual lab's calling thread, preserving
@@ -638,6 +690,18 @@ impl Recorder {
         report: CheckReport,
         lifecycle: Option<FindingLifecycle>,
     ) -> Result<Outcome, RecordError> {
+        self.record_started(cx, check, report, lifecycle.map(FindingLifecycle::begin))
+            .await
+    }
+
+    /// Records with a writer lifecycle already started by report admission.
+    pub(crate) async fn record_started(
+        &self,
+        cx: &Cx,
+        check: &CheckInfo,
+        report: CheckReport,
+        lifecycle: Option<FindingWrite>,
+    ) -> Result<Outcome, RecordError> {
         let at = self.clock.now_utc();
         let job = report.job;
         let built = self.build(check, report, at)?;
@@ -653,9 +717,8 @@ impl Recorder {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         if let (Some(pause), Some(lifecycle)) = (&pause, &lifecycle) {
-            lifecycle.observe_pause(Arc::clone(&pause.0));
+            lifecycle.0.observe_pause(Arc::clone(&pause.0));
         }
-        let lifecycle = lifecycle.map(FindingLifecycle::begin);
         let write = Arc::new(move |conn: &mut Connection| {
             if let Some(pause) = &pause {
                 pause.enter();

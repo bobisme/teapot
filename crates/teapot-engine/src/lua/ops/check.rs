@@ -83,7 +83,7 @@ use teapot_lua::ops::{
 };
 
 use crate::engine::EngineCtx;
-use crate::findings::{CheckInfo, CheckReport, point_ref};
+use crate::findings::{CheckInfo, CheckReport, FindingWrite, point_ref};
 use crate::jobs::{AdmitError, JobEnded, JobRef, ProbeError, RequestTarget, TimingLane};
 use crate::replay::{Message, Outcome, Send};
 use crate::scan::timing::{self, Interrupted, Measurement, Outcome as TimingOutcome, Probe};
@@ -387,6 +387,8 @@ struct Active {
 
 #[derive(Default)]
 struct RunState {
+    /// Report admission closes before the pipeline can apply this run's slot.
+    closed: bool,
     /// `ctx:send` calls that were written (the `payloads` ceiling counts
     /// them, refused or not).
     attempts: u32,
@@ -495,13 +497,17 @@ pub fn not_in_check(api: &str) -> OpError {
 
 /// Takes the call out of the registry and cancels its Lua job, when
 /// [`run_active`] returns or its future is dropped.
-struct Registered {
+struct Registered<'a> {
     id: JobId,
+    call: &'a Active,
     child: Option<super::super::ParentedJob>,
 }
 
-impl Drop for Registered {
+impl Drop for Registered<'_> {
     fn drop(&mut self) {
+        // An operation can keep the Arc it looked up before removal. Close
+        // admission under the same lock it uses to start a finding write.
+        state(self.call).closed = true;
         calls().remove(&self.id);
     }
 }
@@ -530,7 +536,11 @@ pub async fn run_active(cx: &Cx, engine: &EngineCtx, run: ActiveRun) -> ActiveOu
         state: Mutex::new(RunState::default()),
     });
     calls().insert(id, Arc::clone(&registered));
-    let mut guard = Registered { id, child: None };
+    let mut guard = Registered {
+        id,
+        call: &registered,
+        child: None,
+    };
     let (tx, mut rx) = oneshot::channel::<JobResult>();
     let job = Job {
         id,
@@ -584,13 +594,7 @@ pub async fn run_active(cx: &Cx, engine: &EngineCtx, run: ActiveRun) -> ActiveOu
 /// refusal (its word), the report limit.
 pub async fn run(cx: &Cx, engine: &EngineCtx, job: JobId, op: CheckOp) -> OpResult {
     let Some(call) = active(job) else {
-        return Err(OpError {
-            code: 1,
-            reason: NOT_IN_ACTIVE_CHECK.to_owned(),
-            message: "ctx operations work only in an active check's run, which a scan calls"
-                .to_owned(),
-            fix: None,
-        });
+        return Err(not_in_active_check());
     };
     // A job that already ended: the check sent again after the error, so
     // its run ends here.
@@ -619,6 +623,15 @@ pub async fn run(cx: &Cx, engine: &EngineCtx, job: JobId, op: CheckOp) -> OpResu
         tracing::debug!(%job, reason = %error.reason, "ctx operation refused");
     }
     result
+}
+
+fn not_in_active_check() -> OpError {
+    OpError {
+        code: 1,
+        reason: NOT_IN_ACTIVE_CHECK.to_owned(),
+        message: "ctx operations work only in an active check's run, which a scan calls".to_owned(),
+        fix: None,
+    }
 }
 
 /// The error a script sees when the scan job is over.
@@ -1526,7 +1539,14 @@ async fn report_one(
     report: &ReportRequest,
 ) -> OpResult {
     let run = &call.run;
-    let evidence = take_report(call, report)?;
+    #[cfg(feature = "test-hooks")]
+    let pause = engine.findings.pause_before_report_admission();
+    let admission = admit_report(call, report);
+    #[cfg(feature = "test-hooks")]
+    if let Some(pause) = pause {
+        pause.report_admission(admission.is_ok());
+    }
+    let (evidence, write) = admission?;
     let mut out = CheckReport::new(run.target.endpoint.clone());
     out.point = run.point.as_ref().map(|p| {
         let mut point = point_ref(p);
@@ -1549,7 +1569,7 @@ async fn report_one(
     // cannot lose it (the sink is not called from here).
     let recorded = engine
         .findings
-        .record_with(cx, &info_of(&run.check), out, run.on_finding.clone())
+        .record_started(cx, &info_of(&run.check), out, write)
         .await;
     match recorded {
         Ok(outcome) => {
@@ -1568,11 +1588,19 @@ async fn report_one(
     }
 }
 
-/// Counts one report against [`MAX_REPORTS`]; its evidence, only the
-/// flows this run sent or was given.
-fn take_report(call: &Active, report: &ReportRequest) -> Result<Vec<Evidence>, OpError> {
+/// Admits a report against [`MAX_REPORTS`] and starts its write lifecycle
+/// before deregistration can let the scheduler check for pending writes.
+/// Evidence is limited to flows this run sent or was given.
+fn admit_report(
+    call: &Active,
+    report: &ReportRequest,
+) -> Result<(Vec<Evidence>, Option<FindingWrite>), OpError> {
     let run = &call.run;
     let mut st = state(call);
+    if st.closed {
+        drop(st);
+        return Err(not_in_active_check());
+    }
     if st.reports >= MAX_REPORTS {
         drop(st);
         return Err(OpError {
@@ -1596,8 +1624,9 @@ fn take_report(call: &Active, report: &ReportRequest) -> Result<Vec<Evidence>, O
             note: serde_json::json!({}),
         })
         .collect();
+    let write = run.on_finding.clone().map(OnFinding::begin);
     drop(st);
-    Ok(evidence)
+    Ok((evidence, write))
 }
 
 #[cfg(test)]
