@@ -173,6 +173,7 @@ impl World {
         // `target/` is longer than a Unix socket allows.
         let (run, run_dir) = crate::test_support::short_tempdir();
         fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700)).expect("chmod");
+        fs::create_dir(run_dir.join("tmp")).expect("short browser tmp");
         if fake {
             let exe = tmp.path().join("bin").join("chromium");
             let log = tmp.path().join("fake-log");
@@ -236,7 +237,8 @@ impl World {
             .arg("--project")
             .arg(self.root().join("p"))
             .env("HOME", self.root())
-            .env("TMPDIR", self.root().join("tmp"))
+            // Chromium's ProcessSingleton socket must fit in Unix sun_path.
+            .env("TMPDIR", self.run_dir.join("tmp"))
             .env("PATH", self.root().join("bin"))
             .env("XDG_RUNTIME_DIR", &self.run_dir)
             .env("XDG_DATA_HOME", self.root().join("data"))
@@ -349,6 +351,18 @@ impl World {
     fn profiles(&self) -> Vec<PathBuf> {
         fs::read_dir(self.root().join(".cache/teapot/browser-profiles"))
             .map_or_else(|_| Vec::new(), |d| d.flatten().map(|e| e.path()).collect())
+    }
+
+    /// The detailed end reason, kept in the job result rather than `crawl status`.
+    fn ended_because(&self, id: u64) -> Option<String> {
+        let project = teapot_store::project::ProjectDir::new(self.root().join("p"));
+        let conn = teapot_store::open::open_read(&project).ok()?;
+        teapot_store::jobs::get(&conn, id)
+            .ok()??
+            .result?
+            .get("ended_because")?
+            .as_str()
+            .map(str::to_owned)
     }
 
     /// The PIDs the fake browser logged.
@@ -777,7 +791,12 @@ fn real_chromium_the_spa_seed_with_no_mode_ends_in_browser_mode_and_reaches_a_br
     assert_eq!(exit, 0, "{value:#}");
     let crawl = &value["crawl"];
     eprintln!("{}", serde_json::to_string_pretty(crawl).expect("json"));
-    assert_eq!(crawl["state"], "completed", "{crawl:#}");
+    assert_eq!(
+        crawl["state"],
+        "completed",
+        "{crawl:#}\njob ended because: {:?}",
+        w.ended_because(crawl["job"].as_u64().unwrap_or(0))
+    );
     assert_eq!(crawl["settings"]["mode"], "browser");
     assert_eq!(guess(&value)["mode"], "browser");
     assert_eq!(guess(&value)["reason"], "mount-element");
