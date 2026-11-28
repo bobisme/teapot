@@ -824,21 +824,32 @@ fn real_chromium_teapot_stop_during_clearance_solve_reaps_browser_and_closes_pri
                 Duration::from_millis(50),
             )
             .is_err()
+            && w.profiles().is_empty()
         {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert!(gone(pid), "clearance browser {pid} survived teapot stop");
+    assert!(
+        gone(pid),
+        "clearance browser {pid} survived teapot stop: {}",
+        w.engine_logs()
+    );
     assert!(
         TcpStream::connect_timeout(
             &SocketAddr::from(([127, 0, 0, 1], port)),
             Duration::from_millis(100),
         )
         .is_err(),
-        "private solve listener {port} survived teapot stop for job {job}"
+        "private solve listener {port} survived teapot stop for job {job}: {}",
+        w.engine_logs()
     );
-    assert!(w.profiles().is_empty(), "profiles left: {:?}", w.profiles());
+    let profiles = w.profiles();
+    assert!(
+        profiles.is_empty(),
+        "profiles left: {profiles:?}: {}",
+        w.engine_logs()
+    );
     let (exit, jobs) = w.json(&["jobs", "list"]);
     assert_eq!(exit, 0, "{jobs:#}");
     let row = jobs["jobs"]
