@@ -1,15 +1,17 @@
 //! Native upstream TLS negotiation, multiplexing and admission through replay.
 
 use std::collections::BTreeMap;
+use std::future::{Future, poll_fn};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use asupersync::Cx;
+use asupersync::channel::oneshot;
 use asupersync::http::h2::Header;
 use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
 use asupersync::tls::TlsAcceptor;
@@ -88,6 +90,7 @@ pub struct FlushPause {
     net: VirtualNet,
     armed: Arc<AtomicBool>,
     waiting: Arc<AtomicBool>,
+    block_write: bool,
 }
 
 pub struct PausedFlush {
@@ -101,6 +104,7 @@ impl FlushPause {
             net,
             armed: Arc::new(AtomicBool::new(false)),
             waiting: Arc::new(AtomicBool::new(false)),
+            block_write: false,
         }
     }
 
@@ -129,6 +133,11 @@ impl AsyncWrite for PausedFlush {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
+        if self.pause.block_write && self.pause.armed.load(Ordering::Acquire) {
+            // Model a full send buffer while the peer is parked.
+            self.pause.waiting.store(true, Ordering::Release);
+            return Poll::Pending;
+        }
         Pin::new(&mut self.stream).poll_write(cx, buf)
     }
 
@@ -168,6 +177,7 @@ enum OpenCut {
     Queued,
     TimeoutAfterHeaders,
     StopAfterHeaders,
+    StopAfterCallerRepoll,
 }
 
 #[test]
@@ -183,6 +193,11 @@ fn h2_open_deadline_after_headers_persists_the_unknown_request_once() {
 #[test]
 fn h2_open_stop_after_headers_persists_the_unknown_request_once() {
     check_h2_open_cut(OpenCut::StopAfterHeaders);
+}
+
+#[test]
+fn h2_open_stop_after_caller_repoll_wakes_the_backpressured_owner() {
+    check_h2_open_cut(OpenCut::StopAfterCallerRepoll);
 }
 
 #[allow(
@@ -239,6 +254,7 @@ fn check_h2_open_cut(cut: OpenCut) {
         .expect("scope added");
     gate.scope().replace(scope);
     let before_commit = matches!(cut, OpenCut::Queued);
+    let caller_repoll = matches!(cut, OpenCut::StopAfterCallerRepoll);
     let run = Lab::new("h2-open-cut")
         .workers(4)
         .run(11, move |cx| async move {
@@ -258,7 +274,10 @@ fn check_h2_open_cut(cut: OpenCut) {
                 Arc::new(StateDirSpender(hallpass::StateDir::new(state))),
                 SpendOn::Caller,
             );
-            let pause = FlushPause::new(net.clone());
+            let pause = FlushPause {
+                block_write: caller_repoll,
+                ..FlushPause::new(net.clone())
+            };
             let connector = Connector::new(ConnectorParts {
                 resolver: Arc::new(ScriptedResolver::new().script(ALLOWED, [Step::answer([IP])])),
                 dialer: Arc::new(pause.clone()),
@@ -290,6 +309,8 @@ fn check_h2_open_cut(cut: OpenCut) {
             });
             let waiting = pause.waiting.clone();
             let server_clock = clock.clone();
+            let peer_stop = stop.clone();
+            let (settled, mut resume_peer) = oneshot::channel();
             let mut peer = cx
                 .spawn(move |peer_cx| async move {
                     let (socket, _) = listener.accept().await.expect("accept");
@@ -325,6 +346,9 @@ fn check_h2_open_cut(cut: OpenCut) {
                                     )
                                     .await
                                     .expect("warm-up response");
+                                if caller_repoll {
+                                    resume_peer.recv(&peer_cx).await.expect("open settled");
+                                }
                             } else {
                                 assert!(headers.iter().any(
                                     |header| header.name == ":method" && header.value == "POST"
@@ -333,7 +357,8 @@ fn check_h2_open_cut(cut: OpenCut) {
                                     asupersync::runtime::yield_now().await;
                                 }
                                 if matches!(cut, OpenCut::StopAfterHeaders) {
-                                    stop.stop(StopReason::Operator, "test stop after peer HEADERS");
+                                    peer_stop
+                                        .stop(StopReason::Operator, "test stop after peer HEADERS");
                                 }
                             }
                         }
@@ -360,7 +385,35 @@ fn check_h2_open_cut(cut: OpenCut) {
                 unreachable!()
             };
             head.line.as_mut().expect("line").method = WireBytes::from("POST");
-            let result = client.send(&cx, &request).await;
+            let result = if caller_repoll {
+                let mut send = pin!(client.send(&cx, &request));
+                loop {
+                    let backpressured = pause.waiting();
+                    let polled = poll_fn(|task| Poll::Ready(send.as_mut().poll(task))).await;
+                    assert!(
+                        polled.is_pending(),
+                        "open must still be waiting for the write"
+                    );
+                    if backpressured {
+                        // This poll followed the owner's pending write poll and
+                        // registered the caller's waker on the same ticket.
+                        break;
+                    }
+                    asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+                }
+                let stopped_at = cx.now();
+                stop.stop(StopReason::Operator, "test stop after caller repoll");
+                let result = send.await;
+                let settled_at = cx.now();
+                settled.send(&cx, ()).expect("peer waiting for settlement");
+                assert!(
+                    settled_at < stopped_at + Duration::from_secs(1),
+                    "settlement waited for a timer after the stop: {stopped_at:?} -> {settled_at:?}",
+                );
+                result
+            } else {
+                client.send(&cx, &request).await
+            };
             let paths = peer.join(&cx).await.expect("peer task");
             let ledger = allocator.status().expect("request ceiling");
             (result, paths, ledger.spent, net.dials_to(PEER).len())
@@ -382,7 +435,12 @@ fn check_h2_open_cut(cut: OpenCut) {
                 .is_none()
         );
     } else {
-        assert_eq!(paths, ["/item/0", "/item/1"]);
+        let expected_paths: &[_] = if caller_repoll {
+            &["/item/0"]
+        } else {
+            &["/item/0", "/item/1"]
+        };
+        assert_eq!(paths, expected_paths);
         assert_eq!(spent, Some(2), "warm-up and POST, once each");
         let replayed = result.expect("the possible send is a replay hop");
         assert_eq!(replayed.hops.len(), 1);

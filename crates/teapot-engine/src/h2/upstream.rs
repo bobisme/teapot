@@ -488,8 +488,15 @@ struct Opening {
     signal: mpsc::Sender<()>,
     deadline: Time,
     relay: Option<RelayOpen>,
+    claim: Arc<OpenClaim>,
+}
+
+#[derive(Default)]
+struct OpenClaim {
     /// One winner between caller cancellation and the owner's first write.
-    claimed: Arc<AtomicBool>,
+    held: AtomicBool,
+    /// The caller may hold the ticket's single waker while the owner writes.
+    owner_stop: Notify,
 }
 
 struct OpenReady {
@@ -798,7 +805,7 @@ impl Connection {
         let (signal, events) = mpsc::channel(1);
         let ticket = auth.stream.ticket.clone();
         let deadline = cx.now() + timeout;
-        let claimed = Arc::new(AtomicBool::new(false));
+        let claim = Arc::new(OpenClaim::default());
         let mut stream = ResponseStream {
             id: 0,
             conn: self.clone(),
@@ -816,7 +823,7 @@ impl Connection {
             signal,
             deadline,
             relay: relay.clone(),
-            claimed: claimed.clone(),
+            claim: claim.clone(),
         }));
         within_open(
             cx,
@@ -846,12 +853,15 @@ impl Connection {
             Ok(Err(_)) => Failure::Unopened,
             Err(cancelled) => cancelled,
         };
-        if !claimed.swap(true, Ordering::AcqRel) {
+        if !claim.held.swap(true, Ordering::AcqRel) {
             return Err(cancelled);
         }
         // The owner won. Stop queued uploads and keep the receiver alive
         // until the owner settles its bounded HEADERS write.
         stream.inbox.closed.store(true, Ordering::Release);
+        if matches!(&cancelled, Failure::Stopped(_)) {
+            claim.owner_stop.notify_one();
+        }
         let _ = self.commands.try_send(Command::Wake);
         let mut settle = pin!(stream_id.recv(cx));
         let ready =
@@ -1259,7 +1269,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
         let write = async {
             if open.ready.is_closed()
                 || open.inbox.closed.load(Ordering::Acquire)
-                || open.claimed.swap(true, Ordering::AcqRel)
+                || open.claim.held.swap(true, Ordering::AcqRel)
             {
                 return Ok(None);
             }
@@ -1269,14 +1279,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
                 .await
                 .map(Some)
         };
-        let result = within_open(
-            cx,
-            ticket.as_deref(),
-            open.relay.as_ref(),
-            open.deadline,
-            write,
-        )
-        .await;
+        let result = {
+            let mut owner_stop = pin!(open.claim.owner_stop.notified());
+            let mut write = pin!(within_open(
+                cx,
+                ticket.as_deref(),
+                open.relay.as_ref(),
+                open.deadline,
+                write,
+            ));
+            poll_fn(|task| {
+                // Register before polling the guarded write, which checks the
+                // ticket first, including when the caller woke us for a stop.
+                let _ = owner_stop.as_mut().poll(task);
+                write.as_mut().poll(task)
+            })
+            .await
+        };
         // Credential-bearing HEADERS have either crossed or failed. DATA and
         // the response lifetime do not retain a clearance mutation lease.
         drop(clearance_lease);
