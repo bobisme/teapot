@@ -104,8 +104,25 @@ fn names_a_secret(parts: &[String]) -> bool {
         || pair("secret", "key")
 }
 
-fn refuse_secret(key: &str, parts: &[String]) -> Result<(), CommandError> {
-    if names_a_secret(parts) {
+fn clearance_cookie_names_key(key: &str, registry: &[SectionEntry]) -> bool {
+    // This exact registered map contains cookie *names*, not cookie values.
+    // The Challenge section validates its bounded entries before saving.
+    key == "challenge.clearance-cookies"
+        && registry.iter().any(|section| {
+            section.name() == "challenge"
+                && section
+                    .keys()
+                    .iter()
+                    .any(|info| info.key == key && info.ty == "map")
+        })
+}
+
+fn refuse_secret(
+    key: &str,
+    parts: &[String],
+    registry: &[SectionEntry],
+) -> Result<(), CommandError> {
+    if names_a_secret(parts) && !clearance_cookie_names_key(key, registry) {
         return Err(CommandError::usage(
             "secret-in-config",
             format!(
@@ -531,7 +548,7 @@ pub(crate) fn set(
 ) -> Result<Reply<SettingChange>, CommandError> {
     let key = args.key.as_str();
     let parts = parse_key(key)?;
-    refuse_secret(key, &parts)?;
+    refuse_secret(key, &parts, registry)?;
     check_section(key, &parts, registry)?;
     let config = load(ctx, registry, true)?;
     let previous = lookup(&config, &parts).map(to_json);

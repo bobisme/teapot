@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::exit_codes::{code, stderr, stdout};
 
@@ -114,6 +114,73 @@ fn config_set_then_get_and_unset() {
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     let out = run(&dir, tmp.path(), &["config", "get", "budget.max-store-mib"]);
     assert_eq!(json(&out)["setting"]["set"], false);
+}
+
+#[test]
+fn clearance_cookie_names_can_be_set_without_accepting_secret_keys() {
+    let (tmp, dir) = setup();
+    run(&dir, tmp.path(), &["projects", "init"]);
+    let config = dir.join(".teapot/config.toml");
+    let names = r#"{ cloudflare = ["teapot_clearance"] }"#;
+
+    let out = run(
+        &dir,
+        tmp.path(),
+        &["config", "set", "challenge.clearance-cookies", names],
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let set = json(&out);
+    assert_eq!(set["setting"]["saved"], true);
+    assert_eq!(
+        set["setting"]["value"],
+        json!({"cloudflare": ["teapot_clearance"]})
+    );
+    let out = run(
+        &dir,
+        tmp.path(),
+        &["config", "get", "challenge.clearance-cookies"],
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(
+        json(&out)["setting"]["value"],
+        json!({"cloudflare": ["teapot_clearance"]})
+    );
+    let before = std::fs::read_to_string(&config).expect("config");
+    assert!(before.contains("teapot_clearance"), "{before}");
+
+    for (key, value, reason) in [
+        (
+            "challenge.clearance-cookies",
+            r#"{ cloudflare = ["bad name"] }"#,
+            "invalid-value",
+        ),
+        (
+            "challenge.clearance-cookies.secret",
+            "hunter2-secret",
+            "secret-in-config",
+        ),
+        ("proxy.cookie-jar", "hunter2-secret", "secret-in-config"),
+    ] {
+        let out = run(&dir, tmp.path(), &["config", "set", key, value]);
+        assert_eq!(code(&out), 1, "{key}: {}", stderr(&out));
+        assert!(stderr(&out).contains(reason), "{key}: {}", stderr(&out));
+        assert!(!stderr(&out).contains(value), "{key}: {}", stderr(&out));
+        assert_eq!(std::fs::read_to_string(&config).expect("config"), before);
+    }
+
+    let conn =
+        teapot_store::open::open_read(&teapot_store::project::ProjectDir::new(&dir)).expect("open");
+    let rows = teapot_store::audit::recent(&conn, 20).expect("audit");
+    let sets: Vec<_> = rows
+        .iter()
+        .filter(|row| row.command == "config.set")
+        .collect();
+    assert_eq!(sets.len(), 4);
+    for row in sets {
+        assert!(row.args.contains(r#""secret":"value""#), "{}", row.args);
+        assert!(!row.args.contains("teapot_clearance"), "{}", row.args);
+        assert!(!row.args.contains("hunter2"), "{}", row.args);
+    }
 }
 
 #[test]
