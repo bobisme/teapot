@@ -730,6 +730,10 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl StopController {
+    pub(crate) fn gate(&self) -> &Gate {
+        &self.inner.gate
+    }
+
     /// A controller over `gate` (whose latched stop it shares) with the
     /// engine's clock.
     #[must_use]

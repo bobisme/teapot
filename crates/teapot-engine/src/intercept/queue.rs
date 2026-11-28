@@ -260,7 +260,7 @@ pub struct Paused {
 }
 
 /// The upgrade-flow facts needed to re-check a client-to-server WebSocket
-/// content edit against the current scope. Payload bytes are deliberately not
+/// content edit against the current scope and pass. Payload bytes are deliberately not
 /// part of this guard: scope and the pass judge the connection, not secrets in
 /// the application message.
 #[derive(Clone, PartialEq, Eq)]
@@ -271,6 +271,8 @@ pub(crate) struct WebSocketEditGuard {
     pub(crate) destination: Destination,
     /// Connection facts used by the ordinary scope gate.
     pub(crate) facts: ConnectionFacts,
+    /// Checks the exact address and resolved name of the live connection.
+    pub(crate) lease: crate::gate::lease::LeaseGuard,
 }
 
 /// A WebSocket message as it stands after Lua and before operator intercept.
@@ -389,7 +391,10 @@ pub(crate) enum WebSocketDecision {
     /// Send the post-Lua message unchanged.
     Forward,
     /// Send this payload with the same opcode.
-    Edit(Vec<u8>, Option<crate::stop::Ticket>),
+    Edit(
+        Vec<u8>,
+        Option<Box<crate::websocket::intercept::AdmittedEdit>>,
+    ),
     /// Send no data frame for the message.
     Drop,
 }
@@ -966,7 +971,7 @@ impl InterceptQueue {
     }
 
     /// Decides one paused WebSocket message. Kept crate-private so every
-    /// operator edit goes through `Intercept`'s current-scope and UTF-8
+    /// operator edit goes through `Intercept`'s scope, pass and UTF-8
     /// checks; forward/drop helpers there use the same path.
     pub(crate) fn resume_websocket(
         &self,
@@ -974,8 +979,10 @@ impl InterceptQueue {
         decision: WebSocketDecision,
     ) -> Result<(), WebSocketQueueError> {
         let mut state = lock(&self.inner.state);
-        if let WebSocketDecision::Edit(_, Some(ticket)) = &decision {
-            ticket.check().map_err(WebSocketQueueError::Interrupted)?;
+        if let WebSocketDecision::Edit(_, Some(edit)) = &decision {
+            edit.ticket
+                .check()
+                .map_err(WebSocketQueueError::Interrupted)?;
         }
         let entry = state
             .remove_websocket(id)

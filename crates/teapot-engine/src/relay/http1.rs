@@ -3205,6 +3205,7 @@ where
             crate::websocket::intercept::WebSocketIntercept::new(
                 self.ctx.intercept.clone(),
                 upgrade,
+                leg.lease.guard(),
             )
         });
         let injection = match (&switch, upgrade.as_ref()) {

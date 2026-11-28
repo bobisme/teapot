@@ -41,6 +41,7 @@ use teapot_engine::dispatch::{ConnContext, ConnSettings, Dispatcher, MinterSlot}
 use teapot_engine::gate::load::{self, PassLocation, PassSource};
 use teapot_engine::gate::window::{RequestTime, Window};
 use teapot_engine::gate::{GateSettings, RelayPolicy};
+use teapot_engine::h2::driver::Limits;
 use teapot_engine::jobs::listener::{JobListener, MAX_CONNECTIONS, REFUSED_HEADER};
 use teapot_engine::jobs::{
     JobHandle, JobRecords, JobSpec, JobState, Jobs, JobsParts, MemoryRecords,
@@ -53,6 +54,7 @@ use teapot_engine::relay::loop_guard::OwnListeners;
 use teapot_engine::relay::timeouts::RelayTimeouts;
 use teapot_engine::stop::StopController;
 use teapot_engine::tls::client_config::{TrustSettings, UpstreamTls};
+use teapot_engine::tls::intercept::Interception;
 use teapot_lab::clock::LabClock;
 use teapot_lab::driver::{Lab, name_task};
 use teapot_lab::fault::{DirPlan, FaultPlan};
@@ -377,6 +379,7 @@ struct Ctl {
     listeners: OwnListeners,
     /// Trusts teapot's lab CA, as the job's browser does.
     client_tls: rustls::ClientConfig,
+    pass: std::path::PathBuf,
 }
 
 /// teapot's CA and the origin's, made at the lab clock's base date (no task
@@ -546,7 +549,7 @@ where
             std::fs::set_permissions(&pass, std::fs::Permissions::from_mode(0o600)).expect("chmod");
             let gate = load::open(
                 Some(&PassLocation {
-                    path: pass,
+                    path: pass.clone(),
                     source: PassSource::Flag,
                 }),
                 GateSettings {
@@ -588,6 +591,7 @@ where
             let listeners = OwnListeners::new(vec![addr(PROXY)]);
             let mut ctx = ConnContext {
                 capture,
+                interception: Arc::new(Interception::default().with_http2(Some(Limits::default()))),
                 minter: Arc::new(MinterSlot::new(pki.teapot.minter())),
                 relay: RelayTimeouts {
                     upstream_response: Duration::from_secs(11),
@@ -644,6 +648,7 @@ where
                 ctx,
                 listeners,
                 client_tls,
+                pass,
             };
             let out = scenario(cx.clone(), ctl).await;
             // Every job ends before the run does.
@@ -973,6 +978,9 @@ fn a_connect_off_scope_is_refused_before_the_200_and_nothing_is_dialled() {
         ran.flows[0]
     );
 }
+
+#[path = "m6_containment.rs"]
+mod m6_containment;
 
 /// CONNECT `app.example.test:443`, TLS to teapot's leaf, then `request`
 /// inside the tunnel: what came before the TLS and the reply inside it.

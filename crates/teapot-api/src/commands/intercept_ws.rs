@@ -242,7 +242,7 @@ impl Command for WsEdit {
     type Args = WsEditArgs;
     type Output = WsDecision;
     const SPEC: CommandSpec = CommandSpec::new("intercept.ws.edit", "Edit and forward a paused WebSocket message", "edited")
-        .about("Replaces one paused data-message payload and forwards it. Text messages require UTF-8. A client-to-server edit rechecks current scope before release; refusal exits 4, names the scope fix and leaves the message paused. Content edits spend no request unit.")
+        .about("Replaces one paused data-message payload and forwards it. Text messages require UTF-8. A client-to-server edit rechecks current scope and pass before release. A policy refusal exits 4 and leaves the message paused. Content edits spend no request unit.")
         .mutating().args(&[ArgHint::positional("id").value_name("ID"), ArgHint::flag("text").value_name("TEXT").redact(Redaction::Body), ArgHint::flag("file").value_name("FILE").path(PathForm::File)])
         .columns(DECISION_COLUMNS)
         .examples(&[Example::new("Replace text", "teapot intercept ws edit 1 --text replacement"), Example::new("Replace binary", "teapot intercept ws edit 1 --file payload.bin")])

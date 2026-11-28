@@ -14,7 +14,7 @@ use asupersync::http::h2::{Frame, connection::CLIENT_PREFACE};
 use hallpass::StateDir;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde_json::{Value, json};
-use teapot_api::registry::{ClientKind, CollectItems, Confirmation};
+use teapot_api::registry::{ClientKind, CollectItems, CommandError, Confirmation};
 use teapot_api::socket::client::{ClientConfig, Connection};
 use teapot_api::socket::protocol::Hello;
 use teapot_core::dirs::Env;
@@ -23,6 +23,7 @@ use teapot_core::flow::{
     HttpVersion, Origin, Provenance, Request, RequestLine, Response, Scheme, StatusLine, Timing,
     WireBytes,
 };
+use teapot_core::scope::Scope;
 use teapot_engine::clock::SystemClock;
 use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
 use teapot_engine::h2::raw;
@@ -310,7 +311,7 @@ impl Running {
         Self { started, thread }
     }
 
-    fn replay(&self, http1: bool) -> Value {
+    fn call(&self, command: &str, args: &Value) -> Result<Value, CommandError> {
         let mut conn = Connection::connect(
             &self.started.control_socket,
             &Hello::new(ClientKind::Cli, None),
@@ -318,13 +319,19 @@ impl Running {
         )
         .expect("control socket");
         conn.call(
-            "flows.replay",
-            &json!({"flow": "1", "http1": http1, "session": "none"}),
+            command,
+            args,
             Confirmation::Yes,
             &mut CollectItems::default(),
         )
-        .unwrap_or_else(|error| panic!("flows.replay: {error:?}"))
-        .value
+        .map(|reply| reply.value)
+    }
+
+    fn replay(&self, http1: bool) -> Result<Value, CommandError> {
+        self.call(
+            "flows.replay",
+            &json!({"flow": "1", "http1": http1, "session": "none"}),
+        )
     }
 
     fn stop(self) {
@@ -343,10 +350,27 @@ fn recorded_h2_defaults_to_h2_and_http1_override_reaches_the_peer_and_store() {
     let project = seed_project(tmp.path(), peer.addr.port());
     let engine = Running::start(tmp.path(), &project, peer.addr.port());
 
-    let h2 = engine.replay(false);
+    let scope = engine.started.engine.scope.current();
+    engine.started.engine.scope.replace(Scope::default());
+    assert!(matches!(
+        engine.replay(false),
+        Err(error) if error.reason() == "out-of-scope"
+    ));
+    assert!(matches!(
+        engine.call("requests.send", &json!({
+            "method": "GET",
+            "url": format!("https://{}/health", peer.addr),
+            "http2": true,
+            "session": "none",
+        })),
+        Err(error) if error.reason() == "out-of-scope"
+    ));
+    engine.started.engine.scope.replace((*scope).clone());
+
+    let h2 = engine.replay(false).expect("HTTP/2 replay");
     assert_eq!(h2["parent"], 1, "{h2}");
     assert_eq!(h2["status"], 200, "{h2}");
-    let h1 = engine.replay(true);
+    let h1 = engine.replay(true).expect("HTTP/1 replay");
     assert_eq!(h1["parent"], 1, "{h1}");
     assert_eq!(h1["status"], 200, "{h1}");
     assert_eq!(

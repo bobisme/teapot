@@ -718,13 +718,26 @@ impl Gate {
         target_name: Option<&CanonicalName>,
         counted: bool,
     ) -> Result<Option<String>, Refusal> {
+        self.address_check_then(addr, permit, target_name, counted, std::convert::identity)
+    }
+
+    /// Keep the pass fixed from the address decision through one synchronous
+    /// action. The action must not wait for I/O or call back into the gate.
+    pub(super) fn address_check_then<T>(
+        &self,
+        addr: SocketAddr,
+        permit: Option<&Permit>,
+        target_name: Option<&CanonicalName>,
+        counted: bool,
+        apply: impl FnOnce(Option<String>) -> T,
+    ) -> Result<T, Refusal> {
         let provenance = permit.map_or(Provenance::Originated, |p| p.provenance);
         let asks = questions(permit, target_name).map_err(|r| r.at(addr))?;
         let ip = addr.ip().to_canonical();
         let addr = SocketAddr::new(ip, addr.port());
         let now = self.now();
         let mut state = self.lock();
-        match &mut *state {
+        let admitted = match &mut *state {
             State::Unbound if self.inner.settings.required => Err(pass_required().at(addr)),
             State::Unbound => Ok(None),
             State::Failed { refusal, .. } => Err(refusal.clone().at(addr)),
@@ -734,7 +747,7 @@ impl Gate {
                     if counted {
                         self.inner.off_pass.fetch_add(1, Ordering::Relaxed);
                     }
-                    return Ok(None);
+                    return Ok(apply(None));
                 }
                 if let Some(stop) = &bound.stop {
                     return Err(stop.refusal.clone().at(addr));
@@ -775,7 +788,10 @@ impl Gate {
                 }
                 Ok(label)
             }
-        }
+        };
+        let result = admitted.map(apply);
+        drop(state);
+        result
     }
 
     /// True when a destination of the start or the current pass that holds

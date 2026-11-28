@@ -17,8 +17,6 @@ mod m6_clearance_capture;
 mod m6_clearance_containment;
 #[path = "lab/m6_clearance_jobs.rs"]
 mod m6_clearance_jobs;
-#[path = "lab/m6_containment.rs"]
-mod m6_containment;
 #[path = "lab/m6_demo_containment.rs"]
 mod m6_demo_containment;
 #[path = "lab/m6_impersonate.rs"]

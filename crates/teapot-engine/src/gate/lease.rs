@@ -248,6 +248,18 @@ pub struct LeaseGuard {
     held: Option<Guarded>,
 }
 
+impl PartialEq for LeaseGuard {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.held, &other.held) {
+            (Some(left), Some(right)) => left.cell.ptr_eq(&right.cell),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for LeaseGuard {}
+
 #[derive(Debug, Clone)]
 struct Guarded {
     gate: Gate,
@@ -363,13 +375,24 @@ impl LeaseGuard {
     /// [`LeaseCheckError::Closed`] when the connection ended, or
     /// [`LeaseCheckError::Refused`] when the current pass refuses it.
     pub fn check(&self, permit: &Permit) -> Result<(), LeaseCheckError> {
+        self.check_then(permit, || ())
+    }
+
+    /// Poll a live connection's writer with the originated address decision
+    /// still in force. The poll must be synchronous and nonblocking.
+    pub(crate) fn check_then<T>(
+        &self,
+        permit: &Permit,
+        poll: impl FnOnce() -> T,
+    ) -> Result<T, LeaseCheckError> {
         let Some(held) = &self.held else {
-            return Ok(());
+            return Ok(poll());
         };
         let cell = held.cell.upgrade().ok_or(LeaseCheckError::Closed)?;
         held.gate
-            .probe_address(cell.addr, Some(permit), cell.name.as_ref())
-            .map(|_| ())
+            .address_check_then(cell.addr, Some(permit), cell.name.as_ref(), false, |_| {
+                poll()
+            })
             .map_err(LeaseCheckError::Refused)
     }
 }

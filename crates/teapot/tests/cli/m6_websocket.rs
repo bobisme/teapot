@@ -377,11 +377,11 @@ fn connect(proxy: &str, origin: SocketAddr) -> TcpStream {
     stream.set_read_timeout(Some(GUARD)).expect("timeout");
     write!(stream, "GET http://{origin}/ws HTTP/1.1\r\nhost: {origin}\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: {KEY}\r\nsec-websocket-version: 13\r\n\r\n").expect("upgrade");
     let head = read_head(&mut stream);
-    assert!(
-        head.starts_with(b"HTTP/1.1 101"),
-        "{}",
-        String::from_utf8_lossy(&head)
-    );
+    if !head.starts_with(b"HTTP/1.1 101") {
+        let mut body = String::new();
+        let _ = stream.read_to_string(&mut body);
+        panic!("{}{}", String::from_utf8_lossy(&head), body);
+    }
     stream
 }
 fn send_text(stream: &mut TcpStream, text: &str) {
@@ -795,4 +795,116 @@ fn killed_after_wire_write_retains_intent_when_capture_cannot_commit() {
     );
     drop(client);
     let _ = peer.join();
+}
+
+fn off_pass_file(world: &World) -> PathBuf {
+    let pass = world.root().join("engagement.pass.toml");
+    fs::write(
+        &pass,
+        r#"format = 1
+id = "m6-websocket-containment"
+name = "WebSocket containment"
+
+[approval]
+owner = "teapot lab"
+reference = "bn-1n10"
+operator = "teapot lab"
+valid_from = 2020-01-01T00:00:00Z
+valid_until = 2100-01-01T00:00:00Z
+revoked = false
+
+[[destination]]
+label = "other-loopback"
+address = "127.0.0.2"
+protocol = "tcp"
+ports = 80
+"#,
+    )
+    .expect("write pass");
+    fs::set_permissions(&pass, fs::Permissions::from_mode(0o600)).expect("pass mode");
+    pass
+}
+
+#[test]
+fn an_off_pass_websocket_peer_receives_only_the_original_on_proxy_stop() {
+    let world = World::new();
+    let pass = off_pass_file(&world);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("origin");
+    let origin = listener.local_addr().expect("origin address");
+    let peer = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        stream.set_read_timeout(Some(GUARD)).expect("peer timeout");
+        assert!(read_head(&mut stream).starts_with(b"GET /ws "));
+        write!(stream, "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {ACCEPT}\r\n\r\n").expect("handshake");
+        let mut received = Vec::new();
+        stream.read_to_end(&mut received).expect("peer reached EOF");
+        received
+    });
+    let start = world.json(
+        &[
+            "proxy",
+            "start",
+            "--detach",
+            "--listen",
+            "127.0.0.1:0",
+            "--pass",
+            pass.to_str().expect("pass path"),
+            "--no-enforce",
+        ],
+        0,
+    );
+    let proxy = start["proxy"]["engine"]["listener"]
+        .as_str()
+        .expect("proxy");
+    world.json(&["scope", "add", "127.0.0.1"], 0);
+    world.json(
+        &[
+            "intercept",
+            "ws",
+            "rules",
+            "add",
+            "host:127.0.0.1",
+            "--direction",
+            "client-to-server",
+            "--opcode",
+            "text",
+            "--name",
+            "containment",
+        ],
+        0,
+    );
+    let mut client = connect(proxy, origin);
+    send_text(&mut client, "paused original");
+    let paused = wait_queue(&world);
+    let id = paused["id"].as_u64().expect("hold ID").to_string();
+    let flow = paused["flow"].as_u64().expect("flow ID").to_string();
+    let edit = world.json(
+        &["intercept", "ws", "edit", &id, "--text", "replacement"],
+        4,
+    );
+    assert_eq!(edit["error"]["reason"], "address-not-listed", "{edit:#}");
+    let inject = world.json(
+        &[
+            "flows",
+            "ws",
+            "send",
+            &flow,
+            "--text",
+            "injection",
+            "--to",
+            "server",
+            "--yes",
+        ],
+        4,
+    );
+    assert_eq!(
+        inject["error"]["reason"], "address-not-listed",
+        "{inject:#}"
+    );
+    assert_eq!(wait_queue(&world)["id"], paused["id"]);
+    world.json(&["proxy", "stop"], 0);
+    assert_eq!(
+        peer.join().expect("origin peer"),
+        frame(1, b"paused original", Some([1, 2, 3, 4])),
+    );
 }

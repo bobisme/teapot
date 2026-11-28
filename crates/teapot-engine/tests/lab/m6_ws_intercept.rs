@@ -1774,3 +1774,129 @@ fn timeout_compression_disconnect_and_revocation_leave_no_orphaned_holds() {
     assert_eq!(revoked.queue().websocket_len(), 0);
     assert_eq!(QUEUE_FULL_TAG, "intercept-ws-skipped:queue-full");
 }
+
+#[derive(Clone, Copy, Debug)]
+enum EditWithdrawal {
+    Scope,
+    Pass,
+}
+
+const WITHDRAWAL_BASE_PASS: &str = r#"format = 1
+id = "ws-edit-withdrawal"
+name = "WebSocket edit withdrawal"
+
+[approval]
+owner = "Owner"
+reference = "lab"
+operator = "tester"
+valid_from = "2029-12-31T00:00:00Z"
+valid_until = "2030-01-01T01:00:00Z"
+revoked = false
+
+[[destination]]
+label = "other-peer"
+address = "192.0.2.20"
+protocol = "tcp"
+ports = 80
+"#;
+
+const WITHDRAWAL_ORIGIN_GRANT: &str = r#"
+[[destination]]
+label = "origin"
+address = "192.0.2.10"
+protocol = "tcp"
+ports = 80
+"#;
+
+fn edit_withdrawal_before_first_write(withdrawal: EditWithdrawal) {
+    let dir = tempfile::tempdir().expect("pass directory");
+    let path = dir.path().join("engagement.pass.toml");
+    std::fs::write(
+        &path,
+        format!("{WITHDRAWAL_BASE_PASS}{WITHDRAWAL_ORIGIN_GRANT}"),
+    )
+    .expect("write pass");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("pass mode");
+    let clock = LabClock::default().shared();
+    let gate = Arc::new(Gate::bound(
+        hallpass::load(&path).expect("load pass"),
+        GateSettings::default(),
+        clock.clone(),
+    ));
+    let scope = scope(&["192.0.2.10"]);
+    let intercept = Intercept::load(
+        &section(WebSocketDirection::ClientToServer, 4, 10),
+        scope.clone(),
+        clock.clone(),
+        None,
+    );
+    assert!(
+        intercept.bind_stop(teapot_engine::stop::StopController::new(
+            (*gate).clone(),
+            clock
+        ))
+    );
+
+    let net = VirtualNet::new();
+    echo_origin(&net, false, None);
+    let live_gate = Arc::clone(&gate);
+    run(
+        216,
+        &net,
+        Opts {
+            capture: None,
+            intercept: intercept.clone(),
+            gate: Some(gate),
+            lua: LuaEvents::off(),
+        },
+        move |cx, net| async move {
+            let mut stream = client(&net);
+            handshake(&mut stream, false).await;
+            stream
+                .write_all(&masked(true, 1, b"pause original"))
+                .await
+                .expect("pause message");
+            let hold = wait_paused(&cx, &intercept).await;
+            intercept
+                .websocket_edit(hold.id, b"edited".to_vec())
+                .expect("edit admitted while policy permits it");
+            assert_eq!(intercept.queue().websocket_len(), 0);
+            let peer = net.handle(addr(ORIGIN));
+            let received = &peer.connections()[0].far.received;
+            assert!(received.ends_with(b"\r\n\r\n"));
+            let handshake_bytes = received.len();
+
+            // The virtual scheduler cannot run the woken relay until this
+            // task yields. Withdraw authorization before its first write.
+            match withdrawal {
+                EditWithdrawal::Scope => {
+                    scope.replace(Scope::default());
+                }
+                EditWithdrawal::Pass => {
+                    std::fs::write(&path, WITHDRAWAL_BASE_PASS).expect("withdraw origin grant");
+                    assert!(matches!(
+                        live_gate.recheck(),
+                        teapot_engine::gate::watch::Recheck::Applied { .. }
+                    ));
+                    assert!(live_gate.latched_stop().is_none());
+                }
+            }
+            assert_eq!(read_exact(&mut stream, 1).await, Vec::<u8>::new());
+            assert_eq!(
+                peer.connections()[0].far.received.len(),
+                handshake_bytes,
+                "{withdrawal:?}: the upstream peer must receive zero edited frame bytes"
+            );
+        },
+    );
+}
+
+#[test]
+fn scope_removed_after_edit_admission_prevents_first_wire_byte() {
+    edit_withdrawal_before_first_write(EditWithdrawal::Scope);
+}
+
+#[test]
+fn pass_narrowed_after_edit_admission_prevents_first_wire_byte() {
+    edit_withdrawal_before_first_write(EditWithdrawal::Pass);
+}

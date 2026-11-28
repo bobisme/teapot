@@ -227,15 +227,21 @@ struct ReplacementRange {
 #[derive(Debug)]
 struct ActiveEdit {
     message: WsMessage,
+    admitted: Option<Box<super::intercept::AdmittedEdit>>,
     payload_start: usize,
     payload_end: usize,
     payload_written: usize,
 }
 
 impl ActiveEdit {
-    const fn new(message: WsMessage, range: ReplacementRange) -> Self {
+    const fn new(
+        message: WsMessage,
+        range: ReplacementRange,
+        admitted: Option<Box<super::intercept::AdmittedEdit>>,
+    ) -> Self {
         Self {
             message,
+            admitted,
             payload_start: range.payload_start,
             payload_end: range.payload_end,
             payload_written: 0,
@@ -336,8 +342,6 @@ struct Pump {
     pending: Option<PendingMessage>,
     decided: Option<DecidedMessage>,
     deliveries: Vec<crate::intercept::queue::FlowGuard>,
-    /// Retained through the edited output and its flush so a stop can cut it.
-    edit_ticket: Option<crate::stop::Ticket>,
     /// An operator edit is evidence only after its replacement write and
     /// flush settle. Until then this tracks the payload prefix that actually
     /// crossed the writer.
@@ -388,7 +392,6 @@ impl Pump {
             pending: None,
             decided: None,
             deliveries: Vec::new(),
-            edit_ticket: None,
             active_edit: None,
             completed_edits: Vec::new(),
             failed_edits: Vec::new(),
@@ -469,10 +472,26 @@ impl Pump {
     }
 
     fn fail_active_edit(&mut self) {
-        self.edit_ticket = None;
         if let Some(edit) = self.active_edit.take() {
             self.failed_edits.push(edit.interrupted());
         }
+    }
+
+    fn admitted_edit(&self) -> Option<&super::intercept::AdmittedEdit> {
+        self.active_edit.as_ref()?.admitted.as_deref()
+    }
+
+    fn poll_edit_io<T>(&self, poll: impl FnOnce() -> Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        let Some(edit) = self.admitted_edit() else {
+            return poll();
+        };
+        edit.poll_if_allowed(poll).unwrap_or_else(|refusal| {
+            tracing::debug!(%refusal, "WebSocket edit delivery refused");
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                refusal,
+            )))
+        })
     }
 
     /// The stream ended or failed: an open message is captured as
@@ -578,8 +597,8 @@ impl Pump {
             if self.done {
                 return Poll::Ready(Ok(()));
             }
-            if let Some(ticket) = &self.edit_ticket {
-                let mut interrupted = ticket.interrupted(cx);
+            if let Some(edit) = self.admitted_edit() {
+                let mut interrupted = edit.ticket.interrupted(cx);
                 if let Poll::Ready(interruption) = Pin::new(&mut interrupted).poll(task) {
                     self.fail_active_edit();
                     self.injection_end = Some(interruption.reason);
@@ -635,16 +654,18 @@ impl Pump {
             }
             // bn-2nel: what the hold released goes first.
             if self.out_at < self.out.len() {
-                match Pin::new(&mut *to).poll_write(task, &self.out[self.out_at..]) {
+                match self
+                    .poll_edit_io(|| Pin::new(&mut *to).poll_write(task, &self.out[self.out_at..]))
+                {
                     Poll::Ready(Ok(0)) => {
                         self.fail_active_edit();
                         return Poll::Ready(Err((Side::To, io::ErrorKind::WriteZero.into())));
                     }
                     Poll::Ready(Ok(n)) => {
-                        if let Some(ticket) = &self.edit_ticket {
-                            ticket.sent(n as u64);
-                        }
                         if let Some(edit) = &mut self.active_edit {
+                            if let Some(admitted) = &edit.admitted {
+                                admitted.ticket.sent(n as u64);
+                            }
                             edit.wrote(self.out_at, self.out_at + n);
                         }
                         self.out_at += n;
@@ -684,11 +705,10 @@ impl Pump {
                 }
             }
             if self.flush {
-                match Pin::new(&mut *to).poll_flush(task) {
+                match self.poll_edit_io(|| Pin::new(&mut *to).poll_flush(task)) {
                     Poll::Ready(Ok(())) => {
                         self.flush = false;
                         self.deliveries.clear();
-                        self.edit_ticket = None;
                         if let Some(edit) = self.active_edit.take() {
                             self.completed_edits.push(edit.message);
                         }
@@ -1367,7 +1387,7 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
                     Some(original)
                 }
             }
-            crate::intercept::queue::WebSocketDecision::Edit(payload, ticket) => {
+            crate::intercept::queue::WebSocketDecision::Edit(payload, admitted) => {
                 let retained = if controls_released {
                     &[][..]
                 } else {
@@ -1377,10 +1397,10 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
                     replace_held(hold, &mut pump.out, retained, span, &original, &payload)
                 {
                     debug_assert!(pump.active_edit.is_none());
-                    pump.edit_ticket = ticket;
                     pump.active_edit = Some(ActiveEdit::new(
                         sent_message(&original, &payload, true),
                         range,
+                        admitted,
                     ));
                     None
                 } else {

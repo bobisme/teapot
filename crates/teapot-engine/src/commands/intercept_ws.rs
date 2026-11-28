@@ -455,7 +455,7 @@ fn edit_input(args: &WsEditArgs) -> Result<Vec<u8>, CommandError> {
         )),
     }
 }
-fn edit_error(ctx: &EngineCtx, error: WebSocketEditError) -> CommandError {
+fn edit_error(error: WebSocketEditError) -> CommandError {
     match error {
         WebSocketEditError::Queue(WebSocketQueueError::Interrupted(error)) => {
             CommandError::with_reason(
@@ -467,13 +467,14 @@ fn edit_error(ctx: &EngineCtx, error: WebSocketEditError) -> CommandError {
             .with_fix("teapot resume")
         }
         WebSocketEditError::Queue(error) => not_held(&error),
-        WebSocketEditError::Refused(refusal) => {
-            CommandError::from(&ctx.gate.count_refusal(*refusal))
-        }
+        WebSocketEditError::Refused(refusal) => CommandError::from(refusal.as_ref()),
         WebSocketEditError::InvalidUtf8 => CommandError::usage("invalid-utf8", error.to_string()),
         WebSocketEditError::TooLarge => CommandError::usage("input-too-large", error.to_string()),
         WebSocketEditError::NoDestination => {
             CommandError::usage("no-destination", error.to_string())
+        }
+        WebSocketEditError::ConnectionEnded => {
+            CommandError::usage("connection-ended", error.to_string())
         }
         WebSocketEditError::Stopped(error) => error.into(),
         WebSocketEditError::StopUnavailable => {
@@ -498,7 +499,7 @@ impl Handler<EngineCtx> for WsEdit {
             let payload = edit_input(&args)?;
             ctx.intercept
                 .websocket_edit(held.id, payload)
-                .map_err(|error| edit_error(ctx, error))?;
+                .map_err(edit_error)?;
             Ok(Reply::new(decision(&held, "edited")).next("teapot intercept ws queue list"))
         });
         std::future::ready(result)

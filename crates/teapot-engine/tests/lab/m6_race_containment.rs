@@ -234,3 +234,30 @@ url = "https://{origin}/health"
     assert_eq!(plan["units_left"], 3, "all three pass units remain");
     lab.assert_no_connections();
 }
+
+#[test]
+fn h2_race_refuses_removed_scope_and_one_missing_pass_unit_before_connecting() {
+    let lab = Lab::start(19, 20);
+    let flow = lab.import("GET");
+    let args = json!({"flow": flow, "http2": true, "times": 20});
+
+    lab.call("scope.clear", &json!({}), Confirmation::Yes)
+        .expect("remove loopback from scope");
+    let error = lab
+        .call("flows.race", &args, Confirmation::Yes)
+        .expect_err("the captured request is no longer in scope");
+    assert_eq!(error.reason(), "out-of-scope", "{error:?}");
+    lab.assert_no_connections();
+
+    lab.call(
+        "scope.add",
+        &json!({"target": "127.0.0.1"}),
+        Confirmation::Yes,
+    )
+    .expect("return loopback to scope");
+    let error = lab
+        .call("flows.race", &args, Confirmation::Yes)
+        .expect_err("the twenty streams need twenty units");
+    assert_eq!(error.reason(), "ceiling-reached", "{error:?}");
+    lab.assert_no_connections();
+}

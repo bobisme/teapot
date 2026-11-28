@@ -7,10 +7,10 @@
 //! enter this module.
 //!
 //! A client-to-server operator edit is teapot's act: it is checked against
-//! the current scope before the queue releases it. The connection's gate
-//! lease is polled before relay output, so the current pass still permits the
-//! already-admitted destination; content edits spend no pass unit. Forward
-//! and drop do not widen traffic and remain available out of scope.
+//! the current scope and pass before the queue releases it and during each
+//! write and flush. The lease checks the exact connected address with
+//! originated provenance. Content edits spend no pass unit. Forward and
+//! drop remain available out of scope.
 //!
 //! Queue summaries contain no payload or upgrade headers. The explicit show
 //! path can read a held payload for editing; filter failures and logs never
@@ -25,11 +25,13 @@ use teapot_core::flow::{
     Annotations, BodyRef, Completeness, Flow, FlowId, FlowState, Origin, Provenance, WsDirection,
     WsMessage, WsOpcode,
 };
+use teapot_core::names::extract::{Extraction, extract_names};
 use teapot_store::config::intercept::{
     OnTimeout, WebSocketDirection, WebSocketOpcode, WebSocketRule,
 };
 
 use super::frames::Observed;
+use crate::gate::lease::{LeaseCheckError, LeaseGuard};
 use crate::intercept::queue::{
     HoldId, WebSocketConnectionBudget, WebSocketDecision, WebSocketEditGuard, WebSocketHoldError,
     WebSocketQueueError, WebSocketQueueLimits, WebSocketWaiter,
@@ -160,7 +162,7 @@ impl std::fmt::Debug for WebSocketIntercept {
 impl WebSocketIntercept {
     /// Creates the matcher for a valid WebSocket upgrade.
     #[must_use]
-    pub fn new(intercept: Intercept, upgrade: &Upgrade<'_>) -> Self {
+    pub fn new(intercept: Intercept, upgrade: &Upgrade<'_>, lease: LeaseGuard) -> Self {
         let mut annotations = Annotations::default();
         annotations.tags.extend(upgrade.tags.iter().cloned());
         let flow_id = upgrade.id;
@@ -194,6 +196,7 @@ impl WebSocketIntercept {
                     request: upgrade.request.clone(),
                     destination,
                     facts: upgrade.facts.clone(),
+                    lease,
                 }),
             connection_budget: Arc::new(WebSocketConnectionBudget::default()),
         }
@@ -304,19 +307,69 @@ pub enum WebSocketEditError {
     /// Bounded operator edit size.
     #[error("a WebSocket message edit is larger than {MAX_EDIT_BYTES} bytes")]
     TooLarge,
-    /// A client-to-server content edit is outside the current scope.
+    /// The current scope or pass refused the client-to-server edit.
     #[error("{0}")]
     Refused(Box<crate::gate::Refusal>),
     /// A malformed upgrade without a known destination cannot be edited
     /// toward the server.
     #[error("the WebSocket destination is unknown; the message stays paused")]
     NoDestination,
+    /// The upstream connection ended before authorization.
+    #[error("the WebSocket upstream connection ended; the message stays paused")]
+    ConnectionEnded,
     /// Originated edits are refused while stop admission is closed.
     #[error(transparent)]
     Stopped(#[from] crate::stop::StopRefused),
     /// The handle was not bound to its engine's stop controller.
     #[error("the WebSocket edit stop controller is unavailable")]
     StopUnavailable,
+}
+
+/// An operator replacement's authorization, carried through partial writes
+/// and the flush. A refusal after queue release interrupts delivery.
+pub(crate) struct AdmittedEdit {
+    pub(crate) ticket: crate::stop::Ticket,
+    gate: crate::gate::Gate,
+    scope: crate::gate::scope::ScopeSnapshot,
+    connection: WebSocketEditGuard,
+    extraction: Extraction,
+    permit: crate::gate::Permit,
+}
+
+impl std::fmt::Debug for AdmittedEdit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdmittedEdit").finish_non_exhaustive()
+    }
+}
+
+impl AdmittedEdit {
+    /// Lock order is scope, then pass. The callback only performs one
+    /// nonblocking transport poll. Neither lock is kept across an await.
+    pub(crate) fn poll_if_allowed<T>(
+        &self,
+        poll: impl FnOnce() -> T,
+    ) -> Result<T, WebSocketEditError> {
+        let scope = self.scope.lock_current();
+        let guard = &self.connection;
+        crate::gate::scope::check_originated_extracted(
+            &scope,
+            &guard.request,
+            &guard.facts,
+            &guard.destination,
+            &self.extraction,
+        )
+        .map_err(|refusal| self.refused(refusal))?;
+        let result = guard.lease.check_then(&self.permit, poll);
+        drop(scope);
+        result.map_err(|error| match error {
+            LeaseCheckError::Closed => WebSocketEditError::ConnectionEnded,
+            LeaseCheckError::Refused(refusal) => self.refused(refusal),
+        })
+    }
+
+    fn refused(&self, refusal: crate::gate::Refusal) -> WebSocketEditError {
+        WebSocketEditError::Refused(Box::new(self.gate.count_refusal(refusal)))
+    }
 }
 
 impl Intercept {
@@ -358,29 +411,51 @@ impl Intercept {
         if held.snapshot.opcode == WsOpcode::Text && std::str::from_utf8(&payload).is_err() {
             return Err(WebSocketEditError::InvalidUtf8);
         }
-        let ticket = if held.snapshot.direction == WsDirection::ClientToServer {
+        let admitted = if held.snapshot.direction == WsDirection::ClientToServer {
             let guard = held
                 .snapshot
                 .edit_guard
-                .as_ref()
                 .ok_or(WebSocketEditError::NoDestination)?;
-            crate::gate::scope::check_originated(
+            let stop = self.stop.get();
+            let extraction = extract_names(&guard.request, &guard.facts);
+            crate::gate::scope::check_originated_extracted(
                 &self.scope().current(),
                 &guard.request,
                 &guard.facts,
                 &guard.destination,
+                &extraction,
             )
-            .map_err(|refusal| WebSocketEditError::Refused(Box::new(refusal)))?;
-            let stop = self.stop.get().ok_or(WebSocketEditError::StopUnavailable)?;
-            Some(stop.admit(crate::stop::Work::new(
+            .map_err(|refusal| {
+                let refusal = match stop {
+                    Some(stop) => stop.gate().count_refusal(refusal),
+                    None => refusal,
+                };
+                WebSocketEditError::Refused(Box::new(refusal))
+            })?;
+            let stop = stop.ok_or(WebSocketEditError::StopUnavailable)?;
+            let ticket = stop.admit(crate::stop::Work::new(
                 crate::stop::WorkKind::InterceptResume,
                 "an intercepted WebSocket message resumed with edits",
-            ))?)
+            ))?;
+            let gate = stop.gate();
+            let permit = gate
+                .check_request(&extraction, crate::gate::Provenance::Originated)
+                .map_err(|refusal| WebSocketEditError::Refused(Box::new(refusal)))?;
+            let admitted = AdmittedEdit {
+                ticket,
+                gate: gate.clone(),
+                scope: self.scope().clone(),
+                connection: guard,
+                extraction,
+                permit,
+            };
+            admitted.poll_if_allowed(|| ())?;
+            Some(Box::new(admitted))
         } else {
             None
         };
         self.queue()
-            .resume_websocket(id, WebSocketDecision::Edit(payload, ticket))?;
+            .resume_websocket(id, WebSocketDecision::Edit(payload, admitted))?;
         Ok(())
     }
 }
@@ -509,7 +584,11 @@ mod tests {
             facts: &facts,
             tags: &[],
         };
-        let websocket = WebSocketIntercept::new(intercept.clone(), &upgrade);
+        let websocket = WebSocketIntercept::new(
+            intercept.clone(),
+            &upgrade,
+            crate::gate::Lease::never().guard(),
+        );
         (intercept, websocket, scope)
     }
 
