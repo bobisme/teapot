@@ -13,10 +13,17 @@ easy for a coding agent to drive as for a person.
 teapot is pre-release; commands and file formats may change. When a release
 archive is available, download the archive for your platform and its adjacent
 `.sha256` file from [GitHub releases](https://github.com/bobisme/teapot/releases).
-Verify the checksum in the download directory, unpack the archive, and copy
-`teapot` to a directory on your PATH. Keep the included `THIRD-PARTY-NOTICES`
-with the binary. The archive's `INSTALL` file has the same instructions.
+In the download directory, run `sha256sum -c` with the downloaded checksum
+filename. Unpack the verified archive and copy `teapot` to a directory on your
+PATH, such as `~/.local/bin`. Keep the included `THIRD-PARTY-NOTICES` with the
+binary. The archive includes an `INSTALL` file.
 The first packaged release targets Linux x86_64 with glibc.
+
+Check the installed binary's build metadata.
+
+```sh
+teapot version --json
+```
 
 To build from source instead, install the Rust version in `rust-toolchain.toml`
 and run `cargo install --path crates/teapot --locked`. The release build and
@@ -30,7 +37,11 @@ opens the TUI, and presents a tour of capture, editing, replay and findings.
 Follow the checklist in the TUI; Escape closes it, and the command palette can
 reopen it. The demo keeps its project after exit. The loopback target cannot be
 protected by playpen's network enforcement, so use it as a local practice
-fixture. For a headless tour and exact commands, run `teapot guide demo`.
+fixture. Open the local guide for a headless tour and the demo commands.
+
+```sh
+teapot guide demo
+```
 
 For an authorized real target, begin with `teapot doctor` and
 `teapot guide start`. A Chromium-based browser is needed for browser launch and
@@ -38,11 +49,17 @@ browser crawl. Only test systems you are allowed to test.
 
 ## Guides
 
-- [Capture and intercept](docs/capture.md), including scope, passes and enforcement
-- [Sessions, macros, authorization and crawl](docs/sessions.md)
-- [Scan, findings, leads, fuzz and race](docs/testing.md)
-- [HTTP/2, WebSocket, SOCKS5 and bot protection](docs/protocols.md)
-- [Lua scripts, agents and troubleshooting](docs/automation.md)
+- [Capture and intercept](docs/capture.md)
+- [Scope, hallpass and playpen](docs/scope.md)
+- [Sessions, macros and authorization](docs/sessions.md)
+- [Crawl](docs/crawl.md)
+- [Scan, findings, leads and fuzz](docs/testing.md)
+- [Race testing](docs/race.md)
+- [HTTP/2, WebSocket and SOCKS5](docs/protocols.md)
+- [Bot protection](docs/bot-protection.md)
+- [Lua scripting](docs/automation.md)
+- [For agents](docs/agents.md)
+- [Troubleshooting](docs/troubleshooting.md)
 - [Supported platforms and known limits](docs/limits.md)
 
 The CLI is the current reference: `teapot --help` lists commands,

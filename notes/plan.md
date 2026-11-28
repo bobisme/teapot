@@ -122,7 +122,7 @@ Where teapot runs hallpass or playpen and reports their result, it translates th
 2. **Works with no setup.** `teapot` opens the TUI with the proxy already listening. `teapot browser` opens a browser that already trusts the CA and uses the proxy. Nothing to configure first.
 3. **Guess, then say what was guessed.** Defaults are inferred (scope, noise, sessions, content types, insertion points) and each guess is shown with the one command that changes it.
 4. **Safe by default.** Anything that sends attack traffic refuses to touch hosts outside the scope, and, when a hallpass pass is attached, addresses outside the pass or times outside its window (section 9.5).
-5. **Small core, scriptable edges.** The built-in checks are Lua scripts using the same API users get.
+5. **Small core, scriptable edges.** Bundled Lua checks use the same API users get. The authorization check `authz.idor` runs in Rust.
 
 **Non-goals for version 1.**
 
@@ -210,7 +210,7 @@ Where teapot runs hallpass or playpen and reports their result, it translates th
 
 ### 3.3 Checks in version 1
 
-All checks are Lua files compiled into the binary and overridable from the project directory.
+Bundled Lua checks are compiled into the binary and can be overridden from the project directory. The Rust authorization check `authz.idor` reserves its ID.
 
 **Passive** (no extra traffic):
 
@@ -752,7 +752,7 @@ end)
 
 ### 8.3 Loading
 
-- Order: bundled scripts, then `~/.config/teapot/scripts/`, then `.teapot/scripts/`. A file with a bundled script's name replaces that whole file; a check registered with an existing check ID replaces that check alone (M5). `checks list` shows where each check came from.
+- Order: bundled scripts, then `~/.config/teapot/scripts/`, then `.teapot/scripts/`. A file with a bundled script's name replaces that whole file. A check registered with an existing Lua check ID can replace that check alone (M5). Rust check IDs such as `authz.idor` are reserved. `checks list` shows where each check came from.
 - User and bundled scripts are trusted: they need no approval (decided 2026-11-20, bn-3pqx). Only project scripts (`.teapot/scripts/`) need `scripts trust`.
 - Project scripts run only at a revision the user approved. Approval is `teapot scripts trust`, stored in the user's own state directory against the project ID and each file's digest, so it does not travel with a copied project. A changed file is disabled and reported until trusted again; a trusted new revision is swapped in atomically. For script development, `teapot scripts trust --follow` approves changes to the project's scripts as they are saved, until the engine stops; it is refused while the policy is locked.
 - Trusting a new project's scripts needs a person at a terminal (level 3, 7). An agent can still write and check scripts, and re-trust a changed script with `--yes` in a project a person has trusted once (decided 2026-11-20, bn-152 default 1). A script can never call `scripts trust` in any form, re-trust included: a script that could trust scripts could approve its own changes (bn-125r).
@@ -963,7 +963,7 @@ One gate covers every backend. Through an upstream proxy, teapot resolves the na
 - When the ceiling is reached the job stops with the hallpass refusal message. The TUI header and `jobs list` show what is left.
 - Each block spend also re-checks window and revocation under the lock, which is a second path for revocation to land.
 - The allocator's `expect_digest` is the digest of the pass the watch last accepted, not the one loaded at start, so an edit that narrows or is ignored does not stop spending.
-- Spending under playpen is expected to work: playpen keeps the host's file tree and replaces only the runtime directory, and hallpass writes the ledger beside the pass and its witness under `$XDG_STATE_HOME/hallpass` (default `~/.local/state/hallpass`). It has never been run. The allocator's acceptance tests include a real `spend` inside the sandbox.
+- Under Playpen, the host-side `pass-broker-v1` verifies and spends against the pass. The broker owns ledger and witness writes. Teapot verifies Playpen's advertised broker capability and matching Hallpass revision before launch. The allocator acceptance tests exercise real broker spends and verify their receipts (`bn-qfk4`).
 
 **Scope and pass together.** Scope is host and path patterns and says what is interesting. The pass is addresses and says what is permitted. Attack traffic needs both. The pass's `hostname` fields grant nothing but are a good guess, so `teapot scope suggest` offers them, and `teapot scope add --from-pass` adds them together with the destinations' `names`, showing each entry before it is added. `teapot pass check <url>` explains a refusal in one line: which address the name resolved to and which rule refused it.
 
@@ -974,7 +974,7 @@ One gate covers every backend. Through an upstream proxy, teapot resolves the na
 **Under playpen.** playpen runs a command in a network namespace whose firewall admits only the pass's destinations, and kills it when the pass is revoked or expires. `teapot --enforce …` replaces itself with:
 
 ```
-playpen run --pass <attached pass>
+playpen run --pass <attached pass> --pass-broker
             --host <each pinned name>=<addr>
             --expose <control socket directory> [--display]
             --report .teapot/playpen-report.json
@@ -985,7 +985,7 @@ This launch is the default when a pass is attached, `playpen doctor` passes and 
 
 teapot finds playpen the same way everywhere (the launcher, `pass show`, `pass check`): the program `TEAPOT_PLAYPEN` names, else `playpen` in `PATH`.
 
-**The TUI (bn-2lnm).** A TUI that finds no engine starts one in its own process, which is never under playpen; with `--enforce` it refuses (`tui-enforce-not-built`) and says to start the engine in the background and attach. An enforced TUI starts its engine as a background process under playpen and attaches (bn-qfk4, M6); the TUI itself is never inside the sandbox. So the pass line of the TUI says which it is, in words, from the engine's own `proxy status`: `pass <id> (not enforced)` in the warning role, or `pass <id> (enforced)`.
+**The TUI.** With an enforceable attached pass and no running engine, the TUI starts a detached engine under Playpen and attaches from the host (bn-qfk4, M6). The pass line reports enforcement from the engine's own `proxy status`: `pass <id> (not enforced)` in the warning role, or `pass <id> (enforced)`.
 
 What each tool does for the other:
 

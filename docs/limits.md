@@ -28,7 +28,7 @@ upstream-proxy mode. See
 | --- | --- |
 | HTTP/3 and QUIC | Use a client configured for HTTP/1.1 or TLS-negotiated HTTP/2. QUIC is outside Teapot's proxy coverage. See [Plan §2](../notes/plan.md#2-what-teapot-is). |
 | Cleartext HTTP/2 (`h2c`) and WebSocket over HTTP/2 | Use HTTP/1.1 for cleartext and for WebSocket upgrades. The preview lacked HTTP/2 inspection. TLS HTTP/2 landed on the intercepted and upstream legs (`bn-ksw5`, `66af331d` and `bn-1nh4`, `b68aadc7`). Translation between HTTP/1.1 and HTTP/2, including streaming and supported trailers, landed in `bn-817c`, `68c9fffa`. See `teapot guide http2`. |
-| WebSocket message handling | HTTP/1.1 upgrades and bounded message capture work. Lua hooks can process eligible whole messages. Public message queue, edit and injection commands are pending `bn-2je8`, even though the engine pieces landed (`bn-2f58`, `7193f49f` and `bn-cad7`, `2fedfc0c`). Oversized messages skip whole-message handling. Teapot strips extension offers and treats unexpected compressed messages as opaque. Use the peer's own tooling when you need those messages in full. See `teapot guide lua-api` and [Protocols](protocols.md). |
+| WebSocket message handling | HTTP/1.1 upgrades and bounded message capture work. Lua hooks can process eligible whole messages. Public commands can inspect the live queue, edit paused messages and send messages on an existing connection (`bn-2je8`, `fcb5bd53`). Oversized messages skip whole-message handling. Teapot strips extension offers and treats unexpected compressed messages as opaque. Use the peer's own tooling when you need those messages in full. See `teapot guide websocket` and [Protocols](protocols.md). |
 | TLS below 1.2 and legacy ciphers | The native interception path requires TLS 1.2 or newer and compatible ciphers. For an authorized legacy or certificate-pinned host, use `ignore-hosts` to tunnel it without inspecting its contents. See [Plan §6.3 and §12](../notes/plan.md#63-proxy-and-tls). |
 | SOCKS5 | The listener supports `CONNECT` without authentication. There is no `BIND`, `UDP ASSOCIATE` or upstream SOCKS5 chaining. Keep the unauthenticated listener on loopback. Use HTTP `CONNECT` for upstream chaining. See `teapot guide socks`, `bn-rii2` and [Plan §6.3](../notes/plan.md#63-proxy-and-tls). |
 | HTTP/1 fidelity and strict framing | Ambiguous framing is refused. Ordinary forwarding may normalize head bytes. An intercepted edit repairs framing, including the length of an edited body. Inspect received and forwarded representations for the difference. Use `ignore-hosts` when a permitted peer requires a transparent tunnel. See `bn-3gxa`, `68c9fffa` and [Capture](capture.md). |
@@ -39,13 +39,14 @@ upstream-proxy mode. See
 
 - The application gate applies to Teapot traffic. Packet-level enforcement
   requires compatible Playpen on Linux. It needs working unprivileged user
-  namespaces, `nft` and `pasta`. Use `teapot doctor` and `teapot pass show`
-  to check the actual enforcement state. The TUI stays outside Playpen and
-  can attach to a separately enforced engine. The TUI's automatic enforced
-  launcher and compatibility with the current Playpen accounting contract
-  are tracked in `bn-qfk4`. The M0 Playpen spike and the M5 browser-suite
-  run exercised their own Linux test setups. The hosted nightly skips the
-  real Playpen test. See [M0 spikes](../notes/m0-spikes.md),
+  namespaces, `nft` and `pasta`. Teapot requires Playpen's `pass-broker-v1`
+  capability and matching Hallpass revision. Use `teapot doctor` and
+  `teapot pass show` to check the enforcement state. For an enforceable attached
+  pass, the TUI starts a detached engine under Playpen when an engine is absent.
+  The TUI connects from the host. The change was exercised on Linux with
+  Playpen 0.2.0 at `46dd53c` (`bn-qfk4`). The M0 and M5 runs used their
+  own test setups. The hosted nightly skips the real Playpen test.
+  See [M0 spikes](../notes/m0-spikes.md),
   [M5 browser results](../notes/m5-exit.md#8-browser-tests),
   [Browser tests](../notes/browser-tests.md) and
   [Plan §9.5](../notes/plan.md#95-engagement-rules-hallpass).
@@ -80,9 +81,10 @@ upstream-proxy mode. See
   application state before deciding to repeat it. Early Hallpass 0.1 risks
   are superseded by the pinned 0.2.0 snapshot (`bn-rf42`, `1aacf20b`) with
   witness verification and explicit handling of embedded IPv4 forms.
-  `bn-ppz` added a [manual Playpen spend test](../crates/teapot/tests/cli/enforce_spend.rs)
-  for ledger and witness writes. Current Playpen accounting compatibility
-  is tracked in `bn-qfk4`. The vendor dependency remains
+  Under enforcement, Playpen's host broker verifies the ledger and writes
+  the ledger and witness. The
+  [manual Playpen spend test](../crates/teapot/tests/cli/enforce_spend.rs)
+  exercises this path (`bn-qfk4`). The vendor dependency remains
   until a reviewed pinned remote revision is available (`bn-2pp`). See
   [Hallpass integration](../notes/hallpass-api.md) and [Vendor pins](../vendor/README.md).
 
@@ -131,7 +133,7 @@ upstream-proxy mode. See
   is scoped to its exact host and bound to its recorded identity. The
   earlier manual-only limit was lifted for eligible jobs by `bn-33km`
   (`15bbbe59`). The M5 browser run predates this solver. See
-  `teapot guide bot-protection` and [Protocols and bot protection](protocols.md).
+  `teapot guide bot-protection` and [Bot protection](bot-protection.md).
 - `authz compare` flags matching responses from a non-reference identity for
   review. Shared data can legitimately read `same`, including on public
   endpoints. Inspect the response diff and the application's access policy

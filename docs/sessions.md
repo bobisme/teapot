@@ -1,12 +1,14 @@
-# Sessions and discovery
+# Sessions, macros and authorization
 
-`teapot guide sessions` describes capturing and checking an identity. Sessions
-hold cookies and credentials in the project database. `teapot guide macros`
-shows multi-step sequences and correlation; macro files refer to secrets by
-name. `teapot guide authz` compares responses across identities and anonymous
-access. Review differences before treating them as authorization defects.
+Capture and check an identity before using it in a comparison. Sessions hold
+cookies and credentials in the project database. Macros model sequences and
+refer to secrets by name. Compare responses across named sessions and anonymous
+access, then review the differences against the application's access policy.
 
-`teapot guide crawl` covers HTTP and browser discovery, scope and budgets.
-Browser crawl uses session cookies or origin-bound session headers and stops
-when the session logs out. Captured traffic builds a site map and parameter
-inventory. See `teapot guide sitemap`.
+```sh
+teapot guide sessions
+teapot guide macros
+teapot guide authz
+```
+
+See [Crawl](crawl.md) for authenticated discovery.

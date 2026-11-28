@@ -1,14 +1,12 @@
-# Scripts, agents and troubleshooting
+# Lua scripting
 
-Lua hooks and commands can extend a project. `teapot guide scripts` covers
+Lua hooks and commands can extend a project. The scripts guide covers
 creating, checking, trusting and loading scripts; project scripts require trust
-by digest. `teapot guide lua-api` describes the exposed API.
+by digest. Trusted scripts have local file and process access.
 
-For machine use, `teapot guide agents` explains JSON envelopes and exit codes.
-Use command help and `teapot schema <command>` to discover argument and result
-shapes. Read errors and their suggested fixes before retrying an operation.
+```sh
+teapot guide scripts
+teapot guide lua-api
+```
 
-Run `teapot doctor` to check the installation. `teapot guide refused` explains
-scope and stop refusals, and `teapot guide housekeeping` covers settings,
-backups and the CA. Do not share project databases or unredacted captures
-without considering the credentials and application data they may contain.
+See [Lua trust and recovery](limits.md#lua-trust-and-recovery).

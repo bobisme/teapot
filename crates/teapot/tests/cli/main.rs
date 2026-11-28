@@ -16,6 +16,7 @@ mod crawl;
 mod crawl_browser;
 mod crawl_mode;
 mod decode;
+mod doc_examples;
 mod doctor;
 mod enforce;
 mod enforce_spend;

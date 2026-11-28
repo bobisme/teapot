@@ -71,9 +71,12 @@ jq -e --arg version "$version" --arg target "$target" --arg commit "$commit" '
 install -m 0755 -- "$binary" "$stage/teapot"
 install -m 0644 -- LICENSE-MIT LICENSE-APACHE README.md "$stage/"
 cat > "$stage/INSTALL" <<'INSTALL'
-Verify the adjacent .tar.gz.sha256 file, unpack the archive, then copy teapot
-to a directory on PATH (for example ~/.local/bin). Run `teapot version --json`
-to confirm the target, revision, release profile and impersonate feature.
+In the download directory, run sha256sum -c with the adjacent .tar.gz.sha256
+filename. Unpack the verified archive and copy teapot to a directory on PATH
+(for example ~/.local/bin). Keep THIRD-PARTY-NOTICES with the binary.
+
+Run teapot version --json to confirm the target, revision, release profile
+and impersonate feature. Run teapot guide start for the first-use guide.
 INSTALL
 
 epoch=${SOURCE_DATE_EPOCH:-$(git show -s --format=%ct "$commit")}
