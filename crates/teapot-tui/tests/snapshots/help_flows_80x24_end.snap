@@ -1,6 +1,6 @@
  teapot  proxy ?  intercept -
  ┌Help────────────────────────────────────────────────────────────────────────┐
- │ f       Filter the flow list                                               │N
+ │ f       Filter the flow list                                               │
  │                                                                            │
  │ Everywhere                                                                 │
  │ q       Quit teapot                                                        │

@@ -371,7 +371,7 @@ impl Modal<Msg> for Note {
     fn view(&self, surface: &mut Surface<'_, '_>, screen: Rect) {
         let width = screen.width.saturating_sub(4).clamp(24, 72);
         let area = screen.centered(width, 10);
-        surface.fill(area, Style::new());
+        crate::render_backend::modal::fill_overlay(surface, area, Style::new());
         let inner = surface.panel(area, self.wait.title, Style::new());
         let text_area = Rect::new(
             inner.x + 1,

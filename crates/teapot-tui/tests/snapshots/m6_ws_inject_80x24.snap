@@ -1,10 +1,10 @@
  teapot  proxy ?  intercept -
  ┌Inject WebSocket message · flow #42 · to client─────────────────────────────┐
  │                                                                            │
- │                                                                            │→
  │                                                                            │
  │                                                                            │
- │                                                                            │b
+ │                                                                            │
+ │                                                                            │
  │                                                                            │
  │                                                                            │
  │                                                                            │

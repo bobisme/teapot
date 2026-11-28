@@ -1,10 +1,10 @@
  teapot  proxy ?  intercept -
  ┌Paused WebSocket #7 · server_to_client · text───────────────────────────────┐
  │                                                                            │
- │ welcome                                                                    │→
+ │ welcome                                                                    │
  │                                                                            │
  │                                                                            │
- │                                                                            │b
+ │                                                                            │
  │                                                                            │
  │                                                                            │
  │                                                                            │

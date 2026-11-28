@@ -33,6 +33,18 @@ use super::event::{Event, Key, KeyCode, MouseButton, MouseKind};
 use super::style::{Role, Style};
 use super::surface::{Line, Rect, Span, Surface, Wrap};
 
+/// Fills a modal's background, clearing one- and two-column margins
+/// that would otherwise expose fragments of the view underneath.
+pub(crate) fn fill_overlay(surface: &mut Surface<'_, '_>, area: Rect, style: Style) {
+    let screen = surface.area();
+    let backdrop = if !area.is_empty() && screen.width.saturating_sub(area.width) <= 4 {
+        Rect::new(screen.x, area.y, screen.width, area.height)
+    } else {
+        area
+    };
+    surface.fill(backdrop, style);
+}
+
 /// What a modal did with an event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Handled<M> {
@@ -317,7 +329,7 @@ impl<M> Modal<M> for Confirm<M> {
         let inner_width = usize::from(width.saturating_sub(4)).max(1);
         let message_rows = u16::try_from(message.width().div_ceil(inner_width).max(1)).unwrap_or(1);
         let area = screen.centered(width, message_rows + 6);
-        surface.fill(area, Style::new());
+        fill_overlay(surface, area, Style::new());
         let inner = surface.panel(area, &self.title, Style::new());
         let body = Rect::new(
             inner.x + 1,

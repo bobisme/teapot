@@ -1,6 +1,6 @@
  teapot  proxy ?  intercept -
  ┌Log─────────────────────────────────────────────────────────────────────────┐
- │ info  teapot_engine::engine listening on 127.0.0.1:8080                    │N
+ │ info  teapot_engine::engine listening on 127.0.0.1:8080                    │
  │ debug teapot_engine::relay pooled connection reused host=api.example.com   │
  │ warn  teapot_store::writer commit took 210 ms queue_depth=812              │
  │ error teapot_engine::upstream connect failed host=down.example.com error=r │

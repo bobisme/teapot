@@ -110,6 +110,7 @@ fn the_scope_list_at_both_sizes() {
     let text = sim.screen(SMALL.0, SMALL.1).text();
     assert!(text.contains("https://app.example.com"), "{text}");
     assert!(text.contains("with subdomains"), "{text}");
+    super::support::assert_narrow_modal_gutters(&sim.screen(SMALL.0, SMALL.1), "Scope");
     both(&mut sim, "scope_list");
 
     sim.key(Key::new(KeyCode::Esc));

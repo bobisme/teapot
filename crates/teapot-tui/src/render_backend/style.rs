@@ -234,18 +234,9 @@ pub(in crate::render_backend) fn to_ftui(style: Style) -> ftui_style::Style {
     if let Some(c) = style.bg {
         out = out.bg(ftui_render::cell::PackedRgba::rgb(c.r, c.g, c.b));
     }
-    let a = style.attrs;
-    let pairs = [
-        (Attrs::BOLD, ftui_style::StyleFlags::BOLD),
-        (Attrs::DIM, ftui_style::StyleFlags::DIM),
-        (Attrs::ITALIC, ftui_style::StyleFlags::ITALIC),
-        (Attrs::UNDERLINE, ftui_style::StyleFlags::UNDERLINE),
-        (Attrs::REVERSE, ftui_style::StyleFlags::REVERSE),
-        (Attrs::STRIKETHROUGH, ftui_style::StyleFlags::STRIKETHROUGH),
-    ];
     let mut flags = ftui_style::StyleFlags::NONE;
-    for (ours, theirs) in pairs {
-        if a.contains(ours) {
+    for (ours, theirs) in STYLE_FLAGS {
+        if style.attrs.contains(ours) {
             flags = flags.union(theirs);
         }
     }
@@ -255,32 +246,44 @@ pub(in crate::render_backend) fn to_ftui(style: Style) -> ftui_style::Style {
     out
 }
 
-/// The style of a drawn cell, read back for tests ([`super::simulator::Screen`]).
-pub(in crate::render_backend) fn from_cell(cell: &ftui_render::cell::Cell) -> Style {
-    let color =
-        |c: ftui_render::cell::PackedRgba| (c.a() != 0).then(|| Color::rgb(c.r(), c.g(), c.b()));
-    let flags = cell.attrs.flags();
-    let pairs = [
-        (ftui_render::cell::StyleFlags::BOLD, Attrs::BOLD),
-        (ftui_render::cell::StyleFlags::DIM, Attrs::DIM),
-        (ftui_render::cell::StyleFlags::ITALIC, Attrs::ITALIC),
-        (ftui_render::cell::StyleFlags::UNDERLINE, Attrs::UNDERLINE),
-        (ftui_render::cell::StyleFlags::REVERSE, Attrs::REVERSE),
-        (
-            ftui_render::cell::StyleFlags::STRIKETHROUGH,
-            Attrs::STRIKETHROUGH,
-        ),
-    ];
+const STYLE_FLAGS: [(Attrs, ftui_style::StyleFlags); 6] = [
+    (Attrs::BOLD, ftui_style::StyleFlags::BOLD),
+    (Attrs::DIM, ftui_style::StyleFlags::DIM),
+    (Attrs::ITALIC, ftui_style::StyleFlags::ITALIC),
+    (Attrs::UNDERLINE, ftui_style::StyleFlags::UNDERLINE),
+    (Attrs::REVERSE, ftui_style::StyleFlags::REVERSE),
+    (Attrs::STRIKETHROUGH, ftui_style::StyleFlags::STRIKETHROUGH),
+];
+
+fn from_style_flags(flags: ftui_style::StyleFlags) -> Attrs {
     let mut attrs = Attrs::NONE;
-    for (theirs, ours) in pairs {
+    for (ours, theirs) in STYLE_FLAGS {
         if flags.contains(theirs) {
             attrs = attrs.union(ours);
         }
     }
+    attrs
+}
+
+const fn from_color(c: ftui_render::cell::PackedRgba) -> Color {
+    Color::rgb(c.r(), c.g(), c.b())
+}
+
+/// Converts an ftui text style back into the app's style.
+pub(in crate::render_backend) fn from_ftui(style: ftui_style::Style) -> Style {
     Style {
-        fg: color(cell.fg),
-        bg: color(cell.bg),
-        attrs,
+        fg: style.fg.map(from_color),
+        bg: style.bg.map(from_color),
+        attrs: style.attrs.map_or(Attrs::NONE, from_style_flags),
+    }
+}
+
+/// The style of a drawn cell, read back for tests ([`super::simulator::Screen`]).
+pub(in crate::render_backend) fn from_cell(cell: &ftui_render::cell::Cell) -> Style {
+    Style {
+        fg: (cell.fg.a() != 0).then(|| from_color(cell.fg)),
+        bg: (cell.bg.a() != 0).then(|| from_color(cell.bg)),
+        attrs: from_style_flags(cell.attrs.flags().into()),
     }
 }
 

@@ -1,7 +1,7 @@
  teapot  proxy offline  intercept on, 1 held
  ┌Paused request #1 · flow #11 · http://shop.example.test:80──────────────────┐
- │ POST /v1/orders HTTP/1.1                                                   │N
- │ Host: customer-onboarding-and-configuration-uploader.us-west-2.enterprise- │t
+ │ POST /v1/orders HTTP/1.1                                                   │
+ │ Host: customer-onboarding-and-configuration-uploader.us-west-2.enterprise- │
  │ Content-Type: application/json                                             │
  │ Content-Length: 34                                                         │
  │                                                                            │

@@ -205,6 +205,7 @@ fn an_untrusted_script_shows_the_exact_trust_command_and_the_tui_never_runs_it()
         "{}",
         screen.text()
     );
+    super::support::assert_narrow_modal_gutters(&screen, " trust a script ");
     assert_snapshot("scripts_trust_small", &screen);
     sim.key(Key::new(KeyCode::Esc));
     assert!(

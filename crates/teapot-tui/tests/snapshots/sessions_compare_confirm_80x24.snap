@@ -5,7 +5,7 @@
 Endpoint                   alice   bob     anon
 GET /api/orders/{id}       R       !So 200 N 401
 GET /api/profile           R       D 200   .
-PO┌Compare as other sessions─────────────────────────────────────────────────┐
+  ┌Compare as other sessions─────────────────────────────────────────────────┐
   │                                                                          │
   │ Compare 4 flows (one per endpoint, of 9 matched by the Flows filter      │
   │ `noise:none (host:shop.test)`) as carol, anon? That is 16 requests (16   │

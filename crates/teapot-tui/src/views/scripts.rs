@@ -588,7 +588,7 @@ impl Modal<Msg> for TrustInfo {
         let width = 78.min(screen.width.saturating_sub(4)).max(20);
         let height = u16::try_from(self.lines.len() + 4).unwrap_or(10);
         let area = screen.centered(width, height.min(screen.height));
-        surface.fill(area, Style::new());
+        crate::render_backend::modal::fill_overlay(surface, area, Style::new());
         let inner = surface.panel(area, " trust a script ", Style::new());
         let text = Rect::new(
             inner.x + 1,

@@ -1,6 +1,6 @@
  teapot  proxy ?  intercept -
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
-             # Proto Host       Path         St│ Request   Response   Timing   N
+             # Proto Host       Path         St│Request Response Timing Notes
              7       api.exampl /v1/orders/ 200│#7 GET https://api.example.com/v
                                                │HTTP/1.1 200 OK
                                                │Content-Type: application/json
@@ -8,7 +8,7 @@
                                                │Server: origin
   ┌ Copy a response header of flow 7 ────────────────────────────────────────┐
   │› Content-Type: application/json                                          │
-  │  Content-Length: 26                                                      │at
+  │  Content-Length: 26                                                      │
   │  Server: origin                                                          │
   │  Cache-Control: no-store                                                 │
   │Enter copies the value (at most 49152 bytes) · Esc closes                 │

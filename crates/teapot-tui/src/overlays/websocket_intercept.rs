@@ -121,7 +121,7 @@ impl Modal<Msg> for Overlay {
         let state = self.0.borrow();
         let Some(editor) = state.as_ref() else { return };
         let area = screen.inset(1);
-        surface.fill(area, Style::new());
+        crate::render_backend::modal::fill_overlay(surface, area, Style::new());
         let title: String = escaped(&editor.target.title(), Role::Header)
             .into_iter()
             .map(|span| span.text.into_owned())

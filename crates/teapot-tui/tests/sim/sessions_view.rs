@@ -690,6 +690,9 @@ fn the_compare_confirm_shows_the_count_from_the_dry_run_then_the_job_refreshes_t
     to_matrix(&mut sim);
     sim.key(Key::char('a'));
     assert_eq!(sim.model().overlays().top(), Some("sessions.compare"));
+    let small_dialog = sim.screen(SMALL.0, SMALL.1);
+    super::support::assert_narrow_modal_gutters(&small_dialog, "Compare as which sessions?");
+    assert_snapshot("sessions_compare_dialog_80x24", &small_dialog);
     let dialog = flat(&sim.screen(LARGE.0, LARGE.1));
     assert!(dialog.contains("[x] alice"), "{dialog}");
     assert!(
@@ -962,6 +965,7 @@ fn the_macro_run_lets_the_person_pick_the_session_before_the_confirm() {
         "the dialog sends nothing"
     );
     let small = sim.screen(SMALL.0, SMALL.1);
+    super::support::assert_narrow_modal_gutters(&small, "Run the macro as which session?");
     assert_snapshot("sessions_macro_as_80x24", &small);
     assert_snapshot("sessions_macro_as_160x48", &sim.screen(LARGE.0, LARGE.1));
     let text = small.text();

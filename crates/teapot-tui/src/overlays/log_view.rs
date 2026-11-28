@@ -21,6 +21,7 @@
 use std::borrow::Cow;
 
 use crate::app::{App, Msg, actions};
+use crate::render_backend::modal::fill_overlay;
 use crate::render_backend::{
     Cmd, Event, Handled, KeyCode, Level, Line, LogBuffer, LogLine, Modal, MouseKind, Rect, Role,
     Span, Style, Surface,
@@ -271,7 +272,7 @@ impl Modal<Msg> for LogView {
 
     fn view(&self, surface: &mut Surface<'_, '_>, screen: Rect) {
         let area = screen.inset(1);
-        surface.fill(area, Style::new());
+        fill_overlay(surface, area, Style::new());
         let title = if self.problems_only {
             "Log (warnings and errors)"
         } else {

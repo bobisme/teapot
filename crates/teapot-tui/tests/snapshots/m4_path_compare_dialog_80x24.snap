@@ -4,7 +4,7 @@
  Authorization matrix · row 1 of 2 · 1 surprising · every row (s: surprising on…
 Endpoint                   alice   bob     anon
 GET /api/orders/{id}       R       !So 200 N 401
-GE┌Compare as which sessions?────────────────────────────────────────────────┐
+  ┌Compare as which sessions?────────────────────────────────────────────────┐
   │ Flows: the Flows filter `shape:s1-00000000000000000000000000000002`      │
   │ Reference: each flow's own session. GET and HEAD only.                   │
   │ [x] alice                                                                │

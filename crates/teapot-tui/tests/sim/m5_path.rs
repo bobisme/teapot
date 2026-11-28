@@ -521,6 +521,7 @@ fn the_m5_path_findings_leads_jobs_and_the_scan_dialog() {
     ] {
         assert!(words.contains(needle), "{needle}: {words}");
     }
+    super::support::assert_narrow_modal_gutters(&small, "Scan");
     assert_snapshot("m5_path_scan_dialog_80x24", &small);
     assert_snapshot("m5_path_scan_dialog_160x48", &large);
     assert_eq!(fake.starts().len(), 0, "nothing is sent before a yes");

@@ -407,7 +407,7 @@ impl Modal<Msg> for DiffView {
 
     fn view(&self, surface: &mut Surface<'_, '_>, screen: Rect) {
         let area = screen.inset(1);
-        surface.fill(area, Style::new());
+        crate::render_backend::modal::fill_overlay(surface, area, Style::new());
         let guard = lock(if self.original {
             &self.original_load
         } else {

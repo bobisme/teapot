@@ -1,6 +1,6 @@
  teapot shop  proxy :8080  intercept -  jobs: 1  3 findings
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
-             # Proto Host       Path         St│ Request   Response   Timing   N
+             # Proto Host       Path         St│Request Response Timing Notes
             40       shop.test  /search     200│#42 GET https://shop.test/search
             41       shop.test  /search     200│Not loaded: flows.show answered
             42       shop.test  /search     200│

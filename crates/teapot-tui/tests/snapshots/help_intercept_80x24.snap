@@ -1,7 +1,7 @@
  teapot  proxy offline  intercept on, 1 held
  ┌Help────────────────────────────────────────────────────────────────────────┐
- │ Intercept queue                                                            │N
- │ Enter   Edit the paused request or response, then forward it               │t
+ │ Intercept queue                                                            │
+ │ Enter   Edit the paused request or response, then forward it               │
  │ f       Forward the paused flow unchanged (it stays relayed)               │
  │ d       Drop the paused flow (in the rules list: remove a rule)            │
  │ F       Forward every paused flow unchanged (asks first)                   │

@@ -297,7 +297,7 @@ impl Modal<Msg> for Help {
             .min(screen.height.saturating_sub(2))
             .max(5);
         let area = screen.centered(width, height);
-        surface.fill(area, Style::new());
+        crate::render_backend::modal::fill_overlay(surface, area, Style::new());
         let inner = surface.panel(area, "Help", Style::new());
         let body = Rect::new(
             inner.x + 1,

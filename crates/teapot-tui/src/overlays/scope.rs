@@ -276,7 +276,7 @@ impl Modal<Msg> for AddDialog {
         let rows = u16::try_from(self.choices.len() * 3 + self.notes.len()).unwrap_or(u16::MAX);
         let height = rows.saturating_add(7).min(screen.height.saturating_sub(2));
         let area = screen.centered(width, height);
-        surface.fill(area, Style::new());
+        crate::render_backend::modal::fill_overlay(surface, area, Style::new());
         let inner = surface.panel(area, &self.title, Style::new());
         let body = Rect::new(
             inner.x + 1,
@@ -560,7 +560,7 @@ impl Modal<Msg> for ScopeList {
             .saturating_add(5)
             .min(screen.height.saturating_sub(2));
         let area = screen.centered(width, height);
-        surface.fill(area, Style::new());
+        crate::render_backend::modal::fill_overlay(surface, area, Style::new());
         let inner = surface.panel(area, "Scope", Style::new());
         let body = Rect::new(
             inner.x + 1,

@@ -1,12 +1,12 @@
- t┌Compare as which sessions?────────┐
- 1│ Flows: every flow (the Flows fi… │
+  ┌Compare as which sessions?────────┐
+  │ Flows: every flow (the Flows fi… │
   │ Reference: each flow's own sess… │
- A│ [x] alice                        │ …
-En│ [x] bob                          │
-GE│ [x] anon (no credentials)        │
-bo│                                  │o…
-En│                                  │ …
-Sp│ Space: choose   Enter: count th… │ …
+  │ [x] alice                        │
+  │ [x] bob                          │
+  │ [x] anon (no credentials)        │
+  │                                  │
+  │                                  │
+  │ Space: choose   Enter: count th… │
   │ --methods all is not offered he… │
   └──────────────────────────────────┘
  q quit  Ctrl+x stop  ↑↓←→ move  ? help

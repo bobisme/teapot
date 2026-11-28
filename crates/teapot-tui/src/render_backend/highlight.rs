@@ -114,6 +114,30 @@ impl Piece {
 /// One line of pieces.
 pub type Pieces = Vec<Piece>;
 
+/// Word-wraps escaped pieces into styled visual rows. Long words can span
+/// rows so the complete text stays available when the pane is narrow.
+pub(crate) fn wrap_words(pieces: Pieces, width: usize) -> Vec<super::surface::Line<'static>> {
+    use super::style;
+    use super::surface::{Line, Span};
+
+    let line = ftui_text::Line::from_spans(
+        pieces
+            .into_iter()
+            .map(|piece| ftui_text::Span::styled(piece.text, style::to_ftui(piece.class.style()))),
+    );
+    line.wrap(width, ftui_text::WrapMode::WordChar)
+        .into_iter()
+        .map(|line| {
+            Line::from_spans(line.into_iter().map(|span| {
+                Span::styled(
+                    span.content.into_owned(),
+                    span.style.map_or_else(Style::new, style::from_ftui),
+                )
+            }))
+        })
+        .collect()
+}
+
 /// A language [`highlight`] knows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {

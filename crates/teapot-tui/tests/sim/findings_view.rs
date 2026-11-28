@@ -886,6 +886,9 @@ fn d_dismisses_after_the_reason_prompt() {
     key(&mut sim, KeyCode::Down);
     sim.key(Key::char('d'));
     assert_eq!(sim.model().overlays().top(), Some("findings.dismiss"));
+    let screen = sim.screen(SMALL.0, SMALL.1);
+    super::support::assert_narrow_modal_gutters(&screen, "Dismiss finding");
+    assert_snapshot("findings_dismiss_dialog_80x24", &screen);
     let prompt = flat(&sim.screen(SMALL.0, SMALL.1));
     assert!(
         prompt.contains("#2 xss.reflected GET shop.test/search"),

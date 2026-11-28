@@ -921,6 +921,9 @@ fn d_dismisses_this_lead_after_the_prompt() {
     let (mut sim, _feed) = opened(&fake);
     sim.key(Key::char('d'));
     assert_eq!(sim.model().overlays().top(), Some("leads.dismiss"));
+    let screen = sim.screen(SMALL.0, SMALL.1);
+    super::support::assert_narrow_modal_gutters(&screen, "Dismiss lead");
+    assert_snapshot("leads_dismiss_dialog_80x24", &screen);
     let prompt = flat(&sim.screen(SMALL.0, SMALL.1));
     assert!(
         prompt.contains("#2 lead.idor GET shop.test/api/orders/{id}"),

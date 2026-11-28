@@ -132,7 +132,7 @@ impl Modal<Msg> for CompareDialog {
         let width = screen.width.saturating_sub(4).clamp(24, 76);
         let shown = u16::try_from(self.choices.len().min(12)).unwrap_or(12);
         let area = screen.centered(width, shown + 8);
-        surface.fill(area, Style::new());
+        crate::render_backend::modal::fill_overlay(surface, area, Style::new());
         let inner = surface.panel(area, "Compare as which sessions?", Style::new());
         let w = usize::from(inner.width.saturating_sub(2));
         let x = inner.x + 1;
@@ -284,7 +284,7 @@ impl Modal<Msg> for MacroAsDialog {
         let width = screen.width.saturating_sub(4).clamp(24, 76);
         let shown = u16::try_from(self.choices.len().min(10)).unwrap_or(10);
         let area = screen.centered(width, shown + 7);
-        surface.fill(area, Style::new());
+        crate::render_backend::modal::fill_overlay(surface, area, Style::new());
         let inner = surface.panel(area, "Run the macro as which session?", Style::new());
         let w = usize::from(inner.width.saturating_sub(2));
         let x = inner.x + 1;

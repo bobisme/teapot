@@ -11,10 +11,10 @@
   │ Read the script, then trust it in a terminal:                            │
   │   teapot scripts trust probe                                             │
   │                                                                          │
- p│ It asks you to type a confirmation; the TUI does not trust for you.      │
- f│                                                                          │
- n│ Esc close                                                                │
- t└──────────────────────────────────────────────────────────────────────────┘
+  │ It asks you to type a confirmation; the TUI does not trust for you.      │
+  │                                                                          │
+  │ Esc close                                                                │
+  └──────────────────────────────────────────────────────────────────────────┘
 confirmation)
 
 

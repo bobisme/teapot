@@ -24,6 +24,7 @@ use crate::app::client::Call;
 use crate::app::{App, Msg};
 use crate::render_backend::clipboard::{Clipboard, CopyError, MAX_COPY};
 use crate::render_backend::highlight::{Class, Piece};
+use crate::render_backend::modal::fill_overlay;
 use crate::render_backend::{
     Cmd, Event, Handled, KeyCode, Line, Modal, MouseButton, MouseKind, Rect, Role, Span, Style,
     Surface,
@@ -360,7 +361,7 @@ impl Modal<Msg> for Picker {
         let height = rows.saturating_add(3).min(screen.height);
         let width = screen.width.saturating_sub(4).min(100);
         let area = screen.centered(width, height);
-        surface.fill(area, Style::default());
+        fill_overlay(surface, area, Style::default());
         let inner = surface.panel(area, &self.title, Role::Border.style());
         let shown = usize::from(inner.height.saturating_sub(1));
         let from = self.selected.saturating_sub(shown.saturating_sub(1));

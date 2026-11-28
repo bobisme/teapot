@@ -1,7 +1,7 @@
  teapot  proxy offline  intercept on, 1 held
  ┌Paused request #1 · flow #11 · http://shop.example.test:80──────────────────┐
- │ POST http://evil.test/v1/orders HTTP/1.1                                   │N
- │ Host: evil.test:80                                                         │t
+ │ POST http://evil.test/v1/orders HTTP/1.1                                   │
+ │ Host: evil.test:80                                                         │
  │ Content-Type: application/json                                             │
  │ Content-Length: 34                                                         │
  │                                                                            │

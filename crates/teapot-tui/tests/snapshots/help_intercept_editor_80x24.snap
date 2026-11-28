@@ -1,7 +1,7 @@
  teapot  proxy offline  intercept on, 1 held
  ┌Help────────────────────────────────────────────────────────────────────────┐
- │ Intercept editor                                                           │N
- │ Ctrl+s  Forward; an absolute URL moves the destination and updates an      │t
+ │ Intercept editor                                                           │
+ │ Ctrl+s  Forward; an absolute URL moves the destination and updates an      │
  │         unchanged matching Host; Host alone does not move it               │
  │ Ctrl+r  Put back the paused message as it was                              │
  │ F1      Show the intercept editor's keys                                   │

@@ -180,3 +180,46 @@ pub fn assert_snapshot(name: &str, screen: &Screen) {
         "snapshot {name} differs (BLESS=1 to update)\n--- expected\n{expected}\n--- actual\n{actual}"
     );
 }
+
+/// At 80 columns, a 76-column modal clears both two-cell gutters for every
+/// row of its border and body, even when the view beneath contains text.
+pub fn assert_narrow_modal_gutters(screen: &Screen, title: &str) {
+    assert_eq!(screen.width(), 80);
+    let top = (0..screen.height())
+        .find(|&y| screen.row(y).contains(&format!("┌{title}")))
+        .unwrap_or_else(|| panic!("missing modal {title}: {}", screen.text()));
+    let bottom = (top..screen.height())
+        .find(|&y| screen.row(y).contains('└'))
+        .unwrap_or_else(|| panic!("missing bottom border: {}", screen.text()));
+    for y in top..=bottom {
+        let row = screen.row(y);
+        let chars: Vec<_> = row.chars().collect();
+        assert_eq!(
+            (chars[0], chars[1], chars[78], chars[79]),
+            (' ', ' ', ' ', ' '),
+            "row {y}: {row}"
+        );
+        assert_eq!(
+            chars[2],
+            if y == top {
+                '┌'
+            } else if y == bottom {
+                '└'
+            } else {
+                '│'
+            },
+            "row {y}: {row}"
+        );
+        assert_eq!(
+            chars[77],
+            if y == top {
+                '┐'
+            } else if y == bottom {
+                '┘'
+            } else {
+                '│'
+            },
+            "row {y}: {row}"
+        );
+    }
+}

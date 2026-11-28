@@ -87,7 +87,7 @@ pub enum Tab {
     Response,
     /// Start, duration, state, origin, provenance.
     Timing,
-    /// Tags.
+    /// Tags, note and WebSocket message count.
     Notes,
     /// Captured and paused WebSocket messages.
     Messages,
@@ -376,7 +376,7 @@ struct Fetch {
 #[derive(Debug, Default)]
 struct Layout {
     key: Option<(u64, Tab, Form, u16)>,
-    rows: Vec<(Pieces, Option<FoldPoint>)>,
+    rows: Vec<(Line<'static>, Option<FoldPoint>)>,
     /// The first fold point on screen at the last draw (`z` folds it).
     top_fold: Option<FoldPoint>,
 }
@@ -478,7 +478,7 @@ impl MessagePane {
                 _ => "Loading…".to_owned(),
             };
             let line = body::escape_line(&[Piece::new(text, Class::Muted)]);
-            surface.line(content.row(0), &to_line(&line));
+            surface.line(content.row(0), &to_line(line));
             return;
         };
         let mut top = content;
@@ -501,30 +501,39 @@ impl MessagePane {
     }
 
     fn draw_tabs(&self, surface: &mut Surface<'_, '_>, area: Rect, websocket: bool) {
+        let titles = Tab::ALL.map(Tab::title);
+        let count = Tab::ALL.len() - usize::from(!websocket);
+        let full_width = titles[..count]
+            .iter()
+            .map(|title| title.len())
+            .sum::<usize>()
+            + count
+            - 1;
+        let width = usize::from(area.width);
+        let padded = width >= full_width + count * 2;
+        let titles = if width >= full_width {
+            titles
+        } else {
+            ["Req", "Resp", "Time", "Notes", "Messages"]
+        };
         let mut x = area.x;
-        for (i, tab) in Tab::ALL.into_iter().enumerate() {
-            if tab == Tab::Messages && !websocket {
-                break;
-            }
-            let title = if websocket && area.width < 49 {
-                match tab {
-                    Tab::Request => "Req",
-                    Tab::Response => "Res",
-                    Tab::Timing => "Time",
-                    Tab::Notes => "Notes",
-                    Tab::Messages => "Messages",
-                }
-                .to_owned()
-            } else {
-                format!(" {} ", tab.title())
-            };
+        for (i, (tab, title)) in Tab::ALL.into_iter().zip(titles).take(count).enumerate() {
             let role = if tab == self.tab {
                 Role::Selected
             } else {
                 Role::Muted
             };
-            let used = surface.print(x, area.y, &title, role.style());
-            surface.record_hit(Rect::new(x, area.y, used, 1), TAB, i);
+            let line = if padded {
+                Line::styled(format!(" {title} "), role.style())
+            } else {
+                Line::styled(title, role.style())
+            };
+            let used = u16::try_from(line.width())
+                .unwrap_or(u16::MAX)
+                .min(area.right().saturating_sub(x));
+            let hit = Rect::new(x, area.y, used, area.height);
+            surface.line(hit, &line);
+            surface.record_hit(hit, TAB, i);
             x = x.saturating_add(used).saturating_add(1);
             if x >= area.right() {
                 break;
@@ -597,7 +606,19 @@ impl MessagePane {
                 let lines = prepared
                     .message(self.tab, self.form)
                     .map_or_else(|| facts(&prepared.detail, self.tab), Message::lines);
-                layout.rows = wrap(lines, usize::from(area.width));
+                let width = usize::from(area.width);
+                layout.rows = if self.tab == Tab::Notes {
+                    lines
+                        .into_iter()
+                        .flat_map(|(pieces, _)| highlight::wrap_words(pieces, width))
+                        .map(|line| (line, None))
+                        .collect()
+                } else {
+                    wrap(lines, width)
+                        .into_iter()
+                        .map(|(pieces, fold)| (to_line(pieces), fold))
+                        .collect()
+                };
                 layout.key = Some(key);
             }
             let max = layout.rows.len().saturating_sub(height);
@@ -605,9 +626,9 @@ impl MessagePane {
             let from = self.scroll.min(max);
             let visible = layout.rows.iter().skip(from).take(height);
             layout.top_fold = None;
-            for (i, (pieces, fold)) in visible.enumerate() {
+            for (i, (line, fold)) in visible.enumerate() {
                 let Ok(y) = u16::try_from(i) else { break };
-                surface.line(area.row(y), &to_line(pieces));
+                surface.line(area.row(y), line);
                 if layout.top_fold.is_none() {
                     layout.top_fold = *fold;
                 }
@@ -747,11 +768,11 @@ fn facts(d: &FlowDetail, tab: Tab) -> Vec<(Pieces, Option<FoldPoint>)> {
     out
 }
 
-fn to_line(pieces: &[Piece]) -> Line<'_> {
+fn to_line(pieces: Pieces) -> Line<'static> {
     Line::from_spans(
         pieces
-            .iter()
-            .map(|p| Span::styled(p.text.as_str(), p.class.style())),
+            .into_iter()
+            .map(|p| Span::styled(p.text, p.class.style())),
     )
 }
 

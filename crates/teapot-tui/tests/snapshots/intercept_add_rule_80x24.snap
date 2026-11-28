@@ -1,7 +1,7 @@
  teapot  proxy offline  intercept on, 1 held
  ┌Intercept───────────────────────────────────────────────────────────────────┐
- │ Intercept on · 0 rule(s), 0 active · paused flows wait for a decision      │N
- │ Intercepting is on                                                         │t
+ │ Intercept on · 0 rule(s), 0 active · paused flows wait for a decision      │
+ │ Intercepting is on                                                         │
  │                                                                            │
  │ Paused (1)                                                                 │
  │ > #1 POST /v1/orders  flow 11  waited 4s  rule posts                       │

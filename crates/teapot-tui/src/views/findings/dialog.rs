@@ -172,7 +172,7 @@ impl Modal<Msg> for ReasonDialog {
     fn view(&self, surface: &mut Surface<'_, '_>, screen: Rect) {
         let width = screen.width.saturating_sub(4).clamp(24, 76);
         let area = screen.centered(width, 9);
-        surface.fill(area, Style::new());
+        crate::render_backend::modal::fill_overlay(surface, area, Style::new());
         let inner = surface.panel(area, self.purpose.title(), Style::new());
         let w = usize::from(inner.width.saturating_sub(2));
         let x = inner.x + 1;

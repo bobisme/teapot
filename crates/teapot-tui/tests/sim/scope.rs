@@ -146,6 +146,7 @@ fn the_dialog_offers_the_exact_origin_first_and_shows_the_commands() {
     let screen = rig.sim.screen(SMALL.0, SMALL.1);
     assert!(screen.contains("teapot scope add https://app.example.com"));
     assert!(screen.contains("teapot scope add app.example.com --subdomains"));
+    super::support::assert_narrow_modal_gutters(&screen, "Add to scope");
     assert_snapshot("scope_add_dialog_small", &screen);
     let screen = rig.sim.screen(LARGE.0, LARGE.1);
     assert_snapshot("scope_add_dialog_large", &screen);

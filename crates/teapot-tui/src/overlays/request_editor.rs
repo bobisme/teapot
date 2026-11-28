@@ -1115,7 +1115,7 @@ impl Modal<Msg> for RequestEditor {
     fn view(&self, surface: &mut Surface<'_, '_>, screen: Rect) {
         let s = self.session.borrow();
         let area = screen.inset(1);
-        surface.fill(area, Style::new());
+        crate::render_backend::modal::fill_overlay(surface, area, Style::new());
         let title = s.send_destination().map_or_else(
             || {
                 if s.url.is_empty() {

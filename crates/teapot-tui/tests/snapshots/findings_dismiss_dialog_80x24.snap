@@ -1,0 +1,24 @@
+ teapot shop  proxy :8080  intercept -  6 findings
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
+ critical 1 · high 2 · medium 1 · low 1 · info 1 · open · grouped
+CRITICAL · 1 finding
+ #1      firm      sqli.error             POST shop.test/login password
+HIGH · 2 findings
+ #2      firm      xss.reflected          ×2 GET shop.test/search q
+  ┌Dismiss finding───────────────────────────────────────────────────────────┐
+  │ #2 xss.reflected GET shop.test/search                                    │
+  │ The other 1 findings of its group stay open; dismiss each in turn.       │
+  │ Reason:                                                                  │
+  │ why it is not a problem                                                  │
+  │                                                                          │
+  │                                                                          │
+  │ Enter: dismiss   Esc: cancel   (it stays dismissed when found again)     │
+  └──────────────────────────────────────────────────────────────────────────┘
+ seen 2 times · first 2026-11-21T10:00:00Z · last 2026-11-22T10:00:00Z · jobs 3
+ found as session alice
+
+ Description
+d dismiss · f fix · o reopen · v verify · x export · s state · u group
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  Tab pane  BackTab pane  ? help

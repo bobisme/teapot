@@ -1,6 +1,6 @@
  teapot  proxy ?  intercept -
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
-             # Proto Host       Path         St│Req Res Time Notes Messages
+             # Proto Host       Path         St│Req Resp Time Notes Messages
             42 ws    echo.test  /ws         101│#42 ws GET http://echo.test/ws →
                                                │J/K move · Enter · I inject
                                                │‖ #7 ← text 7 B paused

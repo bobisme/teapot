@@ -723,7 +723,7 @@ impl Modal<Msg> for QueueOverlay {
     fn view(&self, surface: &mut Surface<'_, '_>, screen: Rect) {
         let s = self.handle.borrow();
         let area = screen.inset(1);
-        surface.fill(area, Style::new());
+        crate::render_backend::modal::fill_overlay(surface, area, Style::new());
         let inner = surface.panel(area, "Intercept", Style::new());
         let body = Rect::new(
             inner.x.saturating_add(1),
@@ -965,7 +965,7 @@ impl Modal<Msg> for HeldEditor {
         let s = self.handle.borrow();
         let Some(e) = s.editor.as_ref() else { return };
         let area = screen.inset(1);
-        surface.fill(area, Style::new());
+        crate::render_backend::modal::fill_overlay(surface, area, Style::new());
         let flow = e
             .flow
             .map_or_else(|| "not captured".to_owned(), |f| format!("flow #{f}"));

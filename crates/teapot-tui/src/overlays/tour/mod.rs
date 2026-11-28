@@ -42,7 +42,7 @@ impl Modal<Msg> for Tour {
             76.min(screen.width.saturating_sub(2)),
             18.min(screen.height.saturating_sub(2)),
         );
-        surface.fill(area, Style::new());
+        crate::render_backend::modal::fill_overlay(surface, area, Style::new());
         let inner = surface.panel(area, "Tour", Style::new());
         let labels = [
             "Intercept login: i / teapot intercept queue resume ID --set form:next=/app/messages",

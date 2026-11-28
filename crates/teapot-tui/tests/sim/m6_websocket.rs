@@ -149,7 +149,14 @@ fn messages_and_editors_at_both_sizes() {
     assert!(sim.screen(SMALL.0, SMALL.1).contains("\"hello\": ["));
     sim.key(Key::new(KeyCode::Esc));
     sim.key(Key::char('K'));
+    let before = sim.screen(SMALL.0, SMALL.1);
+    assert!(before.row(3).ends_with('→'), "{before}");
     sim.key(Key::new(KeyCode::Enter));
+    let editor = sim.screen(SMALL.0, SMALL.1);
+    for y in 1..editor.height() - 1 {
+        let row = editor.row(y);
+        assert!(row.starts_with(' ') && row.ends_with(' '), "row {y}: {row}");
+    }
     snapshots("paused", &mut sim);
     sim.key(Key::new(KeyCode::Esc));
     sim.key(Key::char('I'));
