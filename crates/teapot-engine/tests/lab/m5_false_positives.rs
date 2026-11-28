@@ -173,6 +173,10 @@ struct Lab {
 
 impl Lab {
     fn start() -> Self {
+        Self::start_with_config("")
+    }
+
+    fn start_with_config(extra: &str) -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path();
         let project = root.join("p");
@@ -191,7 +195,9 @@ impl Lab {
             // run's own bound (`[jobs] concurrency` pipelines at once, at
             // most `concurrency - 1` requests completing after the third
             // blocked answer) is `scan.rs`'s test.
-            "[proxy]\nport = 0\nworkers = 2\n\n[jobs]\nrate = 1000\nconcurrency = 1\n\n[writer]\nbatch-ms = 1\n",
+            format!(
+                "[proxy]\nport = 0\nworkers = 2\n\n[jobs]\nrate = 1000\nconcurrency = 1\n\n[writer]\nbatch-ms = 1\n{extra}"
+            ),
         )
         .expect("config");
         let env = Env::new()
@@ -1123,7 +1129,9 @@ fn the_vulnerable_section_reports_exactly_the_catalogue() {
 #[test]
 #[expect(clippy::too_many_lines, reason = "one scenario, read top to bottom")]
 fn a_challenge_switched_on_mid_scan_is_never_evidence_and_stops_the_host_after_three() {
-    let lab = Lab::start();
+    // Keep every baseline on the native backend so each blocked flow is a
+    // separate endpoint's first response.
+    let lab = Lab::start_with_config("\n[challenge]\nauto-impersonate = false\n");
     let origin = lab.testbed.http_addr();
     // The section without the endpoints that really wait on every request
     // (one host takes them one after another: about 24 of 32 s): the
@@ -1149,7 +1157,8 @@ fn a_challenge_switched_on_mid_scan_is_never_evidence_and_stops_the_host_after_t
         .collect();
     // The switch: the first endpoint a third of the way in whose path no
     // earlier endpoint has (its baseline is then the first request there).
-    let k = (plan.len() / 3..plan.len())
+    // Leave three baselines to challenge and at least one endpoint to skip.
+    let k = (plan.len() / 3..plan.len().saturating_sub(3))
         .find(|&i| plan[..i].iter().all(|(_, t)| *t != plan[i].1))
         .expect("an endpoint to switch at");
     let at = plan[k].1.clone();
@@ -1157,7 +1166,9 @@ fn a_challenge_switched_on_mid_scan_is_never_evidence_and_stops_the_host_after_t
     assert_eq!(armed["armed"], true, "{armed}");
 
     let first_scan_flow = lab.query("SELECT coalesce(max(id), 0) FROM flows");
-    let report = lab.scan(&json!({}));
+    // A failed browser clearance solve can stop the host on the first
+    // challenged baseline. Exercise the ordinary host-limit here.
+    let report = lab.scan(&json!({"no_solve": true}));
 
     let ctx = format!("switched at endpoint {k} ({at}): {report:#}");
 
@@ -1201,11 +1212,15 @@ fn a_challenge_switched_on_mid_scan_is_never_evidence_and_stops_the_host_after_t
     // is a 2xx/3xx/4xx answer that is not the challenge page (403 with
     // cf-mitigated), and the challenged flows are exactly three.
     let challenged = lab.rows(&format!(
-        "SELECT id FROM flows WHERE id > {first_scan_flow} AND status = 403 \
-         AND path LIKE '{}%'",
+        "SELECT method, path FROM flows WHERE id > {first_scan_flow} AND status = 403 \
+         AND path LIKE '{}%' ORDER BY id",
         active::SECTION
     ));
-    assert_eq!(challenged.len(), 3, "{challenged:?}\n{ctx}");
+    let blocked_baselines: Vec<_> = plan[k..k + 3]
+        .iter()
+        .map(|(method, template)| vec![method.clone(), template.clone()])
+        .collect();
+    assert_eq!(challenged, blocked_baselines, "{ctx}");
     let used = lab.rows(
         "SELECT finding_evidence.flow FROM finding_evidence \
          JOIN flows ON flows.id = finding_evidence.flow WHERE flows.status = 403",
