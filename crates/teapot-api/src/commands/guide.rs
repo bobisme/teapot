@@ -290,10 +290,34 @@ pub const TOPICS: &[Topic] = &[
                 "teapot rules add set-header host:api.example.test 'X-Test: 1'",
             ),
             step(
+                "Anti-cache: remove the request's conditional ETag header",
+                "teapot rules add set-header - If-None-Match --remove --name anti-cache-etag",
+            ),
+            step(
+                "Anti-cache also removes the request's modified-since condition",
+                "teapot rules add set-header - If-Modified-Since --remove --name anti-cache-modified",
+            ),
+            step(
+                "Anti-compression: ask the origin for an uncompressed response",
+                "teapot rules add set-header - 'Accept-Encoding: identity' --name anti-compression",
+            ),
+            step(
                 "See the rules in run order, with the flows each matched",
                 "teapot rules list",
             ),
             step("Switch a rule off, or on again", "teapot rules toggle 1"),
+            step(
+                "Switch anti-cache off or on by toggling both of its rules separately",
+                "teapot rules toggle anti-cache-etag",
+            ),
+            step(
+                "Toggle the second anti-cache rule too",
+                "teapot rules toggle anti-cache-modified",
+            ),
+            step(
+                "Switch anti-compression off or on separately",
+                "teapot rules toggle anti-compression",
+            ),
             step("Delete a rule", "teapot rules remove 1"),
             step(
                 "A map-local rule reads a file, so you approve it at a terminal (level 3: exit 4 elsewhere)",
@@ -1254,6 +1278,18 @@ pub const TOPICS: &[Topic] = &[
         title: "Inspect, intercept and inject WebSocket messages",
         summary: "read captured messages, pause and decide live messages, and safely inject into an existing connection",
         steps: &[
+            step(
+                "Start a local listener. For a private origin CA, set SSL_CERT_FILE to its PEM before starting the engine",
+                "teapot proxy start --detach --listen 127.0.0.1:8080 --json",
+            ),
+            step(
+                "Read the SOCKS5 listener address from the running engine; use its actual port if you chose a different one",
+                "teapot proxy status --json",
+            ),
+            step(
+                "For a WSS client such as websocat (installed separately), name the SOCKS5 listener explicitly and type a message. teapot run supplies its interception CA to the child; the WSS target must be approved by the pass and in scope",
+                "teapot run -- websocat -1 --socks5 127.0.0.1:8080 wss://app.example.test/ws",
+            ),
             step(
                 "Find captured WebSocket flows",
                 "teapot flows list is:websocket",

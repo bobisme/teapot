@@ -4,41 +4,50 @@ expression: text
 ---
 Inspect, intercept and inject WebSocket messages
 
-1. Find captured WebSocket flows
+1. Start a local listener. For a private origin CA, set SSL_CERT_FILE to its PEM before starting the engine
+   teapot proxy start --detach --listen 127.0.0.1:8080 --json
+
+2. Read the SOCKS5 listener address from the running engine; use its actual port if you chose a different one
+   teapot proxy status --json
+
+3. For a WSS client such as websocat (installed separately), name the SOCKS5 listener explicitly and type a message. teapot run supplies its interception CA to the child; the WSS target must be approved by the pass and in scope
+   teapot run -- websocat -1 --socks5 127.0.0.1:8080 wss://app.example.test/ws
+
+4. Find captured WebSocket flows
    teapot flows list is:websocket
 
-2. List one flow's message history without payloads
+5. List one flow's message history without payloads
    teapot flows ws list @last
 
-3. Read one explicitly selected payload safely
+6. Read one explicitly selected payload safely
    teapot flows ws show @last 0 --json
 
-4. Add a text-message pause rule
+7. Add a text-message pause rule
    teapot intercept ws rules add - --direction client-to-server --opcode text --name commands
 
-5. Review the WebSocket rules
+8. Review the WebSocket rules
    teapot intercept ws rules list
 
-6. See paused messages without exposing payloads
+9. See paused messages without exposing payloads
    teapot intercept ws queue list
 
-7. Inspect one paused payload
+10. Inspect one paused payload
    teapot intercept ws queue show 1 --json
 
-8. Forward it unchanged
+11. Forward it unchanged
    teapot intercept ws forward 1
 
-9. Or drop a paused message
+12. Or drop a paused message
    teapot intercept ws drop 1
 
-10. Or replace its payload and forward it
+13. Or replace its payload and forward it
    teapot intercept ws edit 1 --text replacement
 
-11. Remove the rule when finished
+14. Remove the rule when finished
    teapot intercept ws rules remove commands
 
-12. Validate a server-bound injection without sending
+15. Validate a server-bound injection without sending
    teapot flows ws send @last --text ping --to server --dry-run
 
-13. Send after review; server-bound injection is level 2
+16. Send after review; server-bound injection is level 2
    teapot flows ws send @last --text ping --to server --yes

@@ -1,5 +1,6 @@
 ---
 source: crates/teapot/tests/cli/snapshots.rs
+assertion_line: 307
 expression: text
 ---
 Change traffic as it passes
@@ -10,17 +11,35 @@ Change traffic as it passes
 2. Add a header to one host's requests
    teapot rules add set-header host:api.example.test 'X-Test: 1'
 
-3. See the rules in run order, with the flows each matched
+3. Anti-cache: remove the request's conditional ETag header
+   teapot rules add set-header - If-None-Match --remove --name anti-cache-etag
+
+4. Anti-cache also removes the request's modified-since condition
+   teapot rules add set-header - If-Modified-Since --remove --name anti-cache-modified
+
+5. Anti-compression: ask the origin for an uncompressed response
+   teapot rules add set-header - 'Accept-Encoding: identity' --name anti-compression
+
+6. See the rules in run order, with the flows each matched
    teapot rules list
 
-4. Switch a rule off, or on again
+7. Switch a rule off, or on again
    teapot rules toggle 1
 
-5. Delete a rule
+8. Switch anti-cache off or on by toggling both of its rules separately
+   teapot rules toggle anti-cache-etag
+
+9. Toggle the second anti-cache rule too
+   teapot rules toggle anti-cache-modified
+
+10. Switch anti-compression off or on separately
+   teapot rules toggle anti-compression
+
+11. Delete a rule
    teapot rules remove 1
 
-6. A map-local rule reads a file, so you approve it at a terminal (level 3: exit 4 elsewhere)
+12. A map-local rule reads a file, so you approve it at a terminal (level 3: exit 4 elsewhere)
    teapot rules approve fixture
 
-7. Withdraw that approval
+13. Withdraw that approval
    teapot rules revoke fixture

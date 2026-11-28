@@ -11,6 +11,27 @@ teapot guide websocket
 teapot guide socks
 ```
 
+For a WSS endpoint approved by your pass and in scope, an external client must
+use Teapot's listener. `websocat` needs its SOCKS5 address explicitly; setting
+ordinary HTTP proxy variables does not select that listener for it. In this
+example the listener is fixed at port 8080: start it with
+`teapot proxy start --detach --listen 127.0.0.1:8080 --json`, then read
+`socks5` from `teapot proxy status --json`. Use the reported address if you
+choose another port.
+
+```sh
+printf 'ping\n' | teapot run -- websocat -1 --socks5 127.0.0.1:8080 wss://app.example.test/ws
+```
+
+`websocat` is a separate client. `teapot run` gives it the interception CA.
+Inspect the captured upgrade and frames with `teapot flows list is:websocket
+--json` and `teapot flows ws list @last`.
+If the origin uses a private CA, set `SSL_CERT_FILE=/path/to/origin-ca.pem`
+when starting the Teapot engine; restart an already-running engine to apply
+that trust setting. The local help-only trial used this sequence with a
+loopback testbed, where Playpen cannot enforce the pass and `--no-enforce` was
+explicit.
+
 In the TUI, select a WebSocket flow and open its **Messages** tab. Use
 `J` and `K` to move through messages and Enter to inspect one. Open the
 intercept queue with `i`, then use `w` to switch to paused WebSocket

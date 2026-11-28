@@ -19,3 +19,11 @@ impersonation backend can compare a browser profile in the diagnostic. Treat
 any result as an observation of that exchange. Manual clearance is scoped to
 its exact host and recorded identity. The target owner can allowlist an
 authorized test source.
+
+Automatic impersonation switches an exact host for the engine's lifetime,
+across its ports. That backend accepts only bodyless GET and HEAD requests and
+rejects `Content-Length` or `Transfer-Encoding`. A later edited POST or replay
+to the same host is refused before sending, even on a different port. The
+switch notice includes the recovery command
+`teapot config set challenge.auto-impersonate false`. Run it in the project,
+then restart the engine to use native transport for that host.

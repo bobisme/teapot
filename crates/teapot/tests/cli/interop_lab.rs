@@ -1234,7 +1234,10 @@ fn playpen_body(dir: &Path) -> Value {
     let world = World::at(dir).with_runtime(runtime.path());
     let playpen = std::env::var_os("TEAPOT_PLAYPEN").expect("TEAPOT_PLAYPEN");
     let pw = playwright_dir().expect("playwright");
-    let pass = write_lab_pass(dir);
+    // Playpen keeps the pass directory read-only to the command. The lab
+    // directory is its working directory, so the pass needs its own directory.
+    let pass_dir = tempfile::tempdir().expect("pass dir");
+    let pass = write_lab_pass(pass_dir.path());
     let project = world.project();
     let out = world.run(&["projects", "init", project.to_str().expect("utf-8")]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));

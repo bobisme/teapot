@@ -967,16 +967,24 @@ fn websocket_guide_read_only_steps_run_in_order() {
 
     let run = |args: &[&str]| world.run(args);
     let lines = guide_commands("websocket");
-    for (index, expected) in [
-        (0, "teapot flows list is:websocket"),
-        (1, "teapot flows ws list @last"),
-        (2, "teapot flows ws show @last 0 --json"),
-        (4, "teapot intercept ws rules list"),
-        (5, "teapot intercept ws queue list"),
+    let mut next_index = 0;
+    for expected in [
+        "teapot flows list is:websocket",
+        "teapot flows ws list @last",
+        "teapot flows ws show @last 0 --json",
+        "teapot intercept ws rules list",
+        "teapot intercept ws queue list",
     ] {
-        assert_eq!(lines[index], expected);
+        let offset = lines[next_index..]
+            .iter()
+            .position(|line| line == expected)
+            .unwrap_or_else(|| {
+                panic!("websocket guide is missing {expected} after step {next_index}")
+            });
+        let index = next_index + offset;
+        next_index = index + 1;
         let output = run_line(run, &lines[index], 0);
-        if index == 2 {
+        if expected == "teapot flows ws show @last 0 --json" {
             let shown: Value = serde_json::from_slice(&output.stdout).expect("message");
             assert_eq!(shown["message"]["payload"], "guide-echo");
         }

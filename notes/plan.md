@@ -1317,6 +1317,7 @@ Two names for what ships: M1 and M2 together are the **capture preview** (HTTP/1
 - Performance pass. Packaging (binaries, with the licence rider). Documentation.
 - Exit: the first packaged release. The feature tables in section 3 are checked against the built binary, supported platforms and known limits are written down, and the M2 manual session is repeated on the installed binary, against the loopback testbed with `--no-enforce` (recorded as unenforced), plus an enforced session if a non-loopback target is available.
 - Bones: under bn-2nx (11 sub-goals); layout, owners and merge waves: notes/m6-layout.md, written by bn-10qc.
+- **Local release exit qualified 2026-11-28.** [The M6 exit record](m6-exit.md) maps every section 3 `yes` row to tests or installed evidence and records the exact Linux archive, browser suite, M2 CLI/TUI repeat, HTTP/2, WebSocket, clearance, doctor, demo tour, performance gates and limits. The loopback manual run was unenforced; the Playpen 0.2 enforced browser case passed in the real-Chromium suite. The prior v0.1.0-rc.1 hosted RC workflow succeeded, while this final candidate has no hosted tagged build/upload. The lead still merges the checked exit tree and runs `just install` on integrated main before announcing local installation. M6.5 and M7 remain as listed below.
 
 **M6.5. Release 1.1.** Six features that nothing else depends on, moved out of the first release so that it ships sooner and deeper. **Decided 2026-11-19:** they stay out of the first release.
 
