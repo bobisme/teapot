@@ -3,6 +3,15 @@
 use teapot_api::commands::flows_race::FlowsRace;
 use teapot_api::registry::{ArgKind, CommandInfo, ValueType};
 
+use crate::m6_surface::Surface;
+
+// M5 owns the base command. This row covers its M6 protocol extension.
+pub const SURFACE: Surface = Surface {
+    bone: "bn-sp8v",
+    commands: &["flows.race"],
+    ..Surface::EMPTY
+};
+
 #[test]
 fn flows_race_exposes_http2_and_the_release_write_result() {
     let info = CommandInfo::of::<FlowsRace>().expect("flows.race declaration");

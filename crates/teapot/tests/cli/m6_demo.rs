@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::exit_codes::{code, stderr, stdout};
-use crate::m6_surface::Surface;
+use crate::m6_surface::{Surface, command_args, guide_commands, run_line};
 
 pub const SURFACE: Surface = Surface {
     bone: "bn-3pxi",
@@ -103,8 +103,11 @@ fn help_schema_and_enforcement_refusal_are_public() {
 #[test]
 fn print_url_answers_through_the_proxy_has_exact_scope_and_stops_cleanly() {
     let tmp = tempfile::tempdir().expect("tempdir");
+    let run_cli = |args: &[&str]| run(tmp.path(), args);
+    let lines = guide_commands("demo");
+    assert_eq!(lines[0], "teapot demo --print-url --json");
     let child = command(tmp.path())
-        .args(["demo", "--print-url", "--json"])
+        .args(command_args(&lines[0]))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -139,11 +142,9 @@ fn print_url_answers_through_the_proxy_has_exact_scope_and_stops_cleanly() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["entry"], format!("http://{}", origin.0));
 
-    let stop = run(
-        tmp.path(),
-        &["--project", project, "proxy", "stop", "--json"],
-    );
-    assert_eq!(code(&stop), 0, "{}", stderr(&stop));
+    let stop = lines.last().expect("guide stop command");
+    assert_eq!(stop, "teapot proxy stop --project PROJECT");
+    run_line(run_cli, &stop.replace("PROJECT", project), 0);
     let deadline = Instant::now() + Duration::from_secs(10);
     let status = loop {
         if let Some(status) = demo_process.0.try_wait().expect("wait") {

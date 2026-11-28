@@ -13,7 +13,7 @@ use teapot_testbed::server::Testbed;
 
 use crate::exit_codes::{code, stderr, stdout};
 use crate::interop::{World, json_lines};
-use crate::m6_surface::Surface;
+use crate::m6_surface::{Surface, guide_commands, run_line};
 
 pub const SURFACE: Surface = Surface {
     bone: "bn-lc16",
@@ -336,4 +336,45 @@ fn curl_via_all_proxy_records_https_and_cannot_reach_a_port_outside_the_pass() {
         )
         .expect("blocked connect recorded");
     assert_eq!(blocked, 1);
+}
+
+#[test]
+fn socks_guide_runs_in_order_against_the_testbed() {
+    if Command::new("curl").arg("--version").output().is_err() {
+        eprintln!("curl is not installed; skipped");
+        return;
+    }
+    let world = World::new();
+    let testbed = Testbed::start().expect("testbed");
+    let port = testbed.https_addr().port();
+    let ca = world.root().join("testbed-ca.pem");
+    fs::write(&ca, testbed.ca_pem()).expect("CA");
+    loopback_pass(&world, port);
+    let target = format!("https://other.testbed.test:{port}/hello");
+    let run = |args: &[&str]| {
+        world
+            .command(args)
+            .env("SSL_CERT_FILE", &ca)
+            .output()
+            .expect("teapot")
+    };
+    let lines = guide_commands("socks");
+    assert_eq!(lines.len(), 7);
+    for (index, line) in lines.iter().enumerate() {
+        let line = line
+            .replace("https://example.com", &target)
+            .replace("host:example.com", "host:other.testbed.test");
+        let out = run_line(run, &line, 0);
+        match index {
+            0 => {
+                run_line(run, "teapot scope add other.testbed.test", 0);
+            }
+            1 => assert!(stdout(&out).contains("socks5h://127.0.0.1:")),
+            2 | 5 => assert_eq!(out.stdout, OTHER_HELLO),
+            3 => assert!(stdout(&out).contains("other.testbed.test")),
+            _ => {}
+        }
+    }
+    world.stop_engine();
+    assert_eq!(testbed.recorder().request_count(), 2);
 }

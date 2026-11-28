@@ -12,7 +12,7 @@ use time::format_description::well_known::Rfc3339;
 use crate::exit_codes::{code, stderr, stdout};
 use crate::interop::{World, json_lines};
 use crate::m5_surface::Case;
-use crate::m6_surface::Surface;
+use crate::m6_surface::{Surface, guide_commands, run_line};
 
 pub const SURFACE: Surface = Surface {
     bone: "bn-yzb1",
@@ -606,4 +606,41 @@ fn bot_protection_guide_explains_the_containment_boundary() {
     ] {
         assert!(text.contains(required), "missing {required}: {text}");
     }
+}
+
+#[test]
+fn bot_protection_guide_native_preflight_runs_in_order() {
+    let world = World::new();
+    let testbed = Testbed::start().expect("testbed");
+    let pass = write_pass(&world, testbed.https_addr().port());
+    world.start_engine(
+        &[],
+        &["--pass", pass.to_str().expect("pass path"), "--insecure"],
+    );
+    let url = fixture_url(&testbed, "/hello");
+    let run = |args: &[&str]| world.run(args);
+    let lines = guide_commands("bot-protection");
+
+    // Adding scope is conditional. The published preview first points
+    // at the unscoped target, then succeeds after adding the specific host.
+    assert_eq!(
+        lines[0],
+        "teapot doctor --target https://app.example.test/ --dry-run --json"
+    );
+    assert_eq!(lines[1], "teapot scope add app.example.test");
+    assert_eq!(
+        lines[2],
+        "teapot doctor --target https://app.example.test/ --json"
+    );
+    let preview = lines[0].replace("https://app.example.test/", &url);
+    run_line(run, &preview, 4);
+    run_line(run, &lines[1].replace("app.example.test", "127.0.0.1"), 0);
+    let dry = run_line(run, &preview, 0);
+    assert_eq!(target_row(&success(&dry))["target"]["dry_run"], true);
+    assert_eq!(testbed.recorder().request_count(), 0);
+    run_line(run, &lines[2].replace("https://app.example.test/", &url), 0);
+    assert_eq!(testbed.recorder().request_count(), 1);
+    let flows = run_line(run, &lines[4], 0);
+    assert!(stdout(&flows).contains("/hello"));
+    world.stop_engine();
 }

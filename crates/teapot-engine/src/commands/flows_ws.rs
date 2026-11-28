@@ -271,7 +271,7 @@ fn inject_error(error: InjectError) -> CommandError {
         )
         .with_fix("inspect the current pass and retry the command"),
         other if other.reason() == "not-live" => CommandError::usage("not-live", other.to_string())
-            .with_fix("teapot flows list is:websocket is:in-flight"),
+            .with_fix("teapot flows list is:websocket"),
         other => CommandError::with_reason(
             ErrorClass::System,
             other.reason().to_owned(),
@@ -416,5 +416,16 @@ impl Handler<EngineCtx> for FlowsWsSend {
             "teapot flows ws show {} {}",
             receipt.flow, receipt.seq
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FlowId, InjectError, inject_error};
+
+    #[test]
+    fn closed_connection_advice_lists_recorded_websocket_flows() {
+        let error = inject_error(InjectError::NotLive(FlowId(1)));
+        assert_eq!(error.fix(), Some("teapot flows list is:websocket"));
     }
 }

@@ -177,6 +177,11 @@ pub const SURFACE: Surface = Surface {
         ),
     ],
     real_output,
+    printed_as_is: &[
+        ("teapot flows list is:websocket", 0),
+        ("teapot intercept ws rules list", 0),
+        ("teapot intercept ws queue list", 0),
+    ],
     ..Surface::EMPTY
 };
 
@@ -925,4 +930,55 @@ fn an_off_pass_websocket_peer_receives_only_the_original_on_proxy_stop() {
         peer.join().expect("origin peer"),
         frame(1, b"paused original", Some([1, 2, 3, 4])),
     );
+}
+
+#[test]
+fn websocket_guide_read_only_steps_run_in_order() {
+    use crate::m6_surface::{guide_commands, run_line};
+
+    let world = World::new();
+    let proxy = world.start();
+    let (origin, received) = echo_origin();
+    world.json(&["scope", "add", "127.0.0.1"], 0);
+    let mut client = connect(&proxy, origin);
+    send_text(&mut client, "guide-echo");
+    assert_eq!(
+        received.recv_timeout(GUARD).expect("echo request"),
+        b"guide-echo"
+    );
+    assert_eq!(read_frame(&mut client).1, b"guide-echo");
+    client
+        .write_all(&frame(8, &[], Some([1, 2, 3, 4])))
+        .expect("close");
+    let _ = read_frame(&mut client);
+    let began = Instant::now();
+    loop {
+        let captured = world.json(&["flows", "list", "is:websocket"], 0);
+        if captured["flows"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+        {
+            break;
+        }
+        assert!(began.elapsed() < GUARD, "upgrade not recorded");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    wait_history(&world, "@last", 2);
+
+    let run = |args: &[&str]| world.run(args);
+    let lines = guide_commands("websocket");
+    for (index, expected) in [
+        (0, "teapot flows list is:websocket"),
+        (1, "teapot flows ws list @last"),
+        (2, "teapot flows ws show @last 0 --json"),
+        (4, "teapot intercept ws rules list"),
+        (5, "teapot intercept ws queue list"),
+    ] {
+        assert_eq!(lines[index], expected);
+        let output = run_line(run, &lines[index], 0);
+        if index == 2 {
+            let shown: Value = serde_json::from_slice(&output.stdout).expect("message");
+            assert_eq!(shown["message"]["payload"], "guide-echo");
+        }
+    }
 }

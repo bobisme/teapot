@@ -1317,11 +1317,11 @@ pub const TOPICS: &[Topic] = &[
                 "teapot proxy status --json",
             ),
             step(
-                "Use a destination permitted by your pass and relay policy. Curl prefers the HTTPS proxy variables, so remove them for this child to use ALL_PROXY. The h in socks5h asks teapot to resolve the name",
-                "teapot run -- env -u https_proxy -u HTTPS_PROXY curl https://example.com",
+                "Replace https://example.com with a URL permitted by your pass and relay policy. Remove curl's HTTP and HTTPS proxy variables so this child uses ALL_PROXY. The h in socks5h asks teapot to resolve the name",
+                "teapot run -- env -u http_proxy -u HTTP_PROXY -u https_proxy -u HTTPS_PROXY curl https://example.com",
             ),
             step(
-                "Find the recorded traffic",
+                "Find the recorded traffic using the hostname of your chosen URL",
                 "teapot flows list host:example.com --json",
             ),
             step(
@@ -1329,7 +1329,7 @@ pub const TOPICS: &[Topic] = &[
                 "teapot doctor --json",
             ),
             step(
-                "Use the HTTP proxy only for one command",
+                "Use the HTTP proxy only for one command against the same URL",
                 "teapot run --no-socks -- curl https://example.com",
             ),
             step(

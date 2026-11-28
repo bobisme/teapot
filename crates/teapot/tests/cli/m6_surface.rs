@@ -2,9 +2,12 @@
 //!
 //! Each command owner registers its own surface under its slot. The shared
 //! CLI snapshot checks consume these rows alongside the M5 surfaces.
-//!
-//! The SOCKS, bot-protection and demo walks remain for bn-28pg. HTTP/2 replay
-//! remains approval-held (bn-hty8), and bn-33km is unfinished.
+
+use std::process::Output;
+
+use teapot_api::commands::guide::split_command_line;
+
+use crate::exit_codes::{code, stderr, stdout};
 
 pub use crate::m5_surface::Surface;
 
@@ -24,6 +27,7 @@ pub const SURFACES: &[&Surface] = &[
     // bn-2ytv: Protocol output (`m6_http2_protocol.rs`).
     &crate::m6_http2_protocol::SURFACE,
     // bn-sp8v: Race command protocol (`m6_http2_race.rs`).
+    &crate::m6_http2_race::SURFACE,
     // bn-yzb1: Doctor target option (`m6_doctor_target.rs`).
     &crate::m6_doctor_target::SURFACE,
 ];
@@ -53,7 +57,7 @@ const M6_DECLARATIONS: &[(&str, &str)] = &[
 ];
 
 #[test]
-fn every_landed_m6_command_has_exactly_one_surface() {
+fn every_m6_command_has_exactly_one_surface_and_published_snapshots() {
     use std::collections::{BTreeMap, BTreeSet};
     use teapot_api::commands::all;
 
@@ -81,6 +85,7 @@ fn every_landed_m6_command_has_exactly_one_surface() {
     );
 
     let infos = all().expect("registry");
+    let snapshots = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cli/snapshots");
     let mut owners = BTreeMap::new();
     for surface in SURFACES {
         assert!(!surface.bone.is_empty(), "surface without a bone");
@@ -94,6 +99,15 @@ fn every_landed_m6_command_has_exactly_one_surface() {
                 owners.insert(command, surface.bone).is_none(),
                 "{command} has multiple M6 surfaces"
             );
+            for kind in ["help", "schema"] {
+                let path = snapshots.join(format!("cli__snapshots__{kind}-{command}.snap"));
+                assert!(
+                    path.is_file(),
+                    "{}: missing {}",
+                    surface.bone,
+                    path.display()
+                );
+            }
         }
         for name in surface
             .structural_only
@@ -117,26 +131,46 @@ fn every_landed_m6_command_has_exactly_one_surface() {
     }
 }
 
+/// Run the public guide JSON and return the published lines in order.
+pub fn guide_commands(name: &str) -> Vec<String> {
+    let out = crate::exit_codes::teapot(&["guide", name, "--json"]);
+    assert_eq!(code(&out), 0, "{name}: {}", stderr(&out));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("guide JSON");
+    json["guide"]["steps"]
+        .as_array()
+        .expect("guide steps")
+        .iter()
+        .map(|step| step["command"].as_str().expect("step command").to_owned())
+        .collect()
+}
+
+pub fn command_args(line: &str) -> Vec<String> {
+    let mut words = split_command_line(line).into_iter();
+    assert_eq!(words.next().as_deref(), Some("teapot"), "{line}");
+    words.collect()
+}
+
+pub fn run_line(run: impl Fn(&[&str]) -> Output, line: &str, expected: i32) -> Output {
+    let words = command_args(line);
+    let args: Vec<_> = words.iter().map(String::as_str).collect();
+    let out = run(&args);
+    assert_eq!(
+        code(&out),
+        expected,
+        "{line}\n{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    out
+}
+
 #[test]
 fn printed_m6_lines_run_against_the_testbed() {
-    use crate::exit_codes::{code, stderr, stdout};
-    use teapot_api::commands::guide::split_command_line;
     let world = crate::macros_run::World::new(&[]);
     let mut ran = 0;
     for surface in SURFACES {
         for &(line, expected) in surface.printed_as_is {
-            let words = split_command_line(line);
-            assert_eq!(words.first().map(String::as_str), Some("teapot"), "{line}");
-            let args: Vec<_> = words.iter().skip(1).map(String::as_str).collect();
-            let out = world.run(&args);
-            assert_eq!(
-                code(&out),
-                expected,
-                "{}: {line}\n{}{}",
-                surface.bone,
-                stdout(&out),
-                stderr(&out)
-            );
+            run_line(|args| world.run(args), line, expected);
             ran += 1;
         }
     }
@@ -145,8 +179,6 @@ fn printed_m6_lines_run_against_the_testbed() {
 
 #[test]
 fn http2_guide_runs_in_order_against_the_testbed() {
-    use crate::exit_codes::{code, stderr, stdout};
-    use teapot_api::commands::guide::{split_command_line, topic};
     let world = crate::macros_run::World::new(&[]);
     crate::m5_guide::browse_all(&world, &["/hello"]);
     // The testbed request above is HTTP/1. Seed an HTTP/2 capture so the
@@ -165,22 +197,9 @@ fn http2_guide_runs_in_order_against_the_testbed() {
         "teapot flows show @last --part headers --json",
         "teapot flows export proto:h2 --as har",
     ];
-    let guide = topic("http2").expect("http2 topic");
-    assert_eq!(
-        guide.steps.iter().map(|s| s.command).collect::<Vec<_>>(),
-        expected
-    );
-    for step in guide.steps {
-        let words = split_command_line(step.command);
-        let args: Vec<_> = words.iter().skip(1).map(String::as_str).collect();
-        let out = world.run(&args);
-        assert_eq!(
-            code(&out),
-            0,
-            "{}\n{}{}",
-            step.command,
-            stdout(&out),
-            stderr(&out)
-        );
+    let lines = guide_commands("http2");
+    assert_eq!(lines, expected);
+    for line in lines {
+        run_line(|args| world.run(args), &line, 0);
     }
 }
