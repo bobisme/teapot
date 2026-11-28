@@ -75,3 +75,59 @@ transient benchmark cgroup supplied the storage-specific gate. Four excluded
 attempts are preserved and do not contribute results. Exact method, hashes,
 query timings and evidence paths are in
 [the M6 performance record](m6-perf.md#final-quiet-device-storage-run-bn-26wq).
+
+## Packaging rider provenance
+
+The original packaging review, `cr-3ccdbz`, remains BLOCK at
+`b07c76f0f2d752aca3061f844ce80e7ca577f2d3`. Its HIGH finding
+(`th-vp17t1`) identified four rider-bearing packages whose upstream revision
+was unchecked. The gate compared the rider text to the separate asupersync
+package's licence while `asupersync-macros`, `franken-decision`,
+`franken-evidence`, and `franken-kernel` could change revision. Their names
+would still satisfy the notice and exception checks. The original Seal ledger
+and the stale `bn-1qmz` workspace retain that record.
+
+The fix in `da88a9e745899e81033872ca1cca1926aa19522a` landed on main in
+`b631e20a3e697a6e3ddd94074bf9eea8aedab25b`. The validator and fault tests are
+byte-identical to the fix at the review target
+`d31cf5955cbbab187ee45bdac1f84dfcf47c36ae`. The validator checks every
+selected rider crate's Cargo source, repository, version and upstream revision,
+rejects a dirty revision, and allows a local path only for the explicit
+vendored `ftui-core`. It compares the notice text with the published
+asupersync crate's `LICENSE` and the SHA-256 pinned for all three selected
+upstream revisions. Fresh downloads on 2026-11-28 yielded
+`32a82e0a5754e72e51fae44b65a936c831c07376f21c90f5fb9e76897fcc3509`
+for each file.
+[asupersync 0.6.2](https://raw.githubusercontent.com/Dicklesworthstone/asupersync/a5d23e8dd2c8d776bd02e2da8e38e6296600e84c/LICENSE),
+[asupersync 0.6.0 support crates](https://raw.githubusercontent.com/Dicklesworthstone/asupersync/f9e5c17e45939818eeb025f7c6ab440ca7f7174e/LICENSE),
+[Frankentui 0.7.0](https://raw.githubusercontent.com/Dicklesworthstone/frankentui/798efa0bb746601cea78b75ad8bc859f738a6456/LICENSE).
+
+The focused checks on that target passed on `x86_64-unknown-linux-gnu`.
+`just package-check` checked a fixture archive against 374 third-party crate
+versions and 17 rider crates. All eight packaging fault tests passed, including
+altered source, repository, version and revision for each of the four support
+crates and output withholding when the notices check fails.
+`bash scripts/package-release-test.sh` passed the reproducibility, checksum,
+and staged-input checks. All six release workflow tests passed. A fixture
+packaged with `--check` and verified against its checksum sidecar is retained at
+`/tmp/teapot-bn-25fa-checked-fixture-pvygy3ux/` with SHA-256
+`9eb71e22a309b20130452362a1b52c482ad864b580e05db292a0896feaf9736d`.
+The release packager invokes the same archive validator before exposing the
+package directory, archive or checksum.
+
+The retained historical archive matches its recorded SHA-256
+`09083adb1adad0bf8272e16c11ba8652ede2a6ffa6db0c9796309a5800e0b910` and all
+four archived documents match `b07c76f0`. The frozen review target rejects
+that archive because its README differs. The fixture checks qualify packaging
+on the reviewed source. `bn-jyc2` owns the built binary and installed
+release archive qualification against the actual candidate commit.
+
+On 2026-11-28, an independent native Daybreak reviewer recorded a packaging-only
+LGTM as `teapot-security` in `cr-35x2bc` at
+`d31cf5955cbbab187ee45bdac1f84dfcf47c36ae`. The review records the original
+verdict and the subsequent review of this evidence note. Its persisted base
+is `818e151488cb4436d9ce1f99f4ba2fc8b1712b61`. The Seal votes define the
+packaging scope within that commit range.
+For the actual release candidate, compare the packaging inputs to this
+reviewed snapshot and run the archive and installation checks recorded by
+`bn-jyc2`.
