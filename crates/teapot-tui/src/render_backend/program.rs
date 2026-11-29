@@ -34,6 +34,7 @@ use std::time::Duration;
 
 use ftui_core::event::Event as FtuiEvent;
 use ftui_render::frame::Frame;
+use ftui_render::frame_guardrails::{GuardrailsConfig, QueueConfig};
 use ftui_runtime::subscription::Subscription as RuntimeSubscription;
 use ftui_runtime::{Program, ProgramConfig};
 
@@ -137,11 +138,26 @@ pub fn run<M: Model>(model: M) -> Result<(), ProgramError> {
     // would take an in-process engine (and its paused flows) with it. The
     // binary registers the signals itself and the model quits on its own
     // terms (`app::quit`, bn-1cq).
-    let config = ProgramConfig::fullscreen()
-        .with_mouse()
-        .with_signal_interception(false);
-    Program::open(Adapter::new(model), config)?.run()?;
+    Program::open(Adapter::new(model), terminal_config())?.run()?;
     Ok(())
+}
+
+fn terminal_config() -> ProgramConfig {
+    ProgramConfig::fullscreen()
+        .with_mouse()
+        .with_signal_interception(false)
+        .with_guardrails(GuardrailsConfig {
+            // Frankentui counts in-flight effects here. A routine tick can
+            // dispatch seven short reads together even on an idle screen
+            // (bn-1j6e), so the default warning at three fires during normal
+            // operation. Allow that burst while keeping the emergency limit.
+            queue: QueueConfig {
+                warn_depth: 8,
+                max_depth: 12,
+                ..QueueConfig::default()
+            },
+            ..GuardrailsConfig::default()
+        })
 }
 
 /// ftui's message for an adapted model: a raw terminal event (converted and
@@ -227,5 +243,19 @@ impl<M: Model> ftui_runtime::Model for Adapter<M> {
             .into_iter()
             .map(|s| Box::new(Adapted(s)) as Box<dyn RuntimeSubscription<Self::Message>>)
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ftui_render::frame_guardrails::FrameGuardrails;
+
+    #[test]
+    fn routine_poll_burst_does_not_reduce_render_quality() {
+        let mut guardrails = FrameGuardrails::new(terminal_config().guardrails);
+        assert!(guardrails.check_frame(0, 7).is_clear());
+        assert!(guardrails.check_frame(0, 8).should_degrade());
+        assert!(guardrails.check_frame(0, 16).should_drop_frame());
     }
 }

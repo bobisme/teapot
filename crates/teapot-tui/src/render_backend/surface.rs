@@ -17,7 +17,6 @@
 
 use std::borrow::Cow;
 
-use ftui_render::budget::DegradationLevel;
 use ftui_render::frame::Frame;
 use ftui_widgets::Widget as _;
 
@@ -434,16 +433,7 @@ impl<'f, 'p> Surface<'f, 'p> {
             .border_style(style::to_ftui(Role::Border.style().patch(style)))
             .style(style::to_ftui(style));
         let inner = Rect::from_ftui(block.inner(area.to_ftui()));
-        let level = self.frame.degradation;
-        // A panel uses the same border while the frame budget adjusts quality.
-        // Keep stronger degradation modes and other widgets' behavior intact.
-        if level == DegradationLevel::SimpleBorders {
-            self.frame.set_degradation(DegradationLevel::Full);
-        }
         block.render(area.to_ftui(), self.frame);
-        if level == DegradationLevel::SimpleBorders {
-            self.frame.set_degradation(level);
-        }
         inner
     }
 
@@ -487,33 +477,6 @@ impl std::fmt::Debug for Surface<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn panel_border_stays_unicode_when_the_renderer_simplifies_borders() {
-        use ftui_render::grapheme_pool::GraphemePool;
-
-        let mut pool = GraphemePool::new();
-        let mut hits = HitTable::default();
-        for level in [DegradationLevel::Full, DegradationLevel::SimpleBorders] {
-            let mut frame = Frame::new(14, 6, &mut pool);
-            frame.set_degradation(level);
-            let area = Rect::new(0, 0, 14, 6);
-            let inner = Surface::new(&mut frame, &mut hits).panel(area, "Help", Style::new());
-            assert_eq!(inner, Rect::new(1, 1, 12, 4));
-            for (x, y, glyph) in [(0, 0, '┌'), (13, 0, '┐'), (0, 1, '│'), (1, 5, '─')] {
-                assert_eq!(
-                    frame
-                        .buffer
-                        .get(x, y)
-                        .and_then(|cell| cell.content.as_char()),
-                    Some(glyph),
-                    "border at ({x}, {y}) with {level:?}"
-                );
-            }
-            assert_eq!(frame.degradation, level);
-            assert_eq!(frame.buffer.degradation, level);
-        }
-    }
 
     #[test]
     fn rect_helpers_clip_and_never_underflow() {
