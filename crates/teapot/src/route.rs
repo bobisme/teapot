@@ -475,30 +475,34 @@ pub trait Prompt {
     fn show(&mut self, _lines: &[String]) {}
 }
 
-/// A prompt on a terminal: the question on `output` (stderr), the answer from
-/// `input` (stdin). Only built when both are terminals.
+/// Reads at most one short line for a terminal confirmation.
+pub fn read_prompt_line(input: &mut impl BufRead, line: &mut String) -> std::io::Result<usize> {
+    input.take(1024).read_line(line)
+}
+
+/// A prompt on a terminal. The reader is called only while asking a question,
+/// so earlier command input resolution can use stdin independently.
 pub struct TerminalPrompt<R, W> {
-    input: R,
+    read_line: R,
     output: W,
 }
 
-impl<R: BufRead, W: Write> TerminalPrompt<R, W> {
-    /// A prompt reading `input` and writing `output`.
-    pub const fn new(input: R, output: W) -> Self {
-        Self { input, output }
+impl<R: FnMut(&mut String) -> std::io::Result<usize>, W: Write> TerminalPrompt<R, W> {
+    /// A prompt using `read_line` to read an answer after writing to `output`.
+    pub const fn new(read_line: R, output: W) -> Self {
+        Self { read_line, output }
     }
 
     fn ask(&mut self, question: &str) -> Option<String> {
         write!(self.output, "{question}").ok()?;
         self.output.flush().ok()?;
         let mut line = String::new();
-        // A bounded read: a confirmation is one short line.
-        let read = self.input.by_ref().take(1024).read_line(&mut line).ok()?;
+        let read = (self.read_line)(&mut line).ok()?;
         (read > 0).then(|| line.trim().to_owned())
     }
 }
 
-impl<R: BufRead, W: Write> Prompt for TerminalPrompt<R, W> {
+impl<R: FnMut(&mut String) -> std::io::Result<usize>, W: Write> Prompt for TerminalPrompt<R, W> {
     fn yes_no(&mut self, question: &str) -> bool {
         self.ask(question)
             .is_some_and(|a| matches!(a.as_str(), "y" | "Y" | "yes" | "YES" | "Yes"))
@@ -859,11 +863,14 @@ mod tests {
     #[test]
     fn terminal_prompt_reads_one_line() {
         let mut out = Vec::new();
-        let mut p = TerminalPrompt::new(Cursor::new(b"yes\nmore".to_vec()), &mut out);
+        let mut input = Cursor::new(b"yes\nmore".to_vec());
+        let mut p = TerminalPrompt::new(
+            |line: &mut String| read_prompt_line(&mut input, line),
+            &mut out,
+        );
         assert!(p.yes_no("ok? "));
         assert_eq!(p.typed("phrase: ").as_deref(), Some("more"));
         assert_eq!(p.typed("again: "), None);
-        drop(p);
         assert_eq!(out, b"ok? phrase: again: ");
     }
 }

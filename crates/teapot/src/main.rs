@@ -54,9 +54,12 @@ fn main() -> ExitCode {
         let vars = std::env::vars_os().collect();
         return ExitCode::from(tui::run(&tui_args, &vars, &mut std::io::stderr(), &style));
     }
-    let mut prompt = env
-        .interactive()
-        .then(|| TerminalPrompt::new(std::io::stdin().lock(), std::io::stderr()));
+    let mut prompt = env.interactive().then(|| {
+        TerminalPrompt::new(
+            |line: &mut String| route::read_prompt_line(&mut std::io::stdin().lock(), line),
+            std::io::stderr(),
+        )
+    });
     let exit = run(
         &args,
         &env,
@@ -65,7 +68,6 @@ fn main() -> ExitCode {
         &SocketEngines::from_process(),
         prompt.as_mut().map(|p| p as &mut dyn Prompt),
     );
-    drop(prompt);
     // bn-1a5: `teapot run` exits with its command's status.
     ExitCode::from(teapot_engine::commands::run::child_exit_code().unwrap_or_else(|| exit.code()))
 }

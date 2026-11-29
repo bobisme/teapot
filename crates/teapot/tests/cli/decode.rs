@@ -48,6 +48,31 @@ fn with_stdin(dir: &std::path::Path, args: &[&str], input: &[u8]) -> std::proces
 const TOKEN: &str =
     "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI0MiIsImV4cCI6MTcwMDAwMDAwMH0.c2lnbmF0dXJl";
 
+#[cfg(target_os = "linux")]
+#[test]
+fn literal_encode_and_decode_exit_on_a_real_terminal() {
+    let tmp = tempfile::tempdir().expect("private project lookup");
+    for (args, expected) in [
+        ("encode --as hex hello", "68656c6c6f"),
+        ("decode --as hex 68656c6c6f", "hello"),
+    ] {
+        let command = format!(r#"exec timeout --kill-after=1s 5s "$TEAPOT_TEST_BIN" {args}"#);
+        let out = Command::new("script")
+            .args(["-qec", &command, "/dev/null"])
+            .env("TEAPOT_TEST_BIN", env!("CARGO_BIN_EXE_teapot"))
+            .env("NO_COLOR", "1")
+            .env("XDG_DATA_HOME", tmp.path())
+            .env("XDG_STATE_HOME", tmp.path())
+            .env("XDG_RUNTIME_DIR", tmp.path())
+            .current_dir(tmp.path())
+            .stdin(Stdio::null())
+            .output()
+            .expect("run in a PTY");
+        assert_eq!(code(&out), 0, "{args}: {} {}", stdout(&out), stderr(&out));
+        assert!(stdout(&out).contains(expected), "{args}: {}", stdout(&out));
+    }
+}
+
 #[test]
 fn text_output_of_a_detection() {
     let out = teapot(&["decode", "eyJ1c2VyIjoiYWxpY2UiLCJhZG1pbiI6ZmFsc2V9"]);
