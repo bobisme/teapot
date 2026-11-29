@@ -1,4 +1,4 @@
-//! The pass line (plan 9.5, 10.1): pass, time left, requests left; `unbound`;
+//! The pass line (plan 9.5, 10.1): pass, time left, requests left; no pass;
 //! warning colour near the end; the stop reason after a pass stop.
 //!
 //! The line is data: [`PassLine::apply_status`] reads the `health` of the
@@ -10,7 +10,7 @@
 //! ```text
 //! pass example-2026-11  7 h left  412 of 500 requests left
 //! pass example-2026-11  STOPPED pass-revoked - run: teapot resume
-//! unbound                       (in the header; no row)
+//! no pass                       (in the header; no row)
 //! ```
 //!
 //! bn-2lnm: when the engine's `proxy status` says whether it runs under
@@ -151,7 +151,7 @@ impl PassLine {
         &self.following
     }
 
-    /// Whether the header says `unbound`.
+    /// Whether the header says `no pass`.
     #[must_use]
     pub const fn unbound(&self) -> bool {
         matches!(self.state, PassState::Unbound)

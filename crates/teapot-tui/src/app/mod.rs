@@ -242,6 +242,13 @@ impl App {
         self
     }
 
+    /// Gives the header and help the active project from the first frame.
+    #[must_use]
+    pub fn with_project_path(mut self, path: String) -> Self {
+        self.shell.header_mut().set_project_path(path);
+        self
+    }
+
     /// The text the commands the TUI prints for a person (the trust command)
     /// carry for the project, ` --project <dir>`; `None` for no flag. The
     /// caller takes the decision from the CLI's one rule

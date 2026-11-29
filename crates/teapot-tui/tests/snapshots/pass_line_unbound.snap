@@ -1,4 +1,4 @@
- teapot shop  proxy :8080  intercept -  unbound
+ teapot shop  proxy :8080  intercept -  no pass
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
              # Proto Host       Path         St│Request Response Timing Notes
                                                │No flow selected

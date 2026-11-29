@@ -664,7 +664,7 @@ fn a_request_through_the_engine_raises_the_flow_count() {
     stream.set_read_timeout(Some(GUARD)).expect("hang guard");
     write!(
         stream,
-        "GET http://{origin}/hello HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"
+        "GET http://{origin}/hello HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\nproxy-connection: keep-alive\r\n\r\n"
     )
     .expect("write");
     let mut reply = Vec::new();
@@ -685,6 +685,32 @@ fn a_request_through_the_engine_raises_the_flow_count() {
     let health = world.health();
     assert_eq!(health["connections"]["accepted"], 1);
     assert_eq!(health["counters"]["upstream"]["dials"], 1);
+    let (exit, shown) = world.json(&["flows", "show", "1"]);
+    assert_eq!(exit, 0, "{shown}");
+    assert_eq!(shown["flow"]["provenance"], "relayed");
+    assert!(
+        shown["flow"]["request_head"]
+            .as_str()
+            .is_some_and(|head| head.starts_with(&format!("GET http://{origin}/hello "))),
+        "{shown}"
+    );
+    assert!(
+        shown["flow"]["request_sent_head"]
+            .as_str()
+            .is_some_and(|head| head.starts_with("GET /hello ")),
+        "{shown}"
+    );
+    assert!(
+        shown["advice"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| {
+                item["type"] == "request-changed"
+                    && item["message"].as_str().is_some_and(|message| {
+                        message.contains("relayed the request with HTTP forwarding changes")
+                    })
+            })),
+        "{shown}"
+    );
 
     world.stop();
     world.assert_gone(&engine);

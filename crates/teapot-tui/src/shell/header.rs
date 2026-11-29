@@ -115,7 +115,7 @@ pub enum Key {
     Rec,
     /// `N findings`.
     Findings,
-    /// `unbound`.
+    /// No pass attached.
     Unbound,
 }
 
@@ -384,7 +384,7 @@ impl Header {
         self.findings = findings;
     }
 
-    /// Whether no pass is attached: the header then says `unbound` (bn-1i1).
+    /// Whether no pass is attached.
     pub const fn set_unbound(&mut self, unbound: bool) {
         self.unbound = unbound;
     }
@@ -392,6 +392,17 @@ impl Header {
     /// Records that the stop key cancelled `cancelled` items.
     pub const fn stopped_now(&mut self, cancelled: usize) {
         self.stopped = Some(cancelled);
+    }
+
+    /// The full path to the active project.
+    #[must_use]
+    pub fn project_path(&self) -> Option<&str> {
+        (!self.project.is_empty()).then_some(self.project.as_str())
+    }
+
+    /// Sets the project path before the first status reply arrives.
+    pub fn set_project_path(&mut self, path: String) {
+        self.project = path;
     }
 
     /// Reads a `proxy status` result.
@@ -406,12 +417,12 @@ impl Header {
         }
         self.engine = Engine::Running;
         let engine = status.get("engine");
-        self.project = engine
+        if let Some(path) = engine
             .and_then(|e| s(e, "/project"))
             .or_else(|| s(status, "/project"))
-            .map_or_else(String::new, |p| {
-                p.rsplit('/').next().unwrap_or(p).to_owned()
-            });
+        {
+            path.clone_into(&mut self.project);
+        }
         self.listener = engine
             .and_then(|e| s(e, "/listener"))
             .map(|l| l.rsplit(':').next().unwrap_or(l).to_owned());
@@ -454,9 +465,10 @@ impl Header {
     fn left(&self) -> Vec<Item> {
         let mut spans = vec![Item::new(Key::Brand, " teapot ".to_owned(), Role::Header)];
         if !self.project.is_empty() {
+            let name = self.project.rsplit('/').find(|part| !part.is_empty());
             spans.push(Item::new(
                 Key::Project,
-                format!("{} ", escape(&self.project)),
+                format!("{} ", escape(name.unwrap_or(&self.project))),
                 Role::Text,
             ));
         }
@@ -515,7 +527,7 @@ impl Header {
             ));
         }
         if self.unbound {
-            spans.push(Item::new(Key::Unbound, " unbound ".to_owned(), Role::Muted));
+            spans.push(Item::new(Key::Unbound, " no pass ".to_owned(), Role::Muted));
         }
         spans
     }

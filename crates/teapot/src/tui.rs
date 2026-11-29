@@ -495,6 +495,7 @@ fn run_inner(
         .with_keymap(Keymap::load_user(teapot_tui::app::actions::ACTIONS, env))
         .with_bridge(bridge)
         .with_client(client.clone())
+        .with_project_path(dir.root().display().to_string())
         .with_printed_project(printed_project)
         .with_filter_values(CommandValues::new(client))
         .with_selection(attachment.selection())

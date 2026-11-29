@@ -133,6 +133,11 @@ impl Catalog {
         let root = Command::new("teapot")
             .version(env!("CARGO_PKG_VERSION"))
             .about("Intercepting proxy and web security testing from the terminal")
+            .override_usage("teapot [OPTIONS] <COMMAND>\n       teapot [--project <DIR>]")
+            .before_help(
+                "In a terminal, open the UI with `teapot` or `teapot --project <DIR>`.\n\
+                 Run `teapot demo` for a guided tour with a local practice app.",
+            )
             .after_help(root_help())
             .subcommand_required(true)
             .arg_required_else_help(true);

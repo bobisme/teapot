@@ -441,15 +441,16 @@ fn hostile_content_is_neutralised_in_text_output() {
     assert!(text.contains("[cut: 8192 of 100000 bytes shown]"), "{text}");
 }
 
-/// bn-339l: a request a rule or script changed shows its head as sent and a
-/// note; an unchanged one shows neither; JSON still carries the heads.
+/// A recorded request edit shows the sent head and an edit note.
 #[test]
 fn show_prints_the_head_as_sent_and_a_note_when_teapot_changed_it() {
     let mut changed = full_flow(spec("/changed"));
     let mut sent = changed.request.clone();
+    sent.timing.headers_done = Some(T0);
     sent.headers
         .push(b"x-added".to_vec(), b"by-a-hook".to_vec());
     changed.request_sent = Some(sent);
+    changed.annotations.tags.insert("edited-content".into());
     let mut same = full_flow(spec("/same"));
     same.request_sent = Some(same.request.clone());
     let (_tmp, root) = store_flows(&[changed, same]);
@@ -462,10 +463,7 @@ fn show_prints_the_head_as_sent_and_a_note_when_teapot_changed_it() {
         .unwrap_or_else(|| panic!("{text}"));
     assert!(text[sent_at..].contains("x-added: by-a-hook"), "{text}");
     assert!(!text[..sent_at].contains("x-added"), "{text}");
-    assert!(
-        text.contains("a rule or script changed the request"),
-        "{text}"
-    );
+    assert!(text.contains("Teapot recorded a request edit"), "{text}");
 
     let out = run(&root, &["flows", "show", "2", "--part", "headers"]);
     let text = stdout(&out);

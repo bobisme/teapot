@@ -96,14 +96,14 @@ fn fg_of_row(sim: &mut Simulator<App>) -> Option<teapot_tui::render_backend::Col
 }
 
 #[test]
-fn unbound_says_so_in_the_header_and_has_no_row() {
+fn no_pass_says_so_in_the_header_and_has_no_row() {
     let client = FakeClient::new();
     let mut sim = with(
         &client,
         status(json!({"state": "unbound"}), Value::Null, Value::Null),
     );
     let screen = small(&mut sim);
-    assert!(screen.row(0).contains("unbound"), "{}", screen.text());
+    assert!(screen.row(0).contains("no pass"), "{}", screen.text());
     assert!(!screen.row(1).contains("pass"), "{}", screen.text());
     assert_snapshot("pass_line_unbound", &screen);
 }
@@ -116,7 +116,7 @@ fn a_pass_shows_time_and_requests_left() {
         status(bound(LATER, Value::Null), requests(412), Value::Null),
     );
     let screen = small(&mut sim);
-    assert!(!screen.row(0).contains("unbound"));
+    assert!(!screen.row(0).contains("no pass"));
     assert_eq!(
         screen.row(1).trim_end(),
         " pass example-2026-11  7 h left  412 of 500 requests left"
@@ -198,14 +198,14 @@ fn the_line_follows_the_status_the_engine_reports() {
         status(bound(LATER, Value::Null), requests(405), Value::Null),
     );
     assert!(pass_row(&mut sim).contains("405 of 500"));
-    // The pass is detached: the row goes and the header says unbound.
+    // The pass is detached: the row goes and the header says no pass.
     next(
         &client,
         &mut sim,
         status(json!({"state": "unbound"}), Value::Null, Value::Null),
     );
     let screen = small(&mut sim);
-    assert!(screen.row(0).contains("unbound") && !screen.row(1).contains("pass"));
+    assert!(screen.row(0).contains("no pass") && !screen.row(1).contains("pass"));
 }
 
 #[test]

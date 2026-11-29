@@ -1417,7 +1417,7 @@ fn same_body(received: Option<&Body>, sent: &Body) -> bool {
 /// Says which body is which when teapot changed a message, so the client's
 /// is not read as the one sent (bn-3akz), and what to do before sending
 /// again a flow whose outcome is unknown (bn-32pm).
-fn changed_advice(detail: &FlowDetail, id: FlowId, advice: &mut Vec<Advice>) {
+fn changed_advice(flow: &Flow, detail: &FlowDetail, id: FlowId, advice: &mut Vec<Advice>) {
     advice.extend(not_sent_again(detail));
     match detail.response_representation {
         ResponseRepresentation::ParsedRebuilt => advice.push(Advice::new(
@@ -1443,6 +1443,13 @@ fn changed_advice(detail: &FlowDetail, id: FlowId, advice: &mut Vec<Advice>) {
         | ResponseRepresentation::ClientSent => {}
     }
     if detail.request_sent_body_info.is_some() || detail.request_sent_head.is_some() {
+        let change = if flow.provenance == Provenance::Relayed {
+            "Teapot relayed the request with HTTP forwarding changes"
+        } else if super::flows_diff::is_edited(flow) {
+            "Teapot recorded a request edit"
+        } else {
+            "the sent request differs from the received request"
+        };
         let sent = match detail.request_sent_representation {
             Some(RequestRepresentation::PhysicalUpstream) => {
                 "physical upstream bytes captured from the connection"
@@ -1456,7 +1463,7 @@ fn changed_advice(detail: &FlowDetail, id: FlowId, advice: &mut Vec<Advice>) {
             AdviceLevel::Info,
             "request-changed",
             format!(
-                "flow {id}: a rule or script changed the request before teapot sent it: `request_sent_head` and `request_sent_body` are {sent} (when they differ), `request_head` and `request_body` are the client-received form"
+                "flow {id}: {change}. `request_sent_head` and `request_sent_body` are {sent} (when they differ), `request_head` and `request_body` are the client-received form"
             ),
         ));
     }
@@ -1465,7 +1472,7 @@ fn changed_advice(detail: &FlowDetail, id: FlowId, advice: &mut Vec<Advice>) {
             AdviceLevel::Info,
             "response-changed",
             format!(
-                "flow {id}: a rule or script changed the response before teapot passed it on: `response_sent_head` and `response_sent_body` are what the client received (when they differ), `response_head` and `response_body` are the captured upstream form qualified by `response_representation`"
+                "flow {id}: the response sent to the client differs from the captured upstream response. `response_sent_head` and `response_sent_body` are what the client received (when they differ), `response_head` and `response_body` are the captured upstream form qualified by `response_representation`"
             ),
         ));
     }
@@ -1522,7 +1529,7 @@ fn show(
     }
     // bn-2un: what went upstream (or back to the client), where it differs.
     head_cut |= sent_forms(&reader, &flow, id, args, &mut detail, &mut advice)?;
-    changed_advice(&detail, id, &mut advice);
+    changed_advice(&flow, &detail, id, &mut advice);
     if let Some(response) = &flow.response {
         if want_response && heads {
             detail.response_head = Some(head_text(

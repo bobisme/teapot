@@ -7,6 +7,7 @@ error: unrecognized subcommand 'echo'
   tip: some similar subcommands exist: 'decode', 'encode'
 
 Usage: teapot [OPTIONS] <COMMAND>
+       teapot [--project <DIR>]
 
 For more information, try '--help'.
 Fix: teapot debug echo --help

@@ -3,7 +3,9 @@
 //!
 //! Owner: bn-pcp.
 
+use serde_json::json;
 use teapot_api::commands::ALL;
+use teapot_api::registry::{Envelope, Exit};
 use teapot_tui::app::actions::{ActionDef, EDITOR, FLOWS, PENDING_COMMANDS};
 use teapot_tui::app::keymap::Keymap;
 use teapot_tui::app::{App, Msg, actions::ACTIONS};
@@ -13,7 +15,7 @@ use teapot_tui::render_backend::{
     Cmd, Event, Key, KeyCode, Level, LogBuffer, Mouse, MouseKind, Screen, Simulator, log_sink,
 };
 
-use super::support::{app, assert_snapshot, large, small};
+use super::support::{FakeClient, app, app_with, assert_snapshot, large, small};
 
 fn press(sim: &mut Simulator<App>, c: char) {
     sim.key(Key::char(c));
@@ -84,6 +86,33 @@ fn question_mark_opens_help_for_flows_and_escape_closes_it() {
     press(&mut sim, '?');
     press(&mut sim, '?');
     assert!(sim.model().overlays().is_empty());
+}
+
+#[test]
+fn help_distinguishes_projects_with_the_same_directory_name() {
+    for path in ["/tmp/one/workshop", "/tmp/two/workshop"] {
+        let client = FakeClient::new();
+        client.reply(Ok(Envelope {
+            key: "proxy".into(),
+            value: json!({
+                "running": true,
+                "project": path,
+                "engine": {"listener": "127.0.0.1:8080"},
+                "health": {"gate": {"state": "unbound"}}
+            }),
+            advice: Vec::new(),
+            exit: Exit::Success,
+        }));
+        let mut sim = app_with(&client);
+        sim.event(&Event::Tick);
+        let header = small(&mut sim).row(0);
+        assert!(header.contains("workshop") && !header.contains(path));
+        press(&mut sim, '?');
+        let screen = small(&mut sim);
+        assert!(screen.contains("Active project"));
+        assert!(screen.contains(path), "{}", screen.text());
+        assert!(screen.contains("No pass attached. Check the project scope"));
+    }
 }
 
 #[test]

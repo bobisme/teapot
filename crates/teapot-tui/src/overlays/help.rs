@@ -226,6 +226,22 @@ impl Help {
         &self.rows
     }
 
+    fn add_project(&mut self, path: &str, no_pass: bool) {
+        let mut project = vec![HelpRow::Title("Active project".into())];
+        project.extend(
+            crate::render_backend::grid::wrap_escaped(path, WRAP_AT)
+                .into_iter()
+                .map(HelpRow::Text),
+        );
+        if no_pass {
+            project.push(HelpRow::Text(
+                "No pass attached. Check the project scope before sending.".into(),
+            ));
+        }
+        project.push(HelpRow::Blank);
+        self.rows.splice(..0, project);
+    }
+
     fn max_scroll(&self) -> usize {
         self.rows.len().saturating_sub(self.height.get().max(1))
     }
@@ -334,7 +350,10 @@ pub fn open(app: &mut App) -> Cmd<Msg> {
 
 /// Opens help for `contexts`: for an overlay that has its own keys.
 pub fn open_for(app: &mut App, contexts: &[&str]) -> Cmd<Msg> {
-    let help = Help::from_keymap(app.keymap(), contexts);
+    let mut help = Help::from_keymap(app.keymap(), contexts);
+    if let Some(path) = app.shell().header().project_path() {
+        help.add_project(path, app.shell().pass().unbound());
+    }
     app.open(help);
     Cmd::None
 }
