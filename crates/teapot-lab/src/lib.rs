@@ -11,6 +11,7 @@ pub mod counting;
 pub mod driver;
 pub mod early_hello;
 pub mod fault;
+pub mod ledger;
 pub mod peer;
 pub mod pki;
 pub mod resolver;

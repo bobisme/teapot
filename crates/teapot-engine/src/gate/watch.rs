@@ -43,9 +43,9 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::text::stamp;
 use asupersync::Cx;
 use asupersync::time::sleep;
-use hallpass::stamp;
 use hallpass::time::{Duration as PassDuration, OffsetDateTime};
 
 use super::decide::{Bound, Gate, State, Waiting, window_stop};

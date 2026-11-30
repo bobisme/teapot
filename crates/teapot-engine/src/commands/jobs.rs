@@ -38,9 +38,9 @@ use std::fmt::Write as _;
 use std::future::Future;
 use std::time::Duration;
 
+use crate::text::stamp;
 use asupersync::Cx;
 use asupersync::time::sleep;
-use hallpass::stamp;
 use teapot_api::commands::jobs::{
     DEFAULT_LIST_LIMIT, ENDING, INTERRUPTED, JobListed, JobLookup, JobShown, JobStopped, JobsList,
     JobsListArgs, JobsLookup, JobsLookupArgs, JobsShow, JobsShowArgs, JobsStop, JobsStopArgs,
@@ -1619,13 +1619,14 @@ mod accounting_tests {
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
-    use hallpass::{Charge, SpendChargesRequest, StateDir};
+    use hallpass::{Charge, SpendRequest, StateDir};
     use serde_json::json;
     use teapot_store::jobs::{JobCharge, JobCounters, JobEnd, NewJob, PassRef};
     use time::macros::datetime;
 
     use super::*;
-    use crate::allocator::StateDirSpender;
+    use crate::allocator::spender::LedgerEvidence;
+    use crate::allocator::{Spender, StateDirSpender};
 
     const JOBS_PASS: &str = r#"format = 1
 id = "jobs-lookup"
@@ -1660,24 +1661,17 @@ requests = 10
         std::fs::set_permissions(&pass_path, std::fs::Permissions::from_mode(0o600)).expect("mode");
         let loaded = hallpass::load(&pass_path).expect("load");
         let state = StateDir::new(tmp.path().join("state"));
-        let spender = StateDirSpender(state.clone());
+        let spender = StateDirSpender(state);
         let project = "0123456789abcdef0123456789abcdef";
         let now = datetime!(2030-01-01 00:00:00 UTC);
         let make_debit = |reference: String, seconds: i64| {
-            let charges = [Charge {
-                counter: crate::allocator::COUNTER,
-                amount: 1,
-            }];
-            let mut request = SpendChargesRequest::new(&charges);
-            request.caller_ref = Some(&reference);
-            request.require_new_ref = true;
-            let outcome = hallpass::spend_charges_in(
-                &pass_path,
-                &request,
-                now + time::Duration::seconds(seconds),
-                &state,
-            )
-            .expect("spend");
+            let outcome = spender
+                .spend_charges(
+                    &pass_path,
+                    &referenced(&reference),
+                    now + time::Duration::seconds(seconds),
+                )
+                .expect("spend");
             JobCharge {
                 n: 0,
                 reference,
@@ -1808,19 +1802,13 @@ requests = 10
         std::fs::set_permissions(&pass_path, std::fs::Permissions::from_mode(0o600)).expect("mode");
         let loaded = hallpass::load(&pass_path).expect("load");
         let state = StateDir::new(tmp.path().join("state"));
-        let spender = StateDirSpender(state.clone());
+        let spender = StateDirSpender(state);
         let project = "0123456789abcdef0123456789abcdef";
         let reference = "lost-batch";
         let caller_ref = dedicated::derived_job_reference(project, reference, 0);
         let now = datetime!(2030-01-01 00:00:00 UTC);
-        let charges = [Charge {
-            counter: crate::allocator::COUNTER,
-            amount: 1,
-        }];
-        let mut request = SpendChargesRequest::new(&charges);
-        request.caller_ref = Some(&caller_ref);
-        request.require_new_ref = true;
-        hallpass::spend_charges_in(&pass_path, &request, now, &state)
+        spender
+            .spend_charges(&pass_path, &referenced(&caller_ref), now)
             .expect("durable debit before the job record was lost");
 
         let mut conn = rusqlite_alias::Connection::open_in_memory().expect("open");
@@ -1870,29 +1858,55 @@ requests = 10
         )
         .expect("finish");
 
-        std::fs::remove_file(hallpass::ledger_path(&pass_path)).expect("lose debit line");
-        let adoption = hallpass::adopt(
-            &pass_path,
-            "the durable ledger was lost after the job debit",
-            now + time::Duration::seconds(1),
-            &state,
-        )
-        .expect("adopt lost ledger");
-        if reconcile {
-            hallpass::reconcile_references(
-                &pass_path,
-                adoption.adoption.seq,
-                std::slice::from_ref(&caller_ref),
-                "the job run record lists every caller reference",
-                now + time::Duration::seconds(2),
-                &state,
-            )
-            .expect("reconcile lost reference");
-        }
         let row = store::get_reference(&conn, reference)
             .expect("lookup")
             .expect("row");
-        job_accounting(&conn, &row, Some(0), &Evidence::Local(&spender))
+        let adopted = AfterLossyAdoption {
+            inner: spender,
+            reconciled: reconcile.then_some(caller_ref),
+        };
+        job_accounting(&conn, &row, Some(0), &Evidence::Local(&adopted))
+    }
+
+    /// One referenced unit of `requests`, as a job's debit.
+    fn referenced(caller_ref: &str) -> SpendRequest {
+        SpendRequest::new(Charge::new(crate::allocator::COUNTER, 1))
+            .caller_ref(caller_ref)
+            .require_new_ref()
+    }
+
+    /// The ledger as hallpass reports it after the ledger holding the job's
+    /// debit was lost and the operator ran `hallpass ledger adopt`: the
+    /// debit's line is gone and the adoption (sequence 1) may have lost
+    /// references. With `reconciled`, the operator then listed that
+    /// reference with `hallpass ledger references`, which settles the
+    /// adoption. Recovery is a hallpass command-line step since 0.2.0, so
+    /// the test states hallpass's report and checks teapot's reading of it.
+    #[derive(Debug)]
+    struct AfterLossyAdoption {
+        inner: StateDirSpender,
+        reconciled: Option<String>,
+    }
+
+    impl Spender for AfterLossyAdoption {
+        fn spend(
+            &self,
+            pass: &std::path::Path,
+            request: &SpendRequest,
+            now: time::OffsetDateTime,
+        ) -> Result<hallpass::SpendOutcome, hallpass::Error> {
+            self.inner.spend(pass, request, now)
+        }
+
+        fn ledger(&self, loaded: &hallpass::LoadedPass) -> Result<LedgerEvidence, hallpass::Error> {
+            let mut ledger = self.inner.ledger(loaded)?;
+            ledger.debits.clear();
+            match &self.reconciled {
+                None => ledger.unreconciled_adoption = Some(1),
+                Some(reference) => ledger.reconciliations.push(vec![reference.clone()]),
+            }
+            Ok(ledger)
+        }
     }
 
     #[test]
@@ -1933,7 +1947,7 @@ requests = 10
         std::fs::set_permissions(&pass_path, std::fs::Permissions::from_mode(0o600)).expect("mode");
         let loaded = hallpass::load(&pass_path).expect("load");
         let state = StateDir::new(tmp.path().join("state"));
-        let spender = StateDirSpender(state.clone());
+        let spender = StateDirSpender(state);
         let project = "0123456789abcdef0123456789abcdef";
         let now = datetime!(2030-01-01 00:00:00 UTC);
 
@@ -1973,20 +1987,13 @@ requests = 10
         let mut debits = Vec::new();
         for n in 0..3 {
             let reference = dedicated::derived_job_reference(project, "nightly", n);
-            let charges = [Charge {
-                counter: crate::allocator::COUNTER,
-                amount: 1,
-            }];
-            let mut request = SpendChargesRequest::new(&charges);
-            request.caller_ref = Some(&reference);
-            request.require_new_ref = true;
-            let outcome = hallpass::spend_charges_in(
-                &pass_path,
-                &request,
-                now + time::Duration::seconds(i64::try_from(n).expect("small")),
-                &state,
-            )
-            .expect("spend");
+            let outcome = spender
+                .spend_charges(
+                    &pass_path,
+                    &referenced(&reference),
+                    now + time::Duration::seconds(i64::try_from(n).expect("small")),
+                )
+                .expect("spend");
             debits.push(JobCharge {
                 n,
                 reference,

@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
 use super::load::PassSnapshot;
-use hallpass::stamp;
+use crate::text::stamp;
 use serde::Serialize;
 
 use super::decide::{Gate, GateSettings, State, Stop, Waiting};

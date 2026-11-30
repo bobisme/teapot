@@ -25,7 +25,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
-use hallpass::display_safe;
+use crate::text::display_safe;
 use teapot_api::commands::findings_export::{
     FindingsExport, FindingsExportArgs, FindingsExportFormat, FindingsExportResult,
 };

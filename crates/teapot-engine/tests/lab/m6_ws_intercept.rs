@@ -1360,7 +1360,7 @@ fn listener_cancellation_settles_a_partial_edit_as_interrupted() {
 fn lease_revocation_settles_a_partial_edit_as_interrupted() {
     let dir = tempfile::tempdir().expect("pass dir");
     let path = dir.path().join("engagement.pass.toml");
-    let pass = "format = 1\nid = \"ws-edit-revoke\"\nname = \"ws edit revoke\"\n\n[approval]\nowner = \"Owner\"\nreference = \"lab\"\noperator = \"tester\"\nvalid_from = \"2029-12-31T00:00:00Z\"\nvalid_until = \"2030-01-01T01:00:00Z\"\nrevoked = false\n\n[[destination]]\nlabel = \"origin\"\naddress = \"192.0.2.10\"\nprotocol = \"tcp\"\nports = \"80\"\n".to_owned();
+    let pass = "format = 1\nid = \"ws-edit-revoke\"\nname = \"ws edit revoke\"\n\n[approval]\nowner = \"Owner\"\nreference = \"lab\"\noperator = \"tester\"\nvalid_from = \"2029-12-31T00:00:00Z\"\nvalid_until = \"2030-01-01T01:00:00Z\"\nrevoked = false\n\n[[destination]]\nlabel = \"origin\"\naddress = \"192.0.2.10\"\nprotocol = \"tcp\"\nports = [80]\n".to_owned();
     std::fs::write(&path, &pass).expect("write pass");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("pass mode");
     let gate = Arc::new(Gate::bound(
@@ -1732,7 +1732,7 @@ fn timeout_compression_disconnect_and_revocation_leave_no_orphaned_holds() {
 
     let dir = tempfile::tempdir().expect("pass dir");
     let path = dir.path().join("engagement.pass.toml");
-    let pass = "format = 1\nid = \"ws-lab\"\nname = \"ws lab\"\n\n[approval]\nowner = \"Owner\"\nreference = \"lab\"\noperator = \"tester\"\nvalid_from = \"2029-12-31T00:00:00Z\"\nvalid_until = \"2030-01-01T01:00:00Z\"\nrevoked = false\n\n[[destination]]\nlabel = \"origin\"\naddress = \"192.0.2.10\"\nprotocol = \"tcp\"\nports = \"80\"\n".to_owned();
+    let pass = "format = 1\nid = \"ws-lab\"\nname = \"ws lab\"\n\n[approval]\nowner = \"Owner\"\nreference = \"lab\"\noperator = \"tester\"\nvalid_from = \"2029-12-31T00:00:00Z\"\nvalid_until = \"2030-01-01T01:00:00Z\"\nrevoked = false\n\n[[destination]]\nlabel = \"origin\"\naddress = \"192.0.2.10\"\nprotocol = \"tcp\"\nports = [80]\n".to_owned();
     std::fs::write(&path, &pass).expect("write pass");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("pass mode");
     let gate = Arc::new(Gate::bound(

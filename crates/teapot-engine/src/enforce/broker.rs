@@ -227,6 +227,9 @@ struct FoundReceipt {
     digest: String,
     charges: Vec<hallpass::DebitCharge>,
     targets: Vec<hallpass::RecordedTarget>,
+    /// Absent from a broker that predates hallpass's test-clock marks.
+    #[serde(default)]
+    test_clock: bool,
 }
 
 #[derive(Deserialize)]
@@ -323,6 +326,7 @@ impl Broker {
         let witness = checked_witness(&value.witness)
             .ok_or_else(|| self.error("Playpen broker could not verify the receipt witness"))?;
         let result = value.verified_result().map_err(|error| self.error(error))?;
+        let caller_ref = value.caller_ref.clone();
         Ok(hallpass::evidence::ReceiptLookup {
             pass_id: value.pass_id,
             caller_ref: value.caller_ref,
@@ -336,7 +340,19 @@ impl Broker {
                     time: found.time,
                     digest: found.digest,
                     charges: found.charges,
-                    targets: found.targets,
+                    receipt: hallpass::evidence::ReceiptView {
+                        caller_ref: Some(caller_ref.clone()),
+                        targets: found
+                            .targets
+                            .into_iter()
+                            .map(|target| hallpass::evidence::TargetView {
+                                target: target.target,
+                                name: target.name,
+                                label: target.label,
+                            })
+                            .collect(),
+                    },
+                    test_clock: found.test_clock,
                 })
                 .collect(),
             truncated: value.truncated,

@@ -15,7 +15,8 @@
 //!
 //! Owner: bn-3e1.
 
-use hallpass::{Destination, Pass, stamp};
+use crate::text::stamp;
+use hallpass::{Destination, Pass};
 use serde::Serialize;
 
 /// The changes from one pass to another.
@@ -126,7 +127,7 @@ fn describe(d: &Destination) -> String {
         let list: Vec<&str> = d.names.iter().map(hallpass::HostName::as_str).collect();
         format!(" names {}", list.join(","))
     };
-    hallpass::display_safe(&format!(
+    crate::text::display_safe(&format!(
         "{} ({} {} {}{names})",
         d.label, d.network, d.protocol, d.ports
     ))
@@ -160,7 +161,7 @@ revoked = false
 label = "app"
 address = "192.0.2.10"
 protocol = "tcp"
-ports = "443"
+ports = [443]
 names = ["app.example.test", "api.example.test"]
 "#;
 

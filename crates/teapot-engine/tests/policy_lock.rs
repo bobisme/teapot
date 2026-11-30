@@ -43,7 +43,7 @@ revoked = false
 label = "app"
 address = "192.0.2.10"
 protocol = "tcp"
-ports = "80"
+ports = [80]
 "#;
 
 struct Running {

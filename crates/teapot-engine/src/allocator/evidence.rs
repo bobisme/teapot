@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::enforce::broker::{Broker, LedgerDebit, LedgerEvidence};
+use crate::enforce::broker::{Broker, LedgerEvidence};
 use crate::gate::load::PassSnapshot;
 
 use super::Spender;
@@ -58,27 +58,7 @@ impl<'a> Evidence<'a> {
 
     pub fn ledger(&self, pass: &EvidencePass) -> Result<LedgerEvidence, hallpass::Error> {
         match (self, pass) {
-            (Self::Local(spender), EvidencePass::Local(loaded)) => {
-                spender.ledger(loaded).map(|ledger| LedgerEvidence {
-                    debits: ledger
-                        .debits
-                        .into_iter()
-                        .map(|debit| LedgerDebit {
-                            seq: debit.seq,
-                            time: debit.time,
-                            charges: debit.charges,
-                            digest: debit.digest.to_string(),
-                            receipt: debit.receipt,
-                        })
-                        .collect(),
-                    reconciliations: ledger
-                        .reconciliations
-                        .into_iter()
-                        .map(|row| row.references)
-                        .collect(),
-                    unreconciled_adoption: ledger.unreconciled_adoption,
-                })
-            }
+            (Self::Local(spender), EvidencePass::Local(loaded)) => spender.ledger(loaded),
             (Self::Broker(broker), EvidencePass::Broker(loaded)) => broker.ledger(loaded),
             _ => Err(hallpass::Error::Usage(
                 "pass and accounting source differ".to_owned(),

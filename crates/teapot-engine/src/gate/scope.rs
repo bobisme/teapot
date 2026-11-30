@@ -418,7 +418,7 @@ fn destination_text(destination: &Destination) -> String {
 }
 
 fn safe(text: &str) -> String {
-    hallpass::display_safe(text).into_owned()
+    crate::text::display_safe(text).into_owned()
 }
 
 impl Gate {

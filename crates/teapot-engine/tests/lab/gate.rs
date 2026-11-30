@@ -85,14 +85,14 @@ revoked = false
 label = "app"
 address = "{APP}"
 protocol = "tcp"
-ports = "80"
+ports = [80]
 names = [{names}]
 
 [[destination]]
 label = "open"
 address = "{OPEN}"
 protocol = "tcp"
-ports = "80"
+ports = [80]
 "#
     )
 }
@@ -1053,11 +1053,7 @@ fn the_decision_asks_the_start_pass_and_the_current_pass() {
     let wide = Pass::parse(&default_pass()).expect("pass");
     let narrow = Pass::parse(&pass_text("lab-1", "Owner", &["app.example.test"])).expect("pass");
     let now = datetime!(2030-01-01 00:30 UTC);
-    let app = PassTarget {
-        ip: APP.parse().expect("ip"),
-        port: 80,
-        protocol: hallpass::Protocol::Tcp,
-    };
+    let app = PassTarget::tcp(APP.parse::<std::net::IpAddr>().expect("ip"), 80).expect("target");
     let api: HostName = "api.example.test".parse().expect("name");
     let code = |d: Decision| match d {
         Decision::Refused(r) => Some(r.code),

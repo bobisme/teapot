@@ -16,7 +16,7 @@
 #
 # What a seed holds: both builds of `just check` (clippy in lint/, the tests in
 # debug/) of every DEPENDENCY, about 2.5 GB. Our own crates (the path packages:
-# crates/* and vendor/hallpass) and rustc's incremental state are left out: a
+# crates/* and any under vendor/) and rustc's incremental state are left out: a
 # new checkout rebuilds our crates anyway, and measured, the 13 GB of their
 # incremental state made a first check no faster (notes/build-speed.md).
 #

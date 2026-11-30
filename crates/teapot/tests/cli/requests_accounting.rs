@@ -25,7 +25,7 @@ use std::process::Stdio;
 use serde_json::Value;
 use teapot_api::commands::runs::RunsShow;
 use teapot_api::registry::CommandInfo;
-use teapot_engine::allocator::spender::{Charge, SpendChargesRequest, StateDir};
+use teapot_engine::allocator::spender::{Charge, SpendRequest, StateDir};
 use teapot_engine::allocator::{Spender as _, StateDirSpender};
 
 use crate::requests_ref::{GUARD, World, wait_for};
@@ -653,12 +653,7 @@ fn a_ledger_changed_after_the_send_is_never_established() {
     let state = StateDir::new(w.root().join("state").join("hallpass"));
 
     // Another writer (no require_new_ref) debits the same reference.
-    let charges = [Charge {
-        counter: "requests",
-        amount: 1,
-    }];
-    let mut request = SpendChargesRequest::new(&charges);
-    request.caller_ref = Some(&reference);
+    let request = SpendRequest::new(Charge::new("requests", 1)).caller_ref(reference.as_str());
     let outcome = StateDirSpender(state)
         .spend_charges(&w.pass_path(), &request, time::OffsetDateTime::now_utc())
         .expect("spend");
@@ -685,9 +680,9 @@ fn a_ledger_changed_after_the_send_is_never_established() {
         w.root()
             .join("state")
             .join("hallpass")
-            .join(format!("{PASS_ID}.witness")),
+            .join(format!("{PASS_ID}.state")),
     )
-    .expect("remove the witness");
+    .expect("remove the state file (its witness)");
     let found = w.found("twice");
     assert_eq!(accounting(&found)["established"], false, "{found:#}");
     assert_eq!(accounting(&found)["why"], "receipt-absent", "{found:#}");

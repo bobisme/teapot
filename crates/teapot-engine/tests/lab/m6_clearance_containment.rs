@@ -85,7 +85,7 @@ revoked = false
 label = "checked-peer"
 address = "{}"
 protocol = "tcp"
-ports = "{}"
+ports = [{}]
 names = ["{name}"]
 "#,
         address.ip(),

@@ -1559,6 +1559,8 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 [[package]]
 name = "hallpass"
 version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e6adbc72c0cd9a9ce2d337faf5b435c5c512477a60197636e221cebad39c0e7"
 dependencies = [
  "rustix",
  "serde",
@@ -3495,6 +3497,7 @@ name = "teapot-lab"
 version = "0.1.0"
 dependencies = [
  "asupersync",
+ "hallpass",
  "rcgen",
  "rustls",
  "rustls-pki-types",

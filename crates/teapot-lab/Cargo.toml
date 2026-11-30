@@ -13,6 +13,7 @@ workspace = true
 # dev-dependency.
 [dependencies]
 asupersync.workspace = true
+hallpass.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true

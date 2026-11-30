@@ -20,17 +20,13 @@ terminal probe (`vendor/README.md`). The licence is the same rider as upstream.
 exception, which is keyed on the crate name. `scripts/package_check.py`
 accepts only that exact git source and rev for `ftui-core`.
 
-## Vendored hallpass
+## hallpass
 
-`vendor/hallpass` is a read-only snapshot of the owner's own `hallpass` project
-(`MIT OR Apache-2.0`), kept until the pinned revision is published and the
-remote-dependency migration is reviewed (`vendor/README.md`). It is outside
-the workspace members. `cargo deny check` and `cargo about` still see
-it as a normal path dependency, so no `deny.toml` entry is needed: its licence is
-on the allow-list and path sources are not "unknown registry" or "unknown git".
-It is listed in `THIRD-PARTY-NOTICES`: it is a separate project from this
-package, and listing it is the safe choice. The current `7c06ea8` snapshot
-(bn-34h6) carries its own `LICENSE-MIT` and `LICENSE-APACHE`.
+`hallpass`, the owner's own engagement-rules library, comes from crates.io at
+exactly `=0.2.0` with `default-features = false` (`notes/hallpass-api.md`).
+It is `MIT OR Apache-2.0`, on the allow-list, and a crates.io source, so
+`deny.toml` needs no entry for it. It is listed in `THIRD-PARTY-NOTICES` with
+its `LICENSE-MIT`, which `just package-check` requires.
 
 ## Lua (M3)
 

@@ -354,7 +354,7 @@ impl SendError {
     /// A failed connect: every address refused (exit 4) or a failure
     /// (exit 2).
     pub(super) fn connect(error: &ConnectError) -> Self {
-        let message = hallpass::display_safe(&error.to_string()).into_owned();
+        let message = crate::text::display_safe(&error.to_string()).into_owned();
         match &error.kind {
             // bn-24i0: a refused upstream proxy address is a refusal too.
             ConnectErrorKind::Refused { .. } | ConnectErrorKind::ProxyRefused { .. } => {

@@ -227,7 +227,7 @@ fn spawn_self_stop(
         let then = move |until: time::OffsetDateTime| {
             enforced.map(|engine| {
                 engine.shutdown();
-                format!("the window ends at {}", hallpass::stamp(until))
+                format!("the window ends at {}", teapot_engine::text::stamp(until))
             })
         };
         window.self_stop(&scx, then, rx).await

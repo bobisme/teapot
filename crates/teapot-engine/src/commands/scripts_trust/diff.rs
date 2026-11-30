@@ -20,7 +20,7 @@
 //! or when the middle has more than [`MIDDLE_MAX`] lines on a side. Then
 //! `added` and `removed` are the middle's line counts, an upper bound.
 
-use hallpass::display_safe;
+use crate::text::display_safe;
 use teapot_api::commands::scripts_trust::DiffSummary;
 
 /// The most changed lines shown, and the most a complete summary has.

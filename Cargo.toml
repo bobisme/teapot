@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 # The fuzz crate has its own [workspace] and is built on its own; see
 # notes/m1-layout.md ("Fuzzing").
-exclude = ["crates/teapot-core/fuzz", "vendor/hallpass"]
+exclude = ["crates/teapot-core/fuzz"]
 
 [workspace.package]
 version = "0.1.0"
@@ -43,7 +43,6 @@ wreq = { version = "=6.0.0-rc.31", default-features = true, features = [
   "stream",
 ] }
 wreq-util = { version = "=3.0.0-rc.14", default-features = true }
-# bn-2pp: Approved replacement for the vendored hallpass source at the existing hallpass row.
 # Workspace crates.
 teapot-core = { path = "crates/teapot-core" }
 teapot-store = { path = "crates/teapot-store" }
@@ -57,9 +56,9 @@ teapot-tui = { path = "crates/teapot-tui" }
 teapot-lua = { path = "crates/teapot-lua" }
 teapot-impersonate = { path = "crates/teapot-impersonate" }
 
-# Engagement rules. Vendored snapshot (vendor/README.md) until hallpass has a remote;
+# Engagement rules, from crates.io at an exact version (notes/hallpass-api.md);
 # default-features = false drops clap and the hallpass binary.
-hallpass = { path = "vendor/hallpass", default-features = false }
+hallpass = { version = "=0.2.0", default-features = false }
 
 # Approved versions (plan section 1.1): a change needs a new licence review.
 asupersync = { version = "=0.6.2", default-features = true, features = [

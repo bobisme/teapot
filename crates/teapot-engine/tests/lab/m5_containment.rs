@@ -474,7 +474,7 @@ fn metered_lab_child() {
     assert_eq!(refused.reason(), "ceiling-reached", "{refused:?}");
     assert_eq!(lab.requests(), 2);
     let state = lab.root.join("hallpass");
-    for extension in ["lock", "witness"] {
+    for extension in ["lock", "state"] {
         assert!(state.join(format!("{PASS_ID}.{extension}")).is_file());
     }
     lab.stop();

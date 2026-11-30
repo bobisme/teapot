@@ -389,9 +389,8 @@ struct Ran<T> {
 }
 
 fn ledger(pass: Option<&Path>) -> u64 {
-    pass.and_then(|p| hallpass::load(p).ok())
-        .and_then(|loaded| hallpass::tally(&loaded).ok())
-        .map_or(0, |t| t.spent(COUNTER))
+    pass.and_then(|p| teapot_lab::ledger::spent(p, COUNTER))
+        .unwrap_or(0)
 }
 
 /// Runs the replay client on a fresh world with `setup`, then `scenario`.
@@ -424,11 +423,8 @@ where
         let outcome = StateDirSpender(state.clone())
             .spend(
                 path,
-                &{
-                    let mut request = hallpass::SpendRequest::new(COUNTER, setup.prespent);
-                    request.note = Some("an earlier run");
-                    request
-                },
+                &hallpass::SpendRequest::new(hallpass::Charge::new(COUNTER, setup.prespent))
+                    .note("an earlier run"),
                 clock.now_utc(),
             )
             .expect("spend");

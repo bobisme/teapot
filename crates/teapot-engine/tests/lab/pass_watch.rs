@@ -291,7 +291,7 @@ fn widening_edits_change_nothing_allowed_and_are_listed_as_waiting() {
         GateSettings::default(),
         |cx, w| async move {
             let widened = format!(
-                "{}\n[[destination]]\nlabel = \"extra\"\naddress = \"198.51.100.9\"\nprotocol = \"tcp\"\nports = \"80\"\n\n[ceilings]\nrequests = 99\n",
+                "{}\n[[destination]]\nlabel = \"extra\"\naddress = \"198.51.100.9\"\nprotocol = \"tcp\"\nports = [80]\n\n[ceilings]\nrequests = 99\n",
                 default_pass()
                     .replace(
                         "names = [\"app.example.test\", \"api.example.test\"]",

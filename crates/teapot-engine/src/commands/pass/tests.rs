@@ -78,7 +78,7 @@ const DESTINATIONS: &str = r#"
 label = "app"
 address = "192.0.2.10"
 protocol = "tcp"
-ports = "443"
+ports = [443]
 names = ["app.example.test", "api.example.test", "xn--bcher-kva.test"]
 
 [[destination]]
@@ -187,7 +187,10 @@ fn attach_refuses_a_pass_that_does_not_load_and_changes_nothing() {
     let bad = write_pass(tmp.path(), "bad.pass.toml", "this is not a pass");
     let err = call(&dir, "pass.attach", json!({"file": bad.to_string_lossy()})).expect_err("bad");
     assert_eq!((err.exit(), err.reason()), (Exit::Usage, "pass-invalid"));
-    assert!(err.fix().is_some_and(|f| f.starts_with("hallpass check")));
+    assert!(
+        err.fix()
+            .is_some_and(|f| f.starts_with("hallpass check --pass "))
+    );
 
     let open = write_pass(
         tmp.path(),

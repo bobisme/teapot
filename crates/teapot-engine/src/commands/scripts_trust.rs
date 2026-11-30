@@ -39,8 +39,8 @@ mod texts;
 use std::future::{Future, ready};
 use std::path::PathBuf;
 
+use crate::text::display_safe;
 use asupersync::Cx;
-use hallpass::display_safe;
 use teapot_api::commands::scripts::ScriptRow;
 use teapot_api::commands::scripts_trust::{
     ApprovalRow, DiffSummary, ScriptsApprovals, ScriptsTrust, ScriptsTrustArgs, ScriptsUntrust,

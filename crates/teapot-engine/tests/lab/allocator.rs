@@ -2,9 +2,9 @@
 //! revocation at a block spend, edits of the pass while it runs.
 //!
 //! Every test spends against a real pass file and its real ledger with
-//! `hallpass::spend_in` and a temporary state directory (never `spend`,
-//! which would write the user's own witness). The assertions about spending
-//! read the ledger itself (`hallpass::tally`), not only the allocator's
+//! [`StateDirSpender`] and a temporary state directory (never the default
+//! one, which would write the user's own witness). The assertions about
+//! spending read the ledger itself (`teapot_lab::ledger`), not only the allocator's
 //! report; the one about bytes reads the virtual peer's count.
 //!
 //! The lab runtime starts no OS threads, so lab runs use
@@ -22,10 +22,7 @@ use std::time::Duration;
 use asupersync::Cx;
 use asupersync::io::AsyncWriteExt;
 use hallpass::time::OffsetDateTime;
-use hallpass::{
-    SpendChargesBatchOutcome, SpendChargesBatchRequest, SpendChargesOutcome, SpendChargesRequest,
-    SpendOutcome, SpendRequest, StateDir,
-};
+use hallpass::{Charge, SpendBatchOutcome, SpendOutcome, SpendRequest, StateDir};
 use proptest::prelude::*;
 use teapot_api::registry::{ErrorClass, Failure};
 use teapot_engine::allocator::dedicated::derived_job_reference;
@@ -150,11 +147,7 @@ impl World {
         let outcome = StateDirSpender(self.state.clone())
             .spend(
                 &self.pass,
-                &{
-                    let mut request = SpendRequest::new(COUNTER, n);
-                    request.note = Some("an earlier run");
-                    request
-                },
+                &SpendRequest::new(Charge::new(COUNTER, n)).note("an earlier run"),
                 self.clock.now_utc(),
             )
             .expect("spend");
@@ -163,10 +156,7 @@ impl World {
 
     /// The ledger's own tally for `requests`.
     fn ledger(&self) -> u64 {
-        hallpass::load(&self.pass)
-            .ok()
-            .and_then(|loaded| hallpass::tally(&loaded).ok())
-            .map_or(0, |t| t.spent(COUNTER))
+        teapot_lab::ledger::spent(&self.pass, COUNTER).unwrap_or(0)
     }
 
     fn ledger_exists(&self) -> bool {
@@ -292,7 +282,7 @@ impl Spender for Counting {
     fn spend(
         &self,
         pass: &Path,
-        request: &SpendRequest<'_>,
+        request: &SpendRequest,
         now: OffsetDateTime,
     ) -> Result<SpendOutcome, hallpass::Error> {
         self.entered.fetch_add(1, Ordering::SeqCst);
@@ -310,7 +300,8 @@ impl Spender for Counting {
         let outcome = self.inner.spend(pass, request, now)?;
         self.calls.fetch_add(1, Ordering::SeqCst);
         if outcome.refusal.is_none() {
-            self.units.fetch_add(request.amount, Ordering::SeqCst);
+            let amount: u64 = request.charges.iter().map(|charge| charge.amount).sum();
+            self.units.fetch_add(amount, Ordering::SeqCst);
         }
         Ok(outcome)
     }
@@ -409,7 +400,7 @@ impl Spender for HoldingCharges {
     fn spend(
         &self,
         pass: &Path,
-        request: &SpendRequest<'_>,
+        request: &SpendRequest,
         now: OffsetDateTime,
     ) -> Result<SpendOutcome, hallpass::Error> {
         self.inner.spend(pass, request, now)
@@ -418,9 +409,9 @@ impl Spender for HoldingCharges {
     fn spend_charges(
         &self,
         pass: &Path,
-        request: &SpendChargesRequest<'_>,
+        request: &SpendRequest,
         now: OffsetDateTime,
-    ) -> Result<SpendChargesOutcome, hallpass::Error> {
+    ) -> Result<SpendOutcome, hallpass::Error> {
         self.wait();
         self.inner.spend_charges(pass, request, now)
     }
@@ -428,11 +419,11 @@ impl Spender for HoldingCharges {
     fn spend_charges_batch(
         &self,
         pass: &Path,
-        request: &SpendChargesBatchRequest<'_>,
+        units: &[SpendRequest],
         now: OffsetDateTime,
-    ) -> Result<SpendChargesBatchOutcome, hallpass::Error> {
+    ) -> Result<SpendBatchOutcome, hallpass::Error> {
         self.wait();
-        self.inner.spend_charges_batch(pass, request, now)
+        self.inner.spend_charges_batch(pass, units, now)
     }
 }
 

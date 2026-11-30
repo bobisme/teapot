@@ -105,10 +105,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use hallpass::time::{Duration, OffsetDateTime};
-use hallpass::{
-    Decision, Digest, HostName, LoadedPass, Pass, Protocol, Target, WindowState, embedded_ipv4,
-    ipv6_transition, stamp,
-};
+use hallpass::{Decision, Digest, HostName, LoadedPass, Pass, Protocol, Target, WindowState};
 use serde::Serialize;
 use teapot_core::names::canonical::{CanonicalName, WireHost};
 use teapot_core::names::extract::{Extraction, Finding, NameSource};
@@ -118,6 +115,7 @@ use super::refusal::{Refusal, RefusalCode};
 use super::relay::{Provenance, RelayPolicy};
 use crate::clock::SharedClock;
 use crate::obs::counters::Counters;
+use crate::text::stamp;
 use crate::upstream::gate_hook::{Admission, Admit, Candidate};
 use crate::upstream::pool::PoolKey;
 
@@ -348,7 +346,7 @@ impl Bound {
     /// off-pass.
     fn unlisted(&self, ip: IpAddr) -> bool {
         if let IpAddr::V6(v6) = ip
-            && (embedded_ipv4(v6).is_some() || ipv6_transition(v6).is_some())
+            && carries_ipv4(v6)
         {
             return false;
         }
@@ -752,11 +750,17 @@ impl Gate {
                 if let Some(stop) = &bound.stop {
                     return Err(stop.refusal.clone().at(addr));
                 }
-                let target = Target {
-                    ip,
-                    port: addr.port(),
-                    protocol: Protocol::Tcp,
-                };
+                let target = Target::new(ip, addr.port(), Protocol::Tcp).map_err(|message| {
+                    // Port 0 names no service, and no pass lists it.
+                    Refusal::from_hallpass(
+                        &hallpass::Refusal {
+                            code: hallpass::RefusalCode::PortNotListed,
+                            message,
+                        },
+                        Some(addr),
+                        None,
+                    )
+                })?;
                 let mut label = None;
                 for name in &asks {
                     if counted {
@@ -904,10 +908,8 @@ impl Gate {
                     WireHost::Address(_) => None,
                     _ => return false,
                 };
-                let target = Target {
-                    ip,
-                    port: key.addr.port(),
-                    protocol: Protocol::Tcp,
+                let Ok(target) = Target::new(ip, key.addr.port(), Protocol::Tcp) else {
+                    return false;
                 };
                 decide_both(
                     &bound.start.pass,
@@ -955,6 +957,24 @@ impl Admit for Gate {
             Err(refusal) => refusal.to_admission(),
         }
     }
+}
+
+/// True for an IPv6 address whose traffic reaches an IPv4 address, which
+/// hallpass refuses as `embedded-ipv4` in a pass and in a query: IPv4-mapped
+/// and IPv4-compatible forms, the NAT64 prefixes `64:ff9b::/96` and
+/// `64:ff9b:1::/48`, 6to4 (`2002::/16`), Teredo (`2001::/32`), SIIT
+/// (`::ffff:0:0:0/96`) and ISATAP interface identifiers. hallpass 0.2.0
+/// keeps its own test private; this is the same rule (its `src/address.rs`).
+fn carries_ipv4(ip: std::net::Ipv6Addr) -> bool {
+    let s = ip.segments();
+    ip.to_ipv4_mapped().is_some()
+        || (s[..6] == [0; 6] && u128::from(ip) > 1)
+        || s[..6] == [0x64, 0xff9b, 0, 0, 0, 0]
+        || (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1)
+        || s[0] == 0x2002
+        || (s[0] == 0x2001 && s[1] == 0)
+        || s[..6] == [0, 0, 0, 0, 0xffff, 0]
+        || (s[4] & !0x0300 == 0 && s[5] == 0x5efe)
 }
 
 #[cfg(test)]

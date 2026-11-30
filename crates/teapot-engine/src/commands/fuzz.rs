@@ -34,10 +34,10 @@ use std::io::{self, Read as _};
 use std::path::Path;
 use std::time::Duration;
 
+use crate::text::stamp;
 use asupersync::Cx;
 use asupersync::channel::oneshot;
 use asupersync::time::sleep;
-use hallpass::stamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use teapot_api::commands::fuzz::{

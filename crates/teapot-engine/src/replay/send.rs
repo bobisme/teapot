@@ -247,7 +247,7 @@ fn target_of(destination: &Destination) -> Result<Target, SendError> {
             Ok(Target::new(destination.scheme, host, destination.port))
         }
         _ => Err(SendError::Destination(
-            hallpass::display_safe(&destination.host).into_owned(),
+            crate::text::display_safe(&destination.host).into_owned(),
         )),
     }
 }

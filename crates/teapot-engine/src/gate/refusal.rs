@@ -222,7 +222,7 @@ impl Refusal {
 }
 
 fn safe(text: &str) -> String {
-    hallpass::display_safe(text).into_owned()
+    crate::text::display_safe(text).into_owned()
 }
 
 /// The fix for a hallpass refusal code. Every code in `notes/hallpass-api.md`
@@ -273,7 +273,7 @@ pub const fn hallpass_fix(code: hallpass::RefusalCode) -> Option<&'static str> {
             "the ledger already holds this reference (an earlier copy of this project's store used it): nothing was sent; `teapot requests lookup REF` says what is recorded, or send with a new REF",
         ),
         C::ReferenceInconclusive => Some(
-            "hallpass cannot tell that the reference is new (an adopted ledger, or no local witness): nothing was sent; check the ledger with the owner (`hallpass receipt`), or send with a new REF",
+            "hallpass cannot tell that the reference is new (an adopted ledger, or no local witness): nothing was sent; check the ledger with the owner (`hallpass ledger receipt`), or send with a new REF",
         ),
         _ => None,
     }
@@ -299,9 +299,9 @@ const fn teapot_fix(code: RefusalCode) -> Option<&'static str> {
         RefusalCode::PassUnreadable => Some(
             "restore the pass file (owned by you, mode 0600 or 0644, not a link), then `teapot resume`",
         ),
-        RefusalCode::PassInvalid => {
-            Some("fix the pass (`hallpass check FILE` lists each problem), then `teapot resume`")
-        }
+        RefusalCode::PassInvalid => Some(
+            "fix the pass (`hallpass check --pass FILE` lists each problem), then `teapot resume`",
+        ),
         RefusalCode::PassReplaced => Some(
             "restore the approval this engine started under and run `teapot resume`, or stop teapot and start it again under the new one",
         ),

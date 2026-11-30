@@ -300,7 +300,7 @@ struct ParsedHost {
 
 fn parse_host(host: &str, port: u16) -> Result<ParsedHost, ProxyStartError> {
     let parsed = canonicalize_authority(host.as_bytes()).map_err(|_| ProxyStartError::BadHost {
-        host: hallpass::display_safe(host).into_owned(),
+        host: crate::text::display_safe(host).into_owned(),
     })?;
     let shown = match &parsed {
         WireHost::Name(name) => format!("http://{name}:{port}"),
@@ -308,7 +308,7 @@ fn parse_host(host: &str, port: u16) -> Result<ParsedHost, ProxyStartError> {
         WireHost::Address(ip) => format!("http://{}:{port}", ip.to_canonical()),
         _ => {
             return Err(ProxyStartError::BadHost {
-                host: hallpass::display_safe(host).into_owned(),
+                host: crate::text::display_safe(host).into_owned(),
             });
         }
     };
@@ -442,7 +442,7 @@ pub fn check(
                     return Err(ProxyStartError::Unresolved {
                         proxy: parsed.shown,
                         name: name.as_str().to_owned(),
-                        reason: hallpass::display_safe(&e.to_string()).into_owned(),
+                        reason: crate::text::display_safe(&e.to_string()).into_owned(),
                     });
                 }
             },

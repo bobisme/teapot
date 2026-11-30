@@ -228,14 +228,14 @@ revoked = false
 label = "app"
 address = "192.0.2.10"
 protocol = "tcp"
-ports = "443"
+ports = [443]
 names = ["app.example.test", "api.example.test"]
 
 [[destination]]
 label = "plain"
 address = "192.0.2.20"
 protocol = "tcp"
-ports = "80"
+ports = [80]
 hostname = "hint.example.test"
 "#;
 

@@ -432,7 +432,7 @@ revoked = false
 label = "app"
 address = "{APP_IP}"
 protocol = "tcp"
-ports = "443"
+ports = [443]
 names = ["{APP}"]
 "#
     )

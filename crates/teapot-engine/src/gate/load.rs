@@ -58,11 +58,13 @@ pub(crate) fn read(
 }
 
 pub(crate) fn local_tally(snapshot: &PassSnapshot) -> Option<hallpass::Tally> {
-    let loaded = hallpass::load(&snapshot.path).ok()?;
-    if loaded.digest != snapshot.digest {
+    let hallpass = hallpass::Hallpass::open(&snapshot.path);
+    if hallpass.load().ok()?.digest != snapshot.digest {
         return None;
     }
-    hallpass::tally(&loaded).ok()
+    // Read-only: verifies the ledger and compares it with the witness in
+    // the environment's state directory, never writes either.
+    hallpass.ledger().ok().map(|ledger| ledger.tally)
 }
 
 /// The environment variable that names a pass for one run.

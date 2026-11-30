@@ -33,10 +33,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::text::stamp;
 use asupersync::Cx;
 use asupersync::channel::oneshot;
 use asupersync::time::sleep;
-use hallpass::stamp;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use teapot_api::commands::crawl::{

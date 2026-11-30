@@ -1,5 +1,0 @@
-{"hallpass_ledger":1,"pass_id":"compat-1"}
-{"seq":1,"time":"2030-01-01T00:00:00Z","counter":"requests","n":10,"digest":"sha256:29f16c3a9edd99fb4b60e7a552421753cd1c6f235ffb48584ef3303039bfcad0","note":"teapot: a block of request units","prev":"sha256:7a4ede9a46834a6674e7cc8c0cbd211441edbd7a83e7f6bbacb0fd7ad8d46320"}
-{"seq":2,"time":"2030-01-01T00:00:00Z","counter":"requests","n":9,"digest":"sha256:29f16c3a9edd99fb4b60e7a552421753cd1c6f235ffb48584ef3303039bfcad0","note":"teapot: a block of request units","prev":"sha256:2aff25443a4557ab9775aca89728f92962ccf5aa2069006d184904ef370bb327"}
-{"seq":3,"time":"2030-01-01T00:00:00Z","counter":"requests","n":5,"digest":"sha256:29f16c3a9edd99fb4b60e7a552421753cd1c6f235ffb48584ef3303039bfcad0","note":"an earlier run","prev":"sha256:8000139569d743e5d03a6fbd10e199d6d367b63112e485d755f8a43585924ffa"}
-{"seq":4,"time":"2030-01-01T00:00:00Z","counter":"requests","n":7,"digest":"sha256:29f16c3a9edd99fb4b60e7a552421753cd1c6f235ffb48584ef3303039bfcad0","note":"teapot: a block of request units","prev":"sha256:d9022b0aa88df84be503b18fbb889db44b1e415e439638b1c175a60e835a1aaa"}

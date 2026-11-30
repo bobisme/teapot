@@ -98,9 +98,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Poll, Waker};
 
+use crate::text::stamp;
 use asupersync::Cx;
 use asupersync::runtime::TaskHandle;
-use hallpass::stamp;
 use serde_json::json;
 use teapot_api::commands::crawl::ReasonCount;
 use teapot_api::commands::scan::{

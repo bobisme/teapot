@@ -587,7 +587,7 @@ revoked = false
 label = "app"
 address = "192.0.2.10"
 protocol = "tcp"
-ports = "443"
+ports = [443]
 names = ["app.example.test"]
 "#;
 

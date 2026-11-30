@@ -133,20 +133,20 @@ names = ["app.example.test"]
 label = "v4"
 address = "192.0.2.11"
 protocol = "tcp"
-ports = "2222"
+ports = [2222]
 
 [[destination]]
 label = "rebind-first"
 address = "192.0.2.12"
 protocol = "tcp"
-ports = "2222"
+ports = [2222]
 names = ["rebind.test"]
 
 [[destination]]
 label = "v6"
 address = "2001:db8::10"
 protocol = "tcp"
-ports = "2222"
+ports = [2222]
 "#
     .to_owned()
 }

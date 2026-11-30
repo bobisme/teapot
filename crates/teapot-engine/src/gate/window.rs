@@ -67,10 +67,10 @@ use std::pin::pin;
 use std::task::Poll;
 use std::time::Duration;
 
+use crate::text::stamp;
 use asupersync::Cx;
 use asupersync::signal::ShutdownReceiver;
 use asupersync::time::sleep;
-use hallpass::stamp;
 use hallpass::time::{Duration as PassDuration, OffsetDateTime};
 use serde::Serialize;
 use teapot_api::registry::{ErrorClass, Failure};

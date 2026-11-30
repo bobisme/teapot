@@ -199,7 +199,7 @@ def check_notices(notices, crates, rider):
                 hallpass_licensed = True
 
     require_same(ordinary, set(crates) - rider, "ordinary notice crates", display)
-    require(hallpass_licensed, "hallpass notice must reproduce the vendored LICENSE-MIT")
+    require(hallpass_licensed, "hallpass notice must reproduce the hallpass package's LICENSE-MIT")
     check_rider_text(text, crates, rider)
     require(notices.count(text) == 1, "the rider license text must appear only in section 1")
     boringssl_license = source_dir(crate_named(crates, "btls-sys")) / "deps/boringssl/LICENSE"

@@ -218,7 +218,7 @@ const SUGGEST_DESTINATIONS: &str = r#"
 label = "app"
 address = "192.0.2.10"
 protocol = "tcp"
-ports = "443"
+ports = [443]
 hostname = "app.example.test"
 names = ["app.example.test", "moved.example.test", "gone.example.test"]
 
@@ -226,7 +226,7 @@ names = ["app.example.test", "moved.example.test", "gone.example.test"]
 label = "web"
 address = "192.0.2.20"
 protocol = "tcp"
-ports = "80"
+ports = [80]
 hostname = "Web.Example.Test"
 "#;
 
@@ -379,7 +379,7 @@ revoked = false
 label = "app"
 address = "192.0.2.10"
 protocol = "tcp"
-ports = "443"
+ports = [443]
 names = ["app.example.test"]
 "#;
 

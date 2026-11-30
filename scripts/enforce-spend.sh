@@ -2,7 +2,7 @@
 # enforce-spend.sh [PLAYPEN] : the bn-ppz acceptance test that needs a real
 # playpen, run by hand (automated tests never start one).
 #
-# A real `hallpass::spend` (not `spend_in`) inside playpen, in the unprivileged
+# A real hallpass spend (default state directory) inside playpen, in the unprivileged
 # lab namespace of bn-wzw: the engine's production allocator reserves one
 # unit, and the test checks from outside that the ledger beside the pass
 # recorded the block and that the witness was written under the run's own

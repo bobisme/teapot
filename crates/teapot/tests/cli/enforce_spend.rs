@@ -48,7 +48,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use teapot_api::registry::Failure as _;
 use teapot_core::dirs::Env;
-use teapot_engine::allocator::spender::{SpendRequest, StateDir};
+use teapot_engine::allocator::spender::{Charge, SpendRequest, StateDir};
 use teapot_engine::allocator::{
     Allocator, COUNTER, ChargeLog, Dedicated, DedicatedCharge, Draw, Spender as _, StateDirSpender,
 };
@@ -249,11 +249,7 @@ fn remaining_units_are_in_pass_show_and_proxy_status() {
     let outcome = StateDirSpender(StateDir::new(w.root().join("state").join("hallpass")))
         .spend(
             &w.pass(),
-            &{
-                let mut request = SpendRequest::new(COUNTER, 8);
-                request.note = Some("an earlier run");
-                request
-            },
+            &SpendRequest::new(Charge::new(COUNTER, 8)).note("an earlier run"),
             OffsetDateTime::now_utc(),
         )
         .expect("spend");

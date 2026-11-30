@@ -56,7 +56,7 @@ use std::sync::Arc;
 use std::sync::mpsc;
 
 use crate::gate::load::PassSnapshot;
-use hallpass::display_safe;
+use crate::text::display_safe;
 use teapot_api::commands::pass::{
     AddressVerdict, CeilingInfo, DestinationInfo, DropList, DroppedDestination, EnforcementInfo,
     LockReport, NewerPass, PassAttach, PassAttachArgs, PassChange, PassCheck, PassCheckArgs,
@@ -362,7 +362,7 @@ fn attach<C: PassCtx>(ctx: &C, args: &PassAttachArgs) -> Result<Reply<PassChange
             refusal.code(),
             safe(&format!("{} cannot be attached: {e}", file.display())),
         )
-        .with_fix(format!("hallpass check {}", file.display()))
+        .with_fix(format!("hallpass check --pass {}", file.display()))
     })?;
     let dir = existing(ctx)?;
     let mut config =
@@ -395,7 +395,7 @@ fn attach<C: PassCtx>(ctx: &C, args: &PassAttachArgs) -> Result<Reply<PassChange
         config: config.path().display().to_string(),
         id: Some(safe(&pass.id)),
         owner: Some(safe(&pass.approval.owner)),
-        valid_until: Some(hallpass::stamp(pass.approval.valid_until)),
+        valid_until: Some(crate::text::stamp(pass.approval.valid_until)),
         window: Some(window.as_str().to_owned()),
     });
     if !window.is_valid() {

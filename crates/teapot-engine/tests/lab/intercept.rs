@@ -522,10 +522,7 @@ where
                 out
             });
     let out = lab.output;
-    let ledger = hallpass::load(&pass)
-        .ok()
-        .and_then(|loaded| hallpass::tally(&loaded).ok())
-        .map_or(0, |t| t.spent(COUNTER));
+    let ledger = teapot_lab::ledger::spent(&pass, COUNTER).unwrap_or(0);
     let handed = allocator.status().map_or(0, |s| s.handed);
     // Flow events wait for their commit, and intercept events behind them:
     // the store's shutdown commits everything.

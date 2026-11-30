@@ -1,8 +1,6 @@
 //! Translate Playpen's accounting replies into the facts the allocator uses.
 
-use hallpass::{
-    DebitReceipt, Refusal, RefusalCode, SpendChargesBatchRequest, SpendChargesRequest, SpendRequest,
-};
+use hallpass::{DebitReceipt, Refusal, RefusalCode, SpendRequest};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -180,24 +178,38 @@ fn normalize(
     })
 }
 
-pub(super) fn block(broker: &Broker, request: &SpendRequest<'_>) -> Result<Spend, hallpass::Error> {
+pub(super) fn block(broker: &Broker, request: &SpendRequest) -> Result<Spend, hallpass::Error> {
     const OP: &str = "block-spend";
+    let charge = only_charge(broker, request)?;
     let reply = decode_spend(
         broker,
         OP,
         &json!({
-            "op": OP, "counter": request.counter, "n": request.amount,
-            "digest": request.expect_digest.map(|digest| digest.to_string()), "note": request.note,
+            "op": OP, "counter": charge.counter, "n": charge.amount,
+            "digest": request.digest.map(|digest| digest.to_string()), "note": request.note,
         }),
     )?;
-    normalize(broker, reply, None, request.expect_digest)
+    normalize(broker, reply, None, request.digest)
+}
+
+/// The one charge of a teapot unit: teapot charges only `requests`.
+fn only_charge<'a>(
+    broker: &Broker,
+    request: &'a SpendRequest,
+) -> Result<&'a hallpass::Charge, hallpass::Error> {
+    match request.charges.as_slice() {
+        [charge] => Ok(charge),
+        _ => Err(broker.error("a teapot spend charges exactly one counter; nothing was recorded")),
+    }
 }
 
 pub(super) fn referenced(
     broker: &Broker,
-    request: &SpendChargesRequest<'_>,
+    request: &SpendRequest,
 ) -> Result<Spend, hallpass::Error> {
     const OP: &str = "referenced-spend";
+    // A target given to hallpass is always recorded in the receipt.
+    let record_target = !request.targets.is_empty();
     let reply = decode_spend(
         broker,
         OP,
@@ -205,10 +217,10 @@ pub(super) fn referenced(
             "op": OP, "charges": request.charges.iter().map(|charge| json!({
                 "counter": charge.counter, "n": charge.amount,
             })).collect::<Vec<_>>(),
-            "digest": request.policy.expect_digest.map(|digest| digest.to_string()),
-            "note": request.policy.note, "caller_ref": request.caller_ref,
-            "to": request.policy.target.into_iter().map(|target| target.to_string()).collect::<Vec<_>>(),
-            "require_new_ref": request.require_new_ref, "record_target": request.record_targets,
+            "digest": request.digest.map(|digest| digest.to_string()),
+            "note": request.note, "caller_ref": request.caller_ref,
+            "to": request.targets.iter().map(|target| target.target.to_string()).collect::<Vec<_>>(),
+            "require_new_ref": request.require_new_ref, "record_target": record_target,
         }),
     )?;
     if reply.result == "allowed"
@@ -216,61 +228,37 @@ pub(super) fn referenced(
             .receipt
             .as_ref()
             .and_then(|receipt| receipt.caller_ref.as_deref())
-            != request.caller_ref
+            != request.caller_ref.as_deref()
     {
         return Err(broker
             .error("Playpen broker returned an unexpected caller reference; recording uncertain"));
     }
-    normalize(broker, reply, None, request.policy.expect_digest)
+    normalize(broker, reply, None, request.digest)
 }
 
-pub(super) fn batch(
-    broker: &Broker,
-    request: &SpendChargesBatchRequest<'_>,
-) -> Result<Spend, hallpass::Error> {
+pub(super) fn batch(broker: &Broker, units: &[SpendRequest]) -> Result<Spend, hallpass::Error> {
     const OP: &str = "spend-batch";
-    let first = request
-        .units
+    let first = units
         .first()
         .ok_or_else(|| broker.error("no units in the spend batch"))?;
+    let counter = &only_charge(broker, first)?.counter;
     let reply = decode_spend(
         broker,
         OP,
         &json!({
-            "op": OP, "counter": first.policy.counter,
-            "digest": first.policy.expect_digest.map(|digest| digest.to_string()),
-            "units": request.units.iter().map(|unit| json!({
-                "caller_ref": unit.caller_ref, "to": unit.policy.target.map(|target| target.to_string()),
+            "op": OP, "counter": counter,
+            "digest": first.digest.map(|digest| digest.to_string()),
+            "units": units.iter().map(|unit| json!({
+                "caller_ref": unit.caller_ref,
+                "to": unit.targets.first().map(|target| target.target.to_string()),
             })).collect::<Vec<_>>(),
         }),
     )?;
-    normalize(
-        broker,
-        reply,
-        Some(request.units.len()),
-        first.policy.expect_digest,
-    )
+    normalize(broker, reply, Some(units.len()), first.digest)
 }
 
 impl From<hallpass::SpendOutcome> for Spend {
     fn from(value: hallpass::SpendOutcome) -> Self {
-        Self {
-            refusal: value.refusal,
-            balance: Some(Balance {
-                spent: value.spent,
-                total: value.total,
-            }),
-            seq: value.seq,
-            digest: value.digest.to_string(),
-            pass_id: value.pass_id,
-            warnings: value.warnings,
-            units: Vec::new(),
-        }
-    }
-}
-
-impl From<hallpass::SpendChargesOutcome> for Spend {
-    fn from(value: hallpass::SpendChargesOutcome) -> Self {
         Self {
             refusal: value.refusal,
             balance: value.charges.into_iter().next().map(|charge| Balance {
@@ -286,13 +274,13 @@ impl From<hallpass::SpendChargesOutcome> for Spend {
     }
 }
 
-impl From<hallpass::SpendChargesBatchOutcome> for Spend {
-    fn from(value: hallpass::SpendChargesBatchOutcome) -> Self {
+impl From<hallpass::SpendBatchOutcome> for Spend {
+    fn from(value: hallpass::SpendBatchOutcome) -> Self {
         Self {
             refusal: value.refusal,
-            balance: Some(Balance {
-                spent: value.spent,
-                total: value.total,
+            balance: value.charges.into_iter().next().map(|charge| Balance {
+                spent: charge.spent,
+                total: charge.total,
             }),
             seq: None,
             digest: value.digest.to_string(),

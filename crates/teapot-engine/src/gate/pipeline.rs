@@ -299,14 +299,14 @@ revoked = false
 label = "app"
 address = "192.0.2.10"
 protocol = "tcp"
-ports = "80"
+ports = [80]
 names = ["app.test", "api.test"]
 
 [[destination]]
 label = "other"
 address = "192.0.2.11"
 protocol = "tcp"
-ports = "80"
+ports = [80]
 names = ["other.test"]
 "#;
 

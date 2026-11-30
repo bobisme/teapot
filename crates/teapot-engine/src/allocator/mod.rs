@@ -138,18 +138,14 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use asupersync::Cx;
 use asupersync::channel::oneshot;
-use hallpass::time::Duration as PassDuration;
-use hallpass::{Charge, RefusalCode, SpendChargesRequest, SpendRequest, Target};
+use hallpass::{Charge, RefusalCode, SpendRequest, Target};
 use serde::Serialize;
 use teapot_api::registry::{ErrorClass, Failure};
 use teapot_store::project::ProjectDir;
 
 pub use book::{BLOCK, Book, Plan, block_size};
 pub use dedicated::{ChargeLog, Dedicated, DedicatedCharge, ReservedUnits, UnitSource};
-pub use spender::{
-    HallpassSpender, SpendChargesBatchOutcome, SpendChargesBatchRequest,
-    SpendChargesBatchUnitOutcome, Spender, StateDirSpender,
-};
+pub use spender::{BatchUnitOutcome, HallpassSpender, SpendBatchOutcome, Spender, StateDirSpender};
 pub use thread::SpendThread;
 
 use crate::clock::SharedClock;
@@ -267,6 +263,20 @@ pub enum AllocError {
         "the request ceiling could not be checked, so nothing was sent; check the ledger before continuing: {0}"
     )]
     Spend(String),
+    /// hallpass will not record on the ledger until its operator recovers
+    /// it with the hallpass command line (a ledger with entries but no
+    /// witness in this state directory, a ledger changed, lost or damaged, a
+    /// damaged witness): nothing was recorded. teapot never adopts or
+    /// repairs a ledger itself; `fix` names the hallpass step.
+    #[error(
+        "the request ceiling could not be checked, so nothing was sent; check the ledger before continuing: {message}"
+    )]
+    LedgerRecovery {
+        /// hallpass's error, in its words (what happened and the next step).
+        message: String,
+        /// The hallpass command that starts the recovery.
+        fix: String,
+    },
     /// The spend thread's queue is full.
     #[error("too many reservations are waiting for the spend thread; nothing was sent")]
     Busy,
@@ -288,6 +298,36 @@ pub enum AllocError {
     Unrecorded(String),
 }
 
+impl AllocError {
+    /// A hallpass error that left nothing decided. The ledger states that
+    /// only an operator can settle get the hallpass command that starts it
+    /// (hallpass's own message says the rest); any other error is
+    /// [`AllocError::Spend`].
+    #[must_use]
+    pub fn from_hallpass(error: &hallpass::Error, pass: &Path) -> Self {
+        let pass = teapot_api::registry::argv::shell_quote(&pass.to_string_lossy());
+        let fix = match error {
+            hallpass::Error::LedgerUnwitnessed { .. }
+            | hallpass::Error::LedgerChanged { .. }
+            | hallpass::Error::LedgerMissing(_) => {
+                format!("hallpass ledger adopt --pass {pass} --preview")
+            }
+            hallpass::Error::LedgerCorrupt { .. }
+            | hallpass::Error::LedgerElsewhere(_)
+            | hallpass::Error::LedgerForeign { .. }
+            | hallpass::Error::LedgerClockMix { .. }
+            | hallpass::Error::WitnessUnavailable { .. } => {
+                format!("hallpass doctor --pass {pass}")
+            }
+            _ => return Self::Spend(error.to_string()),
+        };
+        Self::LedgerRecovery {
+            message: error.to_string(),
+            fix,
+        }
+    }
+}
+
 impl Failure for AllocError {
     fn class(&self) -> ErrorClass {
         match self {
@@ -295,9 +335,12 @@ impl Failure for AllocError {
                 ErrorClass::Refused
             }
             Self::Stopped(stop) => stop.class(),
-            Self::Spend(_) | Self::Busy | Self::Closed | Self::Cancelled | Self::Unrecorded(_) => {
-                ErrorClass::System
-            }
+            Self::Spend(_)
+            | Self::LedgerRecovery { .. }
+            | Self::Busy
+            | Self::Closed
+            | Self::Cancelled
+            | Self::Unrecorded(_) => ErrorClass::System,
         }
     }
 
@@ -306,7 +349,7 @@ impl Failure for AllocError {
             Self::CeilingReached { .. } => "ceiling-reached",
             Self::Refused { code, .. } => code.as_str(),
             Self::Stopped(stop) => stop.reason(),
-            Self::Spend(_) => "spend-failed",
+            Self::Spend(_) | Self::LedgerRecovery { .. } => "spend-failed",
             Self::Busy => "allocator-busy",
             Self::Closed => "allocator-closed",
             Self::Cancelled => "cancelled",
@@ -319,6 +362,7 @@ impl Failure for AllocError {
         match self {
             Self::Stopped(stop) => stop.fix(),
             Self::CeilingReached { .. } => Some("teapot pass show".to_owned()),
+            Self::LedgerRecovery { fix, .. } => Some(fix.clone()),
             // bn-6e58: hallpass's own codes, the new ones of a dedicated
             // debit included, get their fix line.
             Self::Refused { code, .. } => {
@@ -537,14 +581,14 @@ impl Meter {
                     Plan::Draw(block) => block,
                 }
             };
-            // hallpass 0.2 (bn-rf42): built with `new`, which leaves the
-            // fields teapot does not set as before: no target (a block pays
-            // for requests the gate checks one by one), no caller reference,
-            // and no lock timeout (the spend thread waits for the locks).
-            let mut request = SpendRequest::new(COUNTER, block);
-            request.note = Some(NOTE);
-            request.expect_digest = self.gate.current_pass().map(|p| p.digest);
-            request.needed = PassDuration::ZERO;
+            // No target (a block pays for requests the gate checks one by
+            // one), no caller reference, a zero duration ("now"), and no lock
+            // timeout on the handle (the spend thread waits for the locks).
+            let request = unit_request(
+                Charge::new(COUNTER, block),
+                NOTE,
+                self.gate.current_pass().map(|p| p.digest),
+            );
             let outcome = match self.gate.broker().map_or_else(
                 || {
                     self.spender
@@ -557,7 +601,7 @@ impl Meter {
                 Err(error) => {
                     tracing::warn!(error = %error, "request block spend failed");
                     self.judge_pass()?;
-                    return Err(AllocError::Spend(error.to_string()));
+                    return Err(AllocError::from_hallpass(&error, &self.pass));
                 }
             };
             for warning in &outcome.warnings {
@@ -648,20 +692,14 @@ impl Meter {
                 message: self.book().dedicated_short_message(),
             });
         }
-        let charges = [Charge {
-            counter: COUNTER,
-            amount: 1,
-        }];
         let mut digest_retried = false;
         for _ in 0..ATTEMPTS {
-            let mut request = SpendChargesRequest::new(&charges);
-            request.policy.note = Some(note);
-            request.policy.expect_digest = self.gate.current_pass().map(|p| p.digest);
-            request.policy.needed = PassDuration::ZERO;
-            request.policy.target = target;
-            request.caller_ref = Some(caller_ref);
-            request.require_new_ref = true;
-            request.record_targets = target.is_some();
+            let request = referenced_request(
+                caller_ref,
+                note,
+                target,
+                self.gate.current_pass().map(|p| p.digest),
+            );
             let outcome = match self.gate.broker().map_or_else(
                 || {
                     self.spender
@@ -674,7 +712,7 @@ impl Meter {
                 Err(error) => {
                     tracing::warn!(error = %error, "a referenced send's debit failed");
                     self.judge_pass()?;
-                    return Err(AllocError::Spend(error.to_string()));
+                    return Err(AllocError::from_hallpass(&error, &self.pass));
                 }
             };
             for warning in &outcome.warnings {
@@ -761,39 +799,29 @@ impl Meter {
                 message: self.book().short_message(wanted, 0),
             });
         }
-        let charges = [Charge {
-            counter: COUNTER,
-            amount: 1,
-        }];
         let mut digest_retried = false;
         for _ in 0..ATTEMPTS {
-            let mut units = Vec::with_capacity(caller_refs.len());
             let expected_digest = self.gate.current_pass().map(|p| p.digest);
-            for (caller_ref, target) in caller_refs.iter().zip(targets) {
-                let mut request = SpendChargesRequest::new(&charges);
-                request.policy.note = Some(note);
-                request.policy.expect_digest = expected_digest;
-                request.policy.needed = PassDuration::ZERO;
-                request.policy.target = *target;
-                request.caller_ref = Some(caller_ref);
-                request.require_new_ref = true;
-                request.record_targets = target.is_some();
-                units.push(request);
-            }
-            let request = SpendChargesBatchRequest::new(&units);
+            let units: Vec<SpendRequest> = caller_refs
+                .iter()
+                .zip(targets)
+                .map(|(caller_ref, target)| {
+                    referenced_request(caller_ref, note, *target, expected_digest)
+                })
+                .collect();
             let outcome = match self.gate.broker().map_or_else(
                 || {
                     self.spender
-                        .spend_charges_batch(&self.pass, &request, self.clock.now_utc())
+                        .spend_charges_batch(&self.pass, &units, self.clock.now_utc())
                         .map(Into::into)
                 },
-                |broker| broker::batch(broker, &request),
+                |broker| broker::batch(broker, &units),
             ) {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     tracing::warn!(error = %error, "a referenced job's atomic debit batch failed");
                     self.judge_pass()?;
-                    return Err(AllocError::Spend(error.to_string()));
+                    return Err(AllocError::from_hallpass(&error, &self.pass));
                 }
             };
             for warning in &outcome.warnings {
@@ -877,15 +905,11 @@ impl Meter {
     /// are debited with no target, the gate's checks unchanged.
     fn target_of(&self, destination: &teapot_core::flow::Destination) -> Option<Target> {
         let ip: std::net::IpAddr = destination.host.parse().ok()?;
-        let target = Target {
-            ip: ip.to_canonical(),
-            port: destination.port,
-            protocol: hallpass::Protocol::Tcp,
-        };
+        let target = Target::tcp(ip.to_canonical(), destination.port).ok()?;
         let pass = self.gate.current_pass()?;
         matches!(
             pass.pass
-                .permits(&target, self.clock.now_utc(), PassDuration::ZERO),
+                .permits(&target, self.clock.now_utc(), time::Duration::ZERO),
             hallpass::Decision::Allowed { .. }
         )
         .then_some(target)
@@ -1352,5 +1376,34 @@ impl Allocator {
             Mode::Off(_) => None,
             Mode::On { meter, .. } => Some(meter.book().status()),
         }
+    }
+}
+
+/// One unit of `charge` with teapot's `note`, checked against the pass bytes
+/// of `digest` when given. No target, no caller reference, and a zero
+/// duration: the unit is for "now".
+fn unit_request(charge: Charge, note: &str, digest: Option<hallpass::Digest>) -> SpendRequest {
+    let request = SpendRequest::new(charge).note(note);
+    match digest {
+        Some(digest) => request.digest(digest),
+        None => request,
+    }
+}
+
+/// bn-6e58: one unit of `requests` under `caller_ref`, refused when the
+/// reference was used before. A `target` is checked against the pass and
+/// recorded in the receipt.
+fn referenced_request(
+    caller_ref: &str,
+    note: &str,
+    target: Option<Target>,
+    digest: Option<hallpass::Digest>,
+) -> SpendRequest {
+    let request = unit_request(Charge::new(COUNTER, 1), note, digest)
+        .caller_ref(caller_ref)
+        .require_new_ref();
+    match target {
+        Some(target) => request.to(target),
+        None => request,
     }
 }

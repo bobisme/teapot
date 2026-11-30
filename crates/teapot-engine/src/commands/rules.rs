@@ -35,7 +35,7 @@ use std::future::{Future, ready};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use hallpass::display_safe;
+use crate::text::display_safe;
 use teapot_api::commands::rules::{
     RuleChange, RuleDirection, RuleKind, RuleRow, RuleTarget, RuleTargetArgs, RulesAdd,
     RulesAddArgs, RulesApprove, RulesList, RulesRemove, RulesRevoke, RulesToggle,

@@ -158,10 +158,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
+use crate::text::stamp;
 use asupersync::Cx;
 use asupersync::runtime::TaskHandle;
 use asupersync::sync::{Notified, Notify};
-use hallpass::stamp;
 use serde::Serialize;
 use serde_json::{Value, json};
 use teapot_api::registry::{Advice, AdviceLevel, ErrorClass, Failure};

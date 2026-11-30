@@ -1,7 +1,7 @@
 //! The [`Spender`] trait: one hallpass spend, the slow, locking call the
 //! allocator makes once per block.
 //!
-//! Production uses [`HallpassSpender`], which calls `hallpass::spend`: the
+//! Production uses [`HallpassSpender`], which calls `Hallpass::spend`: the
 //! witness goes under the state directory the environment names
 //! (`$XDG_STATE_HOME/hallpass`, else `~/.local/state/hallpass`). Callers can
 //! choose a directory with [`StateDirSpender`], so tests can use a temporary
@@ -21,13 +21,14 @@ use std::path::Path;
 /// need no direct hallpass dependency.
 pub use hallpass::evidence::ReceiptLookup;
 use hallpass::time::OffsetDateTime;
+
+pub use crate::enforce::broker::{LedgerDebit, LedgerEvidence};
 pub use hallpass::{
-    Charge, LoadedPass, SpendChargesBatchOutcome, SpendChargesBatchRequest,
-    SpendChargesBatchUnitOutcome, SpendChargesOutcome, SpendChargesRequest, SpendOutcome,
-    SpendRequest, StateDir,
+    BatchUnitOutcome, Charge, LoadedPass, SpendBatchOutcome, SpendOutcome, SpendRequest, StateDir,
 };
 
-/// One hallpass spend (`hallpass::spend` or `hallpass::spend_in`).
+/// One hallpass spend (`Hallpass::spend`, with or without a chosen state
+/// directory).
 ///
 /// The call locks the witness and the ledger, re-reads the pass, verifies
 /// the whole ledger and syncs: milliseconds, so the allocator only ever makes
@@ -43,11 +44,11 @@ pub trait Spender: std::fmt::Debug + Send + Sync + 'static {
     fn spend(
         &self,
         pass: &Path,
-        request: &SpendRequest<'_>,
+        request: &SpendRequest,
         now: OffsetDateTime,
     ) -> Result<SpendOutcome, hallpass::Error>;
 
-    /// bn-6e58: one atomic debit (`hallpass::spend_charges`): a referenced
+    /// bn-6e58: one atomic debit (`Hallpass::spend` with a caller reference): a referenced
     /// send's unit, with its caller reference. The default refuses, for a
     /// spender made only for block spends.
     ///
@@ -57,9 +58,9 @@ pub trait Spender: std::fmt::Debug + Send + Sync + 'static {
     fn spend_charges(
         &self,
         pass: &Path,
-        request: &SpendChargesRequest<'_>,
+        request: &SpendRequest,
         now: OffsetDateTime,
-    ) -> Result<SpendChargesOutcome, hallpass::Error> {
+    ) -> Result<SpendOutcome, hallpass::Error> {
         let _ = (pass, request, now);
         Err(hallpass::Error::Usage(
             "this spender makes no dedicated debits; nothing was recorded".to_owned(),
@@ -76,17 +77,17 @@ pub trait Spender: std::fmt::Debug + Send + Sync + 'static {
     fn spend_charges_batch(
         &self,
         pass: &Path,
-        request: &SpendChargesBatchRequest<'_>,
+        units: &[SpendRequest],
         now: OffsetDateTime,
-    ) -> Result<SpendChargesBatchOutcome, hallpass::Error> {
-        let _ = (pass, request, now);
+    ) -> Result<SpendBatchOutcome, hallpass::Error> {
+        let _ = (pass, units, now);
         Err(hallpass::Error::Usage(
             "this spender makes no compound dedicated debits; nothing was recorded".to_owned(),
         ))
     }
 
     /// bn-6e58: the receipts of one caller reference in the pass's ledger
-    /// (`hallpass::evidence::lookup_receipt`: shared locks, never spends),
+    /// (`Hallpass::receipt`: shared locks, never spends),
     /// with this spender's state directory. The default refuses, like
     /// [`Spender::spend_charges`].
     ///
@@ -105,19 +106,21 @@ pub trait Spender: std::fmt::Debug + Send + Sync + 'static {
         ))
     }
 
-    /// Reads one verified, witness-checked ledger snapshot for a job lookup.
+    /// Reads one verified, witness-checked ledger snapshot for a job lookup:
+    /// its referenced debits, reference reconciliations and any adoption
+    /// that may have lost references.
     ///
     /// # Errors
     ///
     /// The ledger or its witness could not be checked.
-    fn ledger(&self, _loaded: &LoadedPass) -> Result<hallpass::LedgerView, hallpass::Error> {
+    fn ledger(&self, _loaded: &LoadedPass) -> Result<LedgerEvidence, hallpass::Error> {
         Err(hallpass::Error::Usage(
             "this spender reads no ledger".to_owned(),
         ))
     }
 }
 
-/// Production: `hallpass::spend`, with the witness in the state directory
+/// Production: `Hallpass::spend`, with the witness in the state directory
 /// the environment names.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HallpassSpender;
@@ -126,28 +129,28 @@ impl Spender for HallpassSpender {
     fn spend(
         &self,
         pass: &Path,
-        request: &SpendRequest<'_>,
+        request: &SpendRequest,
         now: OffsetDateTime,
     ) -> Result<SpendOutcome, hallpass::Error> {
-        hallpass::spend(pass, request, now)
+        handle(pass, None, now).spend(request)
     }
 
     fn spend_charges(
         &self,
         pass: &Path,
-        request: &SpendChargesRequest<'_>,
+        request: &SpendRequest,
         now: OffsetDateTime,
-    ) -> Result<SpendChargesOutcome, hallpass::Error> {
-        hallpass::spend_charges(pass, request, now)
+    ) -> Result<SpendOutcome, hallpass::Error> {
+        handle(pass, None, now).spend(request)
     }
 
     fn spend_charges_batch(
         &self,
         pass: &Path,
-        request: &SpendChargesBatchRequest<'_>,
+        units: &[SpendRequest],
         now: OffsetDateTime,
-    ) -> Result<SpendChargesBatchOutcome, hallpass::Error> {
-        hallpass::spend_charges_batch(pass, request, now)
+    ) -> Result<SpendBatchOutcome, hallpass::Error> {
+        handle(pass, None, now).spend_batch(units)
     }
 
     fn receipt(
@@ -155,11 +158,11 @@ impl Spender for HallpassSpender {
         loaded: &LoadedPass,
         reference: &str,
     ) -> Result<ReceiptLookup, hallpass::Error> {
-        hallpass::evidence::lookup_receipt(loaded, &StateDir::from_env(), reference)
+        receipt_of(loaded, &StateDir::from_env(), reference)
     }
 
-    fn ledger(&self, loaded: &LoadedPass) -> Result<hallpass::LedgerView, hallpass::Error> {
-        checked_ledger(loaded, &StateDir::from_env())
+    fn ledger(&self, loaded: &LoadedPass) -> Result<LedgerEvidence, hallpass::Error> {
+        checked_ledger(loaded, &StateDir::from_env()).map(evidence_of)
     }
 }
 
@@ -172,28 +175,28 @@ impl Spender for StateDirSpender {
     fn spend(
         &self,
         pass: &Path,
-        request: &SpendRequest<'_>,
+        request: &SpendRequest,
         now: OffsetDateTime,
     ) -> Result<SpendOutcome, hallpass::Error> {
-        hallpass::spend_in(pass, request, now, &self.0)
+        handle(pass, Some(&self.0), now).spend(request)
     }
 
     fn spend_charges(
         &self,
         pass: &Path,
-        request: &SpendChargesRequest<'_>,
+        request: &SpendRequest,
         now: OffsetDateTime,
-    ) -> Result<SpendChargesOutcome, hallpass::Error> {
-        hallpass::spend_charges_in(pass, request, now, &self.0)
+    ) -> Result<SpendOutcome, hallpass::Error> {
+        handle(pass, Some(&self.0), now).spend(request)
     }
 
     fn spend_charges_batch(
         &self,
         pass: &Path,
-        request: &SpendChargesBatchRequest<'_>,
+        units: &[SpendRequest],
         now: OffsetDateTime,
-    ) -> Result<SpendChargesBatchOutcome, hallpass::Error> {
-        hallpass::spend_charges_batch_in(pass, request, now, &self.0)
+    ) -> Result<SpendBatchOutcome, hallpass::Error> {
+        handle(pass, Some(&self.0), now).spend_batch(units)
     }
 
     fn receipt(
@@ -201,11 +204,64 @@ impl Spender for StateDirSpender {
         loaded: &LoadedPass,
         reference: &str,
     ) -> Result<ReceiptLookup, hallpass::Error> {
-        hallpass::evidence::lookup_receipt(loaded, &self.0, reference)
+        receipt_of(loaded, &self.0, reference)
     }
 
-    fn ledger(&self, loaded: &LoadedPass) -> Result<hallpass::LedgerView, hallpass::Error> {
-        checked_ledger(loaded, &self.0)
+    fn ledger(&self, loaded: &LoadedPass) -> Result<LedgerEvidence, hallpass::Error> {
+        checked_ledger(loaded, &self.0).map(evidence_of)
+    }
+}
+
+/// A hallpass handle on `pass` deciding at `now`, with the witness in
+/// `state`, or where the environment names it when `None`.
+fn handle(pass: &Path, state: Option<&StateDir>, now: OffsetDateTime) -> hallpass::Hallpass {
+    let handle = hallpass::Hallpass::open(pass).at(now);
+    match state {
+        Some(state) => handle.state_dir(state.clone()),
+        None => handle,
+    }
+}
+
+/// The receipts of `reference` in the ledger beside `loaded`. hallpass reads
+/// the pass file again; a file that now holds another pass id is refused,
+/// so a lookup never answers from another pass's ledger.
+fn receipt_of(
+    loaded: &LoadedPass,
+    state: &StateDir,
+    reference: &str,
+) -> Result<ReceiptLookup, hallpass::Error> {
+    let lookup = hallpass::Hallpass::open(&loaded.path)
+        .state_dir(state.clone())
+        .receipt(reference)?;
+    if lookup.pass_id != loaded.pass.id {
+        return Err(hallpass::Error::Usage(format!(
+            "the pass file now holds pass `{}`, not `{}`; its receipts were not read",
+            lookup.pass_id, loaded.pass.id
+        )));
+    }
+    Ok(lookup)
+}
+
+/// What a job lookup reads from a verified ledger.
+fn evidence_of(ledger: hallpass::LedgerView) -> LedgerEvidence {
+    LedgerEvidence {
+        debits: ledger
+            .debits
+            .into_iter()
+            .map(|debit| LedgerDebit {
+                seq: debit.seq,
+                time: debit.time,
+                charges: debit.charges,
+                digest: debit.digest.to_string(),
+                receipt: debit.receipt,
+            })
+            .collect(),
+        reconciliations: ledger
+            .reconciliations
+            .into_iter()
+            .map(|row| row.references)
+            .collect(),
+        unreconciled_adoption: ledger.unreconciled_adoption,
     }
 }
 
@@ -213,7 +269,9 @@ fn checked_ledger(
     loaded: &LoadedPass,
     state: &StateDir,
 ) -> Result<hallpass::LedgerView, hallpass::Error> {
-    let ledger = hallpass::read_ledger(loaded, state)?;
+    let ledger = hallpass::Hallpass::open(&loaded.path)
+        .state_dir(state.clone())
+        .ledger()?;
     let detail = match &ledger.witness {
         hallpass::WitnessStatus::Missing => Some(
             "the ledger has no witness in this state directory, so lost or rewound receipts cannot be excluded"
@@ -273,20 +331,12 @@ requests = 2
         std::fs::set_permissions(&pass_path, std::fs::Permissions::from_mode(0o600)).expect("mode");
         let loaded = hallpass::load(&pass_path).expect("load");
         let original = StateDir::new(tmp.path().join("original-state"));
-        let charges = [Charge {
-            counter: "requests",
-            amount: 1,
-        }];
-        let mut request = SpendChargesRequest::new(&charges);
-        request.caller_ref = Some("teapot/project/job/nightly/0");
-        request.require_new_ref = true;
-        hallpass::spend_charges_in(
-            &pass_path,
-            &request,
-            datetime!(2030-01-01 00:00:00 UTC),
-            &original,
-        )
-        .expect("spend");
+        let request = SpendRequest::new(Charge::new("requests", 1))
+            .caller_ref("teapot/project/job/nightly/0")
+            .require_new_ref();
+        StateDirSpender(original)
+            .spend_charges(&pass_path, &request, datetime!(2030-01-01 00:00:00 UTC))
+            .expect("spend");
 
         let missing = StateDir::new(tmp.path().join("different-state"));
         let error =

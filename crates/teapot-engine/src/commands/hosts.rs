@@ -32,7 +32,7 @@ use std::net::IpAddr;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use hallpass::display_safe;
+use crate::text::display_safe;
 use teapot_api::commands::hosts::{
     HostsAdd, HostsAddArgs, HostsList, HostsRemove, HostsRemoveArgs, HostsSuggest, Pin, PinChange,
     Suggestion,

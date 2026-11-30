@@ -600,7 +600,7 @@ impl Failure for EnforceError {
                 Some("teapot proxy status".to_owned())
             }
             Self::SocketDir(e) => e.fix(),
-            Self::Pass { path, .. } => Some(format!("hallpass status {}", path.display())),
+            Self::Pass { path, .. } => Some(format!("hallpass status --pass {}", path.display())),
             Self::RunOutside => Some(
                 "start the command from a shell inside the sandbox: teapot run -- sh, from the enforced engine's terminal"
                     .to_owned(),
@@ -741,7 +741,7 @@ impl NotEnforceable {
         format!(
             "destination '{}' ({}) includes loopback addresses, which playpen refuses: inside the \
              sandbox loopback is the sandbox's own, and the host's cannot be approved",
-            hallpass::display_safe(&self.label),
+            crate::text::display_safe(&self.label),
             self.network
         )
     }
@@ -1656,15 +1656,26 @@ mod tests {
     /// that contains either, and what hallpass refuses before it matters.
     #[test]
     fn the_loopback_rule_is_playpens() {
-        let net = |text: &str| hallpass::parse_network(text).expect(text);
+        // hallpass 0.2.0 keeps its network parser private: a pass with one
+        // destination at `text` parses it the same way.
+        let parsed = |text: &str| {
+            let at = if text.contains('/') {
+                format!("network = \"{text}\"\nwhole_network_approved = true")
+            } else {
+                format!("address = \"{text}\"")
+            };
+            hallpass::Pass::parse(&format!(
+                "format = 1\nid = \"t\"\nname = \"t\"\n\n[approval]\nowner = \"o\"\nreference = \"r\"\noperator = \"p\"\nvalid_from = 2020-01-01T00:00:00Z\nvalid_until = 2099-01-01T00:00:00Z\nrevoked = false\n\n[[destination]]\nlabel = \"d\"\n{at}\nprotocol = \"tcp\"\nports = [443]\n"
+            ))
+            .map(|pass| pass.destinations[0].network)
+        };
+        let net = |text: &str| parsed(text).expect(text);
         for loopback in [
             "127.0.0.1",
             "127.0.0.2",
             "127.255.255.254",
             "127.0.0.0/8",
             "127.1.0.0/16",
-            "126.0.0.0/7",
-            "64.0.0.0/2",
             "::1",
         ] {
             assert!(includes_loopback(&net(loopback)), "{loopback}");
@@ -1673,7 +1684,6 @@ mod tests {
             "192.0.2.20",
             "10.0.0.0/8",
             "126.0.0.0/8",
-            "128.0.0.0/3",
             "2001:db8::1",
             "2001:db8::/32",
         ] {
@@ -1681,8 +1691,12 @@ mod tests {
         }
         // The unspecified address, the IPv4-mapped and the IPv4-compatible
         // forms of loopback (playpen refuses them too) never reach the
-        // rule: a pass cannot name them.
+        // rule: a pass cannot name them. Nor, since hallpass 0.2.0, a
+        // network broader than /8, such as the two that hold loopback.
         for refused in [
+            "126.0.0.0/7",
+            "64.0.0.0/2",
+            "128.0.0.0/3",
             "0.0.0.0",
             "0.0.0.0/0",
             "::",
@@ -1690,7 +1704,7 @@ mod tests {
             "::2",
             "::/127",
         ] {
-            assert!(hallpass::parse_network(refused).is_err(), "{refused}");
+            assert!(parsed(refused).is_err(), "{refused}");
         }
     }
 

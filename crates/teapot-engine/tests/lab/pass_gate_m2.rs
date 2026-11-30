@@ -479,11 +479,8 @@ where
         let outcome = StateDirSpender(state.clone())
             .spend(
                 &pass,
-                &{
-                    let mut request = hallpass::SpendRequest::new(COUNTER, setup.prespent);
-                    request.note = Some("an earlier run");
-                    request
-                },
+                &hallpass::SpendRequest::new(hallpass::Charge::new(COUNTER, setup.prespent))
+                    .note("an earlier run"),
                 clock.now_utc(),
             )
             .expect("spend");
@@ -699,10 +696,7 @@ where
             out
         });
     let LabRun { output, report } = lab;
-    let ledger = hallpass::load(&pass)
-        .ok()
-        .and_then(|loaded| hallpass::tally(&loaded).ok())
-        .map_or(0, |t| t.spent(COUNTER));
+    let ledger = teapot_lab::ledger::spent(&pass, COUNTER).unwrap_or(0);
     let handed = status_allocator.status().map_or(0, |s| s.handed);
     let flows = store.map_or_else(Vec::new, Store::flows);
     drop(dir);

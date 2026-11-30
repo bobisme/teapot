@@ -83,10 +83,10 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use crate::text::stamp;
 use asupersync::Cx;
 use asupersync::signal::ShutdownReceiver;
 use asupersync::time::{Sleep, sleep};
-use hallpass::stamp;
 use hallpass::time::OffsetDateTime;
 use serde::Serialize;
 use serde_json::json;

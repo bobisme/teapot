@@ -32,9 +32,9 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use crate::text::display_safe;
 use asupersync::Cx;
 use base64::Engine as _;
-use hallpass::display_safe;
 use teapot_api::commands::intercept::{
     InterceptDirection, InterceptOff, InterceptOn, InterceptRuleChange, InterceptRuleRow,
     InterceptRulesAdd, InterceptRulesAddArgs, InterceptRulesList, InterceptRulesRemove,

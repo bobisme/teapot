@@ -241,7 +241,7 @@ revoked = false
 label = "app"
 address = "{address}"
 protocol = "tcp"
-ports = "{ports}"
+ports = [{ports}]
 {names}"#
     )
 }

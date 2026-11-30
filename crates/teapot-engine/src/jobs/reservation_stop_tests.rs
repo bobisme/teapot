@@ -70,7 +70,7 @@ impl Spender for HeldSpend {
     fn spend(
         &self,
         pass: &Path,
-        request: &SpendRequest<'_>,
+        request: &SpendRequest,
         now: OffsetDateTime,
     ) -> Result<SpendOutcome, hallpass::Error> {
         let barrier = self.barrier.lock().expect("barrier").take();
@@ -261,8 +261,11 @@ requests = 1
                 .collect::<Vec<_>>(),
             "{case:?}"
         );
-        let loaded = hallpass::load(&self.pass).expect("pass");
-        assert_eq!(hallpass::tally(&loaded).expect("ledger").spent(COUNTER), 1);
+        assert_eq!(
+            teapot_lab::ledger::spent(&self.pass, COUNTER),
+            Some(1),
+            "the ledger"
+        );
     }
 }
 

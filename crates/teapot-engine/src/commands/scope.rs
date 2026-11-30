@@ -35,7 +35,7 @@
 use std::future::{Future, ready};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use hallpass::display_safe;
+use crate::text::display_safe;
 use teapot_api::commands::scope::{
     ScopeAdd, ScopeAddArgs, ScopeChange, ScopeClear, ScopeClearArgs, ScopeList, ScopeRemove,
     ScopeRemoveArgs, ScopeRow,

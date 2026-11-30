@@ -108,6 +108,8 @@ Three points need your call:
 
 Practical notes: hallpass is version 0.2.0 (0.1.0 when this was decided) and `cargo search` does not find it on crates.io, and its repository has no git remote. **Decided 2026-11-19:** until hallpass has a git remote or a crates.io release, teapot vendors a read-only snapshot of hallpass under `vendor/hallpass` (first at revision `df90119121e13205e2a3b69426b4221ae9ef043c`; refreshed 2026-11-23 to `44f749ac158e8378705bab80d855ed0a1f634a54`, version 0.2.0, for caller references on spends, bn-rf42) and depends on it by path with `default-features = false`. The snapshot is not edited. A README in `vendor/` records the revision, the source, the licence and how to refresh it. `cargo deny` and the notices file cover its dependencies. A follow-up replaces it with a git dependency pinned by revision (or a crates.io release) once one exists. This removes the block on M1's gate and M2's allocator. `default-features = false` drops clap and is confirmed. It is `MIT OR Apache-2.0` and Unix-only, which matches teapot's Linux and macOS first position.
 
+**Done 2026-11-30 (bn-2pp):** hallpass 0.2.0 is on crates.io; teapot depends on it at exactly `=0.2.0` with `default-features = false`, and `vendor/hallpass` is gone. State written by the vendored hallpass is not read (owner decision; no users yet). `notes/hallpass-api.md` has what changed.
+
 Where teapot runs hallpass or playpen and reports their result, it translates their exit code 2 ("refused") into its own 4 (section 7). The other tools keep their codes.
 
 ---
@@ -333,7 +335,7 @@ One engine per project, many clients.
 | `teapot-testbed` | A deliberately vulnerable web app for end-to-end tests | asupersync |
 | `teapot-lab` | Lab-runtime test harness: virtual network keyed by address, virtual resolver, clock adapter, Ed25519 test PKI, fault wrapper (dev-dependency only) | asupersync |
 
-`vendor/hallpass` (1.5) is not a workspace crate: it is its own package, excluded from the workspace members, so the workspace's format and lint runs do not touch it. `teapot-engine` depends on it by path.
+hallpass (1.5) comes from crates.io at exactly 0.2.0 (bn-2pp, 2026-11-30; `notes/hallpass-api.md`); it was vendored under `vendor/hallpass` until then.
 
 The split keeps everything that parses hostile input free of async code, so it can be fuzzed and property-tested directly, and keeps frankentui in one crate. asupersync reaches four crates, as the table shows (see 1.1). `teapot-testbed` is built up milestone by milestone (section 11), not at the end.
 
@@ -353,7 +355,7 @@ Versions current on crates.io on 2026-11-18. Pin the two pre-1.0 libraries exact
 | HTTP/1 header parsing | `httparse 1.10` with its lenient options, wrapped by our codec | Falls back to our own scanner when it refuses |
 | HTML | `scraper 0.29` (html5ever 0.40), `default-features = false`, feature `deterministic`; `url 2.5` for joining | Arrive in M4 in teapot-core only, behind one wrapper (`core/html/`, with a size and depth cap and a fuzz target): crawler, form extraction, hidden fields for correlation and CSRF. Lua's `t.html` stays M5. cssparser, selectors and dtoa-short are MPL-2.0 (per-crate exceptions in `deny.toml`, `docs/licensing.md`) |
 | Compression | `flate2`, `brotli`, `zstd` | Size-limited decoders |
-| Engagement rules | `hallpass` 0.2.0, `default-features = false` | Vendored at revision `44f749ac` under `vendor/hallpass` and used by path until hallpass has a remote or a release (1.5, 12). Brings `time`, `toml`, `sha2`, `serde`, `serde_json`, `thiserror`, `rustix` |
+| Engagement rules | `hallpass` 0.2.0, `default-features = false` | crates.io, pinned `=0.2.0` (bn-2pp; vendored under `vendor/hallpass` before, 1.5, 12). Brings `time`, `toml`, `sha2`, `serde`, `serde_json`, `thiserror`, `rustix` |
 | Misc | `serde`, `serde_json`, `url` (M4, above), `regex`, `publicsuffix`, `blake3`, `toml` | `publicsuffix` is not added before a bone needs it (M4 scope matches hosts) |
 | Logging | `tracing`, `tracing-subscriber` | Structured, to a size-capped rotating file; credential headers masked |
 | After the first release (M6.5, M7) | A QR encoder; a YAML parser for OpenAPI and Nuclei templates (`serde_yaml` is unmaintained); RSA and ECDSA signing for the JWT workbench (`ring` is already in the tree through rustls) | Chosen and compile-tested at the start of the milestone that needs them |
@@ -1366,7 +1368,7 @@ Later still: deeper browser-crawl state exploration, server-side replay, automat
 | Probe-first scanning skips insertion points that show no reaction | A blind-only issue on a silent parameter is missed in `light` and `standard` | `thorough` tests everything; out-of-band checks in M7; the job result counts what was skipped |
 | Active scanning hits the wrong target | Real-world harm | Scope required; hallpass gate on the connected address, window, ceilings and revocation (9.5); rate limits; audit log; `--dry-run` prints the requests |
 | hallpass is 0.1.0, a day old, with open issues on ledger tampering and some IPv6 forms | Its API or format may change; its guarantees are advisory | Same author, so changes are coordinated; one module in `teapot-engine` wraps it; playpen for enforcement |
-| hallpass has no git remote and is not on crates.io | A dependency by path outside the repository breaks inside maw workspaces and on other machines | Decided (1.5): a read-only snapshot at `df90119` under `vendor/hallpass`, used by path, never edited, covered by `cargo deny` and the notices file; replaced by a pinned git or crates.io dependency when one exists. The vendored copy can fall behind hallpass fixes, so it is refreshed deliberately |
+| hallpass has no git remote and is not on crates.io | A dependency by path outside the repository breaks inside maw workspaces and on other machines | Decided (1.5): a read-only snapshot at `df90119` under `vendor/hallpass`, used by path, never edited, covered by `cargo deny` and the notices file; replaced by a pinned git or crates.io dependency when one exists. The vendored copy can fall behind hallpass fixes, so it is refreshed deliberately Resolved 2026-11-30 (bn-2pp): crates.io `=0.2.0`. |
 | playpen is also new, and its sandbox changes the ground under teapot (no DNS, no inbound, private runtime directory, Unix sockets denied) | A change in playpen could break the browser or outside clients under enforcement | Spike 5 ran the real binary at `8d659a4`: Chromium with its sandbox, the exposed control socket and pinned names all work, with zero drops. `doctor` runs `playpen doctor`; teapot's own gate works without playpen |
 | playpen's documents lag its code (the Unix-socket default-deny of 2026-11-19 is in the code and commit message, not yet in `docs/spec.md`) | Details in 9.5 may be off | Spike 5 exercised the real binary and 9.5 follows what it did; the launcher is one small module |
 | Chromium's flags change between versions; only Chrome for Testing 147 was tested | A renamed WebRTC switch lets UDP go around the proxy; without playpen nothing would catch it | Flag list in 9.1 tied to a minimum Chromium version and re-checked when it moves; under playpen a drop shows it |
@@ -1566,7 +1568,7 @@ These need the owner, and no review could settle them:
 - Empty scope: the refusal stays and the fix is one step: a TUI confirm dialog, exit 4 with the exact `scope add` command, and `scope add --from-pass`; scope is never filled silently (4, 7.1).
 - Pass edits while running: narrowing applies on the next request without a stop; widening waits for restart and `pass show` reports it; stops only for revocation, the window ending, and an unreadable or invalid pass (9.5).
 - `teapot stop` is one-shot and leaves relayed traffic alone; a pass stop latches until the pass is valid again and `teapot resume` is run, with no restart (4, 7.1, 9.5, 13).
-- hallpass dependency: a read-only snapshot at `44f749ac` (0.2.0; `df90119` until 2026-11-23) under `vendor/hallpass`, by path, until a remote or release exists (1.5, 5.2, 5.3, 12).
+- hallpass dependency: crates.io `=0.2.0` since 2026-11-30 (bn-2pp); before that a read-only snapshot under `vendor/hallpass` (1.5, 5.2, 5.3, 12).
 - hallpass spending under playpen: expected to work, never run; the allocator's acceptance tests spend inside the sandbox (9.5, 15).
 - TUI tick: adaptive, 33 ms while flows arrive or within one second of input, 250 ms when idle (10.3). Confirmed in M2 (bn-381, `notes/m2-tick.md`; re-measured on the real binary in `notes/m2-exit.md`): idle CPU 0.2 to 0.4 % of one core, worst-case engine-to-paint delay while idle 249 ms. 0.7.0 marks every tick dirty, so a tick cannot skip the redraw.
 - Enforcement by playpen: on by default on Linux when a pass is attached and `playpen doctor` passes; `--no-enforce` opts out (1.5 point 4).

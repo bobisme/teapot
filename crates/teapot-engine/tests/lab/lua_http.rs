@@ -190,10 +190,7 @@ revoked = false
 }
 
 fn ledger(pass: &Path) -> u64 {
-    hallpass::load(pass)
-        .ok()
-        .and_then(|loaded| hallpass::tally(&loaded).ok())
-        .map_or(0, |t| t.spent(COUNTER))
+    teapot_lab::ledger::spent(pass, COUNTER).unwrap_or(0)
 }
 
 // ---- the store ----------------------------------------------------------------------

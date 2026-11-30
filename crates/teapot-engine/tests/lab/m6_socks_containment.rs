@@ -139,7 +139,7 @@ revoked = false
 label = "listed"
 address = "192.0.2.10"
 protocol = "tcp"
-ports = "2222"
+ports = [2222]
 names = ["allowed.test", "mixed.test"]
 "#
 }
