@@ -3344,6 +3344,7 @@ mod tests {
         server.join().expect("join server");
     }
 
+    #[cfg(feature = "test-hooks")]
     #[test]
     fn wakeable_controls_beat_a_transport_parked_before_peer_connect() {
         for control in ["revocation", "cancellation", "client-stop"] {
@@ -3406,6 +3407,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "test-hooks")]
     #[test]
     fn ready_control_wins_the_final_dispatch_decision_with_dormant_evidence() {
         for control in ["revocation", "cancellation", "client-stop"] {
@@ -3469,6 +3471,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "test-hooks")]
     #[test]
     fn translated_dispatch_deadline_wakes_while_transport_is_parked() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind checked peer");
