@@ -21,4 +21,4 @@
  │                                                                            │
  │ s layout  u request form  j/k scroll  PgUp/PgDn  Esc close   lines 1-15    │
  └────────────────────────────────────────────────────────────────────────────┘
- q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move
+ Ctrl+x stop  Esc close

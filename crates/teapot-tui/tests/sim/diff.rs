@@ -338,8 +338,17 @@ fn capital_d_compares_a_replay_with_its_parent() {
     let screen = sim.screen(LARGE.0, LARGE.1);
     assert!(screen.contains("Diff #1 and #2"), "{}", screen.text());
     assert!(screen.contains("$.n: 2"), "{}", screen.text());
+    // bn-uhe4: the diff owns the keys; the footer shows only stop and Esc.
+    let small = sim.screen(SMALL.0, SMALL.1);
+    assert_eq!(small.row(SMALL.1 - 1).trim_end(), " Ctrl+x stop  Esc close");
     // `d` with nothing marked does the same.
     sim.key(Key::new(KeyCode::Esc));
+    assert!(
+        sim.screen(SMALL.0, SMALL.1)
+            .row(SMALL.1 - 1)
+            .contains("q quit"),
+        "the flow keys are back"
+    );
     sim.key(Key::char('d'));
     assert_eq!(engine.diffs().len(), 4);
 }

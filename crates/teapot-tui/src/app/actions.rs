@@ -388,7 +388,7 @@ pub const ACTIONS: &[ActionDef] = &[
     ActionDef::ui("intercept.custom-rule", crate::overlays::intercept::custom_rule)
         .keys(&[(INTERCEPT, "A")])
         .hint("type rule")
-        .help("Type an intercept rule filter on the command line"),
+        .help("Type an intercept rule filter here; Enter adds it, Esc cancels"),
     ActionDef::ui("intercept.pane", crate::overlays::intercept::switch_pane)
         .keys(&[(INTERCEPT, "Tab")])
         .hint("rules")
@@ -442,6 +442,12 @@ pub const ACTIONS: &[ActionDef] = &[
     )
     .hint("rule+")
     .help("Add the intercept rule the dialog asked about"),
+    ActionDef::ui(
+        crate::overlays::intercept::RULE_SUBMIT,
+        crate::overlays::intercept::submit_rule,
+    )
+    .hint("add rule")
+    .help("Add the intercept rule typed in the rule field"),
     ActionDef::ui(
         crate::overlays::intercept::RULE_REMOVE_CONFIRMED,
         crate::overlays::intercept::rule_remove_confirmed,

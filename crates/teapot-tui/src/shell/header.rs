@@ -492,11 +492,12 @@ impl Header {
         let intercept = match self.intercept {
             None => "intercept -".to_owned(),
             Some(Intercept { on: false, .. }) => "intercept off".to_owned(),
+            // bn-1xbo: on with no rule pauses nothing; it reads as idle.
             Some(Intercept {
                 on: true,
                 paused: 0,
                 active_rules: 0,
-            }) => "intercept on, no rules".to_owned(),
+            }) => "intercept on, idle: no rules".to_owned(),
             Some(Intercept {
                 on: true,
                 paused: 0,
@@ -506,12 +507,14 @@ impl Header {
                 on: true, paused, ..
             }) => format!("intercept on, {paused} held"),
         };
-        let held = self.intercept.is_some_and(|i| i.paused > 0);
-        spans.push(Item::new(
-            Key::Intercept,
-            format!(" {intercept} "),
-            if held { Role::Warning } else { Role::Muted },
-        ));
+        // Held flows warn; rules that can pause are plain text; off and idle
+        // are muted.
+        let role = match self.intercept {
+            Some(i) if i.paused > 0 => Role::Warning,
+            Some(i) if i.on && i.active_rules > 0 => Role::Text,
+            _ => Role::Muted,
+        };
+        spans.push(Item::new(Key::Intercept, format!(" {intercept} "), role));
         if let Some(item) = self.session_item() {
             spans.push(item);
         }
@@ -890,5 +893,43 @@ mod tests {
             mode_words("upstream:http://corp:3128").as_deref(),
             Some("upstream -> http://corp:3128")
         );
+    }
+
+    /// bn-1xbo: on with no rule reads as idle, and off, idle, armed and
+    /// holding stay distinct in words and in role.
+    #[test]
+    fn intercept_on_with_no_rule_reads_as_idle() {
+        let item = |intercept: Option<Intercept>| {
+            let mut header = Header::default();
+            header.set_intercept(intercept);
+            let item = header
+                .left()
+                .into_iter()
+                .find(|i| i.key == Key::Intercept)
+                .expect("the intercept item");
+            (item.text, item.role)
+        };
+        let state = |on, active_rules, paused| {
+            Some(Intercept {
+                on,
+                active_rules,
+                paused,
+            })
+        };
+        let off = item(state(false, 0, 0));
+        let idle = item(state(true, 0, 0));
+        let armed = item(state(true, 2, 0));
+        let holding = item(state(true, 2, 3));
+        assert_eq!(off, (" intercept off ".to_owned(), Role::Muted));
+        assert_eq!(
+            idle,
+            (" intercept on, idle: no rules ".to_owned(), Role::Muted)
+        );
+        assert_eq!(armed, (" intercept on ".to_owned(), Role::Text));
+        assert_eq!(
+            holding,
+            (" intercept on, 3 held ".to_owned(), Role::Warning)
+        );
+        assert_eq!(item(None).0, " intercept - ");
     }
 }

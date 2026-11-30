@@ -21,7 +21,8 @@ use super::request_editor::{BannerLayout, FIX_PREFIX, RequestText, escaped};
 
 /// Keymap context for WebSocket payload overlays.
 pub const CONTEXT: &str = "websocket-editor";
-const NAME: &str = "websocket-editor";
+/// The WebSocket editor overlay's name.
+pub(crate) const NAME: &str = "websocket-editor";
 const LOAD: &str = "websocket.load-result";
 pub(crate) const DECIDE: &str = "websocket.decision-result";
 

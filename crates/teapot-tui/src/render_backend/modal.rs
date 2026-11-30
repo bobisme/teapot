@@ -138,6 +138,12 @@ impl<M> ModalStack<M> {
         self.stack.last().map(|m| m.name())
     }
 
+    /// Whether a modal named `name` is open anywhere in the stack.
+    #[must_use]
+    pub fn contains(&self, name: &str) -> bool {
+        self.stack.iter().any(|m| m.name() == name)
+    }
+
     /// Gives an input event to the top modal. See [`Routed`].
     pub fn handle(&mut self, event: &Event) -> Routed<M> {
         let is_input = matches!(event, Event::Key(_) | Event::Mouse(_) | Event::Paste(_));

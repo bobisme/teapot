@@ -21,4 +21,4 @@
  │                                                                            │
  │ Enter edit  f forward  d drop  F all  i on/off  a rule+  A type rule  Tab  │
  └────────────────────────────────────────────────────────────────────────────┘
- q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move
+ Ctrl+x stop  Esc close

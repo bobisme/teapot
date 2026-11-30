@@ -138,6 +138,8 @@ pub fn run<M: Model>(model: M) -> Result<(), ProgramError> {
     // would take an in-process engine (and its paused flows) with it. The
     // binary registers the signals itself and the model quits on its own
     // terms (`app::quit`, bn-1cq).
+    // bn-3ahk: one border for every overlay, from this terminal's glyphs.
+    super::surface::BorderGlyphs::detect().set();
     Program::open(Adapter::new(model), terminal_config())?.run()?;
     Ok(())
 }

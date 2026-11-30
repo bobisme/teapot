@@ -21,4 +21,4 @@
  │ #1 is still paused.                                                        │
  │ Ctrl+s forward edited (1 unit)  Ctrl+r original  F1 help  Esc close        │
  └────────────────────────────────────────────────────────────────────────────┘
- q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move
+ Ctrl+x stop  Esc close

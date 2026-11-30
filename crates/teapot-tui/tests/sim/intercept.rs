@@ -68,6 +68,8 @@ struct Fake {
     queue: Arc<Mutex<Vec<Value>>>,
     shows: Arc<Mutex<BTreeMap<u64, Value>>>,
     resumes: Arc<Mutex<Vec<Result<Value, CommandError>>>>,
+    /// The next `intercept.rules.add` is refused with this.
+    refuse_rule: Arc<Mutex<Option<CommandError>>>,
 }
 
 impl Fake {
@@ -82,6 +84,7 @@ impl Fake {
             queue: Arc::default(),
             shows: Arc::default(),
             resumes: Arc::default(),
+            refuse_rule: Arc::default(),
         }
     }
 
@@ -209,6 +212,10 @@ impl CommandClient for Fake {
                 self.status()
             }
             "intercept.rules.add" => {
+                let refusal = self.refuse_rule.lock().expect("lock").take();
+                if let Some(e) = refusal {
+                    return Err(e);
+                }
                 let mut rules = self.rules.lock().expect("lock");
                 let n = rules.len() + 1;
                 let mut rule = json!({
@@ -805,24 +812,166 @@ fn i_turns_intercepting_off_and_on_and_with_no_rule_offers_one_from_the_selectio
     );
 }
 
+/// bn-uhe4: the queue overlay and the intercept editor own the keys: the
+/// footer under them shows stop and Esc only, and the flow keys come back
+/// when they close.
 #[test]
-fn custom_rule_opens_the_command_line_and_escape_does_not_add_it() {
+fn the_intercept_overlays_hide_the_global_keys_until_closed() {
+    let fake = Fake::new();
+    let (mut sim, _feed) = fake_app(&fake);
+    let footer = |sim: &mut Simulator<App>| sim.screen(SMALL.0, SMALL.1).row(SMALL.1 - 1);
+    assert!(footer(&mut sim).contains("q quit"));
+    sim.key(Key::char('i'));
+    assert_eq!(footer(&mut sim).trim_end(), " Ctrl+x stop  Esc close");
+    sim.key(key(KeyCode::Enter));
+    assert_eq!(top(&sim), Some("intercept-edit"));
+    assert_eq!(footer(&mut sim).trim_end(), " Ctrl+x stop  Esc close");
+    sim.key(key(KeyCode::Esc));
+    assert_eq!(top(&sim), Some("intercept"));
+    assert_eq!(footer(&mut sim).trim_end(), " Ctrl+x stop  Esc close");
+    sim.key(key(KeyCode::Esc));
+    assert_eq!(top(&sim), None);
+    assert!(
+        footer(&mut sim).contains("q quit"),
+        "the view's keys are back"
+    );
+}
+
+/// bn-18jx: `A` opens the rule field in the overlay. The parser's problem
+/// shows in place and Enter then adds nothing; Escape adds nothing; a valid
+/// filter is added once and the outcome shows in the queue.
+#[test]
+fn a_types_a_rule_in_the_overlay_and_enter_adds_exactly_one() {
     let fake = Fake::new();
     let (mut sim, _feed) = fake_app(&fake);
     sim.key(Key::char('i'));
     sim.key(Key::char('A'));
-    assert_eq!(top(&sim), Some("command"));
+    assert_eq!(top(&sim), Some("intercept"), "no command line, no dialog");
+    let screen = sim.screen(SMALL.0, SMALL.1);
+    assert!(screen.contains("New rule:"), "{}", screen.text());
     assert!(
-        sim.screen(SMALL.0, SMALL.1)
-            .contains(":intercept rules add")
+        screen.contains("Tab fills in: host:shop.example.test path:/v1/orders"),
+        "{}",
+        screen.text()
     );
-    sim.type_text("unknown_filter:1");
+    assert!(screen.contains("Enter add rule"), "{}", screen.text());
+    assert!(screen.contains("Esc cancel"), "{}", screen.text());
+    assert!(
+        !screen.contains("f forward"),
+        "the queue's keys are not active"
+    );
+
+    // Enter on an empty field adds nothing.
     sim.key(key(KeyCode::Enter));
-    assert_eq!(top(&sim), Some("command"));
-    assert!(sim.screen(SMALL.0, SMALL.1).contains("unknown_filter"));
-    sim.key(key(KeyCode::Esc));
     assert_eq!(top(&sim), Some("intercept"));
     assert_eq!(fake.calls("intercept.rules.add"), []);
+
+    // A parser problem shows under its token; Enter adds nothing; keys of the
+    // queue are typed into the field.
+    sim.type_text("unknown_filter:1 fid");
+    let screen = sim.screen(SMALL.0, SMALL.1);
+    assert!(
+        screen.contains("New rule: unknown_filter:1 fid"),
+        "{}",
+        screen.text()
+    );
+    assert!(screen.contains("^^^"), "{}", screen.text());
+    assert!(
+        screen.contains("Not added: unknown field"),
+        "{}",
+        screen.text()
+    );
+    assert_snapshot("intercept_rule_field_error_80x24", &screen);
+    sim.key(key(KeyCode::Enter));
+    assert_eq!(fake.calls("intercept.rules.add"), []);
+    assert_eq!(
+        fake.calls("intercept.queue.resume"),
+        [],
+        "f was typed, not run"
+    );
+    assert_eq!(
+        fake.calls("intercept.queue.drop"),
+        [],
+        "d was typed, not run"
+    );
+
+    // Escape closes the field, adds nothing and says so; the overlay stays.
+    sim.key(key(KeyCode::Esc));
+    assert_eq!(top(&sim), Some("intercept"));
+    let text = sim.screen(LARGE.0, LARGE.1).text();
+    assert!(text.contains("No rule added"), "{text}");
+    assert!(!text.contains("New rule:"), "{text}");
+    assert_eq!(fake.calls("intercept.rules.add"), []);
+    assert_eq!(fake.rules.lock().expect("lock").len(), 1);
+
+    // A valid filter: Enter adds exactly one rule, and the queue shows it.
+    sim.key(Key::char('A'));
+    sim.type_text("status:5xx");
+    let screen = sim.screen(SMALL.0, SMALL.1);
+    assert!(
+        screen.contains("Valid: Enter adds this rule."),
+        "{}",
+        screen.text()
+    );
+    assert_snapshot("intercept_rule_field_valid_80x24", &screen);
+    let lists = fake.calls("intercept.rules.list").len();
+    sim.key(key(KeyCode::Enter));
+    let added = fake.calls("intercept.rules.add");
+    assert_eq!(added.len(), 1);
+    assert_eq!(added[0].args, json!({"filter": "status:5xx"}));
+    assert!(
+        fake.calls("intercept.rules.list").len() > lists,
+        "the rules are read again"
+    );
+    assert_eq!(top(&sim), Some("intercept"), "no result popup");
+    let text = sim.screen(LARGE.0, LARGE.1).text();
+    assert!(
+        text.contains("Added rule 2 (intercept-2): flows that match status:5xx pause"),
+        "{text}"
+    );
+    assert!(
+        text.contains("2 intercept-2  status:5xx  request"),
+        "{text}"
+    );
+    assert!(!text.contains("New rule:"), "the field closed: {text}");
+    assert_eq!(fake.rules.lock().expect("lock").len(), 2);
+}
+
+/// bn-18jx: Tab puts in the selected flow's rule; a refusal stays in the
+/// field with the text kept, and nothing is added.
+#[test]
+fn the_rule_field_offers_the_selection_and_keeps_a_refusal_in_place() {
+    let fake = Fake::new();
+    let (mut sim, _feed) = fake_app(&fake);
+    sim.key(Key::char('i'));
+    sim.key(Key::char('A'));
+    sim.key(key(KeyCode::Tab));
+    assert!(
+        sim.screen(LARGE.0, LARGE.1)
+            .contains("New rule: host:shop.example.test path:/v1/orders")
+    );
+    *fake.refuse_rule.lock().expect("lock") = Some(CommandError::usage(
+        "config-locked",
+        "the config is locked by another writer",
+    ));
+    sim.key(key(KeyCode::Enter));
+    assert_eq!(fake.calls("intercept.rules.add").len(), 1);
+    assert_eq!(fake.rules.lock().expect("lock").len(), 1, "nothing added");
+    let text = sim.screen(LARGE.0, LARGE.1).text();
+    assert!(text.contains("New rule: host:shop.example.test"), "{text}");
+    assert!(
+        text.contains("Not added (config-locked): the config is locked by another writer"),
+        "{text}"
+    );
+    // Enter again sends it again, once; now it is added.
+    sim.key(key(KeyCode::Enter));
+    let added = fake.calls("intercept.rules.add");
+    assert_eq!(added.len(), 2);
+    assert_eq!(
+        added[1].args,
+        json!({"filter": "host:shop.example.test path:/v1/orders"})
+    );
+    assert_eq!(fake.rules.lock().expect("lock").len(), 2);
 }
 
 #[test]
@@ -871,6 +1020,48 @@ fn a_rule_from_the_filter_in_force_and_the_help_pages() {
         screen.text()
     );
     assert_snapshot("help_intercept_editor_80x24", &screen);
+}
+
+/// bn-3ahk: Tour, Help, Editor, Intercept and Palette draw one border on one
+/// terminal at 80x24: square Unicode lines, never the palette's rounded
+/// corners or an ASCII fallback the frame budget picked.
+#[test]
+fn tour_help_editor_intercept_and_palette_share_one_border_at_80x24() {
+    let fake = Fake::new();
+    fake.pause(1, HEAD, Some(ORDER));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (bridge, feed) = Bridge::new(100);
+    let app = App::new(LogBuffer::default())
+        .with_bridge(bridge)
+        .with_client(fake.handle())
+        .with_tour(dir.path().join("tour.json"));
+    let mut sim = Simulator::new(app);
+    feed.commit(vec![row(1)]);
+    sim.event(&Event::Dirty);
+    sim.event(&Event::Tick);
+    let check = |sim: &mut Simulator<App>, name: &str| {
+        assert_eq!(top(sim), Some(name));
+        let text = sim.screen(SMALL.0, SMALL.1).text();
+        for corner in ['┌', '┐', '└', '┘'] {
+            assert!(text.contains(corner), "{name} lacks {corner}:\n{text}");
+        }
+        for other in ["╭", "╮", "╰", "╯", "+-", "-+"] {
+            assert!(!text.contains(other), "{name} draws {other}:\n{text}");
+        }
+    };
+    check(&mut sim, "tour");
+    sim.key(key(KeyCode::Esc));
+    sim.key(Key::char('?'));
+    check(&mut sim, "help");
+    sim.key(key(KeyCode::Esc));
+    sim.key(Key::char('e'));
+    check(&mut sim, "editor");
+    sim.key(key(KeyCode::Esc));
+    sim.key(Key::char('i'));
+    check(&mut sim, "intercept");
+    sim.key(key(KeyCode::Esc));
+    sim.key(Key::ctrl('p'));
+    check(&mut sim, "palette");
 }
 
 // ---- a real engine -----------------------------------------------------------

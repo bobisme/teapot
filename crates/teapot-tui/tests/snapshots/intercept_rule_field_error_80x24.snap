@@ -1,0 +1,24 @@
+ teapot  proxy offline  intercept on, 1 held
+ ┌Intercept───────────────────────────────────────────────────────────────────┐
+ │ Intercept on · 1 rule(s), 1 active · paused flows wait for a decision      │
+ │                                                                            │
+ │ Paused (1)                                                                 │
+ │ > #1 POST /v1/orders  flow 11  waited 4s  rule posts                       │
+ │                                                                            │
+ │ Rules (1)                                                                  │
+ │   1 posts  method:POST  request                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │ New rule: unknown_filter:1 fid                                             │
+ │           ^^^^^^^^^^^^^^ Not added: unknown field `unknown_filter`         │
+ │ help: fields are: host, status, method, path, url, scheme, port, type, siz │
+ │ Enter add rule  Esc cancel                                                 │
+ └────────────────────────────────────────────────────────────────────────────┘
+ Ctrl+x stop  Esc close

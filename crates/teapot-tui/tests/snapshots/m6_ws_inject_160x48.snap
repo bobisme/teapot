@@ -45,4 +45,4 @@
  │ Ctrl+s forward/send · Tab peer · F1 help · Esc close                                                                                                       │
  │                                                                                                                                                            │
  └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
- q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort
+ Ctrl+x stop  Esc close

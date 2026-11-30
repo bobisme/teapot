@@ -219,6 +219,38 @@ fn e_opens_the_request_as_text_and_the_footer_says_what_a_send_costs() {
     assert_eq!(top(&sim), None);
 }
 
+/// bn-uhe4: while the editor owns the keys the footer shows only what still
+/// works (stop, Esc), never `q quit`; `q` is typed into the request; closing
+/// the editor brings the view's keys back.
+#[test]
+fn the_editor_hides_the_global_keys_and_q_is_typed_not_quit() {
+    let fake = Fake::default();
+    let (mut sim, _feed) = fake_app(&fake);
+    let footer = |sim: &mut Simulator<App>| sim.screen(SMALL.0, SMALL.1).row(SMALL.1 - 1);
+    assert!(footer(&mut sim).contains("q quit"));
+    sim.key(Key::char('e'));
+    assert_eq!(top(&sim), Some("editor"));
+    let line = footer(&mut sim);
+    assert_eq!(line.trim_end(), " Ctrl+x stop  Esc close");
+    sim.key(Key::new(KeyCode::Home));
+    sim.key(Key::char('q'));
+    assert!(sim.is_running(), "q did not quit");
+    assert_eq!(top(&sim), Some("editor"));
+    assert!(
+        request_editor::open_text().is_some_and(|t| t.starts_with("qPOST ")),
+        "{:?}",
+        request_editor::open_text()
+    );
+    let screen = sim.screen(SMALL.0, SMALL.1);
+    assert!(!screen.contains("q quit"), "{}", screen.text());
+    sim.key(Key::new(KeyCode::Esc));
+    assert_eq!(top(&sim), None);
+    assert!(
+        footer(&mut sim).contains("q quit"),
+        "the view's keys are back"
+    );
+}
+
 /// bn-2u5o: an intercept-edited flow opens as the request that was sent
 /// upstream (qty -1, the one that got the 500), and says so.
 #[test]

@@ -7,7 +7,7 @@
  │ F       Forward every paused flow unchanged (asks first)                   │
  │ i       Turn intercepting on or off                                        │
  │ a       Add a rule from the filter or the selected flow (asks first)       │
- │ A       Type an intercept rule filter on the command line                  │
+ │ A       Type an intercept rule filter here; Enter adds it, Esc cancels     │
  │ Tab     Move between the paused flows and the rules                        │
  │ ?       Show the intercept queue's keys                                    │
  │ w       Show the paused WebSocket messages                                 │
@@ -21,4 +21,4 @@
  │ teapot intercept queue drop <id>   drop a paused flow                      │
  │ ▼ more below  j/k PgUp/PgDn scroll  Esc closes                             │
  └────────────────────────────────────────────────────────────────────────────┘
- q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move
+ Ctrl+x stop  Esc close

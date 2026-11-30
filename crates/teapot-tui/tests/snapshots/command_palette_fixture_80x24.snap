@@ -2,11 +2,11 @@
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
      # Method  Host       Path               St│Request Response Timing Notes
                                                │No flow selected
-                ╭────────────────── Commands ──────────────────╮
+                ┌Commands──────────────────────────────────────┐
                 │>zebra quokka                                 │
                 │> [key] Zebra quokka: mark the flow  Z        │
                 │  [key] Zebra quokka: sort the flows  z       │
-                ╰──────────────────────────────────────────────╯
+                └──────────────────────────────────────────────┘
                                                │
                                                │
                                                │

@@ -432,6 +432,48 @@ impl App {
         &self.overlays
     }
 
+    /// bn-uhe4: the overlays that own every key and show their own key line.
+    /// While one is open the global and view keys do nothing, so the footer
+    /// shows only what still works: the stop key and Escape.
+    const INPUT_OWNERS: [&'static str; 5] = [
+        actions::EDITOR,
+        actions::DIFF,
+        actions::INTERCEPT,
+        crate::overlays::intercept::EDIT,
+        crate::overlays::websocket_intercept::NAME,
+    ];
+
+    /// The keys the footer shows now (bn-2kd): the focused view's and the
+    /// global ones, or, while an overlay that owns input is open, the stop
+    /// key and Escape (bn-uhe4). Closing the overlay brings the view's back.
+    #[must_use]
+    pub fn footer_keys(&self) -> Vec<crate::app::keymap::FooterKey> {
+        if !Self::INPUT_OWNERS
+            .iter()
+            .any(|name| self.overlays.contains(name))
+        {
+            let mut keys = self.keymap.footer(&[self.shell.context()]);
+            // bn-3s58: the Sessions view shows the keys of the panel it is on.
+            if self.shell.view() == crate::views::View::Sessions {
+                crate::views::sessions::footer_for_panel(self.sessions.panel(), &mut keys);
+            }
+            return keys;
+        }
+        let mut keys: Vec<_> = self
+            .keymap
+            .footer(&[])
+            .into_iter()
+            .filter(|k| k.hint == "stop")
+            .collect();
+        keys.push(crate::app::keymap::FooterKey {
+            chord: "Esc".to_owned(),
+            hint: "close",
+            // Each overlay handles its own Esc; no keymap action runs it.
+            action: "overlay.close",
+        });
+        keys
+    }
+
     /// The in-app log.
     #[must_use]
     pub const fn log(&self) -> &LogBuffer {
@@ -730,11 +772,7 @@ impl Model for App {
             areas.body.height -= 1;
             Rect::new(areas.body.x, areas.body.bottom(), areas.body.width, 1)
         });
-        let mut keys = self.keymap.footer(&[self.shell.context()]);
-        // bn-3s58: the Sessions view shows the keys of the panel it is on.
-        if self.shell.view() == crate::views::View::Sessions {
-            crate::views::sessions::footer_for_panel(self.sessions.panel(), &mut keys);
-        }
+        let keys = self.footer_keys();
         self.shell.draw_frame(surface, &areas, &keys);
         if self.shell.status().is_none()
             && let Some(loaded) = self.bridge.loading()

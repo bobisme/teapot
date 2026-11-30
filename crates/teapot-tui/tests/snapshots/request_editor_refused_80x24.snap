@@ -21,4 +21,4 @@
  │ Fix: teapot scope add evil.test                                            │
  │ Ctrl+s send (1 unit)  Ctrl+d diff  Ctrl+p older  Ctrl+n newer  Ctrl+r orig │
  └────────────────────────────────────────────────────────────────────────────┘
- q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move
+ Ctrl+x stop  Esc close

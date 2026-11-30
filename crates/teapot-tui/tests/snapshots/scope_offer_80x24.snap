@@ -1,4 +1,4 @@
- teapot  proxy offline  intercept on, no rules  session: none  0 findings
+ teapot  proxy offline  intercept on, idle: no rules  session: none  0 findings
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
      # Method  Host       Path               St│Request Response Timing Notes
  ◇   1 GET     app.exampl /                 200│#1 GET https://app.example.com/

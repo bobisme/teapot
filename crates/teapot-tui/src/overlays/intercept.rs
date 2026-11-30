@@ -43,8 +43,19 @@
 //! request), `d` drops it, `F` forwards every paused flow unchanged (asks
 //! first), `i` turns intercepting on or off, `a` offers a rule made from the
 //! filter in force or else the selected flow's host and path (asks first),
-//! `Tab` moves to the rules list, where `d` removes a rule (asks first).
-//! Turning intercepting on with no rule offers one the same way.
+//! `A` opens the rule field, `Tab` moves to the rules list, where `d`
+//! removes a rule (asks first). Turning intercepting on with no rule offers
+//! one the same way.
+//!
+//! # The rule field (bn-18jx)
+//!
+//! `A` (or `a` when there is nothing to offer) opens a one-line field over
+//! the queue overlay's footer. The text is checked with the filter parser as
+//! it is typed, and a problem is marked under its token. Enter adds exactly
+//! one rule (`intercept.rules.add`) when the text parses and does nothing
+//! otherwise; Escape closes the field and adds nothing. Tab puts in the rule
+//! `a` would offer. The outcome is the overlay's banner and the rules list,
+//! read again at once; a refusal stays in the field with the text kept.
 //!
 //! # The editor
 //!
@@ -87,6 +98,7 @@ use teapot_api::commands::intercept::{
 };
 use teapot_api::commands::intercept_ws::PausedWsRow;
 use teapot_api::registry::CommandError;
+use teapot_core::filter::ParseError;
 use teapot_core::scope::OutOfScope;
 
 use crate::app::actions::{self, ActionId};
@@ -96,6 +108,7 @@ use crate::overlays::request_editor::{
     BannerLayout, FIX_PREFIX, RequestText, escaped, fix_host, retarget_host,
 };
 use crate::overlays::{help, scope};
+use crate::render_backend::input::TextInput;
 use crate::render_backend::keys::{Chord, Keys};
 use crate::render_backend::{
     Cmd, Confirm, Event, Handled, KeyCode, Line, Modal, Rect, Role, Span, Style, Surface,
@@ -119,6 +132,11 @@ pub const FORWARD_ALL_CONFIRMED: ActionId = "intercept.forward-all-confirmed";
 pub const RULE_CONFIRMED: ActionId = "intercept.rule-confirmed";
 /// The dialog's yes to removing a rule.
 pub const RULE_REMOVE_CONFIRMED: ActionId = "intercept.rule-remove-confirmed";
+/// Enter in the rule field: adds the typed rule (bn-18jx).
+pub const RULE_SUBMIT: ActionId = "intercept.rule-submit";
+
+/// Most characters the rule field takes.
+const MAX_RULE_LEN: usize = 1024;
 
 /// How often the queue is read again while nothing else asks for it: a
 /// fallback, since the flow stream's notices ask at once (bn-s1oc).
@@ -296,6 +314,70 @@ enum Arrival {
         text: Option<String>,
         result: Result<Box<QueueResumeReceipt>, CommandError>,
     },
+    /// The rule typed in the rule field was sent (bn-18jx).
+    RuleAdded {
+        filter: String,
+        result: Result<Value, CommandError>,
+    },
+}
+
+/// The rule field (bn-18jx): `A` opens it in the queue overlay; the text is
+/// checked with the filter parser as it is typed, Enter adds exactly one
+/// rule, Escape closes it and adds nothing.
+#[derive(Debug)]
+struct RuleField {
+    input: TextInput,
+    /// Why the text cannot be a rule, shown under it.
+    problem: Option<RuleProblem>,
+    /// The rule `a` would offer (the filter in force or the selected flow),
+    /// put in by Tab while the field is empty.
+    suggestion: Option<String>,
+    /// The add is on its way: a second Enter sends nothing.
+    sending: bool,
+    /// What the engine said when it refused the rule.
+    refused: Option<String>,
+}
+
+/// What is wrong with the text in the rule field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RuleProblem {
+    /// Nothing is typed.
+    Empty,
+    /// The filter parser's error.
+    Parse(ParseError),
+}
+
+impl RuleField {
+    fn new(suggestion: Option<String>) -> Self {
+        Self {
+            input: TextInput::new(0, MAX_RULE_LEN)
+                .with_placeholder("a filter, e.g. host:app.example.test method:POST"),
+            problem: Some(RuleProblem::Empty),
+            suggestion,
+            sending: false,
+            refused: None,
+        }
+    }
+
+    /// Checks the text again with the filter parser the engine uses.
+    fn check(&mut self) {
+        self.refused = None;
+        self.problem = check_rule(self.input.value()).err();
+    }
+}
+
+/// The filter a rule is added with, or why the text cannot be one. `-` is
+/// the CLI's word for no filter (in-scope traffic).
+fn check_rule(text: &str) -> Result<String, RuleProblem> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(RuleProblem::Empty);
+    }
+    if text == "-" {
+        return Ok(text.to_owned());
+    }
+    teapot_core::filter::parse(text).map_err(RuleProblem::Parse)?;
+    Ok(text.to_owned())
 }
 
 type Inbox = Arc<Mutex<Vec<Arrival>>>;
@@ -402,6 +484,8 @@ struct State {
     offered_rule: Option<String>,
     remove_rule: Option<u32>,
     forward_all: Option<Vec<u64>>,
+    /// The open rule field (bn-18jx).
+    rule_field: Option<RuleField>,
     editor: Option<Editor>,
     inbox: Inbox,
 }
@@ -690,6 +774,9 @@ impl Modal<Msg> for QueueOverlay {
     }
 
     fn handle(&mut self, event: &Event) -> Handled<Msg> {
+        if self.handle.borrow().rule_field.is_some() {
+            return self.field_event(event);
+        }
         let Event::Key(key) = event else {
             return Handled::Consumed;
         };
@@ -735,7 +822,13 @@ impl Modal<Msg> for QueueOverlay {
         if body.height < 4 {
             return;
         }
-        let usable = usize::from(body.height - 1);
+        // bn-18jx: the open rule field takes the three rows over the footer.
+        let field_rows: u16 = if s.rule_field.is_some() && body.height >= 7 {
+            3
+        } else {
+            0
+        };
+        let usable = usize::from(body.height - 1 - field_rows);
         let mut lines: Vec<Line<'static>> = Vec::new();
         lines.push(Line::from_spans(status_spans(s.status.as_ref())));
         if let Some((role, text)) = &s.banner {
@@ -757,13 +850,144 @@ impl Modal<Msg> for QueueOverlay {
             surface.line(body.row(y), line);
         }
         let footer_y = body.bottom().saturating_sub(1);
-        draw_footer(
-            surface,
-            Rect::new(body.x, footer_y, body.width, 1),
-            &self.footer,
-            None,
+        let footer_area = Rect::new(body.x, footer_y, body.width, 1);
+        match s.rule_field.as_ref() {
+            Some(field) => {
+                if field_rows > 0 {
+                    let area = Rect::new(body.x, footer_y - field_rows, body.width, field_rows);
+                    draw_rule_field(surface, area, field);
+                }
+                draw_field_footer(surface, footer_area, field);
+            }
+            None => draw_footer(surface, footer_area, &self.footer, None),
+        }
+    }
+}
+
+impl QueueOverlay {
+    /// An event while the rule field is open: it owns every key.
+    fn field_event(&self, event: &Event) -> Handled<Msg> {
+        let mut s = self.handle.borrow_mut();
+        let Some(field) = s.rule_field.as_mut() else {
+            return Handled::Consumed;
+        };
+        match event {
+            // While the add is on its way, Escape waits for its outcome.
+            Event::Key(key) if key.code == KeyCode::Esc && !field.sending => {
+                s.rule_field = None;
+                s.banner = Some((Role::Muted, "No rule added".to_owned()));
+                Handled::Consumed
+            }
+            Event::Key(key) if key.code == KeyCode::Enter => {
+                if field.sending || field.problem.is_some() {
+                    return Handled::Consumed;
+                }
+                Handled::Emit(Msg::Action(RULE_SUBMIT))
+            }
+            Event::Key(key) if key.code == KeyCode::Tab => {
+                if field.input.value().is_empty()
+                    && !field.sending
+                    && let Some(suggestion) = field.suggestion.clone()
+                {
+                    field.input.set_value(&suggestion);
+                    field.check();
+                }
+                Handled::Consumed
+            }
+            _ => {
+                if !field.sending && field.input.handle(event) {
+                    field.check();
+                }
+                Handled::Consumed
+            }
+        }
+    }
+}
+
+/// The rule field: the input, then what is wrong with it under the token
+/// (or what Enter does), then the hint.
+fn draw_rule_field(surface: &mut Surface<'_, '_>, area: Rect, field: &RuleField) {
+    const LABEL: &str = "New rule: ";
+    let label_w = u16::try_from(LABEL.len()).unwrap_or(0);
+    // Drawn within `area`: `Surface::print` would run over the border.
+    let put = |surface: &mut Surface<'_, '_>, x: u16, y: u16, text: &str, role: Role| {
+        let width = area.right().saturating_sub(x);
+        surface.line(
+            Rect::new(x, y, width, 1),
+            &Line::from_spans([Span::role(text.to_owned(), role)]),
+        );
+    };
+    put(surface, area.x, area.y, LABEL, Role::Accent);
+    let input = Rect::new(
+        area.x + label_w,
+        area.y,
+        area.width.saturating_sub(label_w),
+        1,
+    );
+    field.input.draw(surface, input);
+    let status = area.row(1);
+    let hint = area.row(2);
+    if let Some(why) = &field.refused {
+        surface.line(status, &Line::from_spans(escaped(why, Role::Error)));
+    } else {
+        match &field.problem {
+            Some(RuleProblem::Parse(error)) => {
+                let text = field.input.value();
+                let start = error.span.start.min(text.len());
+                let carets = TextInput::width_of(error.span.slice(text)).max(1);
+                let column = field.input.column_of(input, start).unwrap_or(input.x);
+                let message = format!("{} Not added: {}", "^".repeat(carets), error.kind);
+                put(surface, column, status.y, &message, Role::Error);
+                if let Some(help) = error.kind.help() {
+                    surface.line(
+                        hint,
+                        &Line::from_spans(escaped(&format!("help: {help}"), Role::Muted)),
+                    );
+                    return;
+                }
+            }
+            Some(RuleProblem::Empty) => surface.line(
+                status,
+                &Line::from_spans([Span::role(
+                    "Type a filter; - pauses all in-scope traffic.",
+                    Role::Muted,
+                )]),
+            ),
+            None if field.sending => surface.line(
+                status,
+                &Line::from_spans([Span::role("Adding the rule…", Role::Muted)]),
+            ),
+            None => surface.line(
+                status,
+                &Line::from_spans([Span::role("Valid: Enter adds this rule.", Role::Success)]),
+            ),
+        }
+    }
+    if let Some(suggestion) = field
+        .suggestion
+        .as_ref()
+        .filter(|_| field.input.value().is_empty())
+    {
+        surface.line(
+            hint,
+            &Line::from_spans(escaped(&format!("Tab fills in: {suggestion}"), Role::Muted)),
         );
     }
+}
+
+/// The footer while the rule field is open: its own keys only.
+fn draw_field_footer(surface: &mut Surface<'_, '_>, area: Rect, field: &RuleField) {
+    let mut keys = vec![("Enter", "add rule")];
+    if field.suggestion.is_some() && field.input.value().is_empty() {
+        keys.push(("Tab", "fill in"));
+    }
+    keys.push(("Esc", "cancel"));
+    let mut spans = Vec::new();
+    for (chord, hint) in keys {
+        spans.push(Span::role(chord, Role::Accent));
+        spans.push(Span::role(format!(" {hint}  "), Role::Muted));
+    }
+    surface.line(area, &Line::from_spans(spans));
 }
 
 fn websocket_lines(s: &State, room: usize) -> Vec<Line<'static>> {
@@ -851,7 +1075,7 @@ fn rule_lines(s: &State) -> Vec<Line<'static>> {
     )])];
     if s.rules.is_empty() {
         lines.push(Line::from_spans([Span::role(
-            "  No rule: a adds one from the filter or the selected flow.",
+            "  No rule: a adds one from the filter or the selected flow; A types one.",
             Role::Muted,
         )]));
     }
@@ -880,25 +1104,29 @@ fn status_spans(status: Option<&InterceptStatus>) -> Vec<Span<'static>> {
     let Some(status) = status else {
         return vec![Span::role("Reading the intercept state…", Role::Muted)];
     };
-    let (word, role) = if status.enabled {
-        ("Intercept on", Role::Success)
-    } else {
-        ("Intercept off", Role::Warning)
+    // bn-1xbo: on with no active rule pauses nothing: say it is idle.
+    let idle = status.enabled && status.active_rules == 0;
+    let (word, role) = match (status.enabled, idle) {
+        (true, true) => ("Intercept on, idle", Role::Muted),
+        (true, false) => ("Intercept on", Role::Success),
+        (false, _) => ("Intercept off", Role::Warning),
     };
     let timeout = status.timeout_secs.map_or_else(
         || "paused flows wait for a decision".to_owned(),
         |t| format!("a paused flow waits {t}s, then {}", status.on_timeout),
     );
-    vec![
-        Span::role(word, role),
-        Span::role(
-            format!(
-                " · {} rule(s), {} active · {timeout}",
-                status.rules, status.active_rules
-            ),
-            Role::Muted,
-        ),
-    ]
+    let rules = if idle {
+        format!(
+            " · {} rule(s), none active: nothing pauses · {timeout}",
+            status.rules
+        )
+    } else {
+        format!(
+            " · {} rule(s), {} active · {timeout}",
+            status.rules, status.active_rules
+        )
+    };
+    vec![Span::role(word, role), Span::role(rules, Role::Muted)]
 }
 
 /// The footer: each key and its word; `send` is the editor's forward,
@@ -1322,12 +1550,69 @@ pub fn add_rule(app: &mut App) -> Cmd<Msg> {
     Cmd::None
 }
 
-/// `A`: type a filter using the existing registry command line.
+/// `A`: opens the rule field in the queue overlay (bn-18jx). Tab there puts
+/// in the rule `a` would offer.
 pub fn custom_rule(app: &mut App) -> Cmd<Msg> {
-    super::command_line::on_request(
-        app,
-        super::command_line::Request::Open("intercept rules add ".to_owned()),
-    )
+    if app.overlays().top() != Some(actions::INTERCEPT) {
+        return Cmd::None;
+    }
+    let suggestion = offer(app);
+    let mut s = app.intercept.borrow_mut();
+    if s.rule_field.is_none() {
+        s.rule_field = Some(RuleField::new(suggestion));
+    }
+    Cmd::None
+}
+
+/// [`RULE_SUBMIT`]: Enter in the rule field. Adds the typed rule once, when
+/// the parser takes it; the outcome shows in the queue overlay.
+pub fn submit_rule(app: &mut App) -> Cmd<Msg> {
+    let Some(client) = app.client.clone() else {
+        return Cmd::None;
+    };
+    let mut s = app.intercept.borrow_mut();
+    let inbox = Arc::clone(&s.inbox);
+    let Some(field) = s.rule_field.as_mut() else {
+        return Cmd::None;
+    };
+    if field.sending {
+        return Cmd::None;
+    }
+    let filter = match check_rule(field.input.value()) {
+        Ok(filter) => filter,
+        Err(problem) => {
+            field.problem = Some(problem);
+            return Cmd::None;
+        }
+    };
+    field.sending = true;
+    Cmd::task(move || {
+        let result = call_value(
+            &client,
+            "intercept.rules.add",
+            json!({ "filter": filter.clone() }),
+        );
+        lock(&inbox).push(Arrival::RuleAdded { filter, result });
+        Msg::Action(REFRESH)
+    })
+}
+
+/// The queue overlay's line for an added rule: its number and name, or that
+/// it was there already.
+fn rule_added_line(filter: &str, value: &Value) -> String {
+    let change = value.as_array().and_then(|rows| rows.first());
+    let field = |key: &str| change.and_then(|c| c.get(key));
+    let n = field("n").and_then(Value::as_u64);
+    let name = field("name").and_then(Value::as_str).unwrap_or("");
+    match (field("change").and_then(Value::as_str), n) {
+        (Some("added"), Some(n)) => {
+            format!("Added rule {n} ({name}): flows that match {filter} pause")
+        }
+        (Some(change), Some(n)) if change != "added" => {
+            format!("Rule {n} ({name}) already pauses {filter}: nothing changed")
+        }
+        _ => format!("Added a rule: {filter}"),
+    }
 }
 
 /// [`RULE_CONFIRMED`]: adds the rule the dialog was asked about.
@@ -1615,6 +1900,7 @@ fn take(s: &mut State, arrival: Arrival, follow: &mut Follow) {
                 }
             }
         }
+        Arrival::RuleAdded { filter, result } => rule_added(s, &filter, result, follow),
         Arrival::Loaded { hold, result } => {
             let Some(editor) = s.editor.as_mut().filter(|e| e.hold == hold) else {
                 return;
@@ -1668,6 +1954,36 @@ fn take(s: &mut State, arrival: Arrival, follow: &mut Follow) {
                     follow.poll = true;
                 }
             }
+        }
+    }
+}
+
+/// The rule field's add finished: the outcome goes in the banner; a refusal
+/// stays in the field, its text kept (bn-18jx).
+fn rule_added(
+    s: &mut State,
+    filter: &str,
+    result: Result<Value, CommandError>,
+    follow: &mut Follow,
+) {
+    follow.poll = true;
+    match result {
+        Ok(value) => {
+            let line = rule_added_line(filter, &value);
+            s.rule_field = None;
+            s.banner = Some((Role::Success, line.clone()));
+            follow.toasts.push((Level::Success, line));
+        }
+        Err(e) => {
+            let mut text = format!("Not added ({}): {}", e.reason(), e.message());
+            if let Some(fix) = e.fix() {
+                let _ = write!(text, " - run: {fix}");
+            }
+            if let Some(field) = s.rule_field.as_mut() {
+                field.sending = false;
+                field.refused = Some(text.clone());
+            }
+            s.banner = Some((Role::Error, text));
         }
     }
 }

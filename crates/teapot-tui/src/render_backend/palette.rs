@@ -15,6 +15,7 @@ use ftui_widgets::Widget as _;
 use ftui_widgets::command_palette::{ActionItem, CommandPalette, PaletteAction};
 
 use super::event::{self, Event};
+use super::style::Style;
 use super::surface::{Rect, Surface};
 
 /// One entry of the palette.
@@ -46,6 +47,8 @@ pub const MAX_QUERY: usize = 256;
 #[derive(Debug)]
 pub struct Palette {
     inner: CommandPalette,
+    title: String,
+    rows: usize,
 }
 
 impl Palette {
@@ -53,9 +56,12 @@ impl Palette {
     /// at most `rows` results shown at a time.
     #[must_use]
     pub fn new(title: &str, items: Vec<PaletteItem>, rows: usize) -> Self {
+        // bn-3ahk: the box is placed here and its border is a panel's, so
+        // the palette looks like every other overlay.
         let mut inner = CommandPalette::new()
             .with_title(format!(" {title} "))
-            .with_max_visible(rows.max(1));
+            .with_max_visible(rows.max(1))
+            .with_fill_area(true);
         inner.replace_actions(
             items
                 .into_iter()
@@ -72,7 +78,11 @@ impl Palette {
                 .collect(),
         );
         inner.open();
-        Self { inner }
+        Self {
+            inner,
+            title: title.to_owned(),
+            rows: rows.max(1),
+        }
     }
 
     /// Gives a key or paste event to the palette. `None` while it stays open.
@@ -141,10 +151,25 @@ impl Palette {
     /// a sixth of the way down), with the cursor in the query.
     pub fn draw(&self, surface: &mut Surface<'_, '_>, area: Rect) {
         let area = area.intersection(surface.area());
-        if area.is_empty() {
+        if area.width < 10 || area.height < 5 {
             return;
         }
-        self.inner.render(area.to_ftui(), surface.frame());
+        let width = (area.width * 3 / 5).max(30).min(area.width - 2);
+        let rows = u16::try_from(self.inner.results().count().min(self.rows)).unwrap_or(u16::MAX);
+        let height = rows
+            .saturating_add(3)
+            .max(5)
+            .min(area.height.saturating_sub(2));
+        let palette = Rect::new(
+            area.x + area.width.saturating_sub(width) / 2,
+            area.y + area.height / 6,
+            width,
+            height,
+        );
+        self.inner.render(palette.to_ftui(), surface.frame());
+        // The toolkit draws a rounded border of its own: a panel's replaces
+        // it, leaving the inside as drawn.
+        surface.panel(palette, &self.title, Style::new());
     }
 }
 

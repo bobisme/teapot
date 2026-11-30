@@ -21,4 +21,4 @@
  │ Becomes originated: the scope and the pass check it.                       │
  │ Ctrl+s forward edited  Ctrl+r original  F1 help  Esc close                 │
  └────────────────────────────────────────────────────────────────────────────┘
- q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move
+ Ctrl+x stop  Esc close

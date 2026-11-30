@@ -16,11 +16,68 @@
 //! Owner: bn-12r.
 
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use ftui_render::budget::DegradationLevel;
 use ftui_render::frame::Frame;
 use ftui_widgets::Widget as _;
+use ftui_widgets::borders::{BorderSet, BorderType};
 
 use super::style::{self, Role, Style};
+
+// bn-3ahk: one border for every overlay.
+
+/// The glyphs every panel border is drawn with (bn-3ahk).
+///
+/// One choice per terminal, made at start from its capabilities, never from
+/// the frame budget. A frame the renderer simplifies keeps the same border, so Tour,
+/// Help, Editor, Intercept, Palette and every dialog look alike on one
+/// terminal, and a terminal without box drawing gets ASCII in all of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BorderGlyphs {
+    /// Square Unicode lines (`┌─┐│└┘`).
+    Unicode,
+    /// `+-|`, for a terminal without box drawing (the Linux console,
+    /// `FTUI_GLYPH_MODE=ascii`).
+    Ascii,
+}
+
+static ASCII_BORDERS: AtomicBool = AtomicBool::new(false);
+
+impl BorderGlyphs {
+    /// The choice for this terminal: ASCII when its glyph policy has no
+    /// Unicode line drawing.
+    #[must_use]
+    pub fn detect() -> Self {
+        if ftui_core::glyph_policy::GlyphPolicy::detect().unicode_line_drawing {
+            Self::Unicode
+        } else {
+            Self::Ascii
+        }
+    }
+
+    /// The glyphs panels use from now on (the program sets them once).
+    pub fn set(self) {
+        ASCII_BORDERS.store(self == Self::Ascii, Ordering::Relaxed);
+    }
+
+    /// The glyphs panels use now; Unicode until [`Self::set`] says otherwise.
+    #[must_use]
+    pub fn current() -> Self {
+        if ASCII_BORDERS.load(Ordering::Relaxed) {
+            Self::Ascii
+        } else {
+            Self::Unicode
+        }
+    }
+
+    const fn set_of(self) -> BorderSet {
+        match self {
+            Self::Unicode => BorderSet::SQUARE,
+            Self::Ascii => BorderSet::ASCII,
+        }
+    }
+}
 
 // bn-1upj: the escape set, moved here from `views::flows::body` so the grid
 // and tree adapters (and every view) share it without an adapter depending
@@ -423,17 +480,40 @@ impl<'f, 'p> Surface<'f, 'p> {
     /// Draws a bordered panel with `title` in its top border and returns the
     /// area inside the border (no padding: the caller lays out the inside). Fills the inside with `style`'s background.
     pub fn panel(&mut self, area: Rect, title: &str, style: Style) -> Rect {
+        self.panel_with(area, title, style, BorderGlyphs::current())
+    }
+
+    /// [`Self::panel`] with the given glyphs. The border does not follow the
+    /// frame budget's `SimpleBorders` (bn-3ahk, bn-h515): only the terminal's
+    /// capability picks the glyphs. Stronger budget levels keep the
+    /// toolkit's own behavior.
+    pub(crate) fn panel_with(
+        &mut self,
+        area: Rect,
+        title: &str,
+        style: Style,
+        glyphs: BorderGlyphs,
+    ) -> Rect {
         let area = area.intersection(self.area());
         if area.is_empty() {
             return area;
         }
         let block = ftui_widgets::block::Block::bordered()
+            .border_type(BorderType::Custom(glyphs.set_of()))
             .padding(ftui_core::geometry::Sides::all(0))
             .title(title)
             .border_style(style::to_ftui(Role::Border.style().patch(style)))
             .style(style::to_ftui(style));
         let inner = Rect::from_ftui(block.inner(area.to_ftui()));
+        let level = self.frame.degradation;
+        let lift = level == DegradationLevel::SimpleBorders;
+        if lift {
+            self.frame.set_degradation(DegradationLevel::Full);
+        }
         block.render(area.to_ftui(), self.frame);
+        if lift {
+            self.frame.set_degradation(level);
+        }
         inner
     }
 
@@ -477,6 +557,44 @@ impl std::fmt::Debug for Surface<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// bn-3ahk: a panel's border is the terminal's choice, the same under
+    /// a simplified frame; ASCII only when the terminal has no box drawing.
+    #[test]
+    fn panel_borders_follow_the_terminal_not_the_frame_budget() {
+        use ftui_render::grapheme_pool::GraphemePool;
+
+        let mut pool = GraphemePool::new();
+        let mut hits = HitTable::default();
+        for (glyphs, corners) in [
+            (BorderGlyphs::Unicode, ['┌', '┐', '│', '─']),
+            (BorderGlyphs::Ascii, ['+', '+', '|', '-']),
+        ] {
+            for level in [DegradationLevel::Full, DegradationLevel::SimpleBorders] {
+                let mut frame = Frame::new(14, 6, &mut pool);
+                frame.set_degradation(level);
+                let area = Rect::new(0, 0, 14, 6);
+                let inner = Surface::new(&mut frame, &mut hits).panel_with(
+                    area,
+                    "Help",
+                    Style::new(),
+                    glyphs,
+                );
+                assert_eq!(inner, Rect::new(1, 1, 12, 4));
+                for ((x, y), glyph) in [(0, 0), (13, 0), (0, 1), (1, 5)].into_iter().zip(corners) {
+                    assert_eq!(
+                        frame
+                            .buffer
+                            .get(x, y)
+                            .and_then(|cell| cell.content.as_char()),
+                        Some(glyph),
+                        "{glyphs:?} border at ({x}, {y}) with {level:?}"
+                    );
+                }
+                assert_eq!(frame.degradation, level, "the frame's level is restored");
+            }
+        }
+    }
 
     #[test]
     fn rect_helpers_clip_and_never_underflow() {
