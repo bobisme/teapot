@@ -19,6 +19,6 @@
  │                                                                            │
  │ ── session: default (no session) · destination: use absolute URL ───────── │
  │ A send takes 1 unit and makes a new flow from #1.                          │
- │ Ctrl+s send (1 unit)  Ctrl+d diff  Ctrl+p older  Ctrl+n newer  Ctrl+r orig │
+ │ Ctrl+s send (1 unit)  Ctrl+o focus  F1 help  Ctrl+t session  Esc close     │
  └────────────────────────────────────────────────────────────────────────────┘
  Ctrl+x stop  Esc close

@@ -1021,7 +1021,9 @@ impl Session {
         if let Some(entry) = self.history.get(index) {
             let text = entry.text.clone();
             let line = entry.summary.clone();
-            self.text.set_text(&text);
+            if self.text.text() != text {
+                self.text.set_text(&text);
+            }
             self.shown = Some(index);
             self.response_scroll = 0;
             self.banner = vec![(
@@ -1059,6 +1061,15 @@ impl RequestEditor {
 #[must_use]
 pub fn open_text() -> Option<String> {
     current().map(|s| s.borrow().text.text())
+}
+
+/// The cursor of the open editor as `(line, byte)`.
+#[must_use]
+pub fn open_cursor() -> Option<(usize, usize)> {
+    current().map(|s| {
+        let at = s.borrow().text.cursor();
+        (at.line, at.byte)
+    })
 }
 
 /// The editor's keys as the keymap binds them in the `editor` context, and
@@ -1196,12 +1207,21 @@ impl Modal<Msg> for RequestEditor {
 
         let rule_y = body.y + editor_rows;
         // bn-31vi: the session selector sits in the rule: what a send goes as.
-        let mut rule = vec![Span::role("── session: ", Role::Border)];
+        // bn-2fu7: with a response shown, the rule says where the keys go in
+        // words (the response title says it too), not only by colour.
+        let lead = match (entry.is_some(), s.focus) {
+            (false, _) => "── session: ",
+            (true, Focus::Request) => "── typing · session: ",
+            (true, Focus::Response) => "── reading · session: ",
+        };
+        let mut rule = vec![Span::role(lead, Role::Border)];
         rule.extend(escaped(&s.session_label(), Role::Accent));
-        rule.push(Span::role(
-            " · destination: use absolute URL ",
-            Role::Border,
-        ));
+        // bn-1k0b: the destination hint goes whole or not at all.
+        let tail = " · destination: use absolute URL ";
+        let used: usize = rule.iter().map(Span::width).sum();
+        if used + tail.chars().count() <= usize::from(body.width) {
+            rule.push(Span::role(tail, Role::Border));
+        }
         let used: usize = rule.iter().map(Span::width).sum();
         rule.push(Span::role(
             "─".repeat(usize::from(body.width).saturating_sub(used)),
@@ -1324,19 +1344,45 @@ pub(crate) fn retarget_host(original: &str, text: &str, current: &Destination) -
     result
 }
 
+/// Footer hints dropped first, in order, when the row is too narrow
+/// (bn-1k0b): a key is shown whole or not at all.
+const FOOTER_DROP: [&str; 6] = ["newer", "older", "original", "diff", "help", "focus"];
+
+/// The footer entries that fit in `width`: `(chord, hint)`, `Esc close` last.
+fn footer_entries(s: &Session, width: usize) -> Vec<(String, String)> {
+    let mut entries: Vec<(String, String)> = s
+        .footer
+        .iter()
+        .map(|(chord, hint)| {
+            let hint = if *hint == "send" {
+                format!("send ({UNITS_PER_SEND} unit)")
+            } else {
+                (*hint).to_owned()
+            };
+            (chord.clone(), hint)
+        })
+        .collect();
+    entries.push(("Esc".to_owned(), "close".to_owned()));
+    let total = |e: &[(String, String)]| {
+        e.iter()
+            .map(|(c, h)| c.chars().count() + 1 + h.chars().count() + 2)
+            .sum::<usize>()
+    };
+    for name in FOOTER_DROP {
+        if total(&entries) <= width {
+            break;
+        }
+        entries.retain(|(_, h)| h != name);
+    }
+    entries
+}
+
 fn draw_footer(surface: &mut Surface<'_, '_>, area: Rect, s: &Session) {
     let mut spans = Vec::new();
-    for (chord, hint) in &s.footer {
-        let hint = if *hint == "send" {
-            format!("send ({UNITS_PER_SEND} unit)")
-        } else {
-            (*hint).to_owned()
-        };
-        spans.push(Span::role(chord.clone(), Role::Accent));
+    for (chord, hint) in footer_entries(s, usize::from(area.width)) {
+        spans.push(Span::role(chord, Role::Accent));
         spans.push(Span::role(format!(" {hint}  "), Role::Muted));
     }
-    spans.push(Span::role("Esc", Role::Accent));
-    spans.push(Span::role(" close", Role::Muted));
     surface.line(area, &Line::from_spans(spans));
 }
 
@@ -1353,6 +1399,12 @@ fn draw_response(surface: &mut Surface<'_, '_>, area: Rect, s: &Session, entry: 
     let title = entry
         .flow
         .map_or_else(|| "Response".to_owned(), |id| format!("Response of #{id}"));
+    // bn-2fu7: a text cue for the focus, readable without colour.
+    let title = if s.focus == Focus::Response {
+        format!("▶ {title} (keys here, Ctrl+o: back to the request)")
+    } else {
+        title
+    };
     let head = [
         Span::role(title, focus),
         Span::role(
@@ -1480,8 +1532,12 @@ pub fn send(_app: &mut App) -> Cmd<Msg> {
     s.pending = None;
     let mut text = s.text.text();
     if let (Some(original), Some(destination)) = (&s.original, &s.destination) {
-        text = retarget_host(original, &text, destination);
-        s.text.set_text(&text);
+        let retargeted = retarget_host(original, &text, destination);
+        // bn-2fu7: only a changed text is put back (it resets the cursor).
+        if retargeted != text {
+            s.text.set_text(&retargeted);
+            text = retargeted;
+        }
     }
     s.start_send(text)
 }

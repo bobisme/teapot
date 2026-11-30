@@ -45,4 +45,4 @@ Site map ▸ keys here                                         Method   Flows Bl
                                                                                                │
 
 
- q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  l open  Right open  h close  Left close  Enter open/close  Tab pane  f filter flows  o out of scope  ? help
+ q quit  Ctrl+x stop  ↑↓ move  l open  h close  Enter open/close  Tab pane  f filter flows  o out of scope  p probes  r reread  1 flows  2 scripts  ? help

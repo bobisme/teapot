@@ -21,4 +21,4 @@ seq     payload                  status length    time ms  similar diff      ou�
 x stop · Tab pane · s sort · m matched · o flow · f running · Ctrl-R reread
 
 
- q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  h column  Left column  ? help
+ q quit  Ctrl+x stop  ↑↓ move  h/l column  Tab pane  Enter open  o flow  ? help

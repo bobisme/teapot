@@ -484,6 +484,28 @@ impl MessagePane {
         let mut top = content;
         // bn-17hn: a flow that looks like a login says how to capture it.
         let login = self.login_line(prepared);
+        // bn-1k0b: the command wraps at its spaces, whole, instead of being cut.
+        let login = login.into_iter().flat_map(|line| {
+            let width = usize::from(content.width).max(1);
+            let command: String = line
+                .spans
+                .iter()
+                .skip(1)
+                .map(|s| s.text.to_string())
+                .collect();
+            let prefix = LOGIN_LEAD;
+            let rows = wrap_command(&command, width, prefix.chars().count());
+            rows.into_iter()
+                .enumerate()
+                .map(|(n, row)| {
+                    let lead = if n == 0 { prefix } else { "  " };
+                    Line::from_spans(vec![
+                        Span::role(lead, Role::Accent),
+                        Span::role(row, Role::Muted),
+                    ])
+                })
+                .collect::<Vec<_>>()
+        });
         for line in self.form_line(prepared).into_iter().chain(login) {
             if top.height == 0 {
                 break;
@@ -592,7 +614,7 @@ impl MessagePane {
         }
         let command = prepared.detail.login.as_ref()?;
         Some(Line::from_spans(vec![
-            Span::role("login seen · ", Role::Accent),
+            Span::role(LOGIN_LEAD, Role::Accent),
             Span::role(command.clone(), Role::Muted),
         ]))
     }
@@ -778,6 +800,30 @@ fn to_line(pieces: Pieces) -> Line<'static> {
 
 /// Wraps each line at `width` columns (a wide character that does not fit
 /// starts the next row). The fold point stays on a line's first row.
+/// What the login line starts with.
+const LOGIN_LEAD: &str = "login seen · ";
+
+/// `command` broken at its spaces into rows of `width` columns, the first
+/// row after `lead` columns and the others after two (bn-1k0b: a command
+/// shown whole, not cut).
+fn wrap_command(command: &str, width: usize, lead: usize) -> Vec<String> {
+    let mut rows: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in command.split(' ') {
+        let start = if rows.is_empty() { lead } else { 2 };
+        if !current.is_empty() && start + current.chars().count() + 1 + word.chars().count() > width
+        {
+            rows.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+    rows.push(current);
+    rows
+}
+
 fn wrap(lines: Vec<(Pieces, Option<FoldPoint>)>, width: usize) -> Vec<(Pieces, Option<FoldPoint>)> {
     if width == 0 {
         return lines;
@@ -1079,6 +1125,17 @@ mod tests {
             .collect();
         assert_eq!(texts, ["abcd", "ef界", "界g"]);
         assert_eq!(wrap(vec![(Vec::new(), None)], 4).len(), 1);
+    }
+
+    #[test]
+    fn a_long_capture_command_wraps_at_its_spaces_and_is_not_cut() {
+        let command = "teapot sessions capture flow-4 --from 4 --dry-run";
+        let rows = wrap_command(command, 40, LOGIN_LEAD.chars().count());
+        assert!(rows.len() > 1, "{rows:?}");
+        assert_eq!(rows.join(" "), command);
+        assert!(rows[0].chars().count() + LOGIN_LEAD.chars().count() <= 40);
+        assert!(rows[1..].iter().all(|r| r.chars().count() + 2 <= 40));
+        assert_eq!(wrap_command(command, 120, 13), [command]);
     }
 
     // bn-17hn: a login flow says how to capture it, on the request tab.

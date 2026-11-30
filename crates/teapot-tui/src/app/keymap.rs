@@ -96,6 +96,12 @@ impl fmt::Debug for Keymap {
     }
 }
 
+/// Whether two chords of one hint are shown as one entry: two single keys,
+/// `h/l`.
+fn pairs(a: &str, b: &str) -> bool {
+    a != b && a.chars().count() == 1 && b.chars().count() == 1
+}
+
 /// One key the footer shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FooterKey {
@@ -232,9 +238,26 @@ impl Keymap {
     #[must_use]
     pub fn footer(&self, contexts: &[&str]) -> Vec<FooterKey> {
         let mut seen: Vec<&'static str> = Vec::new();
-        let mut out = Vec::new();
+        let mut out: Vec<FooterKey> = Vec::new();
+        // bn-1zi2: one key per action: an alias (`h` and `Left`) is not shown
+        // twice, and the same hint on two actions (`h` and `l`, both
+        // "column") is one entry: `h/l column`.
+        let mut done: Vec<(&'static str, Option<String>)> = Vec::new();
         for (info, def) in self.footer_order(contexts) {
             let Some(def) = def else { continue };
+            if def.group.is_none() {
+                let once = (def.id, info.context.clone());
+                if done.contains(&once) {
+                    continue;
+                }
+                done.push(once);
+                if let Some(same) = out.iter_mut().find(|k| {
+                    k.hint == def.hint && !def.hint.is_empty() && pairs(&k.chord, &info.chord)
+                }) {
+                    same.chord = format!("{}/{}", same.chord, info.chord);
+                    continue;
+                }
+            }
             // A group is one entry.
             if let Some(group) = def.group {
                 if seen.contains(&group.chord) {

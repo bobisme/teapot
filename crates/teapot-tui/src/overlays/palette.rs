@@ -70,8 +70,41 @@ pub fn items(catalog: &Catalog, app: &App) -> Vec<PaletteItem> {
             category: "key".to_owned(),
         });
     }
-    out.sort_by_key(|item| item.category != "key");
+    order(&mut out);
     out
+}
+
+/// The command groups an empty query lists first, in this order: the ones a
+/// session of testing reaches for most. The rest follow by name.
+const GROUPS: [&str; 8] = [
+    "flows",
+    "scope",
+    "intercept",
+    "scan",
+    "findings",
+    "sessions",
+    "jobs",
+    "script",
+];
+
+/// The empty-query order (bn-1zi2), the order the palette lists before
+/// anything is typed: first the keys of the current view (in the keymap's
+/// order, so the view's own keys lead), then the commands by group
+/// ([`GROUPS`], then the other groups by name), each group by name.
+fn order(items: &mut [PaletteItem]) {
+    let rank = |item: &PaletteItem| {
+        if item.category == "key" {
+            return (0, 0, String::new());
+        }
+        let first = item.title.split(' ').next().unwrap_or_default();
+        let group = GROUPS
+            .iter()
+            .position(|g| *g == first)
+            .unwrap_or(GROUPS.len());
+        (1, group, item.title.clone())
+    };
+    // Stable: the keys keep the keymap's order.
+    items.sort_by_cached_key(rank);
 }
 
 /// `Ctrl-P`: opens the palette.
@@ -128,5 +161,55 @@ impl Modal<Msg> for PaletteOverlay {
 
     fn view(&self, surface: &mut Surface<'_, '_>, screen: Rect) {
         self.palette.draw(surface, screen);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: &str, title: &str, category: &str) -> PaletteItem {
+        PaletteItem {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            description: String::new(),
+            category: category.to_owned(),
+        }
+    }
+
+    /// The empty-query order is deliberate: keys first in the order given,
+    /// then command groups in `GROUPS` order, then other groups by name; each
+    /// group by name, not by how long a title is.
+    #[test]
+    fn the_empty_query_lists_keys_then_command_groups_not_by_title_length() {
+        let mut items = vec![
+            item("c:zz", "zebra list", "cmd"),
+            item("c:scope", "scope list", "cmd"),
+            item("k:long", "A long help text for a key", "key"),
+            item("c:flows-show", "flows show", "cmd"),
+            item("k:a", "Quit", "key"),
+            item("c:flows-list", "flows list", "cmd"),
+            item("c:intercept", "intercept on", "cmd"),
+            item("c:alpha", "alpha run", "cmd"),
+        ];
+        order(&mut items);
+        let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "k:long",
+                "k:a",
+                "c:flows-list",
+                "c:flows-show",
+                "c:scope",
+                "c:intercept",
+                "c:alpha",
+                "c:zz"
+            ]
+        );
+        // And the palette shows exactly that order.
+        let p = Palette::new("Commands", items, ROWS);
+        assert_eq!(p.results().first().map(String::as_str), Some("k:long"));
+        assert_eq!(p.results().get(2).map(String::as_str), Some("c:flows-list"));
     }
 }

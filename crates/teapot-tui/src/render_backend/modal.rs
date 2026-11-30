@@ -196,6 +196,7 @@ pub struct Confirm<M> {
     on_yes: Option<M>,
     on_no: Option<M>,
     yes_focused: bool,
+    also_yes: Option<char>,
 }
 
 impl<M> fmt::Debug for Confirm<M> {
@@ -220,7 +221,15 @@ impl<M> Confirm<M> {
             on_yes: Some(on_yes),
             on_no: None,
             yes_focused: false,
+            also_yes: None,
         }
+    }
+
+    /// A second key that answers yes (`q` on the quit question).
+    #[must_use]
+    pub const fn also_yes(mut self, key: char) -> Self {
+        self.also_yes = Some(key);
+        self
     }
 
     /// Also delivers `on_no` if the answer is no (or Escape).
@@ -258,6 +267,7 @@ impl<M> Confirm<M> {
     fn on_key(&mut self, key: Key) -> Handled<M> {
         match (key.code, key.typed()) {
             (_, Some('y' | 'Y')) => self.answer(true),
+            (_, Some(c)) if self.also_yes == Some(c) => self.answer(true),
             (_, Some('n' | 'N')) | (KeyCode::Esc, _) => self.answer(false),
             (KeyCode::Enter, _) => self.answer(self.yes_focused),
             (KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab, _) => {
@@ -271,13 +281,19 @@ impl<M> Confirm<M> {
 
     /// The key line: what `y`, `n`, Escape and Enter do.
     fn key_hint(&self) -> String {
+        let yes = self
+            .also_yes
+            .map_or_else(|| "y".to_owned(), |c| format!("y or {c}"));
         if self.yes_focused {
             format!(
-                "y or Enter: {}   n or Esc: {}",
+                "{yes} or Enter: {}   n or Esc: {}",
                 self.yes_label, self.no_label
             )
         } else {
-            format!("y: {}   n, Esc or Enter: {}", self.yes_label, self.no_label)
+            format!(
+                "{yes}: {}   n, Esc or Enter: {}",
+                self.yes_label, self.no_label
+            )
         }
     }
 

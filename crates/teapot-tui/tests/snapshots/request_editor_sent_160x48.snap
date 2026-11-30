@@ -24,7 +24,7 @@
  │                                                                                                                                                            │
  │                                                                                                                                                            │
  │                                                                                                                                                            │
- │ ── session: default (no session) · destination: use absolute URL ───────────────────────────────────────────────────────────────────────────────────────── │
+ │ ── typing · session: default (no session) · destination: use absolute URL ──────────────────────────────────────────────────────────────────────────────── │
  │ Sent as #2 · 500 · 120 B · 9 ms · vs #1: status changed, body similarity 0.25                                                                              │
  │ session: none (no session)                                                                                                                                 │
  │ Response of #2  send 1 of 1                                                                                                                                │

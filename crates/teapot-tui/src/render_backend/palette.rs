@@ -49,6 +49,45 @@ pub struct Palette {
     inner: CommandPalette,
     title: String,
     rows: usize,
+    /// The items as given, in the order the empty query lists them.
+    items: Vec<PaletteItem>,
+    /// Whether `inner` holds the titles padded to keep that order.
+    ordered: bool,
+}
+
+/// A character that takes no cell and three bytes.
+const PAD: char = '\u{200b}';
+
+/// The titles with [`PAD`] added so their byte lengths strictly increase in
+/// the order given. The toolkit ranks an empty query by title length alone
+/// (shorter first); this makes the order the caller's (bn-1zi2) without
+/// showing anything.
+fn padded(items: &[PaletteItem]) -> Vec<String> {
+    let mut last = 0usize;
+    items
+        .iter()
+        .map(|i| {
+            let mut len = i.title.len();
+            let mut title = i.title.clone();
+            while len <= last {
+                title.push(PAD);
+                len += PAD.len_utf8();
+            }
+            last = len;
+            title
+        })
+        .collect()
+}
+
+fn action_of(item: &PaletteItem, title: String) -> ActionItem {
+    let mut action = ActionItem::new(item.id.clone(), title);
+    if !item.description.is_empty() {
+        action = action.with_description(item.description.clone());
+    }
+    if !item.category.is_empty() {
+        action = action.with_category(item.category.clone());
+    }
+    action
 }
 
 impl Palette {
@@ -62,27 +101,38 @@ impl Palette {
             .with_title(format!(" {title} "))
             .with_max_visible(rows.max(1))
             .with_fill_area(true);
-        inner.replace_actions(
-            items
-                .into_iter()
-                .map(|i| {
-                    let mut item = ActionItem::new(i.id, i.title);
-                    if !i.description.is_empty() {
-                        item = item.with_description(i.description);
-                    }
-                    if !i.category.is_empty() {
-                        item = item.with_category(i.category);
-                    }
-                    item
-                })
-                .collect(),
-        );
         inner.open();
-        Self {
+        let mut palette = Self {
             inner,
             title: title.to_owned(),
             rows: rows.max(1),
+            items,
+            ordered: false,
+        };
+        palette.sync();
+        palette
+    }
+
+    /// Lists the items in the caller's order while the query is empty, and
+    /// under their own titles once something is typed.
+    fn sync(&mut self) {
+        let ordered = self.inner.query().is_empty();
+        if ordered == self.ordered && self.inner.action_count() == self.items.len() {
+            return;
         }
+        self.ordered = ordered;
+        let titles = if ordered {
+            padded(&self.items)
+        } else {
+            self.items.iter().map(|i| i.title.clone()).collect()
+        };
+        self.inner.replace_actions(
+            self.items
+                .iter()
+                .zip(titles)
+                .map(|(item, title)| action_of(item, title))
+                .collect(),
+        );
     }
 
     /// Gives a key or paste event to the palette. `None` while it stays open.
@@ -93,6 +143,7 @@ impl Palette {
                 query.extend(text.chars().filter(|c| !c.is_control()));
                 let query: String = query.chars().take(MAX_QUERY).collect();
                 self.inner.set_query(query);
+                self.sync();
                 None
             }
             Event::Key(_) => {
@@ -102,7 +153,9 @@ impl Palette {
                     return None;
                 }
                 let raw = event::to_ftui(event)?;
-                match self.inner.handle_event(&raw)? {
+                let answer = self.inner.handle_event(&raw);
+                self.sync();
+                match answer? {
                     PaletteAction::Execute(id) => Some(PaletteChoice::Execute(id)),
                     PaletteAction::Dismiss => Some(PaletteChoice::Dismiss),
                 }
@@ -121,6 +174,7 @@ impl Palette {
     pub fn set_query(&mut self, query: &str) {
         self.inner
             .set_query(query.chars().take(MAX_QUERY).collect::<String>());
+        self.sync();
     }
 
     /// How many items the palette holds.
@@ -197,6 +251,22 @@ mod tests {
             ],
             8,
         )
+    }
+
+    #[test]
+    fn an_empty_query_lists_the_items_in_the_order_given_not_by_title_length() {
+        let items = ["flows replay the whole thing", "scope", "intercept on", "a"];
+        let mut p = Palette::new("Commands", items.iter().map(|t| item(t, t)).collect(), 8);
+        assert_eq!(p.results(), items);
+        // Typing ranks by the query; clearing it brings the order back.
+        for c in "sco".chars() {
+            p.handle(&Event::Key(Key::char(c)));
+        }
+        assert_eq!(p.selected(), Some("scope"));
+        for _ in 0..3 {
+            p.handle(&Event::Key(Key::new(KeyCode::Backspace)));
+        }
+        assert_eq!(p.results(), items);
     }
 
     #[test]

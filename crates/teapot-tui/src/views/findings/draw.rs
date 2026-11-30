@@ -355,7 +355,6 @@ fn muted(surface: &mut Surface<'_, '_>, area: Rect, text: &str, role: Role) {
 
 fn row_text(row: &FindingListRow, width: usize, show_state: bool) -> String {
     let check_column: usize = if width < 70 { 16 } else { 22 };
-    let check_max = if width < 70 { 16 } else { 30 };
     let id = format!("#{}", row.id);
     let mut out = format!(" {} ", fit(&id, if width < 70 { 6 } else { 7 }, None));
     if show_state {
@@ -379,7 +378,13 @@ fn row_text(row: &FindingListRow, width: usize, show_state: bool) -> String {
     let room = width.saturating_sub(used + 2);
     let method = words(&row.method, room.saturating_sub(2).min(8));
     let room = room - Span::raw(method.as_str()).width();
-    let check = words(&row.check, check_max.min(room.saturating_sub(1)));
+    // bn-1k0b: the check id takes the width it needs, leaving the endpoint a
+    // little room, instead of a fixed cap that cut it with space to spare.
+    let endpoint_floor = if width < 70 { 10 } else { 14 };
+    let check_room = room
+        .saturating_sub(1 + endpoint_floor)
+        .max(check_column.min(room.saturating_sub(1)));
+    let check = words(&row.check, check_room);
     let check_width = Span::raw(check.as_str()).width();
     let endpoint = words(&format!("{}{}", row.host, row.path), room - check_width);
     // Align short checks with room to spare. Give that padding to longer endpoints.
@@ -633,5 +638,30 @@ impl App {
     /// Draws the Findings view in `area`.
     pub fn draw_findings(&self, surface: &mut Surface<'_, '_>, area: Rect) {
         self.findings.draw(surface, area);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(check: &str, host: &str) -> FindingListRow {
+        serde_json::from_value(serde_json::json!({
+            "id": 3, "fingerprint": "f", "check": check, "severity": "low",
+            "confidence": "firm", "state": "open", "title": "t", "host": host,
+            "method": "GET", "path": "/", "findings": 1, "point": null, "seen": 1,
+            "group": null, "endpoints": 1, "ids": [3], "last_seen": "2026-11-30T00:00:00Z",
+        }))
+        .expect("a row")
+    }
+
+    /// bn-1k0b: a check id is shown whole when the row has room for it (the
+    /// list is about 44 columns wide on an 80 column screen).
+    #[test]
+    fn a_check_id_is_not_cut_with_room_to_spare() {
+        let text = row_text(&row("headers.csp-missing", "a.io"), 44, false);
+        assert!(text.contains("headers.csp-missing "), "{text}");
+        let wide = row_text(&row("headers.csp-missing", "a.io"), 66, true);
+        assert!(wide.contains("headers.csp-missing "), "{wide}");
     }
 }

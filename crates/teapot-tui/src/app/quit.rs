@@ -8,7 +8,8 @@
 //! - **A TUI that started its engine** first asks the engine what is
 //!   active: flows paused in the intercept queue (`intercept.status`),
 //!   originated work in flight and `teapot browser` sessions (`proxy.status`).
-//!   With nothing active it quits at once and the engine stops. With
+//!   With nothing active it still asks (bn-18hp: quitting stops the proxy it
+//!   started): quit and stop, or stay; a second `q` confirms. With
 //!   something active it shows a confirm dialog that lists it, with two
 //!   answers: **stop everything** (paused flows are forwarded unchanged, the
 //!   engine stops and its work and browsers end with it) or **leave running**
@@ -126,6 +127,8 @@ pub struct Active {
     pub in_flight: u64,
     /// `teapot browser` sessions running.
     pub browsers: u64,
+    /// WebSocket messages paused in the intercept queue.
+    pub ws_paused: u64,
     /// Set when the engine could not be asked: why.
     pub unknown: Option<String>,
     /// The engine could not be reached because it is gone.
@@ -139,6 +142,7 @@ impl Active {
         self.paused == 0
             && self.in_flight == 0
             && self.browsers == 0
+            && self.ws_paused == 0
             && self.unknown.is_none()
             && !self.gone
     }
@@ -157,6 +161,11 @@ impl Active {
             plural(self.paused, "paused flow", "paused flows"),
             plural(self.in_flight, "request in flight", "requests in flight"),
             plural(self.browsers, "browser", "browsers"),
+            plural(
+                self.ws_paused,
+                "paused WebSocket message",
+                "paused WebSocket messages",
+            ),
         ]
         .into_iter()
         .flatten()
@@ -180,6 +189,7 @@ impl Active {
                 .and_then(|h| h.pointer("/browser/listeners"))
                 .and_then(Value::as_array)
                 .map_or(0, |l| l.len() as u64),
+            ws_paused: count(health.and_then(|h| h.get("paused_ws_messages"))),
             unknown: None,
             gone: false,
         }
@@ -281,8 +291,18 @@ pub(super) fn on_active(app: &mut App, active: &Active) -> Cmd<Msg> {
         return quit_gone(app);
     }
     if active.is_empty() {
-        handle.set(Choice::Stop);
-        return Cmd::Msg(Msg::Quit);
+        // bn-18hp: this TUI started the engine, so quitting stops the proxy:
+        // say so, and let a second `q` confirm. Escape stays.
+        app.confirm(
+            Confirm::new(
+                "Quit teapot",
+                "Quitting stops the proxy this session started. Nothing is running now.",
+                Msg::QuitChoice(Choice::Stop),
+            )
+            .labels("Quit and stop", "Stay")
+            .also_yes('q'),
+        );
+        return Cmd::None;
     }
     let message = format!(
         "Active: {}. Stop everything (paused flows are forwarded unchanged), \
@@ -292,7 +312,8 @@ pub(super) fn on_active(app: &mut App, active: &Active) -> Cmd<Msg> {
     app.confirm(
         Confirm::new("Quit teapot", message, Msg::QuitChoice(Choice::Stop))
             .on_no(Msg::QuitChoice(Choice::Leave))
-            .labels("Stop everything", "Leave running"),
+            .labels("Stop everything", "Leave running")
+            .also_yes('q'),
     );
     Cmd::None
 }
@@ -315,6 +336,7 @@ mod tests {
             paused: 2,
             in_flight: 1,
             browsers: 0,
+            ws_paused: 0,
             unknown: None,
             gone: false,
         };

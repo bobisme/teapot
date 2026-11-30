@@ -140,6 +140,68 @@ fn footer_keys_change_with_focus() {
     assert!(footer(&large(&mut sim), LARGE.1).contains("r replay"));
 }
 
+/// bn-1zi2: one key per action in the footer: no `Ctrl+c quit` beside `q quit`,
+/// no `h column` with `Left column`, in any view.
+#[test]
+fn the_footer_has_one_key_per_action() {
+    let keymap = Keymap::defaults(ACTIONS);
+    for context in [
+        "flows", "scripts", "sitemap", "sessions", "findings", "leads", "jobs",
+    ] {
+        let keys = keymap.footer(&[context]);
+        for (n, key) in keys.iter().enumerate() {
+            assert!(
+                !keys[..n]
+                    .iter()
+                    .any(|k| k.action == key.action && k.chord != key.chord),
+                "{context}: {} appears twice: {keys:?}",
+                key.action
+            );
+            assert_ne!(key.chord, "Ctrl+c", "{context}: an alias of q");
+            assert!(
+                !["Left", "Right"].contains(&key.chord.as_str()),
+                "{context}: {} is an alias: {keys:?}",
+                key.chord
+            );
+        }
+    }
+    let jobs: Vec<_> = keymap
+        .footer(&["jobs"])
+        .into_iter()
+        .map(|k| format!("{} {}", k.chord, k.hint))
+        .collect();
+    assert!(jobs.contains(&"h/l column".to_owned()), "{jobs:?}");
+}
+
+/// bn-1zi2: a toast never covers the footer or the last row of the body (a
+/// view's hint line).
+#[test]
+fn a_toast_stops_above_the_last_body_row_and_the_footer() {
+    use teapot_tui::shell::toasts::Level;
+    for (w, h) in [SMALL, LARGE] {
+        let mut sim = app();
+        for n in 0..4 {
+            sim.model_mut().toast(
+                Level::Error,
+                &format!("toast-{n} says something long enough to wrap"),
+            );
+        }
+        let screen = sim.screen(w, h);
+        let text = screen.text();
+        let lines: Vec<&str> = text.lines().collect();
+        let areas =
+            teapot_tui::shell::Areas::of(teapot_tui::render_backend::Rect::new(0, 0, w, h), false);
+        let last_body = usize::from(areas.body.bottom() - 1);
+        assert!(lines.iter().any(|l| l.contains("toast-")), "{text}");
+        for (row, line) in lines.iter().enumerate() {
+            if row >= last_body {
+                assert!(!line.contains("toast-"), "{w}x{h} row {row}: {text}");
+            }
+        }
+        assert!(lines[usize::from(h) - 1].contains("q quit"), "{text}");
+    }
+}
+
 #[test]
 fn a_rebound_key_shows_in_the_footer() {
     let keymap = Keymap::with_user(ACTIONS, "[flows]\nr = \"stop\"\n").expect("valid");

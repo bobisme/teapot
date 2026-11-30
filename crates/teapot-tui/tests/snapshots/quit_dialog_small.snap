@@ -12,7 +12,7 @@
   │ unchanged), or leave the engine running in the background?               │
   │                                                                          │
   │ [ Stop everything ]  [ Leave running ]                                   │
-  │ y: Stop everything   n, Esc or Enter: Leave running                      │
+  │ y or q: Stop everything   n, Esc or Enter: Leave running                 │
   └──────────────────────────────────────────────────────────────────────────┘
                                                │
                                                │
@@ -21,4 +21,4 @@
                                                │
 
 
- q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move
+ q quit  Ctrl+x stop  r replay  f filter  / search  : command  ? help  ↑↓ move

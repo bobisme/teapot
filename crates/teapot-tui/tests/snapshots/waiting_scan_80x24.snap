@@ -17,8 +17,8 @@
     └──────────────────────────────────────────────────────────────────────┘
                                                │
                                                │
-                                               │
                     stopped waiting for a login as alice: no session was stored
+                                               │
 
                                                      0 hidden (noise) · n shows
- q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move
+ q quit  Ctrl+x stop  r replay  f filter  / search  : command  ? help  ↑↓ move

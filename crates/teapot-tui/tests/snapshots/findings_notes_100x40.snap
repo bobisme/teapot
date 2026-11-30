@@ -37,4 +37,4 @@ HIGH · 3 findings
    payload: <script>1</script>
 
  findings: showing all
- q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  Tab pane  BackTab pane  Enter open  d dismiss  ? help
+ q quit  Ctrl+x stop  ↑↓ move  Tab pane  Enter open  d dismiss  f fix  o reopen  v verify  ? help

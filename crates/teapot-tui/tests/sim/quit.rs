@@ -256,13 +256,28 @@ fn stop_everything_is_the_yes_answer() {
 }
 
 #[test]
-fn an_owner_with_nothing_active_quits_at_once() {
+fn an_owner_with_nothing_active_still_asks_and_a_second_q_confirms() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let engine = Running::start(tmp.path());
     let (_attachment, client) = engine.attach();
     let (mut sim, handle) = owner(client);
     sim.key(Key::char('q'));
-    assert!(!sim.is_running(), "no question");
+    assert!(sim.is_running(), "it asks first");
+    let screen = support::small(&mut sim);
+    assert!(
+        screen.contains("stops the proxy this session started"),
+        "{}",
+        screen.text()
+    );
+    assert!(screen.contains("Quit and stop"), "{}", screen.text());
+    assert_eq!(handle.choice(), None);
+    // Escape stays; a second q confirms.
+    sim.key(Key::new(teapot_tui::render_backend::KeyCode::Esc));
+    assert!(sim.is_running());
+    assert_eq!(handle.choice(), None);
+    sim.key(Key::char('q'));
+    sim.key(Key::char('q'));
+    assert!(!sim.is_running());
     assert_eq!(handle.choice(), Some(Choice::Stop));
 }
 

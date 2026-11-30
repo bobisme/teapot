@@ -45,4 +45,4 @@ no diff (Enter says why) · seen in: alice
 Sp public · So seen only as · S! check · D different · N denied · B blocked · K skipped · R reference · . untested · ! surprising
 
  authz compare job 12 ended: the matrix is read again
- q quit  Ctrl+c quit  Ctrl+x stop  ↑↓←→ move  Tab panel  Enter diff  Ctrl+r reread  a compare  s surprising  1 flows  2 scripts  3 sitemap  5 findings  ? help
+ q quit  Ctrl+x stop  ↑↓←→ move  Tab panel  Enter diff  Ctrl+r reread  a compare  s surprising  1 flows  2 scripts  3 sitemap  5 findings  6 leads  ? help

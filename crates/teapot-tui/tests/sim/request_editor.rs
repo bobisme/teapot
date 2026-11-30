@@ -335,6 +335,61 @@ fn a_send_carries_the_edited_text_and_the_response_and_diff_follow() {
     );
 }
 
+/// bn-2fu7: a send keeps the cursor; the focused pane says so in words, and
+/// Ctrl+o back to the request finds the cursor where it was.
+#[test]
+fn a_send_keeps_the_cursor_and_the_focus_is_said_in_words() {
+    let fake = Fake::default();
+    let (mut sim, _feed) = fake_app(&fake);
+    fake.flow(2, detail(2, HEAD, ORDER, 500, "boom"));
+    fake.replay(Ok(replayed(2, 500)));
+    sim.key(Key::char('e'));
+    edit_qty(&mut sim);
+    let cursor = request_editor::open_cursor().expect("open");
+    assert_ne!(cursor, (0, 0));
+    sim.key(ctrl('s'));
+    assert_eq!(request_editor::open_cursor(), Some(cursor), "a send");
+    let text = sim.screen(LARGE.0, LARGE.1).text();
+    assert!(text.contains("typing · session"), "{text}");
+    assert!(!text.contains("▶ Response"), "{text}");
+
+    // Ctrl+o: the keys go to the response, and the screen says so.
+    sim.key(ctrl('o'));
+    let text = sim.screen(LARGE.0, LARGE.1).text();
+    assert!(text.contains("▶ Response of #2"), "{text}");
+    assert!(text.contains("reading · session"), "{text}");
+    let before = request_editor::open_text();
+    sim.type_text("zz");
+    assert_eq!(request_editor::open_text(), before, "typing is not an edit");
+
+    // Back: the same cursor, and typing edits again.
+    sim.key(ctrl('o'));
+    assert_eq!(request_editor::open_cursor(), Some(cursor));
+    let text = sim.screen(LARGE.0, LARGE.1).text();
+    assert!(text.contains("typing · session"), "{text}");
+    sim.type_text("7");
+    assert_ne!(request_editor::open_text(), before);
+}
+
+/// bn-1k0b: at 80 columns the footer shows whole keys, lower-priority ones
+/// dropped first, never one cut in the middle.
+#[test]
+fn the_editor_footer_drops_whole_keys_and_keeps_send_session_and_close() {
+    let fake = Fake::default();
+    let (mut sim, _feed) = fake_app(&fake);
+    sim.key(Key::char('e'));
+    let screen = sim.screen(80, 24);
+    let text = screen.text();
+    let footer = text
+        .lines()
+        .find(|l| l.contains("Ctrl+s send"))
+        .expect("a footer");
+    for kept in ["Ctrl+s send (1 unit)", "Ctrl+t session", "Esc close"] {
+        assert!(footer.contains(kept), "{footer}");
+    }
+    assert!(!footer.contains("Ctrl+n"), "{footer}");
+}
+
 #[test]
 fn an_out_of_scope_refusal_opens_the_scope_dialog_and_escape_sends_nothing() {
     let fake = Fake::default();

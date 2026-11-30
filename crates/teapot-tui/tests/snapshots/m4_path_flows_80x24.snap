@@ -21,4 +21,4 @@
                                                │
  filter: shape:s1-00000000000000000000000000000002                      4 shown
                                                        noise shown · n hides it
- q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move
+ q quit  Ctrl+x stop  r replay  f filter  / search  : command  ? help  ↑↓ move

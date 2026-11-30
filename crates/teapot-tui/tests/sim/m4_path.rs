@@ -1278,13 +1278,13 @@ fn the_sitemap_and_sessions_keys_are_in_help_and_in_the_footer() {
             .collect()
     };
     // (The keys that only show another view go last among the view's own.)
-    assert_eq!(chords(SITEMAP), ["q", "Ctrl+c", "Ctrl+x", "↑↓", "l"]);
-    assert_eq!(chords(SESSIONS), ["q", "Ctrl+c", "Ctrl+x", "↑↓←→", "Tab"]);
+    assert_eq!(chords(SITEMAP), ["q", "Ctrl+x", "↑↓", "l", "h"]);
+    assert_eq!(chords(SESSIONS), ["q", "Ctrl+x", "↑↓←→", "Tab", "BackTab"]);
     // Flows, whose first keys come before the second global block, keeps
     // table order.
     assert_eq!(
         chords(teapot_tui::app::actions::FLOWS),
-        ["q", "Ctrl+c", "Ctrl+x", "r", "f"]
+        ["q", "Ctrl+x", "r", "f", "/"]
     );
     let mut r = rig();
     for (view_key, context, small, large) in [

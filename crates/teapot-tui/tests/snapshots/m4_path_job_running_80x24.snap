@@ -21,4 +21,4 @@ Enter: diff #57 and #59 · status 200 · 131 bytes · at 2026-11-21T10:05:00Z ·
 Sp public · So seen only as · S! check · D different · N denied · B blocked · K…
 
  authz compare started as job 12: 4 flows, 8 requests; the matrix is read again
- q quit  Ctrl+c quit  Ctrl+x stop  ↑↓←→ move  Tab panel  Enter diff  ? help
+ q quit  Ctrl+x stop  ↑↓←→ move  Tab panel  Enter diff  Ctrl+r reread  ? help

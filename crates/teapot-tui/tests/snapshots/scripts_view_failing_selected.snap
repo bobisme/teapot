@@ -45,4 +45,4 @@
 
 
 
- q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  r reload  t trust  1 flows  3 sitemap  4 sessions  5 findings  6 leads  7 jobs  : command  Ctrl+p palette  ? help
+ q quit  Ctrl+x stop  ↑↓ move  r reload  t trust  1 flows  3 sitemap  4 sessions  5 findings  6 leads  7/B jobs  : command  Ctrl+p palette  ? help  L log

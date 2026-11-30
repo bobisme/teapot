@@ -45,4 +45,4 @@
 Enter follow-up to : · d dismiss · o flow · s state · t tested
 
 
- q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  Enter follow up  o flow  d dismiss  s state  t tested  Ctrl+r reread  1 flows  2 scripts  3 sitemap  ? help
+ q quit  Ctrl+x stop  ↑↓ move  Enter follow up  o flow  d dismiss  s state  t tested  Ctrl+r reread  1 flows  2 scripts  3 sitemap  4 sessions  ? help

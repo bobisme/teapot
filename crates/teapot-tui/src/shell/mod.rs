@@ -426,8 +426,11 @@ impl Shell {
 
     /// Draws the toasts over the bottom right of `body`.
     pub fn draw_toasts(&self, surface: &mut Surface<'_, '_>, body: Rect) {
-        let area = Rect::new(body.x, body.y, body.width, body.height.min(TOAST_ROWS));
-        let area = Rect::new(area.x, body.bottom() - area.height, area.width, area.height);
+        // bn-1zi2: the body's last row is where a view puts its hint line, so
+        // a toast stops above it (a body too short for that keeps the row).
+        let floor = body.bottom() - u16::from(body.height > TOAST_ROWS);
+        let height = body.height.min(TOAST_ROWS).min(floor - body.y);
+        let area = Rect::new(body.x, floor - height, body.width, height);
         // Two columns of padding; the lines are wrapped to what is left.
         let inner = usize::from(TOAST_WIDTH.min(area.width)).saturating_sub(2);
         let items: Vec<(Role, Vec<String>)> = self

@@ -253,6 +253,25 @@ fn project_id(w: &World, project: &Path) -> String {
 /// in its process): waits until its engine loaded the scripts (`loaded`
 /// appears), stops it with `proxy stop`, and waits for the TUI to exit.
 /// False without a `script` program.
+/// bn-18hp: quitting an owned engine asks; waits for the question on the
+/// pty screen and answers `y` (quit and stop).
+fn confirm_quit(
+    child: &mut std::process::Child,
+    screen: &std::sync::Mutex<String>,
+    stdin: &mut std::process::ChildStdin,
+    began: Instant,
+) {
+    while !screen.lock().expect("lock").contains("Quit and stop") {
+        if began.elapsed() > GUARD {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the TUI did not ask before quitting");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let _ = stdin.write_all(b"y").and_then(|()| stdin.flush());
+}
+
 fn tui_starts_and_stops(w: &World, project: &Path, loaded: &Path) -> bool {
     let Some(script) = ["/usr/bin/script", "/bin/script"]
         .into_iter()
@@ -340,6 +359,7 @@ fn tui_starts_and_stops(w: &World, project: &Path, loaded: &Path) -> bool {
     let mut stdin = child.stdin.take().expect("stdin");
     let began = Instant::now();
     let _ = stdin.write_all(b"q").and_then(|()| stdin.flush());
+    confirm_quit(&mut child, &screen, &mut stdin, began);
     while child.try_wait().expect("wait").is_none() {
         if began.elapsed() > GUARD {
             let _ = w

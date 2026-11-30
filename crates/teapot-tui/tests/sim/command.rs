@@ -40,6 +40,31 @@ fn run_line(sim: &mut Simulator<App>, line: &str) {
 
 // ---- the palette ------------------------------------------------------------------
 
+/// bn-1zi2: an empty query lists the view's keys first and then the command
+/// groups in a fixed order, not the toolkit's shortest-title-first.
+#[test]
+fn the_palette_with_an_empty_query_is_in_a_deliberate_order() {
+    let mut sim = Simulator::new(App::new(LogBuffer::default()));
+    sim.key(Key::ctrl('p'));
+    let screen = small(&mut sim);
+    let text = screen.text();
+    assert!(!text.contains('\u{200b}'), "{text}");
+    let rows: Vec<&str> = text.lines().filter(|l| l.contains("] ")).collect();
+    assert!(rows.len() >= 8, "{text}");
+    // The keys lead; no command row comes before the last key row.
+    let first_cmd = rows.iter().position(|r| r.contains("[cmd]"));
+    let last_key = rows.iter().rposition(|r| r.contains("[key]"));
+    if let (Some(cmd), Some(key)) = (first_cmd, last_key) {
+        assert!(key < cmd, "{text}");
+    }
+    // Not sorted by title length.
+    let widths: Vec<usize> = rows.iter().map(|r| r.trim_end().chars().count()).collect();
+    assert!(
+        widths.windows(2).any(|w| w[0] > w[1]) || rows.iter().all(|r| r.contains("[key]")),
+        "{text}"
+    );
+}
+
 #[test]
 fn the_palette_lists_every_registry_command_and_the_built_actions() {
     let registered: BTreeSet<String> = teapot_api::commands::ALL

@@ -351,6 +351,8 @@ fn attached_pass_starts_an_owned_engine_through_playpen() {
     }
 
     tui.send(b"q");
+    tui.wait_for("Quit and stop");
+    tui.send(b"y");
     assert_eq!(tui.exit_code(), Some(0));
     assert!(!alive(&world), "quitting the owner stopped its engine");
     no_leftovers(&world);
@@ -371,6 +373,8 @@ fn no_enforce_keeps_the_tui_engine_outside_playpen() {
     assert_eq!(status["proxy"]["engine"]["enforced"], false);
     assert!(!trace_file.exists(), "opt-out must not launch playpen");
     tui.send(b"q");
+    tui.wait_for("Quit and stop");
+    tui.send(b"y");
     assert_eq!(tui.exit_code(), Some(0));
     no_leftovers(&world);
 }
@@ -493,6 +497,8 @@ fn owner_quit_reports_a_failed_wrapper_and_its_diagnostics() {
     let mut tui = world.open_tui_with(None, Some(&playpen));
     tui.wait_for("(enforced)");
     tui.send(b"q");
+    tui.wait_for("Quit and stop");
+    tui.send(b"y");
     assert_eq!(tui.exit_code(), Some(2));
     tui.wait_for("background engine launcher exited");
     tui.wait_for("fixture wrapper diagnostics");
@@ -967,6 +973,8 @@ fn a_key_typed_after_the_first_frame_is_acted_on() {
     let mut tui = world.open_tui();
     tui.wait_for("quit");
     tui.send(b"q");
+    tui.wait_for("Quit and stop");
+    tui.send(b"y");
     assert_eq!(tui.exit_code(), Some(0), "q after the first frame was lost");
     tui.wait_for("\x1b[?1049l");
     no_leftovers(&world);
@@ -1194,6 +1202,8 @@ fn stop_forwards_a_paused_websocket_message_without_waiting_for_the_open_upgrade
     }
 
     tui.send(b"q");
+    tui.wait_for("Stop everything");
+    tui.send(b"y");
     let delivered = delivered_rx.recv_timeout(GUARD).unwrap_or_else(|error| {
         panic!(
             "message was not forwarded ({error}); engine log:\n{}",

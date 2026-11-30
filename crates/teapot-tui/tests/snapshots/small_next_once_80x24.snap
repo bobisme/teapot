@@ -16,9 +16,9 @@
   │     teapot flows show 198                                                │
   │ Enter :flows show 198  Esc close  Up/Down scroll                         │
   └──────────────────────────────────────────────────────────────────────────┘
-   requests.send: the outcome is unknown: the connection closed; the server may
    have acted on the request, so it was not sent again (flow 198, 106 bytes
    written, state interrupted)
+                                               │
 
  requests.send: the outcome is unknown: the connection closed; the server may ha
- q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move
+ q quit  Ctrl+x stop  r replay  f filter  / search  : command  ? help  ↑↓ move

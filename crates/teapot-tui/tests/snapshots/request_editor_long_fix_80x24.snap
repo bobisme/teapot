@@ -19,6 +19,6 @@
  │ Fix: teapot scope add                                                      │
  │ https://customer-onboarding-and-configuration-uploader.us-west-2.enterpris │
  │ e-regional-staging.example.test:8443 --path '/v1/orders/*'                 │
- │ Ctrl+s send (1 unit)  Ctrl+d diff  Ctrl+p older  Ctrl+n newer  Ctrl+r orig │
+ │ Ctrl+s send (1 unit)  Ctrl+o focus  F1 help  Ctrl+t session  Esc close     │
  └────────────────────────────────────────────────────────────────────────────┘
  Ctrl+x stop  Esc close

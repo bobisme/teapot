@@ -21,4 +21,4 @@ HIGH · 3 findings
  found as session alice
 
  findings: showing all
- q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  Tab pane  BackTab pane  ? help
+ q quit  Ctrl+x stop  ↑↓ move  Tab pane  Enter open  d dismiss  f fix  ? help

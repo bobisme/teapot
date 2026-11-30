@@ -21,4 +21,4 @@ no diff (Enter says why) · seen in: alice
 Sp public · So seen only as · S! check · D different · N denied · B blocked · K…
 
  authz compare: counted; nothing is sent before the yes
- q quit  Ctrl+c quit  Ctrl+x stop  ↑↓←→ move  Tab panel  Enter diff  ? help
+ q quit  Ctrl+x stop  ↑↓←→ move  Tab panel  Enter diff  Ctrl+r reread  ? help

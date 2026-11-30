@@ -21,4 +21,4 @@
 * project default · c check · u use · R resume · Enter details · Ctrl+r reread
 
  authz compare: nothing to send: 9 flows matched, 8 without a reference session,
- q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  Tab panel  Enter details  ? help
+ q quit  Ctrl+x stop  ↑↓ move  Tab panel  Enter details  c check  u use  ? help

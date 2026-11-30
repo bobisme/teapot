@@ -21,4 +21,4 @@ on 3 flows; they run when an engine starts. Fix: teapot proxy start
 Enter follow-up to : · d dismiss · o flow · s state · t tested
 
  leads: showing open
- q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  Enter follow up  o flow  ? help
+ q quit  Ctrl+x stop  ↑↓ move  Enter follow up  o flow  d dismiss  ? help
