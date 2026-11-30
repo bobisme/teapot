@@ -942,9 +942,11 @@ fn finish(
             .map(crate::checks::authz::Skipped::advice),
     );
     let skipped_method = plan.skipped_for_method();
+    let method_endpoints = plan.skipped_method_endpoints;
     let methods = MethodSkips {
         points: skipped_method,
-        command: (skipped_method > 0)
+        endpoints: method_endpoints,
+        command: (skipped_method > 0 || method_endpoints > 0)
             .then(|| methods_command(args))
             .flatten(),
     };
@@ -1106,11 +1108,21 @@ fn method_advice(report: &ScanReport) -> Option<Advice> {
         Advice::new(
             AdviceLevel::Info,
             "methods-skipped",
-            format!(
-                "{} point(s) of endpoints that are not GET or HEAD were not tested; `{command}` \
-                 includes them (state-changing requests are repeated)",
-                report.methods.points
-            ),
+            if report.methods.endpoints > 0 {
+                format!(
+                    "{} endpoint(s) were skipped because their method is not GET or HEAD ({} \
+                     point(s) not tested); `{command}` includes them (state-changing requests \
+                     are repeated)",
+                    report.methods.endpoints, report.methods.points
+                )
+            } else {
+                // A report stored before endpoints were counted.
+                format!(
+                    "{} point(s) of endpoints that are not GET or HEAD were not tested; \
+                     `{command}` includes them (state-changing requests are repeated)",
+                    report.methods.points
+                )
+            },
         )
     })
 }

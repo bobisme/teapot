@@ -13,6 +13,7 @@ fn slot(id: i64, template: &str) -> Slot {
         shape_key: format!("s1-{id:032x}"),
         template: template.to_owned(),
         method: "GET".to_owned(),
+        probe: false,
     }
 }
 

@@ -24,6 +24,7 @@ expression: redacted
     "follower": null,
     "hidden_hosts": 1,
     "hidden_nodes": 2,
+    "hidden_probes": 0,
     "hosts": 2,
     "map": "current: every flow up to 0 is folded",
     "more": 0,

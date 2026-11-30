@@ -64,6 +64,11 @@ expression: pretty(schema)
             "description": "Show the hosts judged out of scope too.",
             "type": "boolean"
           },
+          "include_probes": {
+            "default": false,
+            "description": "Show the probe nodes too: the endpoints that only scan and fuzz\nrequests reached and that got no answer below 400.",
+            "type": "boolean"
+          },
           "limit": {
             "default": 50,
             "description": "Most rows of the reply (host, directory, fold and node rows), 1 to\n10000.",
@@ -495,6 +500,13 @@ expression: pretty(schema)
           },
           "hidden_nodes": {
             "description": "Nodes of those hosts.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "hidden_probes": {
+            "default": 0,
+            "description": "Probe nodes left out (shown with `--include-probes`): endpoints that\nonly scan and fuzz requests reached and that got no answer below 400.\nCounted in the hosts shown, under `--path` and `--depth`.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"

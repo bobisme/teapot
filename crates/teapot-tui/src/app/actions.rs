@@ -751,6 +751,10 @@ pub const ACTIONS: &[ActionDef] = &[
     .keys(&[(SITEMAP, "o")])
     .hint("out of scope")
     .help("Show or hide the hosts judged out of scope"),
+    ActionDef::ui("sitemap.probes", crate::views::sitemap::toggle_probes)
+        .keys(&[(SITEMAP, "p")])
+        .hint("probes")
+        .help("Show or hide the endpoints only scan and fuzz probes reached, with no answer below 400"),
     ActionDef::ui("sitemap.reread", crate::views::sitemap::refresh_now)
         .keys(&[(SITEMAP, "r")])
         .hint("reread")

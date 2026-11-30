@@ -780,6 +780,12 @@ pub struct ScanPlan {
     pub skipped: Vec<Skip>,
     /// Skips by reason: exact, also past the listed ones.
     pub skipped_counts: BTreeMap<SkipReason, u64>,
+    /// Endpoints left out whole for their method (not GET or HEAD under
+    /// `--methods get`), with or without points. Not part of the plan's
+    /// JSON: the scan's report carries it (`methods.endpoints`).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub skipped_method_endpoints: u64,
     /// The estimate.
     pub estimate: Estimate,
 }
@@ -983,6 +989,7 @@ struct Builder<'a> {
     work: usize,
     skipped: Vec<Skip>,
     counts: BTreeMap<SkipReason, u64>,
+    method_endpoints: u64,
 }
 
 impl<'a> Builder<'a> {
@@ -1000,6 +1007,7 @@ impl<'a> Builder<'a> {
             work: 0,
             skipped: Vec::new(),
             counts: BTreeMap::new(),
+            method_endpoints: 0,
         }
     }
 
@@ -1059,6 +1067,7 @@ impl<'a> Builder<'a> {
             endpoints,
             skipped: self.skipped,
             skipped_counts: self.counts,
+            skipped_method_endpoints: self.method_endpoints,
             estimate,
         }
     }
@@ -1068,6 +1077,7 @@ impl<'a> Builder<'a> {
         let meta = &flow.meta;
         let shape = &meta.shape;
         if self.methods == Methods::Get && !safe(shape.method()) {
+            self.method_endpoints += 1;
             for point in &flow.extraction.points {
                 let mut skip = skip_of(shape, SkipReason::Method);
                 skip.point = Some(point.id.clone());

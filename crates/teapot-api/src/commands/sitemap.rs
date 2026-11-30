@@ -47,6 +47,17 @@
 //! shows only the hosts judged in scope. With no scope entries every host
 //! is shown with scope `unknown`.
 //!
+//! # Probes
+//!
+//! A scan or a fuzz job sends injected paths (`/..%2F..%2Fetc%2Fpasswd`),
+//! and each new path is a node of the map. By default the view leaves out
+//! the probe nodes: those that only scan and fuzz requests reached and that
+//! got no answer below 400 (a 4xx or 5xx, or none), so they found nothing.
+//! It counts them in `hidden_probes` and says how to show them
+//! (`--include-probes`). A node that the proxy, the crawler or a replay
+//! reached, or where a probe got a 1xx to 3xx answer, is always shown. The
+//! flows stay in the store and in `flows list`.
+//!
 //! # Credentials
 //!
 //! A node holds no parameter values, so the command shows none (`params
@@ -130,6 +141,10 @@ pub struct SitemapShowArgs {
     /// Show the hosts judged out of scope too.
     #[serde(default)]
     pub include_out_of_scope: bool,
+    /// Show the probe nodes too: the endpoints that only scan and fuzz
+    /// requests reached and that got no answer below 400.
+    #[serde(default)]
+    pub include_probes: bool,
     /// Wait up to five seconds for the running engine's map to fold the flows already stored.
     #[serde(default)]
     pub wait: bool,
@@ -159,6 +174,7 @@ impl Default for SitemapShowArgs {
             all: false,
             in_scope: false,
             include_out_of_scope: false,
+            include_probes: false,
             wait: false,
             fields: Vec::new(),
         }
@@ -242,6 +258,11 @@ pub struct SitemapShown {
     pub hidden_hosts: u64,
     /// Nodes of those hosts.
     pub hidden_nodes: u64,
+    /// Probe nodes left out (shown with `--include-probes`): endpoints that
+    /// only scan and fuzz requests reached and that got no answer below 400.
+    /// Counted in the hosts shown, under `--path` and `--depth`.
+    #[serde(default)]
+    pub hidden_probes: u64,
     /// Nodes the view holds: the shown hosts' nodes that pass `--path`,
     /// `--filter` and `--depth`.
     pub nodes: u64,
@@ -290,7 +311,10 @@ impl Command for SitemapShow {
          `/users/bob`) shows the first ones and one line that says how many more \
          there are and how to show them, and `--depth` cuts deep paths. With scope \
          entries, hosts judged out of scope are hidden and counted (`--include-out-of-scope` \
-         shows them); a host never judged is `unknown`. `--filter` keeps the nodes that \
+         shows them); a host never judged is `unknown`. Endpoints that only scan and fuzz \
+         requests reached and that got no answer below 400 (probe paths that found \
+         nothing) are hidden and counted (`--include-probes` shows them); their flows \
+         are kept. `--filter` keeps the nodes that \
          have a flow matching a flow filter. A node holds no parameter values; `params \
          list` has those. Hosts, paths and names come from the target and are escaped. \
          With a running engine the answer says how far behind the map is; without one \

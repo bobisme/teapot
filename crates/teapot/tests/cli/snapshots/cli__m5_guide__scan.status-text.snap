@@ -18,7 +18,7 @@ blocked            0
 refused_by_reason  -
 blocked_hosts      -
 units              498
-methods            command=-, points=0
+methods            command=-, endpoints=0, points=0
 findings           by_severity=(critical=0, high=1, info=0, low=0, medium=1), ids=(1; 2), new=2, reported=2
 passive            -
 started            <time>

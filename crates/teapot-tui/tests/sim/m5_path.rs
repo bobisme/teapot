@@ -263,6 +263,7 @@ fn scan_report(job: Option<u64>, methods_all: bool) -> ScanReport {
         methods: MethodSkips {
             points: if methods_all { 0 } else { 17 },
             command: (!methods_all).then(|| "teapot scan start 41 --methods all --yes".to_owned()),
+            ..MethodSkips::default()
         },
         findings: ScanFindings::default(),
         passive: None,

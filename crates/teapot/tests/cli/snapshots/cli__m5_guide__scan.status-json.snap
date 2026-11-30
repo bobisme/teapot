@@ -58,6 +58,7 @@ expression: body
     "job": "<job-1>",
     "methods": {
       "command": null,
+      "endpoints": 0,
       "points": 0
     },
     "passive": null,

@@ -18,6 +18,7 @@
 //! | Tab | move the keys between the tree and the flows pane |
 //! | `f` | show Flows filtered to the endpoint: `shape:<key>` |
 //! | `o` | show or hide the hosts judged out of scope |
+//! | `p` | show or hide the scan and fuzz probe endpoints that found nothing |
 //! | `r` | read the site map again |
 //!
 //! Mouse: a click selects a row, a click on `▸`/`▾` opens or closes it, the
@@ -58,6 +59,11 @@
 //! endpoints are shown, how many out-of-scope hosts are hidden, and whether
 //! the map is behind the captured flows (the result's backlog and follower
 //! state), in words.
+//!
+//! **Probes.** The engine also leaves out, by default, the endpoints that
+//! only scan and fuzz requests reached and that got no answer below 400
+//! (injected paths that found nothing); the first line says how many and
+//! that `p` shows them (`--include-probes`).
 //!
 //! Everything from the map is target text (hosts, path segments, operation
 //! names): drawn through the tree adapter's fitter, escaped and cut to the
@@ -405,6 +411,7 @@ struct Summary {
     nodes: u64,
     hidden_hosts: u64,
     hidden_nodes: u64,
+    hidden_probes: u64,
     backlog: u64,
     follower: Option<String>,
 }
@@ -448,6 +455,8 @@ pub struct SitemapView {
     problem: Option<String>,
     read: bool,
     include_out: bool,
+    /// Ask with `--include-probes` (`p`).
+    include_probes: bool,
     /// Branches opened by the person, and whether they show every child.
     open: BTreeMap<BranchKey, bool>,
     /// Hosts the person closed (the first read opens hosts).
@@ -503,6 +512,7 @@ impl Default for SitemapView {
             problem: None,
             read: false,
             include_out: false,
+            include_probes: false,
             open: BTreeMap::new(),
             closed_hosts: BTreeSet::new(),
             load: Loading::default(),
@@ -741,6 +751,7 @@ impl SitemapView {
             nodes: root.nodes,
             hidden_hosts: root.hidden_hosts,
             hidden_nodes: root.hidden_nodes,
+            hidden_probes: root.hidden_probes,
             backlog: root.backlog,
             follower: root.follower.clone(),
         });
@@ -883,11 +894,12 @@ fn from_root(root: &SitemapShown, closed: &BTreeSet<String>) -> Vec<Item> {
     items
 }
 
-fn root_args(include_out: bool) -> SitemapShowArgs {
+fn root_args(include_out: bool, include_probes: bool) -> SitemapShowArgs {
     SitemapShowArgs {
         depth: Some(1),
         limit: ROOT_LIMIT,
         include_out_of_scope: include_out,
+        include_probes,
         ..SitemapShowArgs::default()
     }
 }
@@ -898,7 +910,12 @@ fn above(path: &str) -> u32 {
     segments(path).saturating_add(1)
 }
 
-fn branch_args(key: &BranchKey, all: bool, include_out: bool) -> SitemapShowArgs {
+fn branch_args(
+    key: &BranchKey,
+    all: bool,
+    include_out: bool,
+    include_probes: bool,
+) -> SitemapShowArgs {
     let path = (key.path != "/").then(|| key.path.clone());
     SitemapShowArgs {
         host: Some(bare_host(&key.host)),
@@ -910,6 +927,7 @@ fn branch_args(key: &BranchKey, all: bool, include_out: bool) -> SitemapShowArgs
         limit: EXPAND_LIMIT.saturating_add(above(&key.path)),
         all,
         include_out_of_scope: include_out,
+        include_probes,
         ..SitemapShowArgs::default()
     }
 }
@@ -1003,9 +1021,9 @@ fn refresh(app: &mut App) -> Cmd<Msg> {
     }
     sm.load.stale = false;
     sm.load.since = Duration::ZERO;
-    let mut asks = vec![(None, root_args(sm.include_out))];
+    let mut asks = vec![(None, root_args(sm.include_out, sm.include_probes))];
     for (key, all) in sm.open_in_order() {
-        let args = branch_args(&key, all, sm.include_out);
+        let args = branch_args(&key, all, sm.include_out, sm.include_probes);
         asks.push((Some(key), args));
     }
     // The pane's flows may have changed too: read them on the next tick.
@@ -1032,7 +1050,7 @@ fn load_branch(app: &mut App, key: BranchKey) -> Cmd<Msg> {
         return Cmd::None;
     }
     let all = sm.open.get(&key).copied().unwrap_or(false);
-    let args = branch_args(&key, all, sm.include_out);
+    let args = branch_args(&key, all, sm.include_out, sm.include_probes);
     spawn(app, vec![(Some(key), args)])
 }
 
@@ -1471,6 +1489,12 @@ pub fn toggle_out_of_scope(app: &mut App) -> Cmd<Msg> {
     refresh_now(app)
 }
 
+/// `p`: shows or hides the scan and fuzz probe endpoints that found nothing.
+pub fn toggle_probes(app: &mut App) -> Cmd<Msg> {
+    app.sitemap.include_probes = !app.sitemap.include_probes;
+    refresh_now(app)
+}
+
 /// `r`: reads the map again now.
 pub fn refresh_now(app: &mut App) -> Cmd<Msg> {
     let sm = &mut app.sitemap;
@@ -1586,6 +1610,19 @@ impl SitemapView {
         };
         if let Some(scope) = scope {
             parts.push((scope, Role::Muted));
+        }
+        let probes = match (self.include_probes, s.hidden_probes > 0, short) {
+            (true, _, false) => Some(" · scan/fuzz probes shown (p hides them)".to_owned()),
+            (true, _, true) => Some(" · probes shown (p)".to_owned()),
+            (false, true, false) => Some(format!(
+                " · {} hidden (p shows them)",
+                plural(s.hidden_probes, "scan/fuzz probe", "scan/fuzz probes")
+            )),
+            (false, true, true) => Some(format!(" · {} probes hidden (p)", s.hidden_probes)),
+            (false, false, _) => None,
+        };
+        if let Some(probes) = probes {
+            parts.push((probes, Role::Muted));
         }
         let (fresh, role) = freshness(s.backlog, s.follower.as_deref(), short);
         parts.push((format!(" · {fresh}"), role));
@@ -1763,7 +1800,7 @@ mod tests {
             host: "https://shop.test:8443".to_owned(),
             path: "/api/v1".to_owned(),
         };
-        let args = branch_args(&key, true, false);
+        let args = branch_args(&key, true, false, false);
         assert_eq!(args.host.as_deref(), Some("shop.test"));
         assert_eq!(args.path.as_deref(), Some("/api/v1"));
         assert_eq!(args.depth, Some(3));
@@ -1774,7 +1811,7 @@ mod tests {
             host: "https://shop.test".to_owned(),
             path: "/".to_owned(),
         };
-        let args = branch_args(&host, false, true);
+        let args = branch_args(&host, false, true, false);
         assert_eq!((args.path, args.depth), (None, Some(1)));
         assert!(args.include_out_of_scope);
     }

@@ -115,6 +115,12 @@ pub trait Engines {
     ) -> Result<Option<Box<dyn Backend>>, CommandError> {
         self.connect(project)
     }
+
+    /// bn-2boh: engines a thread can open its own connection with (the
+    /// progress of `scan start --wait`); `None` when there are none.
+    fn detached(&self) -> Option<SocketEngines> {
+        None
+    }
 }
 
 /// How long the script-command listing waits for the engine at each step:
@@ -184,6 +190,10 @@ impl SocketEngines {
 impl Engines for SocketEngines {
     fn connect(&self, project: Option<&Path>) -> Result<Option<Box<dyn Backend>>, CommandError> {
         self.connect_with(project, &DiscoveryConfig::default())
+    }
+
+    fn detached(&self) -> Option<SocketEngines> {
+        Some(self.clone())
     }
 
     fn connect_for_listing(

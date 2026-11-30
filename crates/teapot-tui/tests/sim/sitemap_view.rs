@@ -67,6 +67,7 @@ struct N {
     blocked: u32,
     statuses: &'static str,
     content_types: String,
+    origins: &'static str,
     in_scope: Option<u8>,
 }
 
@@ -83,6 +84,7 @@ fn n(host: &str, method: &'static str, template: &str) -> N {
         blocked: 0,
         statuses: r#"{"200":1}"#,
         content_types: r#"["text/html"]"#.to_owned(),
+        origins: r#"["proxy"]"#,
         in_scope: Some(1),
     }
 }
@@ -110,7 +112,7 @@ fn insert_sql(sql: &mut String, i: usize, node: &N) {
         "INSERT INTO sitemap_nodes (shape_key, scheme, host, port, method, template, operation, \
          first_at, last_at, count, refused, blocked, statuses, content_types, origins, sessions, \
          in_scope) VALUES ({}, {}, {}, {}, {}, {}, {operation}, 1763719200000000000, \
-         1763722800000000000, {}, {}, {}, {}, {}, '[\"proxy\"]', '[]', {scope});",
+         1763722800000000000, {}, {}, {}, {}, {}, {}, '[]', {scope});",
         quote(&key(i)),
         quote(node.scheme),
         quote(&node.host),
@@ -122,6 +124,7 @@ fn insert_sql(sql: &mut String, i: usize, node: &N) {
         node.blocked,
         quote(node.statuses),
         quote(&node.content_types),
+        quote(node.origins),
     );
 }
 
@@ -967,4 +970,54 @@ fn a_30000_node_host_keeps_the_rows_held_and_the_queries_sent_bounded() {
         Some(Kind::More),
         "the rest is still one row"
     );
+}
+
+/// bn-2ema: the endpoints only scan and fuzz probes reached, with no answer
+/// below 400, are not in the tree; the header counts them and `p` shows them.
+#[test]
+fn scan_probe_endpoints_are_hidden_and_p_shows_them() {
+    let probe = |template: &str| N {
+        statuses: r#"{"404":1}"#,
+        origins: r#"["scan"]"#,
+        ..n("shop.test", "GET", template)
+    };
+    let nodes = vec![
+        n("shop.test", "GET", "/"),
+        n("shop.test", "GET", "/about"),
+        probe("/..%2F..%2Fetc%2Fpasswd"),
+        probe("/%3Cscript%3E"),
+        N {
+            statuses: r#"{"200":1}"#,
+            origins: r#"["fuzz"]"#,
+            ..n("shop.test", "GET", "/admin")
+        },
+    ];
+    let mut r = rig(&nodes, true, Vec::new());
+    r.open();
+    let first = r.engine.sitemap_calls().pop().expect("a read");
+    assert!(!first.include_probes);
+    let has = |r: &Rig, label: &str| r.labels().iter().any(|l| l.contains(label));
+    assert!(!has(&r, "passwd"), "{:?}", r.labels());
+    assert!(has(&r, "/admin"), "{:?}", r.labels());
+    let large = r.sim.screen(LARGE.0, LARGE.1);
+    assert!(
+        large.contains("2 scan/fuzz probes hidden (p shows them)"),
+        "{}",
+        large.text()
+    );
+    let small = r.sim.screen(SMALL.0, SMALL.1);
+    assert!(small.contains("probes hidden (p)"), "{}", small.text());
+
+    r.sim.key(Key::char('p'));
+    let last = r.engine.sitemap_calls().pop().expect("a read");
+    assert!(last.include_probes);
+    assert!(has(&r, "passwd"), "{:?}", r.labels());
+    let large = r.sim.screen(LARGE.0, LARGE.1);
+    assert!(
+        large.contains("scan/fuzz probes shown (p hides them)"),
+        "{}",
+        large.text()
+    );
+    r.sim.key(Key::char('p'));
+    assert!(!has(&r, "passwd"), "{:?}", r.labels());
 }

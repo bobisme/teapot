@@ -1,6 +1,5 @@
 ---
 source: crates/teapot/tests/cli/m5_guide.rs
-assertion_line: 669
 expression: body
 ---
 {
@@ -60,6 +59,7 @@ expression: body
     "job": null,
     "methods": {
       "command": null,
+      "endpoints": 0,
       "points": 0
     },
     "passive": null,

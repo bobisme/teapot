@@ -411,6 +411,10 @@ pub struct ScanRepros {
 pub struct MethodSkips {
     /// Points of endpoints that are not GET or HEAD, not tested.
     pub points: u64,
+    /// Endpoints that are not GET or HEAD, left out whole (with or without
+    /// points).
+    #[serde(default)]
+    pub endpoints: u64,
     /// The same scan with `--methods all --yes`; null when none were
     /// skipped.
     pub command: Option<String>,

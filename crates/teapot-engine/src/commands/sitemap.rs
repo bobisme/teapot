@@ -24,6 +24,11 @@
 //!    shows. Nothing else is kept: a 100,000-node host is walked, not loaded.
 //! 3. The nodes shown are read in full by id and laid out as rows.
 //!
+//! Probe nodes (`teapot_store::sitemap::PROBE_NODE_SQL`: only scan and
+//! fuzz requests reached them and none got an answer below 400) are counted
+//! and passed over in step 2 unless `--include-probes`, before `--filter`
+//! looks them up, so they cost no flow query.
+//!
 //! `--filter` asks, for each node the walk reaches, whether a flow matches
 //! `<filter> shape:<key>` (a one-row query, [`FILTER_CHECKS`] of them at
 //! most, for [`FILTER_TIME`] at most): the node is in the view when one
@@ -585,6 +590,9 @@ fn command(args: &SitemapShowArgs, limit: Option<u32>, include_out: bool) -> Str
     if include_out {
         text.push_str(" --include-out-of-scope");
     }
+    if args.include_probes {
+        text.push_str(" --include-probes");
+    }
     if let Some(limit) = limit {
         let _ = write!(text, " --limit {limit}");
     }
@@ -675,6 +683,7 @@ struct Totals {
     hosts: u64,
     hidden_hosts: u64,
     hidden_nodes: u64,
+    hidden_probes: u64,
     nodes: u64,
     shown: usize,
     more: u64,
@@ -812,6 +821,9 @@ fn show(
     if let Some(depth) = args.depth {
         let _ = write!(view, "; down to {depth} segments");
     }
+    if args.include_probes {
+        view.push_str("; scan and fuzz probe endpoints included");
+    }
 
     let follower = ctx.follower();
     let map = freshness(ctx.engine(), &counts, follower.as_ref());
@@ -820,6 +832,7 @@ fn show(
         hosts: totals.hosts,
         hidden_hosts: totals.hidden_hosts,
         hidden_nodes: totals.hidden_nodes,
+        hidden_probes: totals.hidden_probes,
         nodes: totals.nodes,
         shown: totals.shown as u64,
         more: totals.more,
@@ -877,6 +890,10 @@ fn one_host(
     );
     let mut failure: Option<CommandError> = None;
     let walked = sitemap::visit_tree_order(conn, &under, &mut |slot| {
+        if slot.probe && !args.include_probes {
+            totals.hidden_probes += 1;
+            return true;
+        }
         if filtering {
             if budget == 0 || !totals.bound.next() {
                 totals.filter_cut = true;
@@ -1045,6 +1062,27 @@ fn freshness(
     }
 }
 
+/// The `probes-hidden` advice: how many probe nodes were left out and the
+/// command that shows them.
+fn probes_advice(args: &SitemapShowArgs, hidden: u64) -> Advice {
+    Advice::new(
+        AdviceLevel::Info,
+        "probes-hidden",
+        format!(
+            "{hidden} endpoints that only scan or fuzz requests reached, with no answer below 400, \
+             are not shown (their flows are kept); `--include-probes` shows them"
+        ),
+    )
+    .with_command(command(
+        &SitemapShowArgs {
+            include_probes: true,
+            ..args.clone()
+        },
+        None,
+        args.include_out_of_scope,
+    ))
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "what the advice is about: the call, the map, the follower, the answer and how --filter ended"
@@ -1082,6 +1120,9 @@ fn advise(
             None,
             true,
         )));
+    }
+    if shown.hidden_probes > 0 {
+        reply = reply.advise(probes_advice(args, shown.hidden_probes));
     }
     if shown.more > 0 {
         let wider = (args.limit.saturating_mul(4)).clamp(
@@ -1143,7 +1184,7 @@ fn advise(
             advice
         });
     }
-    if shown.shown == 0 && shown.hidden_hosts == 0 {
+    if shown.shown == 0 && shown.hidden_hosts == 0 && shown.hidden_probes == 0 {
         let message = if counts.nodes == 0 {
             "the site map is empty: it fills as flows are captured".to_owned()
         } else if args.host.is_some() || args.path.is_some() || !args.filter.is_empty() {

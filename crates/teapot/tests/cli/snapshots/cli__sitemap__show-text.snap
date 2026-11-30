@@ -2,18 +2,19 @@
 source: crates/teapot/tests/cli/sitemap.rs
 expression: text
 ---
-backlog       0
-filter_cut    false
-folded        5
-follower      -
-hidden_hosts  1
-hidden_nodes  2
-hosts         2
-map           current: every flow up to 0 is folded
-more          0
-nodes         32
-shown         27
-view          every host not judged out of scope (the scope has entries)
+backlog        0
+filter_cut     false
+folded         5
+follower       -
+hidden_hosts   1
+hidden_nodes   2
+hidden_probes  0
+hosts          2
+map            current: every flow up to 0 is folded
+more           0
+nodes          32
+shown          27
+view           every host not judged out of scope (the scope has entries)
 tree                                                                    method  count  statuses      origins       sessions  blocked  refused  scope
 http://new.test:8080                                                    -       -      -             -             -         -        -        unknown
   /health                                                               GET     1      200=1         proxy         -         0        0        unknown

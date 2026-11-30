@@ -375,6 +375,13 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "endpoints": {
+            "default": 0,
+            "description": "Endpoints that are not GET or HEAD, left out whole (with or without\npoints).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "points": {
             "description": "Points of endpoints that are not GET or HEAD, not tested.",
             "format": "uint64",

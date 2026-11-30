@@ -837,3 +837,113 @@ fn the_backlog_is_said_when_the_map_is_behind_with_no_engine() {
         "{behind}"
     );
 }
+
+/// bn-2ema: the endpoints that only scan or fuzz requests reached and that
+/// got no answer below 400 (injected paths that found nothing) are left out
+/// of the default view and counted, with the flag that shows them; a node a
+/// proxy flow reached, or where a probe got a 2xx, stays; the flows stay.
+#[test]
+fn scan_and_fuzz_probe_paths_that_found_nothing_are_hidden_by_default() {
+    use teapot_core::flow::Origin;
+
+    let flows: Vec<_> = [
+        // The app, as the proxy saw it.
+        (Origin::Proxy, "/about", 200),
+        (Origin::Proxy, "/api/orders?id=1", 200),
+        // A scan's payload in the known parameter: the same node.
+        (Origin::Scan, "/api/orders?id=%27", 500),
+        // Injected paths that found nothing.
+        (Origin::Scan, "/..%2F..%2Fetc%2Fpasswd/about", 404),
+        (Origin::Scan, "/%3Cscript%3E/about", 400),
+        (Origin::Fuzz, "/backup.zip", 404),
+        (Origin::Fuzz, "/server-error", 503),
+        // A fuzz hit: a probe that got a 2xx discovered something.
+        (Origin::Fuzz, "/admin", 200),
+        // A path a proxy flow also reached is not a probe node, whatever
+        // its status.
+        (Origin::Proxy, "/missing", 404),
+        (Origin::Scan, "/missing", 404),
+    ]
+    .into_iter()
+    .map(|(origin, path, status)| {
+        let mut flow = crate::flows::flow(crate::flows::Spec {
+            status,
+            ..crate::flows::spec(path)
+        });
+        flow.origin = origin;
+        flow
+    })
+    .collect();
+    let (tmp, root) = crate::flows::store_flows(&flows);
+    fold(&root);
+    let run = |args: &[&str]| run_in(tmp.path(), &root, args);
+    let json = |args: &[&str]| -> Value {
+        let mut all = args.to_vec();
+        all.push("--json");
+        let out = run(&all);
+        assert_eq!(code(&out), 0, "{args:?}: {}{}", stdout(&out), stderr(&out));
+        serde_json::from_str(stdout(&out).trim()).expect("json")
+    };
+    let paths = |shown: &Value| -> Vec<String> {
+        kinds(shown, "node")
+            .iter()
+            .map(|r| r["path"].as_str().expect("path").to_owned())
+            .collect()
+    };
+
+    let shown = json(&["sitemap", "show"]);
+    assert_eq!(
+        paths(&shown),
+        ["/about", "/admin", "/api/orders", "/missing"],
+        "{shown:#}"
+    );
+    assert_eq!(shown["sitemap"]["hidden_probes"], 4, "{shown:#}");
+    assert_eq!(shown["sitemap"]["nodes"], 4, "{shown:#}");
+    let advice = shown["advice"]
+        .as_array()
+        .expect("advice")
+        .iter()
+        .find(|a| a["type"] == "probes-hidden")
+        .unwrap_or_else(|| panic!("probes-hidden advice: {shown:#}"));
+    assert!(
+        advice["message"]
+            .as_str()
+            .expect("message")
+            .starts_with("4 endpoints that only scan or fuzz requests reached"),
+        "{advice:#}"
+    );
+    let command = bare(advice["command"].as_str().expect("command"));
+    assert_eq!(command, "teapot sitemap show --include-probes");
+
+    // The flag shows them, and the command runs as printed.
+    let words: Vec<&str> = command.split(' ').skip(1).collect();
+    let all = json(&words);
+    assert_eq!(all["sitemap"]["hidden_probes"], 0);
+    assert_eq!(all["sitemap"]["nodes"], 8, "{all:#}");
+    assert!(
+        paths(&all).contains(&"/..%2F..%2Fetc%2Fpasswd/about".to_owned()),
+        "{all:#}"
+    );
+    assert!(
+        !all["advice"]
+            .as_array()
+            .expect("advice")
+            .iter()
+            .any(|a| a["type"] == "probes-hidden")
+    );
+
+    // Text says how many and how to show them.
+    let text = run(&["sitemap", "show"]);
+    assert_eq!(code(&text), 0);
+    let out = stdout(&text);
+    assert!(!out.contains("etc%2Fpasswd"), "{out}");
+    assert!(out.contains("--include-probes"), "{out}");
+
+    // The flows are kept: every one, payloads included, is still listed.
+    let listed = json(&["flows", "list", "--limit", "100"]);
+    assert_eq!(
+        listed["flows"].as_array().expect("flows").len(),
+        10,
+        "{listed:#}"
+    );
+}

@@ -542,6 +542,7 @@ fn scan_report(job: u64) -> ScanReport {
         methods: MethodSkips {
             points: 4,
             command: Some("teapot scan start --methods all --yes".to_owned()),
+            ..MethodSkips::default()
         },
         findings: ScanFindings {
             reported: 3,

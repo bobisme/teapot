@@ -953,3 +953,68 @@ fn waiting_scan_ends_when_caller_disconnects() {
     });
     assert_eq!(w.requests(), 1, "no later request reached the peer");
 }
+
+/// bn-2boh: `scan start --wait --json` is one envelope on stdout and nothing
+/// on stderr (no progress), and a scan that left out an endpoint for its
+/// method says how many and gives the command that includes it.
+#[test]
+fn a_waited_scan_in_json_is_one_envelope_and_says_which_endpoints_it_skipped() {
+    let w = World::new(1_000);
+    let port = w.port();
+    let entry = |method: &str, path: &str| {
+        format!(
+            r#"{{"startedDateTime":"2026-11-19T10:00:00Z","request":{{"method":"{method}","url":"http://127.0.0.1:{port}{path}","httpVersion":"HTTP/1.1","headers":[{{"name":"Host","value":"127.0.0.1:{port}"}}],"bodySize":0}},
+ "response":{{"status":200,"statusText":"OK","httpVersion":"HTTP/1.1","headers":[],"bodySize":2,"content":{{"size":2,"text":"ok"}}}}}}"#
+        )
+    };
+    let har = format!(
+        r#"{{"log":{{"version":"1.2","creator":{{"name":"t"}},"entries":[{},{}]}}}}"#,
+        entry("GET", "/app/vuln/xss/html?page=1"),
+        entry("POST", "/app/vuln/xss/form?name=a"),
+    );
+    let file = w.root().join("two.har");
+    fs::write(&file, har).expect("har");
+    let (exit, value) = w.json(&["flows", "import", &file.to_string_lossy()]);
+    assert_eq!(exit, 0, "{value:#}");
+
+    let out = w.run(&[
+        "scan",
+        "start",
+        "--checks",
+        "lab.gated",
+        "--wait",
+        "--yes",
+        "--json",
+    ]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(stderr(&out), "", "no progress with --json");
+    let text = stdout(&out);
+    assert_eq!(text.trim_end().lines().count(), 1, "one envelope: {text}");
+    let done: Value = serde_json::from_str(text.trim()).expect("one JSON value");
+    let methods = &done["scan"]["methods"];
+    assert_eq!(methods["endpoints"], 1, "{done:#}");
+    let command = methods["command"].as_str().expect("a command");
+    assert!(command.contains("--methods all"), "{command}");
+    let advice = done["advice"]
+        .as_array()
+        .expect("advice")
+        .iter()
+        .find(|a| a["type"] == "methods-skipped")
+        .unwrap_or_else(|| panic!("methods-skipped: {done:#}"));
+    let message = advice["message"].as_str().expect("message");
+    assert!(
+        message.starts_with("1 endpoint(s) were skipped because their method is not GET or HEAD"),
+        "{message}"
+    );
+    assert!(message.contains("--methods all"), "{message}");
+
+    // Text off a terminal: no progress line either, and the same advice.
+    let out = w.run(&["scan", "start", "--checks", "lab.gated", "--wait", "--yes"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert!(!stderr(&out).contains("requests sent,"), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("1 endpoint(s) were skipped"),
+        "{}",
+        stdout(&out)
+    );
+}

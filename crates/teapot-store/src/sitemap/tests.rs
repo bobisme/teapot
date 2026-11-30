@@ -1878,3 +1878,58 @@ fn the_tree_walk_reads_hosts_and_nodes_in_tree_order() {
     assert_eq!(got, [1, 3]);
     assert_eq!(nodes_by_ids(&read, &[]).expect("none").len(), 0);
 }
+
+/// bn-2ema: a probe node is one only scan and fuzz requests reached, with no
+/// answer below 400; the walk's SQL and [`Node::is_probe`] say the same.
+#[test]
+fn a_probe_node_is_scan_or_fuzz_only_with_no_answer_below_400() {
+    let (_tmp, dir, acquired) = project();
+    let writer = start_writer(&dir, &acquired);
+    let conn = crate::open::open_write(&dir, &acquired.lock).expect("write");
+    let cases: [(&str, &str, &str, bool); 9] = [
+        ("/a", r#"["scan"]"#, r#"{"404":2}"#, true),
+        ("/b", r#"["fuzz","scan"]"#, r#"{"400":1,"500":1}"#, true),
+        // Refused or blocked only: no answer at all.
+        ("/c", r#"["scan"]"#, "{}", true),
+        // Another origin reached it.
+        ("/d", r#"["proxy","scan"]"#, r#"{"404":1}"#, false),
+        ("/e", r#"["crawl"]"#, r#"{"404":1}"#, false),
+        // A probe got an answer below 400: it found something.
+        ("/f", r#"["scan"]"#, r#"{"200":1,"404":3}"#, false),
+        ("/g", r#"["fuzz"]"#, r#"{"302":1}"#, false),
+        // No origin recorded: never hidden.
+        ("/h", "[]", "{}", false),
+        ("/i", r#"["minimise"]"#, r#"{"404":1}"#, false),
+    ];
+    for (template, origins, statuses, _) in cases {
+        conn.execute(
+            "INSERT INTO sitemap_nodes (shape_key, scheme, host, port, method, template, \
+             origins, statuses) VALUES (?1, 'https', 'one.test', 443, 'GET', ?2, ?3, ?4)",
+            rusqlite::params![format!("s1-{template}"), template, origins, statuses],
+        )
+        .expect("node");
+    }
+    drop(conn);
+    drop(writer);
+    let read = open_read(&dir).expect("read");
+    let mut slots = Vec::new();
+    let under = Under {
+        scheme: "https",
+        host: "one.test",
+        port: 443,
+        path: None,
+    };
+    visit_tree_order(&read, &under, &mut |s| {
+        slots.push(s);
+        true
+    })
+    .expect("walk");
+    let ids: Vec<i64> = slots.iter().map(|s| s.id).collect();
+    let nodes = nodes_by_ids(&read, &ids).expect("nodes");
+    for (template, _, _, probe) in cases {
+        let slot = slots.iter().find(|s| s.template == template).expect("slot");
+        assert_eq!(slot.probe, probe, "the walk, {template}");
+        let node = nodes.iter().find(|n| n.id == slot.id).expect("node");
+        assert_eq!(node.is_probe(), probe, "the node, {template}");
+    }
+}

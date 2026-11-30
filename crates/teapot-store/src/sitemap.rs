@@ -2209,6 +2209,40 @@ pub struct Slot {
     pub template: String,
     /// Method, upper case.
     pub method: String,
+    /// A probe node ([`PROBE_NODE_SQL`]): made only by scan or fuzz requests
+    /// and none of them got an answer below 400, so it discovered nothing.
+    pub probe: bool,
+}
+
+/// The origins of flows that send injected requests: a node made only by
+/// them, with no answer below 400, is a probe node ([`PROBE_NODE_SQL`]).
+pub const PROBE_ORIGINS: [&str; 2] = ["scan", "fuzz"];
+
+/// An SQL expression over a `sitemap_nodes` row, true for a probe node.
+///
+/// Its origins are all [`PROBE_ORIGINS`] and none of its statuses is below
+/// 400 (a 4xx or 5xx answer, or none: refused, blocked, cut). A node that any
+/// other origin reached (proxy, crawl, replay, ...) is never a probe node,
+/// and neither is one where a probe got a 1xx to 3xx answer.
+///
+/// Both sets keep their smallest values ([`MAX_SET`], [`MAX_STATUSES`]),
+/// so an origin outside the probe ones and a status below 400 are never
+/// dropped from them.
+pub const PROBE_NODE_SQL: &str = "(json_array_length(origins) > 0 \
+     AND NOT EXISTS (SELECT 1 FROM json_each(origins) WHERE value NOT IN ('scan', 'fuzz')) \
+     AND NOT EXISTS (SELECT 1 FROM json_each(statuses) WHERE CAST(key AS INTEGER) < 400))";
+
+impl Node {
+    /// Whether this is a probe node: the rule of [`PROBE_NODE_SQL`].
+    #[must_use]
+    pub fn is_probe(&self) -> bool {
+        !self.origins.is_empty()
+            && self
+                .origins
+                .iter()
+                .all(|o| PROBE_ORIGINS.contains(&o.as_str()))
+            && self.statuses.keys().all(|code| *code >= 400)
+    }
 }
 
 /// Which nodes [`visit_tree_order`] reads: one host, and the subtree of one
@@ -2247,12 +2281,13 @@ pub fn visit_tree_order(
         .path
         .map(|p| p.trim_end_matches('/'))
         .filter(|p| !p.is_empty());
-    let mut stmt = conn.prepare_cached(
-        "SELECT id, shape_key, template, method FROM sitemap_nodes \
+    let sql = format!(
+        "SELECT id, shape_key, template, method, {PROBE_NODE_SQL} FROM sitemap_nodes \
          WHERE scheme = ?1 AND host = ?2 AND port = ?3 AND (?4 IS NULL OR template = ?4 \
                OR (template >= ?4 || '/' AND template < ?4 || '0')) \
-         ORDER BY replace(template, '/', char(1)), method, id",
-    )?;
+         ORDER BY replace(template, '/', char(1)), method, id"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
     let mut rows = stmt.query(params![
         under.scheme,
         under.host,
@@ -2265,6 +2300,7 @@ pub fn visit_tree_order(
             shape_key: r.get(1)?,
             template: r.get(2)?,
             method: r.get(3)?,
+            probe: r.get(4)?,
         };
         if !visit(slot) {
             break;

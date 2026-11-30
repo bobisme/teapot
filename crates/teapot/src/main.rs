@@ -18,6 +18,7 @@ mod format;
 mod globals;
 mod guide;
 mod printed;
+mod progress;
 mod quickstart;
 mod route;
 mod schema;
@@ -489,10 +490,17 @@ fn run(
             &mut *p.0
         }
     });
+    // bn-2boh: a waited scan's progress on stderr, erased (the reporter
+    // dropped) before the result is printed.
+    let reporter = (backend.reaches_engine()
+        && progress::wanted(&call.command, &call.args, &style, env))
+    .then(|| progress::Reporter::start(engines, project.clone(), env.term_dumb))
+    .flatten();
     let result = printed.result({
         let mut items = PrintItems::new(stdout, &style, info.spec().json_only_items);
         route::invoke(&mut *backend, call, &words, look, prompt, &mut items)
     });
+    drop(reporter);
     match result {
         // The engine under playpen: its launcher prints the result.
         Ok(envelope) if !backend.prints_result() => envelope.exit,

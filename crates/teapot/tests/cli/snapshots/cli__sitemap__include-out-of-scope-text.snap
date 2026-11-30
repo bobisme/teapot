@@ -2,18 +2,19 @@
 source: crates/teapot/tests/cli/sitemap.rs
 expression: "fx.text(&[\"sitemap\", \"show\", \"--include-out-of-scope\", \"--limit\", \"6\"], 0)"
 ---
-backlog       0
-filter_cut    false
-folded        0
-follower      -
-hidden_hosts  0
-hidden_nodes  0
-hosts         3
-map           current: every flow up to 0 is folded
-more          31
-nodes         34
-shown         3
-view          every host, out-of-scope ones included
+backlog        0
+filter_cut     false
+folded         0
+follower       -
+hidden_hosts   0
+hidden_nodes   0
+hidden_probes  0
+hosts          3
+map            current: every flow up to 0 is folded
+more           31
+nodes          34
+shown          3
+view           every host, out-of-scope ones included
 tree                  method  count  statuses  origins  sessions  blocked  refused  scope
 https://ads.test      -       -      -         -        -         -        -        out
   /pixel              GET     1      200=1     proxy    -         0        0        out

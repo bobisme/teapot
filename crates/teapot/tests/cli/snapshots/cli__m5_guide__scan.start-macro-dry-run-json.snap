@@ -71,6 +71,7 @@ expression: body
     },
     "methods": {
       "command": null,
+      "endpoints": 0,
       "points": 0
     },
     "passive": null,
