@@ -459,7 +459,16 @@ fn printed(
             n.strip_prefix("note: ").unwrap_or(n)
         });
     let mut reply = Reply::new(out).advise(Advice::new(AdviceLevel::Warn, "not-redacted", notice));
-    if l.source.kind == "evidence" {
+    if l.row.check_id == teapot_api::commands::flows_race::CHECK_ID {
+        reply = reply.advise(
+            Advice::new(
+                AdviceLevel::Info,
+                "recorded-race-evidence",
+                "This artifact shows one request. See the finding for the recorded race evidence.",
+            )
+            .with_command(format!("teapot findings show {}", l.row.id)),
+        );
+    } else if l.source.kind == "evidence" {
         reply = reply.advise(Advice::new(
             AdviceLevel::Info,
             "not-minimised",

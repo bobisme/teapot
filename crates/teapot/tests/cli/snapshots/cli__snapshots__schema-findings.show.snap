@@ -327,6 +327,17 @@ expression: pretty(schema)
             ],
             "description": "The insertion point; null for the endpoint as a whole."
           },
+          "race_evidence": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RaceFindingEvidence"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Recorded race evidence, when present."
+          },
           "remediation": {
             "description": "How to fix it.",
             "type": "string"
@@ -509,6 +520,99 @@ expression: pretty(schema)
         },
         "required": [
           "state"
+        ],
+        "type": "object"
+      },
+      "RaceEvidenceGroup": {
+        "description": "One group of outcomes from a recorded race observation.",
+        "properties": {
+          "count": {
+            "description": "The number of requests in the group.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "length": {
+            "description": "Their response body length in bytes, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "How the requests ended.",
+            "type": "string"
+          },
+          "status": {
+            "description": "Their HTTP status, when a response was recorded.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "success": {
+            "description": "Whether this group counted toward the observation's successes.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "state",
+          "success",
+          "count"
+        ],
+        "type": "object"
+      },
+      "RaceFindingEvidence": {
+        "description": "The first observation's recorded evidence for a race finding.",
+        "properties": {
+          "groups": {
+            "description": "Outcomes grouped by state, status, length, and success.",
+            "items": {
+              "$ref": "#/$defs/RaceEvidenceGroup"
+            },
+            "type": "array"
+          },
+          "job": {
+            "default": null,
+            "description": "The original job, when the stored job result confirms the association.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "release_spread_ns": {
+            "description": "Time between the first and last recorded release, if measured.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "released": {
+            "description": "How many requests the job recorded as released.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "successes": {
+            "description": "How many outcomes counted as successes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "released",
+          "successes",
+          "groups"
         ],
         "type": "object"
       }

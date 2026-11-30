@@ -378,6 +378,37 @@ pub struct FindingRepro {
     pub verified_at: Option<String>,
 }
 
+/// One group of outcomes from a recorded race observation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RaceEvidenceGroup {
+    /// How the requests ended.
+    pub state: String,
+    /// Their HTTP status, when a response was recorded.
+    pub status: Option<u16>,
+    /// Their response body length in bytes, when known.
+    pub length: Option<u64>,
+    /// Whether this group counted toward the observation's successes.
+    pub success: bool,
+    /// The number of requests in the group.
+    pub count: u64,
+}
+
+/// The first observation's recorded evidence for a race finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RaceFindingEvidence {
+    /// The original job, when the stored job result confirms the association.
+    #[serde(default)]
+    pub job: Option<u64>,
+    /// How many requests the job recorded as released.
+    pub released: u64,
+    /// How many outcomes counted as successes.
+    pub successes: u64,
+    /// Time between the first and last recorded release, if measured.
+    pub release_spread_ns: Option<u64>,
+    /// Outcomes grouped by state, status, length, and success.
+    pub groups: Vec<RaceEvidenceGroup>,
+}
+
 /// One finding, as `findings show` shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct FindingDetail {
@@ -425,6 +456,9 @@ pub struct FindingDetail {
     pub note: Option<String>,
     /// What the check recorded besides (masked).
     pub detail: serde_json::Value,
+    /// Recorded race evidence, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub race_evidence: Option<RaceFindingEvidence>,
     /// The reproduction.
     pub reproduction: FindingRepro,
     /// The flows behind it.
@@ -455,7 +489,9 @@ impl Command for FindingsShow {
          many times it was seen and which jobs found it, the description and remediation \
          the check declared, the reproduction state, and the flows behind it with their \
          roles (`evidence`, `baseline`, `control`, `reference`) as ids: `teapot flows show \
-         <id>` reads one. Text is a page of at most 80 columns; --json has every field. \
+         <id>` reads one. Race findings also show the first observation's recorded release timing \
+         and grouped outcomes, with its job ID when the association is recorded. \
+         Text is a page of at most 80 columns; --json has every field. \
          The store holds text the recorder redacted; free text and JSON of the finding \
          are masked again at print time. A successful read is recorded in the project's \
          audit log without finding contents, so the demo tour can observe the action. \

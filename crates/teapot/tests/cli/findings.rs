@@ -685,6 +685,84 @@ fn fail_on_exits_3_with_reason_findings_only_for_an_open_finding_at_or_above() {
 // ---- show ---------------------------------------------------------------------
 
 #[test]
+fn race_findings_show_the_original_job_and_recorded_outcomes() {
+    let w = World::new();
+    let mut race = finding(&basic(
+        "race.condition",
+        Severity::High,
+        SHOP,
+        "shop.example",
+    ));
+    race.source = FindingSource::Builtin;
+    race.evidence.push(Evidence {
+        flow: Some(FlowId(1)),
+        role: EvidenceRole::Evidence,
+        note: json!({}),
+    });
+    let groups = json!([
+        {"state": "answered", "status": 200, "length": 31, "success": true, "count": 2},
+        {"state": "answered", "status": 409, "length": 12, "success": false, "count": 1}
+    ]);
+    race.detail = json!({
+        "released": 3, "successes": 2, "release_spread_ns": 168_574,
+        "groups": groups, "protocol": "http1-last-byte",
+    });
+    w.seed(|conn| {
+        conn.execute_batch(
+            "INSERT INTO jobs (id, kind, state, instance, started_at, result) VALUES
+             (17, 'race', 'completed', 'test', 1, '{\"finding\":{\"id\":1,\"new\":true}}'),
+             (18, 'race', 'completed', 'test', 2, '{\"finding\":{\"id\":1,\"new\":false}}');",
+        )
+        .expect("jobs");
+        assert_eq!(put(conn, &race, Some(17), 1), 1);
+        let mut later = race.clone();
+        later.detail["release_spread_ns"] = json!(900_000);
+        assert_eq!(put(conn, &later, Some(18), 2), 1);
+    });
+    let (exit, shown) = w.json(&["findings", "show", "1"]);
+    assert_eq!(exit, 0, "{shown:#}");
+    assert_eq!(shown["finding"]["jobs"], json!([17, 18]));
+    assert_eq!(
+        shown["finding"]["race_evidence"],
+        json!({
+            "job": 17, "released": 3, "successes": 2, "release_spread_ns": 168_574, "groups": groups,
+        })
+    );
+    let text = shown["finding"]["text"].as_str().expect("page");
+    for expected in [
+        "Recorded race evidence (first observation)",
+        "168574 ns",
+        "2 x answered, HTTP 200, 31 bytes, counted as success",
+        "1 x answered, HTTP 409, 12 bytes",
+        "protocol=http1-last-byte",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+
+    let (exit, sample) = w.json(&["findings", "repro", "1"]);
+    assert_eq!(exit, 0, "{sample:#}");
+    assert_eq!(
+        command_of(&sample, "recorded-race-evidence").as_deref(),
+        Some("teapot findings show 1")
+    );
+
+    // Losing the original job can cause the next observation to be assigned
+    // as the first job, while the first observation's details are retained.
+    w.seed(|conn| {
+        conn.execute("DELETE FROM jobs WHERE id = 17", [])
+            .expect("remove fixture job");
+        assert_eq!(put(conn, &race, Some(18), 3), 1);
+    });
+    let (exit, shown) = w.json(&["findings", "show", "1"]);
+    assert_eq!(exit, 0, "{shown:#}");
+    assert_eq!(shown["finding"]["race_evidence"]["job"], Value::Null);
+    assert_eq!(
+        shown["finding"]["race_evidence"]["release_spread_ns"],
+        168_574
+    );
+}
+
+#[test]
 fn show_prints_the_finding_with_its_evidence_flows_as_ids() {
     let w = World::new();
     seed_five(&w);

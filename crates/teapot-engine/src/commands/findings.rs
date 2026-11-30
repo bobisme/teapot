@@ -42,11 +42,12 @@ use teapot_api::commands::findings::{
     FindingPoint, FindingRepro, FindingStateChanged, FindingsActivity, FindingsDismiss,
     FindingsDismissArgs, FindingsFix, FindingsList, FindingsListArgs, FindingsListed,
     FindingsReopen, FindingsShow, FindingsShowArgs, FindingsStateArgs, MAX_EVIDENCE, MAX_LIMIT,
-    MAX_REASON, MAX_STATE_REASON, SeverityCounts,
+    MAX_REASON, MAX_STATE_REASON, RaceFindingEvidence, SeverityCounts,
 };
+use teapot_api::commands::flows_race::{CHECK_ID as RACE_CHECK_ID, JOB_KIND as RACE_JOB_KIND};
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply};
 use teapot_core::filter::error::nearest;
-use teapot_core::findings::{FindingState, Fingerprint, Severity, UnknownName};
+use teapot_core::findings::{FindingSource, FindingState, Fingerprint, Severity, UnknownName};
 use teapot_store::annotate::Connection;
 use teapot_store::budget::GcError;
 use teapot_store::export::redact::{MASK, Redactor};
@@ -928,7 +929,17 @@ fn page(d: &FindingDetail) -> String {
     if let Some(note) = &d.note {
         section(&mut page, "Note", note);
     }
-    if d.detail.as_object().is_some_and(|m| !m.is_empty()) {
+    if let Some(race) = &d.race_evidence {
+        race_section(&mut page, race);
+        if let Some(mut details) = d.detail.as_object().cloned() {
+            for field in ["released", "successes", "release_spread_ns", "groups"] {
+                details.remove(field);
+            }
+            if !details.is_empty() {
+                section(&mut page, "Detail", &compact(&Value::Object(details)));
+            }
+        }
+    } else if d.detail.as_object().is_some_and(|m| !m.is_empty()) {
         section(&mut page, "Detail", &compact(&d.detail));
     }
     let r = &d.reproduction;
@@ -950,6 +961,59 @@ fn page(d: &FindingDetail) -> String {
     }
     evidence_section(&mut page, d);
     page
+}
+
+fn race_section(page: &mut String, race: &RaceFindingEvidence) {
+    let _ = writeln!(page, "\nRecorded race evidence (first observation)");
+    let job = race
+        .job
+        .map_or_else(|| "unavailable".to_owned(), |id| id.to_string());
+    fact(page, "race job", &job);
+    fact(page, "released", &race.released.to_string());
+    fact(page, "successes", &race.successes.to_string());
+    let spread = race
+        .release_spread_ns
+        .map_or_else(|| "not recorded".to_owned(), |ns| format!("{ns} ns"));
+    fact(page, "release span", &spread);
+    for group in &race.groups {
+        let mut outcome = format!("{} x {}", group.count, group.state);
+        if let Some(status) = group.status {
+            let _ = write!(outcome, ", HTTP {status}");
+        }
+        if let Some(length) = group.length {
+            let _ = write!(outcome, ", {length} bytes");
+        }
+        if group.success {
+            outcome.push_str(", counted as success");
+        }
+        fact(page, "outcome", &outcome);
+    }
+}
+
+fn race_evidence(
+    conn: &Connection,
+    found: &FindingRow,
+    detail: &Value,
+) -> Option<RaceFindingEvidence> {
+    if found.check_id != RACE_CHECK_ID || found.source != FindingSource::Builtin {
+        return None;
+    }
+    let mut race: RaceFindingEvidence = serde_json::from_value(detail.clone()).ok()?;
+    // The finding keeps the first observation's detail. The first job ID can
+    // be replaced after that job is deleted and the finding is observed again.
+    race.job = original_race_job(conn, found);
+    Some(race)
+}
+
+fn original_race_job(conn: &Connection, found: &FindingRow) -> Option<u64> {
+    let job = teapot_store::jobs::get(conn, found.first_job?).ok()??;
+    if job.kind != RACE_JOB_KIND {
+        return None;
+    }
+    let result = job.result?;
+    let created = result.pointer("/finding/new").and_then(Value::as_bool);
+    let finding = result.pointer("/finding/id").and_then(Value::as_i64);
+    (created == Some(true) && finding == Some(found.id)).then_some(job.id)
 }
 
 /// The evidence flows of the page: each flow with its role and job, then
@@ -1008,6 +1072,8 @@ pub fn show_reply(
         .unwrap_or_else(|_| crate::findings::source::choose(&rows, None))
         .shown();
     let e = &found.endpoint;
+    let masked_detail = mask.json(&found.detail);
+    let race_evidence = race_evidence(conn, &found, &masked_detail);
     let mut detail = FindingDetail {
         id: found.id,
         fingerprint: found.fingerprint.to_string(),
@@ -1042,7 +1108,8 @@ pub fn show_reply(
         dismissed_reason: found.dismissed_reason.as_deref().map(|r| mask.text(r)),
         dismissed_at: found.dismissed_at.map(time_text),
         note: found.note.as_deref().map(|n| mask.text(n)),
-        detail: mask.json(&found.detail),
+        detail: masked_detail,
+        race_evidence,
         reproduction: FindingRepro {
             state: found.repro_state.clone(),
             flow: found.repro_flow.map(|f| f.0),
