@@ -11,34 +11,43 @@ Arguments:
              `.teapot/scripts/` without `.lua`).
 
 Options:
-      --changed       Re-trust scripts that changed since they were trusted (level 2:
-                      `--yes` works). Each must have an earlier trusted revision whose
-                      text is kept, a diff shown in full by `--dry-run`, and be pinned
-                      with `--digest`; otherwise refused (use the level-3 form).
-      --digest <HEX>  Trust only these digests (64 hex digits, from `--dry-run`), one per
-                      name, in the order of the names: a script whose file is no longer at
-                      its digest is refused, and so is any other number of digests.
-      --follow        The running engine trusts the named scripts at whatever digest they
-                      are saved with, and loads each saved change, until it stops (level
-                      3; held in memory only; refused while the policy is locked).
+      --changed       Re-trust scripts that changed since they were trusted
+                      (level 2: `--yes` works). Each must have an earlier
+                      trusted revision whose text is kept, a diff shown in full
+                      by `--dry-run`, and be pinned with `--digest`; otherwise
+                      refused (use the level-3 form).
+      --digest <HEX>  Trust only these digests (64 hex digits, from
+                      `--dry-run`), one per name, in the order of the names: a
+                      script whose file is no longer at its digest is refused,
+                      and so is any other number of digests.
+      --follow        The running engine trusts the named scripts at whatever
+                      digest they are saved with, and loads each saved change,
+                      until it stops (level 3; held in memory only; refused
+                      while the policy is locked).
   -h, --help          Print help
 
 Global options:
-      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
       --pass <FILE>         hallpass pass file to start the engine with
       --enforce             Run the engine under playpen
       --no-enforce          Do not run the engine under playpen
       --lock-policy         Lock the engine's policy for its lifetime
-      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
       --json                Same as --format json: the JSON envelope
       --no-color            No colour (also NO_COLOR, TERM=dumb)
       --quiet               Leave out Next: and note lines
-      --yes                 Confirm a level-2 destructive command without a prompt
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
       --dry-run             Show what would change and change nothing
-      --raw                 Print captured data unescaped (terminal control sequences included)
-      --no-header           Leave out the header row of a table (text and pretty)
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
-      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
 
 Records that you allow the named project scripts (`.teapot/scripts/`) to run, at
 the digest of their file and of every module they can require, read now. Until
@@ -95,5 +104,6 @@ Agent workflow:
   teapot scripts approvals --json
 
 Changes state; runs without an engine when none is running.
-Up to level 3 (human only): some uses need a typed confirmation at a terminal; no flag skips it.
+Up to level 3 (human only): some uses need a typed confirmation at a terminal;
+no flag skips it.
 Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

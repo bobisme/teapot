@@ -8,18 +8,22 @@ Usage: teapot flows list [OPTIONS] [FILTER]...
 
 Arguments:
   [FILTER]...  Filter terms (`host:api.example.com status:5xx`); every term must
-               match. No filter lists every flow. The grammar is in this command's
-               help. The words after the command, or `--filter`, as `sitemap show`
-               takes them.
+               match. No filter lists every flow. The grammar is in this
+               command's help. The words after the command, or `--filter`, as
+               `sitemap show` takes them.
 
 Options:
-      --filter <FILTER>  The same as the FILTER words; may be given more than once.
-      --after <CURSOR>   Continue after this cursor, from the `next-page` advice of the call
-                         before (same filter, sort and order).
+      --filter <FILTER>  The same as the FILTER words; may be given more than
+                         once.
+      --after <CURSOR>   Continue after this cursor, from the `next-page` advice
+                         of the call before (same filter, sort and order).
       --count            Count the matching flows instead of listing them.
   -n, --limit <LIMIT>    Most rows, 1 to 1000. [default: 50]
-      --order <ORDER>    `newest` (default) or `oldest` first. [default: newest] [possible values: newest, oldest]
-      --sort <SORT>      What to order by: `id`, `time`, `size` or `status` (flows in flight last). [default: id] [possible values: id, time, size, status]
+      --order <ORDER>    `newest` (default) or `oldest` first. [default: newest]
+                         [possible values: newest, oldest]
+      --sort <SORT>      What to order by: `id`, `time`, `size` or `status`
+                         (flows in flight last). [default: id] [possible values:
+                         id, time, size, status]
   -h, --help             Print help
 
 Global options: --project, --format/--json, --fields, --no-header, --raw,

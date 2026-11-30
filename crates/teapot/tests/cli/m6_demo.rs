@@ -671,3 +671,31 @@ fn demo_accepts_a_pass_and_the_gate_judges_the_loopback_practice_app() {
     assert!(proxied.starts_with("HTTP/1.1 200"), "{proxied}");
     stop_and_wait(home, &second);
 }
+
+/// bn-kl4f: a detached child that refuses has its error forwarded unchanged,
+/// with its exit code, in JSON and in text.
+#[test]
+fn detach_forwards_the_childs_refusal_unchanged() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path();
+    let (exit, started, guard) = start_detached(home, &[]);
+    assert_eq!(exit, 0, "{started}");
+    let _guard = guard.expect("guard");
+    let project = started["demo"]["project"].as_str().expect("project");
+
+    let json = run(home, &["demo", "--detach", "--json"]);
+    assert_eq!(code(&json), 4, "{}", stderr(&json));
+    let error: Value = serde_json::from_str(stderr(&json).trim()).expect("error envelope");
+    assert_eq!(error["error"]["reason"], "demo-running", "{error}");
+    assert_eq!(
+        error["error"]["fix"],
+        format!("teapot proxy stop --project {project}")
+    );
+
+    let text = run(home, &["demo", "--detach"]);
+    assert_eq!(code(&text), 4, "{}", stderr(&text));
+    let text = stderr(&text);
+    assert!(text.contains("demo-running"), "{text}");
+    assert!(!text.contains("detach-failed"), "{text}");
+    assert!(!text.trim_start().starts_with('{'), "{text}");
+}

@@ -1146,6 +1146,12 @@ pub fn footer_for_panel(panel: Panel, keys: &mut Vec<crate::app::keymap::FooterK
     // the panel's own note line carries it.
     if let Some(at) = keys.iter().position(|k| k.action == "sessions-view.reread") {
         let reread = keys.remove(at);
+        // bn-cv13: on the Macros panel `r run` is the panel's own action and
+        // outranks reread, which goes right after it.
+        let after_run = keys
+            .iter()
+            .position(|k| k.action == "sessions-view.run-macro")
+            .map(|at| at + 1);
         let before = keys
             .iter()
             .position(|k| {
@@ -1160,7 +1166,7 @@ pub fn footer_for_panel(panel: Panel, keys: &mut Vec<crate::app::keymap::FooterK
                 )
             })
             .unwrap_or(keys.len());
-        keys.insert(before, reread);
+        keys.insert(after_run.unwrap_or(before), reread);
     }
 }
 

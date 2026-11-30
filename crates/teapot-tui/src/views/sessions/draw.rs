@@ -690,7 +690,12 @@ impl SessionsView {
         );
         draw_list(surface, list, &m.list, &lines);
         let note = m.state.problem.as_ref().map_or_else(
-            || ("Enter steps · r run (asks first)".to_owned(), Role::Muted),
+            || {
+                (
+                    "Enter steps · r run (asks first) · Ctrl+r reread".to_owned(),
+                    Role::Muted,
+                )
+            },
             |why| {
                 (
                     format!("could not read the macros again: {why}"),

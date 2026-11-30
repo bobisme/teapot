@@ -7,16 +7,16 @@ Send variations of one recorded request and tabulate the answers
 Usage: teapot fuzz start [OPTIONS] [FLOW]
 
 Arguments:
-  [FLOW]  The flow whose request is varied: an ID, `@last`, `@-n` or `@sel`. With
-          `--raw-file`, a flow (its destination) or an `http(s)` URL (the
+  [FLOW]  The flow whose request is varied: an ID, `@last`, `@-n` or `@sel`.
+          With `--raw-file`, a flow (its destination) or an `http(s)` URL (the
           destination; the request is the template). Left out with `--macro`,
           whose step N is the request varied.
 
 Options:
       --at <SPEC>
           Where a payload goes: `query:id`, `json:user.role`, `header:X-Api`,
-          `cookie:sid`, `path:2`, `class:query,body`, `p1:query:id`, `all`. Repeat
-          for several positions (see `teapot fuzz start --help`).
+          `cookie:sid`, `path:2`, `class:query,body`, `p1:query:id`, `all`.
+          Repeat for several positions (see `teapot fuzz start --help`).
       --baseline <N>
           Answers to the original sent first, so what varies on its own is
           known: 3 by default, 0 to 8. 0 gives no similarity.
@@ -46,23 +46,26 @@ Options:
           Most seconds the run takes (default `[jobs] max-time-secs`).
       --methods <METHODS>
           `get` (default): the base request must be GET or HEAD. `all`: any
-          method; every payload repeats the action (level 2). [default: get] [possible values: get, all]
+          method; every payload repeats the action (level 2). [default: get]
+          [possible values: get, all]
       --mode <sniper|pitchfork|cluster>
           `sniper` (default): one position at a time. `pitchfork`: one list per
-          position, walked together. `cluster`: every combination. [default: sniper] [possible values: sniper, pitchfork, cluster]
+          position, walked together. `cluster`: every combination. [default:
+          sniper] [possible values: sniper, pitchfork, cluster]
       --no-solve
           Do not open a contained browser to acquire a challenge clearance.
       --payloads <SOURCE>
-          Where the payloads come from: a file (one per line), `range:A-B[:STEP]`,
-          `list:NAME` (a bundled list) or `cmd:NAME` (a Lua command that only
-          returns values and must not send: a send is refused with
-          `not-in-payload`). One for sniper; for pitchfork and cluster one per
-          position, or one for all.
+          Where the payloads come from: a file (one per line),
+          `range:A-B[:STEP]`, `list:NAME` (a bundled list) or `cmd:NAME` (a Lua
+          command that only returns values and must not send: a send is refused
+          with `not-in-payload`). One for sniper; for pitchfork and cluster one
+          per position, or one for all.
       --preset <content>
-          A ready-made run. `content`: content discovery. The target is a flow or an
-          `http(s)` URL; the position is a path segment after its directory, the
-          payloads are `list:common-paths` unless `--payloads` names another, and the
-          rows marked found are the answers that do not look like a missing path.
+          A ready-made run. `content`: content discovery. The target is a flow
+          or an `http(s)` URL; the position is a path segment after its
+          directory, the payloads are `list:common-paths` unless `--payloads`
+          names another, and the rows marked found are the answers that do not
+          look like a missing path.
       --rate <PER_SEC>
           Requests a second to the host, at most `[jobs] rate`.
       --raw-file <FILE>
@@ -87,21 +90,27 @@ Options:
           Print help
 
 Global options:
-      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
       --pass <FILE>         hallpass pass file to start the engine with
       --enforce             Run the engine under playpen
       --no-enforce          Do not run the engine under playpen
       --lock-policy         Lock the engine's policy for its lifetime
-      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
       --json                Same as --format json: the JSON envelope
       --no-color            No colour (also NO_COLOR, TERM=dumb)
       --quiet               Leave out Next: and note lines
-      --yes                 Confirm a level-2 destructive command without a prompt
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
       --dry-run             Show what would change and change nothing
-      --raw                 Print captured data unescaped (terminal control sequences included)
-      --no-header           Leave out the header row of a table (text and pretty)
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
-      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
 
 Starts a job (`jobs list`; kind `fuzz`) that sends the request of a captured
 flow again and again with a payload written at each position you choose. An

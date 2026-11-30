@@ -2,42 +2,53 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-Print a finding's reproduction as teapot and curl commands; --verify resends it once
+Print a finding's reproduction as teapot and curl commands; --verify resends it
+once
 
 Usage: teapot findings repro [OPTIONS] <ID|FINGERPRINT>
 
 Arguments:
-  <ID|FINGERPRINT>  The finding's id (from `findings list`) or its fingerprint (`f1-`
-                    and 32 hex digits).
+  <ID|FINGERPRINT>  The finding's id (from `findings list`) or its fingerprint
+                    (`f1-` and 32 hex digits).
 
 Options:
-  -o, --output <FILE>             Write the reproduction to this file, mode 0600, instead of printing
-                                  it. A relative path is relative to where you run teapot.
-      --session <NAME|anon|none>  `NAME`: send as that session; `anon`: with no credentials; `none`:
-                                  with no session. Default: the finding's own session, else `none` (the
-                                  project default session is never used).
-      --verify                    Send the request once and say whether the finding still reproduces
-                                  (`reproduces`, `fixed`, `changed`, `blocked` or
-                                  `condition-not-in-evidence`). Level 2 for a request that is not `GET`
-                                  or `HEAD`.
-  -h, --help                      Print help
+  -o, --output <FILE>
+          Write the reproduction to this file, mode 0600, instead of printing
+          it. A relative path is relative to where you run teapot.
+      --session <NAME|anon|none>
+          `NAME`: send as that session; `anon`: with no credentials; `none`:
+          with no session. Default: the finding's own session, else `none` (the
+          project default session is never used).
+      --verify
+          Send the request once and say whether the finding still reproduces
+          (`reproduces`, `fixed`, `changed`, `blocked` or
+          `condition-not-in-evidence`). Level 2 for a request that is not `GET`
+          or `HEAD`.
+  -h, --help
+          Print help
 
 Global options:
-      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
       --pass <FILE>         hallpass pass file to start the engine with
       --enforce             Run the engine under playpen
       --no-enforce          Do not run the engine under playpen
       --lock-policy         Lock the engine's policy for its lifetime
-      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
       --json                Same as --format json: the JSON envelope
       --no-color            No colour (also NO_COLOR, TERM=dumb)
       --quiet               Leave out Next: and note lines
-      --yes                 Confirm a level-2 destructive command without a prompt
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
       --dry-run             Show what would change and change nothing
-      --raw                 Print captured data unescaped (terminal control sequences included)
-      --no-header           Leave out the header row of a table (text and pretty)
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
-      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
 
 Prints the finding's minimal request, the smallest one `flows minimise` (or the
 scan's end-of-run minimisation) found, as a `teapot requests send` line and a

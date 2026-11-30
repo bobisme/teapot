@@ -13,63 +13,81 @@ Arguments:
             With `--raw-file` only the scheme, host and port are used.
 
 Options:
-      --body <TEXT|@FILE|->        The body: text, `@FILE` (a file) or `-` (standard input).
-      --follow <N>                 Follow up to this many redirects (0: none, at most 20). Each hop is
-                                   checked and spends a unit like the first request. [default: 0]
-  -H, --header <NAME: VALUE>       A header, `'Name: value'`; replaces every header of that name,
-                                   `'Name:'` removes it. Repeatable.
-      --http1                      Force HTTP/1.1. This is the default for a new request and is mutually
-                                   exclusive with `--http2`.
-      --http2                      Offer HTTP/2 when connecting over TLS, with HTTP/1.1 fallback.
-      --raw-file <FILE>            Send the bytes of this file exactly as they are, with no correction
-                                   (plan 6.2). The URL gives the destination. Not with `--body`,
-                                   `--header` or `--set`.
-      --ref <REF>                  A reference of your own for this send, 1 to 128 bytes of
-                                   `A-Z a-z 0-9 . _ : -`, unique in the project. Recorded before
-                                   anything is admitted; a second send with it is refused
-                                   (`ref-in-use`) and sends nothing. Recover a lost reply with
-                                   `teapot requests lookup REF`. Not a secret: the audit log keeps it
-                                   as typed. `--dry-run` records nothing and does not use it. Under a
-                                   pass with a `requests` ceiling, each request of the send (the
-                                   first, each redirect hop, a retry after a login) is charged as its
-                                   own ledger debit under a reference derived from REF instead of
-                                   coming from the shared block, so the lookup can show what the send
-                                   was charged; it counts against the same ceiling. A CSRF source fetch
-                                   is charged to this send. Login steps stay shared unless `--run` is
-                                   used; then the login-turn winner is a separate job member of the run.
-      --run <RUN>                  Group this referenced send with other referenced sends and jobs.
-                                   The name uses the same 1-to-128-byte grammar as `--ref`. Runs have
-                                   no close operation: `teapot runs show RUN` reports the current
-                                   durable membership snapshot, and is established only when every
-                                   current member is final and individually established. Requires
-                                   `--ref` and is not a secret.
-      --session <NAME|anon|none>   `NAME`: send as that session. `anon`: send with no credentials
-                                   (Cookie, Authorization and every session's extra header names are
-                                   removed). `none`: no session, overriding the project default.
-                                   Without it the project default (`sessions use`) is used, else none.
-                                   Not with `--raw-file` (raw bytes go as written).
-      --set <LOCATION:PATH=VALUE>  An edit of the request, `LOCATION:PATH=VALUE`. Repeatable; see the
-                                   list in `--help`.
-      --timeout <SECS>             Seconds to wait for the response head and between body reads; the
-                                   configured upstream timeouts apply when it is not given.
-  -h, --help                       Print help
+      --body <TEXT|@FILE|->
+          The body: text, `@FILE` (a file) or `-` (standard input).
+      --follow <N>
+          Follow up to this many redirects (0: none, at most 20). Each hop is
+          checked and spends a unit like the first request. [default: 0]
+  -H, --header <NAME: VALUE>
+          A header, `'Name: value'`; replaces every header of that name,
+          `'Name:'` removes it. Repeatable.
+      --http1
+          Force HTTP/1.1. This is the default for a new request and is mutually
+          exclusive with `--http2`.
+      --http2
+          Offer HTTP/2 when connecting over TLS, with HTTP/1.1 fallback.
+      --raw-file <FILE>
+          Send the bytes of this file exactly as they are, with no correction
+          (plan 6.2). The URL gives the destination. Not with `--body`,
+          `--header` or `--set`.
+      --ref <REF>
+          A reference of your own for this send, 1 to 128 bytes of
+          `A-Z a-z 0-9 . _ : -`, unique in the project. Recorded before
+          anything is admitted; a second send with it is refused
+          (`ref-in-use`) and sends nothing. Recover a lost reply with
+          `teapot requests lookup REF`. Not a secret: the audit log keeps it
+          as typed. `--dry-run` records nothing and does not use it. Under a
+          pass with a `requests` ceiling, each request of the send (the
+          first, each redirect hop, a retry after a login) is charged as its
+          own ledger debit under a reference derived from REF instead of
+          coming from the shared block, so the lookup can show what the send
+          was charged; it counts against the same ceiling. A CSRF source fetch
+          is charged to this send. Login steps stay shared unless `--run` is
+          used; then the login-turn winner is a separate job member of the run.
+      --run <RUN>
+          Group this referenced send with other referenced sends and jobs.
+          The name uses the same 1-to-128-byte grammar as `--ref`. Runs have
+          no close operation: `teapot runs show RUN` reports the current
+          durable membership snapshot, and is established only when every
+          current member is final and individually established. Requires
+          `--ref` and is not a secret.
+      --session <NAME|anon|none>
+          `NAME`: send as that session. `anon`: send with no credentials
+          (Cookie, Authorization and every session's extra header names are
+          removed). `none`: no session, overriding the project default.
+          Without it the project default (`sessions use`) is used, else none.
+          Not with `--raw-file` (raw bytes go as written).
+      --set <LOCATION:PATH=VALUE>
+          An edit of the request, `LOCATION:PATH=VALUE`. Repeatable; see the
+          list in `--help`.
+      --timeout <SECS>
+          Seconds to wait for the response head and between body reads; the
+          configured upstream timeouts apply when it is not given.
+  -h, --help
+          Print help
 
 Global options:
-      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
       --pass <FILE>         hallpass pass file to start the engine with
       --enforce             Run the engine under playpen
       --no-enforce          Do not run the engine under playpen
       --lock-policy         Lock the engine's policy for its lifetime
-      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
       --json                Same as --format json: the JSON envelope
       --no-color            No colour (also NO_COLOR, TERM=dumb)
       --quiet               Leave out Next: and note lines
-      --yes                 Confirm a level-2 destructive command without a prompt
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
       --dry-run             Show what would change and change nothing
-      --raw                 Print captured data unescaped (terminal control sequences included)
-      --no-header           Leave out the header row of a table (text and pretty)
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
-      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
 
 Sends a request that was never captured:
 `requests send POST https://app.example.test/api/items --body '{"qty":1}'`. It

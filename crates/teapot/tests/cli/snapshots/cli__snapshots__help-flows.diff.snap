@@ -11,15 +11,18 @@ Arguments:
   <B>  The second flow: an ID, `@last`, `@-n` or `@sel`.
 
 Options:
-      --context <CONTEXT>  Unchanged lines shown around each changed run of a text body, 0 to
-                           100. [default: 3]
-      --original           Compare each flow's request as the client sent it, not its captured
-                           sent form. For an edited flow the default is the physical upstream
-                           form when captured, or the logical checked form when an alternate
+      --context <CONTEXT>  Unchanged lines shown around each changed run of a
+                           text body, 0 to 100. [default: 3]
+      --original           Compare each flow's request as the client sent it,
+                           not its captured sent form. For an edited flow the
+                           default is the physical upstream form when captured,
+                           or the logical checked form when an alternate
                            transport did not expose physical request bytes.
-      --part <PART>        What the text shows: `all` (default), `request`, `response`,
-                           `headers` (both messages' start lines and headers) or `body`
-                           (both bodies). `--json` always carries the whole diff. [default: all] [possible values: all, request, response, headers, body]
+      --part <PART>        What the text shows: `all` (default), `request`,
+                           `response`, `headers` (both messages' start lines and
+                           headers) or `body` (both bodies). `--json` always
+                           carries the whole diff. [default: all] [possible
+                           values: all, request, response, headers, body]
   -h, --help               Print help
 
 Global options: --project, --format/--json, --fields, --no-header, --raw,

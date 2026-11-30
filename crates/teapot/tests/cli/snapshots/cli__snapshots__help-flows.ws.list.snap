@@ -10,10 +10,11 @@ Arguments:
   <FLOW>  Flow id, or a selector such as `@last`.
 
 Options:
-      --after <SEQ>  Continue after this message sequence, from the `next-page` advice of
-                     the preceding call for the same flow.
+      --after <SEQ>  Continue after this message sequence, from the `next-page`
+                     advice of the preceding call for the same flow.
       --limit <N>    Most message rows, 1 to 1000. [default: 100]
-      --preview      Include a short captured payload prefix for each row in JSON.
+      --preview      Include a short captured payload prefix for each row in
+                     JSON.
   -h, --help         Print help
 
 Global options: --project, --format/--json, --fields, --no-header, --raw,

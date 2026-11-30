@@ -7,50 +7,68 @@ Send copies of a request at the same moment and group the answers
 Usage: teapot flows race [OPTIONS] [FLOW]
 
 Arguments:
-  [FLOW]  The flow whose request is raced: an ID, `@last`, `@-n` or `@sel`. Not with
-          `--macro`.
+  [FLOW]  The flow whose request is raced: an ID, `@last`, `@-n` or `@sel`. Not
+          with `--macro`.
 
 Options:
-      --http2                     Use one HTTP/2 connection and release every stream's `END_STREAM` frame
-                                  in one transport write. This is also the default for an HTTP/2 flow.
-                                  Requires `https`; cleartext h2c is refused before the race starts.
-      --macro <NAME>              Race a step of this macro (its file name without `.toml`): the steps
-                                  before `--step` run fresh in the same job, their variables go into
-                                  the step. Needs `--step`.
-      --once                      Say the action should succeed once: more than one success is then a
-                                  `race.condition` finding.
-      --ref <REF>                 A caller reference for this race job. Each race member and earlier
-                                  macro step is its own Hallpass debit, verified with `jobs lookup`.
-      --run <RUN>                 Group this referenced job in the current `runs show` snapshot.
-                                  Requires `--ref`.
-      --session <NAME|anon|none>  `NAME`: send as that session. `anon`: with no credentials. `none`:
-                                  the request as recorded. Default: the project default, else none.
-      --step <N>                  With `--macro`: the step to race, from 1.
-      --success <FILTER>          What counts as a success with `--once`: a filter of response terms
-                                  (`status:200 res.body:"redeemed"`). Default: a 2xx answer.
-      --times <N>                 Copies of the request, 1 to 100 (a race has 2 to 100 requests in
-                                  all). Default 20; with `--with`, 1.
-      --with <FLOW>               Another flow raced against it, once: an ID, `@last`, `@-n` or `@sel`.
-                                  Repeatable. All requests must go
-                                  to one host.
-  -h, --help                      Print help
+      --http2
+          Use one HTTP/2 connection and release every stream's `END_STREAM`
+          frame in one transport write. This is also the default for an HTTP/2
+          flow. Requires `https`; cleartext h2c is refused before the race
+          starts.
+      --macro <NAME>
+          Race a step of this macro (its file name without `.toml`): the steps
+          before `--step` run fresh in the same job, their variables go into
+          the step. Needs `--step`.
+      --once
+          Say the action should succeed once: more than one success is then a
+          `race.condition` finding.
+      --ref <REF>
+          A caller reference for this race job. Each race member and earlier
+          macro step is its own Hallpass debit, verified with `jobs lookup`.
+      --run <RUN>
+          Group this referenced job in the current `runs show` snapshot.
+          Requires `--ref`.
+      --session <NAME|anon|none>
+          `NAME`: send as that session. `anon`: with no credentials. `none`:
+          the request as recorded. Default: the project default, else none.
+      --step <N>
+          With `--macro`: the step to race, from 1.
+      --success <FILTER>
+          What counts as a success with `--once`: a filter of response terms
+          (`status:200 res.body:"redeemed"`). Default: a 2xx answer.
+      --times <N>
+          Copies of the request, 1 to 100 (a race has 2 to 100 requests in
+          all). Default 20; with `--with`, 1.
+      --with <FLOW>
+          Another flow raced against it, once: an ID, `@last`, `@-n` or `@sel`.
+          Repeatable. All requests must go
+          to one host.
+  -h, --help
+          Print help
 
 Global options:
-      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
       --pass <FILE>         hallpass pass file to start the engine with
       --enforce             Run the engine under playpen
       --no-enforce          Do not run the engine under playpen
       --lock-policy         Lock the engine's policy for its lifetime
-      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
       --json                Same as --format json: the JSON envelope
       --no-color            No colour (also NO_COLOR, TERM=dumb)
       --quiet               Leave out Next: and note lines
-      --yes                 Confirm a level-2 destructive command without a prompt
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
       --dry-run             Show what would change and change nothing
-      --raw                 Print captured data unescaped (terminal control sequences included)
-      --no-header           Leave out the header row of a table (text and pretty)
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
-      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
 
 Runs a job (`jobs list`; kind `race`) that tests whether the application handles
 concurrent identical requests safely. For HTTP/1 it opens one connection for

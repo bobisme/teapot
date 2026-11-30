@@ -11,57 +11,80 @@ Arguments:
           `--macro` (the request is step N of the macro).
 
 Options:
-      --as-sent                    Send the stored upstream bytes, or the received bytes if unavailable.
-                                   Requires an exact stored request and takes no edits.
-      --body <TEXT|@FILE|->        A new body: text, `@FILE` (an absolute path) or `-` (standard input).
-      --follow <N>                 Follow up to this many redirects (0: none, at most 20). Each hop is
-                                   checked like the first request and spends a unit. [default: 0]
-      --headed                     With `--macro --solve`: show the solve browser for operator action.
-      --header <'NAME: VALUE'>     A header, `'Name: value'`; replaces every header of that name,
-                                   `'Name:'` removes it. Repeatable.
-      --http1                      Force HTTP/1.1 instead of using the recorded flow protocol.
-      --http2                      Offer HTTP/2 over TLS instead of using the recorded flow protocol.
-      --macro <NAME>               Replay a step of this macro (its file name without `.toml`): the
-                                   steps before `--step` run fresh in the same job, their variables go
-                                   into the step, then the edits apply and it is sent. Needs `--step`.
-      --raw-file <FILE>            Send the bytes of this file exactly, uncorrected, to the flow's
-                                   destination. Not with edits, `--request` or `--as-sent`.
-      --request <FILE|->           The whole edited request, start line, headers and body: a file or
-                                   `-` for standard input (the CLI reads it; over the control socket
-                                   this is the request text). Re-serialised with `Content-Length`
-                                   corrected; `--set`, `--header` and `--body` apply after it.
-      --session <NAME|anon|none>   `NAME`: send as that session. `anon`: send with no credentials
-                                   (Cookie, Authorization and every session's extra header names are
-                                   removed). `none`: no session, the flow as recorded, overriding the
-                                   project default. Without it the project default (`sessions use`) is
-                                   used, else none. Not with `--as-sent` or `--raw-file` (raw bytes go
-                                   as written).
-      --set <LOCATION:PATH=VALUE>  An edit of the request, `LOCATION:PATH=VALUE` (`json:items[0].qty=-1`).
-                                   Repeatable; the locations are listed in the description below.
-      --solve                      With `--macro`: opt in to one contained browser clearance solve when
-                                   the replay job encounters a supported JavaScript challenge.
-      --step <N>                   With `--macro`: the step to replay, from 1.
-      --times <N>                  Send it this many times, one after another (1 to 100). Every unit is
-                                   reserved before the first is sent; each copy is a flow with the same
-                                   parent. [default: 1]
-  -h, --help                       Print help
+      --as-sent
+          Send the stored upstream bytes, or the received bytes if unavailable.
+          Requires an exact stored request and takes no edits.
+      --body <TEXT|@FILE|->
+          A new body: text, `@FILE` (an absolute path) or `-` (standard input).
+      --follow <N>
+          Follow up to this many redirects (0: none, at most 20). Each hop is
+          checked like the first request and spends a unit. [default: 0]
+      --headed
+          With `--macro --solve`: show the solve browser for operator action.
+      --header <'NAME: VALUE'>
+          A header, `'Name: value'`; replaces every header of that name,
+          `'Name:'` removes it. Repeatable.
+      --http1
+          Force HTTP/1.1 instead of using the recorded flow protocol.
+      --http2
+          Offer HTTP/2 over TLS instead of using the recorded flow protocol.
+      --macro <NAME>
+          Replay a step of this macro (its file name without `.toml`): the
+          steps before `--step` run fresh in the same job, their variables go
+          into the step, then the edits apply and it is sent. Needs `--step`.
+      --raw-file <FILE>
+          Send the bytes of this file exactly, uncorrected, to the flow's
+          destination. Not with edits, `--request` or `--as-sent`.
+      --request <FILE|->
+          The whole edited request, start line, headers and body: a file or
+          `-` for standard input (the CLI reads it; over the control socket
+          this is the request text). Re-serialised with `Content-Length`
+          corrected; `--set`, `--header` and `--body` apply after it.
+      --session <NAME|anon|none>
+          `NAME`: send as that session. `anon`: send with no credentials
+          (Cookie, Authorization and every session's extra header names are
+          removed). `none`: no session, the flow as recorded, overriding the
+          project default. Without it the project default (`sessions use`) is
+          used, else none. Not with `--as-sent` or `--raw-file` (raw bytes go
+          as written).
+      --set <LOCATION:PATH=VALUE>
+          An edit of the request, `LOCATION:PATH=VALUE`
+          (`json:items[0].qty=-1`). Repeatable; the locations are listed in the
+          description below.
+      --solve
+          With `--macro`: opt in to one contained browser clearance solve when
+          the replay job encounters a supported JavaScript challenge.
+      --step <N>
+          With `--macro`: the step to replay, from 1.
+      --times <N>
+          Send it this many times, one after another (1 to 100). Every unit is
+          reserved before the first is sent; each copy is a flow with the same
+          parent. [default: 1]
+  -h, --help
+          Print help
 
 Global options:
-      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
       --pass <FILE>         hallpass pass file to start the engine with
       --enforce             Run the engine under playpen
       --no-enforce          Do not run the engine under playpen
       --lock-policy         Lock the engine's policy for its lifetime
-      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
       --json                Same as --format json: the JSON envelope
       --no-color            No colour (also NO_COLOR, TERM=dumb)
       --quiet               Leave out Next: and note lines
-      --yes                 Confirm a level-2 destructive command without a prompt
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
       --dry-run             Show what would change and change nothing
-      --raw                 Print captured data unescaped (terminal control sequences included)
-      --no-header           Leave out the header row of a table (text and pretty)
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
-      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
 
 Sends a flow's request again, as it was or edited, and records the answer as a
 new flow whose parent is the original; the result ends with the diff summary

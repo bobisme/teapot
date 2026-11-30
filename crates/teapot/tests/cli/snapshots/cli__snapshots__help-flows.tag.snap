@@ -7,31 +7,38 @@ Add or remove tags on flows
 Usage: teapot flows tag [OPTIONS] <FLOW|FILTER> <TAG>...
 
 Arguments:
-  <FLOW|FILTER>  The flows: comma-separated IDs or selectors (`@last`, `@-n`, `@sel`);
-                 or a filter (one quoted argument). In a list, repeats name a flow once.
-  <TAG>...       The tags to add (to remove with `--remove`): letters, digits and
-                 `_ - . : / @ + =`, up to 64 bytes each.
+  <FLOW|FILTER>  The flows: comma-separated IDs or selectors (`@last`, `@-n`,
+                 `@sel`); or a filter (one quoted argument). In a list, repeats
+                 name a flow once.
+  <TAG>...       The tags to add (to remove with `--remove`): letters, digits
+                 and `_ - . : / @ + =`, up to 64 bytes each.
 
 Options:
       --remove  Remove the tags instead of adding them.
   -h, --help    Print help
 
 Global options:
-      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
       --pass <FILE>         hallpass pass file to start the engine with
       --enforce             Run the engine under playpen
       --no-enforce          Do not run the engine under playpen
       --lock-policy         Lock the engine's policy for its lifetime
-      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
       --json                Same as --format json: the JSON envelope
       --no-color            No colour (also NO_COLOR, TERM=dumb)
       --quiet               Leave out Next: and note lines
-      --yes                 Confirm a level-2 destructive command without a prompt
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
       --dry-run             Show what would change and change nothing
-      --raw                 Print captured data unescaped (terminal control sequences included)
-      --no-header           Leave out the header row of a table (text and pretty)
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
-      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
 
 Adds tags to the flows <target> names, or with --remove takes them off. Find
 tagged flows with the filter `tag:NAME` in `flows list`, `flows export` and the

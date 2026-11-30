@@ -2,7 +2,8 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-Show the stored authorization results as a grid of endpoints by session, surprising cells marked
+Show the stored authorization results as a grid of endpoints by session,
+surprising cells marked
 
 Usage: teapot authz matrix [OPTIONS] [FILTER]...
 
@@ -11,30 +12,38 @@ Arguments:
                (no wildcards, each at most once); every term must match.
 
 Options:
-      --after <CURSOR>       Start after this row: the `next_cursor` of the page before.
+      --after <CURSOR>       Start after this row: the `next_cursor` of the page
+                             before.
   -n, --limit <LIMIT>        Most shape rows, 1 to 1000. [default: 50]
-      --sessions <SESSIONS>  The session columns, comma-separated (`alice,bob,anon`); at most 8.
-                             Default: the shown rows' reference sessions first, then every session
+      --sessions <SESSIONS>  The session columns, comma-separated
+                             (`alice,bob,anon`); at most 8. Default: the shown
+                             rows' reference sessions first, then every session
                              that has a result (`anon` last; the first 8).
       --surprising           Only the surprising rows.
   -h, --help                 Print help
 
 Global options:
-      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
       --pass <FILE>         hallpass pass file to start the engine with
       --enforce             Run the engine under playpen
       --no-enforce          Do not run the engine under playpen
       --lock-policy         Lock the engine's policy for its lifetime
-      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
       --json                Same as --format json: the JSON envelope
       --no-color            No colour (also NO_COLOR, TERM=dumb)
       --quiet               Leave out Next: and note lines
-      --yes                 Confirm a level-2 destructive command without a prompt
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
       --dry-run             Show what would change and change nothing
-      --raw                 Print captured data unescaped (terminal control sequences included)
-      --no-header           Leave out the header row of a table (text and pretty)
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
-      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
 
 Reads the results `authz compare` stored and lays them out: one row per endpoint
 shape, one column per session (--sessions, or every session with a result, anon

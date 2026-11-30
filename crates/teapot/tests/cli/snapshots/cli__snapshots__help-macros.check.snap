@@ -10,56 +10,69 @@ Arguments:
   <NAME>  The macro: its file name without `.toml`.
 
 Options:
-      --again <ID|@sel,...>  A second recording of the same steps, one flow per step in step
-                             order (needs `--flows`); accepts the same IDs and `@sel`. A value a response issued that the file
-                             writes literally is `stale-literal`; with a second recording, a value
-                             that is the same in both (a constant the server echoes) is not.
-      --flows <ID|@sel,...>  The flows the macro's steps were recorded from, one per step in step
-                             order: IDs or `@sel`, repeatable or separated by
-                             commas (the IDs `macros create --from` takes). Without them the
+      --again <ID|@sel,...>  A second recording of the same steps, one flow per
+                             step in step order (needs `--flows`); accepts the
+                             same IDs and `@sel`. A value a response issued that
+                             the file writes literally is `stale-literal`; with
+                             a second recording, a value that is the same in
+                             both (a constant the server echoes) is not.
+      --flows <ID|@sel,...>  The flows the macro's steps were recorded from, one
+                             per step in step order: IDs or `@sel`, repeatable
+                             or separated by commas (the IDs
+                             `macros create --from` takes). Without them the
                              recorded responses are not checked.
       --from <ID|@sel,...>   Alias for --flows, matching macros create --from.
-      --no-responses         Check only what the file alone can tell (sessions, secrets, origins,
-                             state-changing steps). Without this and without `--flows`, the check
-                             fails: it looked at no response.
-      --session <NAME>       The session the macro runs in: `{{session.header.<name>}}`
-                             references are checked against its headers and origins. A stored
-                             session's name (`anon` and `none` are not taken).
+      --no-responses         Check only what the file alone can tell (sessions,
+                             secrets, origins, state-changing steps). Without
+                             this and without `--flows`, the check fails: it
+                             looked at no response.
+      --session <NAME>       The session the macro runs in:
+                             `{{session.header.<name>}}` references are checked
+                             against its headers and origins. A stored session's
+                             name (`anon` and `none` are not taken).
   -h, --help                 Print help
 
 Global options:
-      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
       --pass <FILE>         hallpass pass file to start the engine with
       --enforce             Run the engine under playpen
       --no-enforce          Do not run the engine under playpen
       --lock-policy         Lock the engine's policy for its lifetime
-      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
       --json                Same as --format json: the JSON envelope
       --no-color            No colour (also NO_COLOR, TERM=dumb)
       --quiet               Leave out Next: and note lines
-      --yes                 Confirm a level-2 destructive command without a prompt
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
       --dry-run             Show what would change and change nothing
-      --raw                 Print captured data unescaped (terminal control sequences included)
-      --no-header           Leave out the header row of a table (text and pretty)
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
-      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
 
 Re-runs correlation on the macro's recorded requests and responses and reports,
 by step and location and never by value:
 - each value a request sends that no earlier response explains (`not-found` is
-  usually a value made by script in the browser; `encoded` means a response holds
-  it only encoded, so a `compute` step is needed; `no-rule`, `no-substitution`,
-  `limit`);
+  usually a value made by script in the browser; `encoded` means a response
+  holds it only encoded, so a `compute` step is needed; `no-rule`,
+  `no-substitution`, `limit`);
 - each value an earlier response issued that the file still writes literally,
-  with no rule and no substitution (`stale-literal`: it replays the old value and
-  fails; the finding names the step, location, name, size and the rule that would
-  read it, and the fix prints the rules `macros create --dry-run` would write);
+  with no rule and no substitution (`stale-literal`: it replays the old value
+  and fails; the finding names the step, location, name, size and the rule that
+  would read it, and the fix prints the rules `macros create --dry-run` would
+  write);
 - each rule of the file that reads nothing from its recorded response any more;
 - each `{{secret:<session>.<name>}}` whose session or secret is not in the
   project;
 - each secret or `{{session.header.<name>}}` that would go to an origin its
   session does not send credentials to (fix:
-  `teapot sessions set <name> --add-origin <origin>`, or take the reference out);
+  `teapot sessions set <name> --add-origin <origin>`, or take the reference
+  out);
 - and the steps that change state.
 
 --again takes a second recording of the same steps (one flow per step, with

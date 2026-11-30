@@ -4,36 +4,45 @@ expression: help
 ---
 Write a commented script template: a hook, a command, a check or a lead rule
 
-Usage: teapot scripts new [OPTIONS] <hook|command|passive-check|active-check|lead> [NAME]
+Usage: teapot scripts new [OPTIONS]
+<hook|command|passive-check|active-check|lead> [NAME]
 
 Arguments:
   <hook|command|passive-check|active-check|lead>
-          The template: `hook`, `command`, `passive-check`, `active-check` or `lead`.
+          The template: `hook`, `command`, `passive-check`, `active-check` or
+          `lead`.
   [NAME]
           The script's name, the file stem: 1 to 64 letters, digits, `-` and
           `_`. Defaults to `my-` and the kind (`my-hook`, `my-passive-check`).
 
 Options:
-      --in-project  Write to this project's `.teapot/scripts/` instead of the user's
-                    script directory. A project script runs only after `scripts trust`.
+      --in-project  Write to this project's `.teapot/scripts/` instead of the
+                    user's script directory. A project script runs only after
+                    `scripts trust`.
   -h, --help        Print help
 
 Global options:
-      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
       --pass <FILE>         hallpass pass file to start the engine with
       --enforce             Run the engine under playpen
       --no-enforce          Do not run the engine under playpen
       --lock-policy         Lock the engine's policy for its lifetime
-      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
       --json                Same as --format json: the JSON envelope
       --no-color            No colour (also NO_COLOR, TERM=dumb)
       --quiet               Leave out Next: and note lines
-      --yes                 Confirm a level-2 destructive command without a prompt
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
       --dry-run             Show what would change and change nothing
-      --raw                 Print captured data unescaped (terminal control sequences included)
-      --no-header           Leave out the header row of a table (text and pretty)
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
-      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
 
 Writes a template script that passes `scripts check` and explains, in its
 comments, how it runs. `hook` is a `t.on` script and `command` a `t.command`

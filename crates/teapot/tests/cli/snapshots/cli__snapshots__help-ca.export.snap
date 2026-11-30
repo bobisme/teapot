@@ -11,30 +11,38 @@ Arguments:
           the result (`pem`, or `der-base64` with `--der`).
 
 Options:
-      --der             Export DER instead of PEM. To get raw DER bytes, use `--out`.
-      --key-out <PATH>  With `--with-key`: the file to write the key to. It is created mode
-                        0600 and the command refuses if it already exists. The key is never
-                        printed.
-      --with-key        Also export the private key. Level 3: needs a typed confirmation at a
-                        terminal that no flag skips, and `--key-out`.
+      --der             Export DER instead of PEM. To get raw DER bytes, use
+                        `--out`.
+      --key-out <PATH>  With `--with-key`: the file to write the key to. It is
+                        created mode 0600 and the command refuses if it already
+                        exists. The key is never printed.
+      --with-key        Also export the private key. Level 3: needs a typed
+                        confirmation at a terminal that no flag skips, and
+                        `--key-out`.
   -h, --help            Print help
 
 Global options:
-      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
       --pass <FILE>         hallpass pass file to start the engine with
       --enforce             Run the engine under playpen
       --no-enforce          Do not run the engine under playpen
       --lock-policy         Lock the engine's policy for its lifetime
-      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
       --json                Same as --format json: the JSON envelope
       --no-color            No colour (also NO_COLOR, TERM=dumb)
       --quiet               Leave out Next: and note lines
-      --yes                 Confirm a level-2 destructive command without a prompt
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
       --dry-run             Show what would change and change nothing
-      --raw                 Print captured data unescaped (terminal control sequences included)
-      --no-header           Leave out the header row of a table (text and pretty)
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
-      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
 
 Exports the public CA certificate as PEM (default) or DER, to a file or in the
 result. `--with-key` also exports the PRIVATE KEY, which lets its holder
@@ -67,5 +75,6 @@ Agent workflow:
   teapot ca install
 
 Read-only; runs without an engine when none is running.
-Up to level 3 (human only): some uses need a typed confirmation at a terminal; no flag skips it.
+Up to level 3 (human only): some uses need a typed confirmation at a terminal;
+no flag skips it.
 Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

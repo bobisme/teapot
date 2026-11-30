@@ -11,48 +11,67 @@ Arguments:
           (`anon`, `none` and `default` are reserved).
 
 Options:
-      --cookie <NAME=@FILE>     A cookie, `NAME=VALUE`. A value that starts with `@` is always read as
-                                a file name and a value of `-` is standard input, so a literal value
-                                that starts with `@` or is `-` must come through a file or standard
-                                input. A value typed here is visible to other users of the machine and
-                                stays in shell history: prefer `@FILE` or `-`. Repeatable.
-      --domain <HOST>           A host the cookies of `--cookie` belong to (host-only, path `/`).
-                                Repeatable; needed with `--cookie`.
-      --header <'NAME: @FILE'>  An extra header, `NAME: VALUE`. A value that starts with `@` is always
-                                read as a file name and a value of `-` is standard input, so a literal
-                                value that starts with `@` or is `-` must come through a file or
-                                standard input. A value typed here is visible to other users of the
-                                machine and stays in shell history: prefer `@FILE` or `-`. Sent only
-                                to the session's origins. Repeatable.
-      --logged-out <FILTER>     A filter expression that means the session is logged out.
-      --login <MACRO>           The macro that logs the session in (`.teapot/macros/<name>.toml`).
-      --origin <ORIGIN>         An origin its headers and secrets may go to, such as
-                                `https://app.example.test` or `https://*.example.test`. Repeatable.
-      --secret <NAME=@FILE>     A credential for macros (`{{secret:<session>.<name>}}`), `NAME=VALUE`.
-                                A value that starts with `@` is always read as a file name and a value
-                                of `-` is standard input, so a literal value that starts with `@` or
-                                is `-` must come through a file or standard input. A value typed here
-                                is visible to other users of the machine and stays in shell history:
-                                prefer `@FILE` or `-`. Used only toward the session's origins.
+      --cookie <NAME=@FILE>     A cookie, `NAME=VALUE`. A value that starts with
+                                `@` is always read as a file name and a value of
+                                `-` is standard input, so a literal value that
+                                starts with `@` or is `-` must come through a
+                                file or standard input. A value typed here is
+                                visible to other users of the machine and stays
+                                in shell history: prefer `@FILE` or `-`.
                                 Repeatable.
+      --domain <HOST>           A host the cookies of `--cookie` belong to
+                                (host-only, path `/`). Repeatable; needed with
+                                `--cookie`.
+      --header <'NAME: @FILE'>  An extra header, `NAME: VALUE`. A value that
+                                starts with `@` is always read as a file name
+                                and a value of `-` is standard input, so a
+                                literal value that starts with `@` or is `-`
+                                must come through a file or standard input. A
+                                value typed here is visible to other users of
+                                the machine and stays in shell history: prefer
+                                `@FILE` or `-`. Sent only to the session's
+                                origins. Repeatable.
+      --logged-out <FILTER>     A filter expression that means the session is
+                                logged out.
+      --login <MACRO>           The macro that logs the session in
+                                (`.teapot/macros/<name>.toml`).
+      --origin <ORIGIN>         An origin its headers and secrets may go to,
+                                such as `https://app.example.test` or
+                                `https://*.example.test`. Repeatable.
+      --secret <NAME=@FILE>     A credential for macros
+                                (`{{secret:<session>.<name>}}`), `NAME=VALUE`. A
+                                value that starts with `@` is always read as a
+                                file name and a value of `-` is standard input,
+                                so a literal value that starts with `@` or is
+                                `-` must come through a file or standard input.
+                                A value typed here is visible to other users of
+                                the machine and stays in shell history: prefer
+                                `@FILE` or `-`. Used only toward the session's
+                                origins. Repeatable.
   -h, --help                    Print help
 
 Global options:
-      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
       --pass <FILE>         hallpass pass file to start the engine with
       --enforce             Run the engine under playpen
       --no-enforce          Do not run the engine under playpen
       --lock-policy         Lock the engine's policy for its lifetime
-      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
       --json                Same as --format json: the JSON envelope
       --no-color            No colour (also NO_COLOR, TERM=dumb)
       --quiet               Leave out Next: and note lines
-      --yes                 Confirm a level-2 destructive command without a prompt
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
       --dry-run             Show what would change and change nothing
-      --raw                 Print captured data unescaped (terminal control sequences included)
-      --no-header           Leave out the header row of a table (text and pretty)
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
-      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
 
 Creates a session with its cookies, extra headers and secrets, stored in the
 project database (never in config.toml; the login macro, the logged-out rule and

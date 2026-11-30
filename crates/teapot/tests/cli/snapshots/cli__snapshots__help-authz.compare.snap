@@ -8,43 +8,55 @@ Usage: teapot authz compare [OPTIONS] --sessions <SESSIONS> [FILTER]...
 
 Arguments:
   [FILTER]...  Filter terms selecting the flows (`host:app.example.test`,
-               `shape:s1-...`); every term must match. The flows this command sent
-               itself are never selected.
+               `shape:s1-...`); every term must match. The flows this command
+               sent itself are never selected.
 
 Options:
       --all                  Every selected flow, not one per endpoint shape.
-      --max-requests <N>     The job's request budget; default `[jobs] max-requests`.
-      --methods <METHODS>    `get` (default): only GET and HEAD are sent. `all`: every method,
-                             state-changing ones included (level 2). [default: get] [possible values: get, all]
-      --ref <REF>            A caller reference for this comparison job. Each originated request
-                             is its own Hallpass debit, verified with `jobs lookup`.
-      --reference <SESSION>  The session the references are sent as. Default: the session each
-                             flow was recorded with (a flow with none is skipped).
-      --run <RUN>            Group this referenced job in the current `runs show` snapshot.
-                             Requires `--ref`.
-      --sessions <SESSIONS>  The sessions to send as, comma-separated (`alice,bob,anon`); `anon`
-                             sends with no credentials. At most 8.
-      --wait                 Answer when the job ends with up to 2,000 stored rows. Without it
-                             the command answers at once with the job id. Ctrl-C ends the wait
-                             and the job keeps running.
+      --max-requests <N>     The job's request budget; default
+                             `[jobs] max-requests`.
+      --methods <METHODS>    `get` (default): only GET and HEAD are sent. `all`:
+                             every method, state-changing ones included (level
+                             2). [default: get] [possible values: get, all]
+      --ref <REF>            A caller reference for this comparison job. Each
+                             originated request is its own Hallpass debit,
+                             verified with `jobs lookup`.
+      --reference <SESSION>  The session the references are sent as. Default:
+                             the session each flow was recorded with (a flow
+                             with none is skipped).
+      --run <RUN>            Group this referenced job in the current
+                             `runs show` snapshot. Requires `--ref`.
+      --sessions <SESSIONS>  The sessions to send as, comma-separated
+                             (`alice,bob,anon`); `anon` sends with no
+                             credentials. At most 8.
+      --wait                 Answer when the job ends with up to 2,000 stored
+                             rows. Without it the command answers at once with
+                             the job id. Ctrl-C ends the wait and the job keeps
+                             running.
   -h, --help                 Print help
 
 Global options:
-      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
       --pass <FILE>         hallpass pass file to start the engine with
       --enforce             Run the engine under playpen
       --no-enforce          Do not run the engine under playpen
       --lock-policy         Lock the engine's policy for its lifetime
-      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
       --json                Same as --format json: the JSON envelope
       --no-color            No colour (also NO_COLOR, TERM=dumb)
       --quiet               Leave out Next: and note lines
-      --yes                 Confirm a level-2 destructive command without a prompt
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
       --dry-run             Show what would change and change nothing
-      --raw                 Print captured data unescaped (terminal control sequences included)
-      --no-header           Leave out the header row of a table (text and pretty)
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
-      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
 
 Selects the flows FILTER matches (one per endpoint shape, the newest, unless
 --all) and runs a job (`jobs list`; kind `authz-compare`): each flow's request

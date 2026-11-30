@@ -8,47 +8,60 @@ Usage: teapot sitemap show [OPTIONS] [HOST] [FILTER]...
 
 Arguments:
   [HOST]       Only this host (any scheme and port), as `sitemap show` lists it.
-  [FILTER]...  Only the nodes with a flow that matches this filter (the flow filter
-               language; terms are joined with a space and every one must match):
-               the words after HOST, or `--filter`.
-               Each node is looked up with `<filter> shape:<key>`: the number of
-               nodes checked is bounded and a result cut by it says so.
+  [FILTER]...  Only the nodes with a flow that matches this filter (the flow
+               filter language; terms are joined with a space and every one must
+               match): the words after HOST, or `--filter`. Each node is looked
+               up with `<filter> shape:<key>`: the number of nodes checked is
+               bounded and a result cut by it says so.
 
 Options:
-      --filter <FILTER>       The same as the FILTER words; may be given more than once.
-      --all                   Do not fold: show every child of every directory (still bounded by
-                              `--limit`).
-      --depth <N>             Show only nodes with at most this many path segments.
-      --fold <N>              Literal children of a directory shown before the rest are folded
-                              into one line; at least 1. [default: 20]
-      --in-scope              Show only the hosts judged in scope. The default, when the scope has
-                              entries, is to hide the hosts judged out of scope.
+      --filter <FILTER>       The same as the FILTER words; may be given more
+                              than once.
+      --all                   Do not fold: show every child of every directory
+                              (still bounded by `--limit`).
+      --depth <N>             Show only nodes with at most this many path
+                              segments.
+      --fold <N>              Literal children of a directory shown before the
+                              rest are folded into one line; at least 1.
+                              [default: 20]
+      --in-scope              Show only the hosts judged in scope. The default,
+                              when the scope has entries, is to hide the hosts
+                              judged out of scope.
       --include-out-of-scope  Show the hosts judged out of scope too.
-      --include-probes        Show the probe nodes too: the endpoints that only scan and fuzz
-                              requests reached and that got no answer below 400.
-  -n, --limit <LIMIT>         Most rows of the reply (host, directory, fold and node rows), 1 to
-                              10000. [default: 50]
-      --path <PATH>           Only this path template and what is below it (`/api`): a directory as
-                              the tree shows it, with placeholders as written (`/orders/{id}`).
-      --wait                  Wait up to five seconds for the running engine's map to fold the flows already stored.
+      --include-probes        Show the probe nodes too: the endpoints that only
+                              scan and fuzz requests reached and that got no
+                              answer below 400.
+  -n, --limit <LIMIT>         Most rows of the reply (host, directory, fold and
+                              node rows), 1 to 10000. [default: 50]
+      --path <PATH>           Only this path template and what is below it
+                              (`/api`): a directory as the tree shows it, with
+                              placeholders as written (`/orders/{id}`).
+      --wait                  Wait up to five seconds for the running engine's
+                              map to fold the flows already stored.
   -h, --help                  Print help
 
 Global options:
-      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
       --pass <FILE>         hallpass pass file to start the engine with
       --enforce             Run the engine under playpen
       --no-enforce          Do not run the engine under playpen
       --lock-policy         Lock the engine's policy for its lifetime
-      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
       --json                Same as --format json: the JSON envelope
       --no-color            No colour (also NO_COLOR, TERM=dumb)
       --quiet               Leave out Next: and note lines
-      --yes                 Confirm a level-2 destructive command without a prompt
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
       --dry-run             Show what would change and change nothing
-      --raw                 Print captured data unescaped (terminal control sequences included)
-      --no-header           Leave out the header row of a table (text and pretty)
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
-      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
 
 Shows the endpoints the proxy, the crawler and replays have seen, as a tree of
 host, then path, then method. A path is a template: `/orders/{id}` is every

@@ -551,11 +551,35 @@ fn record(out: &mut String, map: &Map<String, Value>, style: &Style) {
             }
             continue;
         }
-        let value = cell(raw, style);
         let pad = width - key.chars().count() + 2;
+        // bn-jq0v: a list that would run past the line is one item a line,
+        // under the first, each wrapped to the line.
+        if let Value::Array(items) = raw
+            && items.len() > 1
+            && width + 2 + cell(raw, style).chars().count() > LINE_WIDTH
+        {
+            let indent = width + 2;
+            let room = LINE_WIDTH.saturating_sub(indent).max(20);
+            for (n, item) in items.iter().enumerate() {
+                let item = nested(item, style);
+                for (m, piece) in wrap(&item, room).iter().enumerate() {
+                    let lead = match (n, m) {
+                        (0, 0) => format!("{key}{}", " ".repeat(pad)),
+                        (_, 0) => " ".repeat(indent),
+                        _ => " ".repeat(indent + 2),
+                    };
+                    let _ = writeln!(out, "{lead}{piece}");
+                }
+            }
+            continue;
+        }
+        let value = cell(raw, style);
         let _ = writeln!(out, "{key}{}{value}", " ".repeat(pad));
     }
 }
+
+/// The column a record's long lists wrap to.
+const LINE_WIDTH: usize = 80;
 
 /// A value a record with `omit_empty` leaves out: null, or an empty string,
 /// list or object.
@@ -766,6 +790,28 @@ mod tests {
         assert_eq!(envelope(&e, &s), "\u{1b}[1mid  a\u{1b}[0m\n1   x\n");
         s.header = false;
         assert_eq!(envelope(&e, &s), "1  x\n");
+    }
+
+    /// bn-jq0v: a list too long for one line is one item a line.
+    #[test]
+    fn a_long_list_in_a_record_is_one_item_per_line() {
+        let items: Vec<Value> = (0..4)
+            .map(|n| json!({"name": format!("script-number-{n}.lua"), "failures": n, "state": "loaded"}))
+            .collect();
+        let e = env(
+            json!({"id": 7, "scripts": items, "few": ["a", "b"]}),
+            vec![],
+        );
+        let out = envelope(&e, &style(Format::Text));
+        assert!(out.lines().all(|l| l.chars().count() <= 80), "{out}");
+        assert!(out.contains("few      a; b\n"), "{out}");
+        let listed: Vec<&str> = out
+            .lines()
+            .filter(|l| l.contains("script-number-"))
+            .collect();
+        assert_eq!(listed.len(), 4, "{out}");
+        assert!(listed[0].starts_with("scripts  ("), "{out}");
+        assert!(listed[1].starts_with("         ("), "{out}");
     }
 
     #[test]

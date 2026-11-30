@@ -10,31 +10,40 @@ Arguments:
   <NAME>  The macro: its file name without `.toml`.
 
 Options:
-      --from <ID|@sel,...>  The flows, as comma-separated IDs or `@sel` entries (`401,405,@sel`). A
-                            repeated flow is taken once. The steps are in flow order whatever the
-                            order given (later steps use values from earlier answers).
-      --keep-literals       Write values that look like no credential as they are.
+      --from <ID|@sel,...>  The flows, as comma-separated IDs or `@sel` entries
+                            (`401,405,@sel`). A repeated flow is taken once. The
+                            steps are in flow order whatever the order given
+                            (later steps use values from earlier answers).
+      --keep-literals       Write values that look like no credential as they
+                            are.
       --replace             Replace a macro of that name (destructive level 2).
-      --session <NAME>      The session whose secrets hold the credentials. A stored session's
-                            name (`anon` and `none` are not taken).
+      --session <NAME>      The session whose secrets hold the credentials. A
+                            stored session's name (`anon` and `none` are not
+                            taken).
   -h, --help                Print help
 
 Global options:
-      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
       --pass <FILE>         hallpass pass file to start the engine with
       --enforce             Run the engine under playpen
       --no-enforce          Do not run the engine under playpen
       --lock-policy         Lock the engine's policy for its lifetime
-      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
       --json                Same as --format json: the JSON envelope
       --no-color            No colour (also NO_COLOR, TERM=dumb)
       --quiet               Leave out Next: and note lines
-      --yes                 Confirm a level-2 destructive command without a prompt
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
       --dry-run             Show what would change and change nothing
-      --raw                 Print captured data unescaped (terminal control sequences included)
-      --no-header           Leave out the header row of a table (text and pretty)
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
-      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
 
 Writes the macro NAME from the flows --from names (comma-separated IDs or `@sel`
 entries, at most 256 unique flows), as `macros stop` does for a recording: the

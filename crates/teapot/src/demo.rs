@@ -204,10 +204,30 @@ fn detach(
     let line = match line_rx.recv_timeout(START_GUARD) {
         Ok(Ok(line)) if !line.trim().is_empty() => line,
         other => {
-            let _ = child.kill();
-            let _ = child.wait();
+            let timed_out = other.is_err();
+            if timed_out {
+                let _ = child.kill();
+            }
+            let status = child.wait();
             let _ = reader.join();
             let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
+            // The child refused on its own (demo-running, not-a-demo-project,
+            // pass-not-found, ...): its error is the answer, in the format it
+            // printed it, with its exit code.
+            let child_exit = status
+                .ok()
+                .and_then(|s| s.code())
+                .and_then(|c| u8::try_from(c).ok())
+                .and_then(Exit::from_code)
+                .filter(|exit| !timed_out && *exit != Exit::Success);
+            if let Some(exit) = child_exit
+                && !log_text.trim().is_empty()
+            {
+                let _ = std::fs::remove_file(&log_path);
+                let _ = stderr.write_all(log_text.as_bytes());
+                let _ = stderr.flush();
+                return exit;
+            }
             let detail = match other {
                 Err(_) => "timed out".to_owned(),
                 _ => log_text.lines().last().unwrap_or("it exited").to_owned(),

@@ -139,6 +139,7 @@ impl Catalog {
                  Run `teapot demo` for a guided tour with a local practice app.",
             )
             .after_help(root_help())
+            .max_term_width(PROSE_WIDTH)
             .subcommand_required(true)
             .arg_required_else_help(true);
         let root = globals::add(root);
@@ -263,13 +264,25 @@ impl Parsed<'_> {
     }
 }
 
+/// `text` with each line wrapped to [`PROSE_WIDTH`] (bn-jq0v).
+fn wrapped(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        for piece in wrap_words(line, PROSE_WIDTH) {
+            out.push_str(&piece);
+            out.push('\n');
+        }
+    }
+    out.trim_end_matches('\n').to_owned()
+}
+
 fn root_help() -> String {
-    format!(
+    wrapped(&format!(
         "Run `teapot <command> --help` for arguments, examples and an agent workflow.\n\
          Output: pretty at a terminal, text otherwise; --json prints the JSON envelope\n\
          {{\"<key>\": ..., \"advice\": [...]}} on stdout, and errors as {{\"error\": ...}} on stderr.\n\
          {EXIT_CODES}"
-    )
+    ))
 }
 
 fn build(segment: &'static str, node: &Node<'_>) -> Command {
@@ -323,23 +336,24 @@ fn command_help(info: &CommandInfo) -> String {
     out.push_str("\nAgent workflow:\n");
     push_examples(&mut out, spec.workflow);
     out.push('\n');
-    out.push_str(effect_line(info));
+    let mut tail = String::from(effect_line(info));
     match spec.destructive {
         Destructive::Reversible => {}
-        Destructive::Confirm => out.push_str(
+        Destructive::Confirm => tail.push_str(
             "\nDestructive (level 2): confirm with --yes when not at a terminal.",
         ),
-        Destructive::HumanOnly => out.push_str(
+        Destructive::HumanOnly => tail.push_str(
             "\nUp to level 3 (human only): some uses need a typed confirmation at a terminal; no flag skips it.",
         ),
     }
     if info.is_streaming() {
         if spec.json_only_items {
-            out.push_str("\nJSON output streams one item per line, then the result. Text and pretty show the final result.");
+            tail.push_str("\nJSON output streams one item per line, then the result. Text and pretty show the final result.");
         } else {
-            out.push_str("\nStreams one item per line (JSON Lines with --json), then the result.");
+            tail.push_str("\nStreams one item per line (JSON Lines with --json), then the result.");
         }
     }
+    out.push_str(&wrapped(&tail));
     out.push('\n');
     out.push_str(EXIT_CODES);
     out
@@ -751,9 +765,9 @@ fn nearest_flag(catalog: &Catalog, path: &[String], bad: &str) -> Option<String>
 
 /// A read-only command's help with the "Global options" block cut to one
 /// line, for the commands the engine-start, `--yes` and `--dry-run` flags do
-/// not touch (the `flows` readers). Other help is returned as it is.
+/// not touch (the `flows` readers). Every help is wrapped to 80 columns ([`fit_columns`]).
 #[must_use]
-pub fn compact_globals(catalog: &Catalog, words: &[String], help: String) -> String {
+pub fn compact_globals(catalog: &Catalog, words: &[String], help: &str) -> String {
     let path = known_path(catalog, words).join(".");
     let compact = catalog.get(&path).is_some_and(|info| {
         info.spec().effect == Effect::ReadOnly
@@ -762,10 +776,10 @@ pub fn compact_globals(catalog: &Catalog, words: &[String], help: String) -> Str
     });
     let marker = format!("{}:\n", globals::HEADING);
     let Some(start) = help.find(&marker) else {
-        return help;
+        return fit_columns(help);
     };
     if !compact {
-        return help;
+        return fit_columns(help);
     }
     let end = help[start..]
         .find("\n\n")
@@ -773,12 +787,82 @@ pub fn compact_globals(catalog: &Catalog, words: &[String], help: String) -> Str
     let line = "Global options: --project, --format/--json, --fields, --no-header, --raw, \
                 --quiet and --no-color apply; the engine flags (--pass, --enforce, \
                 --lock-policy), --yes and --dry-run do not (see `teapot --help`).";
-    format!(
+    fit_columns(&format!(
         "{}{}{}",
         &help[..start],
         wrap_words(line, PROSE_WIDTH).join("\n"),
         &help[end..]
-    )
+    ))
+}
+
+/// bn-jq0v: `help` as clap rendered it, with every line wider than
+/// [`PROSE_WIDTH`] wrapped (clap itself does not wrap without terminal
+/// support). An option, argument or command line wraps under its help
+/// column, together with the lines that already continue it; the verbatim
+/// `Examples:` and `Agent workflow:` sections are left as they are.
+fn fit_columns(help: &str) -> String {
+    let lines: Vec<&str> = help.split('\n').collect();
+    let width = |l: &str| l.chars().count();
+    let mut out: Vec<String> = Vec::new();
+    let mut verbatim = false;
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        i += 1;
+        if matches!(line.trim_end(), "Examples:" | "Agent workflow:") {
+            verbatim = true;
+        } else if !line.starts_with(' ') && !line.is_empty() {
+            verbatim = false;
+        }
+        if verbatim {
+            out.push(line.to_owned());
+            continue;
+        }
+        // The column the help text starts at: after the first gap of two
+        // spaces that follows a word, for an indented item line.
+        let lead = line.len() - line.trim_start().len();
+        let body = line.trim_start();
+        let hang = if lead == 0 {
+            0
+        } else {
+            body.find("  ")
+                .map(|gap| lead + gap + body[gap..].len() - body[gap..].trim_start().len())
+                .filter(|&at| at < line.len())
+                .unwrap_or(lead)
+        };
+        // The lines that continue the item: indented to the help column.
+        let mut group = vec![line];
+        if hang > 0 {
+            while i < lines.len() {
+                let next = lines[i];
+                let next_lead = next.len() - next.trim_start().len();
+                if next.trim().is_empty() || next_lead != hang {
+                    break;
+                }
+                group.push(next);
+                i += 1;
+            }
+        }
+        if group.iter().all(|l| width(l) <= PROSE_WIDTH) {
+            out.extend(group.iter().map(|l| (*l).to_owned()));
+            continue;
+        }
+        let first = &group[0][hang.min(group[0].len())..];
+        let mut text = first.trim_end().to_owned();
+        for l in &group[1..] {
+            text.push(' ');
+            text.push_str(l.trim());
+        }
+        let room = PROSE_WIDTH.saturating_sub(hang).max(20);
+        for (n, piece) in wrap_words(&text, room).iter().enumerate() {
+            if n == 0 {
+                out.push(format!("{}{piece}", &line[..hang.min(line.len())]));
+            } else {
+                out.push(format!("{}{piece}", " ".repeat(hang)));
+            }
+        }
+    }
+    out.join("\n")
 }
 
 /// The leading words that name commands in the catalog.
@@ -889,6 +973,55 @@ mod tests {
             long.is_empty(),
             "paragraphs over 12 lines:\n{}",
             long.join("\n\n")
+        );
+    }
+
+    /// bn-jq0v: no line of `--help` for the program, any group or any command
+    /// is wider than 80 columns, outside the verbatim sections (`Examples:`
+    /// and `Agent workflow:`).
+    #[test]
+    fn every_command_help_fits_80_columns() {
+        fn walk(cmd: &mut Command, words: &mut Vec<String>, out: &mut Vec<(Vec<String>, String)>) {
+            out.push((words.clone(), cmd.render_help().to_string()));
+            let names: Vec<String> = cmd
+                .get_subcommands()
+                .map(|s| s.get_name().to_owned())
+                .collect();
+            for name in names {
+                words.push(name.clone());
+                walk(
+                    cmd.find_subcommand_mut(&name).expect("subcommand"),
+                    words,
+                    out,
+                );
+                words.pop();
+            }
+        }
+        let c = catalog();
+        let mut all = Vec::new();
+        walk(&mut c.command(), &mut Vec::new(), &mut all);
+        assert!(all.len() > 50, "{}", all.len());
+        let mut wide = Vec::new();
+        for (words, help) in all {
+            let help = compact_globals(&c, &words, &help);
+            let mut verbatim = false;
+            for line in help.lines() {
+                if matches!(line.trim_end(), "Examples:" | "Agent workflow:") {
+                    verbatim = true;
+                } else if !line.starts_with(' ') && !line.is_empty() {
+                    verbatim = false;
+                }
+                let width = line.chars().count();
+                // A single word (a long URL or code span) cannot be wrapped.
+                if !verbatim && width > 80 && line.trim().contains(' ') {
+                    wide.push(format!("teapot {} ({width}): {line}", words.join(" ")));
+                }
+            }
+        }
+        assert!(
+            wide.is_empty(),
+            "help lines over 80 columns:\n{}",
+            wide.join("\n")
         );
     }
 

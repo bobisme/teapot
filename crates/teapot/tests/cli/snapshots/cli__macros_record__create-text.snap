@@ -7,14 +7,16 @@ cookies         -
 cut             -
 cut_left_out    0
 discarded       false
-dropped         (count=1, flows=(2), reason=static); (count=1, flows=(4), reason=telemetry)
+dropped         (count=1, flows=(2), reason=static)
+                (count=1, flows=(4), reason=telemetry)
 dry_run         false
 file            <project>/.teapot/macros/checkout.toml
 flows           5
 name            checkout
 origins_set     -
 replaced        false
-rules           nonce: step 1 css_selector -> step 2 form nonce; cart: step 2 json_pointer -> step 3 json $.cart
+rules           nonce: step 1 css_selector -> step 2 form nonce
+                cart: step 2 json_pointer -> step 3 json $.cart
 secrets         -
 session         -
 state_changing  2; 3

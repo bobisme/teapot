@@ -77,7 +77,7 @@ pub fn clap_failure(
         err.kind(),
         ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
     ) {
-        let rendered = cli::compact_globals(catalog, words, err.render().to_string());
+        let rendered = cli::compact_globals(catalog, words, &err.render().to_string());
         let _ = write!(stdout, "{rendered}");
         let _ = stdout.flush();
         return Exit::Success;

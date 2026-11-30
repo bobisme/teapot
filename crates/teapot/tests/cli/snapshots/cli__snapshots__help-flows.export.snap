@@ -7,20 +7,27 @@ Export flows as HAR, curl, HTTPie or raw
 Usage: teapot flows export [OPTIONS] [FLOW|FILTER]...
 
 Arguments:
-  [FLOW|FILTER]...  Flows: IDs, `@last`, `@-n` and `@sel`; or filter terms, which export the
-                    matching flows, newest first, at most --limit.
+  [FLOW|FILTER]...  Flows: IDs, `@last`, `@-n` and `@sel`; or filter terms,
+                    which export the matching flows, newest first, at most
+                    --limit.
 
 Options:
-      --all            Export every flow in the project (newest first, at most --limit)
-                       instead of naming flows or a filter.
-      --as <AS>        `har` (default, redacted), `curl`, `httpie` or `raw` (complete). [default: har] [possible values: har, curl, httpie, raw]
+      --all            Export every flow in the project (newest first, at most
+                       --limit) instead of naming flows or a filter.
+      --as <AS>        `har` (default, redacted), `curl`, `httpie` or `raw`
+                       (complete). [default: har] [possible values: har, curl,
+                       httpie, raw]
       --limit <LIMIT>  With a filter: most flows, 1 to 1000. [default: 100]
-      --no-redact      Do not redact: the export keeps cookies, tokens and other credentials.
+      --no-redact      Do not redact: the export keeps cookies, tokens and other
+                       credentials.
       --omit-bodies    HAR only: sizes and types, no bodies.
-  -o, --output <FILE>  Write to this file (created or replaced, mode 0600) instead of
-                       standard output. A relative path is relative to where you run teapot
-                       (with an engine running, the CLI makes it absolute first).
-      --part <PART>    Raw only: which message. [default: request] [possible values: request, request-received, response, response-sent]
+  -o, --output <FILE>  Write to this file (created or replaced, mode 0600)
+                       instead of standard output. A relative path is relative
+                       to where you run teapot (with an engine running, the CLI
+                       makes it absolute first).
+      --part <PART>    Raw only: which message. [default: request] [possible
+                       values: request, request-received, response,
+                       response-sent]
   -h, --help           Print help
 
 Global options: --project, --format/--json, --fields, --no-header, --raw,
