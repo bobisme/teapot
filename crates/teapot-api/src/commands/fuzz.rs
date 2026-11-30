@@ -533,7 +533,9 @@ impl Command for FuzzStart {
          level 2 (off a terminal it needs --yes). Results go to `teapot fuzz results JOB` while the run goes on. \
          --preset content looks for paths a site does not link: the target is a flow or an http(s) URL, its directory (a \
          URL path is read as a directory; a flow's path up to its last slash) gets one name from --payloads (default \
-         list:common-paths, minus the names the site map already shows exist) as its last segment, with GET only. The \
+         list:common-paths, minus the names the site map already shows exist) as its last segment, with GET only. \
+         Content discovery sends without login credentials and does not inherit the default session. \
+         It accepts --session anon or none. The \
          baseline is 2 requests to made-up names (--baseline N, 2 to 8), so the run learns what a missing path looks like \
          there. A row is marked found (--matched) only when its answer is not a challenge, differs from those answers \
          and has status 2xx, 3xx, 401, 403 or 405: a site that answers every path with 200 or a redirect to its login \

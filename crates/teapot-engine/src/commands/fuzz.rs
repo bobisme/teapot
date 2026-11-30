@@ -489,6 +489,15 @@ fn check_preset(args: &FuzzStartArgs, preset: &str) -> Result<(), CommandError> 
             clip(preset)
         )));
     }
+    if let Some(session) = args.session.as_deref()
+        && !session.eq_ignore_ascii_case("anon")
+        && !session.eq_ignore_ascii_case("none")
+    {
+        return Err(usage(
+            reasons::BAD_OPTION,
+            "content discovery accepts only --session anon or none to protect shared logins",
+        ));
+    }
     if !args.at.is_empty() || args.raw_file.is_some() {
         return Err(bad(
             "--preset content names its own position (a path segment after the directory): leave out --at and --raw-file"
@@ -834,9 +843,20 @@ async fn prepare(ctx: &EngineCtx, args: &FuzzStartArgs) -> Result<Prepared, Comm
         .with_fix(rerun(args, "--methods all --yes")));
     }
 
-    // The session (a raw template takes none from the default).
+    // Raw templates and content discovery do not inherit a login.
     let raw = matches!(positions, Positions::Template(_));
-    let chosen = choose(ctx.sessions.sessions(), args.session.as_deref(), raw)?;
+    let discovery = content_plan.is_some();
+    let chosen = choose(
+        ctx.sessions.sessions(),
+        args.session.as_deref(),
+        raw || discovery,
+    )?;
+    if discovery {
+        notes.push(
+            "Content discovery sends without login credentials to protect shared sessions."
+                .to_owned(),
+        );
+    }
 
     // The shape and the budget.
     let lens: Vec<usize> = lists.iter().map(Vec::len).collect();

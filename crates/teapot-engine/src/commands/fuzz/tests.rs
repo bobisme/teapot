@@ -13,6 +13,22 @@ fn args(target: &str) -> FuzzStartArgs {
 }
 
 #[test]
+fn content_discovery_rejects_named_logins_before_planning() {
+    let mut args = FuzzStartArgs {
+        preset: Some(content::PRESET.to_owned()),
+        target: Some("http://example.test/".to_owned()),
+        ..FuzzStartArgs::default()
+    };
+    for flag in [None, Some("anon"), Some("NONE")] {
+        args.session = flag.map(str::to_owned);
+        assert!(check_options(&args).is_ok());
+    }
+    args.session = Some("local-login".to_owned());
+    let error = check_options(&args).expect_err("named login is refused");
+    assert!(error.message().contains("protect shared logins"));
+}
+
+#[test]
 fn the_rerun_line_quotes_every_value_and_adds_what_is_asked() {
     let mut a = args("412");
     a.matching = Some("status:200 res.body:\"admin\"".to_owned());
