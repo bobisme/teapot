@@ -471,6 +471,17 @@ fn run(
         },
     };
     let (words, look) = (info.spec().words(), info.spec().preview);
+    // bn-obj1: JSON output (flag or `TEAPOT_FORMAT`) never waits on a yes/no
+    // question, even at a terminal; the caller gets the structured refusal.
+    let json = style.format == format::Format::Json;
+    let mut typed_only = prompt.map(|p| (json, route::TypedOnly(p)));
+    let prompt = typed_only.as_mut().map(|(json, p)| {
+        if *json {
+            p as &mut dyn Prompt
+        } else {
+            &mut *p.0
+        }
+    });
     let result = printed.result({
         let mut items = PrintItems::new(stdout, &style, info.spec().json_only_items);
         route::invoke(&mut *backend, call, &words, look, prompt, &mut items)

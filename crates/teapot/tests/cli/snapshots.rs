@@ -27,7 +27,7 @@
 //! argument parser, and `teapot-engine/src/policy_lock/tests.rs` to the
 //! policy lock.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -243,6 +243,108 @@ fn schema_of_every_command() {
         );
         insta::assert_snapshot!(format!("schema-{}", info.name()), pretty(schema));
     }
+}
+
+/// bn-3an3: the commands whose generated schema still names an internal
+/// bone ID (`bn-...`) or a Rust doc link (``[`Type::field`]``). A schema is
+/// public documentation for callers: describe fields in their terms. Take a
+/// command off this list when its schema is cleaned; never add one.
+const SCHEMA_INTERNAL_REFERENCES: &[&str] = &[
+    "authz.compare",
+    "authz.matrix",
+    "checks.list",
+    "checks.show",
+    "commands.list",
+    "config.keys",
+    "crawl.start",
+    "crawl.status",
+    "crawl.stop",
+    "flows.diff",
+    "flows.minimise",
+    "flows.tail",
+    "jobs.lookup",
+    "macros.list",
+    "macros.record",
+    "macros.show",
+    "params.list",
+    "pass.check",
+    "pass.show",
+    "requests.lookup",
+    "runs.show",
+    "scan.start",
+    "scan.status",
+    "scan.stop",
+    "scope.add",
+    "scope.clear",
+    "scope.remove",
+    "scripts.check",
+    "scripts.list",
+    "scripts.reload",
+    "sessions.capture",
+    "sessions.show",
+    "sitemap.show",
+];
+
+/// The internal references in `text`: bone IDs and Rust doc links.
+fn internal_references(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for (at, _) in text.match_indices("bn-") {
+        let before = text[..at].chars().next_back();
+        let id: String = text[at + 3..]
+            .chars()
+            .take_while(char::is_ascii_alphanumeric)
+            .collect();
+        if before.is_none_or(|c| !c.is_ascii_alphanumeric())
+            && (2..=5).contains(&id.len())
+            && id
+                .chars()
+                .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase())
+        {
+            found.push(format!("bn-{id}"));
+        }
+    }
+    for (at, _) in text.match_indices("[`") {
+        if let Some(end) = text[at..].find("`]") {
+            found.push(text[at..at + end + 2].to_owned());
+        }
+    }
+    found
+}
+
+#[test]
+fn schemas_name_no_internal_references() {
+    assert!(internal_references("see bn-jo96.").contains(&"bn-jo96".to_owned()));
+    assert_eq!(internal_references("[`Self::retried_as`] x").len(), 1);
+    assert_eq!(
+        internal_references("hbn-12 bn-toolong7 `bn-x`"),
+        Vec::<String>::new()
+    );
+    let mut leaking = BTreeMap::new();
+    for info in infos() {
+        let schema = info.schema();
+        let text = serde_json::to_string(&serde_json::json!({
+            "arguments": schema.arguments,
+            "result": schema.result,
+            "item": schema.item,
+        }))
+        .expect("schema JSON");
+        let found = internal_references(&text);
+        if !found.is_empty() {
+            leaking.insert(info.name().to_owned(), found);
+        }
+    }
+    let known: BTreeSet<&str> = SCHEMA_INTERNAL_REFERENCES.iter().copied().collect();
+    let now: BTreeSet<&str> = leaking.keys().map(String::as_str).collect();
+    let new: Vec<_> = now.difference(&known).map(|n| (n, &leaking[*n])).collect();
+    assert!(
+        new.is_empty(),
+        "describe these fields in caller terms: {new:?}"
+    );
+    let cleaned: Vec<_> = known.difference(&now).collect();
+    assert!(
+        cleaned.is_empty(),
+        "now clean; take them off SCHEMA_INTERNAL_REFERENCES: {cleaned:?}"
+    );
 }
 
 #[test]

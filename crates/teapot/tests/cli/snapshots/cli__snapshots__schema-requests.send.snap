@@ -301,7 +301,7 @@ expression: pretty(schema)
         "type": "object"
       },
       "CsrfUsed": {
-        "description": "What CSRF tracking did in a send (bn-1143); null in a result when it did\nnothing. Never a token value.",
+        "description": "What CSRF tracking did in a send; null in a result when it did\nnothing. Never a token value.",
         "properties": {
           "fetched": {
             "description": "The source page flow fetched first, if one was.",
@@ -340,7 +340,7 @@ expression: pretty(schema)
         "type": "object"
       },
       "ReloginUsed": {
-        "description": "bn-k64x: what the session sender did about a logged-out answer; null in\na result when no answer was logged-out. Names, words and flow IDs only,\nnever a cookie or secret value.",
+        "description": "What the session sender did about a logged-out answer; null in\na result when no answer was logged-out. Names, words and flow IDs only,\nnever a cookie or secret value.",
         "properties": {
           "action": {
             "description": "What was done: `re-logged-in` (this send ran the login),\n`login-shared` (another send's login, or one already done since this\nrequest went, gave the new cookies), `login-failed` (the login ran\nand did not finish; the session is paused when its answers showed\nit), `login-stopped` (a stop or a refusal cut the login: nothing is\npaused), `paused` (logged out again straight after a login, or in a\njob with no login macro), `reported` (no login macro, or none that\ncan run, outside a job: nothing was done).",
@@ -479,7 +479,7 @@ expression: pretty(schema)
                 "type": "null"
               }
             ],
-            "description": "What CSRF tracking did (bn-1143); null when nothing."
+            "description": "What CSRF tracking did; null when it did nothing."
           },
           "destination": {
             "description": "Where it goes: `scheme://host:port`.",
@@ -490,7 +490,7 @@ expression: pretty(schema)
             "type": "boolean"
           },
           "flow": {
-            "description": "The flow of the first request; null for `--dry-run`.",
+            "description": "The flow of the first request; null for `--dry-run`. Same as the\nfirst entry of `flow_ids` when that request was recorded.",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -498,8 +498,18 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "flow_ids": {
+            "default": [],
+            "description": "The recorded flow of each entry of `hops`, in the order sent: the\nrequest, then each redirect hop. Empty for `--dry-run` or when nothing\nwas recorded. `flows replay` has a field of the same name and meaning;\nthe per-request records are `hops` here and `flows` there. Flows the\nsession added are reported where they happened (`csrf.fetched`,\n`relogin`), not here.",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
           "hops": {
-            "description": "What each request got, first to last; empty for `--dry-run`.",
+            "description": "What each request got, first to last: one record per request sent,\nincluding a request whose flow was not recorded (its `flow` is null,\nand it has no entry in `flow_ids`). Empty for `--dry-run`.",
             "items": {
               "$ref": "#/$defs/SentHop"
             },
@@ -514,7 +524,7 @@ expression: pretty(schema)
                 "type": "null"
               }
             ],
-            "description": "bn-k64x: what was done about a logged-out answer (a login, a retry,\na pause); null when no answer was logged-out."
+            "description": "What was done about a logged-out answer (a login, a retry,\na pause); null when no answer was logged-out."
           },
           "request": {
             "description": "The command's request input before session and backend processing,\nas lossy text. With `--raw-file` these are the file's bytes. This is\nnot evidence of the physical upstream representation.",

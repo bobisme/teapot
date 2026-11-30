@@ -125,7 +125,7 @@ pub struct CsrfEditUsed {
     pub location: String,
 }
 
-/// What CSRF tracking did in a send (bn-1143); null in a result when it did
+/// What CSRF tracking did in a send; null in a result when it did
 /// nothing. Never a token value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CsrfUsed {
@@ -140,7 +140,7 @@ pub struct CsrfUsed {
     pub learned: u64,
 }
 
-/// bn-k64x: what the session sender did about a logged-out answer; null in
+/// What the session sender did about a logged-out answer; null in
 /// a result when no answer was logged-out. Names, words and flow IDs only,
 /// never a cookie or secret value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

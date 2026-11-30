@@ -350,10 +350,16 @@ impl<C: Sync + 'static> Registry<C> {
             ),
             None => (None, Vec::new()),
         };
+        let sent = request;
         let request = rewritten.as_ref().unwrap_or(request);
         let mut result = self.invoke_prepared(ctx, request, items).await;
         if let Ok(envelope) = &mut result {
             envelope.advice.extend(advice);
+            if rewritten.is_some()
+                && let Some(hook) = &self.prepare
+            {
+                hook.finish(sent, envelope);
+            }
         }
         result
     }

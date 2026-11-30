@@ -393,6 +393,13 @@ fn reply_of(
         let _ = writeln!(text, "withheld  {} ({})", w.names.join(", "), w.reason);
     }
     let status = replay.replayed.status;
+    // bn-z8rh: the steps' flows in the order sent, the replayed step last.
+    let flow_ids = replay
+        .preparatory
+        .iter()
+        .chain([&replay.replayed])
+        .filter_map(|s| s.flow)
+        .collect();
     Reply::new(FlowReplayed {
         id: flow,
         parent: 0,
@@ -404,6 +411,7 @@ fn reply_of(
         destination,
         notes: Vec::new(),
         flows: Vec::new(),
+        flow_ids,
         ended_by: None,
         plan: None,
         session: used,

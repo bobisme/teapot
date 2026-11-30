@@ -524,9 +524,14 @@ pub enum RequestRepresentation {
 /// `flows show`: one flow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct FlowDetail {
-    /// Flow ID.
+    /// Flow ID: the flow the `flow` argument named, after any selector was
+    /// resolved.
     pub id: u64,
-    /// The selector as given, when it was not the plain ID (`@last`).
+    /// The selector as given (`@last`, `@-2`, `@sel` or `@sel:<client>`),
+    /// when it was not a plain ID; absent for a plain ID. With `id`, this is
+    /// where a caller reads which flow a selector named. The advice says the
+    /// same in words (`resolved` for `@last` and `@-n`, `selector-resolved`
+    /// for `@sel`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selector: Option<String>,
     /// Flow state.
@@ -540,17 +545,20 @@ pub struct FlowDetail {
     /// HTTP/2 stream ID on that leg, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub h2_stream: Option<u32>,
-    /// The flow this one was derived from: a replay's original, a retry's
-    /// first send, a redirect hop's request (bn-jo96); null otherwise (a
-    /// macro step is built from its macro file, so its flow has none).
+    /// The flow this one was derived from: the original flow of a replay,
+    /// the first send of a retry, or the request that a redirect hop
+    /// followed. Null when the flow was not derived from another flow, such
+    /// as a captured flow or a macro step (built from its macro file).
     #[serde(default)]
     pub parent: Option<u64>,
-    /// The flow a job sent again because this one's outcome was unknown
-    /// (tagged `retry:outcome-unknown`, bn-jo96); null otherwise.
+    /// The flow that a job sent as a second try because the outcome of this
+    /// flow was unknown (that flow is tagged `retry:outcome-unknown`). Null
+    /// when this flow was not sent again.
     #[serde(default)]
     pub retried_as: Option<u64>,
-    /// [`Self::retried_as`] in words for the text (`sent again as flow 224
-    /// (retry:outcome-unknown)`); null when it was not sent again.
+    /// The `retried_as` link in words for text output (`sent again as flow
+    /// 224 (retry:outcome-unknown)`). Null when this flow was not sent
+    /// again.
     #[serde(default)]
     pub sent_again: Option<String>,
     /// Request method.
@@ -665,7 +673,7 @@ pub struct FlowDetail {
     /// the captured upstream form.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_sent_body_info: Option<BodyInfo>,
-    /// bn-17hn: when the flow looks like a login (a password-like field, or
+    /// When the flow looks like a login (a password-like field, or
     /// a credential field whose response sets a session cookie or returns a
     /// token), the command that shows what capturing it as a session would
     /// store. By flow ID only; no value.

@@ -287,7 +287,7 @@ expression: pretty(schema)
         "type": "object"
       },
       "ReloginUsed": {
-        "description": "bn-k64x: what the session sender did about a logged-out answer; null in\na result when no answer was logged-out. Names, words and flow IDs only,\nnever a cookie or secret value.",
+        "description": "What the session sender did about a logged-out answer; null in\na result when no answer was logged-out. Names, words and flow IDs only,\nnever a cookie or secret value.",
         "properties": {
           "action": {
             "description": "What was done: `re-logged-in` (this send ran the login),\n`login-shared` (another send's login, or one already done since this\nrequest went, gave the new cookies), `login-failed` (the login ran\nand did not finish; the session is paused when its answers showed\nit), `login-stopped` (a stop or a refusal cut the login: nothing is\npaused), `paused` (logged out again straight after a login, or in a\njob with no login macro), `reported` (no login macro, or none that\ncan run, outside a job: nothing was done).",
@@ -489,7 +489,7 @@ expression: pretty(schema)
                 "type": "null"
               }
             ],
-            "description": "bn-k64x: what the session sender did about a logged-out answer to\nthis step (a login, a retry of a `GET` or `HEAD` step, a pause);\nnull when its answer was not logged-out."
+            "description": "What the session sender did about a logged-out answer to\nthis step (a login, a retry of a `GET` or `HEAD` step, a pause);\nnull when its answer was not logged-out."
           },
           "set": {
             "description": "The variables it set, in order.",

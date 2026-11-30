@@ -182,7 +182,7 @@ pub struct RaceFinding {
     pub id: u64,
     /// False when the same finding existed already (this report merged).
     pub new: bool,
-    /// The check: [`CHECK_ID`].
+    /// The check that recorded it: always `race.condition`.
     pub check: String,
 }
 

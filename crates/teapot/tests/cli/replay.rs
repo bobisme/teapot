@@ -356,6 +356,9 @@ fn protocol_dry_run_uses_the_recording_and_overrides_fail_closed() {
         dry["flow"]["plan"]["version"], "HTTP/2 (HTTP/1.1 fallback)",
         "{dry}"
     );
+    // bn-z8rh: a dry run records no flow: the shared list is empty.
+    assert_eq!(dry["flow"]["flow_ids"], serde_json::json!([]), "{dry}");
+    assert_eq!(dry["flow"]["flows"], serde_json::json!([]), "{dry}");
     assert!(
         dry["flow"]["plan"]["request"]
             .as_str()
@@ -809,6 +812,12 @@ fn plan_7_3_and_times(engine: &Engine, server: &Server, port: u16) {
         .filter_map(|f| f["id"].as_u64())
         .collect();
     assert_eq!(ids, [4, 5, 6], "{times}");
+    // bn-z8rh: the same IDs, in order, where `requests send` has them.
+    assert_eq!(
+        times["flow"]["flow_ids"],
+        serde_json::json!([4, 5, 6]),
+        "{times}"
+    );
     assert_eq!(server.requests().len(), before + 3);
     let reader = engine.reader();
     for id in &ids {

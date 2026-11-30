@@ -38,8 +38,8 @@ use teapot_api::commands::clients::{
     SEL, Selected, comma_flow_id_fields, sel_target, selector_values,
 };
 use teapot_api::registry::{
-    Advice, AdviceLevel, CommandError, Handler, Items, NoArgs, Prepare, Prepared, Reply, Request,
-    StreamHandler, reason,
+    Advice, AdviceLevel, CommandError, Envelope, Handler, Items, NoArgs, Prepare, Prepared, Reply,
+    Request, StreamHandler, reason,
 };
 use teapot_store::selector::Selector;
 use time::OffsetDateTime;
@@ -383,7 +383,30 @@ impl Prepare for SelectionResolver {
             .collect();
         Ok(Some(Prepared { args, advice }))
     }
+
+    /// bn-3cbh: a result that names its one flow with `id` or `flow` and the
+    /// selector as given in `selector` (`flows show`, `flows note`) gets
+    /// `@sel` there, as `@last` does.
+    fn finish(&self, request: &Request, envelope: &mut Envelope) {
+        if !SELECTOR_ECHOED.contains(&request.command.as_str()) {
+            return;
+        }
+        let Some(written) = request.args.get("flow").and_then(Value::as_str) else {
+            return;
+        };
+        if sel_target(written).is_none() {
+            return;
+        }
+        if let Value::Object(map) = &mut envelope.value
+            && map.get("selector").is_none_or(Value::is_null)
+        {
+            map.insert("selector".to_owned(), Value::String(written.to_owned()));
+        }
+    }
 }
+
+/// The commands whose result carries the `selector` its `flow` argument gave.
+const SELECTOR_ECHOED: &[&str] = &["flows.show", "flows.note"];
 
 fn engine_not_running(words: &str) -> CommandError {
     CommandError::system(
@@ -533,6 +556,48 @@ mod tests {
         assert_eq!(err.reason(), TOO_MANY_CLIENTS);
         drop(held);
         assert_eq!(clients.list().len(), 0);
+    }
+
+    /// bn-3cbh: `flows show @sel` and `flows note @sel` say the selector in
+    /// the result, as `@last` does; other commands and a selector the
+    /// handler already set are left alone.
+    #[test]
+    fn the_result_names_the_selector_as_written() {
+        let resolver = SelectionResolver(Arc::new(Clients::new()));
+        let finish = |command: &str, flow: &str, value: Value| {
+            let mut envelope = Envelope {
+                key: "flow".into(),
+                value,
+                advice: Vec::new(),
+                exit: teapot_api::registry::Exit::Success,
+            };
+            resolver.finish(&request_as(command, json!({"flow": flow})), &mut envelope);
+            envelope.value
+        };
+        assert_eq!(
+            finish("flows.show", "@sel", json!({"id": 12})),
+            json!({"id": 12, "selector": "@sel"})
+        );
+        assert_eq!(
+            finish(
+                "flows.note",
+                "@sel:tui-2",
+                json!({"flow": 12, "selector": null})
+            ),
+            json!({"flow": 12, "selector": "@sel:tui-2"})
+        );
+        assert_eq!(
+            finish("flows.show", "@sel", json!({"id": 12, "selector": "@last"})),
+            json!({"id": 12, "selector": "@last"})
+        );
+        assert_eq!(
+            finish("flows.diff", "@sel", json!({"id": 12})),
+            json!({"id": 12})
+        );
+        assert_eq!(
+            finish("flows.show", "12", json!({"id": 12})),
+            json!({"id": 12})
+        );
     }
 
     #[test]

@@ -119,7 +119,9 @@ pub struct FlowsNoteArgs {
 pub struct FlowsNoted {
     /// The flow.
     pub flow: u64,
-    /// The selector as given, when it was not the plain ID (`@last`).
+    /// The selector as given (`@last`, `@-2`, `@sel` or `@sel:<client>`),
+    /// when it was not a plain ID; absent for a plain ID. `flow` is the flow
+    /// it named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selector: Option<String>,
     /// The note now; null after `--clear`.

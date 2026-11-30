@@ -315,7 +315,7 @@ expression: pretty(schema)
         "type": "object"
       },
       "CsrfUsed": {
-        "description": "What CSRF tracking did in a send (bn-1143); null in a result when it did\nnothing. Never a token value.",
+        "description": "What CSRF tracking did in a send; null in a result when it did\nnothing. Never a token value.",
         "properties": {
           "fetched": {
             "description": "The source page flow fetched first, if one was.",
@@ -365,7 +365,7 @@ expression: pretty(schema)
                 "type": "null"
               }
             ],
-            "description": "What CSRF tracking did (bn-1143); null when nothing."
+            "description": "What CSRF tracking did; null when it did nothing."
           },
           "destination": {
             "description": "Where it goes: `scheme://host:port`.",
@@ -393,8 +393,18 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "flow_ids": {
+            "default": [],
+            "description": "The recorded flow of each entry of `flows`, in the order sent: the\nreplay, its redirect hops, then each further copy. With `--macro`,\neach preparatory step's flow, then the replayed step's (the records\nare in `macro_replay`). Empty with `--dry-run` or when nothing was\nrecorded. `requests send` has a field of the same name and meaning;\nthe per-request records are `flows` here and `hops` there. Flows the\nsession added are reported where they happened (`csrf.fetched`,\n`relogin`), not here.",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
           "flows": {
-            "description": "Every flow the replay created, in order: the replay, its redirect\nhops, then each further copy.",
+            "description": "Every flow the replay sent, in order: the replay, its redirect hops,\nthen each further copy. One record per request sent, including one\nwhose flow was not recorded (its `id` is null, and it has no entry in\n`flow_ids`). Empty with `--dry-run` and with `--macro` (the steps are\nin `macro_replay`).",
             "items": {
               "$ref": "#/$defs/ReplayedFlow"
             },
@@ -463,7 +473,7 @@ expression: pretty(schema)
                 "type": "null"
               }
             ],
-            "description": "bn-k64x: what was done about a logged-out answer (a login, a retry,\na pause); null when no answer was logged-out."
+            "description": "What was done about a logged-out answer (a login, a retry,\na pause); null when no answer was logged-out."
           },
           "session": {
             "$ref": "#/$defs/SessionUsed",
@@ -516,7 +526,7 @@ expression: pretty(schema)
         "type": "object"
       },
       "MacroReplay": {
-        "description": "What `--macro NAME --step N` ran: the preparatory steps and the step\nitself (bn-wyh7). Names, statuses and lengths; never a value of a\nvariable, a cookie, a token or a secret.",
+        "description": "What `--macro NAME --step N` ran: the preparatory steps and the step\nitself. Names, statuses and lengths; never a value of a\nvariable, a cookie, a token or a secret.",
         "properties": {
           "job": {
             "description": "The job: kind `replay-macro`, settings `{macro, step, session}`; null\nwith `--dry-run`.",
@@ -607,7 +617,7 @@ expression: pretty(schema)
         "type": "object"
       },
       "ReloginUsed": {
-        "description": "bn-k64x: what the session sender did about a logged-out answer; null in\na result when no answer was logged-out. Names, words and flow IDs only,\nnever a cookie or secret value.",
+        "description": "What the session sender did about a logged-out answer; null in\na result when no answer was logged-out. Names, words and flow IDs only,\nnever a cookie or secret value.",
         "properties": {
           "action": {
             "description": "What was done: `re-logged-in` (this send ran the login),\n`login-shared` (another send's login, or one already done since this\nrequest went, gave the new cookies), `login-failed` (the login ran\nand did not finish; the session is paused when its answers showed\nit), `login-stopped` (a stop or a refusal cut the login: nothing is\npaused), `paused` (logged out again straight after a login, or in a\njob with no login macro), `reported` (no login macro, or none that\ncan run, outside a job: nothing was done).",
@@ -994,7 +1004,7 @@ expression: pretty(schema)
                 "type": "null"
               }
             ],
-            "description": "bn-k64x: what the session sender did about a logged-out answer to\nthis step (a login, a retry of a `GET` or `HEAD` step, a pause);\nnull when its answer was not logged-out."
+            "description": "What the session sender did about a logged-out answer to\nthis step (a login, a retry of a `GET` or `HEAD` step, a pause);\nnull when its answer was not logged-out."
           },
           "set": {
             "description": "The variables it set, in order.",

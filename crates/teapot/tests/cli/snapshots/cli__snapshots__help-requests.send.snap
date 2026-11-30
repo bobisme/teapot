@@ -124,7 +124,7 @@ Agent workflow:
 
   # Send it
   teapot requests send POST https://app.example.test/api/items --body '{"qty":1}' --json
-  {"sent":{"dry_run":false,"destination":"https://app.example.test:443","request":"POST /api/items HTTP/1.1\r\n...","request_bytes":172,"flow":431,"status":201,"hops":[{"flow":431,"outcome":"complete","status":201,...}]},"advice":[...]}
+  {"sent":{"dry_run":false,"destination":"https://app.example.test:443","request":"POST /api/items HTTP/1.1\r\n...","request_bytes":172,"flow":431,"flow_ids":[431],"status":201,"hops":[{"flow":431,"outcome":"complete","status":201,...}]},"advice":[...]}
 
   # Read the flow it made
   teapot flows show 431

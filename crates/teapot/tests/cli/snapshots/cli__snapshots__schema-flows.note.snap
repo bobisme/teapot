@@ -221,7 +221,7 @@ expression: pretty(schema)
             ]
           },
           "selector": {
-            "description": "The selector as given, when it was not the plain ID (`@last`).",
+            "description": "The selector as given (`@last`, `@-2`, `@sel` or `@sel:<client>`),\nwhen it was not a plain ID; absent for a plain ID. `flow` is the flow\nit named.",
             "type": [
               "string",
               "null"

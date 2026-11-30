@@ -173,6 +173,50 @@ fn two_tuis_at_sel_needs_client_and_then_resolves() {
         "{envelope}"
     );
 
+    // bn-3cbh: every selector puts what was given in `flow.selector` and the
+    // flow it named in `flow.id`; a plain ID (the control) has no selector.
+    // The advice kinds stay as they were: `resolved` for `@last`,
+    // `selector-resolved` for `@sel`.
+    let id = ids[1].to_string();
+    let sel_a = format!("@sel:{}", a.client());
+    let cases: [(&str, Vec<&str>); 4] = [
+        (
+            "@sel --client B",
+            vec!["flows", "show", "@sel", "--client", b.client()],
+        ),
+        ("@sel:A", vec!["flows", "show", &sel_a]),
+        ("@last", vec!["flows", "show", "@last"]),
+        ("ID", vec!["flows", "show", &id]),
+    ];
+    let mut provenance = Vec::new();
+    for (label, args) in cases {
+        let out = cli(&root, &vars, &args);
+        assert_eq!(out.status.code(), Some(0), "{label}: {out:?}");
+        let envelope = parse(&out.stdout);
+        let flow = &envelope["flow"];
+        let advice: Vec<Value> = envelope["advice"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|x| matches!(x["type"].as_str(), Some("resolved" | "selector-resolved")))
+            .map(|x| serde_json::json!({"type": x["type"], "message": x["message"]}))
+            .collect();
+        provenance.push(serde_json::json!({
+            "input": label,
+            "id": flow["id"],
+            "selector": flow.get("selector").cloned().unwrap_or_else(|| "<absent>".into()),
+            "advice": advice,
+        }));
+    }
+    let mut shown = serde_json::to_string_pretty(&provenance).expect("json");
+    let mut clients = [(a.client(), "<client-a>"), (b.client(), "<client-b>")];
+    // The longer ID first, so neither is a part of the other's replacement.
+    clients.sort_by_key(|(c, _)| std::cmp::Reverse(c.len()));
+    for (client, name) in clients {
+        shown = shown.replace(client, name);
+    }
+    insta::assert_snapshot!("flow-selector-provenance", shown);
+
     // A client that is not a client ID is a usage error from the CLI itself.
     let bad = cli(&root, &vars, &["flows", "show", "@sel", "--client", "a b"]);
     assert_eq!(bad.status.code(), Some(1), "{bad:?}");

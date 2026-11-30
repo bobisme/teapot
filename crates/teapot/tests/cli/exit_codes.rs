@@ -182,6 +182,79 @@ fn confirmation_levels_off_a_terminal() {
     );
 }
 
+/// Runs `teapot {args}` with standard input, output and error on a real
+/// terminal (`script`), feeding `input` to the terminal. The run is bounded:
+/// a prompt nobody answers ends in `timeout`'s exit 124.
+#[cfg(target_os = "linux")]
+fn on_a_terminal(args: &str, envs: &[(&str, &str)], input: Option<&[u8]>) -> Output {
+    use std::io::Write as _;
+    let command = format!(r#"exec timeout --kill-after=1s 3s "$TEAPOT_TEST_BIN" {args}"#);
+    let mut run = Command::new("script");
+    run.args(["-qec", &command, "/dev/null"])
+        .env("TEAPOT_TEST_BIN", env!("CARGO_BIN_EXE_teapot"))
+        .env("NO_COLOR", "1")
+        .env_remove("TEAPOT_FORMAT");
+    // The test's own data, state and runtime directories.
+    for (name, value) in binary().get_envs() {
+        if let Some(value) = value {
+            run.env(name, value);
+        }
+    }
+    for (name, value) in envs {
+        run.env(name, value);
+    }
+    run.stdout(Stdio::piped()).stderr(Stdio::piped());
+    run.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    let mut child = run.spawn().expect("run in a PTY");
+    if let Some(input) = input {
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin.write_all(input).expect("write the answer");
+    }
+    child.wait_with_output().expect("PTY output")
+}
+
+/// bn-obj1: JSON output, by flag or `TEAPOT_FORMAT`, never waits on a yes/no
+/// question at a terminal: the structured refusal comes back at once, with no
+/// confirmation input. Text output still asks, and a command only a person may
+/// run still asks for its typed confirmation.
+#[cfg(target_os = "linux")]
+#[test]
+fn json_output_refuses_at_a_terminal_without_asking() {
+    let empty = tempfile::tempdir().expect("empty project dir");
+    let project = empty.path().to_string_lossy().into_owned();
+    for (args, envs) in [
+        ("debug echo x --level 2 --json", &[][..]),
+        ("debug echo x --level 2", &[("TEAPOT_FORMAT", "json")][..]),
+        (
+            &*format!("--project {project} findings show 1 --values --json"),
+            &[][..],
+        ),
+    ] {
+        let out = on_a_terminal(args, envs, None);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(code(&out), 1, "{args}: {all}");
+        assert!(!all.contains("[y/N]"), "{args}: {all}");
+        assert!(all.contains("\"confirmation-required\""), "{args}: {all}");
+    }
+    // Text output asks; the answer "n" refuses.
+    let out = on_a_terminal("debug echo x --level 2", &[], Some(b"n\n"));
+    let all = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(all.contains("Run it? [y/N]"), "{all}");
+    assert_eq!(code(&out), 1, "{all}");
+    // --yes still confirms with JSON output.
+    let out = on_a_terminal("debug echo x --level 2 --yes --json", &[], None);
+    assert_eq!(code(&out), 0, "{}", stdout(&out));
+    // A typed confirmation is still asked for with JSON output.
+    let out = on_a_terminal("debug echo x --level 3 --json", &[], Some(b"debug echo\n"));
+    let all = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(all.contains("Type 'debug echo' to confirm"), "{all}");
+    assert_eq!(code(&out), 0, "{all}");
+}
+
 /// Writes an executable stub standing in for hallpass or playpen.
 fn stub(dir: &Path, name: &str, exit: i32) -> String {
     use std::os::unix::fs::PermissionsExt as _;

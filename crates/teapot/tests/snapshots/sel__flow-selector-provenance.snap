@@ -1,0 +1,45 @@
+---
+source: crates/teapot/tests/sel.rs
+expression: shown
+---
+[
+  {
+    "advice": [
+      {
+        "message": "@sel:<client-b> is flow 2, the selection of <client-b>",
+        "type": "selector-resolved"
+      }
+    ],
+    "id": 2,
+    "input": "@sel --client B",
+    "selector": "@sel:<client-b>"
+  },
+  {
+    "advice": [
+      {
+        "message": "@sel:<client-a> is flow 1, the selection of <client-a>",
+        "type": "selector-resolved"
+      }
+    ],
+    "id": 1,
+    "input": "@sel:A",
+    "selector": "@sel:<client-a>"
+  },
+  {
+    "advice": [
+      {
+        "message": "@last is flow 2",
+        "type": "resolved"
+      }
+    ],
+    "id": 2,
+    "input": "@last",
+    "selector": "@last"
+  },
+  {
+    "advice": [],
+    "id": 2,
+    "input": "ID",
+    "selector": "<absent>"
+  }
+]

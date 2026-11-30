@@ -21,6 +21,9 @@ expression: "ports_as_text(&steady(replayed.clone()), port)"
     },
     "dry_run": false,
     "ended_by": null,
+    "flow_ids": [
+      2
+    ],
     "flows": [
       {
         "destination": "http://127.0.0.1:PORT",

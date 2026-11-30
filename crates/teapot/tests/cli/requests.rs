@@ -628,6 +628,11 @@ fn text_and_json_output_are_stable() {
 
     let dry = clean(stdout(&w.run(&[&args[..], &["--dry-run"]].concat())));
     insta::assert_snapshot!("send-dry-run-text", dry);
+    // bn-z8rh: a dry run records no flow: the shared list is empty.
+    let (exit, dry) = w.json(&[&args[..], &["--dry-run"]].concat());
+    assert_eq!(exit, 0, "{dry:#}");
+    assert_eq!(dry["sent"]["flow_ids"], serde_json::json!([]), "{dry:#}");
+    assert_eq!(dry["sent"]["hops"], serde_json::json!([]), "{dry:#}");
 }
 
 #[test]

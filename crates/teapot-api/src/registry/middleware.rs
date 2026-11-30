@@ -65,6 +65,13 @@ pub trait Prepare: Send + Sync {
     /// The command is not run; no middleware runs (as for arguments that do
     /// not parse).
     fn prepare(&self, request: &Request) -> Result<Option<Prepared>, CommandError>;
+
+    /// bn-3cbh: fills in a successful result of a request this hook
+    /// rewrote, from the request as it was sent (the selector as written).
+    /// The default leaves it as it is.
+    fn finish(&self, request: &Request, envelope: &mut Envelope) {
+        let _ = (request, envelope);
+    }
 }
 
 /// What a [`Prepare`] hook made of a request.

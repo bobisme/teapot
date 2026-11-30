@@ -824,6 +824,7 @@ fn dry_run(
         destination,
         notes: built.notes,
         flows: Vec::new(),
+        flow_ids: Vec::new(),
         ended_by: None,
         plan: Some(plan),
         macro_replay: None,
@@ -1063,6 +1064,7 @@ async fn replay(
         ended_by: ended_by.map(ToString::to_string),
         plan: None,
         macro_replay: None,
+        flow_ids: teapot_api::commands::flows_replay::replayed_flow_ids(&flows),
         flows,
     });
     let mut reply = default_replaces_cookie(reply, had_cookie, &chosen.used);

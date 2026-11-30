@@ -473,6 +473,32 @@ pub trait Prompt {
     fn typed(&mut self, question: &str) -> Option<String>;
     /// bn-1s43: shows `lines` before a question (a command's look).
     fn show(&mut self, _lines: &[String]) {}
+    /// bn-obj1: whether to ask yes/no questions. `false` returns the
+    /// `confirmation-required` refusal at once; typed questions still run.
+    fn asks_yes_no(&self) -> bool {
+        true
+    }
+}
+
+/// bn-obj1: a prompt for JSON output. A caller that reads JSON is a program,
+/// so a yes/no question returns the structured refusal at once, as with no
+/// terminal. A command that only a person may run still asks for its typed
+/// confirmation.
+pub struct TypedOnly<'a>(pub &'a mut dyn Prompt);
+
+impl Prompt for TypedOnly<'_> {
+    fn yes_no(&mut self, _question: &str) -> bool {
+        false
+    }
+    fn typed(&mut self, question: &str) -> Option<String> {
+        self.0.typed(question)
+    }
+    fn show(&mut self, lines: &[String]) {
+        self.0.show(lines);
+    }
+    fn asks_yes_no(&self) -> bool {
+        false
+    }
 }
 
 /// Reads at most one short line for a terminal confirmation.
@@ -570,6 +596,9 @@ pub fn invoke(
             && call.confirmation == Confirmation::None;
         let needs_typed = err.reason() == reason::HUMAN_CONFIRMATION_REQUIRED
             && call.confirmation != Confirmation::Typed;
+        if needs_yes && !p.asks_yes_no() {
+            return Err(err);
+        }
         if (needs_yes || needs_typed)
             && !previewed
             && let Some(preview) = preview

@@ -114,7 +114,7 @@ Agent workflow:
 
   # Replay it with one value changed
   teapot flows replay 412 --set json:items[0].qty=-1 --json
-  {"flow":{"id":431,"parent":412,"status":500,"length":1310,"time_ms":91,"diff":{"status":"same","body_similarity":0.97,"identical":false},...},"advice":[{"level":"info","type":"next","message":"teapot flows diff 412 431",...}]}
+  {"flow":{"id":431,"parent":412,"status":500,"length":1310,"time_ms":91,"diff":{"status":"same","body_similarity":0.97,"identical":false},"flow_ids":[431],...},"advice":[{"level":"info","type":"next","message":"teapot flows diff 412 431",...}]}
 
   # See what changed
   teapot flows diff 412 431

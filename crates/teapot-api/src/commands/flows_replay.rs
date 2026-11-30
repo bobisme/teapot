@@ -257,7 +257,7 @@ pub struct ReplayPlan {
 }
 
 /// What `--macro NAME --step N` ran: the preparatory steps and the step
-/// itself (bn-wyh7). Names, statuses and lengths; never a value of a
+/// itself. Names, statuses and lengths; never a value of a
 /// variable, a cookie, a token or a secret.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MacroReplay {
@@ -315,9 +315,22 @@ pub struct FlowReplayed {
     /// What the edits did that the flow should say (a body decoded to be
     /// edited and sent uncompressed, a field added).
     pub notes: Vec<String>,
-    /// Every flow the replay created, in order: the replay, its redirect
-    /// hops, then each further copy.
+    /// Every flow the replay sent, in order: the replay, its redirect hops,
+    /// then each further copy. One record per request sent, including one
+    /// whose flow was not recorded (its `id` is null, and it has no entry in
+    /// `flow_ids`). Empty with `--dry-run` and with `--macro` (the steps are
+    /// in `macro_replay`).
     pub flows: Vec<ReplayedFlow>,
+    /// The recorded flow of each entry of `flows`, in the order sent: the
+    /// replay, its redirect hops, then each further copy. With `--macro`,
+    /// each preparatory step's flow, then the replayed step's (the records
+    /// are in `macro_replay`). Empty with `--dry-run` or when nothing was
+    /// recorded. `requests send` has a field of the same name and meaning;
+    /// the per-request records are `flows` here and `hops` there. Flows the
+    /// session added are reported where they happened (`csrf.fetched`,
+    /// `relogin`), not here.
+    #[serde(default)]
+    pub flow_ids: Vec<u64>,
     /// The refusal that ended `--times` before the last copy, or the next
     /// redirect hop before it was sent; null when nothing was refused.
     pub ended_by: Option<String>,
@@ -329,19 +342,25 @@ pub struct FlowReplayed {
     /// Header names the session's origin rule kept off the request (never
     /// values); null when nothing was held back.
     pub withheld: Option<super::sessions::WithheldHeaders>,
-    /// What CSRF tracking did (bn-1143); null when nothing.
+    /// What CSRF tracking did; null when it did nothing.
     pub csrf: Option<super::sessions::CsrfUsed>,
     /// With `--macro`: the steps that ran before and the step replayed
     /// (`flows` is then empty: the step's flow is in `macro_replay`); null
     /// otherwise.
     #[serde(default)]
     pub macro_replay: Option<MacroReplay>,
-    /// bn-k64x: what was done about a logged-out answer (a login, a retry,
+    /// What was done about a logged-out answer (a login, a retry,
     /// a pause); null when no answer was logged-out.
     pub relogin: Option<super::sessions::ReloginUsed>,
     /// The result as text for people: one `ID  status  length  time` line
     /// per flow, or the dry run. May hold captured bytes; the CLI escapes it.
     pub text: String,
+}
+
+/// bn-z8rh: the recorded flows of `flows`, in order, for `flow_ids`.
+#[must_use]
+pub fn replayed_flow_ids(flows: &[ReplayedFlow]) -> Vec<u64> {
+    flows.iter().filter_map(|f| f.id).collect()
 }
 
 /// The fields text shows (the rest is in `--json`).
@@ -516,7 +535,7 @@ impl Command for FlowsReplay {
                 "teapot flows replay 412 --set json:items[0].qty=-1 --json",
             )
             .output(
-                r#"{"flow":{"id":431,"parent":412,"status":500,"length":1310,"time_ms":91,"diff":{"status":"same","body_similarity":0.97,"identical":false},...},"advice":[{"level":"info","type":"next","message":"teapot flows diff 412 431",...}]}"#,
+                r#"{"flow":{"id":431,"parent":412,"status":500,"length":1310,"time_ms":91,"diff":{"status":"same","body_similarity":0.97,"identical":false},"flow_ids":[431],...},"advice":[{"level":"info","type":"next","message":"teapot flows diff 412 431",...}]}"#,
             ),
             Example::new("See what changed", "teapot flows diff 412 431"),
         ]);
@@ -640,6 +659,32 @@ mod tests {
         assert!(
             !old.sent_bytes_known,
             "mixed-version evidence degrades to unknown"
+        );
+    }
+
+    /// bn-z8rh: `flow_ids` is the recorded flows in order; a request whose
+    /// flow was not recorded keeps its record but has no ID.
+    #[test]
+    fn flow_ids_list_the_recorded_flows_in_order() {
+        let flow = |id| ReplayedFlow {
+            id,
+            parent: Some(1),
+            kind: "repeat".to_owned(),
+            destination: "https://app.example.test:443".to_owned(),
+            outcome: "complete".to_owned(),
+            state: "complete".to_owned(),
+            status: Some(200),
+            length: Some(2),
+            time_ms: 1,
+            sent_bytes: 40,
+            sent_bytes_known: true,
+            tags: Vec::new(),
+            location: None,
+        };
+        assert_eq!(replayed_flow_ids(&[]), [] as [u64; 0]);
+        assert_eq!(
+            replayed_flow_ids(&[flow(Some(4)), flow(None), flow(Some(6))]),
+            [4, 6]
         );
     }
 

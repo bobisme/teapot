@@ -16,6 +16,9 @@ expression: value
     "destination": "http://127.0.0.1:PORT",
     "dry_run": false,
     "flow": 2,
+    "flow_ids": [
+      2
+    ],
     "hops": [
       {
         "destination": "http://127.0.0.1:PORT",

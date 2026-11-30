@@ -260,11 +260,22 @@ pub struct RequestSent {
     /// Empty when an older mixed-version response omits it.
     #[serde(default)]
     pub version: String,
-    /// The flow of the first request; null for `--dry-run`.
+    /// The flow of the first request; null for `--dry-run`. Same as the
+    /// first entry of `flow_ids` when that request was recorded.
     pub flow: Option<u64>,
+    /// The recorded flow of each entry of `hops`, in the order sent: the
+    /// request, then each redirect hop. Empty for `--dry-run` or when nothing
+    /// was recorded. `flows replay` has a field of the same name and meaning;
+    /// the per-request records are `hops` here and `flows` there. Flows the
+    /// session added are reported where they happened (`csrf.fetched`,
+    /// `relogin`), not here.
+    #[serde(default)]
+    pub flow_ids: Vec<u64>,
     /// The final response's status; null for `--dry-run` or no response.
     pub status: Option<u16>,
-    /// What each request got, first to last; empty for `--dry-run`.
+    /// What each request got, first to last: one record per request sent,
+    /// including a request whose flow was not recorded (its `flow` is null,
+    /// and it has no entry in `flow_ids`). Empty for `--dry-run`.
     pub hops: Vec<SentHop>,
     /// `--dry-run` only: the scope's verdict on the request. Null when scope
     /// would allow it (and for a real send). The pass and the request
@@ -276,13 +287,19 @@ pub struct RequestSent {
     /// Header names the session's origin rule kept off the request (never
     /// values); null when nothing was held back.
     pub withheld: Option<super::sessions::WithheldHeaders>,
-    /// What CSRF tracking did (bn-1143); null when nothing.
+    /// What CSRF tracking did; null when it did nothing.
     pub csrf: Option<super::sessions::CsrfUsed>,
-    /// bn-k64x: what was done about a logged-out answer (a login, a retry,
+    /// What was done about a logged-out answer (a login, a retry,
     /// a pause); null when no answer was logged-out.
     pub relogin: Option<super::sessions::ReloginUsed>,
     /// The session line for text output (`session  alice (flag)`).
     pub session_text: String,
+}
+
+/// bn-z8rh: the recorded flows of `hops`, in order, for `flow_ids`.
+#[must_use]
+pub fn hop_flow_ids(hops: &[SentHop]) -> Vec<u64> {
+    hops.iter().filter_map(|h| h.flow).collect()
 }
 
 /// `teapot requests send`.
@@ -457,7 +474,7 @@ impl Command for RequestsSend {
                 "teapot requests send POST https://app.example.test/api/items --body '{\"qty\":1}' --json",
             )
             .output(
-                r#"{"sent":{"dry_run":false,"destination":"https://app.example.test:443","request":"POST /api/items HTTP/1.1\r\n...","request_bytes":172,"flow":431,"status":201,"hops":[{"flow":431,"outcome":"complete","status":201,...}]},"advice":[...]}"#,
+                r#"{"sent":{"dry_run":false,"destination":"https://app.example.test:443","request":"POST /api/items HTTP/1.1\r\n...","request_bytes":172,"flow":431,"flow_ids":[431],"status":201,"hops":[{"flow":431,"outcome":"complete","status":201,...}]},"advice":[...]}"#,
             ),
             Example::new("Read the flow it made", "teapot flows show 431"),
             Example::new("Compare two sends", "teapot flows diff 430 431"),
@@ -810,8 +827,35 @@ mod tests {
             decoded.request_representation,
             super::super::flows::RequestRepresentation::Unknown
         );
+        // bn-z8rh: a reply from before `flow_ids` reads as no flows.
+        assert_eq!(decoded.flow_ids, [] as [u64; 0]);
         let current = serde_json::to_value(decoded).expect("current request reply");
         assert_eq!(current["request_representation"], "unknown");
+        assert_eq!(current["flow_ids"], json!([]));
+    }
+
+    /// bn-z8rh: `flow_ids` is the recorded hops in order; a hop with no
+    /// recorded flow keeps its record but has no ID.
+    #[test]
+    fn flow_ids_list_the_recorded_hops_in_order() {
+        let hop = |flow| SentHop {
+            flow,
+            destination: "https://app.example.test:443".to_owned(),
+            outcome: "complete".to_owned(),
+            state: "complete".to_owned(),
+            status: Some(302),
+            length: Some(0),
+            sent_bytes: 40,
+            sent_bytes_known: true,
+            elapsed_ms: 1,
+            location: None,
+            tags: Vec::new(),
+        };
+        assert_eq!(hop_flow_ids(&[]), [] as [u64; 0]);
+        assert_eq!(
+            hop_flow_ids(&[hop(Some(7)), hop(None), hop(Some(9))]),
+            [7, 9]
+        );
     }
 
     #[test]

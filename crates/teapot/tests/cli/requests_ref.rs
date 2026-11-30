@@ -829,6 +829,12 @@ fn a_followed_redirect_names_every_hop_and_a_raw_send_takes_a_reference() {
         .collect();
     assert_eq!(hop_flows.len(), 2, "{sent:#}");
     assert_eq!(flow_ids(&found), hop_flows, "{found:#}");
+    // bn-z8rh: the shared `flow_ids` lists the redirect hops in order.
+    assert_eq!(
+        sent["sent"]["flow_ids"],
+        serde_json::json!(hop_flows),
+        "{sent:#}"
+    );
     assert_eq!(found["flows"][0]["hop"], 0);
     assert_eq!(found["flows"][1]["hop"], 1);
     assert_eq!(found["flows"][0]["status"], 302);

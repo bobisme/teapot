@@ -497,7 +497,7 @@ expression: pretty(schema)
         "description": "The finding `--once` recorded.",
         "properties": {
           "check": {
-            "description": "The check: [`CHECK_ID`].",
+            "description": "The check that recorded it: always `race.condition`.",
             "type": "string"
           },
           "id": {
