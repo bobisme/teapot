@@ -6,7 +6,7 @@ expression: body
   "advice": [
     {
       "level": "info",
-      "message": "nothing was sent; the run sends at most 24 request(s) (3 answers to the original, then 21 payload request(s)) and spends a unit for each; every one repeats a state-changing POST request: 3 of them; unmetered: no unit(s) left of the pass ceiling",
+      "message": "nothing was sent; the run sends at most 24 request(s) (3 answers to the original, then 21 payload request(s)) and spends a unit for each; every one repeats a state-changing POST request: 3 of them; unmetered (no pass ceiling)",
       "type": "dry-run"
     },
     {

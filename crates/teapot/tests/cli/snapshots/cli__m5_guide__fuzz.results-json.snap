@@ -5,6 +5,11 @@ expression: body
 {
   "advice": [
     {
+      "level": "info",
+      "message": "Similarity compares stable body content. The diff classification also considers HTTP status and headers.",
+      "type": "body-similarity"
+    },
+    {
       "command": "teapot fuzz results <job-1> --offset 50 --sort similarity --project <root>/p",
       "level": "info",
       "message": "teapot fuzz results <job-1> --offset 50 --sort similarity --project <root>/p",

@@ -1,7 +1,7 @@
  teapot  proxy ?  intercept -
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
-     # Proto Host           Path             St│Request Response Timing Notes
-     7       api.example.co /v1/orders/7    200│#7 GET https://api.example.com/v
+     # Method  Host       Path               St│Request Response Timing Notes
+     7 GET     api.exampl /v1/orders/7      200│#7 GET https://api.example.com/v
                                                │tags       checkout
                                                │note       check the Origin
                                                │header, then the CSRF token

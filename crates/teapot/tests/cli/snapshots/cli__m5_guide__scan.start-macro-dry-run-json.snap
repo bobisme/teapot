@@ -11,7 +11,7 @@ expression: body
     },
     {
       "level": "info",
-      "message": "nothing was sent; the scan sends at most 10176 request(s) to 1 endpoint(s) and spends a unit for each (an upper bound: 1440 if no probe reacts and nothing is found); the pass has no ceiling left",
+      "message": "nothing was sent; the scan sends at most 10176 request(s) to 1 endpoint(s) and spends a unit for each (an upper bound: 1440 if no probe reacts and nothing is found); unmetered (no pass ceiling)",
       "type": "dry-run"
     },
     {

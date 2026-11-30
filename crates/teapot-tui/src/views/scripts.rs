@@ -737,11 +737,17 @@ const COUNT_W: usize = 6;
 
 fn draw_table(surface: &mut Surface<'_, '_>, area: Rect, rows: &[ScriptRow], selected: usize) {
     let width = usize::from(area.width);
-    let fixed = 1 + NAME_W + 1 + SOURCE_W + 1 + STATE_W + 1 + COUNT_W + 1 + COUNT_W + 1;
-    let error_w = width.saturating_sub(fixed).max(4);
+    let fixed = 1 + 1 + SOURCE_W + 1 + STATE_W + 1 + COUNT_W + 1 + COUNT_W + 1;
+    let name_w = rows
+        .iter()
+        .map(|row| Span::raw(row.name.as_str()).width())
+        .max()
+        .unwrap_or(NAME_W)
+        .clamp(NAME_W, width.saturating_sub(fixed + 12).max(NAME_W));
+    let error_w = width.saturating_sub(fixed + name_w).max(4);
     let head = format!(
         " {} {} {} {} {} {}",
-        fit("name", NAME_W),
+        fit("name", name_w),
         fit("source", SOURCE_W),
         fit("state", STATE_W),
         fit("hooks", COUNT_W),
@@ -768,7 +774,7 @@ fn draw_table(surface: &mut Surface<'_, '_>, area: Rect, rows: &[ScriptRow], sel
             Span::styled(
                 format!(
                     " {} {} ",
-                    fit(&row.name, NAME_W),
+                    fit(&row.name, name_w),
                     fit(&row.source, SOURCE_W)
                 ),
                 marker,

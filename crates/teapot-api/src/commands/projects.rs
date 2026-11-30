@@ -113,7 +113,7 @@ impl Command for ProjectsList {
     )
     .about(
         "Lists the current project (or --project), projects in the user data directory's \
-         projects/ folder, and projects created there by teapot demo. To inspect any other \
+         projects/ folder, demo projects, and external directories registered by projects init. To inspect any other \
          project, use teapot projects show --project DIR.",
     )
     .examples(&[Example::new("Known projects", "teapot projects list")])
@@ -247,7 +247,11 @@ impl Command for ProjectsRemove {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectsBackupArgs {
     /// The directory to write the backup into: new, or existing and empty.
-    pub dest: String,
+    #[serde(default)]
+    pub dest: Option<String>,
+    /// Same destination directory as the positional argument.
+    #[serde(default)]
+    pub output: Option<String>,
 }
 
 /// What a backup made.
@@ -285,15 +289,15 @@ impl Command for ProjectsBackup {
         "Takes a consistent database snapshot (copying project.db alone could miss \
          committed data still in the WAL) and the blobs it refers to, while an engine \
          may be running. The result is a project directory that opens like any other. \
-         The destination must be a new or empty directory outside the project; \
+         Give the destination as DEST or --output DIR. It must be a new or empty directory outside the project; \
          anything else is refused and nothing is created.",
     )
     .mutating()
     .offline()
-    .args(&[ArgHint::positional("dest")
-        .value_name("DEST")
-        .hint(ValueHint::DirPath)
-        .path(PathForm::File)])
+    .args(&[
+        ArgHint::positional("dest").value_name("DEST").hint(ValueHint::DirPath).path(PathForm::File),
+        ArgHint::flag("output").value_name("DIR").hint(ValueHint::DirPath).path(PathForm::File),
+    ])
     .examples(&[Example::new(
         "Back up",
         "teapot projects backup ~/backups/acme",

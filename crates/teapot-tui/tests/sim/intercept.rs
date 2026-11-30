@@ -806,6 +806,26 @@ fn i_turns_intercepting_off_and_on_and_with_no_rule_offers_one_from_the_selectio
 }
 
 #[test]
+fn custom_rule_opens_the_command_line_and_escape_does_not_add_it() {
+    let fake = Fake::new();
+    let (mut sim, _feed) = fake_app(&fake);
+    sim.key(Key::char('i'));
+    sim.key(Key::char('A'));
+    assert_eq!(top(&sim), Some("command"));
+    assert!(
+        sim.screen(SMALL.0, SMALL.1)
+            .contains(":intercept rules add")
+    );
+    sim.type_text("unknown_filter:1");
+    sim.key(key(KeyCode::Enter));
+    assert_eq!(top(&sim), Some("command"));
+    assert!(sim.screen(SMALL.0, SMALL.1).contains("unknown_filter"));
+    sim.key(key(KeyCode::Esc));
+    assert_eq!(top(&sim), Some("intercept"));
+    assert_eq!(fake.calls("intercept.rules.add"), []);
+}
+
+#[test]
 fn a_rule_from_the_filter_in_force_and_the_help_pages() {
     let fake = Fake::new();
     let (mut sim, _feed) = fake_app(&fake);

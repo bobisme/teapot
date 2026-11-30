@@ -33,6 +33,11 @@ fn resolve(
     Ok((reader, id))
 }
 
+fn timestamp(at: time::OffsetDateTime) -> String {
+    at.format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| at.to_string())
+}
+
 fn row(message: &teapot_core::flow::WsMessage) -> WsMessageRow {
     WsMessageRow {
         seq: message.seq,
@@ -45,7 +50,7 @@ fn row(message: &teapot_core::flow::WsMessage) -> WsMessageRow {
         captured: message.payload.captured_len,
         completeness: message.payload.completeness.to_string(),
         provenance: message.provenance.to_string(),
-        at: message.at.to_string(),
+        at: timestamp(message.at),
         preview: None,
     }
 }
@@ -178,7 +183,7 @@ fn show(
         captured: message.payload.captured_len,
         completeness: message.payload.completeness.to_string(),
         provenance: message.provenance.to_string(),
-        at: message.at.to_string(),
+        at: timestamp(message.at),
         payload: text,
         payload_base64: base64,
         received_payload: received_text,

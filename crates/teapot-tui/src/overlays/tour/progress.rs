@@ -24,6 +24,7 @@ struct State {
     enabled: bool,
     file: Option<PathBuf>,
     demo_url: Option<String>,
+    demo_proxy: Option<String>,
     done: [bool; 6],
     polling: bool,
     elapsed: Option<Duration>,
@@ -57,6 +58,10 @@ impl TourHandle {
         self.lock().demo_url.clone()
     }
 
+    pub(super) fn demo_proxy(&self) -> Option<String> {
+        self.lock().demo_proxy.clone()
+    }
+
     /// Sets the refresh period, for simulator tests.
     pub fn set_poll_every(&self, every: Duration) {
         self.lock().every = Some(every);
@@ -68,6 +73,13 @@ impl App {
     #[must_use]
     pub fn with_demo_url(self, url: Option<String>) -> Self {
         self.tour.lock().demo_url = url;
+        self
+    }
+
+    /// Supplies the proxy address that the demo browser should use.
+    #[must_use]
+    pub fn with_demo_proxy(self, proxy: Option<String>) -> Self {
+        self.tour.lock().demo_proxy = proxy;
         self
     }
 

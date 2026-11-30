@@ -78,6 +78,11 @@ expression: pretty(schema)
               "string",
               "null"
             ]
+          },
+          "wait": {
+            "default": false,
+            "description": "Wait up to five seconds for the running engine's map to fold the flows already stored.",
+            "type": "boolean"
           }
         },
         "type": "object"

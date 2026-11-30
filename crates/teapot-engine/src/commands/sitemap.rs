@@ -488,6 +488,20 @@ impl Layout<'_> {
         if let Some(op) = &node.operation {
             let _ = write!(tree, " (operation {})", clip(op));
         }
+        if at.own.iter().any(|&i| {
+            let other = self.shown[i].id;
+            other != id
+                && self.nodes.get(&other).is_some_and(|other| {
+                    other.method == node.method && other.operation == node.operation
+                })
+        }) {
+            let hash = node
+                .shape_key
+                .strip_prefix("s1-")
+                .unwrap_or(&node.shape_key);
+            let short = hash.get(..8).unwrap_or(hash);
+            let _ = write!(tree, " [shape {short}]");
+        }
         let mut row = self.blank(NODE, depth, tree, node.template.clone());
         row.method = Some(node.method.clone());
         row.operation.clone_from(&node.operation);
@@ -1141,10 +1155,30 @@ fn advise(
         };
         reply = reply.advise(Advice::new(AdviceLevel::Info, "no-nodes", message));
     }
-    match first_command {
-        Some(next) => reply.next(next),
-        None => reply,
+    with_next_shape(reply, &shown.rows, first_command)
+}
+
+fn with_next_shape(
+    mut reply: Reply<SitemapShown>,
+    rows: &[SitemapRow],
+    next: Option<String>,
+) -> Reply<SitemapShown> {
+    let Some(next) = next else { return reply };
+    if let Some(row) = rows
+        .iter()
+        .find(|row| row.flows_command.as_deref() == Some(&next) && row.tree.contains(" [shape "))
+    {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "next-shape",
+            format!(
+                "The next command opens {} {}",
+                row.method.as_deref().unwrap_or(""),
+                row.tree.trim()
+            ),
+        ));
     }
+    reply.next(next)
 }
 
 macro_rules! handlers {
@@ -1161,7 +1195,26 @@ macro_rules! handlers {
 }
 
 handlers!(Offline);
-handlers!(EngineCtx);
+impl Handler<EngineCtx> for SitemapShow {
+    async fn run(
+        ctx: &EngineCtx,
+        args: SitemapShowArgs,
+    ) -> Result<Reply<SitemapShown>, CommandError> {
+        if args.wait && asupersync::Cx::current().is_some() {
+            let target = open_reader(ctx)
+                .ok()
+                .and_then(|reader| sitemap::newest_flow(reader.connection()).ok())
+                .unwrap_or(0);
+            crate::discovery::caught_up(
+                ctx.discovery.progress(),
+                target,
+                crate::discovery::SITEMAP_WAIT,
+            )
+            .await;
+        }
+        show(ctx, &args)
+    }
+}
 
 #[cfg(test)]
 mod tests;

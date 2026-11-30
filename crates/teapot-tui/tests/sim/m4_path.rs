@@ -1864,6 +1864,7 @@ fn an_80_column_header_with_a_paused_session_intercept_two_jobs_and_a_recording_
         .model_mut()
         .set_intercept(Some(teapot_tui::shell::header::Intercept {
             on: true,
+            active_rules: 1,
             paused: 1,
         }));
     r.poll();

@@ -469,7 +469,7 @@ fn a_dry_run_shows_the_estimate_beside_the_units_left_and_sends_nothing() {
         .find(|a| a.kind == "dry-run")
         .expect("the dry-run advice");
     assert!(
-        dry.message.contains("306") && dry.message.contains("the pass has"),
+        dry.message.contains("306") && dry.message.contains("unmetered (no pass ceiling)"),
         "{}",
         dry.message
     );

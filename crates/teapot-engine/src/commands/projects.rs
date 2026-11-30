@@ -28,7 +28,7 @@
 
 use std::fs;
 use std::future::{Future, ready};
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 
 use teapot_api::commands::projects::{
@@ -272,6 +272,17 @@ fn init(
             format!("a project already exists at {root}; nothing was changed"),
         ));
     }
+    if (args.dir.is_some() || ctx.explicit().is_some())
+        && let Err(error) = remember_project(&dir, &acquired.id.to_string())
+    {
+        reply = reply.advise(teapot_api::registry::Advice::new(
+            teapot_api::registry::AdviceLevel::Warn,
+            "project-index-unavailable",
+            format!(
+                "The project is ready. It could not be registered for projects list ({error})."
+            ),
+        ));
+    }
     Ok(reply.next(format!("teapot projects show --project {root}")))
 }
 
@@ -329,7 +340,10 @@ fn list(ctx: &impl ProjectCtx) -> Result<Reply<Vec<ProjectEntry>>, CommandError>
                 .is_some_and(|suffix| suffix.parse::<u64>().is_ok())
                 && super::demo::is_demo(&ProjectDir::new(path.clone()))
         });
-        let mut names: Vec<_> = projects.chain(demos).collect();
+        let mut names: Vec<_> = projects
+            .chain(demos)
+            .chain(remembered_projects(&data))
+            .collect();
         names.sort_unstable();
         let mut seen = std::collections::HashSet::from([current_path]);
         for path in names.into_iter().take(LIST_MAX) {
@@ -346,6 +360,48 @@ fn list(ctx: &impl ProjectCtx) -> Result<Reply<Vec<ProjectEntry>>, CommandError>
     } else {
         reply.next("teapot projects show")
     })
+}
+
+fn remember_project(project: &ProjectDir, id: &str) -> std::io::Result<()> {
+    let Ok(data) = dirs::data_dir(&process_env()) else {
+        return Ok(());
+    };
+    let root = fs::canonicalize(project.root())?;
+    if root.starts_with(data.join("projects")) {
+        return Ok(());
+    }
+    let index = data.join("known-projects");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&index)?;
+    let mut record = tempfile::NamedTempFile::new_in(&index)?;
+    serde_json::to_writer(&mut record, &root)?;
+    record.persist(index.join(format!("{id}.json")))?;
+    Ok(())
+}
+
+fn remembered_projects(data: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    fs::read_dir(data.join("known-projects"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .take(LIST_MAX)
+        .filter_map(|file| {
+            let entry = file.path();
+            let id = entry.file_stem()?.to_str()?;
+            let metadata = entry.symlink_metadata().ok()?;
+            if !metadata.is_file() || metadata.len() > 16_384 {
+                return None;
+            }
+            let path: PathBuf = serde_json::from_slice(&fs::read(&entry).ok()?).ok()?;
+            if !path.is_absolute() {
+                return None;
+            }
+            let project = ProjectDir::new(path.clone());
+            let (found, _) = read_id_and_version(&project).ok()?;
+            (found.as_deref() == Some(id)).then_some(path)
+        })
 }
 
 fn project_children(parent: &Path) -> impl Iterator<Item = PathBuf> + use<> {
@@ -544,8 +600,15 @@ fn backup_command(
     ctx: &impl ProjectCtx,
     args: &ProjectsBackupArgs,
 ) -> Result<Reply<ProjectBackup>, CommandError> {
+    let ((Some(dest), None) | (None, Some(dest))) = (args.dest.as_deref(), args.output.as_deref())
+    else {
+        return Err(CommandError::usage(
+            "backup-destination",
+            "give one backup directory as DEST or --output DIR",
+        ));
+    };
     let dir = existing(ctx)?;
-    let dest = path_arg(ctx, &args.dest)?;
+    let dest = path_arg(ctx, dest)?;
     backup_project(&dir, &dest, ctx.gate())
 }
 

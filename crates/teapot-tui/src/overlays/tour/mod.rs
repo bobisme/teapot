@@ -40,17 +40,17 @@ impl Modal<Msg> for Tour {
     fn view(&self, surface: &mut Surface<'_, '_>, screen: Rect) {
         let area = screen.centered(
             76.min(screen.width.saturating_sub(2)),
-            18.min(screen.height.saturating_sub(2)),
+            13.min(screen.height.saturating_sub(2)),
         );
         crate::render_backend::modal::fill_overlay(surface, area, Style::new());
         let inner = surface.panel(area, "Tour", Style::new());
         let labels = [
-            "Intercept login: i / teapot intercept queue resume ID --set form:next=/app/messages",
-            "Replay order: e / teapot flows replay ID --set json:items[0].qty=-1",
-            "Compare access: 4 then a / teapot authz compare FILTER --sessions bob,anon --wait",
-            "Scan a form: a / teapot scan start URL --wait --yes",
-            "Race coupon: : / teapot flows race ID --times 20 --once --yes",
-            "Read + export: 5 / teapot findings show ID; teapot findings export -o FILE",
+            "Intercept login: i opens the queue. A types a rule filter.",
+            "Replay order: e opens the request editor.",
+            "Compare access: 4 opens Sessions. a opens Compare.",
+            "Scan a form: a opens the Scan dialog from Flows.",
+            "Race coupon: see the demo guide.",
+            "Read and export: 5 opens Findings.",
         ];
         let mut rows: Vec<String> = labels
             .iter()
@@ -60,7 +60,11 @@ impl Modal<Msg> for Tour {
         if let Some(url) = self.0.demo_url() {
             rows.insert(0, format!("Practice app: {url}"));
         }
-        rows.push("Esc or t: close; Ctrl-P then tour: reopen".to_owned());
+        if let Some(proxy) = self.0.demo_proxy() {
+            rows.insert(1, format!("Browser proxy: {proxy}"));
+        }
+        rows.push("Walkthrough: teapot guide demo".to_owned());
+        rows.push("Esc or t closes. Ctrl+P and search for tour to reopen.".to_owned());
         let lines: Vec<Line<'_>> = rows
             .iter()
             .map(|row| Line::from_spans([Span::raw(row.as_str())]))

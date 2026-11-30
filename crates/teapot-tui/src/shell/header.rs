@@ -66,6 +66,8 @@ pub struct Latched {
 pub struct Intercept {
     /// Whether interception is on.
     pub on: bool,
+    /// Rules currently able to pause traffic.
+    pub active_rules: u32,
     /// Flows held for a decision.
     pub paused: usize,
 }
@@ -493,8 +495,16 @@ impl Header {
             Some(Intercept {
                 on: true,
                 paused: 0,
+                active_rules: 0,
+            }) => "intercept on, no rules".to_owned(),
+            Some(Intercept {
+                on: true,
+                paused: 0,
+                ..
             }) => "intercept on".to_owned(),
-            Some(Intercept { on: true, paused }) => format!("intercept on, {paused} held"),
+            Some(Intercept {
+                on: true, paused, ..
+            }) => format!("intercept on, {paused} held"),
         };
         let held = self.intercept.is_some_and(|i| i.paused > 0);
         spans.push(Item::new(
@@ -701,6 +711,7 @@ mod tests {
             "health": {"pending": {"active_jobs": 2}}}));
         header.set_intercept(Some(Intercept {
             on: true,
+            active_rules: 1,
             paused: 0,
         }));
         header.set_session(SessionState::Paused("alice-the-long-name".to_owned()));

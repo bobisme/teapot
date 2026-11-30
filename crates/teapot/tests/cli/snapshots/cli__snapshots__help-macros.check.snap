@@ -18,6 +18,7 @@ Options:
                              order: IDs or `@sel`, repeatable or separated by
                              commas (the IDs `macros create --from` takes). Without them the
                              recorded responses are not checked.
+      --from <ID|@sel,...>   Alias for --flows, matching macros create --from.
       --no-responses         Check only what the file alone can tell (sessions, secrets, origins,
                              state-changing steps). Without this and without `--flows`, the check
                              fails: it looked at no response.

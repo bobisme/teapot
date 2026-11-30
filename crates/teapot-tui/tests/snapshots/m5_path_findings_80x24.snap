@@ -9,16 +9,16 @@ LOW · 1 finding
  #3      firm      headers.no-csp         GET shop.test/
 
 
+
  Detail (Tab: its flows)
  #1 xss.reflected finding 1
  xss.reflected · high · firm · open
  GET https://shop.test:443/search
  point: the endpoint as a whole
- seen 2 times · first 2026-11-21T10:00:00Z · last 2026-11-22T10:00:00Z · jobs 8
+ seen 2 times · jobs 8
+ first 2026-11-21T10:00:00Z
+ last 2026-11-22T10:00:00Z
  found as session alice
-
- Description
-d dismiss · f fix · o reopen · v verify · x export · s state · u group
 
 
  q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  Tab pane  BackTab pane  ? help

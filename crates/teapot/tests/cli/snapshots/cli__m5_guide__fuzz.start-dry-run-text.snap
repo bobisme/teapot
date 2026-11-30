@@ -1,5 +1,6 @@
 ---
 source: crates/teapot/tests/cli/m5_guide.rs
+assertion_line: 669
 expression: body
 ---
 job               -
@@ -35,4 +36,4 @@ extract           -
 started           -
 ended             -
 results           ""
-Note: nothing was sent; the run sends at most 103 request(s) (3 answers to the original, then 100 payload request(s)) and spends a unit for each; unmetered: no unit(s) left of the pass ceiling
+Note: nothing was sent; the run sends at most 103 request(s) (3 answers to the original, then 100 payload request(s)) and spends a unit for each; unmetered (no pass ceiling)

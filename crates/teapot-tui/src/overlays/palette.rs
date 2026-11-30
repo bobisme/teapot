@@ -70,6 +70,7 @@ pub fn items(catalog: &Catalog, app: &App) -> Vec<PaletteItem> {
             category: "key".to_owned(),
         });
     }
+    out.sort_by_key(|item| item.category != "key");
     out
 }
 

@@ -533,6 +533,8 @@ fn record(out: &mut String, map: &Map<String, Value>, style: &Style) {
             let _ = writeln!(out, "{key}");
             let body = if style.raw {
                 Cow::Borrowed(s.as_str())
+            } else if key == "request_head" || key == "response_head" {
+                Cow::Owned(escape_str(&s.replace("\r\n", "\n"), Mode::Block).into_owned())
             } else {
                 escape_str(s, Mode::Block)
             };

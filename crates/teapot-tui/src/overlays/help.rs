@@ -30,7 +30,7 @@ pub const CLI_LINES: &[(&str, &[&str])] = &[
     (
         actions::FLOWS,
         &[
-            "teapot flows list         the same table; --filter, --limit",
+            "teapot flows list         the same table; FILTER, --limit",
             "teapot flows show <id>    one flow's request and response",
             "teapot flows tail         stream new flows as they finish",
             "teapot flows replay <id>  send a flow again",

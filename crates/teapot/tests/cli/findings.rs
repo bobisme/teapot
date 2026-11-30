@@ -609,7 +609,7 @@ fn text_has_a_header_row_and_the_next_line() {
         .lines()
         .find(|l| l.starts_with("id "))
         .unwrap_or_else(|| panic!("no header row in:\n{text}"));
-    for column in ["severity", "check", "host", "point", "findings", "state"] {
+    for column in ["severity", "check", "path", "state"] {
         assert!(header.contains(column), "{header}");
     }
     assert!(text.contains("xss.reflected"), "{text}");
@@ -880,9 +880,9 @@ fn a_hostile_title_is_escaped_in_the_list_and_on_the_page() {
     for line in page.lines() {
         assert!(line.chars().count() <= 80, "{line}");
     }
-    let list = stdout(&w.run(&["findings", "list", "--format", "text"]));
+    let list = stdout(&w.run(&["findings", "list", "--format", "text", "--fields", "title"]));
     assert!(
-        list.contains("\\u{1b}") || list.contains("\\u{202e}"),
+        list.contains("\\x1b") || list.contains("\\u{202e}"),
         "{list}"
     );
     // JSON keeps the bytes, escaped as JSON.

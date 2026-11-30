@@ -4,13 +4,14 @@ expression: help
 ---
 Copy the project, consistently, to a new directory
 
-Usage: teapot projects backup [OPTIONS] <DEST>
+Usage: teapot projects backup [OPTIONS] [DEST]
 
 Arguments:
-  <DEST>  The directory to write the backup into: new, or existing and empty.
+  [DEST]  The directory to write the backup into: new, or existing and empty.
 
 Options:
-  -h, --help  Print help
+      --output <DIR>  Same destination directory as the positional argument.
+  -h, --help          Print help
 
 Global options:
       --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
@@ -29,7 +30,7 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Takes a consistent database snapshot (copying project.db alone could miss committed data still in the WAL) and the blobs it refers to, while an engine may be running. The result is a project directory that opens like any other. The destination must be a new or empty directory outside the project; anything else is refused and nothing is created.
+Takes a consistent database snapshot (copying project.db alone could miss committed data still in the WAL) and the blobs it refers to, while an engine may be running. The result is a project directory that opens like any other. Give the destination as DEST or --output DIR. It must be a new or empty directory outside the project; anything else is refused and nothing is created.
 
 Examples:
   # Back up

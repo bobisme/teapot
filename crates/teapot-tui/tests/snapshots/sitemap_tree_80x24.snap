@@ -1,4 +1,4 @@
- teapot  proxy offline  intercept on  session: none  0 findings
+ teapot  proxy offline  intercept on, no rules  session: none  0 findings
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
  2 hosts, 33 endpoints · hidden: 1 host, 1 endpoint (o) · up to date
 Site map ▸ keys here     Method   Flows Blk/Ref│ Reading the endpoint's flows…

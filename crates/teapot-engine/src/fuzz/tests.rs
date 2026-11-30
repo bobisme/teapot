@@ -1,6 +1,19 @@
 use super::*;
 
 #[test]
+fn unlike_body_kinds_have_no_reported_similarity() {
+    let mut plain = teapot_core::flow::Headers::new();
+    plain.push("content-type", "text/plain");
+    let reference = Sample::new(Some(404), &plain, b"not found");
+    let baseline = Baseline::of(&[reference]).expect("baseline");
+    let mut html = teapot_core::flow::Headers::new();
+    html.push("content-type", "text/html");
+    let verdict = baseline.differs(&Sample::new(Some(403), &html, b"<p>forbidden</p>"));
+    assert!(verdict.is_different());
+    assert_eq!(reported_similarity(&verdict), None);
+}
+
+#[test]
 fn an_extracted_value_is_redacted_before_it_is_kept() {
     let r = Redactor::standard();
     // A rule whose name says it holds a secret keeps nothing of the value.

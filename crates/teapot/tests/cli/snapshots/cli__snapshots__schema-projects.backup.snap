@@ -9,13 +9,22 @@ expression: pretty(schema)
         "description": "Arguments of `teapot projects backup`.",
         "properties": {
           "dest": {
+            "default": null,
             "description": "The directory to write the backup into: new, or existing and empty.",
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "output": {
+            "default": null,
+            "description": "Same destination directory as the positional argument.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
-        "required": [
-          "dest"
-        ],
         "type": "object"
       }
     },

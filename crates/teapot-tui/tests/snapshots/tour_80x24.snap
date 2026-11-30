@@ -1,24 +1,24 @@
  teapot  proxy ?  intercept -
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
-     # Proto Host           Path             St│Request Response Timing Notes
+     # Method  Host       Path               St│Request Response Timing Notes
+                                               │No flow selected
+                                               │
   ┌Tour──────────────────────────────────────────────────────────────────────┐
-  │[ ] Intercept login: i / teapot intercept queue resume ID --set           │
-  │form:next=/app/messages                                                   │
-  │[ ] Replay order: e / teapot flows replay ID --set json:items[0].qty=-1   │
-  │[ ] Compare access: 4 then a / teapot authz compare FILTER --sessions     │
-  │bob,anon --wait                                                           │
-  │[ ] Scan a form: a / teapot scan start URL --wait --yes                   │
-  │[ ] Race coupon: : / teapot flows race ID --times 20 --once --yes         │
-  │[ ] Read + export: 5 / teapot findings show ID; teapot findings export -o │
-  │FILE                                                                      │
-  │Esc or t: close; Ctrl-P then tour: reopen                                 │
-  │                                                                          │
-  │                                                                          │
-  │                                                                          │
+  │[ ] Intercept login: i opens the queue. A types a rule filter.            │
+  │[ ] Replay order: e opens the request editor.                             │
+  │[ ] Compare access: 4 opens Sessions. a opens Compare.                    │
+  │[ ] Scan a form: a opens the Scan dialog from Flows.                      │
+  │[ ] Race coupon: see the demo guide.                                      │
+  │[ ] Read and export: 5 opens Findings.                                    │
+  │Walkthrough: teapot guide demo                                            │
+  │Esc or t closes. Ctrl+P and search for tour to reopen.                    │
   │                                                                          │
   │                                                                          │
   │                                                                          │
   └──────────────────────────────────────────────────────────────────────────┘
+                                               │
+                                               │
+                                               │
 
 
  q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

@@ -1,7 +1,7 @@
  teapot shop  proxy :8080  intercept -  session: none  rec: checkout
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
-     # Proto Host           Path             St│Request Response Timing Notes
-     1       shop.example.t /v1/orders      200│#1 POST http://shop.example.test
+     # Method  Host       Path               St│Request Response Timing Notes
+     1 POST    shop.examp /v1/orders        200│#1 POST http://shop.example.test
                                                │POST /v1/orders HTTP/1.1
                                                │Host: shop.example.test
                                                │Content-Length: 2

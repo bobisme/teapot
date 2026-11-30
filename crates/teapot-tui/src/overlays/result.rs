@@ -111,6 +111,23 @@ fn authz_missing_reference(command: &str, value: &serde_json::Value) -> bool {
             .is_some_and(|flows| flows > 0 && value["skipped_no_reference"].as_u64() == Some(flows))
 }
 
+fn proxy_line(command: &str, value: &serde_json::Value) -> Option<String> {
+    if command != "proxy.status" {
+        return None;
+    }
+    if !value["running"].as_bool()? {
+        return Some("Proxy stopped".to_owned());
+    }
+    let listener = value.pointer("/engine/listener")?.as_str()?;
+    let mode = value
+        .pointer("/engine/mode")
+        .and_then(serde_json::Value::as_str);
+    Some(mode.map_or_else(
+        || format!("Proxy running at {listener}"),
+        |mode| format!("Proxy running at {listener} ({mode})"),
+    ))
+}
+
 /// The result of one command, on the overlay stack.
 #[derive(Debug)]
 pub struct ResultView {
@@ -169,7 +186,9 @@ impl ResultView {
                         Role::Warning,
                     ))
                 } else {
-                    crawl_line(&done.call.command, &envelope.value).map(|line| (line, Role::Text))
+                    proxy_line(&done.call.command, &envelope.value)
+                        .or_else(|| crawl_line(&done.call.command, &envelope.value))
+                        .map(|line| (line, Role::Text))
                 };
                 if let Some(line) = summary {
                     lines.push(line);

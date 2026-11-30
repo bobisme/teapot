@@ -1,5 +1,6 @@
 ---
 source: crates/teapot/tests/cli/m5_guide.rs
+assertion_line: 669
 expression: body
 ---
 {
@@ -11,7 +12,7 @@ expression: body
     },
     {
       "level": "info",
-      "message": "nothing was sent; the scan sends at most 4108 request(s) to 2 endpoint(s) and spends a unit for each (an upper bound: 696 if no probe reacts and nothing is found); the pass has no ceiling left",
+      "message": "nothing was sent; the scan sends at most 4108 request(s) to 2 endpoint(s) and spends a unit for each (an upper bound: 696 if no probe reacts and nothing is found); unmetered (no pass ceiling)",
       "type": "dry-run"
     }
   ],

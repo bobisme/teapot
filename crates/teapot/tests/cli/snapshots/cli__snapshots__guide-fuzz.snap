@@ -37,7 +37,7 @@ Fuzz a parameter
 Payload sources (--payloads): a file path (one payload per line), range:A-B[:step], list:<name> or cmd:<name> (a Lua command that returns a list of values and must not send: a send is refused with not-in-payload). At most 100000 payloads are used from any source; the plan says when that cut something.
 
 Bundled lists (--payloads list:<name>):
-  common-paths   100 payloads  paths worth one request each when looking for what a site hides.
+  common-paths    99 payloads  paths worth one request each when looking for what a site hides.
   numbers         55 payloads  boundary and odd numeric values for ids, counts, prices and limits.
   sqli            35 payloads  SQL injection probes for a parameter that reaches a query.
   traversal       33 payloads  path traversal probes for a parameter that names a file or path.

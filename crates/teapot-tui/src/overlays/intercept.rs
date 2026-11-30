@@ -634,6 +634,7 @@ fn polled(
         }
         s.status.as_ref().map(|status| Intercept {
             on: status.enabled,
+            active_rules: status.active_rules,
             paused: s.queue.len(),
         })
     };
@@ -1316,12 +1317,17 @@ fn offer_rule(app: &mut App) -> bool {
 /// `a`: offers a rule from the filter in force or the selected flow.
 pub fn add_rule(app: &mut App) -> Cmd<Msg> {
     if !offer_rule(app) {
-        app.toast(
-            Level::Info,
-            "Apply a filter (f) or select a flow to make an intercept rule from",
-        );
+        return custom_rule(app);
     }
     Cmd::None
+}
+
+/// `A`: type a filter using the existing registry command line.
+pub fn custom_rule(app: &mut App) -> Cmd<Msg> {
+    super::command_line::on_request(
+        app,
+        super::command_line::Request::Open("intercept rules add ".to_owned()),
+    )
 }
 
 /// [`RULE_CONFIRMED`]: adds the rule the dialog was asked about.

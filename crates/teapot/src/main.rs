@@ -425,7 +425,9 @@ fn run(
     };
     let mut style = parsed.globals.style(env);
     let info = parsed.info;
-    let summarize_status = style.format == format::Format::Pretty && style.fields.is_empty();
+    let summarize_status = style.fields.is_empty()
+        && (style.format == format::Format::Pretty
+            || (style.format == format::Format::Text && info.name() == "scan.start"));
     apply_spec(&mut style, info.spec());
     // bn-1nb: then `--client`, the TUI whose selection `@sel` is.
     if let Err(e) = tui::apply_globals(&mut parsed, &catalog) {

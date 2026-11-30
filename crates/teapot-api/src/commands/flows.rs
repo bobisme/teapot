@@ -317,8 +317,7 @@ impl Command for FlowsList {
     type Output = FlowsListed;
     const SPEC: CommandSpec = CommandSpec::new("flows.list", "List captured flows", "flows")
         .about(
-            "Lists the project's flows, newest first, filtered by the filter language \
-             (plan 6.4). Pages are cut by a keyset cursor: the `next-page` advice gives \
+            "Lists the project's flows, newest first, filtered by the filter language. Pages are cut by a keyset cursor: the `next-page` advice gives \
              the cursor and the command for the next page. Paging by ID (the default) \
              visits every matching flow once even while flows are being captured. With \
              `--sort time|size|status`, flows still in flight (live or intercepted) come \

@@ -101,6 +101,52 @@ fn help_schema_and_enforcement_refusal_are_public() {
 }
 
 #[test]
+fn explicitly_initialized_projects_are_discoverable_and_can_be_backed_up_by_flag() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let project = tmp.path().join("outside-data");
+    let project = project.to_str().expect("project path");
+    let output = tmp.path().join("backup");
+    let output = output.to_str().expect("backup path");
+    let init = run(tmp.path(), &["projects", "init", project]);
+    assert_eq!(code(&init), 0, "{}", stderr(&init));
+    let listed = run(tmp.path(), &["projects", "list", "--json"]);
+    assert_eq!(code(&listed), 0, "{}", stderr(&listed));
+    let listed: Value = serde_json::from_str(&stdout(&listed)).expect("list projects");
+    assert!(
+        listed["projects"]
+            .as_array()
+            .expect("projects")
+            .iter()
+            .any(|row| { row["path"] == project && row["current"] == false })
+    );
+    let backup = run(
+        tmp.path(),
+        &[
+            "--project",
+            project,
+            "projects",
+            "backup",
+            "--output",
+            output,
+        ],
+    );
+    assert_eq!(code(&backup), 0, "{}", stderr(&backup));
+    let invalid = run(
+        tmp.path(),
+        &[
+            "--project",
+            project,
+            "projects",
+            "backup",
+            output,
+            "--output",
+            output,
+        ],
+    );
+    assert_eq!(code(&invalid), 1, "{}", stderr(&invalid));
+}
+
+#[test]
 fn print_url_answers_through_the_proxy_has_exact_scope_and_stops_cleanly() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let run_cli = |args: &[&str]| run(tmp.path(), args);

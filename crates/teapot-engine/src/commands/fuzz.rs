@@ -1189,13 +1189,16 @@ fn dry_run(prepared: &Prepared) -> Reply<FuzzReport> {
         AdviceLevel::Info,
         "dry-run",
         format!(
-            "nothing was sent; the run sends at most {} request(s) ({} {first}, then {} payload request(s)) and spends a unit for each{state}; {} unit(s) left of the pass ceiling",
+            "nothing was sent; the run sends at most {} request(s) ({} {first}, then {} payload request(s)) and spends a unit for each{state}; {}",
             report.units,
             report.baseline_samples,
             report.units.saturating_sub(report.baseline_samples),
             report
                 .units_left
-                .map_or_else(|| "unmetered:".to_owned() + " no", |n| n.to_string()),
+                .map_or_else(
+                    || "unmetered (no pass ceiling)".to_owned(),
+                    |left| format!("{left} unit(s) left of the pass ceiling"),
+                ),
         ),
     ));
     if let Some(left) = report.units_left.filter(|left| report.units > *left) {
@@ -1734,6 +1737,13 @@ fn results_of(
         positions: stored.map_or_default(|s| s.positions),
     };
     let mut reply = Reply::new(out);
+    if reply.value.rows.iter().any(|row| row.similarity.is_some()) {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "body-similarity",
+            "Similarity compares stable body content. The diff classification also considers HTTP status and headers.",
+        ));
+    }
     if more {
         let mut line = format!("teapot fuzz results {} --offset {}", row.id, offset + limit);
         if args.sort != FuzzSort::Seq {

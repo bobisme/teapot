@@ -2,32 +2,19 @@
 source: crates/teapot/tests/cli/m5_guide.rs
 expression: body
 ---
-job                -
-state              planned
-reason             -
-stage              planned
-complete           false
-incomplete         -
-session            name=alice, source=flag
-selection          asked=macro checkout step 4, cut=false, flows=0, kind=macro
-settings           active=true, checks=(cmdi.time; cors.reflect; crlf.header; exposed.files; host.header; redirect.open; sqli.boolean; sqli.error; sqli.time; ssti.arith; traversal.file; xss.reflected; xxe.inband), classes=(query; body; path; cookie; header; ambient), fail_on=-, max_requests=10000, max_time_secs=3600, methods=all, passive=false, profile=standard, rate=-, sessions=-
-plan               endpoints=1, flows=1, methods_all_adds=(at_most=0, exact_if_silent=0), notes=-, points=9, requests=(at_most=10176, exact_if_silent=1440), skipped=((count=2, reason=no-check); (count=1, reason=authz-no-sessions)), stages=(baselines=(at_most=105, exact_if_silent=3), macro_steps=(at_most=7632, exact_if_silent=1080), payloads=(at_most=348, exact_if_silent=330), probes=(at_most=27, exact_if_silent=27), reproductions=(at_most=1920, exact_if_silent=0), timing=(at_most=144, exact_if_silent=0)), state_changing=(at_most=2544, exact_if_silent=360), units=10000, units_left=-, work=60
-endpoints          (flow=0, method=POST, origin=http://TESTBED, points=9, ran=0, state=planned, template=/app/api/basket, work=60)
-progress           check_errors=0, endpoints_blocked=0, endpoints_done=0, work_ran=0, work_skipped=-
-probe              blocked=0, incomplete=0, points=0, reacted=0, requests=0, silent=0, skipped_silent=0
-sent               0
-errors             0
-blocked            0
-refused_by_reason  -
-blocked_hosts      -
-units              0
-units_left         -
-methods            command=-, points=0
-findings           by_severity=(critical=0, high=0, info=0, low=0, medium=0), ids=-, new=0, reported=0
-passive            -
-started            -
-ended              -
+endpoints finished       0
+endpoints planned        1
+estimated requests       10176
+findings recorded        0
+maximum units            10000
+probe requests recorded  0
+request errors           0
+requests refused         0
+requests sent            0
+stage                    planned
+state                    planned
+work recorded            0
 Warn: authz.idor did not run: it compares the answers of two stored sessions and --sessions named none; give --sessions with two or more sessions to run it; nothing was sent for it
-Note: nothing was sent; the scan sends at most 10176 request(s) to 1 endpoint(s) and spends a unit for each (an upper bound: 1440 if no probe reacts and nothing is found); the pass has no ceiling left
+Note: nothing was sent; the scan sends at most 10176 request(s) to 1 endpoint(s) and spends a unit for each (an upper bound: 1440 if no probe reacts and nothing is found); unmetered (no pass ceiling)
 Warn: with --methods all, 360 request(s) go to endpoints that are not GET or HEAD if nothing reacts, at most 2544: each repeats a state-changing request
 Note: macro checkout: steps 1 to 3 run before every request to step 4 (--macro-each request): 1080 request(s) of them if nothing reacts, at most 7632

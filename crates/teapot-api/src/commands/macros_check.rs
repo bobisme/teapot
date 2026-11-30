@@ -92,6 +92,9 @@ pub struct MacrosCheckArgs {
     /// recorded responses are not checked.
     #[serde(default)]
     pub flows: Vec<String>,
+    /// Alias for --flows, matching macros create --from.
+    #[serde(default)]
+    pub from: Vec<String>,
     /// The session the macro runs in: `{{session.header.<name>}}`
     /// references are checked against its headers and origins. A stored
     /// session's name (`anon` and `none` are not taken).
@@ -217,6 +220,7 @@ impl Command for MacrosCheck {
     .args(&[
         ArgHint::positional("name").value_name("NAME"),
         ArgHint::flag("flows").value_name("ID|@sel,..."),
+        ArgHint::flag("from").value_name("ID|@sel,..."),
         ArgHint::flag("session").value_name("NAME"),
         ArgHint::flag("no_responses"),
         ArgHint::flag("again").value_name("ID|@sel,..."),

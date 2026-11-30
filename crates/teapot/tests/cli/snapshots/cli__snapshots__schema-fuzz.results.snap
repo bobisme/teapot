@@ -413,7 +413,7 @@ expression: pretty(schema)
             "type": "integer"
           },
           "similarity": {
-            "description": "Similarity to the baseline, 0 to 1 (null without a baseline).",
+            "description": "Stable body similarity, 0 to 1 (null without a usable baseline). The `diff` field covers status and headers as well.",
             "format": "double",
             "type": [
               "number",

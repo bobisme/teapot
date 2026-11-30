@@ -1198,12 +1198,12 @@ fn dry_run(prepared: &Prepared) -> Reply<ScanReport> {
         AdviceLevel::Info,
         "dry-run",
         format!(
-            "{}; the pass has {} left",
+            "{}; {}",
             e.describe(),
-            report
-                .plan
-                .units_left
-                .map_or_else(|| "no ceiling".to_owned(), |l| format!("{l} unit(s)")),
+            report.plan.units_left.map_or_else(
+                || "unmetered (no pass ceiling)".to_owned(),
+                |left| format!("{left} unit(s) left of the pass ceiling"),
+            ),
         ),
     ));
     if let Some(note) = over_pass_advice(plan, report.settings.max_requests, report.plan.units_left)

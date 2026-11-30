@@ -3,7 +3,7 @@
  6 jobs · 2 running · every state · newest first
  #9     fuzz          running       [........]    40/500 ref 0 blk 0  1m05s
  #8     scan          running       [#.......]  143/1000 ref 3 blk 2  1m05s
- #7     crawl         completed     [#.......]    89/500 ref 14 blk 0  1m05s
+ #7     crawl         completed                   89/500 ref 14 blk 0  1m05s
  #6     race          completed                       20 ref 0 blk 0  1m05s
  Detail
  Summary 1-3/5 · [ ] or wheel scroll

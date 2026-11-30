@@ -6,12 +6,14 @@ CRITICAL · 1 finding                                                           
 HIGH · 2 findings                                                                       │ sqli.error · critical · firm · open
  #2      firm      xss.reflected          ×2 GET shop.test/search q                     │ POST https://shop.test:443/login
  #3      firm      cors.reflect           GET shop.test/api/me                          │ point: password (query, scalar)
-MEDIUM · 1 finding                                                                      │ seen 2 times · first 2026-11-21T10:00:00Z · last 2026-11-22T10:00:00Z…
- #4      firm      cookie.no-httponly     GET shop.test/                                │ found as session alice
-LOW · 1 finding                                                                         │
- #5      firm      headers.no-csp         GET shop.test/                                │ Description
-INFO · 1 finding                                                                        │   The search parameter is reflected into the page without encoding.
- #6      firm      tech.disclosure        GET shop.test/                                │
+MEDIUM · 1 finding                                                                      │ seen 2 times · jobs 3
+ #4      firm      cookie.no-httponly     GET shop.test/                                │ first 2026-11-21T10:00:00Z
+LOW · 1 finding                                                                         │ last 2026-11-22T10:00:00Z
+ #5      firm      headers.no-csp         GET shop.test/                                │ found as session alice
+INFO · 1 finding                                                                        │
+ #6      firm      tech.disclosure        GET shop.test/                                │ Description
+                                                                                        │   The search parameter is reflected into the page without encoding.
+                                                                                        │
                                                                                         │ Remediation
                                                                                         │   Encode the value for its HTML context before it is written.
                                                                                         │
@@ -41,8 +43,6 @@ INFO · 1 finding                                                               
                                                                                         │
                                                                                         │
                                                                                         │
-                                                                                        │
-Tab detail · Enter flow · d dismiss · f fix · o reopen · v verify · x export · s state · u group
 
 
  q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  Tab pane  BackTab pane  Enter open  d dismiss  f fix  o reopen  v verify  x export  s state  u group  ? help

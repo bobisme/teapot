@@ -226,10 +226,7 @@ fn body_lines(d: &LeadDetail, width: usize, lines: &mut Vec<DLine>) {
     {
         section(lines, "Details");
         for (key, value) in map.iter().take(MAX_DETAIL_ENTRIES) {
-            lines.push(DLine::new(
-                format!("  {key}: {}", value_text(value)),
-                Role::Text,
-            ));
+            text_lines(lines, &format!("  {key}: {}", value_text(value)), width);
         }
     }
 }
@@ -308,7 +305,11 @@ impl LeadsView {
         let text = format!(
             " {}{} · {} · {} · best first",
             self.rows.len(),
-            if self.more { "+ leads" } else { " leads" },
+            match (self.more, self.rows.len()) {
+                (true, _) => "+ leads",
+                (false, 1) => " lead",
+                (false, _) => " leads",
+            },
             self.state.as_str(),
             self.tested.as_str()
         );

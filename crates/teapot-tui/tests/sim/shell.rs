@@ -76,6 +76,7 @@ fn the_shell_at_160x48() {
     let mut sim = with_status(&client, status("capturing"));
     sim.model_mut().set_intercept(Some(Intercept {
         on: false,
+        active_rules: 1,
         paused: 0,
     }));
     let screen = large(&mut sim);
@@ -89,6 +90,7 @@ fn the_shell_at_80x24() {
     let mut sim = with_status(&client, status("capturing"));
     sim.model_mut().set_intercept(Some(Intercept {
         on: false,
+        active_rules: 1,
         paused: 0,
     }));
     let screen = small(&mut sim);
@@ -111,6 +113,7 @@ fn paused_flows_show_in_the_header_and_findings_stay_hidden() {
     assert!(!large(&mut sim).contains("findings"));
     sim.model_mut().set_intercept(Some(Intercept {
         on: true,
+        active_rules: 1,
         paused: 3,
     }));
     assert!(large(&mut sim).contains("intercept on, 3 held"));

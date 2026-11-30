@@ -62,4 +62,5 @@ seq  payloads  status  length  time_ms  similarity  diff  matched  extracted  ou
 52  53  200  25  0  0.0  different  true  -  sent  57
 53  54  200  25  0  0.0  different  true  -  sent  58
 54  55  200  25  0  0.0  different  true  -  sent  59
-Next:  teapot  fuzz  results  0  --offset  50  --sort  similarity  --project  <root>/p
+Note: Similarity compares stable body content. The diff classification also considers HTTP status and headers.
+Next: teapot fuzz results <job-1> --offset 50 --sort similarity --project <root>/p

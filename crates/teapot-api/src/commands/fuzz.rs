@@ -455,7 +455,7 @@ pub struct FuzzRow {
     pub length: Option<u64>,
     /// Time to the last byte, in milliseconds.
     pub time_ms: Option<f64>,
-    /// Similarity to the baseline, 0 to 1 (null without a baseline).
+    /// Stable body similarity, 0 to 1 (null without a usable baseline). The `diff` field covers status and headers as well.
     pub similarity: Option<f64>,
     /// `same`, `different` or `blocked` against the baseline.
     pub diff: Option<String>,
@@ -735,7 +735,7 @@ impl Command for FuzzResultsCommand {
     )
     .about(
         "Shows the rows of a fuzz run (the latest when no job id is given), one per request: the payload at each position, \
-         the status, the body length, the time to the last byte in milliseconds, the similarity to the baseline (0 to 1, \
+         the status, the body length, the time to the last byte in milliseconds, the similarity of stable body content to the baseline (0 to 1, \
          1.0 = nothing changed outside what varies), whether --match held, the values --extract kept and how the request \
          ended. --sort orders them by seq (the order sent, default), status, length, time or similarity; similarity \
          ascending puts the answers that differ most first; --desc reverses; --matched shows only the rows the match rule \

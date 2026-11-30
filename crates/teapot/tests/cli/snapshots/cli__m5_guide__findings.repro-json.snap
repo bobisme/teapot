@@ -1,5 +1,6 @@
 ---
 source: crates/teapot/tests/cli/m5_guide.rs
+assertion_line: 669
 expression: body
 ---
 {
@@ -37,6 +38,6 @@ expression: body
     "source": "reproduction",
     "state": "open",
     "teapot": "teapot requests send \\\n  GET \\\n  'http://TESTBED' \\\n  --session 'none'\n",
-    "text": "# finding 7 xss.reflected: the reproduction (flow <flow-1>), complete (not redacted): it contains the credentials that were sent, so that it can be run again\nteapot requests send \\\n  GET \\\n  'http://TESTBED' \\\n  --session 'none'\n\n# teapot flow <flow-1>: curl, complete (not redacted), contains the credentials that were sent\ncurl \\\n  --noproxy '*' \\\n  --globoff \\\n  --path-as-is \\\n  --http1.1 \\\n  -X 'GET' \\\n  --url 'http://TESTBED' \\\n  --request-target '/app/vuln/xss/html?q=<tpxssa>' \\\n  -H 'host: TESTBED' \\\n  -H 'User-Agent:' \\\n  -H 'Accept:'\n"
+    "text": "# finding 7 xss.reflected: the reproduction (flow <flow-1>), one stored request with any credentials from the recording left intact\nteapot requests send \\\n  GET \\\n  'http://TESTBED' \\\n  --session 'none'\n\n# teapot flow <flow-1>: curl, complete (not redacted), contains the credentials that were sent\ncurl \\\n  --noproxy '*' \\\n  --globoff \\\n  --path-as-is \\\n  --http1.1 \\\n  -X 'GET' \\\n  --url 'http://TESTBED' \\\n  --request-target '/app/vuln/xss/html?q=<tpxssa>' \\\n  -H 'host: TESTBED' \\\n  -H 'User-Agent:' \\\n  -H 'Accept:'\n"
   }
 }

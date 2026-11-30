@@ -366,7 +366,7 @@ fn lines(l: &Loaded, session: &str) -> Result<Lines, CommandError> {
 /// command.
 fn page(l: &Loaded, lines: &Lines) -> Vec<u8> {
     let mut out = comment(&format!(
-        "finding {} {}: the {} (flow {}), complete (not redacted): it contains the credentials that were sent, so that it can be run again",
+        "finding {} {}: the {} (flow {}), one stored request with any credentials from the recording left intact",
         l.row.id, l.row.check_id, l.source.kind, l.source.flow
     ));
     out.extend_from_slice(&lines.teapot);

@@ -24,6 +24,14 @@ expression: pretty(schema)
             },
             "type": "array"
           },
+          "from": {
+            "default": [],
+            "description": "Alias for --flows, matching macros create --from.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "name": {
             "description": "The macro: its file name without `.toml`.",
             "type": "string"

@@ -385,6 +385,10 @@ pub const ACTIONS: &[ActionDef] = &[
         .keys(&[(INTERCEPT, "a")])
         .hint("rule+")
         .help("Add a rule from the filter or the selected flow (asks first)"),
+    ActionDef::ui("intercept.custom-rule", crate::overlays::intercept::custom_rule)
+        .keys(&[(INTERCEPT, "A")])
+        .hint("type rule")
+        .help("Type an intercept rule filter on the command line"),
     ActionDef::ui("intercept.pane", crate::overlays::intercept::switch_pane)
         .keys(&[(INTERCEPT, "Tab")])
         .hint("rules")

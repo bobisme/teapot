@@ -3,10 +3,10 @@
  6 jobs · 2 running · every state · newest first
  #9     fuzz          running       [........]    40/500 ref 0 blk 0  1m05s             │ Detail
  #8     scan          running       [#.......]  143/1000 ref 3 blk 2  1m05s             │ #8 scan · running
- #7     crawl         completed     [#.......]    89/500 ref 14 blk 0  1m05s            │ sent 143/1000 · refused 3 · blocked 2 · errors 1
+ #7     crawl         completed                   89/500 ref 14 blk 0  1m05s            │ sent 143/1000 · refused 3 · blocked 2 · errors 1
  #6     race          completed                       20 ref 0 blk 0  1m05s             │ units 143 · waiting 1 · elapsed 1m05s of 10m00s
- #5     authz-compare stopped       [##......]    30/100 ref 1 blk 0  1m05s  operator   │ started 2026-11-22T10:00:00Z · session alice
- #4     macro-run     failed        [#.......]     12/50 ref 0 blk 0  1m05s  step-failed│
+ #5     authz-compare stopped                     30/100 ref 1 blk 0  1m05s  operator   │ started 2026-11-22T10:00:00Z · session alice
+ #4     macro-run     failed                       12/50 ref 0 blk 0  1m05s  step-failed│
                                                                                         │ Scan
                                                                                         │ stage checking · incomplete: running
                                                                                         │ endpoints 2/6 done · 1 blocked · work run 17/40 · check errors 6

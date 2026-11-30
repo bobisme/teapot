@@ -89,6 +89,10 @@ pub const NODE: &str = "node";
 pub const FOLD: &str = "fold";
 
 /// Arguments of `teapot sitemap show`.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "these are independent command-line switches"
+)]
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SitemapShowArgs {
     /// Only this host (any scheme and port), as `sitemap show` lists it.
@@ -126,6 +130,9 @@ pub struct SitemapShowArgs {
     /// Show the hosts judged out of scope too.
     #[serde(default)]
     pub include_out_of_scope: bool,
+    /// Wait up to five seconds for the running engine's map to fold the flows already stored.
+    #[serde(default)]
+    pub wait: bool,
     /// Columns to show in text (the global `--fields`).
     #[serde(default)]
     pub fields: Vec<String>,
@@ -152,6 +159,7 @@ impl Default for SitemapShowArgs {
             all: false,
             in_scope: false,
             include_out_of_scope: false,
+            wait: false,
             fields: Vec::new(),
         }
     }

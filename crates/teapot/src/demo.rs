@@ -259,6 +259,7 @@ pub fn run(
             enforce: Some(false),
             tour: true,
             demo_url: Some(url),
+            demo_proxy: Some(format!("http://{}", engine.started.listener)),
         };
         let code = crate::tui::run(&tui_args, &env.vars, stderr, style);
         if code == Exit::Success.code() {

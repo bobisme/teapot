@@ -64,17 +64,7 @@ pub const MAX_REASON: usize = 4 * 1024;
 pub const MAX_EVIDENCE: usize = 256;
 
 /// The text columns of `findings list`.
-const LIST_COLUMNS: &[&str] = &[
-    "id",
-    "severity",
-    "confidence",
-    "check",
-    "host",
-    "path",
-    "point",
-    "findings",
-    "state",
-];
+const LIST_COLUMNS: &[&str] = &["id", "severity", "state", "check", "path"];
 
 const fn default_limit() -> u32 {
     DEFAULT_LIMIT
@@ -293,7 +283,6 @@ impl Command for FindingsList {
     .rows_field("rows")
     .columns(LIST_COLUMNS)
     .ascii_text()
-    .wide_as_blocks()
     .examples(&[
         Example::new("The open findings, grouped", "teapot findings list"),
         Example::new(

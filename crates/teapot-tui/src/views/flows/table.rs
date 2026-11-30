@@ -229,13 +229,13 @@ const GAP: u16 = 1;
 
 /// Columns given up, in this order, when Host and Path would get fewer than
 /// this many columns between them.
-const DROP_ORDER: [Column; 4] = [Column::Type, Column::Time, Column::Size, Column::Method];
+const DROP_ORDER: [Column; 4] = [Column::Type, Column::Time, Column::Size, Column::Proto];
 const MIN_FLEX: u16 = 24;
-// Keep Proto in the 80-column split even when the list needs a scrollbar.
-const MIN_PROTO_FLEX: u16 = 20;
+// Keep Method in the 80-column split even when the list needs a scrollbar.
+const MIN_METHOD_FLEX: u16 = 20;
 
 /// Column widths for a row `width` columns wide: the columns shown, in order.
-fn columns(width: u16, id_width: u16) -> Vec<(Column, u16)> {
+fn columns(width: u16, id_width: u16, show_protocol: bool) -> Vec<(Column, u16)> {
     let mut fixed = vec![
         (Column::Marks, 3),
         (Column::Id, id_width),
@@ -256,10 +256,13 @@ fn columns(width: u16, id_width: u16) -> Vec<(Column, u16)> {
         if flex(&fixed) >= MIN_FLEX {
             break;
         }
+        if drop == Column::Proto && show_protocol && flex(&fixed) >= 18 {
+            break;
+        }
         fixed.retain(|(c, _)| *c != drop);
     }
-    if flex(&fixed) < MIN_PROTO_FLEX {
-        fixed.retain(|(c, _)| *c != Column::Proto);
+    if flex(&fixed) < MIN_METHOD_FLEX && !fixed.iter().any(|(c, _)| *c == Column::Proto) {
+        fixed.retain(|(c, _)| *c != Column::Method);
     }
     let rest = flex(&fixed);
     let width_of = |c: Column| fixed.iter().find(|(f, _)| *f == c).map(|(_, w)| *w);
@@ -749,15 +752,19 @@ impl FlowTable {
         let len = self.len();
         let selected = self.selected_pos(store);
         let width = VirtualList::content_width(body, len);
-        let id_width = self
+        let rows = self
             .list
             .visible_rows(body, len, selected)
-            .filter_map(|pos| self.seq_at(pos).and_then(|seq| store.get(seq)))
+            .filter_map(|pos| self.seq_at(pos).and_then(|seq| store.get(seq)));
+        let show_protocol = rows
+            .clone()
+            .any(|row| row.proto.is_some_and(|proto| proto.as_str() != "h1"));
+        let id_width = rows
             .map(|row| Span::raw(id_label(row)).width())
             .max()
             .unwrap_or(2)
-            .clamp(2, usize::from((width / 4).clamp(2, 20)));
-        let cols = columns(width, u16::try_from(id_width).unwrap_or(20));
+            .clamp(2, usize::from((width / 6).clamp(2, 12)));
+        let cols = columns(width, u16::try_from(id_width).unwrap_or(12), show_protocol);
         self.draw_header(surface, head, &cols);
         self.list.draw(
             surface,
@@ -1069,15 +1076,23 @@ mod tests {
     #[test]
     fn columns_fit_the_width_and_drop_the_least_useful_first() {
         for width in [20u16, 40, 46, 60, 80, 100, 160, 320] {
-            let cols = columns(width, 10);
+            let cols = columns(width, 10, false);
             let used: u16 = cols.iter().map(|(_, w)| *w).sum::<u16>()
                 + GAP * u16::try_from(cols.len() - 1).unwrap_or(0);
             assert!(used <= width, "{width}: {used}");
             assert!(cols.iter().any(|(c, _)| *c == Column::Path));
         }
-        assert_eq!(columns(160, 10).len(), 10);
-        assert!(columns(46, 10).iter().any(|(c, _)| *c == Column::Proto));
-        assert!(!columns(60, 10).iter().any(|(c, _)| *c == Column::Type));
+        assert_eq!(columns(160, 10, false).len(), 10);
+        assert!(
+            columns(46, 7, false)
+                .iter()
+                .any(|(c, _)| *c == Column::Method)
+        );
+        assert!(
+            !columns(60, 10, false)
+                .iter()
+                .any(|(c, _)| *c == Column::Type)
+        );
     }
 
     #[test]

@@ -599,6 +599,17 @@ impl Check for BrowserCheck {
     }
 }
 
+/// Keep the probe's reason while omitting crash dumps and register listings.
+fn sandbox_detail(message: &str) -> String {
+    let first = message.lines().map(str::trim).find(|line| !line.is_empty());
+    let mut chars = first.unwrap_or("no diagnostic from the browser").chars();
+    let mut summary: String = chars.by_ref().take(320).collect();
+    if chars.next().is_some() {
+        summary.push('…');
+    }
+    summary
+}
+
 /// Doctor's `browser-sandbox`: the found browser starts its sandbox. A
 /// headless start on `about:blank`; every renderer must run seccomp mode 2.
 #[derive(Debug, Clone, Copy)]
@@ -635,8 +646,9 @@ impl Check for BrowserSandboxCheck {
             Err(why) => outcome(
                 CheckStatus::Warn,
                 format!(
-                    "{} did not start with its sandbox, so teapot browser will refuse to run it: {why}",
-                    found.executable.display()
+                    "{} did not start with its sandbox, so teapot browser will refuse to run it: {}",
+                    found.executable.display(),
+                    sandbox_detail(&why)
                 ),
                 Some(SANDBOX_FIX),
             ),

@@ -26,6 +26,7 @@ Options:
                               10000. [default: 50]
       --path <PATH>           Only this path template and what is below it (`/api`): a directory as
                               the tree shows it, with placeholders as written (`/orders/{id}`).
+      --wait                  Wait up to five seconds for the running engine's map to fold the flows already stored.
   -h, --help                  Print help
 
 Global options:

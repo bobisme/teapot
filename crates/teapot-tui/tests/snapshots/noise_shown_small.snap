@@ -1,11 +1,11 @@
  teapot  proxy offline  intercept -
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
-     # Proto Host           Path             St│Request Response Timing Notes
-     1       app.test       /p/1            200│#4 GET ?://app.test/p/4 → 200
-     2       cdn.test       /p/2            200│Not loaded: flows.list only
-     3       metrics.test   /p/3            200│
-     4       app.test       /p/4            200│
-     5       update.test    /p/5            200│
+     # Method  Host       Path               St│Request Response Timing Notes
+     1 GET     app.test   /p/1              200│#4 GET ?://app.test/p/4 → 200
+     2 GET     cdn.test   /p/2              200│Not loaded: flows.list only
+     3 GET     metrics.te /p/3              200│
+     4 GET     app.test   /p/4              200│
+     5 GET     update.tes /p/5              200│
                                                │
                                                │
                                                │

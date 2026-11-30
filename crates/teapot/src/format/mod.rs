@@ -146,7 +146,7 @@ pub fn status_summary(command: &str, env: &Envelope) -> Option<Envelope> {
             ("capture warning", "/health/capture/warning"),
             ("health unavailable", "/health/unavailable"),
         ],
-        "scan.status" => &[
+        "scan.start" | "scan.status" => &[
             ("job", "/job"),
             ("state", "/state"),
             ("stage", "/stage"),
@@ -156,13 +156,16 @@ pub fn status_summary(command: &str, env: &Envelope) -> Option<Envelope> {
             ("request errors", "/errors"),
             ("endpoints finished", "/progress/endpoints_done"),
             ("endpoints planned", "/plan/endpoints"),
+            ("estimated requests", "/plan/requests/at_most"),
+            ("maximum units", "/plan/units"),
+            ("units left", "/plan/units_left"),
             ("work recorded", "/progress/work_ran"),
             ("probe requests recorded", "/probe/requests"),
             ("findings recorded", "/findings/reported"),
         ],
         _ => return None,
     };
-    let value: serde_json::Map<String, Value> = fields
+    let mut value: serde_json::Map<String, Value> = fields
         .iter()
         .filter_map(|(label, path)| {
             env.value
@@ -171,6 +174,24 @@ pub fn status_summary(command: &str, env: &Envelope) -> Option<Envelope> {
                 .map(|value| ((*label).to_owned(), value.clone()))
         })
         .collect();
+    if let Some(details) = env.value.get("check_error_details")
+        && let Ok(errors) = serde_json::from_value::<Vec<teapot_api::commands::scan::ScanCheckError>>(
+            details.clone(),
+        )
+        && !errors.is_empty()
+    {
+        let details = errors
+            .iter()
+            .map(|error| {
+                format!(
+                    "check={}, reason={}, runs={}",
+                    error.check, error.reason, error.runs
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        value.insert("check errors".to_owned(), Value::String(details));
+    }
     if value.is_empty() {
         return None;
     }

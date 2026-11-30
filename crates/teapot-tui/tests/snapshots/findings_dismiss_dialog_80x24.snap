@@ -14,11 +14,11 @@ HIGH · 2 findings
   │                                                                          │
   │ Enter: dismiss   Esc: cancel   (it stays dismissed when found again)     │
   └──────────────────────────────────────────────────────────────────────────┘
- seen 2 times · first 2026-11-21T10:00:00Z · last 2026-11-22T10:00:00Z · jobs 3
+ point: q (query, scalar)
+ seen 2 times · jobs 3
+ first 2026-11-21T10:00:00Z
+ last 2026-11-22T10:00:00Z
  found as session alice
-
- Description
-d dismiss · f fix · o reopen · v verify · x export · s state · u group
 
 
  q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  Tab pane  BackTab pane  ? help

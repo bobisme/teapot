@@ -6,7 +6,9 @@ HIGH · 1 finding                                                               
 MEDIUM · 1 finding                                                                      │ xss.reflected · high · firm · open
  #2      firm      cookie.no-httponly     GET shop.test/                                │ GET https://shop.test:443/search
 LOW · 1 finding                                                                         │ point: the endpoint as a whole
- #3      firm      headers.no-csp         GET shop.test/                                │ seen 2 times · first 2026-11-21T10:00:00Z · last 2026-11-22T10:00:00Z…
+ #3      firm      headers.no-csp         GET shop.test/                                │ seen 2 times · jobs 8
+                                                                                        │ first 2026-11-21T10:00:00Z
+                                                                                        │ last 2026-11-22T10:00:00Z
                                                                                         │ found as session alice
                                                                                         │
                                                                                         │ Description
@@ -41,8 +43,6 @@ LOW · 1 finding                                                                
                                                                                         │
                                                                                         │
                                                                                         │
-                                                                                        │
-Tab detail · Enter flow · d dismiss · f fix · o reopen · v verify · x export · s state · u group
 
 
  q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  Tab pane  BackTab pane  Enter open  d dismiss  f fix  o reopen  v verify  x export  s state  u group  ? help

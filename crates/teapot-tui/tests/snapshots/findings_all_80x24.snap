@@ -9,16 +9,16 @@ HIGH · 3 findings
 
 
 
+
  Detail (Tab: its flows)
  #29 disclosure.secret-github-token finding 29
  disclosure.secret-github-token · high · firm · open
  GET https://shop.test:443/app/passive/disclosure/secret
  point: the endpoint as a whole
- seen 2 times · first 2026-11-21T10:00:00Z · last 2026-11-22T10:00:00Z · jobs 3
+ seen 2 times · jobs 3
+ first 2026-11-21T10:00:00Z
+ last 2026-11-22T10:00:00Z
  found as session alice
-
- Description
-d dismiss · f fix · o reopen · v verify · x export · s state · u group
 
  findings: showing all
  q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  Tab pane  BackTab pane  ? help

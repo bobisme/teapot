@@ -1058,7 +1058,17 @@ fn check(
     let name = args.name.as_str();
     let (_, loaded) = load_macro(ctx, name)?;
     let mac = &loaded.mac;
-    let ids = parse_flows(&args.flows)?;
+    if !args.flows.is_empty() && !args.from.is_empty() {
+        return Err(CommandError::usage(
+            "duplicate-flows",
+            "give the recording's flows with --flows or --from",
+        ));
+    }
+    let ids = parse_flows(if args.from.is_empty() {
+        &args.flows
+    } else {
+        &args.from
+    })?;
     let again = parse_flows(&args.again)?;
     if !again.is_empty() && (ids.is_empty() || again.len() != mac.steps.len()) {
         return Err(CommandError::usage(

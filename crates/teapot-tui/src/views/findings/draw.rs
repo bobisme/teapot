@@ -196,18 +196,32 @@ fn summary_lines(d: &FindingDetail) -> Vec<DLine> {
     ];
     lines.push(DLine::plain(point_text(d), Role::Text));
     let jobs: Vec<String> = d.jobs.iter().take(10).map(ToString::to_string).collect();
+    let short_time = |timestamp: &str| {
+        use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+        OffsetDateTime::parse(timestamp, &Rfc3339)
+            .ok()
+            .and_then(|at| at.replace_nanosecond(0).ok())
+            .and_then(|at| at.format(&Rfc3339).ok())
+            .unwrap_or_else(|| timestamp.to_owned())
+    };
     lines.push(DLine::plain(
         format!(
-            "seen {} · first {} · last {} · jobs {}",
+            "seen {} · jobs {}",
             plural(d.seen, "time", "times"),
-            d.first_seen,
-            d.last_seen,
             if jobs.is_empty() {
                 "none".to_owned()
             } else {
                 jobs.join(", ")
             }
         ),
+        Role::Muted,
+    ));
+    lines.push(DLine::plain(
+        format!("first {}", short_time(&d.first_seen)),
+        Role::Muted,
+    ));
+    lines.push(DLine::plain(
+        format!("last {}", short_time(&d.last_seen)),
         Role::Muted,
     ));
     if let Some(session) = &d.session {
@@ -596,7 +610,7 @@ impl FindingsView {
             return;
         }
         self.draw_counts(surface, area.row(0));
-        let body = Rect::new(area.x, area.y + 1, area.width, area.height - 2);
+        let body = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
         if area.width >= WIDE {
             let list_w = area.width * 11 / 20;
             let list = Rect::new(body.x, body.y, list_w, body.height);
@@ -619,15 +633,6 @@ impl FindingsView {
             self.draw_list(surface, list);
             self.draw_detail(surface, detail);
         }
-        // The keys that change things stay on a narrow screen; the pane keys go.
-        let full = "Tab detail · Enter flow · d dismiss · f fix · o reopen · v verify · x export · s state · u group";
-        let short = "d dismiss · f fix · o reopen · v verify · x export · s state · u group";
-        let hint = if usize::from(area.width) >= full.chars().count() {
-            full
-        } else {
-            short
-        };
-        muted(surface, area.row(area.height - 1), hint, Role::Muted);
     }
 }
 

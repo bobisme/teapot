@@ -46,7 +46,7 @@ pub enum SelectorError {
     #[error("flow {0} does not exist")]
     NoSuchFlow(FlowId),
     /// `@-n` with fewer than `n` flows.
-    #[error("@-{wanted} asks for the {wanted}th newest flow; the project has {have}")]
+    #[error("flow at position {wanted} from newest is unavailable; the project has {have} flows")]
     NotEnoughFlows {
         /// The `n`.
         wanted: u32,

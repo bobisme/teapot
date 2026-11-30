@@ -26,7 +26,7 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Lists the current project (or --project), projects in the user data directory's projects/ folder, and projects created there by teapot demo. To inspect any other project, use teapot projects show --project DIR.
+Lists the current project (or --project), projects in the user data directory's projects/ folder, demo projects, and external directories registered by projects init. To inspect any other project, use teapot projects show --project DIR.
 
 Examples:
   # Known projects

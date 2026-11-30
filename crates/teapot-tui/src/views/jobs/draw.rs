@@ -570,7 +570,10 @@ fn row_text(job: &JobListed) -> String {
     out.push(' ');
     out.push_str(&fit(&short(&job.state), 13, None));
     out.push(' ');
-    out.push_str(&bar(job.sent, job.max_requests));
+    let budget = job
+        .max_requests
+        .filter(|_| matches!(job.state.as_str(), "running" | "ending"));
+    out.push_str(&bar(job.sent, budget));
     let sent = job
         .max_requests
         .map_or_else(|| job.sent.to_string(), |max| format!("{}/{max}", job.sent));
@@ -713,7 +716,7 @@ impl JobsView {
                     "The grouped answers of this race are not held: no command reads a \
                      finished race's result back. The reply of a `flows race` run in this \
                      session is kept here; the race's flows carry the tag `race` \
-                     (teapot flows list --filter tag:race).",
+                     (teapot flows list tag:race).",
                     Role::Muted,
                 ));
             }

@@ -66,12 +66,8 @@ pub const TOPICS: &[Topic] = &[
                 "teapot demo --print-url --json",
             ),
             step(
-                "Add a rule for login POSTs. After enabling it, fetch ORIGIN/app/login through the printed proxy with curl --noproxy '' -x http://PROXY and extract the hidden csrf_token value. In a background curl POST through that proxy send form fields username=bob, password=bob-pass-1, csrf_token=TOKEN, next=/app/account and save response headers to a private file. It waits in the queue; use the queue's id below",
+                "Add a rule for login POSTs. Adding the rule enables intercept. Fetch ORIGIN/app/login through the printed proxy with curl --noproxy '' -x http://PROXY and extract the hidden csrf_token value. In a background curl POST through that proxy send form fields username=bob, password=bob-pass-1, csrf_token=TOKEN, next=/app/account and save response headers to a private file. It waits in the queue; use the queue's id below",
                 "teapot intercept rules add 'path:/app/login method:POST' --project PROJECT",
-            ),
-            step(
-                "Enable interception before submitting the form",
-                "teapot intercept on --project PROJECT",
             ),
             step(
                 "Wait for the held login and read its id",

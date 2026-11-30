@@ -52,7 +52,9 @@ use asupersync::Cx;
 use teapot_api::commands::fuzz::{TAG, reasons};
 use teapot_api::registry::CommandError;
 use teapot_core::authz::MAX_COMPARE_BODY;
-use teapot_core::baseline::{Baseline, Class, Note, Options as BaselineOptions, Sample, Summary};
+use teapot_core::baseline::{
+    Baseline, Class, Note, Options as BaselineOptions, Region, Sample, Summary, Verdict,
+};
 use teapot_core::challenge::Matcher;
 use teapot_core::decode::{Limits as DecodeLimits, decode_body};
 use teapot_core::flow::{Destination, FlowId, Headers, Origin, Request, Response};
@@ -465,6 +467,21 @@ fn blank(job: &JobRef, seq: u64, payloads: Vec<String>, at: time::OffsetDateTime
     }
 }
 
+fn reported_similarity(verdict: &Verdict) -> Option<f64> {
+    // A body kind change can leave both token sets empty. The generic
+    // comparator caps its score just below 1, but there is no measured
+    // similarity to publish for that result.
+    let incomparable = verdict
+        .similarity
+        .total_cmp(&teapot_core::diff::similarity::MAX_WHEN_DIFFERENT)
+        .is_eq()
+        && verdict
+            .changes()
+            .iter()
+            .any(|change| change.region == Region::Body);
+    (!verdict.is_blocked() && !incomparable).then_some(verdict.similarity.clamp(0.0, 1.0))
+}
+
 /// The judged row of an answer.
 fn judged(
     mut row: NewRow,
@@ -495,9 +512,7 @@ fn judged(
             }
             .to_owned(),
         );
-        if !verdict.is_blocked() {
-            row.similarity = Some(verdict.similarity.clamp(0.0, 1.0));
-        }
+        row.similarity = reported_similarity(&verdict);
     }
     if !answer.blocked {
         let held = match (&plan.matching, &answer.response) {

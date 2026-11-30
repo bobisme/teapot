@@ -1,6 +1,6 @@
  teapot  proxy offline  intercept -
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
-     # Proto Host           Path             St│Request Response Timing Notes
+     # Method  Host       Path               St│Request Response Timing Notes
                                                │No flow selected
                                                │
                                                │

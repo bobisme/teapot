@@ -17,6 +17,7 @@ HIGH · 3 findings
 
 
 
+
  Detail (Tab: list)
  Remediation
    Do not concatenate input into a shell command. Invoke the program directly with an argument
@@ -34,7 +35,6 @@ HIGH · 3 findings
 
  Details
    payload: <script>1</script>
-Tab detail · Enter flow · d dismiss · f fix · o reopen · v verify · x export · s state · u group
 
  findings: showing all
  q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  Tab pane  BackTab pane  Enter open  d dismiss  ? help

@@ -195,6 +195,26 @@ pub fn on_request(app: &mut App, request: Request) -> Cmd<Msg> {
     match request {
         // bn-29ty, bn-f6h6: a command that waits says so until it answers,
         // runs on its own thread and connection, and Esc ends it.
+        Request::Run(call)
+            if call.command == "intercept.rules.add"
+                && call.confirmation == teapot_api::registry::Confirmation::None =>
+        {
+            let filter = call
+                .args
+                .get("filter")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("-");
+            let question = format!("Pause requests that match `{filter}`?");
+            app.confirm(
+                crate::render_backend::Confirm::new(
+                    "Intercept rule",
+                    question,
+                    Msg::Line(Request::Run(call.confirmed())),
+                )
+                .labels("Add rule", "Cancel"),
+            );
+            Cmd::None
+        }
         Request::Run(call) => super::result::waiting::start(app, call),
         Request::Filter(text) => {
             crate::overlays::filter_bar::apply(app, &text).unwrap_or_else(|e| {
@@ -224,22 +244,17 @@ pub fn outgoing(parsed: &Parsed<'_>, line_len: usize) -> Result<Request, LineErr
             .and_then(|f| f.as_array())
             .map_or_else(Vec::new, |a| a.iter().filter_map(|v| v.as_str()).collect());
         let text = words.join(" ");
-        return match Filter::parse(&text) {
-            Ok(_) => Ok(Request::Filter(text)),
-            Err(e) => {
-                let report = e.report(&text);
-                let mut error = LineError {
-                    kind: LineErrorKind::BadValue {
-                        name: "filter".to_owned(),
-                        why: report.message,
-                    },
-                    span: line_len..line_len,
-                    help: None,
-                };
-                error.help = report.suggestion.map(|s| format!("did you mean `{s}`?"));
-                Err(error)
-            }
-        };
+        validate_filter(&text, line_len)?;
+        return Ok(Request::Filter(text));
+    }
+    if name == "intercept.rules.add"
+        && let Some(filter) = parsed
+            .args
+            .get("filter")
+            .and_then(serde_json::Value::as_str)
+        && filter != "-"
+    {
+        validate_filter(filter, line_len)?;
     }
     if parsed.info.is_streaming() {
         return Err(LineError {
@@ -260,6 +275,20 @@ pub fn outgoing(parsed: &Parsed<'_>, line_len: usize) -> Result<Request, LineErr
         teapot_api::registry::resolve_paths(parsed.info.spec(), &mut args, &cwd);
     }
     Ok(Request::Run(Call::new(name, args)))
+}
+
+fn validate_filter(text: &str, line_len: usize) -> Result<(), LineError> {
+    Filter::parse(text).map(|_| ()).map_err(|error| {
+        let report = error.report(text);
+        LineError {
+            kind: LineErrorKind::BadValue {
+                name: "filter".to_owned(),
+                why: report.message,
+            },
+            span: line_len..line_len,
+            help: report.suggestion.map(|s| format!("did you mean `{s}`?")),
+        }
+    })
 }
 
 /// The open line, on the overlay stack.

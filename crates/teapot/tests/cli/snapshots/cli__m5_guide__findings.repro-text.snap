@@ -2,7 +2,7 @@
 source: crates/teapot/tests/cli/m5_guide.rs
 expression: body
 ---
-# finding 7 xss.reflected: the reproduction (flow <flow-1>), complete (not redacted): it contains the credentials that were sent, so that it can be run again
+# finding 7 xss.reflected: the reproduction (flow <flow-1>), one stored request with any credentials from the recording left intact
 teapot requests send \
   GET \
   'http://TESTBED' \

@@ -7,7 +7,6 @@ admin
 admin/
 administrator
 login
-logout
 signin
 signup
 register

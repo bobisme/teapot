@@ -1,7 +1,7 @@
  teapot  proxy ?  intercept -
  Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
-     # Proto Host           Path             St│Request Response Timing Notes
-     7       api.example.co /v1/orders/7    200│#7 GET https://api.example.com/v
+     # Method  Host       Path               St│Request Response Timing Notes
+     7 GET     api.exampl /v1/orders/7      200│#7 GET https://api.example.com/v
                                                │started    2026-11-20T10:00:00Z
                                                │duration   83 ms
                                                │state      complete
